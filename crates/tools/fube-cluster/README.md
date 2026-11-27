@@ -155,6 +155,12 @@ owner loss still prevents a clean handoff. The
 external termination, stateless recreation, Primary/Secondary data rebuild,
 repeated explicit restart, unchanged survivors and stale evidence.
 
+The [transient quorum regression](src/tests/quorum.rs) pauses both Secondary
+application processes in a 3/2 replica set, verifies that an admitted write cannot
+commit, then resumes the original processes and checks request completion and
+replication. Node/FM owners and configuration epochs remain unchanged. This is
+temporary ACK-quorum unavailability, not cold Node-loss or data-loss recovery.
+
 ## Manual scenario controls
 
 Manual mode never initiates failover or replacement from a timer, transport

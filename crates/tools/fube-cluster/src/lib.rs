@@ -979,6 +979,7 @@ pub async fn internal_node(config: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     include!("tests.rs");
+    mod quorum;
     mod restart;
 
     #[tokio::test]

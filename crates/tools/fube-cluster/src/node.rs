@@ -713,6 +713,10 @@ async fn run_owned(launch: &mut Launch) -> Result<()> {
                             line.split_once("LOCAL_PRIMARY admitted sequence=").and_then(|(_, n)| n.trim().parse::<i64>().ok())),
                         "primary_last_acknowledged":app_logs.iter().rev().find_map(|line|
                             line.split_once("LOCAL_PRIMARY acknowledged sequence=").and_then(|(_, n)| n.trim().parse::<i64>().ok())),
+                        "primary_pending_progress":app_logs.iter().rev().find_map(|line|
+                            line.split_once("LOCAL_PRIMARY pending_progress ").map(|(_, body)| body))
+                            .map(|body| serde_json::from_str::<serde_json::Value>(body)
+                                .unwrap_or_else(|error| serde_json::json!({"error":err(error)}))),
                         "idle_access_denied":app_logs.iter().any(|line| line.contains("LOCAL_ACCESS denied")),
                         "idle_write_denials":app_logs.iter().filter(|line| line.contains("LOCAL_DATA write_denied NotPrimary assigned=0")).count(),
                     },

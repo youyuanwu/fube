@@ -802,7 +802,21 @@ impl PrimaryState {
                 let sequence = admission.sequence_number;
                 self.memory.apply_replication(sequence, &operation)?;
                 marker(&format!("LOCAL_PRIMARY admitted sequence={sequence}"));
-                assert_eq!(admission.completion.wait(stopped).await?, sequence);
+                let completion = admission.completion.wait(stopped);
+                tokio::pin!(completion);
+                let acknowledged = tokio::select! {
+                    result = &mut completion => result?,
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                        let progress = self.data.snapshot().progress;
+                        marker(&format!("LOCAL_PRIMARY pending_progress {}", serde_json::json!({
+                            "sequence":sequence,
+                            "assigned":progress.assigned,
+                            "committed":progress.committed,
+                        })));
+                        completion.await?
+                    }
+                };
+                assert_eq!(acknowledged, sequence);
                 self.authority(true)?;
                 marker(&format!("LOCAL_PRIMARY acknowledged sequence={sequence}"));
             }
