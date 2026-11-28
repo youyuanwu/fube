@@ -372,9 +372,7 @@ fn shape(body: &Configuration, old: &EntityState, primary: &NodeInstance) -> Res
                 .ok_or(Failure::Capacity)?
         || body.unit.current.configuration & !0xffff_ffff != old_epoch.configuration & !0xffff_ffff
         || body.unit.target != body.service.target
-        || (repair
-            && (body.replicas.0.len() > body.service.target as usize
-                || body.replicas.0.len() < body.service.minimum as usize))
+        || (repair && body.replicas.0.len() > body.service.target as usize)
         || (!initial && !repair && body.unit.minimum != if three { 2 } else { 1 })
         || body.unit.minimum != body.service.minimum
         || (!initial && !repair && !secondary_service(&old.body.service, &body.service))
@@ -672,6 +670,9 @@ pub(super) fn transition(
             let body: DoReconfiguration = from_slice(&work.bytes)
                 .map_err(|_| Failure::Admission("invalid DoReconfiguration"))?;
             let secondary_loss = secondary_transition(&body.configuration, current);
+            let repair = completed_primary_change(current)
+                && body.configuration.service == current.body.service
+                && valid_stateful_sizes(&body.configuration.service);
             if !current.fm_primary || body.phase0_duration != i64::MAX {
                 return Err(Failure::Unsupported("primary transfer is gated"));
             }
@@ -690,7 +691,7 @@ pub(super) fn transition(
                             s.stage == SwapStage::Complete
                                 && config.request.unit.current.older_than(s.body.unit.current)
                         }))
-                        || (!secondary_loss && config.history.len() >= 2)
+                        || (!secondary_loss && !repair && config.history.len() >= 2)
                         || (body.configuration.unit.target == 1 && !config.history.is_empty())
                     {
                         return Err(Failure::Unsupported("configuration supersession is gated"));
@@ -764,9 +765,6 @@ pub(super) fn transition(
                 return Ok(lifecycle::changed(state, effects, true));
             }
             let initial = initial_configuration(&body.configuration, current);
-            let repair = completed_primary_change(current)
-                && body.configuration.service == current.body.service
-                && valid_stateful_sizes(&body.configuration.service);
             let remote_idles: Vec<_> = current
                 .remote_idles
                 .iter()
@@ -858,7 +856,7 @@ pub(super) fn transition(
                 stage: ConfigurationStage::Catchup,
                 error: 0,
                 history: current.reconfiguration.as_ref().map_or_else(Vec::new, |c| {
-                    let mut history = c.history.clone();
+                    let mut history = if repair { vec![] } else { c.history.clone() };
                     history.push(c.request.clone());
                     history
                 }),

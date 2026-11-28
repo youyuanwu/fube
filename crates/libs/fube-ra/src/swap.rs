@@ -247,14 +247,15 @@ fn failover_epoch(
 fn cold_data_loss(body: &Configuration) -> bool {
     body.service.stateful
         && !body.service.persisted
-        && body.service.target == 3
-        && body.service.minimum == 2
-        && body.unit.target == 3
-        && body.unit.minimum == 2
+        && valid_stateful_sizes(&body.service)
+        && body.service.target >= 2
+        && body.unit.target == body.service.target
+        && body.unit.minimum == body.service.minimum
         && body.unit.previous.data_loss.checked_add(1) == Some(body.unit.current.data_loss)
         && body.unit.previous.configuration.checked_add(0x1_0000_0001)
             == Some(body.unit.current.configuration)
-        && body.replicas.0.len() == 3
+        && body.replicas.0.len() >= 2
+        && body.replicas.0.len() <= body.unit.target as usize
         && body.replicas.0.iter().filter(|r| r.up).count() == 1
         && body
             .replicas
@@ -274,21 +275,24 @@ fn validate_cold_data_loss(body: &Configuration, state: &EntityState) -> Result<
     let active = reconfiguration::completed_configuration(state).ok_or(Failure::Unsupported(
         "cold recovery requires completed membership",
     ))?;
+    let mut active = stable(active);
+    active
+        .replicas
+        .0
+        .retain(|replica| replica.current_role.is_active());
     if !cold_data_loss(body)
         || body.service != active.service
-        || active.unit.target != 3
-        || active.unit.minimum != 2
         || body.unit.previous != active.unit.current
         || body.unit.id != active.unit.id
         || body.unit.consistency != active.unit.consistency
-        || active.replicas.0.len() != 3
+        || body.replicas.0.len() != active.replicas.0.len()
     {
         return Err(Failure::Unsupported(
-            "only declared volatile 3/2 cold data-loss recovery is enabled",
+            "only declared volatile single-Secondary cold data-loss recovery is enabled",
         ));
     }
     for (index, actual) in body.replicas.0.iter().enumerate() {
-        let expected = replica(active, &actual.node)?;
+        let expected = replica(&active, &actual.node)?;
         let mut normalized = actual.clone();
         normalized.previous_role = expected.previous_role;
         normalized.current_role = expected.current_role;

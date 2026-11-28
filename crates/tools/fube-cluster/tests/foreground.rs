@@ -74,7 +74,8 @@ impl Foreground {
                     break;
                 }
                 assert!(
-                    count <= 65536 && bytes.last() == Some(&b'\n'),
+                    count <= fube_cluster::MAX_MANAGEMENT_RESPONSE_BYTES
+                        && bytes.last() == Some(&b'\n'),
                     "unbounded CLI output"
                 );
                 let message = serde_json::from_slice(&bytes).unwrap();
@@ -139,7 +140,7 @@ impl Drop for Foreground {
 }
 fn metadata(path: PathBuf) -> Value {
     let bytes = fs::read(path).unwrap();
-    assert!(bytes.len() <= 65536);
+    assert!(bytes.len() <= fube_cluster::MAX_MANAGEMENT_RESPONSE_BYTES);
     serde_json::from_slice(&bytes).unwrap()
 }
 fn contact(endpoint: &str) -> Value {
@@ -151,7 +152,7 @@ fn contact(endpoint: &str) -> Value {
     socket.write_all(b"identity\n").unwrap();
     let mut bytes = vec![];
     socket.take(4097).read_to_end(&mut bytes).unwrap();
-    assert!(bytes.len() <= 4096 && bytes.last() == Some(&b'\n'));
+    assert!(bytes.len() <= fube_cluster::MAX_COMMAND_BYTES && bytes.last() == Some(&b'\n'));
     serde_json::from_slice(&bytes).unwrap()
 }
 #[test]

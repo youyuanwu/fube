@@ -6672,9 +6672,17 @@ fn status_completion(actions: &[Effect]) -> ConfigurationCompletion {
 async fn declared_cold_data_loss_requires_exact_membership_and_successful_rap_completion() {
     use fube_core::protocol::STATE_CHANGED_ON_DATA_LOSS;
 
-    for changed in [false, true] {
+    for (target, minimum, changed) in [
+        (2, 1, false),
+        (2, 2, true),
+        (3, 2, false),
+        (3, 2, true),
+        (4, 4, true),
+        (5, 3, false),
+        (64, 32, true),
+    ] {
         let (store, executor, _) = setup(WAIT).await;
-        active_configured_survivor(&executor, 3, 2).await;
+        active_configured_survivor(&executor, target, minimum).await;
         let original = state(&executor);
         let mut intent = failover_configuration(&original, &admission().local_node);
         intent.unit.current.data_loss += 1;
@@ -6691,8 +6699,8 @@ async fn declared_cold_data_loss_requires_exact_membership_and_successful_rap_co
                 0 => bad.service.persisted = true,
                 1 => bad.unit.current.configuration += 1,
                 2 => bad.replicas.0[0].instance += 1,
-                3 => bad.replicas.0[2].up = true,
-                _ => bad.unit.minimum = 1,
+                3 => bad.replicas.0[0].up = true,
+                _ => bad.unit.minimum = 0,
             }
             assert!(executor
                 .submit(reconfigure(bad))

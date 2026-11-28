@@ -177,7 +177,7 @@ impl Cluster {
         .await
     }
 
-    /// Explicitly accept potential data loss for the bounded two-Node 3/2 failure.
+    /// Explicitly accept potential data loss with one surviving volatile Secondary.
     pub async fn recover_partition_data_loss(
         &mut self,
         op: &str,

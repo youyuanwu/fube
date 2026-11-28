@@ -132,8 +132,10 @@ adoption, arbitrary interrupted-transition recovery or recovery after all
 volatile copies are lost.
 
 The separate [explicit cold quorum-loss recovery](../../crates/tools/fube-cluster/README.md#explicit-cold-quorum-loss-recovery)
-control handles only original volatile 3/2 Primary-plus-Secondary Node loss with
-one original Secondary survivor. Partition-scoped potential-data-loss acceptance
+control handles configured volatile N/M membership with one surviving Secondary
+and physically fenced loss of every other current member, including the Primary.
+It derives loss count and owners from the latest completed configuration, including
+partially restored membership. Partition-scoped potential-data-loss acceptance
 advances the epoch through ordinary DoReconfiguration, real GetLSN and RAP
 `OnDataLoss`. Changed-state completion uses native
 `RAProxyStateChangedOnDataLoss` (`0x80071d28`) as an internal RA/RAP result only
@@ -141,13 +143,16 @@ in that declared-data-loss Catchup stage; it is not an FM approval or a
 pre-declaration DatalossReport.
 
 Successful callback/reconciliation is distinct from restored write quorum.
-The service minimum still denies writes with only the survivor. Explicit Node
+Minimums above one still deny writes with only the survivor. Explicit Node
 restarts create empty fresh owners, and separately authorized rebuilds copy and
 admit each replacement. Process coverage exercises changed/unchanged provider
-state, both possible survivors and both FM ownership models, including the
-retained first replacement's participation in the second admission. Full loss,
-persisted adoption, FM restart and native-handler interoperability remain outside
-this bounded evidence.
+state, both 3/2 survivors and both FM ownership models, plus 2/1, 2/2, 4/1, 4/2,
+4/4 and repeated 5/3 cycles. Copied members can enter configuration below
+minimum without granting writes; current-epoch fresh-build validation and bounded
+previous-configuration history permit sequential target restoration. Replayed
+old operations do not reauthorize data loss, and new cycles require current
+failure lineages. Full loss, multiple survivors, persisted adoption, FM restart
+and native-handler interoperability remain outside this evidence.
 
 ## Immutable configured initial membership
 

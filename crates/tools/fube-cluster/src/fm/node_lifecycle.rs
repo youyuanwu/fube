@@ -18,27 +18,34 @@ impl Ledger {
         losses: &[crate::ReplicaRef],
     ) -> Result<DoReconfiguration> {
         self.validate_partition(partition)?;
-        if losses.len() != 2
-            || losses[0].node == losses[1].node
-            || self.generation_pending()
-            || self.repair.is_some()
+        if self.generation_pending()
+            || self.repair.as_ref().is_some_and(|repair| {
+                repair
+                    .configuration
+                    .as_ref()
+                    .is_none_or(|configuration| configuration.reply.is_none())
+            })
             || self.swap.as_ref().is_some_and(|swap| swap.reply.is_none())
-            || self.operations.iter().any(|operation| matches!(
-                &operation.command.action,
-                crate::CommandAction::RecoverPartitionDataLoss { partition: old, .. } if old == partition
-            ))
         {
-            return Err("cold recovery requires two distinct losses, stable membership and no earlier data-loss recovery".into());
+            return Err("cold recovery requires stable completed membership and no pending recovery or inventory work".into());
         }
         let active = self
             .latest_completed_configuration()
             .cloned()
-            .ok_or("cold recovery requires completed original membership")?;
+            .ok_or("cold recovery requires completed membership")?;
         let previous = active.reply.as_ref().unwrap();
-        if previous.unit.target != 3
-            || previous.unit.minimum != 2
+        if !fube_ra::entity::valid_stateful_sizes(&active.body.configuration.service)
+            || previous.unit.target < 2
+            || previous.unit.target != active.body.configuration.service.target
+            || previous.unit.minimum != active.body.configuration.service.minimum
             || active.body.configuration.service.persisted
-            || previous.replicas.0.len() != 3
+            || previous.replicas.0.len() < 2
+            || previous.replicas.0.len() > previous.unit.target as usize
+            || losses.len() + 1 != previous.replicas.0.len()
+            || losses
+                .iter()
+                .enumerate()
+                .any(|(index, loss)| losses[..index].iter().any(|old| old.node == loss.node))
             || previous.replicas.0.iter().any(|replica| {
                 !replica.up
                     || replica.state != NativeReplicaState::Ready
@@ -46,7 +53,7 @@ impl Ledger {
             })
         {
             return Err(
-                "cold data-loss recovery only supports original volatile 3/2 membership".into(),
+                "cold data-loss recovery requires a volatile configured membership and every failed member except one survivor".into(),
             );
         }
         let mut failed = Vec::new();
@@ -65,23 +72,21 @@ impl Ledger {
                         && replica.instance == loss.incarnation
                 })
             {
-                return Err("cold recovery loss does not own the original fenced member".into());
+                return Err("cold recovery loss does not own the current fenced member".into());
             }
             failed.push(receipt.node.clone());
         }
         if !previous.replicas.0.iter().any(|replica| {
             failed.contains(&replica.node) && replica.current_role == NativeReplicaRole::Primary
         }) {
-            return Err(
-                "cold recovery requires loss of the original Primary and one Secondary".into(),
-            );
+            return Err("cold recovery requires loss of the current Primary".into());
         }
         let survivor = previous
             .replicas
             .0
             .iter()
             .find(|replica| !failed.contains(&replica.node))
-            .ok_or("cold recovery requires one original survivor")?;
+            .ok_or("cold recovery requires one surviving member")?;
         let placement = self
             .placements
             .iter()
@@ -93,9 +98,7 @@ impl Ledger {
             || placement.observed != Observed::Running
             || placement.bootstrap != Bootstrap::Admitted
         {
-            return Err(
-                "cold recovery requires a live admitted original Secondary survivor".into(),
-            );
+            return Err("cold recovery requires a live admitted Secondary survivor".into());
         }
         let mut body = active.body.clone();
         body.configuration.unit = previous.unit.clone();

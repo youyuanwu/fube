@@ -259,7 +259,7 @@ fn cold_data_loss_recovery_rejects_unproved_or_unsupported_losses_without_starti
         (3, 2, [0, 2], true, false, false),
         (3, 2, [0, 2], false, true, false),
         (3, 2, [1, 2], false, false, false),
-        (3, 3, [0, 2], false, false, false),
+        (3, 2, [0, 0], false, false, false),
         (4, 2, [0, 2], false, false, false),
         (3, 2, [0, 2], false, false, true),
     ] {
@@ -297,6 +297,68 @@ fn cold_data_loss_recovery_rejects_unproved_or_unsupported_losses_without_starti
         assert!(ledger.swap.is_none());
         assert!(ledger.repair.is_none());
         assert_eq!(ledger.operations.len(), retained);
+    }
+}
+
+#[test]
+fn cold_recovery_derives_loss_count_and_sizes_from_current_membership() {
+    for (target, minimum, members) in [(2, 1, 2), (3, 3, 3), (4, 2, 4), (5, 3, 3), (64, 32, 64)] {
+        let mut ledger = configured_ledger(target, minimum);
+        ledger
+            .configuration
+            .as_mut()
+            .unwrap()
+            .reply
+            .as_mut()
+            .unwrap()
+            .replicas
+            .0
+            .truncate(members);
+        let partition = ledger.placements[0].launch.partition.clone();
+        let failed: Vec<_> = (0..members).filter(|index| *index != 1).collect();
+        let losses: Vec<_> = failed
+            .iter()
+            .map(|index| replica_ref(&ledger, *index))
+            .collect();
+        for index in failed {
+            let evidence = proof(&ledger, index);
+            ledger.record_node_down(index, evidence).unwrap();
+        }
+        let Accepted::Reconfigure(request) = ledger
+            .accept(Command::new(
+                "recover",
+                CommandAction::RecoverPartitionDataLoss {
+                    partition: partition.clone(),
+                    losses: losses.clone(),
+                },
+            ))
+            .unwrap()
+        else {
+            panic!("explicit cold reconfiguration required");
+        };
+        assert_eq!(request.configuration.replicas.0.len(), members);
+        assert_eq!(request.configuration.unit.target, target);
+        assert_eq!(request.configuration.unit.minimum, minimum);
+        assert_eq!(
+            request
+                .configuration
+                .replicas
+                .0
+                .iter()
+                .filter(|replica| replica.current_role == NativeReplicaRole::Primary)
+                .count(),
+            1
+        );
+        assert!(ledger
+            .accept(Command::new(
+                "duplicate-epoch",
+                CommandAction::RecoverPartitionDataLoss { partition, losses }
+            ))
+            .is_err());
+        ledger.configuration_reply(1, completed(&request)).unwrap();
+        ledger.refresh_scenario_operations();
+        assert_eq!(ledger.result("recover")["phase"], "data_loss_resolved");
+        assert!(ledger.repair.is_none());
     }
 }
 

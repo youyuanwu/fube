@@ -3,6 +3,8 @@ use fube_ra::protocol::{Epoch, Replica};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+pub const MAX_COMMAND_BYTES: usize = 64 * 1024;
+
 /// Compatibility DTO for the public JSON controls. Convert before dispatch.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -132,8 +134,17 @@ impl TryFrom<Command> for CommandRequest {
             return Err("invalid exact replica predecessor".into());
         }
         if action == "recover-partition-data-loss" {
-            if node.is_some() || predecessor.is_some() || operation.is_some() || losses.len() != 2 {
-                return Err("data-loss recovery requires a partition and exactly two failed replica lineages".into());
+            if node.is_some()
+                || predecessor.is_some()
+                || operation.is_some()
+                || losses.is_empty()
+                || losses.len() >= fube_ra::entity::MAX_CONFIGURATION_REPLICAS
+                || losses
+                    .iter()
+                    .enumerate()
+                    .any(|(index, loss)| losses[..index].iter().any(|old| old.node == loss.node))
+            {
+                return Err("data-loss recovery requires a partition and distinct failed replica lineages within the configured replica bound".into());
             }
             return Ok(Self {
                 op,
@@ -541,7 +552,7 @@ mod tests {
         for (key, value) in [
             ("partition", Value::Null),
             ("losses", json!([])),
-            ("losses", json!([losses[0]])),
+            ("losses", json!([losses[0], losses[0]])),
             ("node", json!(1)),
             ("predecessor", json!(losses[0])),
             ("operation", json!("rebuild")),
@@ -555,6 +566,16 @@ mod tests {
         assert!(serde_json::from_value::<CommandRequest>(invalid).is_err());
         let mixed = json!({"op":"status","action":"status","losses":losses});
         assert!(serde_json::from_value::<CommandRequest>(mixed).is_err());
+        for count in [1, 3, 63] {
+            let mut generalized = expected.clone();
+            generalized["losses"] = json!((1..=count)
+                .map(|node| ReplicaRef {
+                    node,
+                    ..losses[0].clone()
+                })
+                .collect::<Vec<_>>());
+            assert!(serde_json::from_value::<CommandRequest>(generalized).is_ok());
+        }
     }
 
     #[test]

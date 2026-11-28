@@ -18,6 +18,9 @@ use tokio::{
     time::Instant,
 };
 
+/// Bounded status-bearing responses, independent of native messages and requests.
+pub const MAX_MANAGEMENT_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
 /// Private same-host deployment manifest, not an SF reliability message.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -278,7 +281,7 @@ pub async fn run(path: &Path) -> Result<()> {
                 result,
                 status,
             };
-            let bytes = frame(&response, LIMIT)?;
+            let bytes = frame(&response, MAX_MANAGEMENT_RESPONSE_BYTES)?;
             let stdout = std::io::stdout();
             let mut writer = stdout.lock();
             writer
@@ -329,7 +332,7 @@ impl Client {
         self.input = Some(tokio::process::ChildStdin::from_std(input).map_err(err)?);
         self.output = Some(Lines::new(
             BufReader::new(tokio::process::ChildStdout::from_std(output).map_err(err)?),
-            LIMIT,
+            MAX_MANAGEMENT_RESPONSE_BYTES,
         ));
         self.request(Operation::Status).await?;
         Ok(())
@@ -568,6 +571,30 @@ mod tests {
             .expect("Missing policy must be rejected")
             .to_string()
             .contains("missing field"));
+    }
+
+    #[tokio::test]
+    async fn large_status_responses_keep_original_identity_and_a_separate_bounded_budget() {
+        let response = Response {
+            id: 7,
+            result: Ok(json!({"details":"x".repeat(LIMIT)})),
+            status: Some(status_fixture()),
+        };
+        assert!(frame(&response, LIMIT).is_err());
+        let bytes = frame(&response, MAX_MANAGEMENT_RESPONSE_BYTES).unwrap();
+        let mut lines = Lines::new(
+            BufReader::new(bytes.as_slice()),
+            MAX_MANAGEMENT_RESPONSE_BYTES,
+        );
+        let decoded = decode_response(&lines.next().await.unwrap().unwrap(), 7).unwrap();
+        assert_eq!(decoded.0.unwrap(), response.result.unwrap());
+        assert!(decode_response(&bytes, 8).is_err());
+        let oversized = vec![b'x'; MAX_MANAGEMENT_RESPONSE_BYTES + 1];
+        let mut lines = Lines::new(
+            BufReader::new(oversized.as_slice()),
+            MAX_MANAGEMENT_RESPONSE_BYTES,
+        );
+        assert!(lines.next().await.unwrap_err().contains("8388608 bytes"));
     }
 
     #[tokio::test]
