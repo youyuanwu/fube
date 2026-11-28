@@ -295,12 +295,16 @@ async fn cold_recovery_case(
     separate_fm: bool,
     cycles: &[(usize, bool)],
 ) {
-    let assert_prefix = |provider: &serde_json::Value, last: i64| {
-        assert_eq!(provider["last"], last);
-        assert_eq!(provider["history_count"], last);
-        assert_eq!(provider["values"]["value"], format!("write-{last}"));
-        let results = provider["results"].as_object().unwrap();
-        assert_eq!(results.len(), last as usize);
+    use crate::{OperationOutcome, OperationPhase, OperationState, ReplicaRecovery};
+    use fube_data::provider::fixture::{DataLossPolicy, DATA_LOSS_POLICY_FILE};
+    use fube_ra::protocol::NativeReplicaRole;
+
+    let assert_prefix = |provider: &fube_data::ProviderSnapshot, last: i64| {
+        assert_eq!(provider.last, last);
+        assert_eq!(provider.history_count, usize::try_from(last).unwrap());
+        assert_eq!(provider.values.get("value"), Some(&format!("write-{last}")));
+        let results = &provider.results;
+        assert_eq!(results.len(), usize::try_from(last).unwrap());
         for sequence in 1..=last {
             let identity = if sequence == 1 {
                 "primary-write".into()
@@ -324,18 +328,20 @@ async fn cold_recovery_case(
         cluster.start().await.unwrap();
     }
     let result = peer_idle_catch(async {
-        let partition = cluster.status()["nodes"][0]["partition"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        cluster.create_partition("create", &partition, 1).await?;
+        let partition = cluster.manager.children[0].launch.partition.clone();
         cluster
-            .wait_operation("create", Duration::from_secs(30))
+            .execute_request(crate::CommandRequest {
+                op: "create".into(),
+                action: CommandAction::CreatePartition {
+                    partition: partition.clone(),
+                    node: 1,
+                },
+            })
             .await?;
-        let endpoint = cluster.status()["nodes"][0]["endpoint"]
-            .as_str()
-            .unwrap()
-            .to_string();
+        cluster
+            .wait_operation_typed("create", Duration::from_secs(30))
+            .await?;
+        let endpoint = cluster.status_typed().nodes[0].endpoint.clone().unwrap();
         until(&mut cluster, |_| {
             data_contact(&endpoint, b"read\n").starts_with("OK ")
         })
@@ -347,30 +353,47 @@ async fn cold_recovery_case(
             );
         }
         until(&mut cluster, |c| {
+            let status = c.status_typed();
             (1..target as usize).all(|node| {
-                c.status()["nodes"][node]["retained_work"]["app_observation"]["idle_data"]
-                    ["provider"]["last"]
-                    == 20
+                observed_provider(&status, node).is_some_and(|provider| provider.last == 20)
             })
         })
         .await;
         let mut last = 20;
-        let mut recovered_operations: Vec<(String, Vec<crate::ReplicaRef>, serde_json::Value)> =
+        let mut recovered_operations: Vec<(String, Vec<crate::ReplicaRef>, OperationOutcome)> =
             Vec::new();
         for (cycle, (survivor, changed)) in cycles.iter().copied().enumerate() {
             let failed_nodes: Vec<u8> = (1..=target as u8)
                 .filter(|node| usize::from(node - 1) != survivor)
                 .collect();
-            let original = cluster.status();
-            let epoch = original["configuration"]["reply"]["unit"]["current"]["data_loss"].clone();
-            assert!(original["configuration"]["reply"]["replicas"]
-                .as_array()
+            let original = cluster.status_typed();
+            let epoch = original
+                .configuration
+                .request
+                .as_ref()
                 .unwrap()
-                .iter()
-                .any(|replica| {
-                    replica["node"]["instance"] == original["nodes"][survivor]["node_instance"]
-                        && replica["current_role"] == 3
-                }));
+                .configuration
+                .unit
+                .current;
+            let original_replica = original.nodes[survivor]
+                .retained_work
+                .as_ref()
+                .unwrap()
+                .local_replica
+                .as_ref()
+                .unwrap();
+            assert_eq!(
+                original_replica.replica.current_role,
+                NativeReplicaRole::Secondary
+            );
+            let original_app_pid = cluster.manager.children[survivor]
+                .metadata
+                .as_ref()
+                .unwrap()
+                .profile
+                .as_ref()
+                .unwrap()
+                .app_pid;
             if changed {
                 let work = cluster.manager.children[survivor]
                     .metadata
@@ -381,69 +404,77 @@ async fn cold_recovery_case(
                     .unwrap()
                     .runtime_root
                     .join("deployment/HostingLocalStatefulApp_App1/work");
-                fs::write(work.join("local-data-loss.boundary"), b"5").map_err(err)?;
+                let policy = DataLossPolicy::new(5).map_err(err)?;
+                fs::write(
+                    work.join(DATA_LOSS_POLICY_FILE),
+                    serde_json::to_vec(&policy).map_err(err)?,
+                )
+                .map_err(err)?;
             }
-            assert_eq!(
-                cluster.status()["nodes"][survivor]["retained_work"]["app_observation"]
-                    ["idle_data"]["provider"]["last"],
-                last
-            );
-            let previous_callback = original["nodes"][survivor]["retained_work"]["app_observation"]
-                ["data_loss"]
-                .clone();
-            let previous_calls = original["nodes"][survivor]["retained_work"]["app_observation"]
-                ["idle_data"]["provider"]["data_loss_calls"]
-                .as_i64()
-                .unwrap();
+            assert_eq!(observed_provider(&original, survivor).unwrap().last, last);
+            let previous_callback = observed_app(&original, survivor).unwrap().data_loss.clone();
+            let previous_calls = observed_provider(&original, survivor)
+                .unwrap()
+                .data_loss_calls;
             let mut losses = Vec::new();
             for &node in &failed_nodes {
-                cluster
-                    .kill_node(&format!("{cycle}-kill-{node}"), node)
-                    .await?;
-                cluster
-                    .execute(Command::new(
-                        format!("{cycle}-down-{node}"),
-                        CommandAction::NodeDown { node },
-                    ))
-                    .await?;
-                let reference = cluster.status()["node_failures"]
-                    .as_array()
+                let predecessor = &original.nodes[usize::from(node - 1)];
+                let replica = &predecessor
+                    .retained_work
+                    .as_ref()
                     .unwrap()
-                    .iter()
-                    .find(|failure| {
-                        failure["node"] == node
-                            && failure["instance"]
-                                == original["nodes"][usize::from(node - 1)]["node_instance"]
+                    .local_replica
+                    .as_ref()
+                    .unwrap()
+                    .replica;
+                losses.push(crate::ReplicaRef {
+                    node,
+                    node_instance: predecessor.node_instance,
+                    replica: replica.id,
+                    incarnation: replica.instance,
+                });
+                cluster
+                    .execute_request(crate::CommandRequest {
+                        op: format!("{cycle}-kill-{node}"),
+                        action: CommandAction::KillNode { node },
                     })
-                    .unwrap()["predecessor"]
-                    .clone();
-                losses.push(serde_json::from_value::<crate::ReplicaRef>(reference).map_err(err)?);
+                    .await?;
+                cluster
+                    .execute_request(crate::CommandRequest {
+                        op: format!("{cycle}-down-{node}"),
+                        action: CommandAction::NodeDown { node },
+                    })
+                    .await?;
             }
             assert!(cluster
-                .reconfigure_partition(
-                    &format!("{cycle}-unsafe-reconfigure"),
-                    &partition,
-                    losses[0].clone()
-                )
+                .execute_request(crate::CommandRequest {
+                    op: format!("{cycle}-unsafe-reconfigure"),
+                    action: CommandAction::ReconfigurePartition {
+                        partition: partition.clone(),
+                        predecessor: losses[0].clone(),
+                        operation: None,
+                    },
+                })
                 .await
                 .is_err());
             assert!(cluster
-                .execute(Command::new(
-                    format!("{cycle}-premature-restart"),
-                    CommandAction::RestartNode {
+                .execute_request(crate::CommandRequest {
+                    op: format!("{cycle}-premature-restart"),
+                    action: CommandAction::RestartNode {
                         node: failed_nodes[0]
-                    }
-                ))
+                    },
+                })
                 .await
                 .is_err());
-            assert!(cluster.status()["nodes"]
-                .as_array()
-                .unwrap()
+            assert!(cluster
+                .status_typed()
+                .nodes
                 .iter()
-                .all(|node| node["endpoint"].is_null()));
+                .all(|node| node.endpoint.is_none()));
             assert_eq!(
-                cluster.status()["nodes"][survivor]["retained_work"]["app_observation"]
-                    ["data_loss"],
+                observed_app(&cluster.status_typed(), survivor)
+                    .unwrap()
+                    .data_loss,
                 previous_callback
             );
             let mut stale = losses.clone();
@@ -481,35 +512,41 @@ async fn cold_recovery_case(
                 .recover_partition_data_loss(&recovery, &partition, losses.clone())
                 .await?;
             let recovered = cluster
-                .wait_operation(&recovery, Duration::from_secs(30))
+                .wait_operation_typed(&recovery, Duration::from_secs(30))
                 .await?;
-            assert_eq!(recovered["phase"], "data_loss_resolved");
-            assert_eq!(recovered["replica_recovery"], "not_requested");
-            let recovery_epoch = recovered["epoch"].clone();
+            assert_eq!(recovered.state, OperationState::Complete);
+            assert_eq!(recovered.phase, Some(OperationPhase::DataLossResolved));
             assert_eq!(
-                recovery_epoch["data_loss"].as_i64(),
-                epoch.as_i64().map(|n| n + 1)
+                recovered.replica_recovery,
+                Some(ReplicaRecovery::NotRequested)
+            );
+            assert_eq!(recovered.potential_data_loss_accepted, Some(true));
+            assert_eq!(
+                recovered.epoch.flatten().unwrap().data_loss,
+                epoch.data_loss + 1
             );
             until(&mut cluster, |c| {
-                c.status()["nodes"][survivor]["retained_work"]["app_observation"]["data_loss"]
-                    ["provider"]["data_loss_calls"]
-                    == previous_calls + 1
+                observed_app(&c.status_typed(), survivor)
+                    .and_then(|app| app.data_loss.as_ref())
+                    .is_some_and(|observation| {
+                        observation.provider.data_loss_calls == previous_calls + 1
+                    })
             })
             .await;
-            let state = cluster.status();
-            let source = state["nodes"][survivor]["endpoint"]
-                .as_str()
+            let state = cluster.status_typed();
+            let source = state.nodes[survivor].endpoint.clone().unwrap();
+            let callback = observed_app(&state, survivor)
                 .unwrap()
-                .to_string();
-            let callback =
-                &state["nodes"][survivor]["retained_work"]["app_observation"]["data_loss"];
+                .data_loss
+                .as_ref()
+                .unwrap();
             let retained = if changed { 5 } else { last };
-            assert_eq!(callback["changed"], changed);
-            assert_prefix(&callback["provider"], retained);
-            assert_eq!(callback["provider"]["data_loss_calls"], previous_calls + 1);
+            assert_eq!(callback.changed, changed);
+            assert_prefix(&callback.provider, retained);
+            assert_eq!(callback.provider.data_loss_calls, previous_calls + 1);
             assert_eq!(
-                callback["provider"]["data_loss_changed_calls"],
-                i64::from(changed)
+                callback.provider.data_loss_changed_calls,
+                usize::from(changed)
             );
             assert!(data_contact(&source, b"read\n").contains(&format!("committed={retained} ")));
             last = retained;
@@ -523,36 +560,52 @@ async fn cold_recovery_case(
                         .contains("ERR NotPrimary")
                 );
             }
-            assert_eq!(cluster.status()["repair"]["state"], "absent");
+            assert_eq!(
+                cluster.status_typed().repair.state,
+                crate::status::RepairState::Absent
+            );
             for &node in &failed_nodes {
                 cluster
-                    .execute(Command::new(
-                        format!("{cycle}-restart-{node}"),
-                        CommandAction::RestartNode { node },
-                    ))
+                    .execute_request(crate::CommandRequest {
+                        op: format!("{cycle}-restart-{node}"),
+                        action: CommandAction::RestartNode { node },
+                    })
                     .await?;
                 assert_ne!(
-                    cluster.status()["nodes"][usize::from(node - 1)]["node_instance"],
-                    original["nodes"][usize::from(node - 1)]["node_instance"]
+                    cluster.status_typed().nodes[usize::from(node - 1)].node_instance,
+                    original.nodes[usize::from(node - 1)].node_instance
                 );
                 assert_eq!(
-                    cluster.status()["nodes"][usize::from(node - 1)]["observed"],
-                    "absent"
+                    cluster.status_typed().nodes[usize::from(node - 1)].observed,
+                    Observed::Absent
                 );
             }
             for _ in 0..10 {
                 cluster.drive().await;
             }
-            assert_eq!(cluster.status()["repair"]["state"], "absent");
+            assert_eq!(
+                cluster.status_typed().repair.state,
+                crate::status::RepairState::Absent
+            );
             for (index, predecessor) in losses.iter().enumerate() {
                 let node = failed_nodes[index];
                 let op = format!("{cycle}-rebuild-{node}");
                 cluster
-                    .rebuild_replica(&op, &partition, predecessor.clone(), node)
+                    .execute_request(crate::CommandRequest {
+                        op: op.clone(),
+                        action: CommandAction::RebuildReplica {
+                            partition: partition.clone(),
+                            predecessor: predecessor.clone(),
+                            node,
+                        },
+                    })
                     .await?;
-                cluster.wait_operation(&op, Duration::from_secs(30)).await?;
+                let rebuilt = cluster
+                    .wait_operation_typed(&op, Duration::from_secs(30))
+                    .await?;
+                assert_eq!(rebuilt.phase, Some(OperationPhase::Ready));
                 assert_eq!(
-                    cluster.status()["configuration"]["reply"]["replicas"]
+                    cluster.status_typed().configuration.details["reply"]["replicas"]
                         .as_array()
                         .unwrap()
                         .len(),
@@ -575,35 +628,59 @@ async fn cold_recovery_case(
             assert!(data_contact(&source, format!("write {last}\n").as_bytes())
                 .contains(&format!("committed={last} ")));
             until(&mut cluster, |c| {
+                let status = c.status_typed();
                 (0..target as usize)
                     .filter(|node| *node != survivor)
                     .all(|node| {
-                        c.status()["nodes"][node]["retained_work"]["app_observation"]["idle_data"]
-                            ["provider"]["last"]
-                            == last
+                        observed_provider(&status, node)
+                            .is_some_and(|provider| provider.last == last)
                     })
             })
             .await;
-            let current = cluster.status();
+            let current = cluster.status_typed();
             for node in (0..target as usize).filter(|node| *node != survivor) {
-                assert_prefix(
-                    &current["nodes"][node]["retained_work"]["app_observation"]["idle_data"]
-                        ["provider"],
-                    last,
-                );
+                assert_prefix(observed_provider(&current, node).unwrap(), last);
             }
-            assert_eq!(current["fm"], original["fm"]);
-            for field in ["node_pid", "app_pid", "node_instance"] {
-                assert_eq!(
-                    current["nodes"][survivor][field],
-                    original["nodes"][survivor][field]
-                );
-            }
-            assert_eq!(current["replica_set"], original["replica_set"]);
+            assert_eq!(current.details.get("fm"), original.details.get("fm"));
             assert_eq!(
-                current["nodes"][survivor]["retained_work"]["app_observation"]["opens"],
-                1
+                current.nodes[survivor]
+                    .retained_work
+                    .as_ref()
+                    .unwrap()
+                    .node_pid,
+                original.nodes[survivor]
+                    .retained_work
+                    .as_ref()
+                    .unwrap()
+                    .node_pid,
             );
+            assert_eq!(
+                cluster.manager.children[survivor]
+                    .metadata
+                    .as_ref()
+                    .unwrap()
+                    .profile
+                    .as_ref()
+                    .unwrap()
+                    .app_pid,
+                original_app_pid,
+            );
+            assert_eq!(
+                current.nodes[survivor].node_instance,
+                original.nodes[survivor].node_instance
+            );
+            let current_unit = &current
+                .configuration
+                .request
+                .as_ref()
+                .unwrap()
+                .configuration
+                .unit;
+            assert_eq!(
+                (current_unit.target, current_unit.minimum),
+                (target, minimum)
+            );
+            assert_eq!(observed_app(&current, survivor).unwrap().opens, 1);
             assert_eq!(
                 cluster
                     .recover_partition_data_loss(&recovery, &partition, losses.clone())
@@ -619,11 +696,38 @@ async fn cold_recovery_case(
                 .await
                 .is_err());
             assert_eq!(
-                cluster.status()["nodes"][survivor]["retained_work"]["app_observation"]
-                    ["data_loss"]["provider"]["data_loss_calls"],
+                observed_app(&cluster.status_typed(), survivor)
+                    .unwrap()
+                    .data_loss
+                    .as_ref()
+                    .unwrap()
+                    .provider
+                    .data_loss_calls,
                 previous_calls + 1
             );
             recovered_operations.push((recovery, losses, recovered));
+        }
+
+        fn observed_app(
+            status: &crate::status::ClusterStatus,
+            node: usize,
+        ) -> Option<&crate::status::ApplicationObservation> {
+            status
+                .nodes
+                .get(node)?
+                .retained_work
+                .as_ref()
+                .map(|work| &work.app_observation)
+        }
+
+        fn observed_provider(
+            status: &crate::status::ClusterStatus,
+            node: usize,
+        ) -> Option<&fube_data::ProviderSnapshot> {
+            observed_app(status, node)?
+                .idle_data
+                .as_ref()
+                .map(|data| &data.provider)
         }
         Ok::<(), String>(())
     })

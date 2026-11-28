@@ -154,6 +154,13 @@ old operations do not reauthorize data loss, and new cycles require current
 failure lineages. Full loss, multiple survivors, persisted adoption, FM restart
 and native-handler interoperability remain outside this evidence.
 
+Rust recovery outcomes and fixture reports are typed: `OperationOutcome`
+retains acceptance and epoch facts, while qualification-only `DataLossPolicy`
+and `DataLossObservation` share strict JSON contracts between the driver and
+application. The callback consumes `local-data-loss.json`; the old scalar
+policy format is not accepted. These are local test/control contracts, not new
+native FM/RA/RAP message schemas.
+
 ## Immutable configured initial membership
 
 The configured volatile profile is selected with

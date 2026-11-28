@@ -3085,7 +3085,7 @@ impl Ledger {
                         .map(|request| request.configuration.unit.current),
                 );
                 outcome.replica_recovery = Some(crate::ReplicaRecovery::NotRequested);
-                outcome = outcome.detail("potential_data_loss_accepted", true);
+                outcome.potential_data_loss_accepted = Some(true);
             }
             if let CommandAction::ReconfigurePartition { operation, .. } = &command.action {
                 outcome.epoch = Some(

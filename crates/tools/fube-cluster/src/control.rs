@@ -5,7 +5,7 @@ use serde_json::{Map, Value};
 
 pub const MAX_COMMAND_BYTES: usize = 64 * 1024;
 
-/// Compatibility DTO for the public JSON controls. Convert before dispatch.
+/// Public JSON control schema. Convert before dispatch.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Command {
@@ -353,7 +353,7 @@ pub(crate) fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 }
 
 /// Retained semantic outcome. Extra fields are receipts/diagnostics, not dispatch state.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OperationOutcome {
     pub op: String,
     pub state: OperationState,
@@ -407,6 +407,12 @@ pub struct OperationOutcome {
     pub replica_recovery: Option<ReplicaRecovery>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replica_reconfiguration: Option<crate::status::ReplicaReconfiguration>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub potential_data_loss_accepted: Option<bool>,
     #[serde(flatten)]
     pub(crate) details: Map<String, Value>,
 }
@@ -427,6 +433,7 @@ impl OperationOutcome {
             error: None,
             replica_recovery: None,
             replica_reconfiguration: None,
+            potential_data_loss_accepted: None,
             details: Map::new(),
         }
     }
@@ -459,6 +466,9 @@ impl OperationOutcome {
         self.node_instance = self.node_instance.or(previous.node_instance);
         self.partition = self.partition.take().or_else(|| previous.partition.clone());
         self.epoch = self.epoch.or(previous.epoch);
+        self.potential_data_loss_accepted = self
+            .potential_data_loss_accepted
+            .or(previous.potential_data_loss_accepted);
     }
 
     pub fn json(&self) -> Value {
@@ -582,7 +592,8 @@ mod tests {
     fn typed_outcomes_preserve_nulls_and_exact_owner_on_completion() {
         let expected = json!({
             "op":"rebuild","state":"pending","replica":7,"incarnation":9,
-            "node_instance":42,"partition":"partition","epoch":null,"error":null
+            "node_instance":42,"partition":"partition","epoch":null,"error":null,
+            "potential_data_loss_accepted":true
         });
         let previous: OperationOutcome = serde_json::from_value(expected.clone()).unwrap();
         assert_eq!(previous.json(), expected);
@@ -592,6 +603,7 @@ mod tests {
         assert_eq!(complete.incarnation, Some(9));
         assert_eq!(complete.node_instance, Some(42));
         assert_eq!(complete.epoch, Some(None));
+        assert_eq!(complete.potential_data_loss_accepted, Some(true));
         assert!(!complete.json().as_object().unwrap().contains_key("error"));
         let replica = Replica {
             id: 7,
@@ -608,6 +620,8 @@ mod tests {
             ("phase", json!("typo")),
             ("node_instance", json!("42")),
             ("node_instance", Value::Null),
+            ("potential_data_loss_accepted", json!("true")),
+            ("potential_data_loss_accepted", Value::Null),
         ] {
             let mut invalid = expected.clone();
             invalid[key] = value;

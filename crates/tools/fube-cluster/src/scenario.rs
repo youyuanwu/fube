@@ -183,14 +183,14 @@ impl Cluster {
         op: &str,
         partition: &str,
         losses: Vec<ReplicaRef>,
-    ) -> Result<Value> {
-        self.execute_fm_command(Command::new(
-            op,
-            CommandAction::RecoverPartitionDataLoss {
+    ) -> Result<crate::OperationOutcome> {
+        self.execute_request(crate::CommandRequest {
+            op: op.into(),
+            action: CommandAction::RecoverPartitionDataLoss {
                 partition: partition.into(),
                 losses,
             },
-        ))
+        })
         .await
     }
 

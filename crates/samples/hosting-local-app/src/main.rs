@@ -1,5 +1,6 @@
 //! Explicitly minimal native-free local Hosting package fixtures.
 use clap::Parser;
+use fube_data::provider::fixture::{DataLossObservation, DataLossPolicy, DATA_LOSS_POLICY_FILE};
 use fube_data::{
     extensions::ReplicationEndpointOptions, IOperation, IOperationDataStream, IStateProvider,
     MemoryProvider, Mutation, OperationData,
@@ -610,25 +611,33 @@ impl IStateProvider for ObservedProvider {
     }
     fn on_data_loss(&self, cancel: Cancellation) -> ApiFuture<'_, bool> {
         Box::pin(async move {
-            let policy = self.resource.with_file_name("local-data-loss.boundary");
-            match std::fs::read_to_string(&policy) {
-                Ok(boundary) => {
-                    let boundary = boundary
-                        .trim()
-                        .parse::<i64>()
-                        .map_err(|_| Error::InvalidInput("qualification data-loss boundary"))?;
-                    self.memory.request_data_loss(boundary)?;
+            let policy = self.resource.with_file_name(DATA_LOSS_POLICY_FILE);
+            match std::fs::read(&policy) {
+                Ok(bytes) => {
+                    let request: DataLossPolicy =
+                        serde_json::from_slice(&bytes).map_err(|error| {
+                            Error::new(
+                                fube_runtime::ErrorKind::InvalidArgument,
+                                format!("qualification data-loss policy: {error}"),
+                            )
+                        })?;
+                    self.memory.request_data_loss(request.retain_through())?;
                     std::fs::remove_file(policy)?;
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
             }
             let changed = self.memory.on_data_loss(cancel).await?;
+            let observation = DataLossObservation {
+                changed,
+                provider: self.memory.snapshot(),
+            };
             marker(&format!(
                 "LOCAL_DATA_LOSS {}",
-                serde_json::json!({
-                    "changed":changed, "provider":self.memory.snapshot(),
-                })
+                serde_json::to_string(&observation).map_err(|error| Error::new(
+                    fube_runtime::ErrorKind::InvalidArgument,
+                    format!("qualification data-loss observation: {error}"),
+                ))?
             ));
             Ok(changed)
         })
@@ -1086,7 +1095,7 @@ impl SecondaryPump {
                                             status.current_role == ReplicaRole::Primary
                                         })
                                     {
-                                        marker("LOCAL_IDLE_DATA role_handoff");
+                                        marker("LOCAL_IDLE_ROLE_HANDOFF");
                                         return;
                                     }
                                     marker(&format!("LOCAL_IDLE_DATA_ERROR {error}"));

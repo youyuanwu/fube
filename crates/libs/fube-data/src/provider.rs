@@ -33,6 +33,9 @@ const BYTES: usize = 16 * 1024 * 1024;
 const MAX_VALUE: usize = 64 * 1024;
 const MAX_OPERATION: usize = 1024 * 1024;
 
+#[cfg(feature = "qualification")]
+pub mod fixture;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Mutation {
@@ -78,7 +81,8 @@ impl Mutation {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderSnapshot {
     pub last: i64,
     pub copy_in_progress: bool,

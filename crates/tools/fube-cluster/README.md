@@ -215,6 +215,24 @@ survivor/FM processes and replica convergence. Models cover the 64-member bound
 and partially restored membership. This is Rust-cluster evidence, not native
 FM/Federation interoperability, multi-survivor reconciliation or persisted recovery.
 
+The fixture policy and callback report use shared, strict
+[`provider::fixture` DTOs](../../libs/fube-data/src/provider/fixture.rs), enabled
+by the data crate's `qualification` feature. The driver's policy file in the
+selected application's work directory is `local-data-loss.json`:
+
+```json
+{"retain_through":5}
+```
+
+`DataLossPolicy` rejects scalar policies, unknown fields and invalid boundary
+types; the provider also validates the boundary against its current tail.
+There is no legacy scalar-file reader. Only the actual `OnDataLoss` callback
+consumes the policy. Its `DataLossObservation` carries the real `changed`
+result and a typed `ProviderSnapshot`; it is diagnostic evidence, not recovery
+approval. Source-bound status exposes these through
+`retained_work.app_observation.data_loss` and typed copied-provider observations.
+Native receipts not modeled by control projections remain opaque JSON.
+
 ## Manual scenario controls
 
 Manual mode never initiates failover or replacement from a timer, transport
@@ -266,11 +284,16 @@ alone cannot select a historical failure. Changed content under an existing
 operation ID rejects. Pending completion is bound to the original
 configuration/replica owner, not whatever later recovery happens to be ready.
 
+`recover_partition_data_loss` returns `OperationOutcome` directly, including
+typed `potential_data_loss_accepted`. Use `wait_operation_typed` and compare
+`OperationPhase::DataLossResolved`, not string phases or JSON result fields.
+No JSON-returning compatibility overload is provided for this method.
+
 Rust callers can construct `Command::new(op, CommandAction::...)` or a
 payload-bearing `CommandRequest`, then use `execute_request` for a typed
 `OperationOutcome`. `wait_operation_typed` and `status_typed` expose typed
 operation states/phases and independent configuration, repair and cleanup
-facts. The existing JSON methods and command DTO remain compatible; only that
+facts. The JSON command DTO is the external wire schema; only that
 boundary uses action strings. Status projections preserve opaque native receipt
 fields rather than decoding them through the native binary codec.
 
