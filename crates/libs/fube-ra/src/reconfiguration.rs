@@ -767,9 +767,15 @@ pub(super) fn transition(
             let repair = completed_primary_change(current)
                 && body.configuration.service == current.body.service
                 && valid_stateful_sizes(&body.configuration.service);
+            let remote_idles: Vec<_> = current
+                .remote_idles
+                .iter()
+                .filter(|remote| !repair || remote.body.replica.0.unit == current.body.unit)
+                .collect();
             if repair
-                && (peers.len() + 1 < body.configuration.replicas.0.len()
-                    || current.remote_idles.len() != 1)
+                && (body.configuration.replicas.0.iter().any(|replica| {
+                    replica.node != admission.local_node && !peers.contains(&replica.node)
+                }) || remote_idles.len() != 1)
             {
                 return Err(Failure::Unsupported(
                     "repair requires exactly one freshly built Idle and every surviving peer",
@@ -786,7 +792,7 @@ pub(super) fn transition(
                     "three-member admission requires both original built Idles",
                 ));
             }
-            for remote in &current.remote_idles {
+            for remote in &remote_idles {
                 if !remote.ready || remote.removal.is_some() {
                     return Err(Failure::Unsupported(
                         "configuration requires a successfully built FM Idle",
@@ -878,6 +884,15 @@ pub(super) fn transition(
                 && valid_stateful_sizes(&body.configuration.service)
                 && body.configuration.service == current.body.service
                 && (completed_primary_change(current)
+                    || current.reconfiguration.as_ref().is_some_and(|config| {
+                        matches!(
+                            config.stage,
+                            ConfigurationStage::Complete | ConfigurationStage::Deactivated
+                        ) && config.request.replicas.0.iter().any(|replica| {
+                            replica.node == *source
+                                && replica.current_role == NativeReplicaRole::Primary
+                        })
+                    })
                     || current.body.replica.current_role == NativeReplicaRole::Idle)
                 && body.deactivation.epoch == body.configuration.unit.current
                 && body.deactivation.catchup_lsn >= 0;
@@ -1011,7 +1026,7 @@ pub(super) fn transition(
             let body: Deactivate =
                 from_slice(&work.bytes).map_err(|_| Failure::Admission("invalid Deactivate"))?;
             let secondary_loss = secondary_transition(&body.configuration, current);
-            if (completed_primary_change(current) || secondary_loss)
+            if (completed_configuration(current).is_some() || secondary_loss)
                 && valid_stateful_sizes(&body.configuration.service)
                 && body.configuration.service == current.body.service
                 && body.configuration.unit.current.data_loss == current.body.unit.current.data_loss
@@ -1089,8 +1104,8 @@ pub(super) fn transition(
                         |(_, lsn)| body.deactivation.catchup_lsn < lsn,
                     )
                     || (!secondary_loss
-                        && current.swap.as_ref().is_none_or(|s| {
-                            !s.body.replicas.0.iter().any(|r| {
+                        && completed_configuration(current).is_none_or(|configuration| {
+                            !configuration.replicas.0.iter().any(|r| {
                                 r.node == *source && r.current_role == NativeReplicaRole::Primary
                             })
                         }))

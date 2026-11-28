@@ -5,7 +5,7 @@ use fube_core::protocol::{
 };
 
 const DEMOTE_COMPLETED: i64 = 0x80071d24u32 as i32 as i64;
-const STATE_CHANGED: i64 = 0x80071d28u32 as i32 as i64;
+use fube_core::protocol::STATE_CHANGED_ON_DATA_LOSS as STATE_CHANGED;
 const REPLICA_DOES_NOT_EXIST: i64 = 0x80071be8u32 as i32 as i64;
 const MAX_REMOTE_TOMBSTONES: usize = 256;
 #[derive(Clone, PartialEq, Eq)]

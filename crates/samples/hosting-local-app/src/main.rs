@@ -609,7 +609,29 @@ impl IStateProvider for ObservedProvider {
         self.memory.update_epoch(epoch, previous, cancel)
     }
     fn on_data_loss(&self, cancel: Cancellation) -> ApiFuture<'_, bool> {
-        self.memory.on_data_loss(cancel)
+        Box::pin(async move {
+            let policy = self.resource.with_file_name("local-data-loss.boundary");
+            match std::fs::read_to_string(&policy) {
+                Ok(boundary) => {
+                    let boundary = boundary
+                        .trim()
+                        .parse::<i64>()
+                        .map_err(|_| Error::InvalidInput("qualification data-loss boundary"))?;
+                    self.memory.request_data_loss(boundary)?;
+                    std::fs::remove_file(policy)?;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            let changed = self.memory.on_data_loss(cancel).await?;
+            marker(&format!(
+                "LOCAL_DATA_LOSS {}",
+                serde_json::json!({
+                    "changed":changed, "provider":self.memory.snapshot(),
+                })
+            ));
+            Ok(changed)
+        })
     }
     fn get_copy_context(&self) -> Result<Arc<dyn IOperationDataStream>> {
         self.memory.get_copy_context()

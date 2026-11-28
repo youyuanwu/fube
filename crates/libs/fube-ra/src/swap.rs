@@ -1,6 +1,7 @@
 use super::*;
 use crate::protocol::{NativeReplicaRole, NativeReplicaState};
 use fube_core::protocol::NativeProxyFlags;
+use fube_core::protocol::STATE_CHANGED_ON_DATA_LOSS;
 use std::time::Instant;
 
 const GET_LSN_NOT_FOUND: i64 = 0x8007_1cf0_u32 as i32 as i64;
@@ -243,7 +244,85 @@ fn failover_epoch(
             .is_some_and(|d| d > 0 && d % 0x1_0000_0001 == 0)
 }
 
+fn cold_data_loss(body: &Configuration) -> bool {
+    body.service.stateful
+        && !body.service.persisted
+        && body.service.target == 3
+        && body.service.minimum == 2
+        && body.unit.target == 3
+        && body.unit.minimum == 2
+        && body.unit.previous.data_loss.checked_add(1) == Some(body.unit.current.data_loss)
+        && body.unit.previous.configuration.checked_add(0x1_0000_0001)
+            == Some(body.unit.current.configuration)
+        && body.replicas.0.len() == 3
+        && body.replicas.0.iter().filter(|r| r.up).count() == 1
+        && body
+            .replicas
+            .0
+            .iter()
+            .filter(|r| r.current_role.is_active())
+            .count()
+            == 1
+        && body.replicas.0.iter().any(|r| {
+            r.previous_role == NativeReplicaRole::Primary
+                && !r.up
+                && r.current_role == NativeReplicaRole::None
+        })
+}
+
+fn validate_cold_data_loss(body: &Configuration, state: &EntityState) -> Result<()> {
+    let active = reconfiguration::completed_configuration(state).ok_or(Failure::Unsupported(
+        "cold recovery requires completed membership",
+    ))?;
+    if !cold_data_loss(body)
+        || body.service != active.service
+        || active.unit.target != 3
+        || active.unit.minimum != 2
+        || body.unit.previous != active.unit.current
+        || body.unit.id != active.unit.id
+        || body.unit.consistency != active.unit.consistency
+        || active.replicas.0.len() != 3
+    {
+        return Err(Failure::Unsupported(
+            "only declared volatile 3/2 cold data-loss recovery is enabled",
+        ));
+    }
+    for (index, actual) in body.replicas.0.iter().enumerate() {
+        let expected = replica(active, &actual.node)?;
+        let mut normalized = actual.clone();
+        normalized.previous_role = expected.previous_role;
+        normalized.current_role = expected.current_role;
+        normalized.up = expected.up;
+        normalized.state = expected.state;
+        if !same_replica(&normalized, expected)
+            || actual.previous_role != expected.current_role
+            || !expected.up
+            || expected.state != NativeReplicaState::Ready
+            || body.replicas.0[..index]
+                .iter()
+                .any(|r| r.node.id == actual.node.id || r.id == actual.id)
+            || if actual.up {
+                expected.current_role != NativeReplicaRole::Secondary
+                    || actual.current_role != NativeReplicaRole::Primary
+                    || actual.state != NativeReplicaState::Ready
+            } else {
+                !expected.current_role.is_active()
+                    || actual.current_role != NativeReplicaRole::None
+                    || actual.state != NativeReplicaState::Dropped
+            }
+        {
+            return Err(Failure::Admission(
+                "cold recovery changed original member identity or survivor",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_failover(body: &Configuration, state: &EntityState) -> Result<()> {
+    if body.unit.current.data_loss != body.unit.previous.data_loss {
+        return validate_cold_data_loss(body, state);
+    }
     let (active, removal) = failover_membership(state, &body.unit)?;
     let mut stable;
     let old = if !removal {
@@ -1184,11 +1263,12 @@ fn advance_get_lsn(state: &mut EntityState, config: &NativeConfig) -> Result<()>
                 }
             })
             .collect();
-        if progress
-            .iter()
-            .filter(|(p, _)| members.iter().any(|r| r.node == p.node))
-            .count()
-            < members.len().div_ceil(2)
+        if !cold_data_loss(&swap.body)
+            && progress
+                .iter()
+                .filter(|(p, _)| members.iter().any(|r| r.node == p.node))
+                .count()
+                < members.len().div_ceil(2)
         {
             return Ok(());
         }
@@ -1690,8 +1770,11 @@ pub(super) fn transition(
             {
                 return stale();
             }
-            state.swap.as_mut().expect("swap").error = body.error;
-            if body.error != 0 {
+            let changed = body.error == STATE_CHANGED_ON_DATA_LOSS
+                && cold_data_loss(&swap.intent)
+                && swap.stage == SwapStage::Catchup;
+            state.swap.as_mut().expect("swap").error = if changed { 0 } else { body.error };
+            if body.error != 0 && !changed {
                 return Ok(lifecycle::changed(state, vec![], false));
             }
             if (body.local.current_role == NativeReplicaRole::Primary
@@ -1706,6 +1789,7 @@ pub(super) fn transition(
                 ));
             }
             if swap.stage == SwapStage::Catchup
+                && !changed
                 && swap
                     .local_progress
                     .as_ref()

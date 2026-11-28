@@ -17,6 +17,8 @@ pub struct Command {
     pub predecessor: Option<ReplicaRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub losses: Vec<ReplicaRef>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,6 +63,10 @@ pub enum CommandAction {
         predecessor: ReplicaRef,
         node: u8,
     },
+    RecoverPartitionDataLoss {
+        partition: String,
+        losses: Vec<ReplicaRef>,
+    },
     CancelRebuild {
         operation: String,
     },
@@ -102,6 +108,7 @@ impl TryFrom<Command> for CommandRequest {
             partition,
             predecessor,
             operation,
+            losses,
         } = command;
         for identity in std::iter::once(&op).chain(operation.iter()) {
             if identity.is_empty()
@@ -116,13 +123,28 @@ impl TryFrom<Command> for CommandRequest {
         if let Some(partition) = &partition {
             uuid::Uuid::parse_str(partition).map_err(crate::profile::err)?;
         }
-        if predecessor.as_ref().is_some_and(|p| {
+        if predecessor.iter().chain(&losses).any(|p| {
             !(1..=64).contains(&p.node)
                 || p.node_instance == 0
                 || p.replica <= 0
                 || p.incarnation <= 0
         }) {
             return Err("invalid exact replica predecessor".into());
+        }
+        if action == "recover-partition-data-loss" {
+            if node.is_some() || predecessor.is_some() || operation.is_some() || losses.len() != 2 {
+                return Err("data-loss recovery requires a partition and exactly two failed replica lineages".into());
+            }
+            return Ok(Self {
+                op,
+                action: CommandAction::RecoverPartitionDataLoss {
+                    partition: partition.ok_or("data-loss recovery requires a partition")?,
+                    losses,
+                },
+            });
+        }
+        if !losses.is_empty() {
+            return Err("loss lineages are only valid for explicit data-loss recovery".into());
         }
         let action = match (action.as_str(), node, partition, predecessor, operation) {
             ("create-partition", Some(node @ 1..=64), Some(partition), None, None) =>
@@ -222,6 +244,11 @@ impl From<CommandRequest> for Command {
                 command.operation = Some(operation);
                 "cancel-rebuild"
             }
+            CommandAction::RecoverPartitionDataLoss { partition, losses } => {
+                command.partition = Some(partition);
+                command.losses = losses;
+                "recover-partition-data-loss"
+            }
         }
         .into();
         command
@@ -260,6 +287,7 @@ impl CommandRequest {
             CommandAction::CreatePartition { partition, .. }
             | CommandAction::ReconfigurePartition { partition, .. }
             | CommandAction::RebuildReplica { partition, .. } => Some(partition),
+            CommandAction::RecoverPartitionDataLoss { partition, .. } => Some(partition),
             _ => None,
         }
     }
@@ -294,6 +322,7 @@ pub enum OperationPhase {
     BuildFailed,
     Unknown,
     Superseded,
+    DataLossResolved,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -474,6 +503,58 @@ mod tests {
                 .node(),
             Some(1)
         );
+    }
+
+    #[test]
+    fn data_loss_control_requires_partition_scoped_loss_lineages_only() {
+        let partition = "01234567-89ab-cdef-0123-456789abcdef";
+        let losses = vec![
+            ReplicaRef {
+                node: 1,
+                node_instance: 42,
+                replica: 7,
+                incarnation: 9,
+            },
+            ReplicaRef {
+                node: 3,
+                node_instance: 43,
+                replica: 8,
+                incarnation: 10,
+            },
+        ];
+        let request = CommandRequest {
+            op: "recover".into(),
+            action: CommandAction::RecoverPartitionDataLoss {
+                partition: partition.into(),
+                losses: losses.clone(),
+            },
+        };
+        let expected = json!({
+            "op":"recover", "action":"recover-partition-data-loss",
+            "partition":partition, "losses":losses,
+        });
+        assert_eq!(serde_json::to_value(&request).unwrap(), expected);
+        assert_eq!(
+            serde_json::from_value::<CommandRequest>(expected.clone()).unwrap(),
+            request
+        );
+        for (key, value) in [
+            ("partition", Value::Null),
+            ("losses", json!([])),
+            ("losses", json!([losses[0]])),
+            ("node", json!(1)),
+            ("predecessor", json!(losses[0])),
+            ("operation", json!("rebuild")),
+        ] {
+            let mut invalid = expected.clone();
+            invalid[key] = value;
+            assert!(serde_json::from_value::<CommandRequest>(invalid).is_err());
+        }
+        let mut invalid = expected.clone();
+        invalid["losses"][0]["node_instance"] = json!(0);
+        assert!(serde_json::from_value::<CommandRequest>(invalid).is_err());
+        let mixed = json!({"op":"status","action":"status","losses":losses});
+        assert!(serde_json::from_value::<CommandRequest>(mixed).is_err());
     }
 
     #[test]

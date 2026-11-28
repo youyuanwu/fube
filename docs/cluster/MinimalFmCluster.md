@@ -131,6 +131,24 @@ not implement automatic restart/placement, FM recovery, persisted-state
 adoption, arbitrary interrupted-transition recovery or recovery after all
 volatile copies are lost.
 
+The separate [explicit cold quorum-loss recovery](../../crates/tools/fube-cluster/README.md#explicit-cold-quorum-loss-recovery)
+control handles only original volatile 3/2 Primary-plus-Secondary Node loss with
+one original Secondary survivor. Partition-scoped potential-data-loss acceptance
+advances the epoch through ordinary DoReconfiguration, real GetLSN and RAP
+`OnDataLoss`. Changed-state completion uses native
+`RAProxyStateChangedOnDataLoss` (`0x80071d28`) as an internal RA/RAP result only
+in that declared-data-loss Catchup stage; it is not an FM approval or a
+pre-declaration DatalossReport.
+
+Successful callback/reconciliation is distinct from restored write quorum.
+The service minimum still denies writes with only the survivor. Explicit Node
+restarts create empty fresh owners, and separately authorized rebuilds copy and
+admit each replacement. Process coverage exercises changed/unchanged provider
+state, both possible survivors and both FM ownership models, including the
+retained first replacement's participation in the second admission. Full loss,
+persisted adoption, FM restart and native-handler interoperability remain outside
+this bounded evidence.
+
 ## Immutable configured initial membership
 
 The configured volatile profile is selected with

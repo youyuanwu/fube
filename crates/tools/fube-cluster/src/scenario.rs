@@ -177,6 +177,23 @@ impl Cluster {
         .await
     }
 
+    /// Explicitly accept potential data loss for the bounded two-Node 3/2 failure.
+    pub async fn recover_partition_data_loss(
+        &mut self,
+        op: &str,
+        partition: &str,
+        losses: Vec<ReplicaRef>,
+    ) -> Result<Value> {
+        self.execute_fm_command(Command::new(
+            op,
+            CommandAction::RecoverPartitionDataLoss {
+                partition: partition.into(),
+                losses,
+            },
+        ))
+        .await
+    }
+
     pub async fn supersede_rebuild(
         &mut self,
         op: &str,
@@ -381,7 +398,8 @@ impl Ledger {
             }
             let command = &operation.command;
             let progress = match &command.action {
-                CommandAction::ReconfigurePartition { .. } => {
+                CommandAction::ReconfigurePartition { .. }
+                | CommandAction::RecoverPartitionDataLoss { .. } => {
                     let status = self.configuration_view();
                     if Some(
                         status
@@ -392,7 +410,17 @@ impl Ledger {
                     {
                         Some((OperationState::Unknown, OperationPhase::Unknown))
                     } else if status.ready {
-                        Some((OperationState::Complete, OperationPhase::Ready))
+                        Some((
+                            OperationState::Complete,
+                            if matches!(
+                                command.action,
+                                CommandAction::RecoverPartitionDataLoss { .. }
+                            ) {
+                                OperationPhase::DataLossResolved
+                            } else {
+                                OperationPhase::Ready
+                            },
+                        ))
                     } else if status.state == ConfigurationState::Unknown {
                         Some((OperationState::Unknown, OperationPhase::Unknown))
                     } else {

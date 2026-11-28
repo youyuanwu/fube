@@ -254,6 +254,53 @@ fn completed(body: &DoReconfiguration) -> ConfigurationReply {
 }
 
 #[test]
+fn cold_data_loss_recovery_rejects_unproved_or_unsupported_losses_without_starting_work() {
+    for (target, minimum, failed, missing_proof, unknown_survivor, persisted) in [
+        (3, 2, [0, 2], true, false, false),
+        (3, 2, [0, 2], false, true, false),
+        (3, 2, [1, 2], false, false, false),
+        (3, 3, [0, 2], false, false, false),
+        (4, 2, [0, 2], false, false, false),
+        (3, 2, [0, 2], false, false, true),
+    ] {
+        let mut ledger = configured_ledger(target, minimum);
+        let partition = ledger.placements[0].launch.partition.clone();
+        let losses = failed.map(|index| replica_ref(&ledger, index)).to_vec();
+        if persisted {
+            ledger
+                .configuration
+                .as_mut()
+                .unwrap()
+                .body
+                .configuration
+                .service
+                .persisted = true;
+        }
+        for (number, index) in failed.into_iter().enumerate() {
+            if missing_proof && number == 1 {
+                ledger.lost(index, "transport closure is not physical fencing".into());
+            } else {
+                let evidence = proof(&ledger, index);
+                ledger.record_node_down(index, evidence).unwrap();
+            }
+        }
+        if unknown_survivor {
+            ledger.lost(1, "survivor transport authority was lost".into());
+        }
+        let retained = ledger.operations.len();
+        assert!(ledger
+            .accept(Command::new(
+                "recover",
+                CommandAction::RecoverPartitionDataLoss { partition, losses }
+            ))
+            .is_err());
+        assert!(ledger.swap.is_none());
+        assert!(ledger.repair.is_none());
+        assert_eq!(ledger.operations.len(), retained);
+    }
+}
+
+#[test]
 fn confirmed_node_down_reconfigures_without_the_dead_link_and_rejoin_is_incarnation_bound() {
     for lost in [0, 2] {
         let mut ledger = configured_ledger(3, 2);

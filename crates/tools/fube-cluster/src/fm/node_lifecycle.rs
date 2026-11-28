@@ -12,6 +12,125 @@ pub(crate) struct NodeFailure {
 }
 
 impl Ledger {
+    pub(crate) fn begin_cold_data_loss_recovery(
+        &mut self,
+        partition: &str,
+        losses: &[crate::ReplicaRef],
+    ) -> Result<DoReconfiguration> {
+        self.validate_partition(partition)?;
+        if losses.len() != 2
+            || losses[0].node == losses[1].node
+            || self.generation_pending()
+            || self.repair.is_some()
+            || self.swap.as_ref().is_some_and(|swap| swap.reply.is_none())
+            || self.operations.iter().any(|operation| matches!(
+                &operation.command.action,
+                crate::CommandAction::RecoverPartitionDataLoss { partition: old, .. } if old == partition
+            ))
+        {
+            return Err("cold recovery requires two distinct losses, stable membership and no earlier data-loss recovery".into());
+        }
+        let active = self
+            .latest_completed_configuration()
+            .cloned()
+            .ok_or("cold recovery requires completed original membership")?;
+        let previous = active.reply.as_ref().unwrap();
+        if previous.unit.target != 3
+            || previous.unit.minimum != 2
+            || active.body.configuration.service.persisted
+            || previous.replicas.0.len() != 3
+            || previous.replicas.0.iter().any(|replica| {
+                !replica.up
+                    || replica.state != NativeReplicaState::Ready
+                    || !replica.current_role.is_active()
+            })
+        {
+            return Err(
+                "cold data-loss recovery only supports original volatile 3/2 membership".into(),
+            );
+        }
+        let mut failed = Vec::new();
+        for loss in losses {
+            let index = self.predecessor_index(partition, loss)?;
+            let placement = &self.placements[index];
+            let receipt = placement
+                .node_down
+                .as_ref()
+                .ok_or("cold data-loss recovery requires physically fenced NodeDown")?;
+            if !receipt.node_group_drained
+                || !receipt.app_group_drained
+                || !previous.replicas.0.iter().any(|replica| {
+                    replica.node == receipt.node
+                        && replica.id == loss.replica
+                        && replica.instance == loss.incarnation
+                })
+            {
+                return Err("cold recovery loss does not own the original fenced member".into());
+            }
+            failed.push(receipt.node.clone());
+        }
+        if !previous.replicas.0.iter().any(|replica| {
+            failed.contains(&replica.node) && replica.current_role == NativeReplicaRole::Primary
+        }) {
+            return Err(
+                "cold recovery requires loss of the original Primary and one Secondary".into(),
+            );
+        }
+        let survivor = previous
+            .replicas
+            .0
+            .iter()
+            .find(|replica| !failed.contains(&replica.node))
+            .ok_or("cold recovery requires one original survivor")?;
+        let placement = self
+            .placements
+            .iter()
+            .find(|placement| placement.launch.node == survivor.node)
+            .ok_or("unknown cold recovery survivor")?;
+        if survivor.current_role != NativeReplicaRole::Secondary
+            || !placement.link_alive
+            || placement.loss_reported
+            || placement.observed != Observed::Running
+            || placement.bootstrap != Bootstrap::Admitted
+        {
+            return Err(
+                "cold recovery requires a live admitted original Secondary survivor".into(),
+            );
+        }
+        let mut body = active.body.clone();
+        body.configuration.unit = previous.unit.clone();
+        body.configuration.unit.previous = previous.unit.current;
+        body.configuration.unit.current.data_loss = previous
+            .unit
+            .current
+            .data_loss
+            .checked_add(1)
+            .ok_or("data-loss epoch exhausted")?;
+        body.configuration.unit.current.configuration = previous
+            .unit
+            .current
+            .configuration
+            .checked_add(0x1_0000_0001)
+            .ok_or("cold recovery configuration epoch exhausted")?;
+        body.configuration.replicas = previous.replicas.clone();
+        for replica in &mut body.configuration.replicas.0 {
+            replica.previous_role = replica.current_role;
+            replica.first_lsn = -1;
+            replica.last_lsn = -1;
+            if failed.contains(&replica.node) {
+                replica.current_role = NativeReplicaRole::None;
+                replica.up = false;
+                replica.state = NativeReplicaState::Dropped;
+            } else {
+                replica.current_role = NativeReplicaRole::Primary;
+            }
+        }
+        body.phase0_duration = i64::MAX;
+        self.install_primary_failover(body.clone(), Instant::now())?;
+        self.node_reconfiguration = Some(body.configuration.unit.current);
+        Ok(body)
+    }
+
     fn latest_completed_configuration(&self) -> Option<&ActiveConfiguration> {
         self.repair
             .iter()

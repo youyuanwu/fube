@@ -139,12 +139,13 @@ completion, while `configuration.ready` and `repair.ready` describe the native
 recovery boundaries. Repeating an operation ID never restarts another process;
 changing its command content rejects.
 
-Recovery requires one failed member, stable completed membership and sufficient
+Ordinary no-data-loss recovery requires one failed member, stable completed membership and sufficient
 surviving quorum for minimum-preserving failure metadata. A down member can
 remain at minimum until a copied replacement is admitted. Active transition/LFUM
-overlaps, multiple concurrent failures, singleton/all-copy volatile loss,
+overlaps, other multiple-failure shapes, singleton/all-copy volatile loss,
 persisted-state adoption, FM restart and automatic placement/restart are not
-enabled. Blocked recovery is explicit; minimum is never lowered and empty data
+enabled. The bounded two-loss exception is [explicit cold recovery](#explicit-cold-quorum-loss-recovery).
+Blocked recovery is explicit; minimum is never lowered and empty data
 is never presented as recovered data. An unused Node can rejoin without creating
 a replica.
 
@@ -160,6 +161,47 @@ application processes in a 3/2 replica set, verifies that an admitted write cann
 commit, then resumes the original processes and checks request completion and
 replication. Node/FM owners and configuration epochs remain unchanged. This is
 temporary ACK-quorum unavailability, not cold Node-loss or data-loss recovery.
+
+## Explicit cold quorum-loss recovery
+
+The volatile 3/2 profile supports one bounded recovery after the original
+Primary and one original Secondary are physically fenced, leaving one live
+original Secondary. Ordinary `reconfigure-partition` cannot establish surviving
+quorum in this case. `recover-partition-data-loss` explicitly accepts potential
+data loss and requires the partition plus both exact `node_failures[].predecessor`
+objects. It rejects unproved/stale/duplicate losses, other sizes, persisted
+services, active recovery/inventory work and another data-loss recovery in the
+same deployment.
+
+```json
+{"op":"recover","action":"recover-partition-data-loss","partition":"<existing-partition-uuid>","losses":[{"node":1,"node_instance":123,"replica":1,"incarnation":456},{"node":3,"node_instance":124,"replica":3,"incarnation":457}]}
+```
+
+Use actual status identities. FM advances the data-loss epoch and submits
+ordinary DoReconfiguration. RA obtains real local GetLSN progress and RAP
+invokes the application's actual `OnDataLoss`; the driver never invokes the
+callback or manufactures its result. Successful `false` means the provider
+did not change state during the callback, not refusal or proof that no history
+was lost. Successful `true` reconciles the replicator to the provider's retained
+progress. Callback errors or missing completions cannot complete recovery.
+
+Wait for the operation's `data_loss_resolved` phase. This completes survivor
+promotion/reconciliation, **not** replica restoration: the outcome reports
+`replica_recovery: "not_requested"`, and the service minimum still denies writes.
+Separately restart both failed Nodes with `restart-node`, then submit one
+`rebuild-replica` for each original loss. Each fresh Idle receives real copy and
+enters membership through normal RAP/peer/FM completion; merely returning a
+Node or completing `OnDataLoss` never starts a replacement. The first admitted
+replacement restores write quorum, and the second restores the target of three.
+
+The [process regression](src/tests/quorum.rs) covers changed/unchanged callbacks,
+both original Secondary survivors and embedded/separate FM. It seeds twenty
+acknowledged writes; qualification-only arming retains five on the changed path
+and leaves twenty on the unchanged path. Arming itself does not mutate data.
+The test checks callback counts, pre-copy write denial, fresh identities,
+unchanged survivor/FM owners, both copies, subsequent acknowledged writes and
+replica convergence. This is Rust-cluster process evidence, not native SF
+FM/Federation interoperability or persisted/all-copy-loss recovery.
 
 ## Manual scenario controls
 
@@ -199,12 +241,13 @@ For app-host failure, the predecessor is the affected Node's current
 | --- | --- | --- |
 | `create-partition` | `partition`, `node` | Create the profile's initial Primary/instance. Configured replicated creation includes the original Secondary builds and initial configuration. |
 | `reconfigure-partition` | `partition`, `predecessor`, optional `operation` | Explicit survivor reconfiguration for confirmed NodeDown or supported Primary app-host failover; `operation` identifies a pending Secondary-removal rebuild to supersede before replacement. No replica creation. |
+| `recover-partition-data-loss` | `partition`, `losses` (two exact predecessors) | Explicit potential-data-loss acceptance for the bounded original volatile 3/2 Primary-plus-Secondary cold loss. Real callback/reconciliation only; no replacement creation. |
 | `rebuild-replica` | `partition`, `predecessor`, destination `node` | Create/copy a fresh replacement and complete native configuration admission, or recreate a stateless instance on its fresh rejoined Node. |
 | `cancel-rebuild` | `operation` | Cancel the identified pending rebuild through native removal. Existing original-Node 3/2 app-host repair cancellation is supported; Node-rejoin/spare cancellation remains gated. |
 
 Every command carries an `op` identifier, uses the existing FM operation ledger,
 and has identical Rust/library and foreground semantics. The corresponding
-library methods are `create_partition`, `reconfigure_partition`,
+library methods are `create_partition`, `reconfigure_partition`, `recover_partition_data_loss`,
 `rebuild_replica` and `cancel_rebuild`. A predecessor is a strictly decoded
 object with `node`, `node_instance`, `replica` and `incarnation`; node number
 alone cannot select a historical failure. Changed content under an existing
@@ -245,8 +288,9 @@ majority. At `minimum == target`, manual reconfiguration retains the fenced
 down member; removal and replacement admission are combined after real copy.
 Primary and Secondary whole-Node scenarios are covered at 3/3 and 4/4 without
 reopening surviving hosts. This remains a one-failure, stable-membership
-profile: general interrupted/multiple-failure recovery and data-loss recreation are
-not enabled. A returning singleton cannot turn lost volatile data into an
+profile, except for the separately authorized [cold 3/2 case](#explicit-cold-quorum-loss-recovery);
+general interrupted/multiple-failure recovery remains gated.
+A returning singleton cannot turn lost volatile data into an
 empty "recovered" Primary.
 
 Operation status distinguishes `building`, `admitting`, `ready` and native

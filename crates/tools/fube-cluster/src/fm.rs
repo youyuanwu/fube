@@ -2881,6 +2881,7 @@ impl Ledger {
         let scenario = matches!(
             command.action,
             CommandAction::ReconfigurePartition { .. }
+                | CommandAction::RecoverPartitionDataLoss { .. }
                 | CommandAction::RebuildReplica { .. }
                 | CommandAction::CancelRebuild { .. }
         );
@@ -3041,6 +3042,9 @@ impl Ledger {
                 usize::from(node - 1),
                 &command.op,
             )?,
+            CommandAction::RecoverPartitionDataLoss { partition, losses } => Accepted::Reconfigure(
+                Box::new(self.begin_cold_data_loss_recovery(partition, losses)?),
+            ),
             CommandAction::CancelRebuild { operation } => {
                 let target = self
                     .operations
@@ -3070,6 +3074,19 @@ impl Ledger {
             outcome.node_instance = Some(placement.launch.node.instance);
         }
         if scenario {
+            if matches!(
+                command.action,
+                CommandAction::RecoverPartitionDataLoss { .. }
+            ) {
+                outcome.epoch = Some(
+                    self.configuration_view()
+                        .request
+                        .as_ref()
+                        .map(|request| request.configuration.unit.current),
+                );
+                outcome.replica_recovery = Some(crate::ReplicaRecovery::NotRequested);
+                outcome = outcome.detail("potential_data_loss_accepted", true);
+            }
             if let CommandAction::ReconfigurePartition { operation, .. } = &command.action {
                 outcome.epoch = Some(
                     self.configuration_view()

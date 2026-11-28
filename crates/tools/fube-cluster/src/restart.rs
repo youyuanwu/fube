@@ -628,6 +628,13 @@ impl Cluster {
                 continue;
             }
             let local = self.manager.children[survivor].launch.clone();
+            if self
+                .fenced_nodes
+                .iter()
+                .any(|proof| proof.node == local.node)
+            {
+                continue;
+            }
             let Some(slot) = local
                 .peers
                 .iter()
