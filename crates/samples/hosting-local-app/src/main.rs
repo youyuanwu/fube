@@ -1,5 +1,6 @@
 //! Explicitly minimal native-free local Hosting package fixtures.
 use clap::Parser;
+use fube_data::provider::fixture::{DataLossObservation, DataLossPolicy, DATA_LOSS_POLICY_FILE};
 use fube_data::{
     extensions::ReplicationEndpointOptions, IOperation, IOperationDataStream, IStateProvider,
     MemoryProvider, Mutation, OperationData,
@@ -609,7 +610,37 @@ impl IStateProvider for ObservedProvider {
         self.memory.update_epoch(epoch, previous, cancel)
     }
     fn on_data_loss(&self, cancel: Cancellation) -> ApiFuture<'_, bool> {
-        self.memory.on_data_loss(cancel)
+        Box::pin(async move {
+            let policy = self.resource.with_file_name(DATA_LOSS_POLICY_FILE);
+            match std::fs::read(&policy) {
+                Ok(bytes) => {
+                    let request: DataLossPolicy =
+                        serde_json::from_slice(&bytes).map_err(|error| {
+                            Error::new(
+                                fube_runtime::ErrorKind::InvalidArgument,
+                                format!("qualification data-loss policy: {error}"),
+                            )
+                        })?;
+                    self.memory.request_data_loss(request.retain_through())?;
+                    std::fs::remove_file(policy)?;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            let changed = self.memory.on_data_loss(cancel).await?;
+            let observation = DataLossObservation {
+                changed,
+                provider: self.memory.snapshot(),
+            };
+            marker(&format!(
+                "LOCAL_DATA_LOSS {}",
+                serde_json::to_string(&observation).map_err(|error| Error::new(
+                    fube_runtime::ErrorKind::InvalidArgument,
+                    format!("qualification data-loss observation: {error}"),
+                ))?
+            ));
+            Ok(changed)
+        })
     }
     fn get_copy_context(&self) -> Result<Arc<dyn IOperationDataStream>> {
         self.memory.get_copy_context()
@@ -802,7 +833,21 @@ impl PrimaryState {
                 let sequence = admission.sequence_number;
                 self.memory.apply_replication(sequence, &operation)?;
                 marker(&format!("LOCAL_PRIMARY admitted sequence={sequence}"));
-                assert_eq!(admission.completion.wait(stopped).await?, sequence);
+                let completion = admission.completion.wait(stopped);
+                tokio::pin!(completion);
+                let acknowledged = tokio::select! {
+                    result = &mut completion => result?,
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                        let progress = self.data.snapshot().progress;
+                        marker(&format!("LOCAL_PRIMARY pending_progress {}", serde_json::json!({
+                            "sequence":sequence,
+                            "assigned":progress.assigned,
+                            "committed":progress.committed,
+                        })));
+                        completion.await?
+                    }
+                };
+                assert_eq!(acknowledged, sequence);
                 self.authority(true)?;
                 marker(&format!("LOCAL_PRIMARY acknowledged sequence={sequence}"));
             }
@@ -1050,7 +1095,7 @@ impl SecondaryPump {
                                             status.current_role == ReplicaRole::Primary
                                         })
                                     {
-                                        marker("LOCAL_IDLE_DATA role_handoff");
+                                        marker("LOCAL_IDLE_ROLE_HANDOFF");
                                         return;
                                     }
                                     marker(&format!("LOCAL_IDLE_DATA_ERROR {error}"));

@@ -6,7 +6,7 @@ license = "MIT"
 description = "Owned volatile Service Fabric classic V1 replication engine"
 
 [features]
-# Outbound negative-path fixtures, never membership/role setters.
+# Fixture contracts and outbound negative paths, never membership/role setters.
 qualification = []
 # Implementation regression ingress for runtime-owned adapter tests only.
 test-hooks = []

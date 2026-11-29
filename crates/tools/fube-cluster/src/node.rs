@@ -681,10 +681,21 @@ async fn run_owned(launch: &mut Launch) -> Result<()> {
                     .iter()
                     .rev()
                     .find_map(|line| line.split_once("LOCAL_IDLE_DATA ").map(|(_, body)| body))
-                    .map(|body| {
-                        serde_json::from_str::<serde_json::Value>(body)
-                            .unwrap_or_else(|error| serde_json::json!({"error":err(error)}))
-                    });
+                    .map(serde_json::from_str::<crate::status::ProviderObservation>)
+                    .transpose();
+                let data_loss = app_logs
+                    .iter()
+                    .rev()
+                    .find_map(|line| line.split_once("LOCAL_DATA_LOSS ").map(|(_, body)| body))
+                    .map(serde_json::from_str::<fube_data::provider::fixture::DataLossObservation>)
+                    .transpose();
+                let (idle_data, data_loss) = match (idle_data, data_loss) {
+                    (Ok(idle_data), Ok(data_loss)) => (idle_data, data_loss),
+                    (Err(error), _) | (_, Err(error)) => {
+                        failure = Some(format!("invalid provider fixture observation: {error}"));
+                        break;
+                    }
+                };
                 let observation = serde_json::json!({
                     "deployment":launch.deployment, "session":launch.session,
                     "node_pid":std::process::id(),
@@ -713,6 +724,11 @@ async fn run_owned(launch: &mut Launch) -> Result<()> {
                             line.split_once("LOCAL_PRIMARY admitted sequence=").and_then(|(_, n)| n.trim().parse::<i64>().ok())),
                         "primary_last_acknowledged":app_logs.iter().rev().find_map(|line|
                             line.split_once("LOCAL_PRIMARY acknowledged sequence=").and_then(|(_, n)| n.trim().parse::<i64>().ok())),
+                        "primary_pending_progress":app_logs.iter().rev().find_map(|line|
+                            line.split_once("LOCAL_PRIMARY pending_progress ").map(|(_, body)| body))
+                            .map(|body| serde_json::from_str::<serde_json::Value>(body)
+                                .unwrap_or_else(|error| serde_json::json!({"error":err(error)}))),
+                        "data_loss":data_loss,
                         "idle_access_denied":app_logs.iter().any(|line| line.contains("LOCAL_ACCESS denied")),
                         "idle_write_denials":app_logs.iter().filter(|line| line.contains("LOCAL_DATA write_denied NotPrimary assigned=0")).count(),
                     },

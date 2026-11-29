@@ -3,7 +3,9 @@ use fube_ra::protocol::{Epoch, Replica};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-/// Compatibility DTO for the public JSON controls. Convert before dispatch.
+pub const MAX_COMMAND_BYTES: usize = 64 * 1024;
+
+/// Public JSON control schema. Convert before dispatch.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Command {
@@ -17,6 +19,8 @@ pub struct Command {
     pub predecessor: Option<ReplicaRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub losses: Vec<ReplicaRef>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,6 +65,10 @@ pub enum CommandAction {
         predecessor: ReplicaRef,
         node: u8,
     },
+    RecoverPartitionDataLoss {
+        partition: String,
+        losses: Vec<ReplicaRef>,
+    },
     CancelRebuild {
         operation: String,
     },
@@ -102,6 +110,7 @@ impl TryFrom<Command> for CommandRequest {
             partition,
             predecessor,
             operation,
+            losses,
         } = command;
         for identity in std::iter::once(&op).chain(operation.iter()) {
             if identity.is_empty()
@@ -116,13 +125,37 @@ impl TryFrom<Command> for CommandRequest {
         if let Some(partition) = &partition {
             uuid::Uuid::parse_str(partition).map_err(crate::profile::err)?;
         }
-        if predecessor.as_ref().is_some_and(|p| {
+        if predecessor.iter().chain(&losses).any(|p| {
             !(1..=64).contains(&p.node)
                 || p.node_instance == 0
                 || p.replica <= 0
                 || p.incarnation <= 0
         }) {
             return Err("invalid exact replica predecessor".into());
+        }
+        if action == "recover-partition-data-loss" {
+            if node.is_some()
+                || predecessor.is_some()
+                || operation.is_some()
+                || losses.is_empty()
+                || losses.len() >= fube_ra::entity::MAX_CONFIGURATION_REPLICAS
+                || losses
+                    .iter()
+                    .enumerate()
+                    .any(|(index, loss)| losses[..index].iter().any(|old| old.node == loss.node))
+            {
+                return Err("data-loss recovery requires a partition and distinct failed replica lineages within the configured replica bound".into());
+            }
+            return Ok(Self {
+                op,
+                action: CommandAction::RecoverPartitionDataLoss {
+                    partition: partition.ok_or("data-loss recovery requires a partition")?,
+                    losses,
+                },
+            });
+        }
+        if !losses.is_empty() {
+            return Err("loss lineages are only valid for explicit data-loss recovery".into());
         }
         let action = match (action.as_str(), node, partition, predecessor, operation) {
             ("create-partition", Some(node @ 1..=64), Some(partition), None, None) =>
@@ -222,6 +255,11 @@ impl From<CommandRequest> for Command {
                 command.operation = Some(operation);
                 "cancel-rebuild"
             }
+            CommandAction::RecoverPartitionDataLoss { partition, losses } => {
+                command.partition = Some(partition);
+                command.losses = losses;
+                "recover-partition-data-loss"
+            }
         }
         .into();
         command
@@ -260,6 +298,7 @@ impl CommandRequest {
             CommandAction::CreatePartition { partition, .. }
             | CommandAction::ReconfigurePartition { partition, .. }
             | CommandAction::RebuildReplica { partition, .. } => Some(partition),
+            CommandAction::RecoverPartitionDataLoss { partition, .. } => Some(partition),
             _ => None,
         }
     }
@@ -294,6 +333,7 @@ pub enum OperationPhase {
     BuildFailed,
     Unknown,
     Superseded,
+    DataLossResolved,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -313,7 +353,7 @@ pub(crate) fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 }
 
 /// Retained semantic outcome. Extra fields are receipts/diagnostics, not dispatch state.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OperationOutcome {
     pub op: String,
     pub state: OperationState,
@@ -367,6 +407,12 @@ pub struct OperationOutcome {
     pub replica_recovery: Option<ReplicaRecovery>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replica_reconfiguration: Option<crate::status::ReplicaReconfiguration>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub potential_data_loss_accepted: Option<bool>,
     #[serde(flatten)]
     pub(crate) details: Map<String, Value>,
 }
@@ -387,6 +433,7 @@ impl OperationOutcome {
             error: None,
             replica_recovery: None,
             replica_reconfiguration: None,
+            potential_data_loss_accepted: None,
             details: Map::new(),
         }
     }
@@ -419,6 +466,9 @@ impl OperationOutcome {
         self.node_instance = self.node_instance.or(previous.node_instance);
         self.partition = self.partition.take().or_else(|| previous.partition.clone());
         self.epoch = self.epoch.or(previous.epoch);
+        self.potential_data_loss_accepted = self
+            .potential_data_loss_accepted
+            .or(previous.potential_data_loss_accepted);
     }
 
     pub fn json(&self) -> Value {
@@ -477,10 +527,73 @@ mod tests {
     }
 
     #[test]
+    fn data_loss_control_requires_partition_scoped_loss_lineages_only() {
+        let partition = "01234567-89ab-cdef-0123-456789abcdef";
+        let losses = vec![
+            ReplicaRef {
+                node: 1,
+                node_instance: 42,
+                replica: 7,
+                incarnation: 9,
+            },
+            ReplicaRef {
+                node: 3,
+                node_instance: 43,
+                replica: 8,
+                incarnation: 10,
+            },
+        ];
+        let request = CommandRequest {
+            op: "recover".into(),
+            action: CommandAction::RecoverPartitionDataLoss {
+                partition: partition.into(),
+                losses: losses.clone(),
+            },
+        };
+        let expected = json!({
+            "op":"recover", "action":"recover-partition-data-loss",
+            "partition":partition, "losses":losses,
+        });
+        assert_eq!(serde_json::to_value(&request).unwrap(), expected);
+        assert_eq!(
+            serde_json::from_value::<CommandRequest>(expected.clone()).unwrap(),
+            request
+        );
+        for (key, value) in [
+            ("partition", Value::Null),
+            ("losses", json!([])),
+            ("losses", json!([losses[0], losses[0]])),
+            ("node", json!(1)),
+            ("predecessor", json!(losses[0])),
+            ("operation", json!("rebuild")),
+        ] {
+            let mut invalid = expected.clone();
+            invalid[key] = value;
+            assert!(serde_json::from_value::<CommandRequest>(invalid).is_err());
+        }
+        let mut invalid = expected.clone();
+        invalid["losses"][0]["node_instance"] = json!(0);
+        assert!(serde_json::from_value::<CommandRequest>(invalid).is_err());
+        let mixed = json!({"op":"status","action":"status","losses":losses});
+        assert!(serde_json::from_value::<CommandRequest>(mixed).is_err());
+        for count in [1, 3, 63] {
+            let mut generalized = expected.clone();
+            generalized["losses"] = json!((1..=count)
+                .map(|node| ReplicaRef {
+                    node,
+                    ..losses[0].clone()
+                })
+                .collect::<Vec<_>>());
+            assert!(serde_json::from_value::<CommandRequest>(generalized).is_ok());
+        }
+    }
+
+    #[test]
     fn typed_outcomes_preserve_nulls_and_exact_owner_on_completion() {
         let expected = json!({
             "op":"rebuild","state":"pending","replica":7,"incarnation":9,
-            "node_instance":42,"partition":"partition","epoch":null,"error":null
+            "node_instance":42,"partition":"partition","epoch":null,"error":null,
+            "potential_data_loss_accepted":true
         });
         let previous: OperationOutcome = serde_json::from_value(expected.clone()).unwrap();
         assert_eq!(previous.json(), expected);
@@ -490,6 +603,7 @@ mod tests {
         assert_eq!(complete.incarnation, Some(9));
         assert_eq!(complete.node_instance, Some(42));
         assert_eq!(complete.epoch, Some(None));
+        assert_eq!(complete.potential_data_loss_accepted, Some(true));
         assert!(!complete.json().as_object().unwrap().contains_key("error"));
         let replica = Replica {
             id: 7,
@@ -506,6 +620,8 @@ mod tests {
             ("phase", json!("typo")),
             ("node_instance", json!("42")),
             ("node_instance", Value::Null),
+            ("potential_data_loss_accepted", json!("true")),
+            ("potential_data_loss_accepted", Value::Null),
         ] {
             let mut invalid = expected.clone();
             invalid[key] = value;

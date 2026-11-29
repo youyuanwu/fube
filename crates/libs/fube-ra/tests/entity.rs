@@ -6669,6 +6669,112 @@ fn status_completion(actions: &[Effect]) -> ConfigurationCompletion {
 }
 
 #[tokio::test]
+async fn declared_cold_data_loss_requires_exact_membership_and_successful_rap_completion() {
+    use fube_core::protocol::STATE_CHANGED_ON_DATA_LOSS;
+
+    for (target, minimum, changed) in [
+        (2, 1, false),
+        (2, 2, true),
+        (3, 2, false),
+        (3, 2, true),
+        (4, 4, true),
+        (5, 3, false),
+        (64, 32, true),
+    ] {
+        let (store, executor, _) = setup(WAIT).await;
+        active_configured_survivor(&executor, target, minimum).await;
+        let original = state(&executor);
+        let mut intent = failover_configuration(&original, &admission().local_node);
+        intent.unit.current.data_loss += 1;
+        for replica in &mut intent.replicas.0 {
+            if replica.node != admission().local_node {
+                replica.up = false;
+                replica.state = NativeReplicaState::Dropped;
+                replica.current_role = NativeReplicaRole::None;
+            }
+        }
+        for invalid in 0..5 {
+            let mut bad = intent.clone();
+            match invalid {
+                0 => bad.service.persisted = true,
+                1 => bad.unit.current.configuration += 1,
+                2 => bad.replicas.0[0].instance += 1,
+                3 => bad.replicas.0[0].up = true,
+                _ => bad.unit.minimum = 0,
+            }
+            assert!(executor
+                .submit(reconfigure(bad))
+                .unwrap()
+                .wait(WAIT)
+                .await
+                .is_err());
+            assert!(effects(&executor).is_empty());
+            assert_eq!(state(&executor), original);
+        }
+        run(&executor, reconfigure(intent.clone())).await;
+        let actions = effects(&executor);
+        assert!(!actions.iter().any(|effect| matches!(
+            effect,
+            Effect::PeerGetLsn { .. } | Effect::UpdateConfiguration { .. }
+        )));
+        run(
+            &executor,
+            Command::CompleteStatus(Box::new(status_completion(&actions))),
+        )
+        .await;
+        let mut catchup = configured(&effects(&executor));
+        catchup.local.service_endpoint = "127.0.0.1:12349".into();
+        let mut stale = catchup.clone();
+        stale.local.instance += 1;
+        assert_eq!(
+            run(&executor, Command::CompleteConfiguration(Box::new(stale))).await,
+            Disposition::IgnoredStale
+        );
+        assert!(effects(&executor).is_empty());
+        let mut failed = catchup.clone();
+        failed.error = -7;
+        run(&executor, Command::CompleteConfiguration(Box::new(failed))).await;
+        assert_eq!(
+            state(&executor).swap.as_ref().unwrap().stage,
+            SwapStage::Catchup
+        );
+        assert!(effects(&executor).is_empty());
+        if changed {
+            catchup.error = STATE_CHANGED_ON_DATA_LOSS;
+            catchup.local.last_lsn = 5;
+        }
+        run(&executor, Command::CompleteConfiguration(Box::new(catchup))).await;
+        let end = configured(&effects(&executor));
+        assert_eq!(end.flags, NativeProxyFlags::END_RECONFIGURATION);
+        let mut wrong_stage = end.clone();
+        wrong_stage.error = STATE_CHANGED_ON_DATA_LOSS;
+        run(
+            &executor,
+            Command::CompleteConfiguration(Box::new(wrong_stage)),
+        )
+        .await;
+        assert!(effects(&executor).is_empty());
+        assert_eq!(
+            state(&executor).swap.as_ref().unwrap().stage,
+            SwapStage::End
+        );
+        run(&executor, Command::CompleteConfiguration(Box::new(end))).await;
+        let replies = effects(&executor);
+        assert!(matches!(
+            replies.as_slice(),
+            [Effect::DoReconfigurationReply(reply)]
+                if reply.replicas.0.len() == 1
+                    && reply.replicas.0[0].last_lsn == if changed { 5 } else { 8 }
+        ));
+        assert_eq!(state(&executor).runtime, original.runtime);
+        assert_eq!(state(&executor).usage, original.usage);
+        run(&executor, reconfigure(intent)).await;
+        assert_eq!(effects(&executor), replies);
+        finish(&store, &executor).await;
+    }
+}
+
+#[tokio::test]
 async fn failover_requires_both_progress_results_history_deactivation_and_final_commit() {
     let (store, executor, hooks) = setup(WAIT).await;
     active_survivor(&executor).await;

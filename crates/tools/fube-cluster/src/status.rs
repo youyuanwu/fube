@@ -3,6 +3,7 @@ use crate::{
     control::OperationOutcome,
     fm::{Desired, Observed},
 };
+use fube_data::{provider::fixture::DataLossObservation, ProviderSnapshot};
 use fube_ra::protocol::{Configuration, Epoch, FailoverUnit};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -327,6 +328,23 @@ pub struct NodeObservation {
     pub node_pid: u32,
     pub peer_idle: Option<PeerObservation>,
     pub local_replica: Option<ReplicaObservation>,
+    pub app_observation: ApplicationObservation,
+    #[serde(flatten)]
+    pub details: Map<String, Value>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ApplicationObservation {
+    pub idle_data: Option<ProviderObservation>,
+    pub data_loss: Option<DataLossObservation>,
+    pub opens: usize,
+    #[serde(flatten)]
+    pub details: Map<String, Value>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProviderObservation {
+    pub provider: ProviderSnapshot,
     #[serde(flatten)]
     pub details: Map<String, Value>,
 }
@@ -372,6 +390,7 @@ pub struct ReplicaObservation {
     pub retained_usage: u64,
     pub pre_open_failure: Option<CreationFailure>,
     pub runtime_open_failure: Option<CreationFailure>,
+    pub replica: PeerReplicaSnapshot,
     #[serde(flatten)]
     pub details: Map<String, Value>,
 }

@@ -13,11 +13,11 @@ pub(crate) use fube_node::control::wire;
 
 pub use control::{
     CommandAction, CommandRequest, OperationOutcome, OperationPhase, OperationState,
-    ReplicaRecovery,
+    ReplicaRecovery, MAX_COMMAND_BYTES,
 };
 pub use fm::Command;
 pub use fm::{Desired, Observed};
-pub use management::run as run_fm;
+pub use management::{run as run_fm, MAX_MANAGEMENT_RESPONSE_BYTES};
 use manager::Manager;
 pub use profile::Result;
 pub use profile::ServiceProfile;
@@ -979,6 +979,7 @@ pub async fn internal_node(config: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     include!("tests.rs");
+    mod quorum;
     mod restart;
 
     #[tokio::test]

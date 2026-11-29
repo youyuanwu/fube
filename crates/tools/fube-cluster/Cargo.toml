@@ -14,6 +14,7 @@ path = "src/fm_main.rs"
 
 [dependencies]
 clap.workspace = true
+fube-data = { workspace = true, features = ["qualification"] }
 fube-hosting = { path = "../../libs/fube-hosting" }
 fube-local-host = { path = "../../libs/fube-local-host" }
 fube-node = { path = "../../libs/fube-node" }

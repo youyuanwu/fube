@@ -345,6 +345,7 @@ name = "fube-cluster"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "fube-data",
  "fube-hosting",
  "fube-local-host",
  "fube-node",

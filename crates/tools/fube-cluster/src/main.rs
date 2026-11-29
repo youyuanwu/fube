@@ -1,5 +1,8 @@
 use clap::Parser;
-use fube_cluster::{Cluster, Command, Config, Result, ServiceProfile};
+use fube_cluster::{
+    Cluster, Command, Config, Result, ServiceProfile, MAX_COMMAND_BYTES,
+    MAX_MANAGEMENT_RESPONSE_BYTES,
+};
 use serde_json::json;
 use std::{io::Write, path::PathBuf, time::Duration};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -54,13 +57,13 @@ struct Arguments {
     internal_node: Option<PathBuf>,
 }
 
-struct Lines {
-    input: BufReader<tokio::io::Stdin>,
+struct Lines<R> {
+    input: BufReader<R>,
     bytes: Vec<u8>,
     discarding: bool,
     ended: bool,
 }
-impl Lines {
+impl<R: tokio::io::AsyncRead + Unpin> Lines<R> {
     async fn next(&mut self) -> Result<Option<Vec<u8>>> {
         if self.ended {
             return Ok(None);
@@ -81,7 +84,7 @@ impl Lines {
             }
             let newline = chunk.iter().position(|byte| *byte == b'\n');
             let count = newline.map_or(chunk.len(), |index| index + 1);
-            if self.bytes.len() + count > 4096 {
+            if self.bytes.len() + count > MAX_COMMAND_BYTES {
                 self.discarding = true;
                 self.bytes.clear();
             }
@@ -92,7 +95,7 @@ impl Lines {
             if newline.is_some() {
                 if self.discarding {
                     self.discarding = false;
-                    return Err("command line exceeds 4096 bytes".into());
+                    return Err(format!("command line exceeds {MAX_COMMAND_BYTES} bytes"));
                 }
                 return Ok(Some(std::mem::take(&mut self.bytes)));
             }
@@ -101,8 +104,8 @@ impl Lines {
 }
 fn output(value: &serde_json::Value) -> Result<()> {
     let bytes = serde_json::to_vec(value).map_err(|error| error.to_string())?;
-    if bytes.len() > 64 * 1024 {
-        return Err("foreground result exceeds 64 KiB".into());
+    if bytes.len() >= MAX_MANAGEMENT_RESPONSE_BYTES {
+        return Err("foreground result exceeds the management response budget".into());
     }
     let stdout = std::io::stdout();
     let mut lock = stdout.lock();
@@ -246,6 +249,45 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn foreground_accepts_full_loss_lists_and_resynchronizes_after_oversized_lines() {
+        let command = Command::new(
+            "recover",
+            fube_cluster::CommandAction::RecoverPartitionDataLoss {
+                partition: "01234567-89ab-cdef-0123-456789abcdef".into(),
+                losses: (1..64)
+                    .map(|node| fube_cluster::ReplicaRef {
+                        node,
+                        node_instance: u64::MAX,
+                        replica: i64::MAX,
+                        incarnation: i64::MAX,
+                    })
+                    .collect(),
+            },
+        );
+        let mut bytes = serde_json::to_vec(&command).unwrap();
+        bytes.push(b'\n');
+        assert!(bytes.len() > 4096);
+        let mut input = vec![b'x'; MAX_COMMAND_BYTES + 1];
+        input.push(b'\n');
+        input.extend_from_slice(&bytes);
+        let mut lines = Lines {
+            input: BufReader::new(input.as_slice()),
+            bytes: vec![],
+            discarding: false,
+            ended: false,
+        };
+        assert!(lines.next().await.is_err());
+        let received = lines.next().await.unwrap().unwrap();
+        assert_eq!(received, bytes);
+        assert_eq!(
+            serde_json::from_slice::<fube_cluster::CommandRequest>(&received)
+                .unwrap()
+                .action,
+            command.request().unwrap().action
+        );
+    }
 
     #[test]
     fn obsolete_recovery_mode_flags_are_rejected() {
