@@ -472,9 +472,13 @@ or serialized-record compatibility. Store revisions remain outside payloads.
 The current profile does not implement native upgrade/PLB/rebuild behavior;
 matching a record shape does not enable those features.
 
-No concrete provider implements the transactional interface yet. The running
-manager still commits admitted changes only in memory; durable commit-before-action
-integration, FM restart/reconnection and replication remain gated.
+`fube_ra_store::transaction::Store` supplies memory and SQLite implementations.
+Both use per-record snapshot isolation with overlapping-write/ABA conflict
+checks; SQLite atomically persists the changed records and store revision in a
+separate format/owner from RA records. The typed adapter is qualified against
+real SQLite commit/reopen as well as its focused scripted-boundary cases.
+The running manager still commits admitted changes only in memory; durable
+commit-before-action integration, FM restart/reconnection and replication remain gated.
 The existing RA `KeyValueStore` API and its backends are unchanged.
 
 ## Service profiles

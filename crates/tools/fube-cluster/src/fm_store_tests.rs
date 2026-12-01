@@ -718,6 +718,81 @@ async fn typed_adapter_groups_domain_records_and_uses_original_store_revision() 
 }
 
 #[tokio::test]
+async fn typed_adapter_commits_real_sqlite_groups_and_reloads_after_reopen() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let ledger = configured_ledger(3, 2);
+    let unit = ledger.catalog.units.values().next().unwrap();
+    let service = ledger.catalog.services.values().next().unwrap();
+    let root = support::parent().join(format!("fm-store-provider-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = root.join("fm.sqlite");
+    let identity = fube_ra_store::Identity {
+        deployment: "typed-fm-provider".into(),
+        node: "fm".into(),
+    };
+    let provider = fube_ra_store::transaction::Store::create_new(
+        &path,
+        identity.clone(),
+        fube_ra_store::Settings::default(),
+    )
+    .await
+    .unwrap();
+    let store = FailoverManagerStore::new(Arc::new(provider));
+    let mut transaction = store.transaction().await.unwrap();
+    transaction
+        .insert_service_with_units(service, std::slice::from_ref(unit))
+        .await
+        .unwrap();
+    let initial = transaction
+        .commit()
+        .unwrap()
+        .wait()
+        .await
+        .unwrap()
+        .sequence
+        .unwrap();
+    let mut transaction = store.transaction().await.unwrap();
+    let mut stored = transaction
+        .read::<model::FailoverUnit>(unit.store_key())
+        .await
+        .unwrap();
+    assert_eq!(stored.sequence(), Some(initial));
+    stored.data.lookup_version += 1;
+    transaction.update(&stored).await.unwrap();
+    let updated = transaction
+        .commit()
+        .unwrap()
+        .wait()
+        .await
+        .unwrap()
+        .sequence
+        .unwrap();
+    assert!(updated > initial);
+    assert!(store.close().await.unwrap().is_clean());
+    let provider = fube_ra_store::transaction::Store::open_existing(
+        &path,
+        identity,
+        fube_ra_store::Settings::default(),
+    )
+    .await
+    .unwrap();
+    let store = FailoverManagerStore::new(Arc::new(provider));
+    let mut transaction = store.transaction().await.unwrap();
+    let units = transaction.load_all::<model::FailoverUnit>().await.unwrap();
+    let services = transaction.load_all::<model::ServiceInfo>().await.unwrap();
+    assert_eq!(units.len(), 1);
+    assert_eq!(units[0].data.lookup_version, unit.lookup_version + 1);
+    assert_eq!(units[0].sequence(), Some(updated));
+    assert_eq!(services.len(), 1);
+    assert_eq!(services[0].data, *service);
+    transaction.rollback().await.unwrap();
+    assert!(store.close().await.unwrap().is_clean());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn typed_transactions_read_update_enumerate_and_delete_their_staged_values() {
     for update in [false, true] {
         let unit = unit();

@@ -1,9 +1,46 @@
-//! Declaration-only transactional typed-record contract for FM storage providers.
+//! Transactional typed-record contract and local memory/SQLite providers.
 //!
 //! This extends neither [`crate::KeyValueStore`] nor its existing implementations:
-//! [`crate::Store`], memory and SQLite do not implement this interface yet.
+//! [`Store`] is a separate owner with a distinct on-disk format.
 //! Local and future replicated providers must preserve the same logical contract;
 //! replication, role admission and recovery remain provider/owner responsibilities.
+//!
+//! The local providers use per-record snapshot isolation: reads are stable and
+//! disjoint writers may commit, but any intervening committed write to a written
+//! key conflicts, including insert/delete ABA. Predicate reads do not provide
+//! serializability. Deleted-key revisions remain until older transactions retire.
+//!
+//! [`crate::Settings`] bounds retained snapshots/staged bytes and transaction/
+//! commit count together. `operation_timeout` bounds an uncommitted transaction's
+//! lifetime and, separately, queue-inclusive commit supervision. Timeout of an
+//! admitted commit fences the store without cancelling its worker. Enumeration
+//! copies are bounded by `max_snapshot_bytes`; caller-retained outputs/expired
+//! handles are outside admission accounting. Committed roots have their separate
+//! `max_stored_bytes`/`max_records` limits, including retained deletion history.
+//! A snapshot must fit remaining `max_queued_bytes` to admit its transaction.
+//! Local revisions stop at `i64::MAX` with Capacity, never wrap or get reused.
+//!
+//! Local staging/reads are bounded in-memory operations; the dedicated worker
+//! owns all SQLite IO and atomic commits independently of the caller's runtime.
+//! Close retires uncommitted transactions and drains admitted commits/cleanup.
+//! `Stats` counts active transactions plus commits; `CloseReport` counts admitted
+//! commits (including read-only), not individual staging/read calls.
+//!
+//! ```
+//! use fube_ra_store::{transaction::Store, Record, RecordId, Settings};
+//! async fn example() -> fube_ra_store::Result<()> {
+//!     let store = Store::memory(Settings::default()).await?;
+//!     let mut transaction = store.create_transaction().await?;
+//!     transaction.insert(Record {
+//!         key: RecordId::new("service", "fabric:/example"),
+//!         value: b"opaque record".to_vec(),
+//!     }).await?;
+//!     let commit = transaction.commit()?;
+//!     commit.wait().await?;
+//!     assert!(store.close().await?.is_clean());
+//!     Ok(())
+//! }
+//! ```
 //!
 //! Native reference: Service Fabric revision `3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d`,
 //! [`IStoreBase`][transactions] and [`IReplicatedStore`][records]. This is a Rust
@@ -14,6 +51,13 @@
 
 use crate::{CloseReport, Error, Record, RecordId, Result, Stats, StoreFuture};
 use std::{num::NonZeroU64, time::Duration};
+
+mod local;
+mod sqlite;
+pub use local::Store;
+
+#[cfg(test)]
+mod tests;
 
 /// Store-generated committed revision, independent of FM generations and epochs.
 ///
@@ -33,6 +77,8 @@ pub enum VersionCheck {
     /// Ignore the row revision, not the transaction's isolation/conflict checks.
     /// Mutating a staged value must retain all checks on its original write.
     Any,
+    /// Compare the original committed row in this transaction's snapshot,
+    /// including when this transaction has already staged an update to it.
     Exact(SequenceNumber),
 }
 

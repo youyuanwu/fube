@@ -2,7 +2,8 @@
 //!
 //! The manager remains in memory. [`FailoverManagerStore`] supplies typed,
 //! versioned record codecs and grouped transactions over the provider interface.
-//! No concrete provider, FM restart or replicated-service lifecycle is enabled.
+//! Local memory/SQLite providers implement the interface, but the running FM
+//! does not yet use persistence, restart or a replicated-service lifecycle.
 //!
 //! This uncalled consumer checks the public object-safe boundary, conditional
 //! writes, owned commit observation and Send futures without a mock backend.
