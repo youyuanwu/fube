@@ -124,13 +124,20 @@ impl Manager {
                 .and_then(|metadata| metadata.profile.as_ref()),
         )?;
         verify_fencing(&receipt)?;
-        let body = self.ledger.record_node_down(index, receipt)?;
+        let body = self
+            .update(
+                |ledger| ledger.record_node_down(index, receipt),
+                |manager, ledger, body| {
+                    body.as_ref()
+                        .map(|body| manager.configuration_action(ledger, body))
+                        .transpose()
+                        .map(|action| action.into_iter().collect())
+                },
+            )
+            .await?;
         if let Some(link) = self.children[index].link.take() {
             self.children[index].launch.generation = link.generation();
             link.close().await?;
-        }
-        if let Some(body) = &body {
-            self.send_configuration(body).await?;
         }
         let failure = self.ledger.node_failures.last().unwrap();
         Ok(NodeDownStatus {
@@ -156,7 +163,9 @@ impl Manager {
     }
 
     pub(crate) async fn prepare_node_restart(&mut self, index: usize) -> Result<Launch> {
-        let mut launch = self.ledger.prepare_node_restart(index)?;
+        let mut launch = self
+            .update_only(|ledger| ledger.prepare_node_restart(index))
+            .await?;
         launch.generation = self.children[index].generation();
         let previous = self.children[index].launch.node.clone();
         self.targets
@@ -171,7 +180,8 @@ impl Manager {
                 wire::deadline(),
             )
             .await?;
-        self.ledger.install_node_restart(index, launch.clone())?;
+        self.update_only(|ledger| ledger.install_node_restart(index, launch.clone()))
+            .await?;
         self.children[index] = Connection {
             launch: launch.clone(),
             node_pid: 0,

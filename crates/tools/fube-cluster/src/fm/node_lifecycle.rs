@@ -2,6 +2,7 @@ use super::*;
 use crate::profile::{NodeDownReceipt, Peer};
 use fube_ra::protocol::{NativeReplicaRole, NativeReplicaState};
 
+#[derive(Clone)]
 pub(crate) struct NodeFailure {
     pub index: usize,
     pub receipt: NodeDownReceipt,
@@ -216,7 +217,13 @@ impl Ledger {
         placement.observed = Observed::Down;
         placement.pending = None;
         placement.error = None;
-        let operations = [placement.create_op.clone(), placement.delete_op.clone()];
+        let control = placement.node_control.take().map(|(op, _, _)| op);
+        placement.node_control_retry_at = None;
+        let operations = [
+            placement.create_op.clone(),
+            placement.delete_op.clone(),
+            control,
+        ];
         self.node_failures.push(failure);
         for operation in operations.into_iter().flatten() {
             self.complete(

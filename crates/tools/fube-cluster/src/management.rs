@@ -248,6 +248,13 @@ pub async fn run(path: &Path) -> Result<()> {
         .map(|path| read_json(path))
         .collect::<Result<Vec<Launch>>>()?;
     let mut manager = Manager::new(launches)?;
+    let store_directory = manager.ledger.placements[0]
+        .launch
+        .directory
+        .parent()
+        .ok_or("FM Node directory has no deployment parent")?
+        .join("fm-store");
+    manager.use_sqlite_store(&store_directory)?;
     manager.ledger.recovery_mode = manifest.recovery_mode;
     let mut lines = Lines::new(BufReader::new(tokio::io::stdin()), LIMIT);
     let mut expected = 1u64;

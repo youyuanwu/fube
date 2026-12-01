@@ -22,7 +22,7 @@ mod peer_client;
 mod peer_intake;
 mod session;
 mod targets;
-pub use bootstrap::LfumUploadRequest;
+pub use bootstrap::{DeferredReply, LfumUploadRequest, ReplyOutcome};
 pub(super) use fm_client::FmClient;
 pub(super) use fm_intake::{generation_parts, Incoming as FmIncoming};
 pub use fm_server::{FmPayload, FmReport};

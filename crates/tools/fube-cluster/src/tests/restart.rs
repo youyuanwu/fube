@@ -228,6 +228,24 @@ fn proof(ledger: &Ledger, index: usize) -> NodeDownReceipt {
     }
 }
 
+#[test]
+fn node_down_retires_the_control_owner_without_erasing_its_logical_node_policy() {
+    let mut ledger = ledger();
+    let node = admitted_node_record(&ledger.placements[0]);
+    let key = crate::model::node_key(&node.instance);
+    ledger.catalog.nodes.insert(key.clone(), node);
+    ledger
+        .accept(command("deactivate", "deactivate", Some(1)))
+        .unwrap();
+    let intent = ledger.catalog.nodes[&key].activation_intent.clone();
+    let receipt = proof(&ledger, 0);
+    ledger.record_node_down(0, receipt).unwrap();
+    assert_eq!(ledger.result("deactivate")["state"], "unknown");
+    assert!(ledger.placements[0].status()["node_control_pending"].is_null());
+    assert_eq!(ledger.catalog.nodes[&key].activation_intent, intent);
+    assert!(!ledger.catalog.nodes[&key].is_up);
+}
+
 fn completed(body: &DoReconfiguration) -> ConfigurationReply {
     let mut reply = ConfigurationReply {
         unit: body.configuration.unit.clone(),
@@ -384,6 +402,7 @@ fn node_down_intent_uses_canonical_membership_not_archived_reply() {
             replica_uploaded: true,
             activated: true,
             activation_sequence: 1,
+            activation_intent: None,
             state_removed: false,
             last_updated: std::time::SystemTime::now(),
         },

@@ -250,6 +250,14 @@ impl FailoverUnit {
     }
 }
 
+/// Supported target/sequence subset of native NodeDeactivationInfo, not its safety-check batches.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeActivationIntent {
+    pub activate: bool,
+    pub sequence: i64,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeInfo {
@@ -261,6 +269,7 @@ pub struct NodeInfo {
     pub replica_uploaded: bool,
     pub activated: bool,
     pub activation_sequence: i64,
+    pub activation_intent: Option<NodeActivationIntent>,
     pub state_removed: bool,
     pub last_updated: SystemTime,
 }

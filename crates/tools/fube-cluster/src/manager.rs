@@ -10,6 +10,9 @@ use std::{path::Path, time::Duration};
 use tokio::time::Instant;
 use wire::{FmReport, Link, NodeClient, NodeRequest, Target, Targets};
 
+mod commit;
+use commit::{Action, CommitQueue};
+
 pub(crate) struct Connection {
     pub(crate) launch: Launch,
     pub(crate) node_pid: u32,
@@ -25,20 +28,38 @@ impl Connection {
     }
 }
 
+#[derive(Clone)]
+struct MessageTask {
+    index: usize,
+    node: NodeInstance,
+    link: Link,
+    generation: GenerationHeader,
+    report: FmReport,
+}
+
+struct MessageUpdate {
+    next: Box<Ledger>,
+    actions: Vec<Action>,
+}
+
 /// Ephemeral FM authority over original native Node sessions; never spawns a Node.
 pub struct Manager {
     pub(crate) profile: ServiceProfile,
     pub(crate) deployment: String,
     pub(crate) ledger: Ledger,
     pub(crate) children: Vec<Connection>,
-    pub(crate) peer_idle_requested: bool,
     pub(crate) finished: Option<Value>,
     pub(crate) targets: Targets,
     pub(crate) progressing_io: bool,
+    commits: CommitQueue,
 }
 impl Manager {
     // Fence prior ordered ingress without claiming native completion or cancelling a consuming pump.
     pub(crate) async fn quiesce(&mut self) -> Result<()> {
+        self.commits.advance(&mut self.ledger, true).await?;
+        if self.commits.retry_task().is_some() {
+            self.process_message_task().await?;
+        }
         self.finished = Some(json!({"state":"closing"}));
         for index in 0..self.children.len() {
             if !self.ledger.placements[index].link_alive {
@@ -99,6 +120,10 @@ impl Manager {
     pub(crate) async fn close(&mut self) -> Result<()> {
         self.finished = Some(json!({"state":"closed"}));
         let mut errors = Vec::new();
+        if let Err(error) = self.commits.close(&mut self.ledger).await {
+            errors.push(error);
+        }
+        self.synchronize_metadata();
         for child in &mut self.children {
             if let Some(link) = child.link.take() {
                 if let Err(error) = link.close().await {
@@ -165,14 +190,17 @@ impl Manager {
             deployment: first.deployment.clone(),
             ledger: Ledger::new(launches),
             children: Vec::new(),
-            peer_idle_requested: false,
             finished: None,
             targets,
             progressing_io: false,
+            commits: CommitQueue::new(),
         })
     }
 
     pub(crate) async fn attach(&mut self, index: usize, metadata: Metadata) -> Result<Metadata> {
+        if self.commits.busy() {
+            return Err("FM update owner is awaiting its original commit/actions".into());
+        }
         let launch = self
             .ledger
             .placements
@@ -216,7 +244,13 @@ impl Manager {
         self.children[index].link = Some(self.targets.connect(&launch.node, end).await?);
         self.ledger.placements[index].link_alive = true;
         loop {
-            self.pump(index).await?;
+            if let Err(error) = self.pump(index).await {
+                if self.commits.reply_failed {
+                    eprintln!("FM bootstrap reply retired after commit: {error}");
+                } else {
+                    return Err(error);
+                }
+            }
             if self.ledger.placements[index].bootstrap == Bootstrap::Metadata
                 && launch
                     .directory
@@ -280,6 +314,11 @@ impl Manager {
         Ok(())
     }
     pub(crate) async fn pump(&mut self, index: usize) -> Result<()> {
+        if self.commits.busy() {
+            return Err("FM update owner is awaiting its original commit/actions".into());
+        }
+        self.commits.store_failed = false;
+        self.commits.reply_failed = false;
         let Some(link) = self.children[index].link.as_ref() else {
             return Ok(());
         };
@@ -302,41 +341,58 @@ impl Manager {
         let link = self.children[index]
             .link
             .as_ref()
-            .ok_or("original node link absent")?;
+            .ok_or("original node link absent")?
+            .clone();
         let action = incoming.action()?;
         let generation = self.children[index].generation();
         match action.as_str() {
             "LFUMUpload" => {
-                let header = incoming
+                let (body, reply) = incoming
                     .reply
                     .take()
                     .ok_or("LFUMUpload missing consuming reply authority")?
-                    .lfum_upload(link, |body| self.ledger.lfum_upload(index, body))
+                    .prepare_lfum_upload(&link)
                     .await?;
-                if self.ledger.generation.as_ref().is_some_and(|round| {
-                    round.number == header.number && round.uploads[index].is_some()
-                }) {
-                    link.advance_generation(&header);
-                }
+                self.update(
+                    |ledger| ledger.lfum_upload(index, body),
+                    |_, ledger, header| {
+                        let header = header.clone();
+                        let advance = ledger.generation.as_ref().is_some_and(|round| {
+                            round.number == header.number && round.uploads[index].is_some()
+                        });
+                        Ok(vec![Action::owned(index, async move {
+                            let outcome = reply.send((), header.clone()).await?;
+                            if advance && outcome == wire::ReplyOutcome::HandedOff {
+                                link.advance_generation(&header);
+                            }
+                            Ok(outcome)
+                        })])
+                    },
+                )
+                .await
+                .map_err(|error| format!("FM LFUMUpload completion: {error}"))?;
                 return Ok(());
             }
             "NodeUp" => {
-                let placement = &mut self.ledger.placements[index];
                 let metadata = self.children[index]
                     .metadata
                     .as_ref()
                     .ok_or("missing original listener")?;
-                let context = incoming
+                let address = metadata.address;
+                let (body, reply) = incoming
                     .reply
                     .take()
-                    .ok_or("NodeUp missing consuming reply authority")?;
-                let (ack, _) = context
-                    .node_up(link, |body| {
+                    .ok_or("NodeUp missing consuming reply authority")?
+                    .prepare_node_up(&link)
+                    .await?;
+                self.update(
+                    |ledger| {
+                        let placement = &mut ledger.placements[index];
                         body.validate_fresh_stateless().map_err(err)?;
                         let expected = NodeUp::fresh_stateless(
                             placement.launch.name(),
                             "fube-cluster-local".into(),
-                            metadata.address,
+                            address,
                             FabricVersionInstance::native_default(),
                         )
                         .map_err(err)?;
@@ -346,52 +402,134 @@ impl Manager {
                                     .into(),
                             );
                         }
+                        let key = crate::model::node_key(&placement.launch.node);
                         if placement.bootstrap == Bootstrap::NodeUp {
+                            let previous = ledger.catalog.nodes.get(&key);
+                            if previous.is_some_and(|node| {
+                                node.instance.instance > placement.launch.node.instance
+                            }) {
+                                return Err(
+                                    "NodeUp cannot regress the canonical Node incarnation".into()
+                                );
+                            }
+                            let (activated, sequence, intent) =
+                                previous.map_or((true, 1, None), |node| {
+                                    (
+                                        node.activated,
+                                        node.activation_sequence,
+                                        node.activation_intent.clone(),
+                                    )
+                                });
                             placement.node_description = Some(body.node.clone());
-                            placement.activation_sequence = 1;
-                            placement.activated = true;
+                            placement.activation_sequence =
+                                intent.as_ref().map_or(sequence, |intent| intent.sequence);
+                            placement.activated =
+                                intent.as_ref().map_or(activated, |intent| intent.activate);
+                            ledger.catalog.nodes.insert(
+                                key.clone(),
+                                crate::model::NodeInfo {
+                                    instance: placement.launch.node.clone(),
+                                    description: placement
+                                        .node_description
+                                        .clone()
+                                        .expect("validated NodeUp"),
+                                    is_up: true,
+                                    replica_uploaded: false,
+                                    activated,
+                                    activation_sequence: sequence,
+                                    activation_intent: intent,
+                                    state_removed: false,
+                                    last_updated: std::time::SystemTime::now(),
+                                },
+                            );
+                            placement.bootstrap = Bootstrap::FinalUpload;
                         }
-                        let mut ack = NodeUpAck::fresh_activated(
-                            body.node.version,
-                            placement.activation_sequence,
-                        )
-                        .map_err(err)?;
-                        ack.activated = placement.activated;
-                        Ok((ack, generation))
-                    })
-                    .await?;
-                if placement.bootstrap == Bootstrap::NodeUp {
-                    self.ledger.catalog.nodes.insert(
-                        crate::model::node_key(&placement.launch.node),
-                        crate::model::NodeInfo {
-                            instance: placement.launch.node.clone(),
-                            description: placement
-                                .node_description
-                                .clone()
-                                .expect("validated NodeUp"),
-                            is_up: true,
-                            replica_uploaded: false,
-                            activated: ack.activated,
-                            activation_sequence: ack.activation_sequence,
-                            state_removed: false,
-                            last_updated: std::time::SystemTime::now(),
-                        },
-                    );
-                    placement.bootstrap = Bootstrap::FinalUpload;
-                }
+                        let node = ledger
+                            .catalog
+                            .nodes
+                            .get(&key)
+                            .ok_or("NodeUp reply requires its canonical Node record")?;
+                        let (activated, sequence) = node.activation_intent.as_ref().map_or(
+                            (placement.activated, placement.activation_sequence),
+                            |intent| (intent.activate, intent.sequence),
+                        );
+                        let mut ack =
+                            NodeUpAck::fresh_activated(body.node.version, sequence).map_err(err)?;
+                        ack.activated = activated;
+                        Ok(ack)
+                    },
+                    |_, _, ack| {
+                        let ack = ack.clone();
+                        Ok(vec![Action::owned(index, async move {
+                            reply.send(ack, generation).await
+                        })])
+                    },
+                )
+                .await?;
                 return Ok(());
             }
             _ => {}
         }
-        match incoming.fm_report(link)? {
+        let report = incoming.fm_report(&link)?;
+        self.commits.admit_task(MessageTask {
+            index,
+            node: self.children[index].launch.node.clone(),
+            link,
+            generation,
+            report,
+        })?;
+        self.process_message_task().await
+    }
+
+    async fn process_message_task(&mut self) -> Result<()> {
+        let task = self
+            .commits
+            .retry_task()
+            .ok_or("FM message task is not ready")?;
+        match self.build_message_update(task) {
+            Ok(Some(update)) => self.submit_task_update(update.next, update.actions).await,
+            Ok(None) => {
+                self.commits.discard_task();
+                Ok(())
+            }
+            Err(error) => {
+                self.commits.discard_task();
+                Err(error)
+            }
+        }
+    }
+
+    fn build_message_update(&self, task: MessageTask) -> Result<Option<MessageUpdate>> {
+        let MessageTask {
+            index,
+            node,
+            link,
+            generation,
+            report,
+        } = task;
+        if self
+            .children
+            .get(index)
+            .is_none_or(|child| child.launch.node != node)
+        {
+            return Err("retained FM message belongs to a different Node incarnation".into());
+        }
+        let mut next = Box::new(self.ledger.clone());
+        if matches!(report, FmReport::AddReplicaReply(_)) {
+            if let Some((receipt, pid)) = self.repair_host_receipt()? {
+                next.repaired_host(&receipt, pid)?;
+            }
+        }
+        let mut actions = Vec::new();
+        match report {
             FmReport::ReplicaEndpointUpdated(payload) => {
                 let (body, owner) = payload.into_parts()?;
                 if owner != Owner::Fm {
                     return Err("FMM endpoint publication is gated".into());
                 }
-                if let Some(reply) = self.ledger.endpoint_updated(index, body)? {
+                if let Some(reply) = next.endpoint_updated(index, body)? {
                     let request = NodeRequest::replica_endpoint_updated_reply(&reply, &generation)?;
-                    NodeClient::new(link)?.send(request).await?;
+                    actions.push(Action::send(index, &link, request)?);
                 }
             }
             FmReport::DoReconfigurationReply(payload) => {
@@ -399,102 +537,97 @@ impl Manager {
                 if owner != Owner::Fm {
                     return Err("FMM configuration reply is gated".into());
                 }
-                self.ledger.configuration_reply(index, body)?;
+                next.configuration_reply(index, body)?;
             }
             FmReport::ChangeConfiguration(payload) => {
                 let (body, owner) = payload.into_parts()?;
                 if owner != Owner::Fm {
                     return Err("FMM candidate redirection is gated".into());
                 }
-                if let Some(reply) =
-                    self.ledger
-                        .change_configuration(index, body, Instant::now())?
-                {
+                if let Some(reply) = next.change_configuration(index, body, Instant::now())? {
                     let request = NodeRequest::change_configuration_reply(&reply, &generation)?;
-                    NodeClient::new(link)?.send(request).await?;
+                    actions.push(Action::send(index, &link, request)?);
                     if self.finished.is_none() {
-                        let next = &self
-                            .ledger
+                        let body = &next
                             .swap
                             .as_ref()
                             .ok_or("missing redirected failover")?
                             .body;
-                        self.send_configuration(next).await?;
+                        actions.push(self.configuration_action(&next, body)?);
                     }
                 }
             }
             FmReport::GenerationUpdateReject(payload) => {
                 let (current, _) = payload.into_parts()?;
-                if let Some(round) = &mut self.ledger.generation {
+                if let Some(round) = &mut next.generation {
                     round.reject(&current)?;
                 }
             }
             FmReport::ServiceTypeStatus { enabled, payload } => {
                 let (body, _) = payload.into_parts()?;
-                let reply = self.ledger.type_status(index, enabled, &body)?;
+                let reply = next.type_status(index, enabled, &body)?;
                 let request = if enabled {
                     NodeRequest::service_type_enabled_reply(&reply, &generation)
                 } else {
                     NodeRequest::service_type_disabled_reply(&reply, &generation)
                 }?;
-                NodeClient::new(link)?.send(request).await?;
+                actions.push(Action::send(index, &link, request)?);
             }
             FmReport::NodeActivationReply { activate, payload } => {
                 let (body, owner) = payload.into_parts()?;
                 if owner != Owner::Fm {
                     return Err("FMM activation unsupported".into());
                 }
-                self.ledger.node_control_reply(index, activate, body)?;
+                next.node_control_reply(index, activate, body)?;
             }
             FmReport::NodeUpdateServiceReply(payload) => {
                 let (body, owner) = payload.into_parts()?;
                 if owner != Owner::Fm {
                     return Err("FMM service update unsupported".into());
                 }
-                self.ledger.service_reply(index, body)?;
+                next.service_reply(index, body)?;
             }
             FmReport::ReportLoad(payload) => {
-                self.ledger.load(index, payload.into_parts()?.0)?;
+                next.load(index, payload.into_parts()?.0)?;
             }
             FmReport::ReplicaUp(payload) => {
                 let (body, owner) = payload.into_parts()?;
                 if owner != Owner::Fm {
                     return Err("FMM report unsupported".into());
                 }
-                if self.ledger.generation_pending() {
-                    return Ok(()); // Rebuild cannot acknowledge inventory without LFUM support.
+                if next.generation_pending() {
+                    return Ok(None); // Rebuild cannot acknowledge inventory without LFUM support.
                 }
-                let response = self.ledger.report(index, &body)?;
+                let response = next.report(index, &body)?;
                 let Some(response) = response else {
-                    return Ok(()); // Known retired lifetime: no semantic ACK or link loss.
+                    return Ok(None); // Known retired lifetime: no semantic ACK or link loss.
                 };
                 if !body.replicas.0.is_empty()
-                    && self.ledger.placements[index].bootstrap == Bootstrap::Admitted
+                    && next.placements[index].bootstrap == Bootstrap::Admitted
                 {
-                    self.ledger.down(index);
+                    next.down(index);
                 }
                 let request = NodeRequest::replica_up_reply(&response, &generation)?;
-                NodeClient::new(link)?.send(request).await?;
-                if self.ledger.placements[index].bootstrap == Bootstrap::FinalUpload {
-                    self.ledger.placements[index].bootstrap = Bootstrap::Metadata;
+                actions.push(Action::send(index, &link, request)?);
+                if next.placements[index].bootstrap == Bootstrap::FinalUpload {
+                    next.placements[index].bootstrap = Bootstrap::Metadata;
                 }
             }
             FmReport::ServiceTypeNotification(payload) => {
                 let (body, _) = payload.into_parts()?;
-                let admitted = self.ledger.placements[index].notification(&body)?;
+                let admitted = next.placements[index].notification(&body)?;
                 if !admitted.infos.0.is_empty() {
-                    self.ledger.placements[index].catalog_notified = true;
+                    next.placements[index].catalog_notified = true;
                 }
                 let request = NodeRequest::service_type_notification_reply(&admitted, &generation)?;
-                NodeClient::new(link)?.send(request).await?;
+                actions.push(Action::send(index, &link, request)?);
             }
             FmReport::AddReplicaReply(payload) => {
                 let (body, owner) = payload.into_parts()?;
                 if owner != Owner::Fm || !self.profile.peer_replicas() {
                     return Err("AddReplicaReply requires the original peer-idle FM profile".into());
                 }
-                self.read_repair_host()?;
-                self.ledger.idle_reply(index, body)?;
+                next.idle_reply(index, body)?;
             }
             FmReport::RemoveReplicaReply(payload) => {
                 let (body, owner) = payload.into_parts()?;
@@ -503,7 +636,7 @@ impl Manager {
                         "RemoveReplicaReply requires the original peer-idle FM profile".into(),
                     );
                 }
-                self.ledger.idle_removal_reply(index, body)?;
+                next.idle_removal_reply(index, body)?;
             }
             FmReport::LifecycleReply {
                 primary,
@@ -517,12 +650,42 @@ impl Manager {
                 if owner != Owner::Fm {
                     return Err("FMM semantic reply unsupported".into());
                 }
-                self.ledger.reply(index, body, removing)?;
+                next.reply(index, body, removing)?;
             }
         }
-        Ok(())
+        Ok(Some(MessageUpdate { next, actions }))
     }
     pub async fn drive(&mut self) {
+        if self.finished.is_some() {
+            return;
+        }
+        if self.commits.busy() {
+            let result = self.commits.advance(&mut self.ledger, false).await;
+            self.synchronize_metadata();
+            match result {
+                Ok(true) => self.progressing_io = false,
+                Ok(false) => return,
+                Err(error) => {
+                    eprintln!("FM commit/action completion failed: {error}");
+                    self.progressing_io = false;
+                    return;
+                }
+            }
+            if let Some(task) = self.commits.retry_task() {
+                self.progressing_io = false;
+                if let Err(error) = self.process_message_task().await {
+                    eprintln!("FM retained message task failed: {error}");
+                    if !self.commits.store_failed
+                        && !self.commits.reply_failed
+                        && !self.commits.busy()
+                    {
+                        self.ledger.lost(task.index, error);
+                        task.link.retire();
+                    }
+                    return;
+                }
+            }
+        }
         if self.progressing_io {
             self.interrupt_progress(
                 "previous FM progress was interrupted; original control authority is unknown",
@@ -535,7 +698,10 @@ impl Manager {
             }
             let result = self.pump(index).await;
             self.progressing_io = true;
-            let result = result.and_then(|()| self.read_retirement(index));
+            let result = match result {
+                Ok(()) => self.read_retirement(index).await,
+                Err(error) => Err(error),
+            };
             let result = match result {
                 Ok(()) if self.ledger.generation_pending() => self.retry_generation(index).await,
                 Ok(()) => self.retry_primary(index).await,
@@ -572,6 +738,11 @@ impl Manager {
                 result => result,
             };
             if let Err(error) = result {
+                if self.commits.store_failed || self.commits.reply_failed || self.commits.busy() {
+                    eprintln!("FM update not published: {error}");
+                    self.progressing_io = false;
+                    return;
+                }
                 self.ledger.lost(index, error);
                 if let Some(link) = &self.children[index].link {
                     link.retire();
@@ -581,9 +752,19 @@ impl Manager {
             self.progressing_io = true;
         }
         if let Err(error) = self.advance_initial_membership().await {
+            if self.commits.store_failed || self.commits.reply_failed || self.commits.busy() {
+                eprintln!("FM membership update not published: {error}");
+                self.progressing_io = false;
+                return;
+            }
             self.ledger.lost(0, error);
         }
         if let Err(error) = self.advance_repair().await {
+            if self.commits.store_failed || self.commits.reply_failed || self.commits.busy() {
+                eprintln!("FM repair update not published: {error}");
+                self.progressing_io = false;
+                return;
+            }
             self.ledger
                 .lost(self.ledger.repair_destination_index().unwrap_or(0), error);
         }
@@ -593,6 +774,10 @@ impl Manager {
 
     pub(crate) fn interrupt_progress(&mut self, error: &str) {
         eprintln!("{error}");
+        if self.commits.busy() {
+            self.progressing_io = false;
+            return;
+        }
         for index in 0..self.children.len() {
             if self.ledger.placements[index].link_alive {
                 self.ledger.lost(index, error.into());
@@ -631,12 +816,18 @@ impl Manager {
                 .iter()
                 .all(|idle| idle.reply.as_ref().is_some_and(|reply| reply.error == 0))
             {
-                let body = self.ledger.request_idle_on(destination, Instant::now())?;
-                self.send_idle(&body).await?;
+                self.update(
+                    |ledger| ledger.request_idle_on(destination, Instant::now()),
+                    |manager, ledger, body| Ok(vec![manager.idle_action(ledger, body)?]),
+                )
+                .await?;
             }
         } else if self.ledger.idle_view().ready {
-            let body = self.ledger.request_configuration(Instant::now())?;
-            self.send_configuration(&body).await?;
+            self.update(
+                |ledger| ledger.request_configuration(Instant::now()),
+                |manager, ledger, body| Ok(vec![manager.configuration_action(ledger, body)?]),
+            )
+            .await?;
         }
         Ok(())
     }
@@ -648,7 +839,10 @@ impl Manager {
         {
             return Err("Primary repair requires the original running configured cluster".into());
         }
-        if self.ledger.begin_primary_repair(Instant::now())? {
+        if self
+            .update_only(|ledger| ledger.begin_primary_repair(Instant::now()))
+            .await?
+        {
             self.request_repair_build().await?;
         }
         Ok(self.ledger.repair_status())
@@ -662,15 +856,16 @@ impl Manager {
         {
             return Err("Secondary repair requires the original running cluster".into());
         }
-        if let Some(body) = self
-            .ledger
-            .begin_secondary_repair(usize::from(destination - 1), Instant::now())?
-        {
-            if let Err(error) = self.send_configuration(&body).await {
-                self.ledger.lost(self.ledger.primary_index(), error.clone());
-                return Err(error);
-            }
-        }
+        self.update(
+            |ledger| ledger.begin_secondary_repair(usize::from(destination - 1), Instant::now()),
+            |manager, ledger, body| {
+                body.as_ref()
+                    .map(|body| manager.configuration_action(ledger, body))
+                    .transpose()
+                    .map(|action| action.into_iter().collect())
+            },
+        )
+        .await?;
         Ok(self.ledger.repair_status())
     }
 
@@ -679,8 +874,11 @@ impl Manager {
         if self.finished.is_some() {
             return Err("repair cancellation requires the original running cluster".into());
         }
-        let body = self.ledger.cancel_repair_build(Instant::now())?;
-        self.send_idle_removal(&body).await?;
+        self.update(
+            |ledger| ledger.cancel_repair_build(Instant::now()),
+            |manager, ledger, body| Ok(vec![manager.removal_action(ledger, body)?]),
+        )
+        .await?;
         Ok(self.ledger.repair_status())
     }
 
@@ -693,24 +891,12 @@ impl Manager {
             .ledger
             .repair_destination_index()
             .ok_or("missing repair destination")?;
-        let body = self.ledger.delete_cancelled_repair()?;
-        self.send_repair_deletion(destination, &body).await?;
+        self.update(
+            |ledger| ledger.delete_cancelled_repair(),
+            |manager, _, body| Ok(vec![manager.deletion_action(destination, body)?]),
+        )
+        .await?;
         Ok(self.ledger.repair_status())
-    }
-
-    pub(crate) async fn send_repair_deletion(
-        &self,
-        destination: usize,
-        body: &DeleteReplica,
-    ) -> Result<()> {
-        let child = &self.children[destination];
-        let link = child
-            .link
-            .as_ref()
-            .ok_or("original repair destination link absent")?;
-        NodeClient::new(link)?
-            .send(NodeRequest::delete_replica(body, &child.generation())?)
-            .await
     }
 
     /// Replace one processed lost member on an explicitly selected unused Node.
@@ -721,38 +907,31 @@ impl Manager {
         {
             return Err("replacement requires the original running Node pool".into());
         }
-        if self.ledger.begin_spare_replacement(
-            usize::from(destination - 1),
-            None,
-            Instant::now(),
-        )? {
+        if self
+            .update_only(|ledger| {
+                ledger.begin_spare_replacement(usize::from(destination - 1), None, Instant::now())
+            })
+            .await?
+        {
             self.request_repair_build().await?;
         }
         Ok(self.ledger.repair_status())
     }
 
     pub(crate) async fn request_repair_build(&mut self) -> Result<()> {
-        let destination = self
-            .ledger
-            .repair_destination_index()
-            .ok_or("missing failed replica")?;
-        let body = self
-            .ledger
-            .repair
-            .as_ref()
-            .expect("repair")
-            .build
-            .body
-            .clone();
-        if let Err(error) = self.send_idle(&body).await {
-            self.ledger.lost(destination, error.clone());
-            return Err(error);
-        }
-        self.ledger.repair.as_mut().expect("repair").host_requested = true;
-        Ok(())
+        self.update(
+            |ledger| {
+                let repair = ledger.repair.as_mut().ok_or("missing repair owner")?;
+                repair.host_requested = true;
+                Ok(repair.build.body.clone())
+            },
+            |manager, ledger, body| Ok(vec![manager.idle_action(ledger, body)?]),
+        )
+        .await
+        .map(|_| ())
     }
 
-    pub(crate) fn read_repair_host(&mut self) -> Result<()> {
+    fn repair_host_receipt(&self) -> Result<Option<(HostReplacementReceipt, u32)>> {
         if self
             .ledger
             .repair
@@ -783,14 +962,16 @@ impl Manager {
                     return Err("physical host replacement is not independently observable".into());
                 }
                 let pid = self.children[destination].node_pid;
-                if self.ledger.repaired_host(&receipt, pid)? {
-                    self.children[destination]
-                        .metadata
-                        .as_mut()
-                        .ok_or("missing node metadata")?
-                        .profile = Some(receipt.profile);
-                }
+                return Ok(Some((receipt, pid)));
             }
+        }
+        Ok(None)
+    }
+
+    pub(crate) async fn read_repair_host(&mut self) -> Result<()> {
+        if let Some((receipt, pid)) = self.repair_host_receipt()? {
+            self.update_only(|ledger| ledger.repaired_host(&receipt, pid))
+                .await?;
         }
         Ok(())
     }
@@ -812,15 +993,25 @@ impl Manager {
         {
             self.request_repair_build().await?;
         }
-        self.read_repair_host()?;
-        if let Some(body) = self.ledger.start_repair_configuration(Instant::now())? {
-            self.send_configuration(&body).await?;
-        }
+        self.read_repair_host().await?;
+        self.update(
+            |ledger| ledger.start_repair_configuration(Instant::now()),
+            |manager, ledger, body| {
+                body.as_ref()
+                    .map(|body| manager.configuration_action(ledger, body))
+                    .transpose()
+                    .map(|action| action.into_iter().collect())
+            },
+        )
+        .await?;
         Ok(())
     }
     /// Begin one live-session ordinary-FM inventory reconciliation. New
     /// mutations remain gated until all native LFUM uploads are processed.
     pub fn begin_generation_handshake(&mut self) -> Result<Value> {
+        if self.commits.busy() {
+            return Err("FM update owner is awaiting its original commit/actions".into());
+        }
         if self.finished.is_some() || self.children.len() != self.ledger.placements.len() {
             return Err("generation handshake requires the original running cluster".into());
         }
@@ -868,137 +1059,212 @@ impl Manager {
         if self.ledger.generation_pending() {
             return Ok(());
         }
-        let now = Instant::now();
-        let control = self.ledger.node_control_retry(index, now);
-        let service = self.ledger.service_update_retry(index, now);
-        let child = &self.children[index];
-        let link = child.link.as_ref().ok_or("original node link absent")?;
-        if let Some((activate, body)) = control {
-            let request = if activate {
-                NodeRequest::node_activate(&body, &child.generation())
-            } else {
-                NodeRequest::node_deactivate(&body, &child.generation())
-            }?;
-            NodeClient::new(link)?.send(request).await?;
-        }
-        if let Some(body) = service {
-            NodeClient::new(link)?
-                .send(NodeRequest::node_update_service(
-                    &body,
-                    &child.generation(),
-                )?)
-                .await?;
-        }
-        Ok(())
+        self.update(
+            |ledger| {
+                let now = Instant::now();
+                Ok((
+                    ledger.node_control_retry(index, now),
+                    ledger.service_update_retry(index, now),
+                ))
+            },
+            |manager, _, (control, service)| {
+                let mut actions = Vec::new();
+                let generation = manager.children[index].generation();
+                if let Some((activate, body)) = control {
+                    let request = if *activate {
+                        NodeRequest::node_activate(body, &generation)
+                    } else {
+                        NodeRequest::node_deactivate(body, &generation)
+                    }?;
+                    actions.push(Action::send(index, manager.link(index)?, request)?);
+                }
+                if let Some(body) = service {
+                    actions.push(Action::send(
+                        index,
+                        manager.link(index)?,
+                        NodeRequest::node_update_service(body, &generation)?,
+                    )?);
+                }
+                Ok(actions)
+            },
+        )
+        .await
+        .map(|_| ())
     }
     pub(crate) async fn retry_primary(&mut self, index: usize) -> Result<()> {
-        let Some(body) = self.ledger.primary_retry(index, Instant::now())? else {
-            return Ok(());
-        };
-        let child = &self.children[index];
-        let request = NodeRequest::add_primary(&body, &child.generation())?;
-        let link = child.link.as_ref().ok_or("original Primary link absent")?;
-        NodeClient::new(link)?.send(request).await
+        self.update(
+            |ledger| ledger.primary_retry(index, Instant::now()),
+            |manager, _, body| {
+                body.as_ref()
+                    .map(|body| {
+                        Action::send(
+                            index,
+                            manager.link(index)?,
+                            NodeRequest::add_primary(body, &manager.children[index].generation())?,
+                        )
+                    })
+                    .transpose()
+                    .map(|action| action.into_iter().collect())
+            },
+        )
+        .await
+        .map(|_| ())
     }
     pub(crate) async fn retry_idle(&mut self, index: usize) -> Result<()> {
-        let Some(body) = self.ledger.idle_retry(index, Instant::now()) else {
-            return Ok(());
-        };
-        self.send_idle(&body).await
+        self.update(
+            |ledger| Ok(ledger.idle_retry(index, Instant::now())),
+            |manager, ledger, body| {
+                body.as_ref()
+                    .map(|body| manager.idle_action(ledger, body))
+                    .transpose()
+                    .map(|action| action.into_iter().collect())
+            },
+        )
+        .await
+        .map(|_| ())
     }
-    pub(crate) async fn send_idle(&self, body: &AddReplica) -> Result<()> {
+    fn idle_action(&self, ledger: &Ledger, body: &AddReplica) -> Result<Action> {
+        let index = ledger.primary_index();
         let child = self
             .children
-            .get(self.ledger.primary_index())
+            .get(index)
             .ok_or("missing original Primary owner")?;
         let link = child.link.as_ref().ok_or("original Primary link absent")?;
-        NodeClient::new(link)?
-            .send(NodeRequest::add_replica(body, &child.generation())?)
-            .await
+        Action::send(
+            index,
+            link,
+            NodeRequest::add_replica(body, &child.generation())?,
+        )
+    }
+    #[cfg(test)]
+    pub(crate) async fn send_idle(&mut self, body: &AddReplica) -> Result<()> {
+        self.update(
+            |_| Ok(()),
+            |manager, ledger, _| Ok(vec![manager.idle_action(ledger, body)?]),
+        )
+        .await
     }
     pub(crate) async fn retry_idle_removal(&mut self, index: usize) -> Result<()> {
-        let Some(body) = self.ledger.idle_removal_retry(index, Instant::now()) else {
-            return Ok(());
-        };
-        self.send_idle_removal(&body).await
+        self.update(
+            |ledger| Ok(ledger.idle_removal_retry(index, Instant::now())),
+            |manager, ledger, body| {
+                body.as_ref()
+                    .map(|body| manager.removal_action(ledger, body))
+                    .transpose()
+                    .map(|action| action.into_iter().collect())
+            },
+        )
+        .await
+        .map(|_| ())
     }
-    pub(crate) async fn send_idle_removal(&self, body: &RemoveReplica) -> Result<()> {
+    fn removal_action(&self, ledger: &Ledger, body: &RemoveReplica) -> Result<Action> {
+        let index = ledger.primary_index();
         let child = self
             .children
-            .get(self.ledger.primary_index())
+            .get(index)
             .ok_or("missing original Primary owner")?;
         let link = child.link.as_ref().ok_or("original Primary link absent")?;
-        NodeClient::new(link)?
-            .send(NodeRequest::remove_replica(body, &child.generation())?)
-            .await
+        Action::send(
+            index,
+            link,
+            NodeRequest::remove_replica(body, &child.generation())?,
+        )
+    }
+    #[cfg(test)]
+    pub(crate) async fn send_idle_removal(&mut self, body: &RemoveReplica) -> Result<()> {
+        self.update(
+            |_| Ok(()),
+            |manager, ledger, _| Ok(vec![manager.removal_action(ledger, body)?]),
+        )
+        .await
     }
     pub(crate) async fn retry_deletion(&mut self, index: usize) -> Result<()> {
         if self.ledger.generation_pending() {
             return Ok(());
         }
-        let Some(body) = self.ledger.deletion_retry(index, Instant::now())? else {
-            return Ok(());
-        };
-        let child = &self.children[index];
-        let request = NodeRequest::delete_replica(&body, &child.generation())?;
-        let link = child.link.as_ref().ok_or("original deletion link absent")?;
-        NodeClient::new(link)?.send(request).await
+        self.update(
+            |ledger| ledger.deletion_retry(index, Instant::now()),
+            |manager, _, body| {
+                body.as_ref()
+                    .map(|body| manager.deletion_action(index, body))
+                    .transpose()
+                    .map(|action| action.into_iter().collect())
+            },
+        )
+        .await
+        .map(|_| ())
     }
     pub(crate) async fn retry_idle_deletion(&mut self, index: usize) -> Result<()> {
-        if let Some(body) = self.ledger.repair_deletion_retry(index, Instant::now()) {
-            return self.send_repair_deletion(index, &body).await;
-        }
-        let Some(body) = self.ledger.idle_deletion_retry(index, Instant::now()) else {
-            return Ok(());
-        };
-        self.send_idle_deletion(&body).await
+        self.update(
+            |ledger| {
+                Ok(ledger
+                    .repair_deletion_retry(index, Instant::now())
+                    .map(|body| (index, body))
+                    .or_else(|| {
+                        ledger
+                            .idle_deletion_retry(index, Instant::now())
+                            .map(|body| (1, body))
+                    }))
+            },
+            |manager, _, body| {
+                body.as_ref()
+                    .map(|(index, body)| manager.deletion_action(*index, body))
+                    .transpose()
+                    .map(|action| action.into_iter().collect())
+            },
+        )
+        .await
+        .map(|_| ())
     }
-    pub(crate) async fn send_idle_deletion(&self, body: &DeleteReplica) -> Result<()> {
+    fn deletion_action(&self, index: usize, body: &DeleteReplica) -> Result<Action> {
         let child = self
             .children
-            .get(1)
+            .get(index)
             .ok_or("missing original destination owner")?;
         let link = child
             .link
             .as_ref()
             .ok_or("original destination link absent")?;
-        NodeClient::new(link)?
-            .send(NodeRequest::delete_replica(body, &child.generation())?)
-            .await
+        Action::send(
+            index,
+            link,
+            NodeRequest::delete_replica(body, &child.generation())?,
+        )
     }
-    pub(crate) fn read_retirement(&mut self, index: usize) -> Result<()> {
+    #[cfg(test)]
+    pub(crate) async fn send_idle_deletion(&mut self, body: &DeleteReplica) -> Result<()> {
+        self.update(
+            |_| Ok(()),
+            |manager, _, _| Ok(vec![manager.deletion_action(1, body)?]),
+        )
+        .await
+    }
+    pub(crate) async fn read_retirement(&mut self, index: usize) -> Result<()> {
         let child = &self.children[index];
         let path = child.launch.directory.join("retirement.json");
         let node_pid = child.node_pid;
-        self.ledger.read_retirement(index, &path, node_pid)?;
-        self.ledger.read_absence(
-            index,
-            &child.launch.directory.join("absence.json"),
-            node_pid,
-        )?;
-        self.ledger.read_pre_open_cancellation(
-            index,
-            &child.launch.directory.join("pre-open-cancellation.json"),
-            node_pid,
-        )?;
-        self.ledger.read_failed_registration(
-            index,
-            &child
-                .launch
-                .directory
-                .join("failed-registration-deletion.json"),
-            node_pid,
-        )?;
-        self.ledger.read_failed_open(
-            index,
-            &child.launch.directory.join("failed-open-deletion.json"),
-            node_pid,
-        )?;
-        self.ledger.read_host_loss(
-            index,
-            &child.launch.directory.join("host-loss.json"),
-            node_pid,
-        )
+        let directory = child.launch.directory.clone();
+        self.update_only(|ledger| {
+            ledger.read_retirement(index, &path, node_pid)?;
+            ledger.read_absence(index, &directory.join("absence.json"), node_pid)?;
+            ledger.read_pre_open_cancellation(
+                index,
+                &directory.join("pre-open-cancellation.json"),
+                node_pid,
+            )?;
+            ledger.read_failed_registration(
+                index,
+                &directory.join("failed-registration-deletion.json"),
+                node_pid,
+            )?;
+            ledger.read_failed_open(
+                index,
+                &directory.join("failed-open-deletion.json"),
+                node_pid,
+            )?;
+            ledger.read_host_loss(index, &directory.join("host-loss.json"), node_pid)
+        })
+        .await
     }
     pub fn status(&self) -> Value {
         self.status_typed().json()
@@ -1010,6 +1276,9 @@ impl Manager {
         status
             .details
             .insert("deployment".into(), json!(self.deployment));
+        status
+            .details
+            .insert("fm_store".into(), self.commits.status());
         {
             for (index, node) in status.nodes.iter_mut().enumerate() {
                 if let Some(child) = self.children.get(index) {
@@ -1042,8 +1311,9 @@ impl Manager {
             let peer = source.and_then(|source| source.peer_idle.as_ref());
             let local = target.and_then(|target| target.local_replica.as_ref());
             let reply = peer.and_then(|peer| peer.reply.as_ref());
-            let failed = self.peer_idle_requested && reply.is_some_and(|reply| reply.error != 0);
-            let opened = self.peer_idle_requested
+            let failed =
+                self.ledger.peer_idle_requested && reply.is_some_and(|reply| reply.error != 0);
+            let opened = self.ledger.peer_idle_requested
                 && reply.is_some_and(|reply| {
                     reply.error == 0
                         && reply.replica.id == self.ledger.placements[1].replica
@@ -1090,7 +1360,7 @@ impl Manager {
                     PeerIdleState::Failed
                 } else if opened {
                     PeerIdleState::Open
-                } else if self.peer_idle_requested {
+                } else if self.ledger.peer_idle_requested {
                     PeerIdleState::Pending
                 } else {
                     PeerIdleState::Absent
@@ -1100,7 +1370,7 @@ impl Manager {
                 source: peer.cloned(),
                 target: local.cloned(),
                 details: [
-                    ("requested".into(), json!(self.peer_idle_requested)),
+                    ("requested".into(), json!(self.ledger.peer_idle_requested)),
                     (
                         "error".into(),
                         json!(if failed {
@@ -1160,7 +1430,7 @@ impl Manager {
             || self.profile != ServiceProfile::StatefulPeerIdle
             || (self.ledger.idle_removal.is_some()
                 && current.state != crate::status::IdleState::Failed)
-            || self.peer_idle_requested && self.ledger.idles.is_empty()
+            || self.ledger.peer_idle_requested && self.ledger.idles.is_empty()
         {
             return Err("FM AddReplica requires the original unused peer-idle profile".into());
         }
@@ -1170,12 +1440,15 @@ impl Manager {
         ) {
             return Ok(json!(current));
         }
-        let body = self.ledger.request_idle(Instant::now())?;
-        self.peer_idle_requested = true;
-        if let Err(error) = self.send_idle(&body).await {
-            self.ledger.lost(0, error.clone());
-            return Err(error);
-        }
+        self.update(
+            |ledger| {
+                let body = ledger.request_idle(Instant::now())?;
+                ledger.peer_idle_requested = true;
+                Ok(body)
+            },
+            |manager, ledger, body| Ok(vec![manager.idle_action(ledger, body)?]),
+        )
+        .await?;
         Ok(self.ledger.idle_status())
     }
     /// Build one original Secondary destination selected by its one-based node number.
@@ -1190,13 +1463,11 @@ impl Manager {
                 "targeted build requires an original configured Secondary destination".into(),
             );
         }
-        let body = self
-            .ledger
-            .request_idle_on(usize::from(destination - 1), Instant::now())?;
-        if let Err(error) = self.send_idle(&body).await {
-            self.ledger.lost(0, error.clone());
-            return Err(error);
-        }
+        self.update(
+            |ledger| ledger.request_idle_on(usize::from(destination - 1), Instant::now()),
+            |manager, ledger, body| Ok(vec![manager.idle_action(ledger, body)?]),
+        )
+        .await?;
         Ok(self.ledger.idle_status())
     }
     /// Explicitly authorize one fresh Idle after original FM removal and proved disposal.
@@ -1213,39 +1484,49 @@ impl Manager {
         {
             return Ok(json!(current));
         }
-        let body = self.ledger.request_idle_replacement(Instant::now())?;
-        self.peer_idle_requested = true;
-        if let Err(error) = self.send_idle(&body).await {
-            self.ledger.lost(0, error.clone());
-            return Err(error);
-        }
+        self.update(
+            |ledger| {
+                let body = ledger.request_idle_replacement(Instant::now())?;
+                ledger.peer_idle_requested = true;
+                Ok(body)
+            },
+            |manager, ledger, body| Ok(vec![manager.idle_action(ledger, body)?]),
+        )
+        .await?;
         Ok(self.ledger.idle_status())
     }
     pub async fn activate_idle_replica(&mut self) -> Result<Value> {
         if self.finished.is_some() || self.children.len() != self.ledger.placements.len() {
             return Err("configuration requires the original running cluster".into());
         }
-        let body = self.ledger.request_configuration(Instant::now())?;
-        if self.ledger.configuration_view().ready {
-            return Ok(self.ledger.configuration_status());
-        }
-        if let Err(error) = self.send_configuration(&body).await {
-            self.ledger.lost(0, error.clone());
-            return Err(error);
-        }
+        self.update(
+            |ledger| ledger.request_configuration(Instant::now()),
+            |manager, ledger, body| {
+                if ledger.configuration_view().ready {
+                    Ok(Vec::new())
+                } else {
+                    Ok(vec![manager.configuration_action(ledger, body)?])
+                }
+            },
+        )
+        .await?;
         Ok(self.ledger.configuration_status())
     }
     pub async fn transfer_primary(&mut self) -> Result<Value> {
         if self.finished.is_some() || self.children.len() != self.ledger.placements.len() {
             return Err("Primary transfer requires the original running cluster".into());
         }
-        let body = self.ledger.request_primary_transfer(Instant::now())?;
-        if !self.ledger.configuration_view().ready {
-            if let Err(error) = self.send_configuration(&body).await {
-                self.ledger.lost(self.ledger.primary_index(), error.clone());
-                return Err(error);
-            }
-        }
+        self.update(
+            |ledger| ledger.request_primary_transfer(Instant::now()),
+            |manager, ledger, body| {
+                if ledger.configuration_view().ready {
+                    Ok(Vec::new())
+                } else {
+                    Ok(vec![manager.configuration_action(ledger, body)?])
+                }
+            },
+        )
+        .await?;
         Ok(self.ledger.configuration_status())
     }
     /// Request a handoff to a one-based current Secondary; retrying the same
@@ -1259,39 +1540,61 @@ impl Manager {
                 "Primary transfer requires a running cluster and explicit destination".into(),
             );
         }
-        let body = self
-            .ledger
-            .request_primary_transfer_to(usize::from(destination - 1), Instant::now())?;
-        if !self.ledger.configuration_view().ready {
-            if let Err(error) = self.send_configuration(&body).await {
-                self.ledger.lost(self.ledger.primary_index(), error.clone());
-                return Err(error);
-            }
-        }
+        self.update(
+            |ledger| {
+                ledger.request_primary_transfer_to(usize::from(destination - 1), Instant::now())
+            },
+            |manager, ledger, body| {
+                if ledger.configuration_view().ready {
+                    Ok(Vec::new())
+                } else {
+                    Ok(vec![manager.configuration_action(ledger, body)?])
+                }
+            },
+        )
+        .await?;
         Ok(self.ledger.configuration_status())
     }
     pub async fn retire_secondary_replica(&mut self) -> Result<Value> {
         if self.finished.is_some() || self.children.len() != 2 {
             return Err("Secondary retirement requires the original running cluster".into());
         }
-        let body = self.ledger.request_secondary_retirement(Instant::now())?;
-        if !self.ledger.configuration_view().ready {
-            if let Err(error) = self.send_configuration(&body).await {
-                self.ledger.lost(0, error.clone());
-                return Err(error);
-            }
-        }
+        self.update(
+            |ledger| ledger.request_secondary_retirement(Instant::now()),
+            |manager, ledger, body| {
+                if ledger.configuration_view().ready {
+                    Ok(Vec::new())
+                } else {
+                    Ok(vec![manager.configuration_action(ledger, body)?])
+                }
+            },
+        )
+        .await?;
         Ok(self.ledger.configuration_status())
     }
-    pub(crate) async fn send_configuration(&self, body: &DoReconfiguration) -> Result<()> {
+    pub(crate) fn configuration_action(
+        &self,
+        ledger: &Ledger,
+        body: &DoReconfiguration,
+    ) -> Result<Action> {
+        let index = ledger.configuration_target_index();
         let child = self
             .children
-            .get(self.ledger.configuration_target_index())
+            .get(index)
             .ok_or("missing original Primary owner")?;
         let link = child.link.as_ref().ok_or("missing original Primary link")?;
-        NodeClient::new(link)?
-            .send(NodeRequest::do_reconfiguration(body, &child.generation())?)
-            .await
+        Action::send(
+            index,
+            link,
+            NodeRequest::do_reconfiguration(body, &child.generation())?,
+        )
+    }
+    pub(crate) async fn send_configuration(&mut self, body: &DoReconfiguration) -> Result<()> {
+        self.update(
+            |_| Ok(()),
+            |manager, ledger, _| Ok(vec![manager.configuration_action(ledger, body)?]),
+        )
+        .await
     }
     /// FM retires original creation or removes the opened/lost Idle's replication session.
     /// Only RemoveReplicaReply clears pending_remove, never destination deletion.
@@ -1324,11 +1627,11 @@ impl Manager {
         {
             return Err("FM removal requires original FM creation or an opened/lost Idle".into());
         }
-        let body = self.ledger.request_idle_removal(Instant::now())?;
-        if let Err(error) = self.send_idle_removal(&body).await {
-            self.ledger.lost(0, error.clone());
-            return Err(error);
-        }
+        self.update(
+            |ledger| ledger.request_idle_removal(Instant::now()),
+            |manager, ledger, body| Ok(vec![manager.removal_action(ledger, body)?]),
+        )
+        .await?;
         Ok(self.ledger.idle_removal_status())
     }
     /// Delete the original abandoned destination independently of Primary Remove.
@@ -1408,17 +1711,17 @@ impl Manager {
                 fm::IdleDeleteTarget::Runtime
             };
         }
-        let body = if force {
-            self.ledger
-                .request_idle_deletion_with_force(Instant::now(), target_kind, true)?
-        } else {
-            self.ledger
-                .request_idle_deletion(Instant::now(), target_kind)?
-        };
-        if let Err(error) = self.send_idle_deletion(&body).await {
-            self.ledger.lost(1, error.clone());
-            return Err(error);
-        }
+        self.update(
+            |ledger| {
+                if force {
+                    ledger.request_idle_deletion_with_force(Instant::now(), target_kind, true)
+                } else {
+                    ledger.request_idle_deletion(Instant::now(), target_kind)
+                }
+            },
+            |manager, _, body| Ok(vec![manager.deletion_action(1, body)?]),
+        )
+        .await?;
         Ok(self.ledger.idle_deletion_status())
     }
     /// Returns the retained operation outcome, never transport-write success.
@@ -1428,89 +1731,75 @@ impl Manager {
             return Err("deployment already shut down".into());
         }
         let op = command.op.clone();
-        match self.ledger.accept(command)? {
-            Accepted::NodeControl(index, activate, body) => {
-                let generation = &self.children[index].generation();
-                let request = if activate {
-                    NodeRequest::node_activate(&body, generation)
-                } else {
-                    NodeRequest::node_deactivate(&body, generation)
-                }?;
-                let link = self.children[index]
-                    .link
-                    .as_ref()
-                    .ok_or("original link absent")?;
-                let result = NodeClient::new(link)?.send(request).await;
-                if let Err(error) = result {
-                    self.ledger.lost(index, error);
-                }
-            }
+        let accepted = self
+            .update(
+                |ledger| {
+                    let accepted = ledger.accept(command)?;
+                    if matches!(accepted, Accepted::Build) {
+                        ledger
+                            .repair
+                            .as_mut()
+                            .ok_or("missing repair owner")?
+                            .host_requested = true;
+                    }
+                    Ok(accepted)
+                },
+                |manager, ledger, accepted| {
+                    let action = match accepted {
+                        Accepted::NodeControl(index, activate, body) => {
+                            let generation = manager.children[*index].generation();
+                            let request = if *activate {
+                                NodeRequest::node_activate(body, &generation)
+                            } else {
+                                NodeRequest::node_deactivate(body, &generation)
+                            }?;
+                            Action::send(*index, manager.link(*index)?, request)?
+                        }
+                        Accepted::Create(index, body) => {
+                            let factory = if manager.profile.stateful() {
+                                NodeRequest::add_primary
+                            } else {
+                                NodeRequest::add_instance
+                            };
+                            Action::send(
+                                *index,
+                                manager.link(*index)?,
+                                factory(body, &manager.children[*index].generation())?,
+                            )?
+                        }
+                        Accepted::Delete(index, body) => {
+                            let factory = if manager.profile.stateful() {
+                                NodeRequest::delete_replica
+                            } else {
+                                NodeRequest::remove_instance
+                            };
+                            Action::send(
+                                *index,
+                                manager.link(*index)?,
+                                factory(body, &manager.children[*index].generation())?,
+                            )?
+                        }
+                        Accepted::Reconfigure(body) => {
+                            manager.configuration_action(ledger, body)?
+                        }
+                        Accepted::Build => manager.idle_action(
+                            ledger,
+                            &ledger
+                                .repair
+                                .as_ref()
+                                .ok_or("missing repair owner")?
+                                .build
+                                .body,
+                        )?,
+                        Accepted::Cancel(body) => manager.removal_action(ledger, body)?,
+                        _ => return Ok(Vec::new()),
+                    };
+                    Ok(vec![action])
+                },
+            )
+            .await?;
+        match accepted {
             Accepted::Duplicate(outcome) => return Ok(outcome.json()),
-            Accepted::Create(index, body) => {
-                let factory = if self.children[index].launch.profile.stateful() {
-                    NodeRequest::add_primary
-                } else {
-                    NodeRequest::add_instance
-                };
-                let request = factory(&body, &self.children[index].generation())?;
-                let link = self.children[index]
-                    .link
-                    .as_ref()
-                    .ok_or("original link absent")?;
-                let result = NodeClient::new(link)?.send(request).await;
-                if let Err(error) = result {
-                    self.ledger.lost(index, error);
-                }
-            }
-            Accepted::Delete(index, body) => {
-                let factory = if self.children[index].launch.profile.stateful() {
-                    NodeRequest::delete_replica
-                } else {
-                    NodeRequest::remove_instance
-                };
-                let request = factory(&body, &self.children[index].generation())?;
-                let link = self.children[index]
-                    .link
-                    .as_ref()
-                    .ok_or("original link absent")?;
-                let result = NodeClient::new(link)?.send(request).await;
-                if let Err(error) = result {
-                    self.ledger.lost(index, error);
-                }
-            }
-            Accepted::Reconfigure(body) => {
-                if let Err(error) = self.send_configuration(&body).await {
-                    self.ledger
-                        .lost(self.ledger.configuration_target_index(), error.clone());
-                    self.ledger.complete(
-                        &op,
-                        crate::OperationOutcome::new(&op, crate::OperationState::Unknown)
-                            .with_error(error.clone()),
-                    );
-                    return Err(error);
-                }
-            }
-            Accepted::Build => {
-                if let Err(error) = self.request_repair_build().await {
-                    self.ledger.complete(
-                        &op,
-                        crate::OperationOutcome::new(&op, crate::OperationState::Unknown)
-                            .with_error(error.clone()),
-                    );
-                    return Err(error);
-                }
-            }
-            Accepted::Cancel(body) => {
-                if let Err(error) = self.send_idle_removal(&body).await {
-                    self.ledger.lost(self.ledger.primary_index(), error.clone());
-                    self.ledger.complete(
-                        &op,
-                        crate::OperationOutcome::new(&op, crate::OperationState::Unknown)
-                            .with_error(error.clone()),
-                    );
-                    return Err(error);
-                }
-            }
             Accepted::Progress => {}
             Accepted::Status => {
                 self.ledger.complete(
@@ -1523,7 +1812,7 @@ impl Manager {
                 self.ledger.complete(&op, outcome.clone());
                 return Ok(outcome.json());
             }
-            Accepted::Quit => {}
+            _ => {}
         }
         self.ledger.refresh_scenario_operations();
         Ok(self.ledger.result(&op))
@@ -1535,18 +1824,14 @@ impl Manager {
         if self.ledger.generation_pending() {
             return Err("service update is gated while generation upload is pending".into());
         }
-        let placement = self
-            .ledger
-            .placements
-            .get_mut(index)
-            .ok_or("node index out of range")?;
-        if !placement.can_update_service() {
-            return Err(
-                "service update requires an admitted node without pending service or replica lifecycle work".into(),
-            );
-        }
-        let expected = placement.observed_body()?.service;
-        if service.name != expected.name
+        self.update(
+            |ledger| {
+                let placement = ledger.placements.get_mut(index).ok_or("node index out of range")?;
+                if !placement.can_update_service() {
+                    return Err("service update requires an admitted node without pending service or replica lifecycle work".into());
+                }
+                let expected = placement.observed_body()?.service;
+                if service.name != expected.name
             || service.instance != expected.instance
             || service.stateful != expected.stateful
             || service.persisted
@@ -1560,29 +1845,22 @@ impl Manager {
             || service.activation_mode != expected.activation_mode
             || !service.scaling.0.is_empty()
             || service.update_version < expected.update_version
-        {
-            return Err("service update is outside admitted fixed profile/version".into());
-        }
-        let request = NodeRequest::node_update_service(
-            &NodeUpdateServiceRequest {
-                service: service.clone(),
+                {
+                    return Err("service update is outside admitted fixed profile/version".into());
+                }
+                ledger.catalog.update_service(&service);
+                ledger.catalog.services.get_mut(&service.name)
+                    .expect("admitted service update").update_needed = true;
+                placement.service_update = Some(service.clone());
+                placement.service_retry_at = Some(Instant::now() + Duration::from_secs(5));
+                Ok(NodeUpdateServiceRequest { service })
             },
-            &self.children[index].generation(),
-        )?;
-        let link = self.children[index]
-            .link
-            .as_ref()
-            .ok_or("original link absent")?;
-        NodeClient::new(link)?.send(request).await?;
-        self.ledger.catalog.update_service(&service);
-        self.ledger
-            .catalog
-            .services
-            .get_mut(&service.name)
-            .expect("admitted service update")
-            .update_needed = true;
-        placement.service_update = Some(service);
-        placement.service_retry_at = Some(Instant::now() + Duration::from_secs(5));
+            |manager, _, body| Ok(vec![Action::send(
+                index,
+                manager.link(index)?,
+                NodeRequest::node_update_service(body, &manager.children[index].generation())?,
+            )?]),
+        ).await?;
         Ok(())
     }
 }

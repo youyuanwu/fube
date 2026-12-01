@@ -97,9 +97,11 @@ pub struct Operation {
     pub command: CommandRequest,
     pub outcome: OperationOutcome,
 }
+#[derive(Clone)]
 pub struct Ledger {
     pub(crate) recovery_mode: crate::RecoveryMode,
     pub(crate) catalog: crate::model::Catalog,
+    pub(crate) peer_idle_requested: bool,
     pub placements: Vec<Placement>,
     pub operations: Vec<Operation>,
     pub(crate) generation: Option<GenerationHandshake>,
@@ -118,6 +120,7 @@ pub struct Ledger {
     pub(crate) node_failures: Vec<NodeFailure>,
     node_reconfiguration: Option<Epoch>,
 }
+#[derive(Clone)]
 pub(crate) struct ReplicaRepair {
     pub predecessor: AddInstance,
     pub old_profile: ActualProfile,
@@ -143,6 +146,7 @@ impl ReplicaRepair {
             .is_some_and(|removal| removal.reply.is_some())
     }
 }
+#[derive(Clone)]
 struct RepairDeletion {
     reply: Option<DeleteReplicaReply>,
     disposal: Option<RetirementReceipt>,
@@ -157,6 +161,7 @@ pub(crate) struct ActiveConfiguration {
     started: Instant,
     last: Instant,
 }
+#[derive(Clone)]
 pub(crate) struct IdleDeletion {
     pub body: DeleteReplica,
     pub reply: Option<DeleteReplicaReply>,
@@ -179,6 +184,7 @@ pub(crate) enum IdleDeleteTarget {
     FailedRegistration,
     FailedOpen,
 }
+#[derive(Clone)]
 pub(crate) struct IdleRemoval {
     pub body: RemoveReplica,
     pub reply: Option<RemoveReplicaReply>,
@@ -187,6 +193,7 @@ pub(crate) struct IdleRemoval {
     started: Instant,
     last: Instant,
 }
+#[derive(Clone)]
 pub(crate) struct IdleBuild {
     pub body: AddReplica,
     pub reply: Option<AddReplicaReply>,
@@ -214,6 +221,7 @@ pub(crate) enum GenerationWork {
     Propose(GenerationHeader),
     Update(GenerationHeader),
 }
+#[derive(Clone)]
 pub(crate) struct GenerationHandshake {
     pub number: GenerationNumber,
     pub phase: GenerationPhase,
@@ -228,10 +236,12 @@ pub(crate) struct GenerationHandshake {
     removal: Option<RemovalInventory>,
     retry_at: Vec<Instant>,
 }
+#[derive(Clone)]
 struct ConfigurationInventory {
     previous: ConfigurationReply,
     configuration: Configuration,
 }
+#[derive(Clone)]
 struct RepairInventory {
     previous: ConfigurationReply,
     build: AddReplica,
@@ -239,6 +249,7 @@ struct RepairInventory {
     cancelled: bool,
     deleting: bool,
 }
+#[derive(Clone)]
 struct RemovalInventory {
     previous: ConfigurationReply,
     removal: Configuration,
@@ -2895,6 +2906,7 @@ impl Ledger {
         Self {
             recovery_mode: crate::RecoveryMode::default(),
             catalog: crate::model::Catalog::default(),
+            peer_idle_requested: false,
             placements: launches.into_iter().map(Placement::new).collect(),
             operations: vec![],
             generation: None,
@@ -3007,6 +3019,23 @@ impl Ledger {
                     .activation_sequence
                     .checked_add(1)
                     .ok_or("activation sequence exhausted")?;
+                let node = self
+                    .catalog
+                    .nodes
+                    .get_mut(&crate::model::node_key(&placement.launch.node))
+                    .ok_or("node activation requires a canonical admitted Node record")?;
+                if node.instance != placement.launch.node
+                    || !node.is_up
+                    || sequence <= node.activation_sequence
+                {
+                    return Err(
+                        "node activation does not match the canonical Node incarnation/sequence"
+                            .into(),
+                    );
+                }
+                node.activation_intent =
+                    Some(crate::model::NodeActivationIntent { activate, sequence });
+                node.last_updated = std::time::SystemTime::now();
                 let superseded =
                     placement
                         .node_control
@@ -3285,19 +3314,25 @@ impl Ledger {
         if activate != expected || body.sequence != sequence {
             return Err("node activation reply does not match current sequence/intent".into());
         }
+        let node = self
+            .catalog
+            .nodes
+            .get_mut(&crate::model::node_key(&placement.launch.node))
+            .ok_or("node activation completion requires its canonical intent")?;
+        if node.instance != placement.launch.node
+            || node.activation_intent
+                != Some(crate::model::NodeActivationIntent { activate, sequence })
+        {
+            return Err("node activation completion does not match the persisted intent".into());
+        }
+        node.activated = activate;
+        node.activation_sequence = sequence;
+        node.activation_intent = None;
+        node.last_updated = std::time::SystemTime::now();
         placement.node_control = None;
         placement.node_control_retry_at = None;
         placement.activated = activate;
         placement.activation_sequence = sequence;
-        if let Some(node) = self
-            .catalog
-            .nodes
-            .get_mut(&crate::model::node_key(&placement.launch.node))
-        {
-            node.activated = activate;
-            node.activation_sequence = sequence;
-            node.last_updated = std::time::SystemTime::now();
-        }
         self.complete(
             &op,
             OperationOutcome::new(&op, OperationState::Complete)

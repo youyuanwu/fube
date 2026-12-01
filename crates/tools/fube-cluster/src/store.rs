@@ -1,9 +1,9 @@
 //! FM persistence interface over transactional typed key/value records.
 //!
-//! The manager remains in memory. [`FailoverManagerStore`] supplies typed,
-//! versioned record codecs and grouped transactions over the provider interface.
-//! Local memory/SQLite providers implement the interface, but the running FM
-//! does not yet use persistence, restart or a replicated-service lifecycle.
+//! [`FailoverManagerStore`] supplies typed, versioned record codecs and grouped
+//! transactions over the provider interface. The running FM persists supported
+//! catalog changes before submitting its cache and releasing retained actions.
+//! Local memory/SQLite providers do not enable FM restart or replicated role authority.
 //!
 //! This uncalled consumer checks the public object-safe boundary, conditional
 //! writes, owned commit observation and Send futures without a mock backend.
@@ -77,7 +77,13 @@ impl StoreData for NodeInfo {
     }
 
     fn validate(&self) -> Result<()> {
-        if self.instance.id == [0; 16] || self.instance.instance == 0 {
+        if self.instance.id == [0; 16]
+            || self.instance.instance == 0
+            || self
+                .activation_intent
+                .as_ref()
+                .is_some_and(|intent| intent.sequence <= self.activation_sequence)
+        {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
                 "invalid FM Node record",
@@ -291,6 +297,36 @@ pub struct StoreTransaction {
 }
 
 impl StoreTransaction {
+    pub(crate) async fn replace<T: StoreData + Clone + PartialEq>(
+        &mut self,
+        key: &str,
+        original: Option<(&T, SequenceNumber)>,
+        next: Option<&T>,
+    ) -> Result<()> {
+        match original {
+            Some((original, sequence)) => {
+                let mut stored = self.read::<T>(key.into()).await?;
+                if stored.sequence() != Some(sequence) || stored.data != *original {
+                    return self.retain_failure(Err(Error::new(
+                        ErrorKind::Conflict,
+                        "FM cache does not match the committed store revision",
+                    )));
+                }
+                match next {
+                    Some(next) => {
+                        stored.data = next.clone();
+                        self.update(&stored).await
+                    }
+                    None => self.delete(&stored).await,
+                }
+            }
+            None => match next {
+                Some(next) => self.insert(next).await,
+                None => Ok(()),
+            },
+        }
+    }
+
     fn usable(&self) -> Result<()> {
         self.failure.clone().map_or(Ok(()), Err)
     }

@@ -3,7 +3,7 @@
 `fube-ra-store` implements the logical typed-record async storage seam with a
 memory model and local SQLite backend. It is **not an RA**, entity state machine,
 native ESE/TStore importer, runtime restart protocol or durable application
-replicator. `fube-data` remains volatile; app/Hosting/FM/lease behavior is unchanged.
+replicator. `fube-data` remains volatile; app/Hosting/lease behavior is unchanged.
 
 The separate `transaction` module supplies the richer transactional typed-record
 interface used by the FM's typed store adapter and its own memory/SQLite
@@ -54,8 +54,12 @@ open the other's database. Existing open validates identity, exact schema,
 integrity, revisions and bounded contents; it never creates or migrates data.
 Local revisions exhaust explicitly at `i64::MAX`.
 
-These are local storage providers, not FM restart or replicated storage. The
-running cluster manager has not yet been wired to durable commit-before-action.
+These are local storage providers, not FM restart or replicated storage.
+The [cluster manager](../../crates/tools/fube-cluster/README.md#store-interface)
+now uses transactional SQLite for its supported native-shaped metadata, with
+retained update/commit/action ownership and postcommit cache publication.
+This does not change the P1 RA API, persist volatile application data or enable
+FM restart/reconstruction.
 
 ## Contract and use
 

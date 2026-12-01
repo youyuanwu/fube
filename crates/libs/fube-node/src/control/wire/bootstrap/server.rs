@@ -166,7 +166,109 @@ fn reply<T>(
     Ok(reply)
 }
 
+/// A response handoff is not a local-write receipt or remote semantic completion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplyOutcome {
+    HandedOff,
+    /// The original invocation retired; no response or replacement was authorized.
+    Retired,
+}
+
+/// Original consuming reply authority retained while the domain commits its update.
+pub struct DeferredReply<T> {
+    link: Link,
+    method: Method,
+    reply: oneshot::Sender<Result<Reply<T>>>,
+    work: Pin<Box<dyn Future<Output = Result<ReplyOutcome>> + Send>>,
+}
+
+impl<T: Send + 'static> DeferredReply<T> {
+    pub async fn send(self, body: T, generation: GenerationHeader) -> Result<ReplyOutcome> {
+        let prepared = reply(&self.link, self.method, body, Some(&generation));
+        // The owned runner reports why it retired, including a failed preparation.
+        let _ = self.reply.send(prepared);
+        self.work.await
+    }
+}
+
 impl ResponseSlot {
+    pub async fn prepare_node_up(self, link: &Link) -> Result<(NodeUp, DeferredReply<NodeUpAck>)> {
+        let (call, reply) = self
+            .prepare(link, Method::NodeUp, FubstEncoder::<NodeUpAck>::default())
+            .await?;
+        match call {
+            Call::NodeUp(body) => Ok((body, reply)),
+            _ => Err("mismatched NodeUp invocation".into()),
+        }
+    }
+
+    pub async fn prepare_lfum_upload(self, link: &Link) -> Result<(LfumUpload, DeferredReply<()>)> {
+        let (call, reply) = self.prepare(link, Method::LfumUpload, EmptyEncoder).await?;
+        match call {
+            Call::LfumUpload(body) => Ok((body, reply)),
+            _ => Err("mismatched LFUMUpload invocation".into()),
+        }
+    }
+
+    async fn prepare<E>(
+        self,
+        link: &Link,
+        method: Method,
+        encoder: E,
+    ) -> Result<(Call, DeferredReply<E::Item>)>
+    where
+        E: Encoder + Send + 'static,
+        E::Item: Send + 'static,
+    {
+        let decoder = match ServerDecoder::admitted(method, link, &self.request) {
+            Ok(decoder) => decoder,
+            Err(source) => {
+                let _ = self.response.send(Err(Error::Codec {
+                    phase: "bootstrap admission",
+                    source: CodecError::invalid_payload(source.clone()),
+                }));
+                return Err(source);
+            }
+        };
+        let (send, mut receive) = oneshot::channel();
+        let (reply, response) = oneshot::channel();
+        let service = Handoff {
+            call: Some(send),
+            reply: Some(response),
+        };
+        let mut work: Pin<Box<dyn Future<Output = Result<ReplyOutcome>> + Send>> =
+            Box::pin(async move {
+                let encoded = furpc::server::unary(service, self.request, decoder, encoder).await;
+                let error = encoded.as_ref().err().map(err);
+                let sent = self.response.send(encoded);
+                if let Some(error) = error {
+                    return Err(error);
+                }
+                Ok(if sent.is_ok() {
+                    ReplyOutcome::HandedOff
+                } else {
+                    ReplyOutcome::Retired
+                })
+            });
+        let call = tokio::select! {
+            biased;
+            call = &mut receive => call.map_err(|_| err(Error::Closed))?,
+            result = &mut work => {
+                result?;
+                return Err("bootstrap completed without a domain handoff".into());
+            }
+        };
+        Ok((
+            call,
+            DeferredReply {
+                link: link.clone(),
+                method,
+                reply,
+                work,
+            },
+        ))
+    }
+
     pub async fn node_up(
         self,
         link: &Link,

@@ -463,6 +463,10 @@ Desired service changes and membership proposals do not advance per-replica
 service-update versions; only matching replica/service completion does.
 Service updates serialize with creation/deletion on each placement. An update
 acknowledged on an empty placement cannot credit a later replica lifetime.
+Node activation/deactivation records the requested target and sequence separately
+from confirmed completion, before releasing the native request. NodeUp and
+replayed NodeUpAck preserve that logical Node policy across incarnations; a
+successor cannot complete an operation owned by its fenced predecessor.
 
 Record keys follow native granularity: `(FailoverUnitType, partition UUID)`,
 `(NodeInfoType, Node ID)` and `(ServiceInfoType, service name)`. The schema-versioned
@@ -477,8 +481,48 @@ Both use per-record snapshot isolation with overlapping-write/ABA conflict
 checks; SQLite atomically persists the changed records and store revision in a
 separate format/owner from RA records. The typed adapter is qualified against
 real SQLite commit/reopen as well as its focused scripted-boundary cases.
-The running manager still commits admitted changes only in memory; durable
-commit-before-action integration, FM restart/reconnection and replication remain gated.
+Embedded and separate FM deployments create a fresh local database at
+`deployment/fm-store/records.sqlite`, bound to the deployment and FM identity.
+Existing databases are never silently adopted or reinitialized. Focused library
+qualification can inject memory or controlled providers.
+
+The manager follows native FM's retained update/commit-job/action lifecycle:
+it retains a proposed catalog and its correlated operation state separately from
+the published view, commits changed records with their original store revisions,
+then submits the new view and releases the retained native actions. Service/FU
+creation is one transaction. Completion observations also cross this boundary;
+even NodeUpAck is withheld until the corresponding Node record commits.
+Definite failure publishes/releases nothing. Admitted native reports remain
+retained message tasks and are reevaluated against the published state on a later
+progress turn, matching native FM's failed-task restoration; stateless peers need
+not retransmit a consumed completion. Unknown commit keeps its original observer
+and fences conflicting work, without replaying the mutation.
+Cancellation preserves staging, commit and already-started action futures for
+the next manager progress turn. `fm_store` status exposes that retained work.
+If a bootstrap caller expires while its commit is pending, the original reply
+handoff is reported as retired, not delivered. Committed metadata and a live
+Node session remain valid; a fresh correlated request can receive its own reply.
+Idle-requested diagnostics are part of retained operation-state publication,
+not an assignment that depends on the initiating observer returning.
+Direct runtime test controls cannot race a retained FM update.
+
+Admission remains serialized by the existing scenario manager; this does not add
+native FM's concurrent per-FU scheduling. Unchanged catalog operations need no
+store commit. Native's explicit `SkipPersistence` optimization is not enabled:
+changed supported records take the persisted path. Close suppresses undispatched
+actions, drains admitted work and positively closes the store before clean
+deployment handoff.
+Constructor ownership is tracked independently of the cached provider. A failed
+initializer without a returned store/positive cleanup witness fences clean
+handoff and replacement for that FM owner; an empty provider cache is not proof
+that its database lease was released.
+
+This follows the native
+[FU commit owner](https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/fm/FailoverUnitCache.cpp#L525-L554),
+[postcommit action release](https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/fm/CommitJobQueue.cpp#L62-L77)
+and [grouped service/FU transaction](https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/fm/Store.cpp#L462-L545).
+FM restart/reconnection, replicated-store role authority and reconstruction remain
+gated. Persisting FM metadata does not make the volatile RA/application data durable.
 The existing RA `KeyValueStore` API and its backends are unchanged.
 
 ## Service profiles

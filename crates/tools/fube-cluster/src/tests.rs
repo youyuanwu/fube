@@ -866,6 +866,20 @@ fn profile(launch: &Launch) -> ActualProfile {
         runtime_root: launch.directory.join("hosting/actual-activation"),
     }
 }
+fn admitted_node_record(placement: &fm::Placement) -> crate::model::NodeInfo {
+    crate::model::NodeInfo {
+        instance: placement.launch.node.clone(),
+        description: placement.node_description.clone().expect("admitted Node description"),
+        is_up: true,
+        replica_uploaded: true,
+        activated: placement.activated,
+        activation_sequence: placement.activation_sequence,
+        activation_intent: None,
+        state_removed: false,
+        last_updated: std::time::SystemTime::now(),
+    }
+}
+
 fn ledger() -> Ledger {
     let mut ledger = Ledger::new(launches());
     for placement in &mut ledger.placements {
@@ -3699,7 +3713,7 @@ async fn peer_explicit_delete_finishes_host_loss_and_force_obliteration_without_
             cluster.ledger.reply(1, first, true)?;
             tokio::time::timeout(Duration::from_secs(8), async {
                 loop {
-                    cluster.read_retirement(1)?;
+                    cluster.read_retirement(1).await?;
                     if cluster.ledger.idle_deletion_status()["complete"] == true { break; }
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
@@ -3807,7 +3821,7 @@ async fn peer_idle_app_host_loss_rejects_stale_ack_and_replays_metadata_without_
                 return Err(format!("original host-loss evidence deadline: {}", cluster.status()));
             }
         }
-        cluster.read_retirement(1)?;
+        cluster.read_retirement(1).await?;
         let loss: HostLossReceipt = read_json(&evidence)?;
         assert!(cluster.ledger.idle_deletion.is_none());
         assert_eq!(cluster.ledger.placements[1].observed, Observed::Lost);
@@ -4347,7 +4361,7 @@ async fn fm_can_remove_ready_idle_without_waiting_for_open_telemetry() {
     config.profile = ServiceProfile::StatefulPeerIdle;
     let mut cluster = Cluster::new(config).unwrap();
     cluster.ledger = peer_idle_ledger();
-    cluster.peer_idle_requested = true;
+    cluster.ledger.peer_idle_requested = true;
     for (index, placement) in cluster.ledger.placements.iter_mut().enumerate() {
         placement.launch.directory = fixture.root.join(format!("node{index}"));
     }
@@ -5479,7 +5493,8 @@ async fn configured_candidate_redirection_routes_new_epoch_and_rejects_deprecate
         selected.last_lsn = 1;
         let legacy = cluster.ledger.change_configuration(1, change.clone(), Instant::now())?.ok_or("redirection rejected")?;
         cluster.children[1].link.as_ref().unwrap().send(change_configuration_reply_message(&legacy, &cluster.children[1].generation()).map_err(err)?).await?;
-        cluster.send_configuration(&cluster.ledger.swap.as_ref().unwrap().body).await?;
+        let body = cluster.ledger.swap.as_ref().unwrap().body.clone();
+        cluster.send_configuration(&body).await?;
         until(&mut cluster, |c| c.ledger.configuration_status()["ready"] == true
             && c.status()["nodes"][1]["retained_work"]["deprecated_change_configuration_reply"]["state"] == "rejected").await;
         assert_eq!(cluster.ledger.primary_index(), 2);
@@ -8592,7 +8607,7 @@ async fn manual_repair_cancellation_keeps_removal_deletion_and_lfum_uploads_inde
             let (deleted_reply, _) = decode_delete_replica_reply(&deleted_reply).map_err(err)?;
             let deadline = Instant::now() + Duration::from_secs(3);
             loop {
-                cluster.read_retirement(0)?;
+                cluster.read_retirement(0).await?;
                 if cluster.ledger.repair_status()["disposed"] == true { break; }
                 assert!(Instant::now() < deadline, "cancelled Idle disposal receipt: {}", cluster.status());
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -10547,6 +10562,8 @@ fn gone(pid: u32) -> bool {
 fn node_intent_supersedes_pending_work_without_accepting_stale_completion_or_creation() {
     use fm::Accepted;
     let mut ledger = ledger();
+    let node = admitted_node_record(&ledger.placements[0]);
+    ledger.catalog.nodes.insert(crate::model::node_key(&node.instance), node);
     let Accepted::NodeControl(_, false, first) = ledger
         .accept(command("deactivate", "deactivate", Some(1)))
         .unwrap()

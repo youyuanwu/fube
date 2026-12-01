@@ -402,6 +402,10 @@ impl Cluster {
             return Err("one cluster start per owner".into());
         }
         self.prepare()?;
+        if executable.is_none() {
+            self.manager
+                .use_sqlite_store(&self.config.root.join("deployment/fm-store"))?;
+        }
         if let Some(executable) = executable {
             let executable = executable.canonicalize().map_err(err)?;
             let launches: Vec<_> = self
@@ -612,6 +616,7 @@ impl Cluster {
         if self.remote.is_some() {
             return Err("direct peer test controls are not FM management operations".into());
         }
+        self.manager.check_update_admission()?;
         if !self.manager.ledger.idles.is_empty() {
             return Err("FM owns this Idle; use add_idle_replica".into());
         }
@@ -650,7 +655,7 @@ impl Cluster {
             &child.launch,
             NodeControl::CreateIdle {},
         )?;
-        self.manager.peer_idle_requested = true;
+        self.manager.ledger.peer_idle_requested = true;
         Ok(json!({"state":"pending","kind":"peer_idle_open","built":false,"serving":false}))
     }
     /// Ask the original Primary runtime to build its already opened peer Idle.
@@ -659,6 +664,7 @@ impl Cluster {
         if self.remote.is_some() {
             return Err("direct runtime test controls are not FM management operations".into());
         }
+        self.manager.check_update_admission()?;
         if !self.manager.ledger.idles.is_empty() {
             return Err("FM owns this Idle's build choreography".into());
         }
@@ -702,6 +708,7 @@ impl Cluster {
         if self.remote.is_some() {
             return Err("direct runtime test controls are not FM management operations".into());
         }
+        self.manager.check_update_admission()?;
         if self.manager.ledger.idle_removal.is_some() {
             return Err("FM owns this removal; use remove_idle_replica_via_fm".into());
         }
@@ -746,7 +753,9 @@ impl Cluster {
     }
     pub async fn shutdown(&mut self) -> Value {
         if let Some(receipt) = &self.manager.finished {
-            return receipt.clone();
+            if receipt["event"] == "shutdown" {
+                return receipt.clone();
+            }
         }
         let mut receipts = vec![];
         let mut verified = vec![];
@@ -780,6 +789,10 @@ impl Cluster {
                     receipts.push(json!({"fm_error":error}));
                 }
             }
+        }
+        if let Err(error) = self.manager.close().await {
+            complete = false;
+            receipts.push(json!({"fm_store_or_channel_close_error":error}));
         }
         // FM is no longer issuing lifecycle intent. Stop all original Nodes
         // before waiting for any sibling's independently owned cleanup.
