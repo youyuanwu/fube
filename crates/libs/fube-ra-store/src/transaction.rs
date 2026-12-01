@@ -31,6 +31,7 @@ pub struct VersionedRecord {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VersionCheck {
     /// Ignore the row revision, not the transaction's isolation/conflict checks.
+    /// Mutating a staged value must retain all checks on its original write.
     Any,
     Exact(SequenceNumber),
 }

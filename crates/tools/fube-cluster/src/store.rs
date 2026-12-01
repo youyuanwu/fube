@@ -142,20 +142,67 @@ pub fn encode<T: StoreData>(data: &T) -> Result<Record> {
 
 /// A loaded value and its original key/revision. Mutating data cannot change the
 /// identity of an update, and the revision is never deserialized from its payload.
+/// Committed mutation handles are bound to their store; detached decoding is read-only.
+/// Staged values may be mutated only by their originating transaction.
 #[derive(Clone, Debug)]
 pub struct Stored<T> {
     pub data: T,
     key: RecordId,
-    sequence: SequenceNumber,
+    revision: Revision,
+}
+
+#[derive(Clone, Debug)]
+enum Revision {
+    Committed {
+        sequence: SequenceNumber,
+        store: Option<Arc<()>>,
+    },
+    Staged(Arc<()>),
+}
+
+struct TransactionIdentity {
+    store: Arc<()>,
+    transaction: Arc<()>,
 }
 
 impl<T> Stored<T> {
-    pub fn sequence(&self) -> SequenceNumber {
-        self.sequence
+    pub fn sequence(&self) -> Option<SequenceNumber> {
+        match self.revision {
+            Revision::Committed { sequence, .. } => Some(sequence),
+            Revision::Staged(_) => None,
+        }
+    }
+
+    fn version_check(&self, identity: &TransactionIdentity) -> Result<VersionCheck> {
+        match &self.revision {
+            Revision::Committed {
+                sequence,
+                store: Some(origin),
+            } if Arc::ptr_eq(origin, &identity.store) => Ok(VersionCheck::Exact(*sequence)),
+            Revision::Committed { .. } => Err(Error::new(
+                ErrorKind::InvalidInput,
+                "FM committed mutation requires a handle loaded from this store",
+            )),
+            Revision::Staged(origin) if Arc::ptr_eq(origin, &identity.transaction) => {
+                Ok(VersionCheck::Any)
+            }
+            Revision::Staged(_) => Err(Error::new(
+                ErrorKind::InvalidInput,
+                "FM staged record belongs to a different transaction",
+            )),
+        }
     }
 }
 
+/// Decode a committed record for detached inspection, without mutation authority.
 pub fn decode<T: StoreData>(record: VersionedRecord) -> Result<Stored<T>> {
+    decode_in_transaction(record, None)
+}
+
+fn decode_in_transaction<T: StoreData>(
+    record: VersionedRecord,
+    transaction: Option<&TransactionIdentity>,
+) -> Result<Stored<T>> {
     if record.record.key.record_type != T::RECORD_TYPE {
         return Err(Error::new(ErrorKind::Corrupt, "FM record type mismatch"));
     }
@@ -179,33 +226,48 @@ pub fn decode<T: StoreData>(record: VersionedRecord) -> Result<Stored<T>> {
             "FM record key/payload mismatch",
         ));
     }
-    let sequence = record.sequence.ok_or_else(|| {
-        Error::new(
-            ErrorKind::InvalidInput,
-            "FM load requires a committed record",
-        )
-    })?;
+    let revision = match (record.sequence, transaction) {
+        (Some(sequence), _) => Revision::Committed {
+            sequence,
+            store: transaction.map(|identity| identity.store.clone()),
+        },
+        (None, Some(transaction)) => Revision::Staged(transaction.transaction.clone()),
+        (None, None) => {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "FM staged record requires its owning transaction",
+            ));
+        }
+    };
     Ok(Stored {
         data,
         key: record.record.key,
-        sequence,
+        revision,
     })
 }
 
 #[derive(Clone)]
 pub struct FailoverManagerStore {
     provider: Arc<dyn FmStore>,
+    identity: Arc<()>,
 }
 
 impl FailoverManagerStore {
     pub fn new(provider: Arc<dyn FmStore>) -> Self {
-        Self { provider }
+        Self {
+            provider,
+            identity: Arc::new(()),
+        }
     }
 
     pub async fn transaction(&self) -> Result<StoreTransaction> {
         Ok(StoreTransaction {
             inner: self.provider.create_transaction().await?,
             failure: None,
+            identity: TransactionIdentity {
+                store: self.identity.clone(),
+                transaction: Arc::new(()),
+            },
         })
     }
 
@@ -224,6 +286,7 @@ impl FailoverManagerStore {
 pub struct StoreTransaction {
     inner: Box<dyn Transaction>,
     failure: Option<Error>,
+    identity: TransactionIdentity,
 }
 
 impl StoreTransaction {
@@ -254,7 +317,7 @@ impl StoreTransaction {
                 "FM exact read returned a different key",
             )));
         }
-        let result = decode(record);
+        let result = decode_in_transaction(record, Some(&self.identity));
         self.retain_failure(result)
     }
 
@@ -265,7 +328,10 @@ impl StoreTransaction {
             .enumerate(T::RECORD_TYPE.into(), String::new())
             .await;
         let records = self.retain_failure(enumerated)?;
-        let result = records.into_iter().map(decode).collect();
+        let result = records
+            .into_iter()
+            .map(|record| decode_in_transaction(record, Some(&self.identity)))
+            .collect();
         self.retain_failure(result)
     }
 
@@ -279,6 +345,8 @@ impl StoreTransaction {
 
     pub async fn update<T: StoreData>(&mut self, stored: &Stored<T>) -> Result<()> {
         self.usable()?;
+        let check = stored.version_check(&self.identity);
+        let check = self.retain_failure(check)?;
         let encoded = encode(&stored.data).and_then(|record| {
             if record.key != stored.key {
                 Err(Error::new(
@@ -290,19 +358,15 @@ impl StoreTransaction {
             }
         });
         let record = self.retain_failure(encoded)?;
-        let result = self
-            .inner
-            .update(record, VersionCheck::Exact(stored.sequence))
-            .await;
+        let result = self.inner.update(record, check).await;
         self.retain_failure(result)
     }
 
     pub async fn delete<T: StoreData>(&mut self, stored: &Stored<T>) -> Result<()> {
         self.usable()?;
-        let result = self
-            .inner
-            .delete(stored.key.clone(), VersionCheck::Exact(stored.sequence))
-            .await;
+        let check = stored.version_check(&self.identity);
+        let check = self.retain_failure(check)?;
+        let result = self.inner.delete(stored.key.clone(), check).await;
         self.retain_failure(result)
     }
 
@@ -311,24 +375,41 @@ impl StoreTransaction {
         service: &ServiceInfo,
         units: &[FailoverUnit],
     ) -> Result<()> {
-        let valid = units.iter().all(|unit| {
-            unit.service_name == service.description.name
-                && service.failover_unit_ids.contains(&unit.description.id)
-                && unit.flags.stateful == service.description.stateful
-                && unit.flags.persisted == service.description.persisted
-                && unit.description.target == service.description.target
-                && unit.description.minimum == service.description.minimum
-        });
+        self.usable()?;
+        let valid = units.len() == service.failover_unit_ids.len()
+            && units.iter().enumerate().all(|(index, unit)| {
+                unit.service_name == service.description.name
+                    && service.failover_unit_ids.contains(&unit.description.id)
+                    && !units[..index]
+                        .iter()
+                        .any(|old| old.description.id == unit.description.id)
+                    && unit.flags.stateful == service.description.stateful
+                    && unit.flags.persisted == service.description.persisted
+                    && unit.description.target == service.description.target
+                    && unit.description.minimum == service.description.minimum
+            });
         if !valid {
             return self.retain_failure(Err(Error::new(
                 ErrorKind::InvalidInput,
                 "FM service/FU binding mismatch",
             )));
         }
-        self.insert(service).await?;
-        for unit in units {
-            self.insert(unit).await?;
+        let encoded = std::iter::once(encode(service))
+            .chain(units.iter().map(encode))
+            .collect::<Result<Vec<_>>>();
+        let records = self.retain_failure(encoded)?;
+        // Cancellation must not leave a partially staged group committable.
+        self.failure = Some(Error::new(
+            ErrorKind::NotExecuted,
+            "FM grouped insertion interrupted; rollback required",
+        ));
+        for record in records {
+            if let Err(error) = self.inner.insert(record).await {
+                self.failure = Some(error.clone());
+                return Err(error);
+            }
         }
+        self.failure = None;
         Ok(())
     }
 

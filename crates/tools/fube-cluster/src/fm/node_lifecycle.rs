@@ -602,7 +602,7 @@ impl Ledger {
             superseded_by: None,
             unknown: false,
         };
-        self.catalog.observe_replica(&build)?;
+        self.catalog.propose_replica(&build)?;
         let placement = &mut self.placements[destination];
         placement.observed_unit = Some(build.unit);
         placement.observed_service = Some(build.service);

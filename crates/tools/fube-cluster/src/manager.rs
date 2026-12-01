@@ -1540,12 +1540,9 @@ impl Manager {
             .placements
             .get_mut(index)
             .ok_or("node index out of range")?;
-        if !placement.link_alive
-            || placement.bootstrap != Bootstrap::Admitted
-            || placement.service_update.is_some()
-        {
+        if !placement.can_update_service() {
             return Err(
-                "service update requires current admitted node without pending update".into(),
+                "service update requires an admitted node without pending service or replica lifecycle work".into(),
             );
         }
         let expected = placement.observed_body()?.service;

@@ -445,6 +445,13 @@ revision checks and atomic commit with retained unknown-outcome observation.
 service/FU transactions above it; concrete providers sit below it. A failed
 typed mutation cannot subsequently commit, and unknown commits retain the original
 observer rather than replaying native work.
+Typed reads and enumeration include the transaction's staged writes without
+inventing committed revisions. Staged handles can be updated or deleted only in
+their originating transaction; committed handles retain exact revision checks.
+Committed mutation handles are valid only for their originating store and its
+adapter clones; detached record decoding grants no mutation authority.
+Grouped service/FU insertion requires the complete, unique referenced FU set.
+An interrupted grouped insertion leaves the transaction rollback-only.
 
 The manager owns a canonical catalog of native-shaped `model::FailoverUnit`
 records with embedded FM Replica records, plus separate NodeInfo and ServiceInfo
@@ -452,6 +459,10 @@ records. New membership intent uses that catalog; retained requests/replies and
 per-Node observations exist only for exact asynchronous completion/retry/cleanup
 correlation. Diagnostics expose catalog counts under `fm_records`. Process handles,
 local cleanup proofs, Channels and retry `Instant`s are not stored records.
+Desired service changes and membership proposals do not advance per-replica
+service-update versions; only matching replica/service completion does.
+Service updates serialize with creation/deletion on each placement. An update
+acknowledged on an empty placement cannot credit a later replica lifetime.
 
 Record keys follow native granularity: `(FailoverUnitType, partition UUID)`,
 `(NodeInfoType, Node ID)` and `(ServiceInfoType, service name)`. The schema-versioned

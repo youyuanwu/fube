@@ -32,7 +32,7 @@ fn native_shaped_records_roundtrip_with_embedded_replicas_and_external_revisions
     let record = versioned(&unit, 7);
     let loaded: Stored<model::FailoverUnit> = decode(record.clone()).unwrap();
     assert_eq!(loaded.data, unit);
-    assert_eq!(loaded.sequence().get(), 7);
+    assert_eq!(loaded.sequence().unwrap().get(), 7);
     assert_eq!(loaded.data.replicas.len(), 3);
     let mut recommitted = record;
     recommitted.sequence = SequenceNumber::new(8);
@@ -129,6 +129,242 @@ fn invalid_catalog_proposal_preserves_committed_membership_and_service() {
         );
         assert_eq!(ledger.catalog, before, "{kind}");
     }
+}
+
+#[test]
+fn stateless_add_completion_does_not_acknowledge_another_nodes_service_update() {
+    let mut ledger = ledger();
+    for node in 1..=2 {
+        ledger
+            .accept(command(&format!("create-{node}"), "create", Some(node)))
+            .unwrap();
+    }
+    ledger
+        .reply(0, ready_reply(&ledger.placements[0]), false)
+        .unwrap();
+    let first = ledger.placements[0].observed_body().unwrap();
+    let second = ledger.placements[1].observed_body().unwrap();
+    let mut desired = first.service.clone();
+    desired.update_version = 2;
+    ledger.catalog.update_service(&desired);
+    ledger.placements[0].service_update = Some(desired.clone());
+    ledger
+        .service_reply(
+            0,
+            NodeUpdateServiceReply {
+                service: desired.name.clone(),
+                instance: desired.instance,
+                version: desired.update_version,
+            },
+        )
+        .unwrap();
+    ledger
+        .reply(1, ready_reply(&ledger.placements[1]), false)
+        .unwrap();
+    assert_eq!(
+        ledger
+            .catalog
+            .replica(&first.unit.id, &first.replica.node)
+            .unwrap()
+            .service_update_version,
+        2
+    );
+    assert_eq!(
+        ledger
+            .catalog
+            .replica(&second.unit.id, &second.replica.node)
+            .unwrap()
+            .service_update_version,
+        second.service.update_version
+    );
+    assert_eq!(
+        ledger.catalog.services[&desired.name]
+            .description
+            .update_version,
+        2
+    );
+}
+
+#[tokio::test]
+async fn service_updates_serialize_with_replica_lifetimes_and_do_not_credit_empty_acks() {
+    let (mut manager, nodes) = typed_fm_manager().await;
+    let mut service = manager.ledger.placements[0]
+        .observed_body()
+        .unwrap()
+        .service;
+    service.update_version = 2;
+    manager.update_service(0, service.clone()).await.unwrap();
+    let before = manager.ledger.status();
+    assert!(manager
+        .ledger
+        .accept(command("create-too-early", "create", Some(1)))
+        .is_err());
+    assert_eq!(manager.ledger.status(), before);
+    manager
+        .ledger
+        .service_reply(
+            0,
+            NodeUpdateServiceReply {
+                service: service.name.clone(),
+                instance: service.instance,
+                version: 2,
+            },
+        )
+        .unwrap();
+    let Accepted::Create(_, request) = manager
+        .ledger
+        .accept(command("create", "create", Some(1)))
+        .unwrap()
+    else {
+        panic!("expected creation");
+    };
+    assert_eq!(request.service.update_version, 2);
+    service.update_version = 3;
+    assert!(manager.update_service(0, service.clone()).await.is_err());
+    manager
+        .ledger
+        .reply(0, ready_reply(&manager.ledger.placements[0]), false)
+        .unwrap();
+    manager.update_service(0, service.clone()).await.unwrap();
+    assert!(manager
+        .ledger
+        .accept(command("delete-too-early", "delete", Some(1)))
+        .is_err());
+    manager
+        .ledger
+        .service_reply(
+            0,
+            NodeUpdateServiceReply {
+                service: service.name.clone(),
+                instance: service.instance,
+                version: 3,
+            },
+        )
+        .unwrap();
+    manager
+        .ledger
+        .accept(command("delete", "delete", Some(1)))
+        .unwrap();
+    service.update_version = 4;
+    assert!(manager.update_service(0, service.clone()).await.is_err());
+    manager
+        .ledger
+        .reply(0, remove_reply(&manager.ledger.placements[0]), true)
+        .unwrap();
+    let placement = &manager.ledger.placements[0];
+    let mut proof = retirement(placement);
+    proof.disposal.body.service =
+        crate::profile::add_body(&placement.launch, placement.profile.as_ref().unwrap()).service;
+    manager.ledger.retirement(0, proof, 555).unwrap();
+    manager.update_service(0, service.clone()).await.unwrap();
+    manager
+        .ledger
+        .service_reply(
+            0,
+            NodeUpdateServiceReply {
+                service: service.name,
+                instance: service.instance,
+                version: 4,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        manager
+            .ledger
+            .catalog
+            .replica(&request.unit.id, &request.replica.node)
+            .unwrap()
+            .service_update_version,
+        3
+    );
+    let Accepted::Create(_, successor) = manager
+        .ledger
+        .accept(command("recreate", "create", Some(1)))
+        .unwrap()
+    else {
+        panic!("expected recreation");
+    };
+    assert_eq!(successor.service.update_version, 4);
+    assert_ne!(successor.replica.instance, request.replica.instance);
+    assert_eq!(
+        manager
+            .ledger
+            .catalog
+            .replica(&successor.unit.id, &successor.replica.node)
+            .unwrap()
+            .service_update_version,
+        0
+    );
+    manager
+        .ledger
+        .reply(0, ready_reply(&manager.ledger.placements[0]), false)
+        .unwrap();
+    assert_eq!(
+        manager
+            .ledger
+            .catalog
+            .replica(&successor.unit.id, &successor.replica.node)
+            .unwrap()
+            .service_update_version,
+        4
+    );
+    for node in nodes {
+        node.close().await.unwrap();
+    }
+    manager.close().await.unwrap();
+}
+
+#[test]
+fn membership_intent_preserves_confirmed_versions_and_new_lifetimes_reset_them() {
+    let mut ledger = configured_ledger(3, 2);
+    let id = ledger.placements[0].observed_body().unwrap().unit.id;
+    let mut configuration = ledger.catalog.configuration(&id).unwrap();
+    let primary = configuration.replicas.0[0].clone();
+    ledger
+        .catalog
+        .edit_replica(&configuration.unit.id, &primary.node, |replica| {
+            replica.service_update_version = 2
+        })
+        .unwrap();
+    configuration.service.update_version = 3;
+    configuration.unit.current.configuration += 1;
+    ledger.catalog.apply_configuration(&configuration).unwrap();
+    for replica in &configuration.replicas.0 {
+        assert_eq!(
+            ledger
+                .catalog
+                .replica(&configuration.unit.id, &replica.node)
+                .unwrap()
+                .service_update_version,
+            if replica.node == primary.node { 2 } else { 0 }
+        );
+    }
+    let mut successor = AddInstance {
+        unit: configuration.unit,
+        service: configuration.service,
+        replica: primary,
+    };
+    successor.replica.instance += 1;
+    ledger.catalog.propose_replica(&successor).unwrap();
+    assert_eq!(
+        ledger
+            .catalog
+            .replica(&successor.unit.id, &successor.replica.node)
+            .unwrap()
+            .service_update_version,
+        0
+    );
+    ledger.catalog.observe_replica(&successor).unwrap();
+    successor.service.update_version = 1;
+    ledger.catalog.observe_replica(&successor).unwrap();
+    assert_eq!(
+        ledger
+            .catalog
+            .replica(&successor.unit.id, &successor.replica.node)
+            .unwrap()
+            .service_update_version,
+        3
+    );
 }
 
 #[test]
@@ -241,6 +477,7 @@ fn record_decoder_rejects_foreign_keys_corruption_and_unknown_schemas() {
 enum Event {
     Insert(Record),
     Update(RecordId, VersionCheck),
+    Delete(RecordId, VersionCheck),
     Commit,
     Rollback,
 }
@@ -249,11 +486,17 @@ struct Script {
     records: BTreeMap<RecordId, VersionedRecord>,
     events: Vec<Event>,
     mutation_error: Option<Error>,
+    pause_insert: Option<usize>,
     commit_status: CommitStatus,
 }
 
 #[derive(Clone)]
 struct ScriptedStore(Arc<Mutex<Script>>);
+
+struct ScriptedTransaction {
+    store: ScriptedStore,
+    staged: BTreeMap<RecordId, Option<Record>>,
+}
 
 impl ScriptedStore {
     fn new(records: Vec<VersionedRecord>) -> Self {
@@ -264,6 +507,7 @@ impl ScriptedStore {
                 .collect(),
             events: Vec::new(),
             mutation_error: None,
+            pause_insert: None,
             commit_status: CommitStatus::Complete(Ok(CommitInfo {
                 sequence: SequenceNumber::new(8),
             })),
@@ -283,7 +527,12 @@ impl ScriptedStore {
 
 impl FmStore for ScriptedStore {
     fn create_transaction(&self) -> StoreFuture<'_, Box<dyn Transaction>> {
-        Box::pin(async { Ok(Box::new(self.clone()) as Box<dyn Transaction>) })
+        Box::pin(async {
+            Ok(Box::new(ScriptedTransaction {
+                store: self.clone(),
+                staged: BTreeMap::new(),
+            }) as Box<dyn Transaction>)
+        })
     }
 
     fn stats(&self) -> Stats {
@@ -299,10 +548,20 @@ impl FmStore for ScriptedStore {
     }
 }
 
-impl Transaction for ScriptedStore {
+impl Transaction for ScriptedTransaction {
     fn read_exact(&mut self, key: RecordId) -> StoreFuture<'_, VersionedRecord> {
         Box::pin(async move {
-            self.0
+            if let Some(record) = self.staged.get(&key) {
+                return record
+                    .as_ref()
+                    .map(|record| VersionedRecord {
+                        record: record.clone(),
+                        sequence: None,
+                    })
+                    .ok_or_else(|| Error::new(ErrorKind::NotFound, "scripted record deleted"));
+            }
+            self.store
+                .0
                 .lock()
                 .unwrap()
                 .records
@@ -318,50 +577,77 @@ impl Transaction for ScriptedStore {
         key_start: String,
     ) -> StoreFuture<'_, Vec<VersionedRecord>> {
         Box::pin(async move {
-            Ok(self
-                .0
-                .lock()
-                .unwrap()
-                .records
-                .values()
+            let mut records = self.store.0.lock().unwrap().records.clone();
+            for (key, record) in &self.staged {
+                if let Some(record) = record {
+                    records.insert(
+                        key.clone(),
+                        VersionedRecord {
+                            record: record.clone(),
+                            sequence: None,
+                        },
+                    );
+                } else {
+                    records.remove(key);
+                }
+            }
+            Ok(records
+                .into_values()
                 .filter(|r| r.record.key.record_type == record_type && r.record.key.id >= key_start)
-                .cloned()
                 .collect())
         })
     }
 
     fn insert(&mut self, record: Record) -> StoreFuture<'_, ()> {
         Box::pin(async move {
-            let mut script = self.0.lock().unwrap();
-            script.events.push(Event::Insert(record));
-            script.mutation_error.clone().map_or(Ok(()), Err)
+            let pause = {
+                let mut script = self.store.0.lock().unwrap();
+                script.events.push(Event::Insert(record.clone()));
+                script.mutation_error.clone().map_or(Ok(()), Err)?;
+                script.pause_insert
+                    == Some(
+                        script
+                            .events
+                            .iter()
+                            .filter(|event| matches!(event, Event::Insert(_)))
+                            .count(),
+                    )
+            };
+            self.staged.insert(record.key.clone(), Some(record));
+            if pause {
+                std::future::pending::<()>().await;
+            }
+            Ok(())
         })
     }
 
     fn update(&mut self, record: Record, check: VersionCheck) -> StoreFuture<'_, ()> {
         Box::pin(async move {
-            let mut script = self.0.lock().unwrap();
-            script.events.push(Event::Update(record.key, check));
-            script.mutation_error.clone().map_or(Ok(()), Err)
+            let mut script = self.store.0.lock().unwrap();
+            script.events.push(Event::Update(record.key.clone(), check));
+            script.mutation_error.clone().map_or(Ok(()), Err)?;
+            self.staged.insert(record.key.clone(), Some(record));
+            Ok(())
         })
     }
 
-    fn delete(&mut self, _key: RecordId, _check: VersionCheck) -> StoreFuture<'_, ()> {
-        Box::pin(async {
-            Err(Error::new(
-                ErrorKind::InvalidInput,
-                "script does not admit deletes",
-            ))
+    fn delete(&mut self, key: RecordId, check: VersionCheck) -> StoreFuture<'_, ()> {
+        Box::pin(async move {
+            let mut script = self.store.0.lock().unwrap();
+            script.events.push(Event::Delete(key.clone(), check));
+            script.mutation_error.clone().map_or(Ok(()), Err)?;
+            self.staged.insert(key, None);
+            Ok(())
         })
     }
 
     fn commit(self: Box<Self>) -> Result<Box<dyn CommitOperation>> {
-        self.0.lock().unwrap().events.push(Event::Commit);
-        Ok(self)
+        self.store.0.lock().unwrap().events.push(Event::Commit);
+        Ok(Box::new(self.store))
     }
 
     fn rollback(self: Box<Self>) -> StoreFuture<'static, ()> {
-        self.0.lock().unwrap().events.push(Event::Rollback);
+        self.store.0.lock().unwrap().events.push(Event::Rollback);
         Box::pin(async { Ok(()) })
     }
 }
@@ -383,7 +669,7 @@ async fn typed_adapter_groups_domain_records_and_uses_original_store_revision() 
     let ledger = configured_ledger(3, 2);
     let unit = ledger.catalog.units.values().next().unwrap();
     let service = ledger.catalog.services.values().next().unwrap();
-    let script = ScriptedStore::new(vec![versioned(unit, 7)]);
+    let script = ScriptedStore::new(Vec::new());
     let store = FailoverManagerStore::new(Arc::new(script.clone()));
     let mut transaction = store.transaction().await.unwrap();
     transaction
@@ -418,6 +704,8 @@ async fn typed_adapter_groups_domain_records_and_uses_original_store_revision() 
             1
         );
     }
+    let script = ScriptedStore::new(vec![versioned(unit, 7)]);
+    let store = FailoverManagerStore::new(Arc::new(script.clone()));
     let mut transaction = store.transaction().await.unwrap();
     let mut records = transaction.load_all::<model::FailoverUnit>().await.unwrap();
     assert_eq!(records.len(), 1);
@@ -427,6 +715,276 @@ async fn typed_adapter_groups_domain_records_and_uses_original_store_revision() 
         matches!(script.0.lock().unwrap().events.last(), Some(Event::Update(key, VersionCheck::Exact(sequence))) if key.id == unit.store_key() && sequence.get() == 7)
     );
     transaction.rollback().await.unwrap();
+}
+
+#[tokio::test]
+async fn typed_transactions_read_update_enumerate_and_delete_their_staged_values() {
+    for update in [false, true] {
+        let unit = unit();
+        let script = ScriptedStore::new(if update {
+            vec![versioned(&unit, 7)]
+        } else {
+            Vec::new()
+        });
+        let store = FailoverManagerStore::new(Arc::new(script.clone()));
+        let mut transaction = store.transaction().await.unwrap();
+        if update {
+            let mut stored = transaction
+                .read::<model::FailoverUnit>(unit.store_key())
+                .await
+                .unwrap();
+            stored.data.lookup_version += 1;
+            transaction.update(&stored).await.unwrap();
+            assert!(
+                matches!(script.0.lock().unwrap().events.last(), Some(Event::Update(_, VersionCheck::Exact(sequence))) if sequence.get() == 7)
+            );
+        } else {
+            transaction.insert(&unit).await.unwrap();
+        }
+        let mut staged = transaction
+            .read::<model::FailoverUnit>(unit.store_key())
+            .await
+            .unwrap();
+        assert_eq!(staged.sequence(), None);
+        assert_eq!(
+            staged.data.lookup_version,
+            unit.lookup_version + i64::from(update)
+        );
+        staged.data.lookup_version += 1;
+        transaction.update(&staged).await.unwrap();
+        assert!(matches!(
+            script.0.lock().unwrap().events.last(),
+            Some(Event::Update(_, VersionCheck::Any))
+        ));
+        let enumerated = transaction.load_all::<model::FailoverUnit>().await.unwrap();
+        assert_eq!(enumerated.len(), 1);
+        assert_eq!(enumerated[0].data, staged.data);
+        assert_eq!(enumerated[0].sequence(), None);
+        transaction.delete(&enumerated[0]).await.unwrap();
+        assert!(
+            matches!(script.0.lock().unwrap().events.last(), Some(Event::Delete(key, VersionCheck::Any)) if key.id == unit.store_key())
+        );
+        assert_eq!(
+            transaction
+                .read::<model::FailoverUnit>(unit.store_key())
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
+        transaction.commit().unwrap().wait().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn staged_values_cannot_mutate_another_transaction() {
+    for delete in [false, true] {
+        let unit = unit();
+        let script = ScriptedStore::new(Vec::new());
+        let store = FailoverManagerStore::new(Arc::new(script.clone()));
+        let mut origin = store.transaction().await.unwrap();
+        origin.insert(&unit).await.unwrap();
+        let staged = origin
+            .read::<model::FailoverUnit>(unit.store_key())
+            .await
+            .unwrap();
+        let mut other = store.transaction().await.unwrap();
+        let result = if delete {
+            other.delete(&staged).await
+        } else {
+            other.update(&staged).await
+        };
+        assert_eq!(result.unwrap_err().kind, ErrorKind::InvalidInput);
+        assert_eq!(other.commit().err().unwrap().kind, ErrorKind::InvalidInput);
+        assert!(script
+            .0
+            .lock()
+            .unwrap()
+            .events
+            .iter()
+            .all(|event| !matches!(event, Event::Update(..) | Event::Delete(..) | Event::Commit)));
+        origin.rollback().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn committed_handles_reject_foreign_stores_and_detached_mutations() {
+    for detached in [false, true] {
+        for delete in [false, true] {
+            let unit = unit();
+            let source =
+                FailoverManagerStore::new(Arc::new(ScriptedStore::new(vec![versioned(&unit, 7)])));
+            let stored = if detached {
+                decode::<model::FailoverUnit>(versioned(&unit, 7)).unwrap()
+            } else {
+                let mut transaction = source.transaction().await.unwrap();
+                let stored = transaction
+                    .load_all::<model::FailoverUnit>()
+                    .await
+                    .unwrap()
+                    .pop()
+                    .unwrap();
+                transaction.rollback().await.unwrap();
+                stored
+            };
+            let target = ScriptedStore::new(vec![versioned(&unit, 7)]);
+            let target_store = FailoverManagerStore::new(Arc::new(target.clone()));
+            let mut transaction = target_store.transaction().await.unwrap();
+            let result = if delete {
+                transaction.delete(&stored).await
+            } else {
+                transaction.update(&stored).await
+            };
+            assert_eq!(result.unwrap_err().kind, ErrorKind::InvalidInput);
+            assert_eq!(
+                transaction.commit().err().unwrap().kind,
+                ErrorKind::InvalidInput
+            );
+            assert!(matches!(
+                target.0.lock().unwrap().events.as_slice(),
+                [Event::Rollback]
+            ));
+        }
+    }
+}
+
+#[tokio::test]
+async fn committed_handles_retain_revision_checks_across_adapter_clones() {
+    let unit = unit();
+    let script = ScriptedStore::new(vec![versioned(&unit, 7)]);
+    let store = FailoverManagerStore::new(Arc::new(script.clone()));
+    let mut transaction = store.transaction().await.unwrap();
+    let stored = transaction
+        .read::<model::FailoverUnit>(unit.store_key())
+        .await
+        .unwrap();
+    transaction.rollback().await.unwrap();
+    let clone = store.clone();
+    drop(store);
+    for delete in [false, true] {
+        let mut transaction = clone.transaction().await.unwrap();
+        if delete {
+            transaction.delete(&stored).await.unwrap();
+        } else {
+            transaction.update(&stored).await.unwrap();
+        }
+        assert!(matches!(script.0.lock().unwrap().events.last(),
+                Some(Event::Update(key, VersionCheck::Exact(sequence))
+                    | Event::Delete(key, VersionCheck::Exact(sequence)))
+                    if key.id == unit.store_key() && sequence.get() == 7));
+        transaction.rollback().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn cancelled_grouped_insert_leaves_the_transaction_rollback_only() {
+    let ledger = configured_ledger(3, 2);
+    let first = ledger.catalog.units.values().next().unwrap().clone();
+    let mut second = first.clone();
+    second.description.id.guid.0 = uuid::Uuid::new_v4().to_bytes_le();
+    second.description.consistency.id = second.description.id.clone();
+    let mut service = ledger.catalog.services.values().next().unwrap().clone();
+    service
+        .failover_unit_ids
+        .push(second.description.id.clone());
+    let units = [first, second];
+    for pause in 1..=3 {
+        let script = ScriptedStore::new(Vec::new());
+        script.0.lock().unwrap().pause_insert = Some(pause);
+        let store = FailoverManagerStore::new(Arc::new(script.clone()));
+        let mut transaction = store.transaction().await.unwrap();
+        let mut insertion = Box::pin(transaction.insert_service_with_units(&service, &units));
+        std::future::poll_fn(|context| {
+            assert!(std::future::Future::poll(insertion.as_mut(), context).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(insertion);
+        assert_eq!(
+            transaction
+                .load_all::<model::FailoverUnit>()
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotExecuted
+        );
+        assert_eq!(
+            transaction.commit().err().unwrap().kind,
+            ErrorKind::NotExecuted
+        );
+        let script = script.0.lock().unwrap();
+        assert_eq!(
+            script
+                .events
+                .iter()
+                .filter(|event| matches!(event, Event::Insert(_)))
+                .count(),
+            pause
+        );
+        assert!(script
+            .events
+            .iter()
+            .all(|event| !matches!(event, Event::Commit)));
+        assert!(matches!(script.events.last(), Some(Event::Rollback)));
+    }
+}
+
+#[tokio::test]
+async fn grouped_service_insert_requires_an_exact_unique_failover_unit_set() {
+    let ledger = configured_ledger(3, 2);
+    let first = ledger.catalog.units.values().next().unwrap().clone();
+    let mut second = first.clone();
+    second.description.id.guid.0 = uuid::Uuid::new_v4().to_bytes_le();
+    second.description.consistency.id = second.description.id.clone();
+    let mut extra = first.clone();
+    extra.description.id.guid.0 = uuid::Uuid::new_v4().to_bytes_le();
+    extra.description.consistency.id = extra.description.id.clone();
+    let mut service = ledger.catalog.services.values().next().unwrap().clone();
+    service
+        .failover_unit_ids
+        .push(second.description.id.clone());
+    for units in [
+        Vec::new(),
+        vec![first.clone()],
+        vec![first.clone(), first.clone()],
+        vec![first.clone(), extra.clone()],
+        vec![first.clone(), second.clone(), extra],
+    ] {
+        let script = ScriptedStore::new(Vec::new());
+        let store = FailoverManagerStore::new(Arc::new(script.clone()));
+        let mut transaction = store.transaction().await.unwrap();
+        assert_eq!(
+            transaction
+                .insert_service_with_units(&service, &units)
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            transaction.commit().err().unwrap().kind,
+            ErrorKind::InvalidInput
+        );
+        let script = script.0.lock().unwrap();
+        assert!(matches!(script.events.as_slice(), [Event::Rollback]));
+    }
+    let script = ScriptedStore::new(Vec::new());
+    let store = FailoverManagerStore::new(Arc::new(script.clone()));
+    let mut transaction = store.transaction().await.unwrap();
+    transaction
+        .insert_service_with_units(&service, &[second, first])
+        .await
+        .unwrap();
+    transaction.commit().unwrap().wait().await.unwrap();
+    assert!(matches!(
+        script.0.lock().unwrap().events.as_slice(),
+        [
+            Event::Insert(_),
+            Event::Insert(_),
+            Event::Insert(_),
+            Event::Commit
+        ]
+    ));
 }
 
 #[tokio::test]

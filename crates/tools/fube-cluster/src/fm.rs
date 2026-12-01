@@ -406,6 +406,16 @@ impl Placement {
         self.bootstrap = Bootstrap::Admitted;
         Ok(())
     }
+    pub(crate) fn can_update_service(&self) -> bool {
+        self.link_alive
+            && self.bootstrap == Bootstrap::Admitted
+            && self.service_update.is_none()
+            && self.pending.is_none()
+            && (!self.created
+                || self.reusable
+                || (self.observed == Observed::Running && !self.loss_reported))
+    }
+
     pub fn observed_body(&self) -> Result<AddInstance> {
         self.observation_for(self.replica, self.incarnation)
     }
@@ -3047,9 +3057,10 @@ impl Ledger {
                 if !placement.created
                     || !placement.link_alive
                     || placement.desired != Desired::Running
+                    || placement.service_update.is_some()
                 {
                     return Err(
-                        "delete requires the original live desired-running placement".into(),
+                        "delete requires the original live desired-running placement without a pending service update".into(),
                     );
                 }
                 let body = placement.observed_body()?;
@@ -3209,6 +3220,7 @@ impl Ledger {
             || !placement.activated
             || !placement.type_enabled
             || placement.node_control.is_some()
+            || placement.service_update.is_some()
             || !placement.link_alive
             || (placement.created && !placement.reusable)
         {
@@ -3227,7 +3239,7 @@ impl Ledger {
             placement.incarnation = incarnation;
         }
         let body = placement.observed_body()?;
-        self.catalog.observe_replica(&body)?;
+        self.catalog.propose_replica(&body)?;
         placement.created = true;
         placement.reusable = false;
         placement.retirement = None;
@@ -3350,14 +3362,19 @@ impl Ledger {
                 .expect("matched service reply");
             self.catalog.update_service(service);
             let id = placement.observed_body()?.unit.id;
-            if self
-                .catalog
-                .units
-                .contains_key(&crate::model::partition_key(&id))
+            if placement.created
+                && placement.observed == Observed::Running
+                && !placement.reusable
+                && !placement.loss_reported
+                && self
+                    .catalog
+                    .units
+                    .contains_key(&crate::model::partition_key(&id))
             {
                 self.catalog
                     .edit_replica(&id, &placement.launch.node, |replica| {
-                        replica.service_update_version = service.update_version
+                        replica.service_update_version =
+                            replica.service_update_version.max(service.update_version)
                     })?;
             }
         }
@@ -4169,7 +4186,7 @@ impl Ledger {
             superseded_by: None,
             unknown: false,
         };
-        self.catalog.observe_replica(&repair.build.body)?;
+        self.catalog.propose_replica(&repair.build.body)?;
         let placement = &mut self.placements[destination];
         placement.observed_unit = Some(repair.build.body.unit.clone());
         placement.observed_service = Some(repair.build.body.service.clone());
@@ -4630,7 +4647,7 @@ impl Ledger {
         placement.observed = Observed::Pending;
         placement.endpoint = None;
         placement.error = None;
-        self.catalog.observe_replica(&repair.build.body)?;
+        self.catalog.propose_replica(&repair.build.body)?;
         repair.profile = Some(receipt.profile.clone());
         Ok(true)
     }
@@ -5108,7 +5125,7 @@ impl Ledger {
             started: now,
             last: now,
         });
-        self.catalog.observe_replica(&body)?;
+        self.catalog.propose_replica(&body)?;
         Ok(body)
     }
     pub fn request_configuration(&mut self, now: Instant) -> Result<DoReconfiguration> {
@@ -6056,7 +6073,7 @@ impl Ledger {
             started: now,
             last: now,
         }];
-        self.catalog.observe_replica(&body)?;
+        self.catalog.propose_replica(&body)?;
         Ok(body)
     }
     pub fn idle_reply(&mut self, index: usize, body: AddReplicaReply) -> Result<()> {

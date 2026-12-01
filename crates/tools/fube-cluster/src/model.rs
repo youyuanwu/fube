@@ -99,24 +99,33 @@ pub struct Replica {
     pub description: wire::Replica,
     pub flags: ReplicaFlags,
     pub last_updated: SystemTime,
+    /// Last confirmed version for this replica lifetime, not desired service intent.
     pub service_update_version: u64,
     pub last_build_time: Option<SystemTime>,
     pub last_up_down_time: Option<SystemTime>,
 }
 
 impl Replica {
-    fn new(description: wire::Replica, version: u64) -> Self {
+    fn new(description: wire::Replica, version: Option<u64>) -> Self {
         Self {
             description,
             flags: ReplicaFlags::default(),
             last_updated: SystemTime::now(),
-            service_update_version: version,
+            service_update_version: version.unwrap_or(0),
             last_build_time: None,
             last_up_down_time: None,
         }
     }
 
-    fn update(&mut self, description: wire::Replica, version: u64) {
+    fn update(&mut self, description: wire::Replica, observed_version: Option<u64>) {
+        let replaced = self.description.id != description.id
+            || self.description.instance != description.instance;
+        let version = if replaced {
+            observed_version.unwrap_or(0)
+        } else {
+            self.service_update_version
+                .max(observed_version.unwrap_or(0))
+        };
         if self.description != description || self.service_update_version != version {
             let now = SystemTime::now();
             if self.description.up != description.up {
@@ -127,9 +136,7 @@ impl Replica {
             {
                 self.last_build_time = Some(now);
             }
-            if self.description.id != description.id
-                || self.description.instance != description.instance
-            {
+            if replaced {
                 self.flags = ReplicaFlags::default();
             }
             self.description = description;
@@ -291,6 +298,14 @@ impl Catalog {
         &mut self,
         configuration: &wire::Configuration,
     ) -> Result<(), &'static str> {
+        self.apply_configuration_observed(configuration, None)
+    }
+
+    fn apply_configuration_observed(
+        &mut self,
+        configuration: &wire::Configuration,
+        observation: Option<(&wire::Replica, u64)>,
+    ) -> Result<(), &'static str> {
         if configuration
             .replicas
             .0
@@ -348,6 +363,13 @@ impl Catalog {
             }
         }
         for description in &configuration.replicas.0 {
+            let observed_version = observation
+                .filter(|(replica, _)| {
+                    replica.node == description.node
+                        && replica.id == description.id
+                        && replica.instance == description.instance
+                })
+                .map(|(_, version)| version);
             match next
                 .replicas
                 .iter_mut()
@@ -361,7 +383,7 @@ impl Catalog {
                     {
                         return Err("FM catalog cannot regress a replica incarnation");
                     }
-                    replica.update(description.clone(), configuration.service.update_version);
+                    replica.update(description.clone(), observed_version);
                 }
                 None => {
                     if next.replicas.iter().any(|replica| {
@@ -372,10 +394,8 @@ impl Catalog {
                     }
                     // A rejoined Node's Idle cannot erase its fenced predecessor's
                     // previous-configuration vote before native reconfiguration.
-                    next.replicas.push(Replica::new(
-                        description.clone(),
-                        configuration.service.update_version,
-                    ));
+                    next.replicas
+                        .push(Replica::new(description.clone(), observed_version));
                 }
             }
         }
@@ -401,7 +421,19 @@ impl Catalog {
         Ok(())
     }
 
+    pub fn propose_replica(&mut self, body: &wire::AddInstance) -> Result<(), &'static str> {
+        self.apply_replica(body, None)
+    }
+
     pub fn observe_replica(&mut self, body: &wire::AddInstance) -> Result<(), &'static str> {
+        self.apply_replica(body, Some(body.service.update_version))
+    }
+
+    fn apply_replica(
+        &mut self,
+        body: &wire::AddInstance,
+        observed_version: Option<u64>,
+    ) -> Result<(), &'static str> {
         let mut configuration = self
             .configuration(&body.unit.id)
             .unwrap_or(wire::Configuration {
@@ -429,7 +461,10 @@ impl Catalog {
         } else {
             configuration.replicas.0.push(body.replica.clone());
         }
-        self.apply_configuration(&configuration)
+        self.apply_configuration_observed(
+            &configuration,
+            observed_version.map(|version| (&body.replica, version)),
+        )
     }
 
     pub fn ensure_replica(&mut self, body: &wire::AddInstance) -> Result<(), &'static str> {
@@ -446,7 +481,7 @@ impl Catalog {
         {
             return Ok(());
         }
-        self.observe_replica(body)
+        self.propose_replica(body)
     }
 
     pub fn update_service(&mut self, description: &wire::Service) {
