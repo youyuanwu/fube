@@ -21,6 +21,13 @@ pub use native::NativeRuntime;
 
 const LOG_LIMIT: usize = 1024 * 1024;
 
+#[derive(Clone, Copy)]
+enum Io {
+    Capture,
+    Pipes,
+    Inherited,
+}
+
 fn proc_stat_result(result: std::io::Result<Vec<u8>>) -> std::io::Result<Option<Vec<u8>>> {
     match result {
         Ok(stat) => Ok(Some(stat)),
@@ -130,7 +137,13 @@ impl OwnedApp {
     /// Store the child owner before any post-spawn fallible setup. An error
     /// leaves `slot` populated when a child exists, including failed cleanup.
     pub fn start(slot: &mut Option<Self>, mut command: Command) -> Result<()> {
-        Self::start_inner(slot, &mut command, false).map(|_| ())
+        Self::start_inner(slot, &mut command, Io::Capture).map(|_| ())
+    }
+
+    /// Keep process/group containment while inheriting stdout/stderr directly.
+    /// Stdin is closed; output is not captured or drained by this owner.
+    pub fn start_inherited(slot: &mut Option<Self>, mut command: Command) -> Result<()> {
+        Self::start_inner(slot, &mut command, Io::Inherited).map(|_| ())
     }
 
     /// Retain the same process/group owner while the caller owns protocol pipes.
@@ -138,7 +151,7 @@ impl OwnedApp {
         slot: &mut Option<Self>,
         mut command: Command,
     ) -> Result<(std::process::ChildStdin, std::process::ChildStdout)> {
-        let stdout = Self::start_inner(slot, &mut command, true)?
+        let stdout = Self::start_inner(slot, &mut command, Io::Pipes)?
             .ok_or_else(|| HostError("missing owned protocol stdout".into()))?;
         let stdin = slot
             .as_mut()
@@ -150,7 +163,7 @@ impl OwnedApp {
     fn start_inner(
         slot: &mut Option<Self>,
         command: &mut Command,
-        protocol_stdout: bool,
+        io: Io,
     ) -> Result<Option<std::process::ChildStdout>> {
         if slot.is_some() {
             return Err(HostError("process slot already occupied".into()));
@@ -191,10 +204,20 @@ impl OwnedApp {
             return Err(HostError("launch input capacity exceeded".into()));
         }
         command.env_clear();
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        match io {
+            Io::Inherited => {
+                command
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::inherit())
+                    .stderr(Stdio::inherit());
+            }
+            Io::Capture | Io::Pipes => {
+                command
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+            }
+        }
         {
             command.process_group(0);
             // Parent-death containment and no potentially enormous native core.
@@ -228,8 +251,8 @@ impl OwnedApp {
             }
         }
         let mut child = command.spawn()?;
-        let stdout = child.stdout.take().unwrap();
-        let stderr = child.stderr.take().unwrap();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
         let logs = Arc::new(Mutex::new(VecDeque::new()));
         let stop_logs = Arc::new(AtomicBool::new(false));
         *slot = Some(Self {
@@ -244,6 +267,11 @@ impl OwnedApp {
             exit_observed: false,
             cleanup_forced: false,
         });
+        if matches!(io, Io::Inherited) {
+            return Ok(None);
+        }
+        let stdout = stdout.ok_or_else(|| HostError("missing owned stdout pipe".into()))?;
+        let stderr = stderr.ok_or_else(|| HostError("missing owned stderr pipe".into()))?;
         let owned = slot.as_mut().expect("stored owned child");
         for fd in [stdout.as_raw_fd(), stderr.as_raw_fd()] {
             let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
@@ -259,7 +287,7 @@ impl OwnedApp {
             stop_logs.clone(),
             owned.dropped_logs.clone(),
         ));
-        if protocol_stdout {
+        if matches!(io, Io::Pipes) {
             Ok(Some(stdout))
         } else {
             owned
@@ -635,6 +663,29 @@ mod tests {
             assert_eq!(outcome.is_err(), through_check_alive);
             assert_eq!(owned.cleanup().unwrap()["forced"], false);
         }
+    }
+
+    #[test]
+    fn protocol_stdout_remains_caller_owned_while_stderr_is_captured() {
+        let mut command = Command::new("/bin/sh");
+        command.args([
+            "-c",
+            "IFS= read -r line; printf 'reply:%s\\n' \"$line\"; printf 'diagnostic\\n' >&2",
+        ]);
+        let mut slot = None;
+        let (mut input, mut output) = OwnedApp::start_with_pipes(&mut slot, command).unwrap();
+        input.write_all(b"request\n").unwrap();
+        drop(input);
+        let child = slot.as_mut().unwrap();
+        child
+            .wait_exit(Instant::now() + Duration::from_secs(3))
+            .unwrap();
+        child.cleanup_with_budget(Duration::from_secs(3)).unwrap();
+        let mut reply = String::new();
+        output.read_to_string(&mut reply).unwrap();
+        assert_eq!(reply, "reply:request\n");
+        assert_eq!(child.logs(), vec!["diagnostic"]);
+        assert!(child.status().reaped && child.status().group_drained);
     }
 
     #[test]
