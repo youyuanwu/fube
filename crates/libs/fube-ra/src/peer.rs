@@ -332,7 +332,7 @@ impl Executor {
             || sources.len() >= MAX_CONFIGURATION_REPLICAS
             || sources.iter().enumerate().any(|(i, source)| {
                 source.id == self.shared.local_node.id
-                    || source.id == self.shared.fm_source.id
+                    || source.id == view.fm_source.id
                     || source.instance == 0
                     || sources[..i].iter().any(|old| old.id == source.id)
             })

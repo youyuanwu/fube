@@ -229,38 +229,55 @@ impl Ingress {
         self.fixed_target(partition, replica, placement, expected)
     }
 
-    /// Codec-backed message fixtures/composition; live sessions use `fm_incoming`.
+    /// Original configured-FM fixtures; live sessions use `fm_incoming`.
     pub fn fm(&self, node: &mut Node, message: &Message, stopping: bool) -> Result<Admission> {
         let (action, incoming) = wire::FmIncoming::decode(message)?;
-        self.fm_typed(node, message.headers(), &action, &incoming, stopping)
+        self.fm_typed(
+            node,
+            &self.fm,
+            message.headers(),
+            &action,
+            &incoming,
+            stopping,
+        )
     }
 
     pub fn fm_incoming(
         &self,
         node: &mut Node,
+        link: &wire::Link,
         incoming: &wire::Incoming,
         stopping: bool,
     ) -> Result<Admission> {
-        let prepared = incoming.prepared()?;
+        let prepared = incoming.prepared_on(link)?;
         let wire::OneWayCall::Fm(call) = &prepared.call else {
             return Err("original typed invocation is not FM control".into());
         };
-        self.fm_typed(node, &prepared.headers, &prepared.action, call, stopping)
+        self.fm_typed(
+            node,
+            link.remote(),
+            &prepared.headers,
+            &prepared.action,
+            call,
+            stopping,
+        )
     }
 
     fn fm_typed(
         &self,
         node: &mut Node,
+        source: &NodeInstance,
         headers: &furpc::Headers,
         action: &str,
         incoming: &wire::FmIncoming,
         stopping: bool,
     ) -> Result<Admission> {
         let (generation, duplicate) = wire::fm_generation(headers)?;
-        if duplicate
-            || generation.for_fm_replica
-            || generation.number != node.generation_state().receive
-        {
+        let session = node.fm_session();
+        if source != &session.source {
+            return Err("FM source must match the Node's admitted incarnation".into());
+        }
+        if duplicate || generation.for_fm_replica || generation.number != session.generation {
             return Err("FM generation must match the Node's admitted receive generation".into());
         }
         if stopping
@@ -284,35 +301,35 @@ impl Ingress {
                 node.fm_work(FmWork::TypeStatusReply(
                     enabled,
                     body,
-                    self.fm.clone(),
+                    source.clone(),
                     generation,
                 ))
             }
             wire::FmIncoming::NodeActivate(payload) => {
                 let (body, generation) = payload.into_parts()?;
-                node.fm_work(FmWork::NodeActivate(body, self.fm.clone(), generation))
+                node.fm_work(FmWork::NodeActivate(body, source.clone(), generation))
             }
             wire::FmIncoming::NodeDeactivate(payload) => {
                 let (body, generation) = payload.into_parts()?;
-                node.fm_work(FmWork::NodeDeactivate(body, self.fm.clone(), generation))
+                node.fm_work(FmWork::NodeDeactivate(body, source.clone(), generation))
             }
             wire::FmIncoming::NodeUpdateService(payload) => {
                 let (body, generation) = payload.into_parts()?;
                 node.fm_work(FmWork::NodeUpdateService(
                     Box::new(body),
-                    self.fm.clone(),
+                    source.clone(),
                     generation,
                 ))
             }
             wire::FmIncoming::AddInstance(payload) => {
                 let (body, generation) = payload.into_parts()?;
                 self.initial_target(node, &body, false)?;
-                node.add_from_fm(body, &self.fm, &generation)
+                node.add_from_fm(body, source, &generation)
             }
             wire::FmIncoming::AddPrimary(payload) => {
                 let (body, generation) = payload.into_parts()?;
                 self.initial_target(node, &body, false)?;
-                node.add_primary_from_fm(body, &self.fm, &generation)
+                node.add_primary_from_fm(body, source, &generation)
             }
             wire::FmIncoming::DoReconfiguration(payload) => {
                 if !self.profile.peer_replicas() {
@@ -320,11 +337,11 @@ impl Ingress {
                 }
                 let (body, generation) = payload.into_parts()?;
                 self.description(&body.configuration.unit, &body.configuration.service)?;
-                node.reconfigure_from_fm(body, &self.fm, &generation)
+                node.reconfigure_from_fm(body, source, &generation)
             }
             wire::FmIncoming::ReplicaEndpointUpdatedReply(payload) => {
                 let (body, generation) = payload.into_parts()?;
-                node.endpoint_reply_from_fm(body, &self.fm, &generation)
+                node.endpoint_reply_from_fm(body, source, &generation)
             }
             wire::FmIncoming::ReplicaControl { removing, payload } => {
                 let (body, generation) = payload.into_parts()?;
@@ -337,15 +354,15 @@ impl Ingress {
                     .ok_or("replica control requires the original coordinating Primary")?;
                 self.idle_target(&body.unit.id, &body.replica, peer)?;
                 if removing {
-                    node.remove_replica_from_fm(body, &self.fm, &generation)
+                    node.remove_replica_from_fm(body, source, &generation)
                 } else {
-                    node.add_replica_from_fm(body, &self.fm, &generation)
+                    node.add_replica_from_fm(body, source, &generation)
                 }
             }
             wire::FmIncoming::RemoveInstance(payload) => {
                 let (body, generation) = payload.into_parts()?;
                 self.description(&body.replica.0.unit, &body.replica.0.service)?;
-                node.fm_work(FmWork::Remove(Box::new(body), self.fm.clone(), generation))
+                node.fm_work(FmWork::Remove(Box::new(body), source.clone(), generation))
             }
             wire::FmIncoming::DeleteReplica(payload) => {
                 let (body, generation) = payload.into_parts()?;
@@ -376,19 +393,19 @@ impl Ingress {
                 }
                 node.fm_work(FmWork::DeleteReplica(
                     Box::new(body),
-                    self.fm.clone(),
+                    source.clone(),
                     generation,
                 ))
             }
             wire::FmIncoming::ReplicaUpReply(payload) => {
                 let (body, generation) = payload.into_parts()?;
                 acknowledgement = Some(SemanticAck::Report(body.clone()));
-                node.fm_work(FmWork::ReplicaUpReply(body, self.fm.clone(), generation))
+                node.fm_work(FmWork::ReplicaUpReply(body, source.clone(), generation))
             }
             wire::FmIncoming::ServiceTypeNotificationReply(payload) => {
                 let (body, generation) = payload.into_parts()?;
                 acknowledgement = Some(SemanticAck::Notification(body.clone()));
-                node.fm_work(FmWork::ServiceTypeReply(body, self.fm.clone(), generation))
+                node.fm_work(FmWork::ServiceTypeReply(body, source.clone(), generation))
             }
             wire::FmIncoming::Unsupported => {
                 return Err(format!("unsupported FM command: {action}"))
@@ -532,17 +549,18 @@ impl Ingress {
                     .take()
                     .ok_or("GenerationProposal missing consuming request context")?
                     .generation_proposal(link, |header| {
-                        node.process_generation_proposal(&self.fm, &header)
+                        node.process_generation_proposal(link.remote(), &header)
                             .map_err(err)
                     })
                     .await?;
             }
             "GenerationUpdate" => {
-                let wire::OneWayCall::GenerationUpdate(payload) = &incoming.prepared()?.call else {
+                let wire::OneWayCall::GenerationUpdate(payload) = &incoming.prepared_on(link)?.call
+                else {
                     return Err("original typed invocation is not GenerationUpdate".into());
                 };
                 let (body, header) = wire::generation_parts(payload.clone())?;
-                let outcome = match node.process_generation_update(&self.fm, &body, &header) {
+                let outcome = match node.process_generation_update(link.remote(), &body, &header) {
                     Ok(outcome) => outcome,
                     Err(Error::Ra(ra::Failure::Capacity)) => {
                         // Retain the frame locally; correlated LFUM replies

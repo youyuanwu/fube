@@ -705,11 +705,10 @@ impl Node {
             .collect()
     }
     fn admit_fm(&self, source: &NodeInstance, generation: &GenerationHeader) -> Result<()> {
-        if source != &self.admission.fm_source
+        let session = self.ra.fm_session();
+        if source != &session.source
             || generation.for_fm_replica
-            || generation
-                .number
-                .older_than(&self.ra.generation_state().receive)
+            || generation.number.older_than(&session.generation)
         {
             return Err(Error::Protocol);
         }
@@ -1204,6 +1203,20 @@ impl Node {
             source.clone(),
             generation.clone(),
         ))
+    }
+    pub fn fm_session(&self) -> ra::FmSession {
+        self.ra.fm_session()
+    }
+    /// The composition owner supplies authorization; native traffic cannot grant it.
+    pub fn authorize_fm_successor(
+        &self,
+        expected: &ra::FmSession,
+        successor: ra::FmSession,
+    ) -> Result<()> {
+        if !self.live.load(Ordering::SeqCst) {
+            return Err(Error::Unsupported);
+        }
+        Ok(self.ra.authorize_fm_successor(expected, successor)?)
     }
     pub fn process_generation_proposal(
         &self,
@@ -2088,10 +2101,11 @@ impl Node {
             (NativeReplicaRole::Idle, _) => Work::StatefulOpen(Arc::new(body.clone())),
             (_, fm) => {
                 let (source, generation) = fm.unwrap_or_else(|| {
+                    let session = self.ra.fm_session();
                     (
-                        self.admission.fm_source.clone(),
+                        session.source,
                         GenerationHeader {
-                            number: self.ra.generation_state().receive,
+                            number: session.generation,
                             for_fm_replica: false,
                         },
                     )
@@ -3486,6 +3500,223 @@ mod ingress_tests {
         }
     }
 
+    async fn fm_links(
+        local: &NodeInstance,
+        fm: &NodeInstance,
+        generation: &GenerationHeader,
+    ) -> (crate::control::wire::Link, crate::control::wire::Link) {
+        use crate::control::wire;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (sender, receiver) = tokio::join!(
+            wire::connect(
+                listener.local_addr().unwrap(),
+                wire::Role::Fm,
+                wire::deadline()
+            ),
+            async {
+                let (stream, _) = listener.accept().await.unwrap();
+                wire::accept(stream, wire::Role::Node, wire::deadline()).await
+            }
+        );
+        (
+            wire::Link::new(
+                sender.unwrap(),
+                fm.clone(),
+                local.clone(),
+                generation.clone(),
+            )
+            .unwrap(),
+            wire::Link::new(
+                receiver.unwrap(),
+                local.clone(),
+                fm.clone(),
+                generation.clone(),
+            )
+            .unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn authorized_fm_successor_uses_its_original_channel_while_the_old_socket_is_live() {
+        use crate::control::wire::{self, LfumUploadRequest, NodeClient, NodeRequest};
+        let local = Placement {
+            node: NodeInstance {
+                id: [1; 16],
+                instance: 1,
+            },
+            replica: 10,
+            incarnation: 1,
+        };
+        let previous = ra::FmSession {
+            source: NodeInstance {
+                id: [2; 16],
+                instance: 1,
+            },
+            generation: GenerationNumber {
+                owner: [2; 16],
+                generation: 1,
+            },
+        };
+        let successor = ra::FmSession {
+            source: NodeInstance {
+                instance: 2,
+                ..previous.source.clone()
+            },
+            generation: GenerationNumber {
+                generation: 2,
+                ..previous.generation.clone()
+            },
+        };
+        let header = |session: &ra::FmSession| GenerationHeader {
+            number: session.generation.clone(),
+            for_fm_replica: false,
+        };
+        let store = Arc::new(Store::memory(StoreSettings::default()).await.unwrap());
+        let mut node = Node::new(
+            Activation::new(Options::new(std::env::temp_dir())).unwrap(),
+            store.clone(),
+            ra::Admission {
+                local_node: local.node.clone(),
+                fm_source: previous.source.clone(),
+                generation: previous.generation.clone(),
+                owner_ready: true,
+                node_open: true,
+                node_activated: true,
+                fabric_upgrading: false,
+            },
+            ra::Settings::default(),
+        )
+        .unwrap();
+        let ingress = Ingress::new(
+            Profile::Stateless,
+            true,
+            PartitionId::default(),
+            previous.source.clone(),
+            local.clone(),
+            vec![],
+        )
+        .unwrap();
+        let (old_fm, old_node) = fm_links(&local.node, &previous.source, &header(&previous)).await;
+        let (new_fm, new_node) = fm_links(&local.node, &successor.source, &header(&previous)).await;
+        let notification = ServiceTypeNotification::default();
+        new_fm
+            .send(
+                service_type_notification_reply_message(&notification, &header(&successor))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let premature = new_node.receive(wire::deadline()).await.unwrap().unwrap();
+        assert!(ingress
+            .fm_incoming(&mut node, &new_node, &premature, false)
+            .is_err());
+        old_fm
+            .send(
+                service_type_notification_reply_message(&notification, &header(&previous)).unwrap(),
+            )
+            .await
+            .unwrap();
+        let queued_old = old_node.receive(wire::deadline()).await.unwrap().unwrap();
+        node.authorize_fm_successor(&previous, successor.clone())
+            .unwrap();
+        let proposed = header(&successor);
+        let (proposal, ()) = tokio::join!(new_fm.generation_proposal(&proposed), async {
+            let mut incoming = new_node.receive(wire::deadline()).await.unwrap().unwrap();
+            assert!(matches!(
+                ingress
+                    .generation(&node, &new_node, &mut incoming)
+                    .await
+                    .unwrap(),
+                Some(Admission::Submitted(None))
+            ));
+        });
+        assert_eq!(proposal.unwrap().current, successor.generation);
+        NodeClient::new(&new_fm)
+            .unwrap()
+            .send(NodeRequest::generation_update(&GenerationUpdate::default(), &proposed).unwrap())
+            .await
+            .unwrap();
+        let mut update = new_node.receive(wire::deadline()).await.unwrap().unwrap();
+        assert!(matches!(
+            ingress
+                .generation(&node, &new_node, &mut update)
+                .await
+                .unwrap(),
+            Some(Admission::Submitted(None))
+        ));
+        assert_eq!(node.fm_session(), successor);
+        assert!(old_fm.is_live() && old_node.is_live());
+        assert!(ingress
+            .fm_incoming(&mut node, &old_node, &queued_old, false)
+            .is_err());
+        assert!(ingress
+            .fm_incoming(&mut node, &new_node, &queued_old, false)
+            .is_err());
+        old_fm
+            .send(service_type_notification_reply_message(&notification, &proposed).unwrap())
+            .await
+            .unwrap();
+        let forged = old_node.receive(wire::deadline()).await.unwrap().unwrap();
+        assert!(ingress
+            .fm_incoming(&mut node, &old_node, &forged, false)
+            .is_err());
+        assert_eq!(node.pending_commands(), 0);
+        let inventory = node.take_lfum_inventory().unwrap().unwrap();
+        let upload = LfumUpload {
+            generation: inventory.generation,
+            node: NodeDescription::default(),
+            units: inventory.units,
+            any_replica_found: inventory.any_replica_found,
+        };
+        let (reply, ()) = tokio::join!(
+            new_node.lfum_upload(LfumUploadRequest::new(&upload).unwrap()),
+            async {
+                let mut incoming = new_fm.receive(wire::deadline()).await.unwrap().unwrap();
+                incoming
+                    .reply
+                    .take()
+                    .unwrap()
+                    .lfum_upload(&new_fm, |actual| {
+                        assert_eq!(actual, upload);
+                        Ok(proposed.clone())
+                    })
+                    .await
+                    .unwrap();
+            }
+        );
+        assert!(node
+            .complete_lfum_upload(
+                inventory.upload,
+                &successor.source,
+                &reply.unwrap().unwrap(),
+            )
+            .unwrap());
+        assert_eq!(node.generation_state().send, successor.generation);
+        new_fm
+            .send(service_type_notification_reply_message(&notification, &proposed).unwrap())
+            .await
+            .unwrap();
+        let accepted = new_node.receive(wire::deadline()).await.unwrap().unwrap();
+        assert!(matches!(
+            ingress
+                .fm_incoming(&mut node, &new_node, &accepted, false)
+                .unwrap(),
+            Admission::Submitted(Some((_, SemanticAck::Notification(_))))
+        ));
+        drain_control(&mut node).await;
+        assert!(old_fm.is_live() && old_node.is_live());
+        for link in [&old_node, &old_fm, &new_node, &new_fm] {
+            link.close().await.unwrap();
+        }
+        assert!(node.terminate().unwrap());
+        let mut later = successor.clone();
+        later.source.instance += 1;
+        later.generation.generation += 1;
+        assert!(node.authorize_fm_successor(&successor, later).is_err());
+        node.close_executor(Duration::from_secs(3)).await.unwrap();
+        assert!(store.close().await.unwrap().is_clean());
+    }
+
     #[tokio::test]
     async fn encoding_failure_retains_the_original_rap_effect_without_a_failed_write_receipt() {
         let store = Arc::new(Store::memory(StoreSettings::default()).await.unwrap());
@@ -3694,30 +3925,7 @@ mod ingress_tests {
         }
         let body = ServiceTypeNotification::default();
         let acknowledgement = service_type_notification_reply_message(&body, &generation).unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let sender = wire::connect(
-            listener.local_addr().unwrap(),
-            wire::Role::Fm,
-            wire::deadline(),
-        );
-        let (sender, receiver) = tokio::join!(sender, async {
-            let (stream, _) = listener.accept().await.unwrap();
-            wire::accept(stream, wire::Role::Node, wire::deadline()).await
-        });
-        let sender = wire::Link::new(
-            sender.unwrap(),
-            fm.clone(),
-            local.node.clone(),
-            generation.clone(),
-        )
-        .unwrap();
-        let receiver = wire::Link::new(
-            receiver.unwrap(),
-            local.node.clone(),
-            fm.clone(),
-            generation.clone(),
-        )
-        .unwrap();
+        let (sender, receiver) = fm_links(&local.node, &fm, &generation).await;
         sender.send(acknowledgement.clone()).await.unwrap();
         let mut incoming = receiver
             .receive_checked(wire::deadline())
@@ -3725,7 +3933,9 @@ mod ingress_tests {
             .unwrap()
             .unwrap();
         assert!(matches!(
-            ingress.fm_incoming(&mut node, &incoming, false).unwrap(),
+            ingress
+                .fm_incoming(&mut node, &receiver, &incoming, false)
+                .unwrap(),
             Admission::Retained
         ));
         incoming.message = Message::builder()
@@ -3733,7 +3943,9 @@ mod ingress_tests {
             .build()
             .unwrap();
         assert!(matches!(
-            ingress.fm_incoming(&mut node, &incoming, false).unwrap(),
+            ingress
+                .fm_incoming(&mut node, &receiver, &incoming, false)
+                .unwrap(),
             Admission::Retained
         ));
         assert_eq!(node.pending_commands(), 32);
@@ -3749,7 +3961,10 @@ mod ingress_tests {
         }
         assert_eq!(node.pending_commands(), 32);
         drain_control(&mut node).await;
-        match ingress.fm_incoming(&mut node, &incoming, false).unwrap() {
+        match ingress
+            .fm_incoming(&mut node, &receiver, &incoming, false)
+            .unwrap()
+        {
             Admission::Submitted(Some((_, SemanticAck::Notification(actual)))) => {
                 assert_eq!(actual, body)
             }

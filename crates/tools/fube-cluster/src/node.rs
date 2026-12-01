@@ -551,7 +551,7 @@ async fn run_owned(launch: &mut Launch) -> Result<()> {
                         Ok(Some(admission)) => Ok(admission),
                         Ok(None) => match adapter.reject_deprecated(&node, &incoming) {
                             Ok(true) => Ok(Admission::Submitted(None)),
-                            Ok(false) => ingress.fm_incoming(&mut node, &incoming, false),
+                            Ok(false) => ingress.fm_incoming(&mut node, current, &incoming, false),
                             Err(error) => Err(error),
                         },
                         Err(error) => Err(error),
@@ -1214,9 +1214,10 @@ fn receive_command_message(
 fn receive_command(
     launch: &Launch,
     node: &mut Node,
+    link: &Link,
     incoming: &wire::Incoming,
 ) -> Result<Option<(u64, SemanticAck)>> {
-    match launch.ingress()?.fm_incoming(node, incoming, false)? {
+    match launch.ingress()?.fm_incoming(node, link, incoming, false)? {
         Admission::Submitted(acknowledgement) => Ok(acknowledgement),
         Admission::Retained => Err("Capacity".into()),
     }
@@ -1417,7 +1418,7 @@ pub(crate) mod report_tests {
             .receive(Instant::now() + Duration::from_millis(1))
             .await?
         {
-            if let Some(ack) = receive_command(launch, node, &incoming)? {
+            if let Some(ack) = receive_command(launch, node, link, &incoming)? {
                 adapter.track_acknowledgement(ack)?;
             }
         }

@@ -550,7 +550,7 @@ impl Owner {
                 if self.adapter.reject_deprecated(node, &incoming)? {
                     return Ok(());
                 }
-                match self.ingress.fm_incoming(node, &incoming, stopping)? {
+                match self.ingress.fm_incoming(node, link, &incoming, stopping)? {
                     Admission::Retained => self.fm_incoming = Some(incoming),
                     Admission::Submitted(acknowledgement) => {
                         if let Some(acknowledgement) = acknowledgement {

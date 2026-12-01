@@ -45,7 +45,7 @@ mod hosting_events;
 pub use hosting_events::*;
 #[path = "generation.rs"]
 mod generation;
-pub use generation::{GenerationState, GenerationUpdateOutcome, LfumInventory};
+pub use generation::{FmSession, GenerationState, GenerationUpdateOutcome, LfumInventory};
 #[path = "peer.rs"]
 mod peer;
 #[path = "reconfiguration.rs"]
@@ -893,6 +893,8 @@ pub struct Statistics {
 #[derive(Default)]
 struct View {
     peers: Vec<NodeInstance>,
+    fm_source: NodeInstance,
+    fm_successor: Option<FmSession>,
     generations: GenerationState,
     generations_touched: bool,
     lfum: BTreeMap<u64, generation::LfumSnapshot>,
@@ -909,7 +911,6 @@ struct View {
 }
 struct Shared {
     local_node: NodeInstance,
-    fm_source: NodeInstance,
     node_open: bool,
     consumer_lifetime: ConsumerLifetime,
     view: Mutex<View>,
@@ -965,7 +966,6 @@ impl Executor {
         let (done, closed) = watch::channel(None);
         let shared = Arc::new(Shared {
             local_node: admission.local_node.clone(),
-            fm_source: admission.fm_source.clone(),
             node_open: admission.node_open,
             consumer_lifetime: ConsumerLifetime {
                 accepting: Arc::new(AtomicBool::new(true)),
@@ -973,6 +973,7 @@ impl Executor {
             config: Arc::new(NativeConfig::new(&settings)),
             notification_clock,
             view: Mutex::new(View {
+                fm_source: admission.fm_source.clone(),
                 generations: GenerationState::seeded(admission.generation.clone()),
                 statuses: Some(LocalStatusConsumer::new(
                     settings.max_service_types,
@@ -1590,6 +1591,7 @@ async fn supervise(
 fn finish_node(shared: &Shared, work: Submission, admission: &Admission) {
     let mut view = lock(&shared.view);
     let mut admission = admission.clone();
+    admission.fm_source = view.fm_source.clone();
     admission.generation = view.generations.receive.clone();
     let admission = &admission;
     // Work/byte/effect admission is already reserved. A fallible clock/counter/
@@ -2569,6 +2571,7 @@ async fn entity_worker(
         let mut outcome = if bound {
             let view = lock(&shared.view);
             let mut effective_admission = admission.clone();
+            effective_admission.fm_source = view.fm_source.clone();
             effective_admission.node_activated = view.node.activation.activated;
             effective_admission.generation = view.generations.receive.clone();
             transition(

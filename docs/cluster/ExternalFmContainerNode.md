@@ -90,6 +90,12 @@ original-session loss; it does not automatically reconnect, adopt a new
 incarnation, or recover volatile state. Neither an accepted socket nor a
 ListenInstance advertisement grants identity or serving authority.
 
+The shared RA/Node API has an explicit
+[owner-authorized FM successor primitive](MinimalFmCluster.md#owner-authorized-fm-successor-primitive).
+It is not enabled by this runner: there is no candidate-session listener,
+successor authorization policy or recovery opt-in in the standalone configuration.
+Its model/native-wire tests do not qualify original-process restart or takeover.
+
 Use distinct, static IPv4 addresses for all original Nodes. The runner binds and
 publishes each configured concrete address directly, without `0.0.0.0` or a
 separate advertised-IP field. NAT/port translation, service VIPs and load

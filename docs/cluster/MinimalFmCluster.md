@@ -869,6 +869,47 @@ after matching upload completion. This neither reopens replicas nor grants new
 serving authority. Dynamic rebuild configuration, Federation broadcast membership
 and full FM rebuild are not implemented by this harness.
 
+### Owner-authorized FM successor primitive
+
+Shared RA/Node exposes `fm_session()` and `authorize_fm_successor(expected,
+successor)` for a trusted composition owner. `FmSession` contains the exact FM
+NodeInstance and receive generation; it is not a socket, authentication token
+or durable recovery record. Authorization must come from the owner's separate
+authority boundary, never from a remote advertisement or a larger integer.
+
+The grant checks the exact predecessor, the same nonzero logical FM ID, a
+strictly newer instance, and a generation owned by that FM ID above both current
+receive and highest proposed generations. It requires an open Node and no
+outstanding previous LFUM upload. A pending grant may be retried exactly, but
+cannot be replaced or privately increased. Candidate generation negotiation
+must match the grant; the predecessor can no longer negotiate another round.
+Normal predecessor traffic remains subject to existing admission until the
+matching native GenerationUpdate.
+
+That Update atomically changes FM-source and receive-generation admission under
+the existing generation/publication lock and schedules a fresh LFUM snapshot.
+Already-running commits retain their actual outcomes; queued commands recheck
+the new source as well as generation. Predecessor messages cannot borrow the
+successor generation. Send generation advances only after the actual correlated
+LFUM reply. The composition must validate required inventory/outcomes before
+resuming configuration effects; this is not a new RA upload-pending control gate.
+
+Live FM ingress requires its original Link and uses that Link's exact remote
+instance, rather than relabelling traffic with the latest observed FM identity.
+A retained invocation cannot be submitted through a different Channel.
+Shared-model tests cover nonempty stable 3/2 inventory and held commits.
+A native-wire, empty-Node fixture negotiates on a separately supplied candidate
+Link while the predecessor TCP connection stays live, rejects its queued and
+forged-new-generation traffic, and completes correlated LFUM on the successor.
+
+This is a low-level admission primitive, not an external-runner recovery profile.
+The runner and local cluster still configure only their original FM connection:
+they do not authorize a successor, listen for candidate FM sessions or expose a
+recovery opt-in. Original-process handover, candidate discovery/admission policy,
+transport-obligation draining, interrupted-outcome reconstruction and composed
+post-handover lifecycle/shutdown qualification remain gated. No Node/RA/RAP or
+application is reopened by this primitive, and plain TCP remains unauthenticated.
+
 ### Live-session LFUM upload
 
 **Current status:** ordinary-FM generation, committed inventory and correlated

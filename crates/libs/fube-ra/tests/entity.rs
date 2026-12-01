@@ -181,6 +181,321 @@ fn generation_header(number: i64) -> GenerationHeader {
     }
 }
 
+fn fm_successor(previous: &FmSession) -> FmSession {
+    let mut successor = previous.clone();
+    successor.source.instance += 1;
+    successor.generation.generation += 1;
+    successor
+}
+
+fn session_header(session: &FmSession) -> GenerationHeader {
+    GenerationHeader {
+        number: session.generation.clone(),
+        for_fm_replica: false,
+    }
+}
+
+fn session_notification_reply(session: &FmSession) -> Command {
+    Command::ServiceTypeReply {
+        body: Box::default(),
+        source: session.source.clone(),
+        generation: session_header(session),
+    }
+}
+
+#[tokio::test]
+async fn fm_successor_requires_an_explicit_exact_and_frozen_owner_grant() {
+    let (store, executor, _) = setup(WAIT).await;
+    let previous = executor.fm_session();
+    let successor = fm_successor(&previous);
+    let original_generations = executor.generation_state();
+    assert!(executor
+        .process_generation_proposal(&successor.source, &session_header(&successor))
+        .is_err());
+    for (instance, generation) in [(30, 8), (29, 8), (31, 7), (31, 6)] {
+        let mut invalid = successor.clone();
+        invalid.source.instance = instance;
+        invalid.generation.generation = generation;
+        assert!(executor.authorize_fm_successor(&previous, invalid).is_err());
+    }
+    let mut stale = previous.clone();
+    stale.generation.generation -= 1;
+    assert!(executor
+        .authorize_fm_successor(&stale, successor.clone())
+        .is_err());
+    stale = previous.clone();
+    stale.source.instance -= 1;
+    assert!(executor
+        .authorize_fm_successor(&stale, successor.clone())
+        .is_err());
+    let mut foreign = successor.clone();
+    foreign.source.id = [9; 16];
+    assert!(executor.authorize_fm_successor(&previous, foreign).is_err());
+    foreign = successor.clone();
+    foreign.generation.owner = [9; 16];
+    assert!(executor.authorize_fm_successor(&previous, foreign).is_err());
+    assert_eq!(executor.fm_session(), previous);
+    assert_eq!(executor.generation_state(), original_generations);
+    executor
+        .process_generation_proposal(&previous.source, &generation_header(9))
+        .unwrap();
+    assert!(executor
+        .authorize_fm_successor(&previous, successor.clone())
+        .is_err());
+    let successor = FmSession {
+        generation: generation_header(10).number,
+        ..successor
+    };
+    executor
+        .authorize_fm_successor(&previous, successor.clone())
+        .unwrap();
+    assert!(executor
+        .process_generation_proposal(&previous.source, &generation_header(9))
+        .is_err());
+    assert!(executor
+        .process_generation_proposal(&successor.source, &generation_header(9))
+        .is_err());
+    assert!(executor
+        .process_generation_proposal(
+            &successor.source,
+            &GenerationHeader {
+                for_fm_replica: true,
+                ..session_header(&successor)
+            },
+        )
+        .is_err());
+    assert!(matches!(
+        executor
+            .process_generation_update(
+                &successor.source,
+                &GenerationUpdate::default(),
+                &session_header(&successor),
+            )
+            .unwrap(),
+        GenerationUpdateOutcome::Rejected(_)
+    ));
+    let reply = executor
+        .process_generation_proposal(&successor.source, &session_header(&successor))
+        .unwrap();
+    assert_eq!(reply.proposed, successor.generation);
+    assert_eq!(reply.current, successor.generation);
+    executor
+        .authorize_fm_successor(&previous, successor.clone())
+        .unwrap();
+    assert!(executor
+        .authorize_fm_successor(&previous, fm_successor(&successor))
+        .is_err());
+    assert!(executor
+        .seed_fresh_node_activation(NodeActivationInfo {
+            activated: true,
+            sequence: 99,
+        })
+        .is_err());
+    assert_eq!(executor.fm_session(), previous);
+    let generations = executor.generation_state();
+    assert_eq!(generations.receive, previous.generation);
+    assert_eq!(generations.send, previous.generation);
+    assert!(!generations.upload_pending);
+    finish(&store, &executor).await;
+}
+
+#[tokio::test]
+async fn fm_successor_fences_old_sources_and_uploads_the_original_stable_configuration() {
+    let (store, executor, _) = setup(WAIT).await;
+    active_configured_survivor(&executor, 3, 2).await;
+    effects(&executor);
+    let original = state(&executor);
+    let previous = executor.fm_session();
+    let successor = fm_successor(&previous);
+    executor
+        .authorize_fm_successor(&previous, successor.clone())
+        .unwrap();
+    assert!(matches!(
+        executor
+            .submit(session_notification_reply(&successor))
+            .unwrap()
+            .wait(WAIT)
+            .await,
+        Err(Failure::Admission(_))
+    ));
+    executor
+        .process_generation_proposal(&successor.source, &session_header(&successor))
+        .unwrap();
+    assert_eq!(
+        executor
+            .process_generation_update(
+                &successor.source,
+                &GenerationUpdate::default(),
+                &session_header(&successor),
+            )
+            .unwrap(),
+        GenerationUpdateOutcome::UploadRequired
+    );
+    assert_eq!(executor.fm_session(), successor);
+    assert_eq!(executor.generation_state().send, previous.generation);
+    assert!(executor.generation_state().upload_pending);
+    assert_eq!(state(&executor), original);
+    let observed = wait_lfum(&executor).await;
+    let inventory = executor.take_lfum_inventory().unwrap().unwrap();
+    assert_eq!(inventory, observed);
+    assert_eq!(inventory.generation, successor.generation);
+    assert!(inventory.any_replica_found);
+    assert_eq!(inventory.units.0.len(), 1);
+    let unit = &inventory.units.0[0];
+    assert_eq!(unit.unit, original.body.unit);
+    assert_eq!(unit.service, original.body.service);
+    assert_eq!(unit.replicas.0.len(), 3);
+    let local = unit
+        .replicas
+        .0
+        .iter()
+        .find(|replica| replica.description.node == original.body.replica.node)
+        .unwrap();
+    assert_eq!(local.description.id, original.body.replica.id);
+    assert_eq!(local.description.instance, original.body.replica.instance);
+    assert_eq!(
+        local.description.current_role,
+        original.body.replica.current_role
+    );
+    assert_eq!(
+        local.description.service_endpoint,
+        original.body.replica.service_endpoint
+    );
+    assert_eq!(
+        local.description.replication_endpoint,
+        original.body.replica.replication_endpoint
+    );
+    assert!(executor
+        .process_generation_proposal(&previous.source, &generation_header(9))
+        .is_err());
+    assert!(executor
+        .process_generation_update(
+            &previous.source,
+            &GenerationUpdate::default(),
+            &session_header(&successor),
+        )
+        .is_err());
+    assert!(executor
+        .complete_lfum_upload(
+            inventory.upload,
+            &previous.source,
+            &session_header(&successor)
+        )
+        .is_err());
+    assert_eq!(executor.pending_lfum_uploads(), 1);
+    let mut forged = previous.clone();
+    forged.generation = successor.generation.clone();
+    assert!(matches!(
+        executor
+            .submit(session_notification_reply(&forged))
+            .unwrap()
+            .wait(WAIT)
+            .await,
+        Err(Failure::Admission(_))
+    ));
+    assert!(executor
+        .complete_lfum_upload(
+            inventory.upload,
+            &successor.source,
+            &session_header(&successor)
+        )
+        .unwrap());
+    assert_eq!(executor.generation_state().send, successor.generation);
+    assert!(!executor.generation_state().upload_pending);
+    assert_eq!(
+        executor
+            .submit(session_notification_reply(&successor))
+            .unwrap()
+            .wait(WAIT)
+            .await
+            .unwrap(),
+        Disposition::Applied
+    );
+    assert_eq!(state(&executor), original);
+    assert!(executor.take_effects().is_empty());
+    finish(&store, &executor).await;
+}
+
+#[tokio::test]
+async fn fm_successor_preserves_running_commits_but_rechecks_queued_predecessor_work() {
+    let (store, executor, hooks) = setup(WAIT).await;
+    let (entered, release) = hooks.pause(false);
+    let running = executor.submit(add(body(1))).unwrap();
+    entered.await.unwrap();
+    let queued = executor.submit(add(body(1))).unwrap();
+    let previous = executor.fm_session();
+    let successor = fm_successor(&previous);
+    executor
+        .authorize_fm_successor(&previous, successor.clone())
+        .unwrap();
+    executor
+        .process_generation_proposal(&successor.source, &session_header(&successor))
+        .unwrap();
+    executor
+        .process_generation_update(
+            &successor.source,
+            &GenerationUpdate::default(),
+            &session_header(&successor),
+        )
+        .unwrap();
+    assert!(executor.lfum_inventory().unwrap().is_none());
+    release.send(()).unwrap();
+    assert_eq!(running.wait(WAIT).await.unwrap(), Disposition::Applied);
+    assert!(matches!(
+        queued.wait(WAIT).await,
+        Err(Failure::Admission(_))
+    ));
+    let inventory = wait_lfum(&executor).await;
+    assert_eq!(inventory.units.0[0].unit, body(1).unit);
+    assert_eq!(
+        inventory.units.0[0].replicas.0[0].description,
+        body(1).replica
+    );
+    assert_eq!(hooks.calls.load(Ordering::SeqCst), 1);
+    let retained = effects(&executor);
+    assert!(matches!(retained.as_slice(), [Effect::Open { .. }]));
+    let accepted = executor
+        .submit(Command::Add {
+            body: Box::new(body(2)),
+            source: successor.source.clone(),
+            generation: session_header(&successor),
+        })
+        .unwrap();
+    assert_eq!(accepted.wait(WAIT).await.unwrap(), Disposition::Applied);
+    assert_eq!(
+        executor.snapshot([2; 16]).committed.unwrap().body.as_ref(),
+        &body(2)
+    );
+    effects(&executor);
+    finish(&store, &executor).await;
+}
+
+#[tokio::test]
+async fn fm_successor_cannot_abandon_an_original_lfum_request_owner() {
+    let (store, executor, _) = setup(WAIT).await;
+    let source = executor.fm_session().source;
+    executor
+        .process_generation_proposal(&source, &generation_header(8))
+        .unwrap();
+    executor
+        .process_generation_update(&source, &GenerationUpdate::default(), &generation_header(8))
+        .unwrap();
+    let previous = executor.fm_session();
+    let successor = fm_successor(&previous);
+    assert!(matches!(
+        executor.authorize_fm_successor(&previous, successor.clone()),
+        Err(Failure::Unsupported(_))
+    ));
+    let inventory = executor.take_lfum_inventory().unwrap().unwrap();
+    executor
+        .complete_lfum_upload(inventory.upload, &source, &generation_header(8))
+        .unwrap();
+    executor
+        .authorize_fm_successor(&previous, successor)
+        .unwrap();
+    finish(&store, &executor).await;
+}
+
 #[tokio::test]
 async fn generation_proposals_bypass_readiness_and_preserve_receive_and_send() {
     let store = Store::new(MemoryBackend::new(), StoreSettings::default())
