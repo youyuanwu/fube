@@ -5,6 +5,11 @@ memory model and local SQLite backend. It is **not an RA**, entity state machine
 native ESE/TStore importer, runtime restart protocol or durable application
 replicator. `fube-data` remains volatile; app/Hosting/FM/lease behavior is unchanged.
 
+The separate `transaction` module declares the richer transactional typed-record
+interface used by the FM's typed store adapter. Neither the P1 `Store` supervisor
+nor its memory/SQLite backends implement that new interface yet. RA records and
+databases remain separate from the FM domain model and its versioned codecs.
+
 ## Contract and use
 
 [`KeyValueStore`](../../crates/libs/fube-ra-store/src/api.rs) exposes fail-fast

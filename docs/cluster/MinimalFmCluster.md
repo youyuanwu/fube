@@ -29,6 +29,13 @@ This first same-host profile is not a general external-Node listener or an
 FM restart/rebuild implementation. Embedded library qualification uses the
 same manager for precise fault scheduling.
 
+The FM's canonical in-memory catalog now uses native-shaped FU records with
+embedded replicas and separate Node/Service records. Retained wire operations
+and per-Node observations remain distinct from that catalog. A typed store
+adapter provides versioned codecs and grouped transactions over the declared
+provider interface; no concrete persistence provider or FM restart path is enabled.
+See the [record/store boundary](../../crates/tools/fube-cluster/README.md#store-interface).
+
 FM/peer decoding, topology/capability admission and command dispatch live in
 [`fube-node::control::ingress`](../../crates/libs/fube-node/src/control/ingress.rs).
 Both this launcher and the standalone external-FM runner use that boundary;

@@ -330,7 +330,7 @@ impl Manager {
                     .reply
                     .take()
                     .ok_or("NodeUp missing consuming reply authority")?;
-                context
+                let (ack, _) = context
                     .node_up(link, |body| {
                         body.validate_fresh_stateless().map_err(err)?;
                         let expected = NodeUp::fresh_stateless(
@@ -361,6 +361,22 @@ impl Manager {
                     })
                     .await?;
                 if placement.bootstrap == Bootstrap::NodeUp {
+                    self.ledger.catalog.nodes.insert(
+                        crate::model::node_key(&placement.launch.node),
+                        crate::model::NodeInfo {
+                            instance: placement.launch.node.clone(),
+                            description: placement
+                                .node_description
+                                .clone()
+                                .expect("validated NodeUp"),
+                            is_up: true,
+                            replica_uploaded: false,
+                            activated: ack.activated,
+                            activation_sequence: ack.activation_sequence,
+                            state_removed: false,
+                            last_updated: std::time::SystemTime::now(),
+                        },
+                    );
                     placement.bootstrap = Bootstrap::FinalUpload;
                 }
                 return Ok(());
@@ -1532,7 +1548,7 @@ impl Manager {
                 "service update requires current admitted node without pending update".into(),
             );
         }
-        let expected = placement.body()?.service;
+        let expected = placement.observed_body()?.service;
         if service.name != expected.name
             || service.instance != expected.instance
             || service.stateful != expected.stateful
@@ -1561,6 +1577,13 @@ impl Manager {
             .as_ref()
             .ok_or("original link absent")?;
         NodeClient::new(link)?.send(request).await?;
+        self.ledger.catalog.update_service(&service);
+        self.ledger
+            .catalog
+            .services
+            .get_mut(&service.name)
+            .expect("admitted service update")
+            .update_needed = true;
         placement.service_update = Some(service);
         placement.service_retry_at = Some(Instant::now() + Duration::from_secs(5));
         Ok(())

@@ -435,6 +435,37 @@ when another operation tries to join a pending build.
 Manual is the only policy. These migrations reuse existing native progress;
 there is no alternate automatic scheduler or recovery engine.
 
+## Store interface
+
+`fube_cluster::store::FmStore` declares the provider-independent transactional
+typed-record boundary, shared as `fube_ra_store::transaction::TransactionalStore`.
+It supports exact reads, ordered type/key enumeration, private insert/update/delete,
+revision checks and atomic commit with retained unknown-outcome observation.
+`FailoverManagerStore` supplies typed codecs, revision-checked updates and grouped
+service/FU transactions above it; concrete providers sit below it. A failed
+typed mutation cannot subsequently commit, and unknown commits retain the original
+observer rather than replaying native work.
+
+The manager owns a canonical catalog of native-shaped `model::FailoverUnit`
+records with embedded FM Replica records, plus separate NodeInfo and ServiceInfo
+records. New membership intent uses that catalog; retained requests/replies and
+per-Node observations exist only for exact asynchronous completion/retry/cleanup
+correlation. Diagnostics expose catalog counts under `fm_records`. Process handles,
+local cleanup proofs, Channels and retry `Instant`s are not stored records.
+
+Record keys follow native granularity: `(FailoverUnitType, partition UUID)`,
+`(NodeInfoType, Node ID)` and `(ServiceInfoType, service name)`. The schema-versioned
+JSON envelope contains the FM fields; nested native descriptions retain their
+qualified binary encoding. This is logical-model alignment, not native database
+or serialized-record compatibility. Store revisions remain outside payloads.
+The current profile does not implement native upgrade/PLB/rebuild behavior;
+matching a record shape does not enable those features.
+
+No concrete provider implements the transactional interface yet. The running
+manager still commits admitted changes only in memory; durable commit-before-action
+integration, FM restart/reconnection and replication remain gated.
+The existing RA `KeyValueStore` API and its backends are unchanged.
+
 ## Service profiles
 
 An explicit `--stateful-singleton` variant admits the existing

@@ -59,7 +59,9 @@ pub struct Placement {
     node_control_retry_at: Option<Instant>,
     pub(crate) service_retry_at: Option<Instant>,
     pub last_load: Option<ReportLoad>,
-    pub service_description: Option<Service>,
+    /// Last exact per-Node observations, retained for reply/cleanup correlation.
+    /// Canonical FU/Replica/Service records belong to Ledger::catalog.
+    pub observed_service: Option<Service>,
     pub service_update: Option<Service>,
     pub type_enabled: bool,
     pub type_sequence: u64,
@@ -71,8 +73,8 @@ pub struct Placement {
     pub observed: Observed,
     pub created: bool,
     pub endpoint: Option<String>,
-    pub ready_replica: Option<Replica>,
-    pub active_unit: Option<FailoverUnit>,
+    pub observed_replica: Option<Replica>,
+    pub observed_unit: Option<FailoverUnit>,
     pub create_op: Option<String>,
     pub delete_op: Option<String>,
     pub error: Option<String>,
@@ -97,6 +99,7 @@ pub struct Operation {
 }
 pub struct Ledger {
     pub(crate) recovery_mode: crate::RecoveryMode,
+    pub(crate) catalog: crate::model::Catalog,
     pub placements: Vec<Placement>,
     pub operations: Vec<Operation>,
     pub(crate) generation: Option<GenerationHandshake>,
@@ -362,7 +365,7 @@ impl Placement {
             node_control_retry_at: None,
             service_retry_at: None,
             last_load: None,
-            service_description: None,
+            observed_service: None,
             service_update: None,
             type_enabled: true,
             type_sequence: 0,
@@ -376,8 +379,8 @@ impl Placement {
             observed: Observed::Absent,
             created: false,
             endpoint: None,
-            ready_replica: None,
-            active_unit: None,
+            observed_replica: None,
+            observed_unit: None,
             create_op: None,
             delete_op: None,
             error: None,
@@ -403,25 +406,25 @@ impl Placement {
         self.bootstrap = Bootstrap::Admitted;
         Ok(())
     }
-    pub fn body(&self) -> Result<AddInstance> {
-        self.body_for(self.replica, self.incarnation)
+    pub fn observed_body(&self) -> Result<AddInstance> {
+        self.observation_for(self.replica, self.incarnation)
     }
-    fn body_for(&self, replica: i64, incarnation: i64) -> Result<AddInstance> {
+    fn observation_for(&self, replica: i64, incarnation: i64) -> Result<AddInstance> {
         let mut body = add_body(
             &self.launch,
             self.profile.as_ref().ok_or("profile not admitted")?,
         );
         body.replica.id = replica;
         body.replica.instance = incarnation;
-        if let Some(unit) = &self.active_unit {
+        if let Some(unit) = &self.observed_unit {
             body.unit = unit.clone();
-            if let Some(ready) = &self.ready_replica {
+            if let Some(ready) = &self.observed_replica {
                 body.replica = ready.clone();
                 body.replica.id = replica;
                 body.replica.instance = incarnation;
             }
         }
-        if let Some(service) = &self.service_description {
+        if let Some(service) = &self.observed_service {
             body.service = service.clone();
         }
         Ok(body)
@@ -429,7 +432,7 @@ impl Placement {
     fn retired_replica(&self, replica: &Replica, canonical: bool) -> Result<bool> {
         if self.retired.contains(&(replica.id, replica.instance)) {
             exact_replica(
-                &self.body_for(replica.id, replica.instance)?.replica,
+                &self.observation_for(replica.id, replica.instance)?.replica,
                 replica,
                 canonical,
             )?;
@@ -476,7 +479,7 @@ impl Placement {
         {
             return Err("unsupported replica report".into());
         }
-        let expected = self.body()?;
+        let expected = self.observed_body()?;
         for (dropped, infos) in [(false, &body.replicas.0), (true, &body.dropped.0)] {
             for info in infos {
                 if info.unit != expected.unit
@@ -570,7 +573,7 @@ impl Placement {
             ("node_control_pending".into(), json!(self.node_control)),
             ("type_enabled".into(), json!(self.type_enabled)),
             ("type_sequence".into(), json!(self.type_sequence)),
-            ("service_update_version".into(), json!(self.service_description.as_ref().map(|s| s.update_version))),
+            ("service_update_version".into(), json!(self.observed_service.as_ref().map(|s| s.update_version))),
             ("service_update_pending".into(), json!(self.service_update.is_some())),
             ("load_report_received".into(), json!(self.last_load.is_some())),
             ("app_pid".into(), json!(self.profile.as_ref().map(|p| p.app_pid))),
@@ -679,6 +682,40 @@ fn primary_failover_configuration(body: &Configuration) -> bool {
     })
 }
 impl Ledger {
+    fn intent_body(&self, index: usize) -> Result<AddInstance> {
+        let placement = &self.placements[index];
+        let mut body = placement.observed_body()?;
+        if let Some(unit) = self
+            .catalog
+            .units
+            .get(&crate::model::partition_key(&body.unit.id))
+        {
+            body.unit = unit.description.clone();
+            body.service = self
+                .catalog
+                .services
+                .get(&unit.service_name)
+                .ok_or("canonical FM service is missing")?
+                .description
+                .clone();
+            if let Some(replica) = unit.replicas.iter().find(|r| {
+                r.description.node == placement.launch.node
+                    && r.description.id == placement.replica
+                    && r.description.instance == placement.incarnation
+            }) {
+                body.replica = replica.description.clone();
+            }
+        }
+        Ok(body)
+    }
+
+    fn current_membership(&self) -> Result<Configuration> {
+        let id = self.placements[0].observed_body()?.unit.id;
+        self.catalog
+            .configuration(&id)
+            .ok_or_else(|| "missing canonical FM membership".into())
+    }
+
     pub fn primary_failover(&self) -> bool {
         self.swap
             .as_ref()
@@ -783,7 +820,12 @@ impl Ledger {
         else {
             return Ok(None);
         };
-        let previous = active.reply.as_ref().expect("completed configuration");
+        let canonical = self.current_membership()?;
+        let previous = &ConfigurationReply {
+            unit: canonical.unit.clone(),
+            replicas: canonical.replicas.clone(),
+            error: 0,
+        };
         if previous.replicas.0.len() < 2 {
             return Ok(None);
         }
@@ -849,6 +891,7 @@ impl Ledger {
             })
             .ok_or("missing current ActiveSecondary candidate")?;
         let mut body = active.body.clone();
+        body.configuration.service = canonical.service;
         body.configuration.unit = previous.unit.clone();
         body.configuration.unit.previous = previous.unit.current;
         body.configuration.unit.current.configuration = previous
@@ -1065,8 +1108,9 @@ impl Ledger {
                     })
                 })
                 .ok_or("missing superseded Primary owner")?;
-            self.restoration = Some([lost.body()?, repair.predecessor.clone()]);
+            self.restoration = Some([lost.observed_body()?, repair.predecessor.clone()]);
         }
+        self.catalog.apply_configuration(&body.configuration)?;
         for p in &mut self.placements {
             let Some(replica) = body
                 .configuration
@@ -1077,8 +1121,8 @@ impl Ledger {
             else {
                 continue;
             };
-            p.active_unit = Some(body.configuration.unit.clone());
-            p.ready_replica = Some(replica.clone());
+            p.observed_unit = Some(body.configuration.unit.clone());
+            p.observed_replica = Some(replica.clone());
             p.endpoint = None;
         }
         if let Some(mut repair) = self.repair.take() {
@@ -1207,6 +1251,7 @@ impl Ledger {
             r.first_lsn = -1;
             r.last_lsn = -1;
         }
+        self.catalog.apply_configuration(&next.configuration)?;
         for p in &mut self.placements {
             if next
                 .configuration
@@ -1215,8 +1260,8 @@ impl Ledger {
                 .iter()
                 .any(|r| r.node == p.launch.node && r.up)
             {
-                p.active_unit = Some(next.configuration.unit.clone());
-                p.ready_replica = next
+                p.observed_unit = Some(next.configuration.unit.clone());
+                p.observed_replica = next
                     .configuration
                     .replicas
                     .0
@@ -1283,7 +1328,10 @@ impl Ledger {
         {
             return Err("LFUM node/inventory does not match the admitted live profile".into());
         }
-        let expected = placement.created.then(|| placement.body()).transpose()?;
+        let expected = placement
+            .created
+            .then(|| placement.observed_body())
+            .transpose()?;
         for info in &body.units.0 {
             let expected = expected.as_ref().ok_or("unowned LFUM partition")?;
             if info.service != expected.service
@@ -1301,7 +1349,8 @@ impl Ledger {
             exact_replica(&expected.replica, &replica.description, dropped)?;
             if replica.intermediate_role != NativeReplicaRole::None
                 || (placement.observed == Observed::Running
-                    && (Some(&replica.description) != placement.ready_replica.as_ref() || dropped))
+                    && (Some(&replica.description) != placement.observed_replica.as_ref()
+                        || dropped))
                 || info.report_from_primary != (!dropped && expected.service.stateful)
                 || (dropped
                     && (replica.description.up
@@ -1399,7 +1448,7 @@ impl Ledger {
                 != if initial.is_some() {
                     request.service.clone()
                 } else {
-                    placement.body()?.service
+                    placement.observed_body()?.service
                 }
             || info.unit != unit
             || (info.intermediate != Epoch::default()
@@ -1444,7 +1493,7 @@ impl Ledger {
     ) -> Result<()> {
         let placement = &self.placements[index];
         let primary = &self.placements[0];
-        let expected = primary.body()?;
+        let expected = primary.observed_body()?;
         if placement.node_description.as_ref() != Some(&body.node)
             || !body.any_replica_found
             || body.units.0.len() != 1
@@ -1465,7 +1514,7 @@ impl Ledger {
         if index == 0 {
             replicas.push(
                 primary
-                    .ready_replica
+                    .observed_replica
                     .clone()
                     .ok_or("missing test Primary")?,
             );
@@ -2167,8 +2216,8 @@ impl Ledger {
         let initial_builds = (peer
             && self.configuration.is_none()
             && self.configuration_history.is_empty()
-            && self.placements[0].body()?.service.target == 3
-            && self.placements[0].body()?.service.minimum == 2
+            && self.placements[0].observed_body()?.service.target == 3
+            && self.placements[0].observed_body()?.service.minimum == 2
             && self.idles.len() + 1 == self.placements.len()
             && self.idles.iter().all(|idle| {
                 !idle.cancelled
@@ -2423,7 +2472,7 @@ impl Ledger {
                 (i.unit == stable || i.unit == swap.body.configuration.unit)
                     && i.service == swap.body.configuration.service
             }) {
-                self.placements[index].active_unit = Some(body.dropped.0[0].unit.clone());
+                self.placements[index].observed_unit = Some(body.dropped.0[0].unit.clone());
             }
         }
         let peer_idle = index != 0 && self.placements[index].launch.profile.peer_replicas();
@@ -2467,6 +2516,16 @@ impl Ledger {
         } else {
             self.placements[index].report(body)?
         };
+        if response.is_some() && self.placements[index].bootstrap == Bootstrap::FinalUpload {
+            if let Some(node) = self
+                .catalog
+                .nodes
+                .get_mut(&crate::model::node_key(&self.placements[index].launch.node))
+            {
+                node.replica_uploaded = true;
+                node.last_updated = std::time::SystemTime::now();
+            }
+        }
         if peer_idle && self.retiring_secondary() && self.idle_predecessor.is_none() {
             return Ok(response);
         }
@@ -2518,6 +2577,8 @@ impl Ledger {
             }
             placement.created = true;
             placement.loss_reported = true;
+            let id = &body.dropped.0[0].unit.id;
+            self.catalog.dropped(id, &placement.launch.node)?;
             placement.observed = Observed::Lost;
             placement.endpoint = None;
             placement.reusable = false;
@@ -2823,6 +2884,7 @@ impl Ledger {
     pub fn new(launches: impl IntoIterator<Item = Launch>) -> Self {
         Self {
             recovery_mode: crate::RecoveryMode::default(),
+            catalog: crate::model::Catalog::default(),
             placements: launches.into_iter().map(Placement::new).collect(),
             operations: vec![],
             generation: None,
@@ -2990,7 +3052,11 @@ impl Ledger {
                         "delete requires the original live desired-running placement".into(),
                     );
                 }
-                let body = placement.body()?;
+                let body = placement.observed_body()?;
+                self.catalog
+                    .edit_replica(&body.unit.id, &body.replica.node, |record| {
+                        record.flags.to_be_dropped_by_fm = true
+                    })?;
                 let superseded = if placement.pending == Some(PendingPhase::Create) {
                     placement.create_op.clone()
                 } else {
@@ -3160,7 +3226,8 @@ impl Ledger {
             placement.replica = replica;
             placement.incarnation = incarnation;
         }
-        let body = placement.body()?;
+        let body = placement.observed_body()?;
+        self.catalog.observe_replica(&body)?;
         placement.created = true;
         placement.reusable = false;
         placement.retirement = None;
@@ -3210,6 +3277,15 @@ impl Ledger {
         placement.node_control_retry_at = None;
         placement.activated = activate;
         placement.activation_sequence = sequence;
+        if let Some(node) = self
+            .catalog
+            .nodes
+            .get_mut(&crate::model::node_key(&placement.launch.node))
+        {
+            node.activated = activate;
+            node.activation_sequence = sequence;
+            node.last_updated = std::time::SystemTime::now();
+        }
         self.complete(
             &op,
             OperationOutcome::new(&op, OperationState::Complete)
@@ -3257,7 +3333,7 @@ impl Ledger {
         let expected = placement
             .service_update
             .as_ref()
-            .or(placement.service_description.as_ref())
+            .or(placement.observed_service.as_ref())
             .ok_or("unsolicited service update reply")?;
         if body.service != expected.name
             || body.instance != expected.instance
@@ -3266,14 +3342,30 @@ impl Ledger {
             return Err("service update reply does not match current request".into());
         }
         if body.version == expected.update_version && placement.service_update.is_some() {
-            placement.service_description = placement.service_update.take();
+            placement.observed_service = placement.service_update.take();
             placement.service_retry_at = None;
+            let service = placement
+                .observed_service
+                .as_ref()
+                .expect("matched service reply");
+            self.catalog.update_service(service);
+            let id = placement.observed_body()?.unit.id;
+            if self
+                .catalog
+                .units
+                .contains_key(&crate::model::partition_key(&id))
+            {
+                self.catalog
+                    .edit_replica(&id, &placement.launch.node, |replica| {
+                        replica.service_update_version = service.update_version
+                    })?;
+            }
         }
         Ok(())
     }
     pub fn load(&mut self, index: usize, body: ReportLoad) -> Result<()> {
         let placement = &mut self.placements[index];
-        let expected = placement.body()?;
+        let expected = placement.observed_body()?;
         if !body.legacy.0.is_empty()
             || body.reports.0.len() != 1
             || body.reports.0[0].partition != expected.unit.id.guid
@@ -3470,8 +3562,8 @@ impl Ledger {
         {
             return Err("unadmitted semantic reply".into());
         }
-        let expected = placement.body()?;
-        if placement.active_unit.is_some()
+        let expected = placement.observed_body()?;
+        if placement.observed_unit.is_some()
             && body.unit.id == expected.unit.id
             && body.unit.current.older_than(expected.unit.current)
         {
@@ -3504,6 +3596,10 @@ impl Ledger {
             // Native ACK processing deletes the closed FT and sends DeleteReplicaReply.
             // This confirms native metadata deletion, never original-runtime disposal.
             placement.remove_received = true;
+            self.catalog
+                .edit_replica(&expected.unit.id, &expected.replica.node, |replica| {
+                    replica.flags.deleted = true
+                })?;
             self.finish_delete(index);
             return Ok(());
         }
@@ -3574,12 +3670,19 @@ impl Ledger {
         }
         if removing {
             placement.remove_received = true;
+            self.catalog
+                .edit_replica(&expected.unit.id, &expected.replica.node, |replica| {
+                    replica.flags.deleted = true;
+                    replica.description.up = false;
+                    replica.description.state = NativeReplicaState::Dropped;
+                    replica.description.service_endpoint.clear();
+                })?;
             self.finish_delete(index);
             return Ok(());
         } else {
             placement.pending = None;
             placement.observed = Observed::Running;
-            placement.ready_replica = Some(body.replica.clone());
+            placement.observed_replica = Some(body.replica.clone());
             placement.endpoint = endpoint;
         }
         placement.error = None;
@@ -3600,6 +3703,11 @@ impl Ledger {
         .detail("endpoint", &placement.endpoint);
         outcome.replica = Some(placement.replica);
         outcome.incarnation = Some(placement.incarnation);
+        self.catalog.observe_replica(&AddInstance {
+            unit: body.unit,
+            service: expected.service,
+            replica: body.replica,
+        })?;
         self.complete(&op, outcome);
         Ok(())
     }
@@ -3809,6 +3917,8 @@ impl Ledger {
                     OperationOutcome::new(&op.command.op, op.outcome.state).detail("kind", "status")
                 } else { op.outcome.clone() }).collect(),
             details: [
+            ("fm_records".into(), json!({"failover_units":self.catalog.units.len(),
+                "nodes":self.catalog.nodes.len(),"services":self.catalog.services.len()})),
             ("recovery_mode".into(), json!(self.recovery_mode)),
             ("replica_set".into(), json!(self.placements[0].launch.profile.configured_sizes().map(|(target, minimum)|
                 json!({"target":target,"minimum":minimum,"immutable":true})))),
@@ -3833,20 +3943,9 @@ impl Ledger {
         self.request_idle_on(1, now)
     }
     pub fn primary_index(&self) -> usize {
-        if self.primary_failover() || self.swap.as_ref().is_some_and(|s| s.reply.is_some()) {
-            self.transition_primary_index()
-        } else {
-            self.swap
-                .as_ref()
-                .and_then(|s| {
-                    self.placements.iter().position(|p| {
-                        s.body.configuration.replicas.0.iter().any(|r| {
-                            r.node == p.launch.node && r.previous_role == NativeReplicaRole::Primary
-                        })
-                    })
-                })
-                .unwrap_or(0)
-        }
+        let previous =
+            !self.primary_failover() && self.swap.as_ref().is_some_and(|s| s.reply.is_none());
+        self.catalog_primary_index(previous).unwrap_or(0)
     }
 
     pub fn configuration_target_index(&self) -> usize {
@@ -3865,16 +3964,24 @@ impl Ledger {
     }
 
     fn transition_primary_index(&self) -> usize {
-        self.swap
-            .as_ref()
-            .and_then(|s| {
-                self.placements.iter().position(|p| {
-                    s.body.configuration.replicas.0.iter().any(|r| {
-                        r.node == p.launch.node && r.current_role == NativeReplicaRole::Primary
-                    })
-                })
-            })
-            .unwrap_or(0)
+        self.catalog_primary_index(false).unwrap_or(0)
+    }
+
+    fn catalog_primary_index(&self, previous: bool) -> Option<usize> {
+        let unit = self
+            .catalog
+            .units
+            .get(&self.placements[0].launch.partition)?;
+        let replica = unit.replicas.iter().find(|r| {
+            if previous {
+                r.description.previous_role == NativeReplicaRole::Primary
+            } else {
+                r.description.current_role == NativeReplicaRole::Primary
+            }
+        })?;
+        self.placements
+            .iter()
+            .position(|p| p.launch.node == replica.description.node)
     }
 
     pub fn failed_primary_index(&self) -> Option<usize> {
@@ -3956,7 +4063,7 @@ impl Ledger {
             .or(self.configuration.as_ref())
             .filter(|c| c.reply.is_some())
             .ok_or("replacement requires completed current membership")?;
-        let previous = active.reply.as_ref().expect("completed membership");
+        let previous = self.current_membership()?;
         let target = &self.placements[destination];
         // The completed reply omits members removed during failover.
         let lost: Vec<_> = self
@@ -4035,14 +4142,14 @@ impl Ledger {
         {
             return Err("replacement requires a processed down Secondary, a live majority and an unused admitted spare".into());
         }
-        let mut build = target.body()?;
+        let mut build = target.observed_body()?;
         build.unit = previous.unit.clone();
-        build.service = active.body.configuration.service.clone();
+        build.service = previous.service.clone();
         build.replica.previous_role = NativeReplicaRole::None;
         build.replica.current_role = NativeReplicaRole::Idle;
         build.replica.state = NativeReplicaState::InBuild;
         let repair = ReplicaRepair {
-            predecessor: lost.body()?,
+            predecessor: lost.observed_body()?,
             old_profile: lost.profile.clone().ok_or("missing lost host profile")?,
             profile: target.profile.clone(),
             build: IdleBuild {
@@ -4062,10 +4169,11 @@ impl Ledger {
             superseded_by: None,
             unknown: false,
         };
+        self.catalog.observe_replica(&repair.build.body)?;
         let placement = &mut self.placements[destination];
-        placement.active_unit = Some(repair.build.body.unit.clone());
-        placement.service_description = Some(repair.build.body.service.clone());
-        placement.ready_replica = Some(repair.build.body.replica.clone());
+        placement.observed_unit = Some(repair.build.body.unit.clone());
+        placement.observed_service = Some(repair.build.body.service.clone());
+        placement.observed_replica = Some(repair.build.body.replica.clone());
         placement.created = true;
         placement.desired = Desired::Running;
         placement.observed = Observed::Pending;
@@ -4108,7 +4216,7 @@ impl Ledger {
             .or(self.configuration.as_ref())
             .filter(|c| c.reply.is_some())
             .ok_or("Secondary repair requires completed membership")?;
-        let previous = active.reply.as_ref().expect("completed configuration");
+        let previous = self.current_membership()?;
         let target = &self.placements[destination];
         if self.generation.is_some()
             || self.idle_removal.is_some()
@@ -4138,6 +4246,7 @@ impl Ledger {
             return Err("Secondary removal is blocked at minimum; this topology has no ready spare placement".into());
         }
         let mut body = active.body.clone();
+        body.configuration.service = previous.service.clone();
         body.configuration.unit = previous.unit.clone();
         body.configuration.unit.previous = previous.unit.current;
         body.configuration.unit.current.configuration = previous
@@ -4174,6 +4283,7 @@ impl Ledger {
                 last: now,
             }),
         )?;
+        self.catalog.apply_configuration(&body.configuration)?;
         if let Some(previous) = self.repair.replace(repair) {
             self.repair_history.push(previous);
         }
@@ -4296,7 +4406,7 @@ impl Ledger {
                 "restoration requires the original sessions and every retained survivor".into(),
             );
         }
-        let previous = active.reply.as_ref().expect("completed configuration");
+        let previous = self.current_membership()?;
         let in_cc = previous.replicas.0.iter().any(|r| {
             r.node == target.launch.node && r.current_role == NativeReplicaRole::Secondary && !r.up
         });
@@ -4315,6 +4425,7 @@ impl Ledger {
             );
         }
         let mut body = active.body.clone();
+        body.configuration.service = previous.service.clone();
         body.configuration.unit = previous.unit.clone();
         body.configuration.replicas = previous.replicas.clone();
         let removal = if in_cc {
@@ -4354,6 +4465,9 @@ impl Ledger {
         let mut repair = self.new_repair(destination, unit, now, removal)?;
         repair.base = Some(active.clone());
         let request = repair.removal.as_ref().map(|c| c.body.clone());
+        if let Some(request) = &request {
+            self.catalog.apply_configuration(&request.configuration)?;
+        }
         if let Some(old) = self.repair.replace(repair) {
             self.repair_history.push(old);
         }
@@ -4399,7 +4513,8 @@ impl Ledger {
                 "repair requires processed old loss/deletion and every live survivor".into(),
             );
         }
-        let reply = swap.reply.as_ref().expect("completed failover");
+        let _completed = swap.reply.as_ref().expect("completed failover");
+        let reply = self.current_membership()?;
         if reply.replicas.0.len() + 1 != self.placements.len()
             || reply.replicas.0.iter().any(|r| {
                 !r.up
@@ -4427,15 +4542,18 @@ impl Ledger {
         let next = self
             .placements
             .iter()
-            .flat_map(|p| {
-                std::iter::once((p.replica, p.incarnation)).chain(p.retired.iter().copied())
-            })
+            .map(|p| (p.launch.replica, p.launch.incarnation))
+            .chain(self.catalog.units.values().flat_map(|unit| {
+                unit.replicas
+                    .iter()
+                    .map(|r| (r.description.id, r.description.instance))
+            }))
             .fold(0, |n, (id, instance)| n.max(id).max(instance))
             .checked_add(1)
             .ok_or("repair identity exhausted")?;
-        let mut body = self.placements[self.primary_index()].body()?;
+        let mut body = self.intent_body(self.primary_index())?;
         body.unit = unit;
-        body.replica = self.placements[destination].body()?.replica;
+        body.replica = self.placements[destination].observed_body()?.replica;
         body.replica.id = next;
         body.replica.instance = next;
         body.replica.previous_role = NativeReplicaRole::None;
@@ -4447,7 +4565,7 @@ impl Ledger {
         body.replica.service_endpoint.clear();
         body.replica.replication_endpoint.clear();
         Ok(ReplicaRepair {
-            predecessor: self.placements[destination].body()?,
+            predecessor: self.placements[destination].observed_body()?,
             old_profile: self.placements[destination]
                 .profile
                 .clone()
@@ -4503,15 +4621,16 @@ impl Ledger {
             .push((placement.replica, placement.incarnation));
         placement.replica = repair.build.body.replica.id;
         placement.incarnation = repair.build.body.replica.instance;
-        placement.active_unit = Some(repair.build.body.unit.clone());
-        placement.ready_replica = Some(repair.build.body.replica.clone());
-        placement.service_description = Some(repair.build.body.service.clone());
+        placement.observed_unit = Some(repair.build.body.unit.clone());
+        placement.observed_replica = Some(repair.build.body.replica.clone());
+        placement.observed_service = Some(repair.build.body.service.clone());
         placement.profile = Some(receipt.profile.clone());
         placement.loss_reported = false;
         placement.remove_received = false;
         placement.observed = Observed::Pending;
         placement.endpoint = None;
         placement.error = None;
+        self.catalog.observe_replica(&repair.build.body)?;
         repair.profile = Some(receipt.profile.clone());
         Ok(true)
     }
@@ -4545,6 +4664,13 @@ impl Ledger {
         {
             return Err("repair build reply is not the fresh Ready Idle".into());
         }
+        if body.error == 0 {
+            self.catalog.observe_replica(&AddInstance {
+                unit: body.unit.clone(),
+                service: expected.service.clone(),
+                replica: body.replica.clone(),
+            })?;
+        }
         repair.build.reply = Some(body);
         Ok(())
     }
@@ -4553,7 +4679,11 @@ impl Ledger {
         &mut self,
         now: Instant,
     ) -> Result<Option<DoReconfiguration>> {
+        if self.repair.is_none() {
+            return Ok(None);
+        }
         let live = self.repair_members_live();
+        let canonical = self.current_membership()?;
         let Some(repair) = &mut self.repair else {
             return Ok(None);
         };
@@ -4563,13 +4693,18 @@ impl Ledger {
         let Some(built) = repair.build.reply.as_ref().filter(|r| r.error == 0) else {
             return Ok(None);
         };
-        let previous = repair
+        let _completed = repair
             .removal
             .as_ref()
             .or(repair.base.as_ref())
             .or(self.swap.as_ref())
             .and_then(|s| s.reply.as_ref())
             .ok_or("missing loss reconfiguration completion")?;
+        let previous = ConfigurationReply {
+            unit: canonical.unit,
+            replicas: canonical.replicas,
+            error: 0,
+        };
         let mut body = repair
             .removal
             .as_ref()
@@ -4578,6 +4713,7 @@ impl Ledger {
             .expect("loss configuration")
             .body
             .clone();
+        body.configuration.service = canonical.service;
         body.configuration.unit = previous.unit.clone();
         body.configuration.unit.previous = previous.unit.current;
         body.configuration.unit.current.configuration = previous
@@ -4604,6 +4740,7 @@ impl Ledger {
         replica.previous_role = NativeReplicaRole::Idle;
         replica.current_role = NativeReplicaRole::Secondary;
         body.configuration.replicas.0.push(replica);
+        self.catalog.apply_configuration(&body.configuration)?;
         repair.configuration = Some(ActiveConfiguration {
             body: body.clone(),
             reply: None,
@@ -4639,14 +4776,14 @@ impl Ledger {
             if !body.replicas.0.iter().any(|r| r.node == p.launch.node) {
                 continue;
             }
-            p.active_unit = Some(body.unit.clone());
-            p.ready_replica = body
+            p.observed_unit = Some(body.unit.clone());
+            p.observed_replica = body
                 .replicas
                 .0
                 .iter()
                 .find(|r| r.node == p.launch.node)
                 .cloned();
-            p.service_description = Some(expected.service.clone());
+            p.observed_service = Some(expected.service.clone());
             p.observed = Observed::Running;
             p.desired = Desired::Running;
             p.created = true;
@@ -4655,6 +4792,11 @@ impl Ledger {
                 p.incarnation = repair.build.body.replica.instance;
             }
         }
+        self.catalog.apply_configuration(&Configuration {
+            unit: body.unit.clone(),
+            service: expected.service.clone(),
+            replicas: body.replicas.clone(),
+        })?;
         config.reply = Some(body);
         if self.placements.iter().all(|p| !p.loss_reported)
             && expected.replicas.0.len() == self.placements.len()
@@ -4694,6 +4836,10 @@ impl Ledger {
         cancellation.last = now;
         repair.build.cancelled = true;
         let body = cancellation.body.clone();
+        self.catalog
+            .edit_replica(&body.unit.id, &body.replica.node, |replica| {
+                replica.flags.pending_remove = true
+            })?;
         if let Some(inventory) = self
             .generation
             .as_mut()
@@ -4737,6 +4883,10 @@ impl Ledger {
         {
             return Err("repair removal completion changed after acceptance".into());
         }
+        self.catalog
+            .edit_replica(&body.unit.id, &body.replica.node, |replica| {
+                replica.flags.pending_remove = false
+            })?;
         cancellation.reply = Some(body);
         Ok(())
     }
@@ -4757,6 +4907,10 @@ impl Ledger {
             })
             .last = now;
         let body = repair.build.body.clone();
+        self.catalog
+            .edit_replica(&body.unit.id, &body.replica.node, |replica| {
+                replica.flags.to_be_dropped_by_fm = true
+            })?;
         if let Some(inventory) = self
             .generation
             .as_mut()
@@ -4787,6 +4941,11 @@ impl Ledger {
         if body.replica != dropped_replica(&repair.build.body.replica) {
             return Err("repair deletion reply is not the cancelled dropped lifetime".into());
         }
+        self.catalog.dropped(&body.unit.id, &body.replica.node)?;
+        self.catalog
+            .edit_replica(&body.unit.id, &body.replica.node, |replica| {
+                replica.flags.deleted = true
+            })?;
         repair
             .deletion
             .as_mut()
@@ -4935,8 +5094,8 @@ impl Ledger {
             idle.last = now;
             return Ok(idle.body.clone());
         }
-        let mut body = self.placements[0].body()?;
-        body.replica = self.placements[destination].body()?.replica;
+        let mut body = self.intent_body(0)?;
+        body.replica = self.placements[destination].observed_body()?.replica;
         body.replica.current_role = NativeReplicaRole::Idle;
         if body.replica.version != body.service.version {
             return Err("peer packages do not share the original deployment version".into());
@@ -4949,6 +5108,7 @@ impl Ledger {
             started: now,
             last: now,
         });
+        self.catalog.observe_replica(&body)?;
         Ok(body)
     }
     pub fn request_configuration(&mut self, now: Instant) -> Result<DoReconfiguration> {
@@ -4996,9 +5156,13 @@ impl Ledger {
         if self.idles.len() != count as usize - 1 {
             return Err("configuration requires every original FM Idle build".into());
         }
-        let mut primary = self.placements[0]
-            .ready_replica
-            .clone()
+        let canonical = self.current_membership()?;
+        let mut primary = canonical
+            .replicas
+            .0
+            .iter()
+            .find(|r| r.node == self.placements[0].launch.node)
+            .cloned()
             .ok_or("missing original Primary reply")?;
         primary.previous_role = NativeReplicaRole::Primary;
         let mut replicas = vec![primary];
@@ -5013,7 +5177,7 @@ impl Ledger {
             secondary.current_role = NativeReplicaRole::Secondary;
             replicas.push(secondary);
         }
-        let mut body = self.placements[0].body()?;
+        let mut body = self.intent_body(0)?;
         body.unit.previous = body.unit.current;
         body.unit.current.configuration = body
             .unit
@@ -5052,6 +5216,7 @@ impl Ledger {
         if let Some(previous) = self.configuration.take() {
             self.configuration_history.push(previous);
         }
+        self.catalog.apply_configuration(&body.configuration)?;
         self.configuration = Some(ActiveConfiguration {
             body: body.clone(),
             reply: None,
@@ -5117,6 +5282,7 @@ impl Ledger {
             })
             .ok_or("Secondary retirement requires completed original active membership")?;
         let mut body = config.body.clone();
+        body.configuration = self.current_membership()?;
         body.configuration.unit.previous = body.configuration.unit.current;
         body.configuration.unit.current.configuration = body
             .configuration
@@ -5144,9 +5310,9 @@ impl Ledger {
                 r.current_role = NativeReplicaRole::None;
             }
         }
-        self.placements[1].active_unit = Some(body.configuration.unit.clone());
-        self.placements[1].service_description = Some(body.configuration.service.clone());
-        self.placements[1].ready_replica = body
+        self.placements[1].observed_unit = Some(body.configuration.unit.clone());
+        self.placements[1].observed_service = Some(body.configuration.service.clone());
+        self.placements[1].observed_replica = body
             .configuration
             .replicas
             .0
@@ -5155,6 +5321,7 @@ impl Ledger {
             .cloned();
         self.configuration_history
             .push(self.configuration.take().expect("active configuration"));
+        self.catalog.apply_configuration(&body.configuration)?;
         self.configuration = Some(ActiveConfiguration {
             body: body.clone(),
             reply: None,
@@ -5195,10 +5362,15 @@ impl Ledger {
             }
             for p in &mut self.placements {
                 if let Some(r) = body.replicas.0.iter().find(|r| r.node == p.launch.node) {
-                    p.active_unit = Some(body.unit.clone());
-                    p.ready_replica = Some(r.clone());
+                    p.observed_unit = Some(body.unit.clone());
+                    p.observed_replica = Some(r.clone());
                 }
             }
+            self.catalog.apply_configuration(&Configuration {
+                unit: body.unit.clone(),
+                service: expected.service,
+                replicas: body.replicas.clone(),
+            })?;
             config.reply = Some(body);
             return Ok(());
         }
@@ -5246,9 +5418,9 @@ impl Ledger {
                 placement.desired = Desired::Absent;
                 continue;
             }
-            placement.active_unit = Some(expected.unit.clone());
-            placement.service_description = Some(expected.service.clone());
-            placement.ready_replica = expected
+            placement.observed_unit = Some(expected.unit.clone());
+            placement.observed_service = Some(expected.service.clone());
+            placement.observed_replica = expected
                 .replicas
                 .0
                 .iter()
@@ -5258,6 +5430,11 @@ impl Ledger {
             placement.observed = Observed::Running;
             placement.created = true;
         }
+        self.catalog.apply_configuration(&Configuration {
+            unit: body.unit.clone(),
+            service: expected.service,
+            replicas: body.replicas.clone(),
+        })?;
         config.reply = Some(body);
         if self.placements[0]
             .launch
@@ -5323,19 +5500,14 @@ impl Ledger {
             if self.repair.is_none() && self.swap.is_some() && !self.primary_failover() {
                 self.transition_primary_index()
             } else {
-                self.repair
-                    .as_ref()
-                    .and_then(|r| r.configuration.as_ref())
-                    .or(self.swap.as_ref())
-                    .or(self.configuration.as_ref())
-                    .and_then(|c| c.reply.as_ref())
-                    .and_then(|reply| {
-                        self.placements.iter().position(|p| {
-                            reply.replicas.0.iter().any(|r| {
-                                r.node == p.launch.node
-                                    && r.current_role == NativeReplicaRole::Secondary
-                                    && r.up
-                            })
+                let current = self.current_membership()?;
+                self.placements
+                    .iter()
+                    .position(|p| {
+                        current.replicas.0.iter().any(|r| {
+                            r.node == p.launch.node
+                                && r.current_role == NativeReplicaRole::Secondary
+                                && r.up
                         })
                     })
                     .ok_or("Primary transfer requires a completed active Secondary")?
@@ -5407,7 +5579,12 @@ impl Ledger {
             .or(self.configuration.as_ref())
             .filter(|c| c.reply.is_some() && !c.unknown)
             .ok_or("Primary transfer requires completed current membership")?;
-        let reply = active.reply.as_ref().expect("completed configuration");
+        let canonical = self.current_membership()?;
+        let reply = &ConfigurationReply {
+            unit: canonical.unit.clone(),
+            replicas: canonical.replicas.clone(),
+            error: 0,
+        };
         if reply.error != 0
             || reply.replicas.0.len() != reply.unit.target as usize
             || !reply
@@ -5420,6 +5597,7 @@ impl Ledger {
             return Err("Primary transfer requires a healthy current Secondary and every current member Running".into());
         }
         let mut body = active.body.clone();
+        body.configuration.service = canonical.service;
         body.configuration.unit = reply.unit.clone();
         body.configuration.unit.previous = reply.unit.current;
         body.configuration.unit.current.configuration = reply
@@ -5438,6 +5616,7 @@ impl Ledger {
             };
         }
         body.phase0_duration = i64::MAX;
+        self.catalog.apply_configuration(&body.configuration)?;
         for p in &mut self.placements {
             let Some(replica) = body
                 .configuration
@@ -5448,8 +5627,8 @@ impl Ledger {
             else {
                 continue;
             };
-            p.active_unit = Some(body.configuration.unit.clone());
-            p.ready_replica = Some(replica.clone());
+            p.observed_unit = Some(body.configuration.unit.clone());
+            p.observed_replica = Some(replica.clone());
             p.endpoint = None;
         }
         if let Some(repair) = self.repair.take() {
@@ -5536,6 +5715,11 @@ impl Ledger {
             replica: body.replica.clone(),
             error: 0,
         };
+        self.catalog
+            .edit_replica(&body.unit.id, &body.replica.node, |record| {
+                record.description.service_endpoint = body.replica.service_endpoint.clone();
+                record.flags.endpoint_available = true;
+            })?;
         self.swap_endpoint = Some(body);
         Ok(Some(reply))
     }
@@ -5669,10 +5853,15 @@ impl Ledger {
             }
             p.endpoint = (replica.current_role == NativeReplicaRole::Primary)
                 .then(|| replica.service_endpoint.clone());
-            p.ready_replica = Some(replica);
-            p.active_unit = Some(body.unit.clone());
+            p.observed_replica = Some(replica);
+            p.observed_unit = Some(body.unit.clone());
             p.observed = Observed::Running;
         }
+        self.catalog.apply_configuration(&Configuration {
+            unit: body.unit.clone(),
+            service: swap.body.configuration.service.clone(),
+            replicas: body.replicas.clone(),
+        })?;
         swap.reply = Some(body);
         Ok(())
     }
@@ -5821,8 +6010,10 @@ impl Ledger {
             );
         }
         let (replica, incarnation) = self.placements[1].launch.idle_successor()?;
-        let mut body = self.placements[0].body()?;
-        body.replica = self.placements[1].body_for(replica, incarnation)?.replica;
+        let mut body = self.intent_body(0)?;
+        body.replica = self.placements[1]
+            .observation_for(replica, incarnation)?
+            .replica;
         body.replica.previous_role = NativeReplicaRole::None;
         body.replica.current_role = NativeReplicaRole::Idle;
         body.replica.state = NativeReplicaState::InBuild;
@@ -5845,9 +6036,9 @@ impl Ledger {
             .push((placement.replica, placement.incarnation));
         placement.replica = replica;
         placement.incarnation = incarnation;
-        placement.active_unit = Some(body.unit.clone());
-        placement.ready_replica = Some(body.replica.clone());
-        placement.service_description = Some(body.service.clone());
+        placement.observed_unit = Some(body.unit.clone());
+        placement.observed_replica = Some(body.replica.clone());
+        placement.observed_service = Some(body.service.clone());
         placement.created = false;
         placement.observed = Observed::Absent;
         placement.remove_received = false;
@@ -5865,6 +6056,7 @@ impl Ledger {
             started: now,
             last: now,
         }];
+        self.catalog.observe_replica(&body)?;
         Ok(body)
     }
     pub fn idle_reply(&mut self, index: usize, body: AddReplicaReply) -> Result<()> {
@@ -5904,6 +6096,13 @@ impl Ledger {
             return Err("AddReplicaReply is not the original Ready Idle".into());
         }
         let failed = body.error != 0;
+        if !failed {
+            self.catalog.observe_replica(&AddInstance {
+                unit: body.unit.clone(),
+                service: idle.body.service.clone(),
+                replica: body.replica.clone(),
+            })?;
+        }
         idle.reply = Some(body);
         if failed && self.placements[0].launch.profile == crate::ServiceProfile::StatefulPeerIdle {
             self.request_idle_removal(Instant::now())?;
@@ -6080,8 +6279,8 @@ impl Ledger {
         {
             return Err("cancelled or unknown Idle cleanup is gated".into());
         }
-        let mut body = self.placements[0].body()?;
-        body.replica = self.placements[1].body()?.replica;
+        let mut body = self.intent_body(0)?;
+        body.replica = self.placements[1].observed_body()?.replica;
         body.replica.current_role = NativeReplicaRole::Idle;
         if body.replica.version != body.service.version {
             return Err("peer packages do not share the original deployment version".into());
@@ -6107,6 +6306,11 @@ impl Ledger {
             started: now,
             last: now,
         });
+        self.catalog.ensure_replica(&body)?;
+        self.catalog
+            .edit_replica(&body.unit.id, &body.replica.node, |record| {
+                record.flags.pending_remove = true
+            })?;
         Ok(body)
     }
     pub fn idle_removal_reply(&mut self, index: usize, body: RemoveReplicaReply) -> Result<()> {
@@ -6147,6 +6351,10 @@ impl Ledger {
         {
             return Err("RemoveReplicaReply is not the original removed Idle".into());
         }
+        self.catalog
+            .edit_replica(&body.unit.id, &body.replica.node, |record| {
+                record.flags.pending_remove = false
+            })?;
         removal.reply = Some(body);
         Ok(())
     }
@@ -6306,7 +6514,7 @@ impl Ledger {
             if force || target != IdleDeleteTarget::Runtime {
                 return Err("configured Secondary requires normal disposal-backed Delete".into());
             }
-            DeleteReplica::new(self.placements[1].body()?, false)
+            DeleteReplica::new(self.placements[1].observed_body()?, false)
         } else {
             let removal = self
                 .idle_removal
@@ -6329,6 +6537,12 @@ impl Ledger {
         {
             return Err("destination cleanup requires matching original failed or unanswered FM Add lineage".into());
         }
+        self.catalog.ensure_replica(&body.replica.0)?;
+        self.catalog.edit_replica(
+            &body.replica.0.unit.id,
+            &body.replica.0.replica.node,
+            |record| record.flags.to_be_dropped_by_fm = true,
+        )?;
         self.idle_deletion = Some(IdleDeletion {
             body: body.clone(),
             reply: None,
@@ -6407,6 +6621,11 @@ impl Ledger {
                 "destination Delete reply does not match its original cleanup proof".into(),
             );
         }
+        self.catalog.dropped(&body.unit.id, &body.replica.node)?;
+        self.catalog
+            .edit_replica(&body.unit.id, &body.replica.node, |replica| {
+                replica.flags.deleted = true
+            })?;
         deletion.reply = Some(body);
         self.placements[1].remove_received = true;
         self.finish_idle_deletion();
@@ -6569,7 +6788,7 @@ impl Ledger {
                 .body
                 .clone()
         } else {
-            placement.body()?
+            placement.observed_body()?
         };
         placement.action_last_at = Some(now);
         Ok(Some(body))

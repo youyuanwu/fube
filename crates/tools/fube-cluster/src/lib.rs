@@ -3,12 +3,14 @@ mod fm;
 mod interlock;
 mod management;
 mod manager;
+pub mod model;
 mod node;
 mod process_control;
 mod profile;
 mod restart;
 mod scenario;
 pub mod status;
+pub mod store;
 pub(crate) use fube_node::control::wire;
 
 pub use control::{
@@ -1141,7 +1143,7 @@ mod tests {
                         assert_eq!(ledger.status(), settled);
                     }
                 }
-                let body = ledger.placements[0].body().unwrap();
+                let body = ledger.placements[0].observed_body().unwrap();
                 let report = ReplicaUp {
                     replicas: ObjectArray(vec![FailoverUnitInfo {
                         unit: body.unit,

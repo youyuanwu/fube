@@ -33,12 +33,12 @@ impl Ledger {
             .latest_completed_configuration()
             .cloned()
             .ok_or("cold recovery requires completed membership")?;
-        let previous = active.reply.as_ref().unwrap();
-        if !fube_ra::entity::valid_stateful_sizes(&active.body.configuration.service)
+        let previous = self.current_membership()?;
+        if !fube_ra::entity::valid_stateful_sizes(&previous.service)
             || previous.unit.target < 2
-            || previous.unit.target != active.body.configuration.service.target
-            || previous.unit.minimum != active.body.configuration.service.minimum
-            || active.body.configuration.service.persisted
+            || previous.unit.target != previous.service.target
+            || previous.unit.minimum != previous.service.minimum
+            || previous.service.persisted
             || previous.replicas.0.len() < 2
             || previous.replicas.0.len() > previous.unit.target as usize
             || losses.len() + 1 != previous.replicas.0.len()
@@ -101,6 +101,7 @@ impl Ledger {
             return Err("cold recovery requires a live admitted Secondary survivor".into());
         }
         let mut body = active.body.clone();
+        body.configuration.service = previous.service.clone();
         body.configuration.unit = previous.unit.clone();
         body.configuration.unit.previous = previous.unit.current;
         body.configuration.unit.current.data_loss = previous
@@ -166,16 +167,18 @@ impl Ledger {
         if self.node_failures.len() == 64 {
             return Err("64 fenced Node incarnations retained; capacity exhausted".into());
         }
-        let affects_membership = self.latest_completed_configuration().map(|configuration| {
-            configuration
-                .reply
-                .as_ref()
-                .unwrap()
-                .replicas
-                .0
-                .iter()
-                .any(|replica| replica.node == receipt.node)
-        });
+        let affects_membership = self
+            .latest_completed_configuration()
+            .map(|_| {
+                self.current_membership().map(|configuration| {
+                    configuration
+                        .replicas
+                        .0
+                        .iter()
+                        .any(|replica| replica.node == receipt.node)
+                })
+            })
+            .transpose()?;
         let placement = self
             .placements
             .get_mut(index)
@@ -185,7 +188,10 @@ impl Ledger {
         }
         let failure = NodeFailure {
             index,
-            body: placement.created.then(|| placement.body()).transpose()?,
+            body: placement
+                .created
+                .then(|| placement.observed_body())
+                .transpose()?,
             desired: if placement.launch.profile.stateful() && affects_membership == Some(false) {
                 Desired::Absent
             } else {
@@ -195,6 +201,14 @@ impl Ledger {
             replacement: None,
             recovery_error: None,
         };
+        if let Some(node) = self
+            .catalog
+            .nodes
+            .get_mut(&crate::model::node_key(&receipt.node))
+        {
+            node.is_up = false;
+            node.last_updated = std::time::SystemTime::now();
+        }
         placement.node_down = Some(receipt);
         placement.link_alive = false;
         placement.loss_reported = true;
@@ -283,7 +297,7 @@ impl Ledger {
         let active = self
             .latest_completed_configuration()
             .ok_or("missing completed membership")?;
-        let previous = active.reply.as_ref().unwrap();
+        let previous = self.current_membership()?;
         let lost = &self
             .node_failures
             .iter()
@@ -328,6 +342,7 @@ impl Ledger {
             .iter()
             .any(|r| &r.node == lost && r.current_role == NativeReplicaRole::Primary);
         let mut body = active.body.clone();
+        body.configuration.service = previous.service.clone();
         body.configuration.unit = previous.unit.clone();
         body.configuration.unit.previous = previous.unit.current;
         body.configuration.unit.current.configuration = previous
@@ -391,18 +406,13 @@ impl Ledger {
         }
         if placement.launch.profile.mesh_peers()
             && failure.body.is_some()
-            && self
-                .latest_completed_configuration()
-                .is_none_or(|configuration| {
-                    configuration
-                        .reply
-                        .as_ref()
-                        .unwrap()
-                        .replicas
-                        .0
-                        .iter()
-                        .any(|replica| replica.node == proof.node && replica.up)
-                })
+            && (self.latest_completed_configuration().is_none()
+                || self
+                    .current_membership()?
+                    .replicas
+                    .0
+                    .iter()
+                    .any(|replica| replica.node == proof.node && replica.up))
         {
             return Err(
                 "manual infrastructure restart waits for completed survivor failure metadata"
@@ -513,7 +523,7 @@ impl Ledger {
             .latest_completed_configuration()
             .cloned()
             .ok_or("missing completed failure reconfiguration")?;
-        let previous = active.reply.as_ref().unwrap();
+        let previous = self.current_membership()?;
         if self.generation_pending()
             || self
                 .repair
@@ -561,9 +571,9 @@ impl Ledger {
         {
             return Err("rebuild requires admitted fresh inventory, completed failure reconfiguration and a live majority".into());
         }
-        let mut build = target.body()?;
+        let mut build = target.observed_body()?;
         build.unit = previous.unit.clone();
-        build.service = active.body.configuration.service.clone();
+        build.service = previous.service.clone();
         build.replica.previous_role = NativeReplicaRole::None;
         build.replica.current_role = NativeReplicaRole::Idle;
         build.replica.state = NativeReplicaState::InBuild;
@@ -592,10 +602,11 @@ impl Ledger {
             superseded_by: None,
             unknown: false,
         };
+        self.catalog.observe_replica(&build)?;
         let placement = &mut self.placements[destination];
-        placement.active_unit = Some(build.unit);
-        placement.service_description = Some(build.service);
-        placement.ready_replica = Some(build.replica);
+        placement.observed_unit = Some(build.unit);
+        placement.observed_service = Some(build.service);
+        placement.observed_replica = Some(build.replica);
         placement.created = true;
         placement.desired = Desired::Running;
         placement.observed = Observed::Pending;

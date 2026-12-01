@@ -1,0 +1,346 @@
+//! FM persistence interface over transactional typed key/value records.
+//!
+//! The manager remains in memory. [`FailoverManagerStore`] supplies typed,
+//! versioned record codecs and grouped transactions over the provider interface.
+//! No concrete provider, FM restart or replicated-service lifecycle is enabled.
+//!
+//! This uncalled consumer checks the public object-safe boundary, conditional
+//! writes, owned commit observation and Send futures without a mock backend.
+//!
+//! ```
+//! use fube_cluster::store::{
+//!     CommitInfo, Error, ErrorKind, FmStore, Record, Result, VersionCheck,
+//! };
+//! use std::{future::Future, sync::Arc, time::Duration};
+//!
+//! async fn replace(store: Arc<dyn FmStore>, record: Record) -> Result<CommitInfo> {
+//!     let mut transaction = store.create_transaction().await?;
+//!     let old = transaction.read_exact(record.key.clone()).await?;
+//!     let sequence = old.sequence.ok_or_else(|| {
+//!         Error::new(ErrorKind::InvalidInput, "expected a committed record")
+//!     })?;
+//!     transaction.update(record, VersionCheck::Exact(sequence)).await?;
+//!     let commit = transaction.commit()?;
+//!     match commit.wait().await {
+//!         Err(error) if error.kind == ErrorKind::Unknown => {
+//!             commit.resolve(Duration::from_secs(1)).await
+//!         }
+//!         result => result,
+//!     }
+//! }
+//!
+//! fn check_send(store: Arc<dyn FmStore>, record: Record) {
+//!     fn requires_send(_: impl Future<Output = Result<CommitInfo>> + Send) {}
+//!     requires_send(replace(store, record));
+//! }
+//! ```
+
+pub use fube_ra_store::transaction::{
+    CommitInfo, CommitOperation, CommitStatus, SequenceNumber, Transaction,
+    TransactionalStore as FmStore, VersionCheck, VersionedRecord,
+};
+pub use fube_ra_store::{
+    CloseReport, Error, ErrorKind, Record, RecordId, Result, Stats, StoreFuture,
+};
+
+use crate::model::{self, FailoverUnit, NodeInfo, ServiceInfo};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::sync::Arc;
+
+const SCHEMA_VERSION: u32 = 1;
+
+pub trait StoreData: Serialize + DeserializeOwned + Send + Sync {
+    const RECORD_TYPE: &'static str;
+    fn store_key(&self) -> String;
+    fn validate(&self) -> Result<()>;
+}
+
+impl StoreData for FailoverUnit {
+    const RECORD_TYPE: &'static str = "FailoverUnitType";
+
+    fn store_key(&self) -> String {
+        model::partition_key(&self.description.id)
+    }
+
+    fn validate(&self) -> Result<()> {
+        self.validate()
+            .map_err(|error| Error::new(ErrorKind::InvalidInput, error))
+    }
+}
+
+impl StoreData for NodeInfo {
+    const RECORD_TYPE: &'static str = "NodeInfoType";
+
+    fn store_key(&self) -> String {
+        model::node_key(&self.instance)
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.instance.id == [0; 16] || self.instance.instance == 0 {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "invalid FM Node record",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl StoreData for ServiceInfo {
+    const RECORD_TYPE: &'static str = "ServiceInfoType";
+
+    fn store_key(&self) -> String {
+        self.description.name.clone()
+    }
+
+    fn validate(&self) -> Result<()> {
+        let service = &self.description;
+        if service.name.is_empty()
+            || !(1..=64).contains(&service.target)
+            || !(1..=service.target).contains(&service.minimum)
+            || self
+                .failover_unit_ids
+                .iter()
+                .enumerate()
+                .any(|(index, id)| {
+                    id.guid.0 == [0; 16] || self.failover_unit_ids[..index].contains(id)
+                })
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "invalid FM service record",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Envelope<T> {
+    schema_version: u32,
+    data: T,
+}
+
+pub fn encode<T: StoreData>(data: &T) -> Result<Record> {
+    data.validate()?;
+    let value = serde_json::to_vec(&Envelope {
+        schema_version: SCHEMA_VERSION,
+        data,
+    })
+    .map_err(|error| {
+        Error::new(
+            ErrorKind::InvalidInput,
+            format!("FM record encoding: {error:?}"),
+        )
+    })?;
+    Ok(Record {
+        key: RecordId::new(T::RECORD_TYPE, data.store_key()),
+        value,
+    })
+}
+
+/// A loaded value and its original key/revision. Mutating data cannot change the
+/// identity of an update, and the revision is never deserialized from its payload.
+#[derive(Clone, Debug)]
+pub struct Stored<T> {
+    pub data: T,
+    key: RecordId,
+    sequence: SequenceNumber,
+}
+
+impl<T> Stored<T> {
+    pub fn sequence(&self) -> SequenceNumber {
+        self.sequence
+    }
+}
+
+pub fn decode<T: StoreData>(record: VersionedRecord) -> Result<Stored<T>> {
+    if record.record.key.record_type != T::RECORD_TYPE {
+        return Err(Error::new(ErrorKind::Corrupt, "FM record type mismatch"));
+    }
+    let envelope: Envelope<serde_json::Value> = serde_json::from_slice(&record.record.value)
+        .map_err(|error| {
+            Error::new(ErrorKind::Corrupt, format!("FM record decoding: {error:?}"))
+        })?;
+    if envelope.schema_version != SCHEMA_VERSION {
+        return Err(Error::new(
+            ErrorKind::Incompatible,
+            "unsupported FM record schema",
+        ));
+    }
+    let data: T = serde_json::from_value(envelope.data)
+        .map_err(|error| Error::new(ErrorKind::Corrupt, format!("FM record decoding: {error}")))?;
+    data.validate()
+        .map_err(|error| Error::new(ErrorKind::Corrupt, error.message))?;
+    if data.store_key() != record.record.key.id {
+        return Err(Error::new(
+            ErrorKind::Corrupt,
+            "FM record key/payload mismatch",
+        ));
+    }
+    let sequence = record.sequence.ok_or_else(|| {
+        Error::new(
+            ErrorKind::InvalidInput,
+            "FM load requires a committed record",
+        )
+    })?;
+    Ok(Stored {
+        data,
+        key: record.record.key,
+        sequence,
+    })
+}
+
+#[derive(Clone)]
+pub struct FailoverManagerStore {
+    provider: Arc<dyn FmStore>,
+}
+
+impl FailoverManagerStore {
+    pub fn new(provider: Arc<dyn FmStore>) -> Self {
+        Self { provider }
+    }
+
+    pub async fn transaction(&self) -> Result<StoreTransaction> {
+        Ok(StoreTransaction {
+            inner: self.provider.create_transaction().await?,
+            failure: None,
+        })
+    }
+
+    pub fn stats(&self) -> Stats {
+        self.provider.stats()
+    }
+
+    pub async fn close(&self) -> Result<CloseReport> {
+        self.provider.close().await
+    }
+}
+
+/// Typed changes remain private until the returned commit operation succeeds.
+/// The caller must retain Unknown commits; neither staging nor admission permits
+/// publishing a changed cache entry or releasing native reliability actions.
+pub struct StoreTransaction {
+    inner: Box<dyn Transaction>,
+    failure: Option<Error>,
+}
+
+impl StoreTransaction {
+    fn usable(&self) -> Result<()> {
+        self.failure.clone().map_or(Ok(()), Err)
+    }
+
+    fn retain_failure<T>(&mut self, result: Result<T>) -> Result<T> {
+        if let Err(error) = &result {
+            self.failure.get_or_insert_with(|| error.clone());
+        }
+        result
+    }
+
+    pub async fn read<T: StoreData>(&mut self, key: String) -> Result<Stored<T>> {
+        self.usable()?;
+        let key = RecordId::new(T::RECORD_TYPE, key);
+        let read = self.inner.read_exact(key.clone()).await;
+        if let Err(error) = &read {
+            if error.kind == ErrorKind::NotFound {
+                return Err(error.clone());
+            }
+        }
+        let record = self.retain_failure(read)?;
+        if record.record.key != key {
+            return self.retain_failure(Err(Error::new(
+                ErrorKind::Corrupt,
+                "FM exact read returned a different key",
+            )));
+        }
+        let result = decode(record);
+        self.retain_failure(result)
+    }
+
+    pub async fn load_all<T: StoreData>(&mut self) -> Result<Vec<Stored<T>>> {
+        self.usable()?;
+        let enumerated = self
+            .inner
+            .enumerate(T::RECORD_TYPE.into(), String::new())
+            .await;
+        let records = self.retain_failure(enumerated)?;
+        let result = records.into_iter().map(decode).collect();
+        self.retain_failure(result)
+    }
+
+    pub async fn insert<T: StoreData>(&mut self, data: &T) -> Result<()> {
+        self.usable()?;
+        let encoded = encode(data);
+        let record = self.retain_failure(encoded)?;
+        let result = self.inner.insert(record).await;
+        self.retain_failure(result)
+    }
+
+    pub async fn update<T: StoreData>(&mut self, stored: &Stored<T>) -> Result<()> {
+        self.usable()?;
+        let encoded = encode(&stored.data).and_then(|record| {
+            if record.key != stored.key {
+                Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "FM update cannot change record identity",
+                ))
+            } else {
+                Ok(record)
+            }
+        });
+        let record = self.retain_failure(encoded)?;
+        let result = self
+            .inner
+            .update(record, VersionCheck::Exact(stored.sequence))
+            .await;
+        self.retain_failure(result)
+    }
+
+    pub async fn delete<T: StoreData>(&mut self, stored: &Stored<T>) -> Result<()> {
+        self.usable()?;
+        let result = self
+            .inner
+            .delete(stored.key.clone(), VersionCheck::Exact(stored.sequence))
+            .await;
+        self.retain_failure(result)
+    }
+
+    pub async fn insert_service_with_units(
+        &mut self,
+        service: &ServiceInfo,
+        units: &[FailoverUnit],
+    ) -> Result<()> {
+        let valid = units.iter().all(|unit| {
+            unit.service_name == service.description.name
+                && service.failover_unit_ids.contains(&unit.description.id)
+                && unit.flags.stateful == service.description.stateful
+                && unit.flags.persisted == service.description.persisted
+                && unit.description.target == service.description.target
+                && unit.description.minimum == service.description.minimum
+        });
+        if !valid {
+            return self.retain_failure(Err(Error::new(
+                ErrorKind::InvalidInput,
+                "FM service/FU binding mismatch",
+            )));
+        }
+        self.insert(service).await?;
+        for unit in units {
+            self.insert(unit).await?;
+        }
+        Ok(())
+    }
+
+    pub fn commit(self) -> Result<Box<dyn CommitOperation>> {
+        if let Some(error) = self.failure {
+            drop(self.inner.rollback());
+            return Err(error);
+        }
+        self.inner.commit()
+    }
+
+    pub async fn rollback(self) -> Result<()> {
+        self.inner.rollback().await
+    }
+}
