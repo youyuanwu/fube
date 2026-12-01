@@ -316,6 +316,59 @@ async fn service_updates_serialize_with_replica_lifetimes_and_do_not_credit_empt
 }
 
 #[test]
+fn service_update_flag_requires_every_current_replica_and_the_current_version() {
+    let mut ledger = ledger();
+    for node in 1..=2 {
+        ledger
+            .accept(command(&format!("create-{node}"), "create", Some(node)))
+            .unwrap();
+        ledger
+            .reply(
+                usize::from(node - 1),
+                ready_reply(&ledger.placements[usize::from(node - 1)]),
+                false,
+            )
+            .unwrap();
+    }
+    let mut service = ledger.placements[0].observed_body().unwrap().service;
+    service.update_version = 2;
+    ledger.catalog.update_service(&service);
+    ledger
+        .catalog
+        .services
+        .get_mut(&service.name)
+        .unwrap()
+        .update_needed = true;
+    for index in 0..2 {
+        ledger.placements[index].service_update = Some(service.clone());
+        ledger
+            .service_reply(
+                index,
+                NodeUpdateServiceReply {
+                    service: service.name.clone(),
+                    instance: service.instance,
+                    version: 1,
+                },
+            )
+            .unwrap();
+        assert!(ledger.catalog.services[&service.name].update_needed);
+        ledger
+            .service_reply(
+                index,
+                NodeUpdateServiceReply {
+                    service: service.name.clone(),
+                    instance: service.instance,
+                    version: 2,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            ledger.catalog.services[&service.name].update_needed,
+            index == 0
+        );
+    }
+}
+#[test]
 fn membership_intent_preserves_confirmed_versions_and_new_lifetimes_reset_them() {
     let mut ledger = configured_ledger(3, 2);
     let id = ledger.placements[0].observed_body().unwrap().unit.id;
@@ -2318,4 +2371,85 @@ async fn typed_exact_read_rejects_a_different_valid_record_and_fences_commit() {
         script.0.lock().unwrap().events.last(),
         Some(Event::Rollback)
     ));
+}
+
+#[tokio::test]
+async fn reopened_fm_catalog_retains_original_revisions_and_exclusive_identity_bound_ownership() {
+    let (mut original, nodes) = typed_fm_manager().await;
+    let launches: Vec<_> = original
+        .ledger
+        .placements
+        .iter()
+        .map(|placement| placement.launch.clone())
+        .collect();
+    let root = support::parent().join(format!("fm-reopen-revisions-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&root).unwrap();
+    let directory = root.join("store");
+    original.use_sqlite_store(&directory).unwrap();
+    original
+        .execute(command("create", "create", Some(1)))
+        .await
+        .unwrap();
+    nodes[0].receive(wire::deadline()).await.unwrap().unwrap();
+    let expected = original.ledger.catalog.clone();
+    let identity = fube_ra_store::Identity {
+        deployment: original.deployment.clone(),
+        node: crate::profile::node_hex(&launches[0].fm),
+    };
+    assert_eq!(
+        fube_ra_store::transaction::Store::open_existing(
+            directory.join("records.sqlite"),
+            identity.clone(),
+            fube_ra_store::Settings::default()
+        )
+        .await
+        .err()
+        .unwrap()
+        .kind,
+        ErrorKind::Busy
+    );
+    original.close().await.unwrap();
+    let mut foreign = identity.clone();
+    foreign.deployment = uuid::Uuid::new_v4().to_string();
+    assert!(fube_ra_store::transaction::Store::open_existing(
+        directory.join("records.sqlite"),
+        foreign,
+        fube_ra_store::Settings::default()
+    )
+    .await
+    .is_err());
+    let mut reopened = Manager::new(launches).unwrap();
+    reopened.reopen_sqlite_store(&directory).await.unwrap();
+    assert_eq!(reopened.ledger.catalog, expected);
+    let key = expected.units.keys().next().unwrap().clone();
+    reopened
+        .update_only(|ledger| {
+            ledger
+                .catalog
+                .units
+                .get_mut(&key)
+                .unwrap()
+                .extra_description = "after reopen".into();
+            Ok(())
+        })
+        .await
+        .unwrap();
+    reopened.close().await.unwrap();
+    let provider = fube_ra_store::transaction::Store::open_existing(
+        directory.join("records.sqlite"),
+        identity,
+        fube_ra_store::Settings::default(),
+    )
+    .await
+    .unwrap();
+    let store = FailoverManagerStore::new(Arc::new(provider));
+    let mut transaction = store.transaction().await.unwrap();
+    let unit = transaction.read::<model::FailoverUnit>(key).await.unwrap();
+    assert_eq!(unit.data.extra_description, "after reopen");
+    transaction.rollback().await.unwrap();
+    assert!(store.close().await.unwrap().is_clean());
+    for node in nodes {
+        node.close().await.unwrap();
+    }
+    fs::remove_dir_all(root).unwrap();
 }

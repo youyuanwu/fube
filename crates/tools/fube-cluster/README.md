@@ -1,10 +1,11 @@
 # Bounded native-free FM cluster
 
 The CLI supervises a separate `fube-fm` child and, by default, two child processes
-running the existing local RA/Hosting/runtime. The FM state remains in memory.
+running the existing local RA/Hosting/runtime. FM records persist in a private
+SQLite store; live sessions and operation owners remain in memory.
 The default stateless mode supports the fixed
 `ClusterStatelessApp/ClusterService/Code/ClusterStatelessType` package. This is
-not native Federation interoperability, full M1, durable recovery or a general
+not native Federation interoperability, full M1, general crash recovery or a general
 service host. Node failures and cold rejoins use the explicit controls below;
 there is no automatic failure detector or restart policy.
 
@@ -61,8 +62,10 @@ The first executable profile is same-host, fresh-start and statically configured
 `fube-fm --config <deployment/fm.json>` consumes the supervisor's versioned list
 of private Node launch files. Its attachment and physical-cleanup validation
 still use source-bound local Node metadata/receipts. It is not yet a general
-listener for independently configured `fube-node` deployments and adds no
-reconnect, FM persistence, FM rebuild, automatic placement or replicated FM service.
+listener for independently configured `fube-node` deployments. The controlled
+[planned FM restart](#planned-fm-only-restart) below is the only supported
+FM reconnect/reopen path; lost-store rebuild, automatic placement and replicated
+FM service remain outside this profile.
 EOF closes the FM's Channels, not the Node processes. FM loss leaves the original
 writer running, marks controller observations uncertain and rejects further
 management work; the supervisor still cleans its owned Nodes. Abnormal FM exit
@@ -80,6 +83,83 @@ manager embedded for precise message/commit fault scheduling.
 `begin_generation_round().await` works with either owner; the older synchronous
 `begin_generation_handshake()` is embedded-only. Direct peer/runtime test
 controls are not exposed as FM management actions.
+
+## Planned FM-only restart
+
+Separate-FM deployments support an explicit, planned restart while their original
+Nodes, RA instances and application hosts remain alive:
+
+```json
+{"op":"restart-manager","action":"restart-fm"}
+```
+
+The equivalent library API is `Cluster::restart_fm("restart-manager").await`.
+Embedded FM restart is not enabled. The operation retains progress and process
+owners across caller cancellation; `drive()` or a semantic operation wait resumes
+the same restart. Repeating the operation ID observes its original outcome, never
+restarts another process. While restart owns progress, lifecycle controls are
+fenced; status and shutdown remain available.
+Only the initial read-only admission rejection can release this fence on failure.
+Once inventory/restart effects may have started, failed or uncertain reconciliation,
+suspension, close or process cleanup keeps the restart owner fenced, even without
+a successful handoff response.
+
+Admission requires healthy, quiescent stateless/singleton deployments or a completed
+active replicated membership. Pending/unknown commits, generation uploads,
+creation/deletion, node controls, service updates and reconfiguration reject before
+stopping FM. Retired replica records, Idle-only builds, prior NodeDown/rejoin and
+host-repair/removal/deletion histories are conservatively excluded from this first
+slice rather than being silently forgotten.
+
+Completed service updates clear the durable service-level pending flag only after
+all required current replicas confirm the current version. A configuration reply
+does not credit replica service versions. If a healthy completed membership lacks
+those confirmations, the original FM first requests exact current-generation LFUM
+inventory and persists each reporting Node's own confirmed version before
+suspension. One Node's report never credits another replica. This also covers
+completed legacy two- and three-replica memberships without inventing ACKs.
+
+The supervisor first obtains attempt-bound Node receipts proving that local
+execution and original protocol obligations drained. Live Hosting usage and local
+retry timers are retained, not mistaken for unfinished execution or destroyed.
+FM then fences prior ordered ingress, positively closes its store/Channels and
+exits normally. Only after reaping that exact process does the supervisor authorize
+each original Node to accept one replacement FM connection. Reconnect receipts bind
+the original deployment, session, Node instance, PID and restart attempt. PIDs and
+metadata never reconstruct process-control capabilities.
+
+The replacement FM exclusively opens the existing identity-bound SQLite database;
+it never falls back to creating or reinitializing a store. It loads Node, Service,
+FU and persisted `Generation` records in one snapshot, retaining original revisions
+for subsequent conditional writes. The clean handoff carries actual host metadata,
+terminal command history and the last genuine completed configuration reply, not
+a serialized Ledger or uncommitted tasks. That historical reply must match the
+loaded membership and does not establish current serving state.
+Reconstructed per-Node service expectations retain the exact local replica package
+incarnation, rather than copying another Node's package instance from the shared
+service description. Service-update management payloads use the qualified native
+codec inside their bounded private JSON envelope.
+
+All Node observations/endpoints initially remain Unknown. The replacement requests
+fresh LFUM snapshots at the **persisted current generation**, validating exact Node,
+service, epoch, membership, replica lifetime and endpoints against the loaded
+catalog. Placement/recovery actions remain gated until every configured Node has
+reconciled, including empty spares. No new replica, data-loss epoch, NodeUp success
+or lifecycle ACK is invented from the database or handoff. Reconnection does not
+repeat fresh empty-Node bootstrap for an already running RA.
+
+This follows native FM's distinction between
+[loading an intact catalog](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/Reliability/Failover/fm/FailoverManager.cpp#L230-L438)
+and lost-store rebuild. Native nonempty-store load can complete without starting
+`RebuildContext`; the all-Node inventory gate here is an additional conservative
+requirement of this static composition. Generation changes in ordinary explicit
+generation rounds now persist before their proposals/updates are released.
+
+This is not crashed-FM recovery, arbitrary old-database adoption, full LFUM rebuild,
+replicated role authority or durable RA/application storage. A failed post-close
+restart stays fenced and retains cleanup owners; it cannot retry into a fresh
+deployment. Normal shutdown still independently stops and verifies the original
+Nodes/hosts before publishing a clean deployment handoff.
 
 ## Explicit NodeDown and restart
 
@@ -145,7 +225,7 @@ Ordinary no-data-loss recovery requires one failed member, stable completed memb
 surviving quorum for minimum-preserving failure metadata. A down member can
 remain at minimum until a copied replacement is admitted. Active transition/LFUM
 overlaps, other multiple-failure shapes, singleton/all-copy volatile loss,
-persisted-state adoption, FM restart and automatic placement/restart are not
+persisted-state adoption, crashed-FM restart and automatic placement/restart are not
 enabled. The single-survivor exception is [explicit cold recovery](#explicit-cold-quorum-loss-recovery).
 Blocked recovery is explicit; minimum is never lowered and empty data
 is never presented as recovered data. An unused Node can rejoin without creating
@@ -521,8 +601,10 @@ This follows the native
 [FU commit owner](https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/fm/FailoverUnitCache.cpp#L525-L554),
 [postcommit action release](https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/fm/CommitJobQueue.cpp#L62-L77)
 and [grouped service/FU transaction](https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/fm/Store.cpp#L462-L545).
-FM restart/reconnection, replicated-store role authority and reconstruction remain
-gated. Persisting FM metadata does not make the volatile RA/application data durable.
+General FM crash recovery, replicated-store role authority and lost-store
+reconstruction remain gated. Only the explicit
+[planned FM handoff](#planned-fm-only-restart) reopens and reconciles an intact store.
+Persisting FM metadata does not make the volatile RA/application data durable.
 The existing RA `KeyValueStore` API and its backends are unchanged.
 
 ## Service profiles

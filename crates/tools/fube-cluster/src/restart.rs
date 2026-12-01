@@ -335,6 +335,7 @@ impl Cluster {
     }
 
     fn node_index(&self, node: u8) -> Result<usize> {
+        self.check_fm_restart()?;
         let index = usize::from(node.checked_sub(1).ok_or("Node numbers start at one")?);
         if self.manager.finished.is_some() || index >= self.manager.children.len() {
             return Err("Node control requires an existing live cluster placement".into());

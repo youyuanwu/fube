@@ -73,6 +73,7 @@ impl Action {
 enum ProviderKind {
     Memory,
     Sqlite(std::path::PathBuf, fube_ra_store::Identity),
+    Reopen(std::path::PathBuf, fube_ra_store::Identity),
     #[cfg(test)]
     Factory(std::sync::Mutex<Option<Work<crate::store::Result<FailoverManagerStore>>>>),
 }
@@ -100,6 +101,14 @@ impl Provider {
                     }
                     ProviderKind::Sqlite(path, identity) => {
                         fube_ra_store::transaction::Store::create_new(
+                            path,
+                            identity.clone(),
+                            settings,
+                        )
+                        .await?
+                    }
+                    ProviderKind::Reopen(path, identity) => {
+                        fube_ra_store::transaction::Store::open_existing(
                             path,
                             identity.clone(),
                             settings,
@@ -262,6 +271,13 @@ impl CommitQueue {
                 .await?;
                 stage(&mut transaction, &before.units, &after.units, &revisions).await?;
                 stage(&mut transaction, &before.nodes, &after.nodes, &revisions).await?;
+                stage(
+                    &mut transaction,
+                    &before.metadata,
+                    &after.metadata,
+                    &revisions,
+                )
+                .await?;
                 transaction.commit()
             })),
         });
@@ -465,6 +481,7 @@ fn changed_keys(before: &Catalog, after: &Catalog) -> Vec<RecordId> {
         .into_iter()
         .chain(keys(&before.units, &after.units))
         .chain(keys(&before.nodes, &after.nodes))
+        .chain(keys(&before.metadata, &after.metadata))
         .collect()
 }
 
@@ -624,6 +641,59 @@ impl Manager {
             store: OnceCell::new(),
             initialization_started: OnceLock::new(),
         });
+        self.ledger.catalog.metadata.insert(
+            "Generation".into(),
+            crate::model::Generation {
+                number: self.ledger.placements[0].launch.generation.number.clone(),
+            },
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn reopen_sqlite_store(&mut self, directory: &Path) -> Result<()> {
+        self.check_update_admission()?;
+        if self.commits.provider.initialization_started.get().is_some()
+            || self.commits.provider.store.get().is_some()
+            || self.ledger.catalog != Catalog::default()
+        {
+            return Err("FM store reopen requires a fresh manager owner".into());
+        }
+        self.commits.provider = Arc::new(Provider {
+            kind: ProviderKind::Reopen(
+                directory.join("records.sqlite"),
+                fube_ra_store::Identity {
+                    deployment: self.deployment.clone(),
+                    node: crate::profile::node_hex(&self.ledger.placements[0].launch.fm),
+                },
+            ),
+            store: OnceCell::new(),
+            initialization_started: OnceLock::new(),
+        });
+        let store = self.commits.provider.get().await.map_err(err)?;
+        let mut transaction = store.transaction().await.map_err(err)?;
+        let mut catalog = Catalog::default();
+        let mut revisions = BTreeMap::new();
+        macro_rules! load {
+            ($field:ident, $ty:ty) => {
+                for record in transaction.load_all::<$ty>().await.map_err(err)? {
+                    let key = record.data.store_key();
+                    let sequence = record
+                        .sequence()
+                        .ok_or("FM load lacks committed revision")?;
+                    if catalog.$field.insert(key.clone(), record.data).is_some() {
+                        return Err("duplicate FM record during load".into());
+                    }
+                    revisions.insert(RecordId::new(<$ty>::RECORD_TYPE, key), sequence);
+                }
+            };
+        }
+        load!(nodes, crate::model::NodeInfo);
+        load!(services, crate::model::ServiceInfo);
+        load!(units, crate::model::FailoverUnit);
+        load!(metadata, crate::model::Generation);
+        self.commits.catalog = catalog.clone();
+        self.commits.revisions = revisions;
+        self.ledger.catalog = catalog;
         Ok(())
     }
 }

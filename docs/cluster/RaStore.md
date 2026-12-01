@@ -58,8 +58,14 @@ These are local storage providers, not FM restart or replicated storage.
 The [cluster manager](../../crates/tools/fube-cluster/README.md#store-interface)
 now uses transactional SQLite for its supported native-shaped metadata, with
 retained update/commit/action ownership and postcommit cache publication.
-This does not change the P1 RA API, persist volatile application data or enable
-FM restart/reconstruction.
+The cluster additionally implements an explicit
+[planned FM-only restart](../../crates/tools/fube-cluster/README.md#planned-fm-only-restart):
+after positive predecessor close it reopens the identity-bound store, loads exact
+record revisions and validates fresh surviving-Node inventory before admitting
+mutations. Generation records persist before native generation-control sends.
+Providers alone do not reconstruct sessions or permit old-store adoption.
+This does not change the P1 RA API, persist volatile application data, or enable
+crashed-FM/lost-store recovery or replicated role authority.
 
 ## Contract and use
 

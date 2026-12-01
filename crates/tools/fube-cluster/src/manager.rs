@@ -11,6 +11,7 @@ use tokio::time::Instant;
 use wire::{FmReport, Link, NodeClient, NodeRequest, Target, Targets};
 
 mod commit;
+mod reopen;
 use commit::{Action, CommitQueue};
 
 pub(crate) struct Connection {
@@ -42,7 +43,7 @@ struct MessageUpdate {
     actions: Vec<Action>,
 }
 
-/// Ephemeral FM authority over original native Node sessions; never spawns a Node.
+/// Deployment-bound FM authority over native Node sessions; never spawns a Node.
 pub struct Manager {
     pub(crate) profile: ServiceProfile,
     pub(crate) deployment: String,
@@ -653,6 +654,7 @@ impl Manager {
                 next.reply(index, body, removing)?;
             }
         }
+        next.complete_service_updates();
         Ok(Some(MessageUpdate { next, actions }))
     }
     pub async fn drive(&mut self) {
@@ -690,6 +692,30 @@ impl Manager {
             self.interrupt_progress(
                 "previous FM progress was interrupted; original control authority is unknown",
             );
+            return;
+        }
+        if self.ledger.reopening {
+            for index in 0..self.children.len() {
+                if !self.ledger.placements[index].link_alive {
+                    continue;
+                }
+                let result = match self.pump(index).await {
+                    Ok(()) if self.ledger.reopening => self.retry_generation(index).await,
+                    result => result,
+                };
+                if let Err(error) = result {
+                    if self.commits.store_failed || self.commits.reply_failed || self.commits.busy()
+                    {
+                        eprintln!("FM restart inventory update not published: {error}");
+                    } else {
+                        self.ledger.lost(index, error);
+                        if let Some(link) = &self.children[index].link {
+                            link.retire();
+                        }
+                    }
+                    return;
+                }
+            }
             return;
         }
         for index in 0..self.children.len() {
@@ -1019,6 +1045,30 @@ impl Manager {
         Ok(self.status()["generation_handshake"].clone())
     }
     pub(crate) async fn retry_generation(&mut self, index: usize) -> Result<()> {
+        if let Some(number) = self
+            .ledger
+            .generation
+            .as_ref()
+            .map(|round| round.number.clone())
+        {
+            if self
+                .ledger
+                .catalog
+                .metadata
+                .get("Generation")
+                .map(|record| &record.number)
+                != Some(&number)
+            {
+                self.update_only(|ledger| {
+                    ledger
+                        .catalog
+                        .metadata
+                        .insert("Generation".into(), crate::model::Generation { number });
+                    Ok(())
+                })
+                .await?;
+            }
+        }
         let Some(work) = self
             .ledger
             .generation

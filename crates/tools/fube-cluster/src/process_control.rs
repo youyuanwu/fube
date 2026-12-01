@@ -19,6 +19,8 @@ pub(crate) enum NodeControl {
     CreateIdle {},
     BuildIdle {},
     RemoveIdle {},
+    ReconnectFm { sequence: u64 },
+    PrepareFmReconnect { sequence: u64 },
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]

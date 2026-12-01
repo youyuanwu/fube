@@ -28,6 +28,16 @@ pub(crate) struct Manifest {
     pub schema_version: u32,
     pub launches: Vec<PathBuf>,
     pub recovery_mode: crate::RecoveryMode,
+    #[serde(default)]
+    pub resume: Option<RestartHandoff>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RestartHandoff {
+    pub metadata: Vec<Metadata>,
+    pub operations: Vec<crate::fm::Operation>,
+    pub configuration_reply: Option<Vec<u8>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -91,9 +101,13 @@ pub(crate) enum Operation {
     },
     UpdateService {
         index: usize,
+        #[serde(with = "crate::model::wire_blob")]
         service: fube_ra::protocol::Service,
     },
     Stop,
+    Suspend,
+    CheckFmRestart,
+    ReconcileFmRestart,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -173,7 +187,7 @@ impl PendingStatus {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ShutdownState {
     pub metadata: Vec<Option<Metadata>>,
@@ -181,6 +195,14 @@ pub(crate) struct ShutdownState {
 }
 
 async fn operate(manager: &mut Manager, operation: Operation) -> Result<Value> {
+    if manager.ledger.reopening
+        && !matches!(
+            operation,
+            Operation::Status | Operation::NodeOwner { .. } | Operation::Stop
+        )
+    {
+        return Err("FM store is loaded but live inventory reconciliation is incomplete".into());
+    }
     match operation {
         Operation::Attach { index, metadata } => {
             serde_json::to_value(manager.attach(index, metadata).await?).map_err(err)
@@ -233,12 +255,29 @@ async fn operate(manager: &mut Manager, operation: Operation) -> Result<Value> {
             manager.close().await?;
             serde_json::to_value(ShutdownState { metadata, hosts }).map_err(err)
         }
+        Operation::Suspend => {
+            let handoff = manager.prepare_fm_restart()?;
+            frame(&handoff, MAX_MANAGEMENT_RESPONSE_BYTES)?;
+            manager.quiesce().await?;
+            let handoff = manager.prepare_fm_restart()?;
+            manager.close().await?;
+            serde_json::to_value(handoff).map_err(err)
+        }
+        Operation::CheckFmRestart => {
+            manager.check_fm_restart_candidate()?;
+            Ok(Value::Null)
+        }
+        Operation::ReconcileFmRestart => {
+            manager.reconcile_fm_restart().await?;
+            Ok(Value::Null)
+        }
     }
 }
 
-/// Run one fresh, ephemeral FM. EOF closes FM sessions, never the Node processes.
+/// Run a fresh FM or explicitly resume a clean same-deployment handoff.
+/// EOF closes FM sessions, never the Node processes.
 pub async fn run(path: &Path) -> Result<()> {
-    let manifest: Manifest = read_json(path)?;
+    let manifest: Manifest = read_json_bounded(path, MAX_MANAGEMENT_RESPONSE_BYTES)?;
     if manifest.schema_version != 1 || !(1..=64).contains(&manifest.launches.len()) {
         return Err("unsupported FM deployment manifest".into());
     }
@@ -254,7 +293,22 @@ pub async fn run(path: &Path) -> Result<()> {
         .parent()
         .ok_or("FM Node directory has no deployment parent")?
         .join("fm-store");
-    manager.use_sqlite_store(&store_directory)?;
+    let setup = async {
+        if let Some(handoff) = &manifest.resume {
+            manager.reopen_sqlite_store(&store_directory).await?;
+            manager.restore_fm(handoff).await?;
+        } else {
+            manager.use_sqlite_store(&store_directory)?;
+        }
+        Ok::<(), String>(())
+    }
+    .await;
+    if let Err(error) = setup {
+        return match manager.close().await {
+            Ok(()) => Err(error),
+            Err(closing) => Err(format!("{error}; FM startup close: {closing}")),
+        };
+    }
     manager.ledger.recovery_mode = manifest.recovery_mode;
     let mut lines = Lines::new(BufReader::new(tokio::io::stdin()), LIMIT);
     let mut expected = 1u64;
@@ -276,7 +330,7 @@ pub async fn run(path: &Path) -> Result<()> {
             expected = expected
                 .checked_add(1)
                 .ok_or("FM management sequence exhausted")?;
-            let stopping = matches!(request.operation, Operation::Stop);
+            let stopping = matches!(request.operation, Operation::Stop | Operation::Suspend);
             let result = operate(&mut manager, request.operation).await;
             let stopped = result.as_ref().map(|_| ()).map_err(Clone::clone);
             let contains_status = result
@@ -295,7 +349,7 @@ pub async fn run(path: &Path) -> Result<()> {
                 .write_all(&bytes)
                 .and_then(|()| writer.flush())
                 .map_err(err)?;
-            if stopping {
+            if stopping && manager.finished.is_some() {
                 return stopped;
             }
         }
@@ -317,6 +371,7 @@ pub(crate) struct Client {
     status: crate::status::ClusterStatus,
     error: Option<String>,
     pending_status: Option<PendingStatus>,
+    closed_state: Option<ShutdownState>,
 }
 impl Client {
     pub(crate) fn new(status: crate::status::ClusterStatus) -> Self {
@@ -328,6 +383,7 @@ impl Client {
             status,
             error: None,
             pending_status: None,
+            closed_state: None,
         }
     }
 
@@ -493,7 +549,37 @@ impl Client {
     }
 
     pub(crate) async fn stop(&mut self) -> Result<ShutdownState> {
-        let response = self.request(Operation::Stop).await;
+        if let Some(state) = &self.closed_state {
+            return Ok(state.clone());
+        }
+        let value = self.finish(Operation::Stop).await?;
+        let state: ShutdownState = serde_json::from_value(value).map_err(err)?;
+        self.closed_state = Some(state.clone());
+        Ok(state)
+    }
+
+    pub(crate) async fn suspend(&mut self) -> Result<RestartHandoff> {
+        let value = self.finish(Operation::Suspend).await?;
+        let handoff: RestartHandoff = serde_json::from_value(value).map_err(err)?;
+        self.closed_state = Some(ShutdownState {
+            metadata: handoff.metadata.iter().cloned().map(Some).collect(),
+            hosts: Vec::new(),
+        });
+        Ok(handoff)
+    }
+
+    async fn finish(&mut self, operation: Operation) -> Result<Value> {
+        let suspend = matches!(operation, Operation::Suspend);
+        let response = self.request(operation).await;
+        if suspend
+            && response.is_err()
+            && self
+                .process
+                .as_mut()
+                .is_some_and(|process| process.check_alive().is_ok())
+        {
+            return response;
+        }
         self.input.take();
         self.output.take();
         let process = self.process.as_mut().ok_or("FM process not started")?;
@@ -508,7 +594,7 @@ impl Client {
         if !status.reaped || !status.group_drained || status.cleanup_forced {
             return Err("FM process did not exit and clean up normally".into());
         }
-        serde_json::from_value(value).map_err(err)
+        Ok(value)
     }
 }
 
@@ -529,6 +615,36 @@ mod tests {
             "generation_handshake":null
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn management_service_updates_roundtrip_through_the_native_codec() {
+        let service = fube_ra::protocol::Service {
+            name: "fabric:/Cluster/Service".into(),
+            update_version: 7,
+            ..Default::default()
+        };
+        let encoded = frame(
+            &Request {
+                id: 1,
+                operation: Operation::UpdateService {
+                    index: 0,
+                    service: service.clone(),
+                },
+            },
+            LIMIT,
+        )
+        .unwrap();
+        let decoded: Request = serde_json::from_slice(&encoded).unwrap();
+        let Operation::UpdateService {
+            index,
+            service: actual,
+        } = decoded.operation
+        else {
+            panic!("expected service update");
+        };
+        assert_eq!(index, 0);
+        assert_eq!(actual, service);
     }
 
     #[test]

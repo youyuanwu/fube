@@ -1,9 +1,9 @@
 # Minimal native-free FM cluster
 
-**Profile:** one foreground supervisor, a separate ephemeral `fube-fm` process,
+**Profile:** one foreground supervisor, a separate deployment-bound `fube-fm` process,
 two separate RA+Hosting processes,
 and one fixed stateless application profile. Explicit placement only; no
-automatic recovery, reconnect, failover or native FM/Federation parity.
+automatic recovery/reconnect/failover or native FM/Federation parity.
 An opt-in [healthy three-replica profile](#healthy-three-replica-service) runs
 three original RA+Hosting processes for one volatile partition at target/minimum
 3/2. The default and existing two-node profiles are unchanged.
@@ -25,8 +25,8 @@ management interface adds no FM/RA wire action. FM progresses independently of
 controller status polling; placement completion still requires actual native
 replies. Source-bound local metadata and physical cleanup remain required.
 See the [process contract and limits](../../crates/tools/fube-cluster/README.md#fm-process-boundary).
-This first same-host profile is not a general external-Node listener or an
-FM restart/rebuild implementation. Embedded library qualification uses the
+This same-host profile is not a general external-Node listener or a lost-store
+FM rebuild implementation. Embedded library qualification uses the
 same manager for precise fault scheduling.
 
 The FM's canonical in-memory catalog now uses native-shaped FU records with
@@ -43,8 +43,17 @@ Native input tasks survive definite persistence failure and retry from committed
 state without requiring a second peer reply. Node control intent is persisted
 before send and kept separate from confirmed completion. Failed initialization
 without a positive cleanup witness cannot authorize a clean deployment handoff.
-The deployment remains ephemeral: opening an old FM store does not reconstruct
-sessions, process authority or operation owners, and FM restart is not enabled.
+The deployment remains bounded to its original owner. Explicit
+[planned separate-FM restart](../../crates/tools/fube-cluster/README.md#planned-fm-only-restart)
+now supports quiescent stateless/singleton and completed active replicated
+memberships. The supervisor drains original Node protocol work, obtains positive
+FM store/process close, and authorizes one new connection per surviving Node.
+The replacement loads canonical records and their revisions, then validates fresh
+LFUM inventory at the persisted current generation before releasing placement or
+recovery actions. Historical command/configuration receipts remain historical;
+they never create live sessions or semantic completion. Active transitions,
+retired/recovery histories, crashed-FM restart and arbitrary database adoption
+remain excluded. Opening an old store alone reconstructs no process authority.
 See the [record/store boundary](../../crates/tools/fube-cluster/README.md#store-interface).
 
 FM/peer decoding, topology/capability admission and command dispatch live in

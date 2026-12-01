@@ -15,7 +15,7 @@ const MAX_REPLICA_RECORDS: usize = 128;
 
 // Native description visitors are not general JSON visitors. Preserve their
 // qualified wire encoding inside our independently versioned record envelope.
-mod wire_blob {
+pub(crate) mod wire_blob {
     use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize, Serializer};
 
     pub fn serialize<T: Serialize, S: Serializer>(
@@ -288,6 +288,13 @@ pub struct ServiceInfo {
     pub failover_unit_ids: Vec<wire::PartitionId>,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Generation {
+    #[serde(with = "wire_blob")]
+    pub number: wire::GenerationNumber,
+}
+
 /// Canonical admitted FM state. Retained wire requests/replies are operation
 /// snapshots, not a second catalog or a source for selecting latest membership.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -295,6 +302,7 @@ pub(crate) struct Catalog {
     pub units: BTreeMap<String, FailoverUnit>,
     pub nodes: BTreeMap<String, NodeInfo>,
     pub services: BTreeMap<String, ServiceInfo>,
+    pub metadata: BTreeMap<String, Generation>,
 }
 
 impl Catalog {

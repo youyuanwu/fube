@@ -136,7 +136,7 @@ impl Ledger {
         Ok(body)
     }
 
-    fn latest_completed_configuration(&self) -> Option<&ActiveConfiguration> {
+    pub(super) fn latest_completed_configuration(&self) -> Option<&ActiveConfiguration> {
         self.repair
             .iter()
             .filter_map(|repair| repair.configuration.as_ref())

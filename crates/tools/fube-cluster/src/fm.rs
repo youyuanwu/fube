@@ -18,6 +18,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 mod node_lifecycle;
+mod reopen;
 pub(crate) use node_lifecycle::NodeFailure;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -92,7 +93,7 @@ pub struct Placement {
     action_updated_at: Option<Instant>,
     action_last_at: Option<Instant>,
 }
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Operation {
     pub command: CommandRequest,
     pub outcome: OperationOutcome,
@@ -102,6 +103,7 @@ pub struct Ledger {
     pub(crate) recovery_mode: crate::RecoveryMode,
     pub(crate) catalog: crate::model::Catalog,
     pub(crate) peer_idle_requested: bool,
+    pub(crate) reopening: bool,
     pub placements: Vec<Placement>,
     pub operations: Vec<Operation>,
     pub(crate) generation: Option<GenerationHandshake>,
@@ -1314,6 +1316,9 @@ impl Ledger {
     }
 
     pub fn lfum_upload(&mut self, index: usize, body: LfumUpload) -> Result<GenerationHeader> {
+        if self.reopening {
+            return self.reconcile_restart_upload(index, body);
+        }
         let placement = &self.placements[index];
         if !placement.link_alive || placement.bootstrap != Bootstrap::Admitted {
             return Err("LFUM upload requires the original admitted session".into());
@@ -2907,6 +2912,7 @@ impl Ledger {
             recovery_mode: crate::RecoveryMode::default(),
             catalog: crate::model::Catalog::default(),
             peer_idle_requested: false,
+            reopening: false,
             placements: launches.into_iter().map(Placement::new).collect(),
             operations: vec![],
             generation: None,
@@ -2928,6 +2934,12 @@ impl Ledger {
     }
     pub fn accept(&mut self, command: Command) -> Result<Accepted> {
         let command = command.request()?;
+        if self.reopening && !matches!(command.action, CommandAction::Status | CommandAction::Quit)
+        {
+            return Err(
+                "FM store is loaded but live inventory reconciliation is incomplete".into(),
+            );
+        }
         if command.supervisor_control() {
             return Err(
                 "Node controls require the original process supervisor and fencing proof".into(),
@@ -3412,8 +3424,40 @@ impl Ledger {
                             replica.service_update_version.max(service.update_version)
                     })?;
             }
+            self.complete_service_updates();
         }
         Ok(())
+    }
+
+    pub(super) fn complete_service_updates(&mut self) {
+        for service in self.catalog.services.values_mut() {
+            if !service.update_needed
+                || self.placements.iter().any(|placement| {
+                    placement.service_update.as_ref().is_some_and(|pending| {
+                        pending.name == service.description.name
+                            && pending.instance == service.description.instance
+                    })
+                })
+                || self
+                    .catalog
+                    .units
+                    .values()
+                    .filter(|unit| {
+                        unit.service_name == service.description.name && !unit.flags.to_be_deleted
+                    })
+                    .flat_map(|unit| &unit.replicas)
+                    .any(|replica| {
+                        replica.description.up
+                            && !replica.flags.deleted
+                            && replica.description.state != NativeReplicaState::Dropped
+                            && replica.service_update_version != service.description.update_version
+                    })
+            {
+                continue;
+            }
+            service.update_needed = false;
+            service.last_updated = std::time::SystemTime::now();
+        }
     }
     pub fn load(&mut self, index: usize, body: ReportLoad) -> Result<()> {
         let placement = &mut self.placements[index];
@@ -6003,7 +6047,7 @@ impl Ledger {
         };
         view(
             config,
-            config.unknown,
+            config.unknown || self.reopening,
             if config.body.configuration.unit.target == 1 {
                 ConfigurationKind::SamePrimaryRetirement
             } else {

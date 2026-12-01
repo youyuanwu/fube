@@ -156,6 +156,30 @@ fn contact(endpoint: &str) -> Value {
     serde_json::from_slice(&bytes).unwrap()
 }
 #[test]
+fn foreground_planned_fm_restart_keeps_original_application_endpoint() {
+    let root = support::parent().join(format!("fm-restart-foreground-{}", uuid::Uuid::new_v4()));
+    let mut foreground = Foreground::start(&root);
+    assert_eq!(foreground.read()["event"], "ready");
+    foreground.command(&json!({"op":"create","action":"create","node":1}));
+    let before = poll(&mut foreground, &mut 0, |status| {
+        status["operations"][0]["state"] == "complete"
+    });
+    let endpoint = before["nodes"][0]["endpoint"].as_str().unwrap();
+    let identity = contact(endpoint);
+    let restart = foreground.command(&json!({"op":"fm-restart","action":"restart-fm"}));
+    assert_eq!(restart["state"], "complete", "{restart}");
+    assert_eq!(restart["nodes_restarted"], false);
+    assert_ne!(restart["previous_pid"], restart["pid"]);
+    assert_eq!(contact(endpoint), identity);
+    assert_eq!(
+        foreground.command(&json!({"op":"fm-restart","action":"restart-fm"})),
+        restart
+    );
+    foreground.finish();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn foreground_configured_service_builds_four_replicas_from_one_create() {
     let root = support::parent().join(format!("configured-foreground-{}", uuid::Uuid::new_v4()));
     let mut foreground = Foreground::start_options(&root, true, Some((4, 3)));

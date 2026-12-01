@@ -1280,9 +1280,14 @@ impl Node {
     /// Local execution is drained; externally pending FM obligations are still
     /// explicitly retained, not acknowledged by this observation.
     pub fn quiescent(&self) -> bool {
+        self.usage.is_empty() && self.execution_quiescent()
+    }
+
+    /// Local commands/effects are drained; live replicas may retain Hosting usage.
+    /// External protocol obligations are checked separately by their adapter owner.
+    pub fn execution_quiescent(&self) -> bool {
         let stats = self.ra.statistics();
-        self.usage.is_empty()
-            && self.pending.is_empty()
+        self.pending.is_empty()
             && self.sending.is_none()
             && self.effects.is_empty()
             && self.held_reply.is_none()

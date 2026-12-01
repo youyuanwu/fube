@@ -3,7 +3,8 @@
 //! [`FailoverManagerStore`] supplies typed, versioned record codecs and grouped
 //! transactions over the provider interface. The running FM persists supported
 //! catalog changes before submitting its cache and releasing retained actions.
-//! Local memory/SQLite providers do not enable FM restart or replicated role authority.
+//! Planned separate-FM restart explicitly reopens and reconciles this catalog;
+//! providers alone do not enable crash recovery or replicated role authority.
 //!
 //! This uncalled consumer checks the public object-safe boundary, conditional
 //! writes, owned commit observation and Send futures without a mock backend.
@@ -127,6 +128,21 @@ impl StoreData for ServiceInfo {
 struct Envelope<T> {
     schema_version: u32,
     data: T,
+}
+
+impl StoreData for model::Generation {
+    const RECORD_TYPE: &'static str = "KeyValue";
+
+    fn store_key(&self) -> String {
+        "Generation".into()
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.number.owner == [0; 16] || self.number.generation <= 0 {
+            return Err(Error::new(ErrorKind::InvalidInput, "invalid FM generation"));
+        }
+        Ok(())
+    }
 }
 
 pub fn encode<T: StoreData>(data: &T) -> Result<Record> {

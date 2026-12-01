@@ -99,6 +99,10 @@ impl Cluster {
     }
 
     async fn poll_operation_progress(&mut self, deadline: Instant) -> Result<bool> {
+        if self.fm_restart.is_some() {
+            self.advance_fm_restart().await;
+            return Ok(Instant::now() < deadline);
+        }
         self.observe_node_owners();
         if let Some(remote) = &mut self.remote {
             if remote.poll_status_until(deadline).await?.is_none() {
