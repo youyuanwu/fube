@@ -80,6 +80,21 @@ async fn manual_spare_replacement_uses_public_controls_and_semantic_waits() {
     .await;
     let cleanup = cluster.shutdown().await;
     assert_eq!(cleanup["clean"], true, "{cleanup}");
+    for proof in &cluster.fenced_nodes {
+        let child = cluster
+            .manager
+            .children
+            .iter()
+            .find(|child| child.launch.node == proof.node)
+            .unwrap();
+        assert_eq!(
+            child
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.profile.as_ref()),
+            proof.profile.as_ref(),
+        );
+    }
     result.unwrap().unwrap();
 }
 

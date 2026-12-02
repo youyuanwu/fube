@@ -852,9 +852,13 @@ impl Cluster {
                 }
             }
         }
-        if let Err(error) = self.manager.close().await {
-            complete = false;
-            receipts.push(json!({"fm_store_or_channel_close_error":error}));
+        if self.remote.is_none() {
+            // Only the embedded manager owns this ledger. Its dormant supervisor
+            // counterpart must not overwrite the separate FM's final host owners.
+            if let Err(error) = self.manager.close().await {
+                complete = false;
+                receipts.push(json!({"fm_store_or_channel_close_error":error}));
+            }
         }
         // FM is no longer issuing lifecycle intent. Stop all original Nodes
         // before waiting for any sibling's independently owned cleanup.
