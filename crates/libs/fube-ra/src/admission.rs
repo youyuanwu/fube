@@ -8,10 +8,19 @@ pub enum FmMessage {
     LfumUploadReply,
 }
 
+/// Ordinary-control admission only, not readiness or native completion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FmAdmission {
+    Admitted,
+    Stale,
+}
+
 /// Trusted host authority, independent of the native generation algorithm.
 ///
 /// Callbacks run under the generation/admission lock, including deferred work.
 /// They must be bounded, nonblocking and must not call back into the executor.
+/// Admission checks are observational and may repeat at multiple boundaries;
+/// a successful check is not a retained grant.
 /// Update authority through `Executor::with_generation_state` using the same
 /// lock order. Already-running native commits retain their original ownership.
 pub trait FmAuthority: Send + Sync {
@@ -55,23 +64,49 @@ impl Executor {
         apply(&view.generations)
     }
 
-    pub fn admit_fm(&self, source: &NodeInstance, header: &GenerationHeader) -> Result<()> {
+    /// Evaluate common ordinary-FM checks and host policy in one locked view.
+    pub fn admit_fm(
+        &self,
+        source: &NodeInstance,
+        header: &GenerationHeader,
+    ) -> Result<FmAdmission> {
         let view = lock(&self.shared.view);
         if !view.accepting {
             return Err(Failure::Closed);
         }
-        self.shared
-            .fm_authority
-            .admit(source, header, FmMessage::Control, &view.generations)
+        self.shared.admit_fm(source, header, &view.generations)
     }
 }
 
 impl Shared {
-    pub(super) fn admit_fm_work(&self, kind: &Kind, view: &View) -> Result<()> {
+    fn admit_fm(
+        &self,
+        source: &NodeInstance,
+        header: &GenerationHeader,
+        generations: &GenerationState,
+    ) -> Result<FmAdmission> {
+        if source != &self.fm_authority.source() {
+            return Err(Failure::Admission("configured FM session mismatch"));
+        }
+        if header.for_fm_replica {
+            return Err(Failure::Unsupported("FMM control generation is gated"));
+        }
+        self.fm_authority
+            .admit(source, header, FmMessage::Control, generations)?;
+        Ok(if header.number.older_than(&generations.receive) {
+            FmAdmission::Stale
+        } else {
+            FmAdmission::Admitted
+        })
+    }
+
+    pub(super) fn admit_fm_work(&self, kind: &Kind, view: &View) -> Result<Option<FmAdmission>> {
         let (source, generation) = match kind {
-            Kind::DoReconfiguration { source, generation } if !view.peers.contains(source) => {
-                (source, generation)
-            }
+            Kind::DoReconfiguration {
+                origin: ReconfigurationOrigin::Fm,
+                source,
+                generation,
+            } => (source, generation),
             Kind::Add { source, generation }
             | Kind::AddPrimary { source, generation }
             | Kind::AddReplica { source, generation }
@@ -87,9 +122,9 @@ impl Shared {
             | Kind::NodeActivate { source, generation }
             | Kind::NodeDeactivate { source, generation }
             | Kind::NodeUpdateService { source, generation } => (source, generation),
-            _ => return Ok(()),
+            _ => return Ok(None),
         };
-        self.fm_authority
-            .admit(source, generation, FmMessage::Control, &view.generations)
+        self.admit_fm(source, generation, &view.generations)
+            .map(Some)
     }
 }

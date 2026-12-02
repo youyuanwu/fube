@@ -247,6 +247,114 @@ async fn extension_rechecks_deferred_admission_without_cancelling_running_commit
 }
 
 #[tokio::test]
+async fn authority_rechecks_fm_origin_when_its_source_overlaps_a_peer() {
+    let authority = Arc::new(HostAuthority(Mutex::new((admission().fm_source, true))));
+    let (store, executor, hooks) = setup_with_authority(WAIT, authority.clone()).await;
+    let configuration = built_fm_idle(&executor).await;
+    executor
+        .with_generation_state(|_| {
+            authority.0.lock().unwrap().0 = peer_source();
+            Ok(())
+        })
+        .unwrap();
+    let request = || Command::DoReconfiguration {
+        origin: ReconfigurationOrigin::Fm,
+        body: Box::new(DoReconfiguration {
+            configuration: configuration.clone(),
+            phase0_duration: i64::MAX,
+        }),
+        source: peer_source(),
+        generation: generation_header(7),
+    };
+    let calls = hooks.calls.load(Ordering::SeqCst);
+    let (entered, release) = hooks.pause(false);
+    let running = executor.submit(request()).unwrap();
+    tokio::time::timeout(WAIT, entered).await.unwrap().unwrap();
+    let queued = executor.submit(request()).unwrap();
+    executor
+        .with_generation_state(|_| {
+            authority.0.lock().unwrap().1 = false;
+            Ok(())
+        })
+        .unwrap();
+    release.send(()).unwrap();
+    assert_eq!(running.wait(WAIT).await.unwrap(), Disposition::Applied);
+    assert!(matches!(
+        queued.wait(WAIT).await,
+        Err(Failure::Admission(_))
+    ));
+    assert_eq!(hooks.calls.load(Ordering::SeqCst), calls + 1);
+    let actions = effects(&executor);
+    assert!(
+        actions
+            .iter()
+            .any(|effect| matches!(effect, Effect::UpdateConfiguration { .. })),
+        "{actions:?}"
+    );
+    finish(&store, &executor).await;
+}
+
+#[tokio::test]
+async fn authority_preserves_peer_origin_when_the_same_node_also_hosts_fm() {
+    let authority = Arc::new(HostAuthority(Mutex::new((admission().fm_source, true))));
+    let (store, executor, _) = setup_with_authority(WAIT, authority.clone()).await;
+    active_configured_survivor(&executor, 3, 2).await;
+    let original = state(&executor);
+    let generations = executor.generation_state();
+    let mut intent = original.reconfiguration.as_ref().unwrap().request.clone();
+    intent.unit.previous = intent.unit.current;
+    intent.unit.current.configuration += 0x1_0000_0001;
+    for replica in &mut intent.replicas.0 {
+        replica.previous_role = replica.current_role;
+        replica.current_role = if replica.node == admission().local_node {
+            NativeReplicaRole::Primary
+        } else {
+            NativeReplicaRole::Secondary
+        };
+        replica.service_endpoint.clear();
+    }
+    let body = DoReconfiguration {
+        configuration: intent,
+        phase0_duration: 1,
+    };
+    executor
+        .with_generation_state(|_| {
+            *authority.0.lock().unwrap() = (peer_source(), false);
+            Ok(())
+        })
+        .unwrap();
+    let request = |origin| Command::DoReconfiguration {
+        origin,
+        body: Box::new(body.clone()),
+        source: peer_source(),
+        generation: generation_header(7),
+    };
+    assert!(matches!(
+        executor
+            .submit(request(ReconfigurationOrigin::Fm))
+            .unwrap()
+            .wait(WAIT)
+            .await,
+        Err(Failure::Admission(_))
+    ));
+    assert_eq!(state(&executor), original);
+    assert!(effects(&executor).is_empty());
+    assert_eq!(
+        run(&executor, request(ReconfigurationOrigin::Peer)).await,
+        Disposition::Applied
+    );
+    let current = state(&executor);
+    let swap = current.swap.as_ref().unwrap();
+    assert_eq!(swap.stage, SwapStage::GetLsn);
+    assert_eq!(swap.forwarded.as_ref(), Some(&body));
+    assert_eq!(executor.generation_state(), generations);
+    assert!(effects(&executor)
+        .iter()
+        .any(|effect| matches!(effect, Effect::QueryReplicaStatus { .. })));
+    finish(&store, &executor).await;
+}
+
+#[tokio::test]
 async fn native_authority_changes_preserve_generation_and_independent_lfum_ownership() {
     let source = admission().fm_source;
     let authority = Arc::new(HostAuthority(Mutex::new((source.clone(), true))));
@@ -329,21 +437,31 @@ async fn native_control_uses_the_generation_pair_as_a_receive_lower_bound() {
         (7, [9; 16], Disposition::Applied),
         (8, [1; 16], Disposition::Applied),
     ] {
+        let header = GenerationHeader {
+            number: GenerationNumber {
+                generation: number,
+                owner,
+            },
+            for_fm_replica: false,
+        };
+        assert_eq!(
+            executor.admit_fm(&admission().fm_source, &header).unwrap(),
+            if expected == Disposition::IgnoredStale {
+                FmAdmission::Stale
+            } else {
+                FmAdmission::Admitted
+            }
+        );
         assert_eq!(
             executor
                 .submit(Command::DoReconfiguration {
+                    origin: ReconfigurationOrigin::Fm,
                     body: Box::new(DoReconfiguration {
                         configuration: configuration.clone(),
                         phase0_duration: i64::MAX,
                     }),
                     source: admission().fm_source,
-                    generation: GenerationHeader {
-                        number: GenerationNumber {
-                            generation: number,
-                            owner,
-                        },
-                        for_fm_replica: false,
-                    },
+                    generation: header,
                 })
                 .unwrap()
                 .wait(WAIT)
@@ -352,6 +470,22 @@ async fn native_control_uses_the_generation_pair_as_a_receive_lower_bound() {
             expected
         );
     }
+    let mut foreign = admission().fm_source;
+    foreign.instance += 1;
+    assert!(matches!(
+        executor.admit_fm(&foreign, &generation_header(7)),
+        Err(Failure::Admission(_))
+    ));
+    assert!(matches!(
+        executor.admit_fm(
+            &admission().fm_source,
+            &GenerationHeader {
+                for_fm_replica: true,
+                ..generation_header(7)
+            }
+        ),
+        Err(Failure::Unsupported(_))
+    ));
     assert_eq!(executor.generation_state().receive, admission().generation);
     finish(&store, &executor).await;
 }
@@ -6569,6 +6703,7 @@ fn reconfigure(body: Configuration) -> Command {
 }
 fn reconfigure_at(body: Configuration, generation: i64) -> Command {
     Command::DoReconfiguration {
+        origin: ReconfigurationOrigin::Fm,
         body: Box::new(DoReconfiguration {
             configuration: body,
             phase0_duration: i64::MAX,
@@ -10446,6 +10581,7 @@ async fn original_primary_failover_lfum_preserves_sf_phases_and_final_commit_bar
         assert!(matches!(
             executor
                 .submit(Command::DoReconfiguration {
+                    origin: ReconfigurationOrigin::Fm,
                     body: Box::new(DoReconfiguration {
                         configuration: unrelated,
                         phase0_duration: i64::MAX
@@ -11216,6 +11352,7 @@ async fn initial_membership_lfum_reports_sf_phase_epochs_and_continues_before_up
     unrelated.unit.current.configuration += 1;
     let rejected = executor
         .submit(Command::DoReconfiguration {
+            origin: ReconfigurationOrigin::Fm,
             body: Box::new(DoReconfiguration {
                 configuration: unrelated,
                 phase0_duration: i64::MAX,
@@ -12365,6 +12502,11 @@ async fn repeated_planned_swaps_use_latest_roles_history_and_commit_before_new_e
                 };
             }
             let start = || Command::DoReconfiguration {
+                origin: if candidate == admission().local_node {
+                    ReconfigurationOrigin::Peer
+                } else {
+                    ReconfigurationOrigin::Fm
+                },
                 source: if candidate == admission().local_node {
                     old_primary.clone()
                 } else {
@@ -12599,6 +12741,7 @@ async fn planned_three_member_swap_accepts_unequal_progress_and_waits_for_each_a
         }
         intent.replicas.0.rotate_right(1);
         let continuation = |body| Command::DoReconfiguration {
+            origin: ReconfigurationOrigin::Peer,
             body: Box::new(DoReconfiguration {
                 configuration: body,
                 phase0_duration: 1,
@@ -12627,6 +12770,7 @@ async fn planned_three_member_swap_accepts_unequal_progress_and_waits_for_each_a
         }
         assert!(executor
             .submit(Command::DoReconfiguration {
+                origin: ReconfigurationOrigin::Peer,
                 body: Box::new(DoReconfiguration {
                     configuration: intent.clone(),
                     phase0_duration: 1,
@@ -12854,6 +12998,7 @@ async fn planned_swap_uses_timed_read_quorums_and_history_without_failover_redir
         run(
             &executor,
             Command::DoReconfiguration {
+                origin: ReconfigurationOrigin::Peer,
                 body: Box::new(DoReconfiguration {
                     configuration: intent.clone(),
                     phase0_duration: 1,
@@ -13652,6 +13797,7 @@ async fn planned_swap_candidate_requires_both_lsn_results_endpoint_commit_and_fi
             };
         }
         let continue_swap = || Command::DoReconfiguration {
+            origin: ReconfigurationOrigin::Peer,
             body: Box::new(DoReconfiguration {
                 configuration: intent.clone(),
                 phase0_duration: 1,

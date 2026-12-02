@@ -887,6 +887,20 @@ native update boundary after validation/reservation. Already-running commits
 retain their outcomes. Kubernetes-specific owner, exact candidate/round and
 pending-grant rules belong to Kuberic's implementation, not fube RA.
 
+Ordinary FM source, domain, receive-floor and host-policy admission share one
+RA helper under that lock. Ingress retains Channel/header-shape validation;
+Node retains profile/lifecycle validation. Deferred work repeats admission,
+with native stale outcomes distinct from errors and equal/higher generations
+still allowed. A prequeue admission result does not survive later revocation.
+
+Queued `DoReconfiguration` explicitly carries `ReconfigurationOrigin::Fm` or
+`Peer` from trusted intake through Node work and RA dispatch. The sender's
+membership in the peer set never chooses its origin: an FM may be hosted on a
+configured peer. FM-origin work still requires the host-authority recheck in
+that case, while genuine peer continuation retains native peer validation.
+Regressions hold a commit across revocation with overlapping identities and
+exercise peer continuation while FM policy rejects the same physical sender.
+
 Native RA retains maximum proposals, matching updates, equal/higher receive
 admission and current-receive LFUM acknowledgement. Generation's counter/owner
 pair is not an FM process incarnation. There is no global prior-LFUM-drain
@@ -902,9 +916,11 @@ ordering. A native-wire empty-Node fixture keeps the old TCP session and LFUM
 request alive while installing another host-authorized FM source, rejects stale
 source traffic, and completes both requests through their original Links.
 
-This is not an external-runner recovery profile. The runner/local cluster still
-configure only their original FM connection, with no candidate listener or
-recovery opt-in. Original-process handover, discovery/admission policy,
+This is not an external-runner recovery profile. The standalone runner still
+uses only its original FM connection, with no candidate listener or recovery
+opt-in. The local cluster's separately qualified planned FM restart retains
+its original hosting identity; it is not arbitrary FM-source takeover.
+Original-process handover, discovery/admission policy,
 transport-obligation draining and interrupted-outcome/lifecycle qualification
 remain gated. No application is reopened, and plain TCP remains unauthenticated.
 

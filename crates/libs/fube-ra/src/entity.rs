@@ -48,7 +48,7 @@ mod generation;
 pub use generation::{FmSession, GenerationState, GenerationUpdateOutcome, LfumInventory};
 #[path = "admission.rs"]
 mod admission;
-pub use admission::{FmAuthority, FmMessage};
+pub use admission::{FmAdmission, FmAuthority, FmMessage};
 #[path = "peer.rs"]
 mod peer;
 #[path = "reconfiguration.rs"]
@@ -290,6 +290,13 @@ pub struct OpenCompletion {
     pub flags: NativeProxyFlags,
     pub detail: ProxyErrorDetail,
 }
+/// Trusted intake provenance, independent of the sender's current identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReconfigurationOrigin {
+    Fm,
+    Peer,
+}
+
 pub enum Command {
     GetLsn {
         body: Box<GetLsn>,
@@ -319,6 +326,7 @@ pub enum Command {
         generation: GenerationHeader,
     },
     DoReconfiguration {
+        origin: ReconfigurationOrigin,
         body: Box<DoReconfiguration>,
         source: NodeInstance,
         generation: GenerationHeader,
@@ -506,6 +514,7 @@ enum Kind {
         generation: GenerationHeader,
     },
     DoReconfiguration {
+        origin: ReconfigurationOrigin,
         source: NodeInstance,
         generation: GenerationHeader,
     },
@@ -1193,12 +1202,17 @@ impl Executor {
                 to_vec(&body),
             ),
             Command::DoReconfiguration {
+                origin,
                 body,
                 source,
                 generation,
             } => (
                 body.configuration.unit.id.guid.0,
-                Kind::DoReconfiguration { source, generation },
+                Kind::DoReconfiguration {
+                    origin,
+                    source,
+                    generation,
+                },
                 to_vec(&body),
             ),
             Command::Activate {
@@ -1632,8 +1646,12 @@ fn finish_node(shared: &Shared, work: Submission, admission: &Admission) {
         .expect("initialized node status owner");
     statuses.configure_history(&shared.config);
     let mut disposition = Disposition::Applied;
-    let outcome = if let Err(error) = shared.admit_fm_work(&work.kind, &view) {
+    let admission_result = shared.admit_fm_work(&work.kind, &view);
+    let outcome = if let Err(error) = admission_result {
         Err(error)
+    } else if admission_result == Ok(Some(FmAdmission::Stale)) {
+        disposition = Disposition::IgnoredStale;
+        Ok(vec![])
     } else if !admission.owner_ready {
         disposition = Disposition::IgnoredNotReady;
         Ok(vec![])
@@ -1897,7 +1915,10 @@ fn transition(
     let decode_error = |_| Failure::Admission("invalid native command payload");
     let peer = peer::selected_peer(work, peers)?;
     let epoch = match &work.kind {
-        Kind::DoReconfiguration { source, .. } if source == &admission.fm_source => Some(
+        Kind::DoReconfiguration {
+            origin: ReconfigurationOrigin::Fm,
+            ..
+        } => Some(
             from_slice::<DoReconfiguration>(&work.bytes)
                 .map_err(decode_error)?
                 .configuration
@@ -2604,15 +2625,17 @@ async fn entity_worker(
             effective_admission.fm_source = shared.fm_authority.source();
             effective_admission.node_activated = view.node.activation.activated;
             effective_admission.generation = view.generations.receive.clone();
-            shared.admit_fm_work(&work.kind, &view).and_then(|()| {
-                transition(
+            match shared.admit_fm_work(&work.kind, &view) {
+                Err(error) => Err(error),
+                Ok(Some(FmAdmission::Stale)) => Ok(Transition::ignored(Disposition::IgnoredStale)),
+                Ok(_) => transition(
                     &work,
                     committed.as_deref(),
                     &effective_admission,
                     &shared.config,
                     &view.peers,
-                )
-            })
+                ),
+            }
         } else {
             binding.map(|_| Transition::ignored(Disposition::IgnoredStale))
         };

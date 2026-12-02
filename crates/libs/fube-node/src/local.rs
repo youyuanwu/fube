@@ -165,7 +165,12 @@ enum Work {
     ReplicaStatus(ra::ConfigurationCompletion),
     Endpoint(Arc<AddInstance>),
     EndpointAck(Arc<AddInstanceReply>, NodeInstance, GenerationHeader),
-    Reconfigure(Arc<DoReconfiguration>, NodeInstance, GenerationHeader),
+    Reconfigure(
+        Arc<DoReconfiguration>,
+        NodeInstance,
+        GenerationHeader,
+        ra::ReconfigurationOrigin,
+    ),
     Deactivate(Arc<Deactivate>, NodeInstance, GenerationHeader),
     Deactivated(Arc<DeactivateReply>, NodeInstance, GenerationHeader),
     Activate(Arc<Activate>, NodeInstance, GenerationHeader),
@@ -720,16 +725,15 @@ impl Node {
             .drain(..maximum.min(self.external.len()))
             .collect()
     }
-    fn admit_fm(&self, source: &NodeInstance, generation: &GenerationHeader) -> Result<()> {
-        self.ra.admit_fm(source, generation)?;
-        let session = self.ra.fm_session();
-        if source != &session.source
-            || generation.for_fm_replica
-            || generation.number.older_than(&session.generation)
-        {
-            return Err(Error::Protocol);
+    pub(crate) fn admit_fm(
+        &self,
+        source: &NodeInstance,
+        generation: &GenerationHeader,
+    ) -> Result<()> {
+        match self.ra.admit_fm(source, generation)? {
+            ra::FmAdmission::Admitted => Ok(()),
+            ra::FmAdmission::Stale => Err(Error::Protocol),
         }
-        Ok(())
     }
     /// A fixed-profile FM session cannot silently widen local Add authority.
     pub fn add_from_fm(
@@ -1645,6 +1649,7 @@ impl Node {
             Arc::new(body),
             source.clone(),
             generation.clone(),
+            ra::ReconfigurationOrigin::Peer,
         ))
     }
     pub fn get_lsn_from_peer(
@@ -1751,6 +1756,7 @@ impl Node {
             Arc::new(body),
             source.clone(),
             generation.clone(),
+            ra::ReconfigurationOrigin::Fm,
         ))
     }
     pub fn activate_replica_from_peer(
@@ -2221,7 +2227,8 @@ impl Node {
                 source: source.clone(),
                 generation: generation.clone(),
             },
-            Work::Reconfigure(body, source, generation) => ra::Command::DoReconfiguration {
+            Work::Reconfigure(body, source, generation, origin) => ra::Command::DoReconfiguration {
+                origin: *origin,
                 body: Box::new((**body).clone()),
                 source: source.clone(),
                 generation: generation.clone(),

@@ -273,16 +273,10 @@ impl Ingress {
         stopping: bool,
     ) -> Result<Admission> {
         let (generation, duplicate) = wire::fm_generation(headers)?;
-        let session = node.fm_session();
-        if source != &session.source {
-            return Err("FM source must match the Node's admitted incarnation".into());
+        if duplicate {
+            return Err("duplicate FM generation header".into());
         }
-        if duplicate
-            || generation.for_fm_replica
-            || generation.number.older_than(&session.generation)
-        {
-            return Err("FM generation must not precede the Node's receive generation".into());
-        }
+        node.admit_fm(source, &generation).map_err(err)?;
         if stopping
             && !matches!(
                 action,

@@ -1443,7 +1443,11 @@ pub(super) fn transition(
         .map(|b| &b.configuration)
         .or_else(|| current.swap.as_ref().map(|s| &s.intent));
     let incoming_peer = match &work.kind {
-        Kind::DoReconfiguration { source, .. } if source != &admission.fm_source => Some(source),
+        Kind::DoReconfiguration {
+            origin: ReconfigurationOrigin::Peer,
+            source,
+            ..
+        } => Some(source),
         Kind::GetLsn { source, .. }
         | Kind::GetLsnReply { source, .. }
         | Kind::Deactivate { source, .. }
@@ -1486,12 +1490,13 @@ pub(super) fn transition(
     let mut state = current.clone();
     match &work.kind {
         Kind::DoReconfiguration {
+            origin,
             source,
             generation: header,
         } => {
             let body: DoReconfiguration =
                 from_slice(&work.bytes).map_err(|_| Failure::Admission("invalid swap"))?;
-            let from_fm = source == &admission.fm_source;
+            let from_fm = *origin == ReconfigurationOrigin::Fm;
             if !generation(
                 source,
                 if from_fm { &admission.fm_source } else { peer },

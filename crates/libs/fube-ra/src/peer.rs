@@ -431,6 +431,11 @@ pub(super) fn selected_peer<'a>(
         | Kind::DeactivateReply { source, .. }
         | Kind::GetLsn { source, .. }
         | Kind::GetLsnReply { source, .. } => Some(source.clone()),
+        Kind::DoReconfiguration {
+            origin: ReconfigurationOrigin::Peer,
+            source,
+            ..
+        } => Some(source.clone()),
         _ => None,
     };
     Ok(match target {

@@ -658,7 +658,16 @@ pub(super) fn transition(
         return Ok(Transition::ignored(Disposition::IgnoredStale));
     }
     match &work.kind {
-        Kind::DoReconfiguration { source, generation } => {
+        Kind::DoReconfiguration {
+            origin,
+            source,
+            generation,
+        } => {
+            if *origin != ReconfigurationOrigin::Fm {
+                return Err(Failure::Admission(
+                    "peer reconfiguration requires a Primary swap",
+                ));
+            }
             if !admitted(source, generation, &admission.fm_source, admission)? {
                 return Ok(Transition::ignored(Disposition::IgnoredStale));
             }
