@@ -20,6 +20,7 @@ use std::{
 use tower_service::Service;
 
 mod server;
+pub use server::{DeferredReply, ReplyOutcome};
 
 /// Owned typed snapshot of one caller-frozen LFUM inventory.
 pub struct LfumUploadRequest(Request<LfumUpload>);

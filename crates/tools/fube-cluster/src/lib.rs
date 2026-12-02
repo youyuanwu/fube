@@ -1,14 +1,17 @@
 mod control;
 mod fm;
+mod fm_restart;
 mod interlock;
 mod management;
 mod manager;
+pub mod model;
 mod node;
 mod process_control;
 mod profile;
 mod restart;
 mod scenario;
 pub mod status;
+pub mod store;
 pub(crate) use fube_node::control::wire;
 
 pub use control::{
@@ -53,12 +56,16 @@ pub struct Cluster {
     manager: manager::Manager,
     processes: Vec<Option<OwnedApp>>,
     remote: Option<management::Client>,
+    fm_executable: Option<PathBuf>,
+    fm_restart: Option<fm_restart::Restart>,
+    fm_restart_sequence: u64,
     fenced_nodes: Vec<NodeDownReceipt>,
     driver_commands: Vec<(CommandRequest, Option<Result<OperationOutcome>>)>,
 }
 macro_rules! fm_action {
     ($name:ident, $operation:ident) => {
         pub async fn $name(&mut self) -> Result<Value> {
+            self.check_fm_restart()?;
             if let Some(remote) = &mut self.remote {
                 remote.request(management::Operation::$operation).await
             } else {
@@ -68,6 +75,7 @@ macro_rules! fm_action {
     };
     ($name:ident, $operation:ident, node) => {
         pub async fn $name(&mut self, node: u8) -> Result<Value> {
+            self.check_fm_restart()?;
             if let Some(remote) = &mut self.remote {
                 remote
                     .request(management::Operation::$operation { node })
@@ -111,6 +119,7 @@ impl Cluster {
     }
 
     pub async fn delete_idle_replica_via_fm_with_force(&mut self, force: bool) -> Result<Value> {
+        self.check_fm_restart()?;
         if let Some(remote) = &mut self.remote {
             remote
                 .request(management::Operation::DeleteIdle { force })
@@ -123,6 +132,7 @@ impl Cluster {
     }
 
     pub fn begin_generation_handshake(&mut self) -> Result<Value> {
+        self.check_fm_restart()?;
         if self.remote.is_some() {
             return Err("separate FM requires async begin_generation_round".into());
         }
@@ -130,6 +140,7 @@ impl Cluster {
     }
 
     pub async fn begin_generation_round(&mut self) -> Result<Value> {
+        self.check_fm_restart()?;
         if let Some(remote) = &mut self.remote {
             remote.request(management::Operation::Generation).await
         } else {
@@ -146,6 +157,9 @@ impl Cluster {
             || self.manager.status_typed(),
             management::Client::status_typed,
         );
+        if let Some(restart) = &self.fm_restart {
+            status = restart.status(status);
+        }
         status.node_controls = Some(
             self.driver_commands
                 .iter()
@@ -154,6 +168,14 @@ impl Cluster {
                     Some(Err(error)) => {
                         OperationOutcome::new(&command.op, OperationState::Rejected)
                             .with_error(error.clone())
+                    }
+                    None if matches!(command.action, CommandAction::RestartFm)
+                        && self
+                            .fm_restart
+                            .as_ref()
+                            .is_some_and(|restart| restart.pending()) =>
+                    {
+                        OperationOutcome::new(&command.op, OperationState::Pending)
                     }
                     None => OperationOutcome::new(&command.op, OperationState::Unknown)
                         .with_error("Node control has no observed terminal outcome"),
@@ -184,6 +206,25 @@ impl Cluster {
                 "interrupted Node control cannot be replayed; inspect current ownership".into(),
             );
         }
+        if self.fm_restart.is_some() {
+            if self
+                .status_typed()
+                .operations
+                .iter()
+                .any(|operation| operation.op == request.op)
+            {
+                return Err("operation identity is already owned by an FM command".into());
+            }
+            match request.action {
+                CommandAction::Status => {
+                    return Ok(json!({
+                        "op":request.op,"state":"complete","status":self.status()
+                    }))
+                }
+                CommandAction::Quit => return Ok(json!({"op":request.op,"state":"pending"})),
+                _ => self.check_fm_restart()?,
+            }
+        }
         if request.supervisor_control() {
             if self.driver_commands.len() == 64 {
                 return Err("64 driver operation identities retained; capacity exhausted".into());
@@ -202,6 +243,7 @@ impl Cluster {
                 CommandAction::StopNode { node } => self.terminate_node_owned(node, false).await,
                 CommandAction::KillNode { node } => self.terminate_node_owned(node, true).await,
                 CommandAction::RestartNode { node } => self.restart_node_infrastructure(node).await,
+                CommandAction::RestartFm => self.restart_fm_owned(&request.op).await,
                 _ => unreachable!(),
             }
             .map(|mut result| {
@@ -224,6 +266,7 @@ impl Cluster {
     }
 
     pub(crate) async fn execute_fm_command(&mut self, command: Command) -> Result<Value> {
+        self.check_fm_restart()?;
         if self.manager.finished.is_some() {
             return Err("deployment already shut down".into());
         }
@@ -249,6 +292,10 @@ impl Cluster {
     }
 
     pub async fn drive(&mut self) {
+        if self.fm_restart.is_some() {
+            self.advance_fm_restart().await;
+            return;
+        }
         self.observe_node_owners();
         if let Some(remote) = &mut self.remote {
             // A failed exchange is retained as control uncertainty in every status.
@@ -277,6 +324,7 @@ impl Cluster {
     }
 
     pub async fn update_service(&mut self, index: usize, service: Service) -> Result<()> {
+        self.check_fm_restart()?;
         if let Some(remote) = &mut self.remote {
             remote
                 .request(management::Operation::UpdateService { index, service })
@@ -382,6 +430,9 @@ impl Cluster {
             manager,
             processes: Vec::with_capacity(node_count),
             remote: None,
+            fm_executable: None,
+            fm_restart: None,
+            fm_restart_sequence: 0,
             fenced_nodes: Vec::new(),
             driver_commands: Vec::new(),
         })
@@ -400,8 +451,13 @@ impl Cluster {
             return Err("one cluster start per owner".into());
         }
         self.prepare()?;
+        if executable.is_none() {
+            self.manager
+                .use_sqlite_store(&self.config.root.join("deployment/fm-store"))?;
+        }
         if let Some(executable) = executable {
             let executable = executable.canonicalize().map_err(err)?;
+            self.fm_executable = Some(executable.clone());
             let launches: Vec<_> = self
                 .manager
                 .ledger
@@ -424,6 +480,7 @@ impl Cluster {
                     schema_version: 1,
                     launches,
                     recovery_mode: self.manager.ledger.recovery_mode,
+                    resume: None,
                 },
             )?;
             self.remote = Some(management::Client::new(self.manager.status_typed()));
@@ -607,9 +664,11 @@ impl Cluster {
     /// Ask the original Primary RA to open its bound remote Idle. This is not
     /// an FM operation, build completion, or permission to serve.
     pub async fn create_idle_replica(&mut self) -> Result<Value> {
+        self.check_fm_restart()?;
         if self.remote.is_some() {
             return Err("direct peer test controls are not FM management operations".into());
         }
+        self.manager.check_update_admission()?;
         if !self.manager.ledger.idles.is_empty() {
             return Err("FM owns this Idle; use add_idle_replica".into());
         }
@@ -648,15 +707,17 @@ impl Cluster {
             &child.launch,
             NodeControl::CreateIdle {},
         )?;
-        self.manager.peer_idle_requested = true;
+        self.manager.ledger.peer_idle_requested = true;
         Ok(json!({"state":"pending","kind":"peer_idle_open","built":false,"serving":false}))
     }
     /// Ask the original Primary runtime to build its already opened peer Idle.
     /// Completion proves copy/application ACK, not active configuration or FM AddReplica.
     pub async fn build_idle_replica(&mut self) -> Result<Value> {
+        self.check_fm_restart()?;
         if self.remote.is_some() {
             return Err("direct runtime test controls are not FM management operations".into());
         }
+        self.manager.check_update_admission()?;
         if !self.manager.ledger.idles.is_empty() {
             return Err("FM owns this Idle's build choreography".into());
         }
@@ -697,9 +758,11 @@ impl Cluster {
     /// Remove the original Idle from the Primary's replicator, not its remote
     /// application. Pending calls retry cancellation/cleanup; success is terminal.
     pub async fn remove_idle_replica(&mut self) -> Result<Value> {
+        self.check_fm_restart()?;
         if self.remote.is_some() {
             return Err("direct runtime test controls are not FM management operations".into());
         }
+        self.manager.check_update_admission()?;
         if self.manager.ledger.idle_removal.is_some() {
             return Err("FM owns this removal; use remove_idle_replica_via_fm".into());
         }
@@ -743,8 +806,18 @@ impl Cluster {
         Ok(json!({"state":"pending","kind":"peer_idle_removal","built":false,"serving":false}))
     }
     pub async fn shutdown(&mut self) -> Value {
+        while self
+            .fm_restart
+            .as_ref()
+            .is_some_and(|restart| restart.pending())
+        {
+            self.advance_fm_restart().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         if let Some(receipt) = &self.manager.finished {
-            return receipt.clone();
+            if receipt["event"] == "shutdown" {
+                return receipt.clone();
+            }
         }
         let mut receipts = vec![];
         let mut verified = vec![];
@@ -777,6 +850,14 @@ impl Cluster {
                     complete = false;
                     receipts.push(json!({"fm_error":error}));
                 }
+            }
+        }
+        if self.remote.is_none() {
+            // Only the embedded manager owns this ledger. Its dormant supervisor
+            // counterpart must not overwrite the separate FM's final host owners.
+            if let Err(error) = self.manager.close().await {
+                complete = false;
+                receipts.push(json!({"fm_store_or_channel_close_error":error}));
             }
         }
         // FM is no longer issuing lifecycle intent. Stop all original Nodes
@@ -979,6 +1060,7 @@ pub async fn internal_node(config: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     include!("tests.rs");
+    mod fm_restart;
     mod quorum;
     mod restart;
 
@@ -1141,7 +1223,7 @@ mod tests {
                         assert_eq!(ledger.status(), settled);
                     }
                 }
-                let body = ledger.placements[0].body().unwrap();
+                let body = ledger.placements[0].observed_body().unwrap();
                 let report = ReplicaUp {
                     replicas: ObjectArray(vec![FailoverUnitInfo {
                         unit: body.unit,

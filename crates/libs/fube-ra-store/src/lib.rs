@@ -3,6 +3,7 @@
 //! Accepted operations outlive their callers. Dropping a wait is not rollback.
 //! Keep the [`Operation`] to observe its result, or drain with [`Store::close`].
 //! This crate does not implement RA entities, recovery or lease scheduling.
+//! [`transaction`] provides a separate transactional interface and local providers.
 //!
 //! ```
 //! use fube_ra_store::{Backend, KeyValueStore, MemoryBackend, Record, RecordId, Request, Settings, Store};
@@ -31,6 +32,7 @@ mod backend;
 mod memory;
 mod sqlite;
 mod supervisor;
+pub mod transaction;
 
 pub use api::*;
 pub use backend::{Backend, BackendContext};

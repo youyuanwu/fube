@@ -4,7 +4,7 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(
     version,
-    about = "Run a fresh same-host native-protocol Failover Manager"
+    about = "Run a deployment-bound same-host native-protocol Failover Manager"
 )]
 struct Arguments {
     /// Private static deployment manifest produced by the cluster supervisor.

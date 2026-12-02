@@ -1,5 +1,7 @@
 use fube_ra::protocol::{NativeReplicaRole, NativeReplicaState};
 use super::*;
+#[path = "fm_store_tests.rs"]
+mod fm_store_tests;
 use crate::fm::{Desired, IdleDeleteTarget, Observed};
 use fubst::serde::ObjectArray;
 
@@ -122,7 +124,7 @@ fn replicated_lfum_reconciles_every_original_node_and_rejects_partial_or_stale_m
             generation: generation.clone(),
             node: ledger.placements[index].node_description.clone().unwrap(),
             units: ObjectArray(vec![FailoverUnitInfo {
-                service: ledger.placements[index].body().unwrap().service,
+                service: ledger.placements[index].observed_body().unwrap().service,
                 unit: configuration.unit.clone(),
                 report_from_primary: index == 0,
                 replicas: ObjectArray(configuration.replicas.0.iter().cloned().map(|description| ReplicaInfo {
@@ -224,7 +226,7 @@ fn building_lfum_validates_original_idle_states_without_finishing_build_or_confi
         }).unwrap();
     }
     assert!(ledger.request_configuration(Instant::now()).is_err());
-    let primary = ledger.placements[0].ready_replica.clone().unwrap();
+    let primary = ledger.placements[0].observed_replica.clone().unwrap();
     let mut replicas = vec![primary];
     replicas.extend(builds.iter().map(|build| build.replica.clone()));
     for index in 0..3 {
@@ -546,7 +548,7 @@ fn repair_lfum_inventory(cancelled: bool) {
         if r.current_role == NativeReplicaRole::Primary { r.service_endpoint = "127.0.0.1:12349".into(); }
     }
     ledger.configuration_reply(primary, previous.clone()).unwrap();
-    let old = ledger.placements[destination].body().unwrap();
+    let old = ledger.placements[destination].observed_body().unwrap();
     ledger.reply(destination, AddInstanceReply { unit: old.unit, replica: dropped_replica(&old.replica), error: 0 }, true).unwrap();
     ledger.begin_primary_repair(Instant::now()).unwrap();
     assert!(ledger.begin_generation().is_err());
@@ -766,13 +768,13 @@ fn lfum_reconciliation_requires_both_exact_inventories_and_retains_duplicate_rec
             proposed: generation.clone(), current: generation.clone(), error: 0,
         }).unwrap();
     }
-    let original = ledger.placements[0].body().unwrap();
+    let original = ledger.placements[0].observed_body().unwrap();
     let upload = LfumUpload {
         generation: generation.clone(),
         node: ledger.placements[0].node_description.clone().unwrap(),
         units: ObjectArray(vec![FailoverUnitInfo {
             service: original.service, unit: original.unit,
-            replicas: ObjectArray(vec![ReplicaInfo { description: ledger.placements[0].ready_replica.clone().unwrap(), intermediate_role: NativeReplicaRole::None }]),
+            replicas: ObjectArray(vec![ReplicaInfo { description: ledger.placements[0].observed_replica.clone().unwrap(), intermediate_role: NativeReplicaRole::None }]),
             ..FailoverUnitInfo::default()
         }]),
         any_replica_found: true,
@@ -864,6 +866,20 @@ fn profile(launch: &Launch) -> ActualProfile {
         runtime_root: launch.directory.join("hosting/actual-activation"),
     }
 }
+fn admitted_node_record(placement: &fm::Placement) -> crate::model::NodeInfo {
+    crate::model::NodeInfo {
+        instance: placement.launch.node.clone(),
+        description: placement.node_description.clone().expect("admitted Node description"),
+        is_up: true,
+        replica_uploaded: true,
+        activated: placement.activated,
+        activation_sequence: placement.activation_sequence,
+        activation_intent: None,
+        state_removed: false,
+        last_updated: std::time::SystemTime::now(),
+    }
+}
+
 fn ledger() -> Ledger {
     let mut ledger = Ledger::new(launches());
     for placement in &mut ledger.placements {
@@ -973,7 +989,7 @@ async fn typed_fm_intake_keeps_cached_lifecycle_data_child_authority_and_profile
     let pending = manager.execute(command("typed-create", "create", Some(1))).await.unwrap();
     assert_eq!(pending["state"], "pending");
     let command_input = nodes[0].receive(Instant::now() + Duration::from_secs(3)).await.unwrap().unwrap();
-    assert_eq!(decode_add_instance(&command_input.message).unwrap().0, manager.ledger.placements[0].body().unwrap());
+    assert_eq!(decode_add_instance(&command_input.message).unwrap().0, manager.ledger.placements[0].observed_body().unwrap());
     assert!(nodes[1].receive(Instant::now() + Duration::from_millis(5)).await.unwrap().is_none());
     let reply = ready_reply(&manager.ledger.placements[0]);
     let link = manager.children[0].link.clone().unwrap();
@@ -1072,7 +1088,7 @@ async fn typed_fm_client_advances_only_the_original_generation_after_a_successfu
 async fn typed_fm_client_local_encoding_failure_does_not_install_pending_service_work_or_lose_the_link() {
     let (mut manager, nodes) = typed_fm_manager().await;
     let before = manager.ledger.status();
-    let mut service = manager.ledger.placements[0].body().unwrap().service;
+    let mut service = manager.ledger.placements[0].observed_body().unwrap().service;
     service.constraints = "x".repeat(64 * 1024);
     assert!(manager.update_service(0, service).await.unwrap_err().contains("ResourceLimit"));
     assert_eq!(manager.ledger.status(), before);
@@ -1249,7 +1265,7 @@ fn spare_replacement_requires_explicit_unused_placement_and_fences_each_further_
             let spare = target as usize;
             let lost = spare - 1;
             assert!(ledger.begin_spare_replacement(spare, None, Instant::now()).is_err());
-            let old = ledger.placements[lost].body().unwrap();
+            let old = ledger.placements[lost].observed_body().unwrap();
             ledger.report(lost, &stateful_loss_report(&ledger.placements[lost])).unwrap();
             assert!(ledger.begin_spare_replacement(spare, None, Instant::now()).is_err());
             ledger.reply(lost, AddInstanceReply {
@@ -1310,7 +1326,7 @@ fn spare_restoration_after_failover_requires_the_exact_processed_removed_primary
     for (target, minimum) in [(3, 2), (4, 2), (4, 3), (5, 3)] {
         for lose_at in 0..4 {
             let mut ledger = configured_ledger_in_pool(target, minimum, target + 1);
-            let old = ledger.placements[0].body().unwrap();
+            let old = ledger.placements[0].observed_body().unwrap();
             ledger.report(0, &stateful_loss_report(&ledger.placements[0])).unwrap();
             let failover = ledger.start_primary_failover(Instant::now()).unwrap().unwrap();
             assert!(ledger.begin_spare_replacement(target as usize, None, Instant::now()).is_err());
@@ -1393,7 +1409,7 @@ fn sequential_spare_cycles_use_latest_membership_and_fence_history_and_further_l
             let mut history: Option<(usize, ReplicaUp, AddInstanceReply, AddReplicaReply, ConfigurationReply)> = None;
             for (cycle, lost) in [if first_primary { 0 } else { target as usize - 1 }, second_lost].into_iter().enumerate() {
                 let destination = target as usize + cycle;
-                let old = ledger.placements[lost].body().unwrap();
+                let old = ledger.placements[lost].observed_body().unwrap();
                 let report = stateful_loss_report(&ledger.placements[lost]);
                 let cleanup = AddInstanceReply {
                     unit: old.unit.clone(), replica: dropped_replica(&old.replica), error: 0,
@@ -1496,7 +1512,7 @@ fn configured_failover_removes_down_members_only_above_minimum() {
         }
         let intent = ledger.start_primary_failover(Instant::now()).unwrap().unwrap();
         assert_eq!(intent.configuration.unit.previous, previous.unit.current);
-        assert_eq!(intent.configuration.service, ledger.placements[0].body().unwrap().service);
+        assert_eq!(intent.configuration.service, ledger.placements[0].observed_body().unwrap().service);
         assert_eq!(intent.configuration.replicas.0.iter().filter(|r| r.current_role.is_active()).count(),
             (target as usize - 1 - secondary_losses).max(minimum as usize));
         for (replica, old) in intent.configuration.replicas.0.iter().zip(&previous.replicas.0) {
@@ -1514,7 +1530,7 @@ fn configured_failover_removes_down_members_only_above_minimum() {
 #[test]
 fn configured_failover_redirects_only_exact_native_progress_and_replays_legacy_reply() {
     let mut ledger = configured_ledger(5, 3);
-    let service = ledger.placements[0].body().unwrap().service;
+    let service = ledger.placements[0].observed_body().unwrap().service;
     let lost_secondary = stateful_loss_report(&ledger.placements[4]);
     ledger.report(4, &lost_secondary).unwrap();
     let loss = stateful_loss_report(&ledger.placements[0]);
@@ -1568,7 +1584,7 @@ fn primary_loss_supersedes_only_unreplaced_secondary_removal_and_preserves_pc_cc
     for (target, minimum) in [(3,2),(4,2),(5,3),(64,32)] {
         for blocked in 0..6 {
             let mut ledger = configured_ledger(target,minimum);
-            let original = ledger.placements[1].body().unwrap();
+            let original = ledger.placements[1].observed_body().unwrap();
             ledger.report(1,&stateful_loss_report(&ledger.placements[1])).unwrap();
             ledger.reply(1,AddInstanceReply {
                 unit:original.unit,replica:dropped_replica(&original.replica),error:0,
@@ -1646,8 +1662,8 @@ fn removal_supersession_lfum_preserves_known_views_and_cannot_supply_quorum_or_c
             placement.node_description = Some(NodeDescription { name: format!("node{index}"), ..NodeDescription::default() });
         }
         let original = ledger.configuration.as_ref().unwrap().reply.as_ref().unwrap().clone();
-        let service = ledger.placements[0].body().unwrap().service;
-        let secondary = ledger.placements[1].body().unwrap();
+        let service = ledger.placements[0].observed_body().unwrap().service;
+        let secondary = ledger.placements[1].observed_body().unwrap();
         ledger.report(1, &stateful_loss_report(&ledger.placements[1])).unwrap();
         ledger.reply(1, AddInstanceReply { unit: secondary.unit, replica: dropped_replica(&secondary.replica), error: 0 }, true).unwrap();
         let removal = ledger.begin_secondary_repair(1, Instant::now()).unwrap().unwrap();
@@ -1752,7 +1768,7 @@ fn removal_supersession_lfum_preserves_known_views_and_cannot_supply_quorum_or_c
             }
             ledger.configuration_reply(2, ConfigurationReply { unit: completed.unit, replicas: completed.replicas, error: 0 }).unwrap();
             assert_eq!(ledger.configuration_status()["ready"], true);
-            let predecessor = ledger.placements[0].body().unwrap();
+            let predecessor = ledger.placements[0].observed_body().unwrap();
             ledger.reply(0, DeleteReplicaReply { unit: predecessor.unit,
                 replica: dropped_replica(&predecessor.replica), error: 0 }, true).unwrap();
             assert!(ledger.begin_secondary_repair(0, Instant::now()).unwrap().is_some(),
@@ -1786,7 +1802,7 @@ fn sequential_restoration_keeps_partial_membership_exact_and_fences_additional_l
     for (target,minimum) in [(4,2),(5,3),(64,32)] {
         for lose_at in 0..7 {
             let mut ledger=configured_ledger(target,minimum);
-            let secondary=ledger.placements[1].body().unwrap();
+            let secondary=ledger.placements[1].observed_body().unwrap();
             ledger.report(1,&stateful_loss_report(&ledger.placements[1])).unwrap();
             ledger.reply(1,AddInstanceReply { unit:secondary.unit,replica:dropped_replica(&secondary.replica),error:0 },true).unwrap();
             ledger.begin_secondary_repair(1,Instant::now()).unwrap();
@@ -1803,9 +1819,9 @@ fn sequential_restoration_keeps_partial_membership_exact_and_fences_additional_l
             }
             ledger.configuration_reply(2,completed).unwrap();
             assert!(ledger.begin_secondary_repair(0,Instant::now()).is_err());
-            let primary=ledger.placements[0].body().unwrap();
+            let primary=ledger.placements[0].observed_body().unwrap();
             ledger.reply(0,AddInstanceReply {unit:primary.unit,replica:dropped_replica(&primary.replica),error:0},true).unwrap();
-            let service=ledger.placements[2].body().unwrap().service;
+            let service=ledger.placements[2].observed_body().unwrap().service;
             if lose_at==0 {
                 ledger.report(3,&stateful_loss_report(&ledger.placements[3])).unwrap();
                 assert!(ledger.begin_secondary_repair(0,Instant::now()).is_err());
@@ -1889,7 +1905,7 @@ fn minimum_restoration_builds_removed_placement_before_combined_removal_admissio
     for (target, minimum) in [(4,3),(6,5),(64,63)] {
         for lose_at in 0..7 {
             let mut ledger=configured_ledger(target,minimum);
-            let secondary=ledger.placements[1].body().unwrap();
+            let secondary=ledger.placements[1].observed_body().unwrap();
             ledger.report(1,&stateful_loss_report(&ledger.placements[1])).unwrap();
             ledger.reply(1,AddInstanceReply {unit:secondary.unit,replica:dropped_replica(&secondary.replica),error:0},true).unwrap();
             ledger.begin_secondary_repair(1,Instant::now()).unwrap();
@@ -1905,7 +1921,7 @@ fn minimum_restoration_builds_removed_placement_before_combined_removal_admissio
             }
             let base=completed.clone();
             ledger.configuration_reply(2,completed).unwrap();
-            let primary=ledger.placements[0].body().unwrap();
+            let primary=ledger.placements[0].observed_body().unwrap();
             ledger.reply(0,AddInstanceReply {unit:primary.unit,replica:dropped_replica(&primary.replica),error:0},true).unwrap();
             assert!(ledger.begin_secondary_repair(0,Instant::now()).unwrap_err().contains("minimum"));
             if lose_at==0 {
@@ -1998,7 +2014,7 @@ fn secondary_repair_requires_exact_loss_minimum_and_completed_removal_before_hos
     for (target,minimum) in [(2,1),(4,2),(4,3),(4,4),(5,3),(64,32)] {
         let mut ledger = configured_ledger(target,minimum);
         assert!(ledger.begin_secondary_repair(1,Instant::now()).is_err());
-        let original = ledger.placements[1].body().unwrap();
+        let original = ledger.placements[1].observed_body().unwrap();
         let report = stateful_loss_report(&ledger.placements[1]);
         ledger.report(1,&report).unwrap();
         assert!(ledger.begin_secondary_repair(1,Instant::now()).is_err());
@@ -2059,7 +2075,7 @@ fn primary_repair_requires_fresh_host_owned_build_and_exact_final_membership() {
     for sizes in [None, Some((2, 1)), Some((4, 2)), Some((4, 4)), Some((5, 3)), Some((64, 32))] {
     for lose_survivor in [false, true] {
         let mut ledger = sizes.map_or_else(configured_three_ledger, |(target, minimum)| configured_ledger(target, minimum));
-        let service = ledger.placements[0].body().unwrap().service;
+        let service = ledger.placements[0].observed_body().unwrap().service;
         assert!(ledger.begin_primary_repair(Instant::now()).is_err());
         let loss = stateful_loss_report(&ledger.placements[0]);
         ledger.report(0, &loss).unwrap();
@@ -2077,7 +2093,7 @@ fn primary_repair_requires_fresh_host_owned_build_and_exact_final_membership() {
         }
         ledger.configuration_reply(1, reply).unwrap();
         assert!(ledger.begin_primary_repair(Instant::now()).is_err());
-        let original = ledger.placements[0].body().unwrap();
+        let original = ledger.placements[0].observed_body().unwrap();
         ledger.reply(0, AddInstanceReply {
             unit: original.unit, replica: dropped_replica(&original.replica), error: 0,
         }, true).unwrap();
@@ -2092,7 +2108,7 @@ fn primary_repair_requires_fresh_host_owned_build_and_exact_final_membership() {
         let build = repair.build.body.clone();
         assert!(ledger.placements.iter().all(|p| build.replica.id > p.replica));
         assert!(build.replica.instance > ledger.placements[0].incarnation);
-        assert_eq!(build.unit, ledger.placements[1].body().unwrap().unit);
+        assert_eq!(build.unit, ledger.placements[1].observed_body().unwrap().unit);
         let mut fresh = repair.old_profile.clone();
         fresh.app_pid += 100;
         fresh.runtime_root = fresh.runtime_root.parent().unwrap().join("fresh-host");
@@ -2141,7 +2157,7 @@ fn primary_repair_requires_fresh_host_owned_build_and_exact_final_membership() {
         assert_eq!(ledger.repair_status()["ready"], !lose_survivor);
         assert_eq!(ledger.configuration_status()["ready"], !lose_survivor);
         if !lose_survivor {
-            let current = ledger.placements[1].body().unwrap();
+            let current = ledger.placements[1].observed_body().unwrap();
             let next_loss = stateful_loss_report(&ledger.placements[1]);
             ledger.report(1, &next_loss).unwrap();
             let second = ledger.start_primary_failover(Instant::now()).unwrap().unwrap();
@@ -3697,7 +3713,7 @@ async fn peer_explicit_delete_finishes_host_loss_and_force_obliteration_without_
             cluster.ledger.reply(1, first, true)?;
             tokio::time::timeout(Duration::from_secs(8), async {
                 loop {
-                    cluster.read_retirement(1)?;
+                    cluster.read_retirement(1).await?;
                     if cluster.ledger.idle_deletion_status()["complete"] == true { break; }
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
@@ -3805,7 +3821,7 @@ async fn peer_idle_app_host_loss_rejects_stale_ack_and_replays_metadata_without_
                 return Err(format!("original host-loss evidence deadline: {}", cluster.status()));
             }
         }
-        cluster.read_retirement(1)?;
+        cluster.read_retirement(1).await?;
         let loss: HostLossReceipt = read_json(&evidence)?;
         assert!(cluster.ledger.idle_deletion.is_none());
         assert_eq!(cluster.ledger.placements[1].observed, Observed::Lost);
@@ -4345,7 +4361,7 @@ async fn fm_can_remove_ready_idle_without_waiting_for_open_telemetry() {
     config.profile = ServiceProfile::StatefulPeerIdle;
     let mut cluster = Cluster::new(config).unwrap();
     cluster.ledger = peer_idle_ledger();
-    cluster.peer_idle_requested = true;
+    cluster.ledger.peer_idle_requested = true;
     for (index, placement) in cluster.ledger.placements.iter_mut().enumerate() {
         placement.launch.directory = fixture.root.join(format!("node{index}"));
     }
@@ -5042,7 +5058,7 @@ async fn immutable_configured_service_builds_initial_membership_without_resize()
             panic!("configured startup: {error}; cleanup={cleanup}");
         }
         let result = peer_idle_catch(async {
-            let creation = cluster.ledger.placements[0].body()?;
+            let creation = cluster.ledger.placements[0].observed_body()?;
             let service = creation.service.clone();
             assert_eq!((service.target, service.minimum), (target, minimum));
             cluster.execute(command("primary", "create", Some(1))).await?;
@@ -5090,8 +5106,8 @@ async fn immutable_configured_service_builds_initial_membership_without_resize()
             assert!(cluster.retire_secondary_replica().await.is_err());
             assert!(cluster.repair_primary_replica().await.is_err());
             for placement in &cluster.ledger.placements {
-                assert_eq!(placement.body()?.service, service);
-                let mut resize = placement.body()?;
+                assert_eq!(placement.observed_body()?.service, service);
+                let mut resize = placement.observed_body()?;
                 resize.service.minimum = if minimum == 1 { 2 } else { 1 };
                 assert!(placement.launch.profile.control_profile().check_service_sizes(&resize.unit, &resize.service).is_err());
             }
@@ -5188,7 +5204,7 @@ async fn configured_primary_failover_preserves_sizes_data_and_quorum_with_unavai
         let result = peer_idle_catch(async {
             cluster.execute(command("primary", "create", Some(1))).await?;
             until(&mut cluster, |c| c.ledger.result("primary")["state"] == "complete").await;
-            let service = cluster.ledger.placements[0].body()?.service;
+            let service = cluster.ledger.placements[0].observed_body()?.service;
             let old_endpoint = cluster.ledger.placements[0].endpoint.clone().ok_or("missing endpoint")?;
             until(&mut cluster, |_| data_contact(&old_endpoint, b"read\n").starts_with("OK ")).await;
             assert!(data_contact(&old_endpoint, b"write\n").contains("committed=1"));
@@ -5247,7 +5263,7 @@ async fn configured_primary_failover_preserves_sizes_data_and_quorum_with_unavai
                 assert_eq!(owners[i], (status["nodes"][i]["node_pid"].clone(), status["nodes"][i]["app_pid"].clone(), status["nodes"][i]["runtime_root"].clone()));
                 assert_eq!(status["nodes"][i]["retained_work"]["peer_command_error"], Value::Null);
                 assert_eq!(status["nodes"][i]["retained_work"]["peer_error"], Value::Null);
-                assert_eq!(cluster.ledger.placements[i].body()?.service, service);
+                assert_eq!(cluster.ledger.placements[i].observed_body()?.service, service);
             }
             if secondary_losses > 0 {
                 assert!(cluster.repair_primary_replica().await.is_err());
@@ -5477,7 +5493,8 @@ async fn configured_candidate_redirection_routes_new_epoch_and_rejects_deprecate
         selected.last_lsn = 1;
         let legacy = cluster.ledger.change_configuration(1, change.clone(), Instant::now())?.ok_or("redirection rejected")?;
         cluster.children[1].link.as_ref().unwrap().send(change_configuration_reply_message(&legacy, &cluster.children[1].generation()).map_err(err)?).await?;
-        cluster.send_configuration(&cluster.ledger.swap.as_ref().unwrap().body).await?;
+        let body = cluster.ledger.swap.as_ref().unwrap().body.clone();
+        cluster.send_configuration(&body).await?;
         until(&mut cluster, |c| c.ledger.configuration_status()["ready"] == true
             && c.status()["nodes"][1]["retained_work"]["deprecated_change_configuration_reply"]["state"] == "rejected").await;
         assert_eq!(cluster.ledger.primary_index(), 2);
@@ -5555,10 +5572,10 @@ async fn secondary_removal_primary_loss(lfum: bool) {
             assert!(data_contact(&endpoint,b"write\n").contains("committed=1 value=acknowledged"));
             until(&mut cluster,|c| (1..target as usize).all(|i|
                 c.status()["nodes"][i]["retained_work"]["app_observation"]["idle_data"]["provider"]["last"]==1)).await;
-            let service=cluster.ledger.placements[0].body()?.service;
+            let service=cluster.ledger.placements[0].observed_body()?.service;
             let node_pids=cluster.status()["nodes"].as_array().unwrap().iter().map(|n| n["node_pid"].clone()).collect::<Vec<_>>();
             let profiles=cluster.ledger.placements.iter().map(|p| p.profile.clone().unwrap()).collect::<Vec<_>>();
-            let old_secondary=cluster.ledger.placements[1].body()?;
+            let old_secondary=cluster.ledger.placements[1].observed_body()?;
             let secondary_reference=replica_ref(&cluster.ledger,1);
             let primary_reference=replica_ref(&cluster.ledger,0);
             assert!(std::process::Command::new("kill").args(["-KILL",&profiles[1].app_pid.to_string()]).status().map_err(err)?.success());
@@ -5642,7 +5659,7 @@ async fn secondary_removal_primary_loss(lfum: bool) {
             assert!(!cluster.children[1].launch.host_replacement_path(old_secondary.replica.id,old_secondary.replica.instance).exists());
             for (i,p) in profiles.iter().enumerate() {
                 assert_eq!(cluster.ledger.placements[i].profile.as_ref(),Some(p));
-                assert_eq!(cluster.ledger.placements[i].body()?.service,service);
+                assert_eq!(cluster.ledger.placements[i].observed_body()?.service,service);
                 assert_eq!(&cluster.status()["nodes"][i]["node_pid"],&node_pids[i]);
                 if i>=2 { assert_eq!(cluster.status()["nodes"][i]["retained_work"]["app_observation"]["opens"],1); }
             }
@@ -5909,10 +5926,10 @@ async fn sequential_repair_after_removal_supersession_restores_target_and_later_
         assert!(data_contact(&endpoint,b"write\n").contains("committed=1"));
         until(&mut cluster,|c| (1..target as usize).all(|i|
             c.status()["nodes"][i]["retained_work"]["app_observation"]["idle_data"]["provider"]["last"]==1)).await;
-        let service=cluster.ledger.placements[0].body()?.service;
+        let service=cluster.ledger.placements[0].observed_body()?.service;
         let profiles=cluster.ledger.placements.iter().map(|p| p.profile.clone().unwrap()).collect::<Vec<_>>();
         let node_pids=cluster.status()["nodes"].as_array().unwrap().iter().map(|n| n["node_pid"].clone()).collect::<Vec<_>>();
-        let secondary=cluster.ledger.placements[1].body()?;
+        let secondary=cluster.ledger.placements[1].observed_body()?;
         let references=[replica_ref(&cluster.ledger,0),replica_ref(&cluster.ledger,1)];
         let secondary_report=stateful_loss_report(&cluster.ledger.placements[1]);
         assert!(std::process::Command::new("kill").args(["-KILL",&profiles[1].app_pid.to_string()]).status().map_err(err)?.success());
@@ -5952,7 +5969,7 @@ async fn sequential_repair_after_removal_supersession_restores_target_and_later_
             [0,1]
         };
         for (step,destination) in destinations.into_iter().enumerate() {
-            let old=cluster.ledger.placements[destination].body()?;
+            let old=cluster.ledger.placements[destination].observed_body()?;
             let rebuild=format!("restore-{step}");
             cluster.rebuild_replica(&rebuild,&partition,references[destination].clone(),destination as u8+1).await?;
             let other=1-destination;
@@ -6039,7 +6056,7 @@ async fn sequential_repair_after_removal_supersession_restores_target_and_later_
         assert!(data_contact(&endpoint,b"write-final\n").contains("committed=3"));
         for (i,pid) in node_pids.iter().enumerate() {
             assert_eq!(&cluster.status()["nodes"][i]["node_pid"],pid);
-            assert_eq!(cluster.ledger.placements[i].body()?.service,service);
+            assert_eq!(cluster.ledger.placements[i].observed_body()?.service,service);
             assert_eq!(cluster.status()["nodes"][i]["retained_work"]["app_observation"]["opens"],1);
         }
         assert!(cluster.ledger.placements.iter().all(|p| p.link_alive && !p.loss_reported));
@@ -6099,12 +6116,12 @@ async fn secondary_loss_repair(target: i32, minimum: i32) {
             assert!(data_contact(&endpoint, b"write\n").contains("committed=1"));
             until(&mut cluster, |c| (1..target as usize).all(|i|
                 c.status()["nodes"][i]["retained_work"]["app_observation"]["idle_data"]["provider"]["last"] == 1)).await;
-            let service = cluster.ledger.placements[0].body()?.service;
+            let service = cluster.ledger.placements[0].observed_body()?.service;
             let primary = cluster.ledger.placements[0].profile.clone().unwrap();
             let node_pids = cluster.status()["nodes"].as_array().unwrap().iter().map(|n| n["node_pid"].clone()).collect::<Vec<_>>();
             let mut predecessors = Vec::new();
             for cycle in 0..2 {
-                let old = cluster.ledger.placements[1].body()?;
+                let old = cluster.ledger.placements[1].observed_body()?;
                 let predecessor = replica_ref(&cluster.ledger, 1);
                 let operation = format!("rebuild-secondary-{cycle}");
                 let configuration = cluster.ledger.configuration_status();
@@ -6173,7 +6190,7 @@ async fn secondary_loss_repair(target: i32, minimum: i32) {
                 for _ in 0..20 { cluster.drive().await; }
                 assert!(cluster.ledger.placements.iter().all(|p| p.link_alive && !p.loss_reported));
                 for (i,pid) in node_pids.iter().enumerate() {
-                    assert_eq!(cluster.ledger.placements[i].body()?.service, service);
+                    assert_eq!(cluster.ledger.placements[i].observed_body()?.service, service);
                     assert_eq!(&cluster.status()["nodes"][i]["node_pid"], pid);
                     assert_eq!(cluster.status()["nodes"][i]["retained_work"]["app_observation"]["opens"], 1);
                 }
@@ -6232,7 +6249,7 @@ async fn secondary_repair_blocks_at_minimum_without_quorum_and_after_another_los
             assert!(data_contact(&endpoint, b"write\n").contains("committed=1"));
             until(&mut cluster, |c| (1..target as usize).all(|i|
                 c.status()["nodes"][i]["retained_work"]["app_observation"]["idle_data"]["provider"]["last"] == 1)).await;
-            let old = cluster.ledger.placements[1].body()?;
+            let old = cluster.ledger.placements[1].observed_body()?;
             let primary = cluster.ledger.placements[0].profile.clone().unwrap();
             for placement in &cluster.ledger.placements[1..=losses] {
                 let pid = placement.profile.as_ref().unwrap().app_pid;
@@ -6307,15 +6324,15 @@ async fn manual_configured_primary_repair_repeats_fresh_owner_cycles_without_res
             assert!(data_contact(&endpoint, b"write\n").contains("committed=1"));
             until(&mut cluster, |c| (1..target as usize).all(|i|
                 c.status()["nodes"][i]["retained_work"]["app_observation"]["idle_data"]["provider"]["last"] == 1)).await;
-            let service = cluster.ledger.placements[0].body()?.service;
+            let service = cluster.ledger.placements[0].observed_body()?.service;
             let node_pids = cluster.status()["nodes"].as_array().unwrap().iter()
                 .map(|n| n["node_pid"].clone()).collect::<Vec<_>>();
             let mut predecessors = Vec::new();
             let mut old_requests: Vec<(usize, DoReconfiguration)> = Vec::new();
-            let mut epoch = cluster.ledger.placements[0].body()?.unit.current;
+            let mut epoch = cluster.ledger.placements[0].observed_body()?.unit.current;
             for cycle in 0..3 {
                 let lost = cluster.ledger.primary_index();
-                let original = cluster.ledger.placements[lost].body()?;
+                let original = cluster.ledger.placements[lost].observed_body()?;
                 let predecessor = replica_ref(&cluster.ledger, lost);
                 let reconfigure = format!("failover-{cycle}");
                 let rebuild = format!("rebuild-{cycle}");
@@ -6441,7 +6458,7 @@ async fn manual_configured_primary_repair_repeats_fresh_owner_cycles_without_res
                 for i in 0..target as usize {
                     assert_eq!(status["nodes"][i]["node_pid"], node_pids[i]);
                     assert_eq!(status["nodes"][i]["retained_work"]["app_observation"]["opens"], 1);
-                    assert_eq!(cluster.ledger.placements[i].body()?.service, service);
+                    assert_eq!(cluster.ledger.placements[i].observed_body()?.service, service);
                     assert_eq!(status["nodes"][i]["retained_work"]["peer_error"], Value::Null);
                     assert_eq!(status["nodes"][i]["retained_work"]["peer_command_error"], Value::Null);
                 }
@@ -6512,7 +6529,7 @@ async fn three_replica_primary_repair_recopies_fresh_owner_and_restores_majority
         cluster.activate_idle_replica().await?;
         until(&mut cluster, |c| c.ledger.configuration_status()["ready"] == true).await;
         let old = cluster.ledger.placements[0].profile.clone().unwrap();
-        let original = cluster.ledger.placements[0].body()?;
+        let original = cluster.ledger.placements[0].observed_body()?;
         let old_report = stateful_loss_report(&cluster.ledger.placements[0]);
         let owners = cluster.status()["nodes"].as_array().unwrap().iter()
             .map(|n| (n["node_pid"].clone(), n["app_pid"].clone(), n["runtime_root"].clone())).collect::<Vec<_>>();
@@ -6641,10 +6658,10 @@ async fn repeated_primary_failover_and_repair_preserve_current_owners_and_data()
                 .map(|n| n["node_pid"].clone()).collect::<Vec<_>>();
             let mut predecessors = Vec::new();
             let mut old_requests = Vec::new();
-            let mut epoch = cluster.ledger.placements[0].body()?.unit.current;
+            let mut epoch = cluster.ledger.placements[0].observed_body()?.unit.current;
             for cycle in 0..3 {
                 let lost = cluster.ledger.primary_index();
-                let original = cluster.ledger.placements[lost].body()?;
+                let original = cluster.ledger.placements[lost].observed_body()?;
                 let loss = stateful_loss_report(&cluster.ledger.placements[lost]);
                 let profile = cluster.ledger.placements[lost].profile.clone().unwrap();
                 let survivors = cluster.ledger.placements.iter().enumerate()
@@ -6703,7 +6720,7 @@ async fn repeated_primary_failover_and_repair_preserve_current_owners_and_data()
                 until(&mut cluster, |c| c.ledger.repair_status()["ready"] == true
                     && c.status()["nodes"][lost]["retained_work"]["local_replica"]["replica"]["current_role"] == 3
                     && c.status()["nodes"][lost]["retained_work"]["app_observation"]["idle_data"]["provider"]["last"] == 3.min(cycle + 2)).await;
-                epoch = cluster.ledger.placements[primary].body()?.unit.current;
+                epoch = cluster.ledger.placements[primary].observed_body()?.unit.current;
                 let fresh = cluster.ledger.placements[lost].profile.as_ref().unwrap();
                 assert_ne!(fresh.app_pid, profile.app_pid);
                 assert_ne!(fresh.runtime_root, profile.runtime_root);
@@ -7243,7 +7260,7 @@ async fn manual_planned_handoff_drops_unresponsive_volatile_secondary_then_expli
             c.status()["nodes"][i]["retained_work"]["app_observation"]["idle_data"]["provider"]["last"] == 1)).await;
         let owners = cluster.status()["nodes"].as_array().unwrap().iter()
             .map(|n| (n["node_pid"].clone(), n["app_pid"].clone(), n["runtime_root"].clone())).collect::<Vec<_>>();
-        let predecessor = cluster.ledger.placements[2].body()?;
+        let predecessor = cluster.ledger.placements[2].observed_body()?;
         let reference = replica_ref(&cluster.ledger, 2);
         let pid = cluster.processes[2].as_ref().unwrap().pid();
         assert!(std::process::Command::new("kill").args(["-STOP", &pid.to_string()]).status().map_err(err)?.success());
@@ -7338,7 +7355,7 @@ async fn manual_post_handoff_app_crash_repairs_same_node_then_transfers_with_fre
                 until(&mut cluster, |c| (0..3).filter(|i| *i != candidate).all(|i|
                     c.status()["nodes"][i]["retained_work"]["app_observation"]["idle_data"]["provider"]["last"] == 2)).await;
                 let planned = cluster.ledger.swap.as_ref().unwrap().clone();
-                let predecessor = cluster.ledger.placements[lost].body()?;
+                let predecessor = cluster.ledger.placements[lost].observed_body()?;
                 let reference = replica_ref(&cluster.ledger, lost);
                 let configuration = cluster.ledger.configuration_status();
                 let profiles = cluster.ledger.placements.iter().map(|p| p.profile.clone().unwrap()).collect::<Vec<_>>();
@@ -7473,7 +7490,7 @@ async fn manual_planned_transfers_after_repair_use_current_membership_and_surviv
             let endpoint = cluster.ledger.placements[0].endpoint.clone().unwrap();
             until(&mut cluster, |_| data_contact(&endpoint, b"read\n").starts_with("OK ")).await;
             assert!(data_contact(&endpoint, b"write\n").contains("committed=1"));
-            let predecessor = cluster.ledger.placements[lost].ready_replica.clone().unwrap();
+            let predecessor = cluster.ledger.placements[lost].observed_replica.clone().unwrap();
             let reference = replica_ref(&cluster.ledger, lost);
             let pid = cluster.ledger.placements[lost].profile.as_ref().unwrap().app_pid;
             assert!(std::process::Command::new("kill").args(["-KILL", &pid.to_string()]).status().map_err(err)?.success());
@@ -7868,7 +7885,7 @@ fn command(op: &str, action: &str, node: Option<u8>) -> Command {
     }
 }
 fn ready_reply(placement: &fm::Placement) -> AddInstanceReply {
-    let body = placement.body().unwrap();
+    let body = placement.observed_body().unwrap();
     AddInstanceReply {
         unit: body.unit,
         replica: Replica {
@@ -7907,7 +7924,7 @@ fn retirement(placement: &fm::Placement) -> RetirementReceipt {
         app_pid: placement.profile.as_ref().unwrap().app_pid,
         runtime_root: placement.profile.as_ref().unwrap().runtime_root.clone(),
         disposal: fube_node::local::InstanceDisposal {
-            body: placement.body().unwrap(),
+            body: placement.observed_body().unwrap(),
             host: "original-host".into(),
             runtime: "original-runtime".into(),
             command: 8,
@@ -7925,7 +7942,7 @@ fn pre_open_receipt(placement: &fm::Placement) -> PreOpenCancellationReceipt {
         node_pid: 555, app_pid: placement.profile.as_ref().unwrap().app_pid,
         runtime_root: placement.profile.as_ref().unwrap().runtime_root.clone(),
         cancellation: fube_node::local::PreOpenCancellation {
-            body: pre_open_cancelled_body(&placement.body().unwrap()), creation: 1, command: 8, ra_operation: 19,
+            body: pre_open_cancelled_body(&placement.observed_body().unwrap()), creation: 1, command: 8, ra_operation: 19,
         },
     }
 }
@@ -7938,7 +7955,7 @@ fn failed_registration_receipt(placement: &fm::Placement, error: i64) -> FailedR
         runtime_root: placement.profile.as_ref().unwrap().runtime_root.clone(),
         deletion: fube_node::local::FailedRegistrationDeletion {
             failure: fube_node::local::PreOpenRegistrationFailure {
-                body: pre_open_cancelled_body(&placement.body().unwrap()), creation: 1, lookup: 2,
+                body: pre_open_cancelled_body(&placement.observed_body().unwrap()), creation: 1, lookup: 2,
                 command: 4, ra_operation: 3, error,
             },
             command: 8, ra_operation: 19,
@@ -7964,7 +7981,7 @@ fn failed_open_receipt(placement: &fm::Placement, error: i64) -> FailedOpenRecei
 }
 
 fn absence_receipt(placement: &fm::Placement) -> AbsenceReceipt {
-    let mut body = placement.body().unwrap();
+    let mut body = placement.observed_body().unwrap();
     body.unit.previous = Epoch::default();
     body.unit.target = 0;
     body.unit.minimum = 0;
@@ -8091,7 +8108,7 @@ fn retired_native_frames_do_not_mutate_successor_and_identity_overflow_does_not_
     let report = ReplicaUp {
         dropped: ObjectArray(vec![FailoverUnitInfo {
             unit: removed.unit,
-            service: ledger.placements[0].body().unwrap().service,
+            service: ledger.placements[0].observed_body().unwrap().service,
             replicas: ObjectArray(vec![ReplicaInfo {
                 description: removed.replica,
                 intermediate_role: NativeReplicaRole::None,
@@ -8467,10 +8484,10 @@ async fn real_generation_upload_uses_correlated_replies_and_resumes_new_generati
         cluster.execute(command("after-upload", "create", Some(1))).await?;
         until(&mut cluster, |c| c.ledger.placements[0].observed == Observed::Running).await;
         assert_eq!(cluster.ledger.placements[1].endpoint.as_ref(), Some(&sibling));
-        let mut service = cluster.ledger.placements[1].body()?.service;
+        let mut service = cluster.ledger.placements[1].observed_body()?.service;
         service.update_version += 1;
         cluster.update_service(1, service.clone()).await?;
-        until(&mut cluster, |c| c.ledger.placements[1].service_description.as_ref() == Some(&service)).await;
+        until(&mut cluster, |c| c.ledger.placements[1].observed_service.as_ref() == Some(&service)).await;
         cluster.execute(command("delete-after-upload", "delete", Some(1))).await?;
         until(&mut cluster, |c| c.ledger.placements[0].observed == Observed::Absent).await;
         Ok(())
@@ -8590,7 +8607,7 @@ async fn manual_repair_cancellation_keeps_removal_deletion_and_lfum_uploads_inde
             let (deleted_reply, _) = decode_delete_replica_reply(&deleted_reply).map_err(err)?;
             let deadline = Instant::now() + Duration::from_secs(3);
             loop {
-                cluster.read_retirement(0)?;
+                cluster.read_retirement(0).await?;
                 if cluster.ledger.repair_status()["disposed"] == true { break; }
                 assert!(Instant::now() < deadline, "cancelled Idle disposal receipt: {}", cluster.status());
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -9749,7 +9766,7 @@ async fn real_stateful_lfum_upload_preserves_original_primary_data_and_runtime_o
             let profile = child.metadata.as_ref().unwrap().profile.as_ref().unwrap();
             (profile.app_pid, profile.runtime_root.clone())
         }).collect::<Vec<_>>();
-        let original = cluster.ledger.placements[0].ready_replica.clone().unwrap();
+        let original = cluster.ledger.placements[0].observed_replica.clone().unwrap();
         cluster.begin_generation_handshake()?;
         until(&mut cluster, |c| !c.ledger.generation_pending()
             && c.status()["nodes"].as_array().unwrap().iter().all(|node|
@@ -9913,7 +9930,7 @@ async fn stateful_add_primary_lost_reply_retries_the_original_native_lifetime() 
 fn stateful_primary_retry_preserves_native_minimum_and_maximum_action_intervals() {
     let mut ledger = stateful_ledger();
     ledger.accept(command("create", "create", Some(1))).unwrap();
-    let initial = ledger.placements[0].body().unwrap();
+    let initial = ledger.placements[0].observed_body().unwrap();
     let now = Instant::now();
     assert!(ledger
         .primary_retry(0, now + Duration::from_secs(9))
@@ -9957,7 +9974,7 @@ fn stateful_delete_requires_both_original_inputs_before_explicit_fresh_recreatio
         ledger
             .reply(0, ready_reply(&ledger.placements[0]), false)
             .unwrap();
-        let original = ledger.placements[0].body().unwrap();
+        let original = ledger.placements[0].observed_body().unwrap();
         let Accepted::Delete(_, request) =
             ledger.accept(command("delete", "delete", Some(1))).unwrap()
         else {
@@ -10132,7 +10149,7 @@ async fn stateful_delete_lost_reply_retries_original_lifetime_after_independent_
         "{written}"
     );
     assert_eq!(request(&endpoint, b"read\n"), written);
-    let original = cluster.ledger.placements[0].body().unwrap();
+    let original = cluster.ledger.placements[0].observed_body().unwrap();
     cluster
         .execute(command("delete", "delete", Some(1)))
         .await
@@ -10232,7 +10249,7 @@ async fn stateful_delete_lost_reply_retries_original_lifetime_after_independent_
         cluster.ledger.placements[0].incarnation,
         original.replica.instance + 1
     );
-    let fresh = cluster.ledger.placements[0].body().unwrap();
+    let fresh = cluster.ledger.placements[0].observed_body().unwrap();
     let mut old_placement = cluster.ledger.placements[0].clone();
     old_placement.replica = original.replica.id;
     old_placement.incarnation = original.replica.instance;
@@ -10328,7 +10345,7 @@ fn replica_ref(ledger: &Ledger, index: usize) -> crate::ReplicaRef {
 }
 
 fn stateful_loss_report(placement: &fm::Placement) -> ReplicaUp {
-    let body = placement.body().unwrap();
+    let body = placement.observed_body().unwrap();
     ReplicaUp {
         dropped: ObjectArray(vec![FailoverUnitInfo {
             unit: body.unit,
@@ -10353,7 +10370,7 @@ fn stateful_loss_is_processed_not_echoed_and_native_deletion_never_supplies_disp
         ledger
             .reply(0, ready_reply(&ledger.placements[0]), false)
             .unwrap();
-        let original = ledger.placements[0].body().unwrap();
+        let original = ledger.placements[0].observed_body().unwrap();
         if deleting {
             ledger.accept(command("delete", "delete", Some(1))).unwrap();
         }
@@ -10545,6 +10562,8 @@ fn gone(pid: u32) -> bool {
 fn node_intent_supersedes_pending_work_without_accepting_stale_completion_or_creation() {
     use fm::Accepted;
     let mut ledger = ledger();
+    let node = admitted_node_record(&ledger.placements[0]);
+    ledger.catalog.nodes.insert(crate::model::node_key(&node.instance), node);
     let Accepted::NodeControl(_, false, first) = ledger
         .accept(command("deactivate", "deactivate", Some(1)))
         .unwrap()
@@ -10601,7 +10620,7 @@ fn node_intent_supersedes_pending_work_without_accepting_stale_completion_or_cre
 #[test]
 fn service_update_resends_same_description_and_ignores_old_or_duplicate_replies() {
     let mut ledger = ledger();
-    let mut service = ledger.placements[0].body().unwrap().service;
+    let mut service = ledger.placements[0].observed_body().unwrap().service;
     service.update_version = 2;
     ledger.placements[0].service_update = Some(service.clone());
     let now = Instant::now();
@@ -10627,7 +10646,7 @@ fn service_update_resends_same_description_and_ignores_old_or_duplicate_replies(
     assert!(ledger
         .service_update_retry(0, now + Duration::from_secs(60))
         .is_none());
-    assert_eq!(ledger.placements[0].service_description, Some(service));
+    assert_eq!(ledger.placements[0].observed_service, Some(service));
 }
 
 #[tokio::test]
@@ -10840,7 +10859,7 @@ async fn real_stale_native_generation_is_not_admitted_and_sibling_remains_usable
         .as_ref()
         .unwrap()
         .app_pid;
-    let body = cluster.ledger.placements[0].body().unwrap();
+    let body = cluster.ledger.placements[0].observed_body().unwrap();
     let mut stale = cluster.children[0].launch.generation.clone();
     stale.number.generation -= 1;
     cluster.children[0]
@@ -11075,6 +11094,7 @@ async fn separate_fm_drives_native_membership_lfum_failover_and_fresh_host_repai
         cluster.rebuild_replica("rebuild", &partition, reference, 1).await?;
         cluster.wait_operation("rebuild", Duration::from_secs(30)).await?;
         let repaired = cluster.status();
+        assert_eq!(repaired["fm_records"], json!({"failover_units":1,"nodes":3,"services":1}));
         assert_ne!(repaired["nodes"][0]["app_pid"], original["nodes"][0]["app_pid"]);
         for index in 0..3 {
             assert_eq!(repaired["nodes"][index]["node_pid"], original["nodes"][index]["node_pid"]);

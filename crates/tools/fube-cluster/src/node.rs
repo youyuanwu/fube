@@ -116,7 +116,6 @@ async fn run_owned(launch: &mut Launch) -> Result<()> {
         .await
         .map_err(err)?
         .map_err(err)?;
-    drop(listener); // Exactly one original session; no reconnect listener.
     let link = targets.accept(&launch.fm, stream, wire::deadline()).await?;
     let fabric = FabricVersionInstance::native_default();
     let up = NodeUp::fresh_stateless(launch.name(), "fube-cluster-local".into(), address, fabric)
@@ -240,6 +239,11 @@ async fn run_owned(launch: &mut Launch) -> Result<()> {
     let mut published_host_replacements: usize = 0;
     let mut upload = LfumUploadState::default();
     let mut fm_incoming = None;
+    let mut fm_reconnect = None;
+    let mut fm_reconnect_sequence = 0;
+    let mut fm_reconnect_ready = false;
+    let mut fm_prepare = None;
+    let mut fm_prepared = None;
     let mut pending_peer_update = None;
     if failure.is_none() {
         loop {
@@ -256,6 +260,17 @@ async fn run_owned(launch: &mut Launch) -> Result<()> {
                         Ok(Some(NodeControl::Stop {})) => break,
                         Ok(Some(command)) => {
                             match command {
+                                NodeControl::PrepareFmReconnect { sequence }
+                                    if sequence > fm_reconnect_sequence && fm_reconnect.is_none() => {
+                                    fm_prepare = Some(sequence);
+                                    fm_prepared = None;
+                                }
+                                NodeControl::ReconnectFm { sequence }
+                                    if sequence > fm_reconnect_sequence && fm_reconnect.is_none()
+                                        && fm_prepared == Some(sequence) => {
+                                    fm_reconnect = Some(sequence);
+                                    fm_reconnect_ready = false;
+                                }
                                 NodeControl::PeerDown { slot, instance } if launch.profile.mesh_peers() => {
                                     if slot >= connections.len() {
                                         failure = Some("peer control slot is outside the configured topology".into());
@@ -332,6 +347,72 @@ async fn run_owned(launch: &mut Launch) -> Result<()> {
                     }
                 }
                 _ = tokio::time::sleep(Duration::from_millis(2)) => {},
+            }
+            let reconnect = async {
+                if let Some(sequence) = fm_prepare {
+                    if fm_incoming.is_none() && !upload.is_pending() && adapter.fm_quiescent(&node)
+                    {
+                        write_json(
+                            &launch.directory.join("fm-prepared.json"),
+                            &FmReconnectReceipt {
+                                deployment: launch.deployment.clone(),
+                                session: launch.session.clone(),
+                                node: launch.node.clone(),
+                                node_pid: std::process::id(),
+                                sequence,
+                            },
+                        )?;
+                        fm_prepare = None;
+                        fm_prepared = Some(sequence);
+                    }
+                }
+                if let Some(sequence) = fm_reconnect {
+                    if !fm_reconnect_ready
+                        && fm_incoming.is_none()
+                        && !upload.is_pending()
+                        && adapter.fm_quiescent(&node)
+                    {
+                        if let Some(previous) = &link {
+                            previous.close().await?;
+                        }
+                        link = None;
+                        adapter.resume_fm_after_quiescence(&node)?;
+                        write_json(
+                            &launch.directory.join("fm-reconnect.json"),
+                            &FmReconnectReceipt {
+                                deployment: launch.deployment.clone(),
+                                session: launch.session.clone(),
+                                node: launch.node.clone(),
+                                node_pid: std::process::id(),
+                                sequence,
+                            },
+                        )?;
+                        fm_reconnect_ready = true;
+                    }
+                    if fm_reconnect_ready {
+                        match tokio::time::timeout(Duration::from_millis(1), listener.accept())
+                            .await
+                        {
+                            Ok(Ok((stream, _))) => {
+                                link = Some(
+                                    targets.accept(&launch.fm, stream, wire::deadline()).await?,
+                                );
+                                fm_reconnect_sequence = sequence;
+                                fm_reconnect = None;
+                                fm_prepared = None;
+                                fm_reconnect_ready = false;
+                            }
+                            Ok(Err(error)) => return Err(err(error)),
+                            Err(_) => {}
+                        }
+                    }
+                }
+                Ok::<(), String>(())
+            }
+            .await;
+            if let Err(error) = reconnect {
+                failure = Some(error);
+                break;
             }
             for (index, listener_slot) in peer_listeners.iter_mut().enumerate() {
                 if let Some(listener) = listener_slot {

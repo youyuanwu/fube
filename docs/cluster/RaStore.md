@@ -3,7 +3,69 @@
 `fube-ra-store` implements the logical typed-record async storage seam with a
 memory model and local SQLite backend. It is **not an RA**, entity state machine,
 native ESE/TStore importer, runtime restart protocol or durable application
-replicator. `fube-data` remains volatile; app/Hosting/FM/lease behavior is unchanged.
+replicator. `fube-data` remains volatile; app/Hosting/lease behavior is unchanged.
+
+The separate `transaction` module supplies the richer transactional typed-record
+interface used by the FM's typed store adapter and its own memory/SQLite
+providers. The P1 `Store` and `KeyValueStore` contract below remain unchanged.
+RA records/databases remain separate from FM records and their versioned codecs.
+
+## Transactional providers
+
+`fube_ra_store::transaction::Store` exposes `memory(settings)`,
+`create_new(path, identity, settings)` and `open_existing(path, identity, settings)`
+behind the object-safe `TransactionalStore` interface. Its transactions provide
+stable snapshots, read-your-writes, ordered exact-type enumeration and atomic
+multi-record commit. Committed revisions are store-generated and external to
+record payloads. Read-only commits allocate no revision; all surviving writes
+in a writing commit share one revision, including atomic deletion history.
+Revisions survive SQLite reopen even when all live records were deleted.
+
+Isolation is per-record snapshot isolation, not serializability: disjoint writers
+may commit, but intervening writes to any key the transaction writes cause
+Conflict. This applies to `VersionCheck::Any` too. `Exact` additionally checks the
+original committed row revision. Missing reads do not poison a transaction;
+mutation errors allow rollback only. Deleted-key revisions prevent insert/delete
+ABA and are reclaimed only when no older live transaction or admitted commit
+needs them. Retained deletion history consumes the same record/byte budgets;
+capacity can become available after an older transaction retires.
+
+Staging and reads complete through bounded in-memory snapshots. Atomic commits
+run on one independent worker with a separate deadline monitor; no SQLite/lock
+IO runs on application Tokio workers. An admitted commit outlives its observer.
+Supervision expiry fences admission, reports Unknown and retains the same work
+and ownership until actual completion. Definite failure publishes none of a
+group. Unresolved outcomes or unwitnessed cleanup quarantine ownership rather
+than releasing a database path for a racing replacement.
+
+The existing finite `Settings` are reused: `max_outstanding` bounds transactions
+plus commits; `max_queued_bytes` charges retained transaction snapshots and staged
+work; enumeration separately enforces `max_snapshot_bytes`. `operation_timeout`
+also bounds uncommitted transaction lifetime. Close invalidates uncommitted
+handles, drains commits and positively witnesses worker/connection cleanup.
+Returned data and expired handles retained by callers are outside outstanding
+admission accounting. `CloseReport` counts admitted commits, including read-only.
+
+Transactional SQLite uses its own strict version-1 schema/application marker,
+durable metadata revision and nullable-value deletion history. It reuses P1's
+private-path reservation, cooperative lease, SQL limits, WAL/FULL durability,
+page/WAL pressure checks and transaction-outcome handling. Neither format can
+open the other's database. Existing open validates identity, exact schema,
+integrity, revisions and bounded contents; it never creates or migrates data.
+Local revisions exhaust explicitly at `i64::MAX`.
+
+These are local storage providers, not FM restart or replicated storage.
+The [cluster manager](../../crates/tools/fube-cluster/README.md#store-interface)
+now uses transactional SQLite for its supported native-shaped metadata, with
+retained update/commit/action ownership and postcommit cache publication.
+The cluster additionally implements an explicit
+[planned FM-only restart](../../crates/tools/fube-cluster/README.md#planned-fm-only-restart):
+after positive predecessor close it reopens the identity-bound store, loads exact
+record revisions and validates fresh surviving-Node inventory before admitting
+mutations. Generation records persist before native generation-control sends.
+Providers alone do not reconstruct sessions or permit old-store adoption.
+This does not change the P1 RA API, persist volatile application data, or enable
+crashed-FM/lost-store recovery or replicated role authority.
 
 ## Contract and use
 

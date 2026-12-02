@@ -148,7 +148,7 @@ fn raw<T>(result: rusqlite::Result<T>) -> Result<T> {
 }
 
 /// Trusted cooperative same-path ownership, not hostile path/administrator protection.
-fn reserve(path: PathBuf, create: bool, settings: &Settings) -> Result<(PathBuf, File)> {
+pub(crate) fn reserve(path: PathBuf, create: bool, settings: &Settings) -> Result<(PathBuf, File)> {
     let parent = fs::canonicalize(
         path.parent()
             .ok_or_else(|| incompatible("database needs parent"))?,
@@ -368,7 +368,7 @@ impl Sqlite {
     }
 }
 
-fn configure_limits(conn: &mut Raw, settings: &Settings) -> Result<()> {
+pub(crate) fn configure_limits(conn: &mut Raw, settings: &Settings) -> Result<()> {
     use rusqlite::limits::Limit;
     let row_limit =
         (settings.max_type_bytes + settings.max_id_bytes + settings.max_value_bytes + 4096) as i32;
@@ -379,11 +379,11 @@ fn configure_limits(conn: &mut Raw, settings: &Settings) -> Result<()> {
     Ok(())
 }
 
-fn pragma_i64(conn: &Raw, name: &str) -> Result<i64> {
+pub(crate) fn pragma_i64(conn: &Raw, name: &str) -> Result<i64> {
     raw(conn.pragma_query_value(None, name, |row| row.get(0)))
 }
 
-fn profile(conn: &mut Raw, settings: &Settings) -> Result<()> {
+pub(crate) fn profile(conn: &mut Raw, settings: &Settings) -> Result<()> {
     let mode: String =
         raw(conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0)))?;
     raw(conn.pragma_update(None, "synchronous", "FULL"))?;
@@ -518,7 +518,7 @@ fn scan(
     Ok(result)
 }
 
-fn pressure(conn: &Raw, path: &Path, settings: &Settings, force: bool) -> Result<()> {
+pub(crate) fn pressure(conn: &Raw, path: &Path, settings: &Settings, force: bool) -> Result<()> {
     let wal_bytes = || -> Result<u64> {
         let mut wal = path.as_os_str().to_os_string();
         wal.push("-wal");
@@ -550,7 +550,7 @@ fn pressure(conn: &Raw, path: &Path, settings: &Settings, force: bool) -> Result
     Ok(())
 }
 
-fn complete_transaction(conn: &mut Raw, statement: Result<()>) -> Result<()> {
+pub(crate) fn complete_transaction(conn: &mut Raw, statement: Result<()>) -> Result<()> {
     let committing = statement.is_ok();
     let result = statement.and_then(|()| raw(conn.execute_batch("COMMIT")));
     if let Err(error) = result {

@@ -77,8 +77,12 @@ pub fn private_dir(path: &Path) -> Result<()> {
 }
 
 pub fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    write_json_bounded(path, value, LIMIT)
+}
+
+pub(crate) fn write_json_bounded(path: &Path, value: &impl Serialize, limit: usize) -> Result<()> {
     let bytes = serde_json::to_vec(value).map_err(err)?;
-    if bytes.len() > LIMIT {
+    if bytes.len() > limit {
         return Err("metadata capacity".into());
     }
     let staging = path.with_extension("writing");
@@ -99,6 +103,10 @@ pub fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
 }
 
 pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
+    read_json_bounded(path, LIMIT)
+}
+
+pub(crate) fn read_json_bounded<T: DeserializeOwned>(path: &Path, limit: usize) -> Result<T> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
@@ -108,10 +116,10 @@ pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
         return Err("metadata is not a regular file".into());
     }
     let mut bytes = vec![];
-    file.take((LIMIT + 1) as u64)
+    file.take((limit + 1) as u64)
         .read_to_end(&mut bytes)
         .map_err(err)?;
-    if bytes.len() > LIMIT {
+    if bytes.len() > limit {
         return Err("metadata capacity".into());
     }
     serde_json::from_slice(&bytes).map_err(err)
@@ -126,7 +134,7 @@ pub fn node_hex(node: &NodeInstance) -> String {
 // Native NodeId's ByteArray visitor intentionally is not a JSON sequence
 // visitor. Local launch metadata uses explicit JSON DTOs, never the native
 // byte-array deserializer or an invented field in a native message.
-mod json_node {
+pub(crate) mod json_node {
     use super::*;
     #[derive(Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -370,6 +378,17 @@ pub struct Metadata {
     #[serde(default)]
     pub peer_addresses: Vec<SocketAddr>,
     pub profile: Option<ActualProfile>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FmReconnectReceipt {
+    pub deployment: String,
+    pub session: String,
+    #[serde(with = "json_node")]
+    pub node: NodeInstance,
+    pub node_pid: u32,
+    pub sequence: u64,
 }
 
 /// Supervisor-observed physical fencing, never a graceful RA/Hosting receipt.

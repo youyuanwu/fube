@@ -70,6 +70,10 @@ pub struct LfumUploadState {
 }
 
 impl LfumUploadState {
+    pub fn is_pending(&self) -> bool {
+        !self.uploads.is_empty()
+    }
+
     pub fn is_in_flight(&self) -> bool {
         self.uploads.iter().any(|upload| upload.request.is_some())
     }
@@ -228,6 +232,41 @@ pub fn ticks(ticks: i64) -> Duration {
     Duration::from_nanos((ticks.max(0) as u64).saturating_mul(100))
 }
 impl Adapter {
+    /// Reestablish transport to the same FM only after all old obligations drained.
+    /// This does not acknowledge, replay or move work from the retired Link.
+    pub fn resume_fm_after_quiescence(&mut self, node: &Node) -> Result<()> {
+        if !self.fm_quiescent(node) {
+            return Err(
+                "FM reconnect requires drained original execution and semantic work".into(),
+            );
+        }
+        self.error = None;
+        Ok(())
+    }
+
+    pub fn fm_quiescent(&self, node: &Node) -> bool {
+        self.replies.is_empty()
+            && self.peer_replies.is_empty()
+            && self.peer_commands.is_empty()
+            && self.acknowledgements.is_empty()
+            && self.status_capture.is_none()
+            && self.status_cleanup_command.is_none()
+            && self.notification_pending.is_none()
+            && self.report_pending.is_none()
+            && self.escrow.iter().all(|item| {
+                item.submitted.is_none()
+                    && matches!(
+                        item.original.effect,
+                        ra::Effect::RequestServiceTypeWork { .. }
+                            | ra::Effect::ArmServiceTypeRetry { .. }
+                            | ra::Effect::ArmNodeDeactivationCheck { .. }
+                    )
+            })
+            && node.execution_quiescent()
+            && node.external_pending().is_empty()
+            && node.pending_lfum_uploads() == 0
+    }
+
     /// Discard unsent obligations to a fenced incarnation, never retarget them.
     pub fn retire_peer(&mut self, peer: &NodeInstance) -> Result<()> {
         if !self.retired_peers.contains(peer) {

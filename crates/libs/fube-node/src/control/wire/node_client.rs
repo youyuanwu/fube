@@ -7,6 +7,24 @@ use serde::Serialize;
 /// Typed one-way snapshot with its action and FM-selected generation.
 pub struct NodeRequest<T>(Request<T>);
 
+impl<T: Serialize> NodeRequest<T> {
+    /// Validate local encoding before a domain owner commits the corresponding intent.
+    pub fn validate(&self) -> Result<()> {
+        furpc::codec::encode(
+            &mut furpc::FubstEncoder::<&T>::default(),
+            self.0.body(),
+            LIMIT,
+        )
+        .map(|_| ())
+        .map_err(|source| {
+            err(furpc::Error::Codec {
+                phase: "encode",
+                source,
+            })
+        })
+    }
+}
+
 impl<T: Clone> NodeRequest<T> {
     fn new(
         body: &T,

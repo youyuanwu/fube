@@ -55,6 +55,15 @@ impl Hooks {
         });
         (reached, release)
     }
+    pub(crate) fn pause_cleanup(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, reached) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        *supervisor::lock(&self.cleanup) = Some(Gate {
+            entered,
+            release: released,
+        });
+        (reached, release)
+    }
 }
 pub(crate) fn key(t: &str, id: &str) -> RecordId {
     RecordId::new(t, id)

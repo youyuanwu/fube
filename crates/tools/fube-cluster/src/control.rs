@@ -45,6 +45,7 @@ pub enum CommandAction {
     RestartNode {
         node: u8,
     },
+    RestartFm,
     StopNode {
         node: u8,
     },
@@ -171,6 +172,7 @@ impl TryFrom<Command> for CommandRequest {
                 return Err("control fields do not match the command action".into()),
             ("node-down", Some(node @ 1..=64), None, None, None) => CommandAction::NodeDown { node },
             ("restart-node", Some(node @ 1..=64), None, None, None) => CommandAction::RestartNode { node },
+            ("restart-fm", None, None, None, None) => CommandAction::RestartFm,
             ("stop-node", Some(node @ 1..=64), None, None, None) => CommandAction::StopNode { node },
             ("kill-node", Some(node @ 1..=64), None, None, None) => CommandAction::KillNode { node },
             ("create", Some(node @ 1..=2), None, None, None) => CommandAction::Create { node },
@@ -218,6 +220,7 @@ impl From<CommandRequest> for Command {
                 command.node = Some(node);
                 "restart-node"
             }
+            CommandAction::RestartFm => "restart-fm",
             CommandAction::StopNode { node } => {
                 command.node = Some(node);
                 "stop-node"
@@ -274,6 +277,7 @@ impl CommandRequest {
                 | CommandAction::RestartNode { .. }
                 | CommandAction::StopNode { .. }
                 | CommandAction::KillNode { .. }
+                | CommandAction::RestartFm
         )
     }
 

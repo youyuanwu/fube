@@ -80,6 +80,21 @@ async fn manual_spare_replacement_uses_public_controls_and_semantic_waits() {
     .await;
     let cleanup = cluster.shutdown().await;
     assert_eq!(cleanup["clean"], true, "{cleanup}");
+    for proof in &cluster.fenced_nodes {
+        let child = cluster
+            .manager
+            .children
+            .iter()
+            .find(|child| child.launch.node == proof.node)
+            .unwrap();
+        assert_eq!(
+            child
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.profile.as_ref()),
+            proof.profile.as_ref(),
+        );
+    }
     result.unwrap().unwrap();
 }
 
@@ -228,6 +243,24 @@ fn proof(ledger: &Ledger, index: usize) -> NodeDownReceipt {
     }
 }
 
+#[test]
+fn node_down_retires_the_control_owner_without_erasing_its_logical_node_policy() {
+    let mut ledger = ledger();
+    let node = admitted_node_record(&ledger.placements[0]);
+    let key = crate::model::node_key(&node.instance);
+    ledger.catalog.nodes.insert(key.clone(), node);
+    ledger
+        .accept(command("deactivate", "deactivate", Some(1)))
+        .unwrap();
+    let intent = ledger.catalog.nodes[&key].activation_intent.clone();
+    let receipt = proof(&ledger, 0);
+    ledger.record_node_down(0, receipt).unwrap();
+    assert_eq!(ledger.result("deactivate")["state"], "unknown");
+    assert!(ledger.placements[0].status()["node_control_pending"].is_null());
+    assert_eq!(ledger.catalog.nodes[&key].activation_intent, intent);
+    assert!(!ledger.catalog.nodes[&key].is_up);
+}
+
 fn completed(body: &DoReconfiguration) -> ConfigurationReply {
     let mut reply = ConfigurationReply {
         unit: body.configuration.unit.clone(),
@@ -268,12 +301,12 @@ fn cold_data_loss_recovery_rejects_unproved_or_unsupported_losses_without_starti
         let losses = failed.map(|index| replica_ref(&ledger, index)).to_vec();
         if persisted {
             ledger
-                .configuration
-                .as_mut()
+                .catalog
+                .services
+                .values_mut()
+                .next()
                 .unwrap()
-                .body
-                .configuration
-                .service
+                .description
                 .persisted = true;
         }
         for (number, index) in failed.into_iter().enumerate() {
@@ -305,14 +338,12 @@ fn cold_recovery_derives_loss_count_and_sizes_from_current_membership() {
     for (target, minimum, members) in [(2, 1, 2), (3, 3, 3), (4, 2, 4), (5, 3, 3), (64, 32, 64)] {
         let mut ledger = configured_ledger(target, minimum);
         ledger
-            .configuration
-            .as_mut()
-            .unwrap()
-            .reply
-            .as_mut()
+            .catalog
+            .units
+            .values_mut()
+            .next()
             .unwrap()
             .replicas
-            .0
             .truncate(members);
         let partition = ledger.placements[0].launch.partition.clone();
         let failed: Vec<_> = (0..members).filter(|index| *index != 1).collect();
@@ -363,9 +394,45 @@ fn cold_recovery_derives_loss_count_and_sizes_from_current_membership() {
 }
 
 #[test]
+fn node_down_intent_uses_canonical_membership_not_archived_reply() {
+    let mut ledger = configured_ledger(3, 2);
+    ledger
+        .configuration
+        .as_mut()
+        .unwrap()
+        .reply
+        .as_mut()
+        .unwrap()
+        .replicas
+        .0
+        .clear();
+    let evidence = proof(&ledger, 0);
+    let key = crate::model::node_key(&evidence.node);
+    ledger.catalog.nodes.insert(
+        key.clone(),
+        crate::model::NodeInfo {
+            instance: evidence.node.clone(),
+            description: NodeDescription::default(),
+            is_up: true,
+            replica_uploaded: true,
+            activated: true,
+            activation_sequence: 1,
+            activation_intent: None,
+            state_removed: false,
+            last_updated: std::time::SystemTime::now(),
+        },
+    );
+    ledger.record_node_down(0, evidence).unwrap();
+    assert!(!ledger.catalog.nodes[&key].is_up);
+    let request = ledger.reconfigure_node_down(0).unwrap().unwrap();
+    assert_eq!(request.configuration.replicas.0.len(), 3);
+    assert_eq!(ledger.configuration_target_index(), 1);
+}
+
+#[test]
 fn confirmed_node_down_reconfigures_without_the_dead_link_and_rejoin_is_incarnation_bound() {
-    for lost in [0, 2] {
-        let mut ledger = configured_ledger(3, 2);
+    for (minimum, lost) in [(2, 0), (2, 2), (3, 0), (3, 2)] {
+        let mut ledger = configured_ledger(3, minimum);
         assert!(ledger
             .accept(command("unproved-down", "node-down", Some(1)))
             .is_err());
@@ -454,12 +521,27 @@ fn confirmed_node_down_reconfigures_without_the_dead_link_and_rejoin_is_incarnat
             .start_repair_configuration(Instant::now())
             .unwrap()
             .unwrap();
+        if minimum == 3 {
+            assert!(restore.configuration.replicas.0.iter().any(|replica| {
+                replica.node == previous.node
+                    && replica.previous_role == NativeReplicaRole::Secondary
+                    && replica.current_role == NativeReplicaRole::None
+                    && !replica.up
+            }));
+        }
         ledger
             .configuration_reply(primary, completed(&restore))
             .unwrap();
         assert_eq!(ledger.configuration_status()["ready"], true);
         assert_eq!(ledger.placements[lost].observed, Observed::Running);
-        assert!(ledger.placements[lost].ready_replica.as_ref().unwrap().node == launch.node);
+        assert!(
+            ledger.placements[lost]
+                .observed_replica
+                .as_ref()
+                .unwrap()
+                .node
+                == launch.node
+        );
     }
 }
 
@@ -683,7 +765,7 @@ fn scoped_supersession_binds_pending_removal_and_failed_primary_without_reviving
         let secondary = replica_ref(&ledger, 1);
         let primary = replica_ref(&ledger, 0);
         for index in [1, 0] {
-            let old = ledger.placements[index].body().unwrap();
+            let old = ledger.placements[index].observed_body().unwrap();
             ledger
                 .report(index, &stateful_loss_report(&ledger.placements[index]))
                 .unwrap();
@@ -765,7 +847,7 @@ fn scoped_cancellation_owns_the_exact_pending_rebuild() {
     ledger.recovery_mode = crate::RecoveryMode::Manual;
     let predecessor = replica_ref(&ledger, 0);
     let partition = ledger.placements[0].launch.partition.clone();
-    let old = ledger.placements[0].body().unwrap();
+    let old = ledger.placements[0].observed_body().unwrap();
     ledger
         .report(0, &stateful_loss_report(&ledger.placements[0]))
         .unwrap();
