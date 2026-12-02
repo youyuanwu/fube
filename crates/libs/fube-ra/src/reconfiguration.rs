@@ -640,11 +640,6 @@ fn admitted(
     if generation.number.older_than(&admission.generation) {
         return Ok(false);
     }
-    if generation.number != admission.generation {
-        return Err(Failure::Unsupported(
-            "configuration requires the original FM generation",
-        ));
-    }
     Ok(true)
 }
 pub(super) fn transition(

@@ -332,7 +332,7 @@ impl Executor {
             || sources.len() >= MAX_CONFIGURATION_REPLICAS
             || sources.iter().enumerate().any(|(i, source)| {
                 source.id == self.shared.local_node.id
-                    || source.id == view.fm_source.id
+                    || source.id == self.shared.fm_authority.source().id
                     || source.instance == 0
                     || sources[..i].iter().any(|old| old.id == source.id)
             })
@@ -707,11 +707,6 @@ pub(super) fn add_from_fm(
     }
     if generation.number.older_than(&admission.generation) {
         return Ok(Transition::ignored(Disposition::IgnoredStale));
-    }
-    if generation.number != admission.generation {
-        return Err(Failure::Unsupported(
-            "peer build requires the original fixed generation",
-        ));
     }
     let body: AddReplica =
         from_slice(&work.bytes).map_err(|_| Failure::Admission("invalid AddReplica body"))?;
@@ -1115,11 +1110,6 @@ pub(super) fn remove_from_fm(
     }
     if generation.number.older_than(&admission.generation) {
         return Ok(Transition::ignored(Disposition::IgnoredStale));
-    }
-    if generation.number != admission.generation {
-        return Err(Failure::Unsupported(
-            "peer removal requires the original fixed generation",
-        ));
     }
     let body: RemoveReplica =
         from_slice(&work.bytes).map_err(|_| Failure::Admission("invalid RemoveReplica body"))?;

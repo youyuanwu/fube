@@ -46,6 +46,9 @@ pub use hosting_events::*;
 #[path = "generation.rs"]
 mod generation;
 pub use generation::{FmSession, GenerationState, GenerationUpdateOutcome, LfumInventory};
+#[path = "admission.rs"]
+mod admission;
+pub use admission::{FmAuthority, FmMessage};
 #[path = "peer.rs"]
 mod peer;
 #[path = "reconfiguration.rs"]
@@ -893,8 +896,6 @@ pub struct Statistics {
 #[derive(Default)]
 struct View {
     peers: Vec<NodeInstance>,
-    fm_source: NodeInstance,
-    fm_successor: Option<FmSession>,
     generations: GenerationState,
     generations_touched: bool,
     lfum: BTreeMap<u64, generation::LfumSnapshot>,
@@ -912,6 +913,7 @@ struct View {
 struct Shared {
     local_node: NodeInstance,
     node_open: bool,
+    fm_authority: Arc<dyn FmAuthority>,
     consumer_lifetime: ConsumerLifetime,
     view: Mutex<View>,
     settings: Settings,
@@ -957,6 +959,32 @@ impl Executor {
         settings: Settings,
         notification_clock: Arc<dyn NotificationClock>,
     ) -> Result<Self> {
+        let fm_authority = Arc::new(admission.fm_source.clone());
+        Self::new_with_extensions(store, admission, settings, notification_clock, fm_authority)
+    }
+
+    pub fn new_with_fm_authority(
+        store: Arc<dyn KeyValueStore>,
+        admission: Admission,
+        settings: Settings,
+        fm_authority: Arc<dyn FmAuthority>,
+    ) -> Result<Self> {
+        Self::new_with_extensions(
+            store,
+            admission,
+            settings,
+            notification::native_clock(),
+            fm_authority,
+        )
+    }
+
+    fn new_with_extensions(
+        store: Arc<dyn KeyValueStore>,
+        admission: Admission,
+        settings: Settings,
+        notification_clock: Arc<dyn NotificationClock>,
+        fm_authority: Arc<dyn FmAuthority>,
+    ) -> Result<Self> {
         settings.validate()?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -967,13 +995,13 @@ impl Executor {
         let shared = Arc::new(Shared {
             local_node: admission.local_node.clone(),
             node_open: admission.node_open,
+            fm_authority,
             consumer_lifetime: ConsumerLifetime {
                 accepting: Arc::new(AtomicBool::new(true)),
             },
             config: Arc::new(NativeConfig::new(&settings)),
             notification_clock,
             view: Mutex::new(View {
-                fm_source: admission.fm_source.clone(),
                 generations: GenerationState::seeded(admission.generation.clone()),
                 statuses: Some(LocalStatusConsumer::new(
                     settings.max_service_types,
@@ -1591,7 +1619,7 @@ async fn supervise(
 fn finish_node(shared: &Shared, work: Submission, admission: &Admission) {
     let mut view = lock(&shared.view);
     let mut admission = admission.clone();
-    admission.fm_source = view.fm_source.clone();
+    admission.fm_source = shared.fm_authority.source();
     admission.generation = view.generations.receive.clone();
     let admission = &admission;
     // Work/byte/effect admission is already reserved. A fallible clock/counter/
@@ -1604,7 +1632,9 @@ fn finish_node(shared: &Shared, work: Submission, admission: &Admission) {
         .expect("initialized node status owner");
     statuses.configure_history(&shared.config);
     let mut disposition = Disposition::Applied;
-    let outcome = if !admission.owner_ready {
+    let outcome = if let Err(error) = shared.admit_fm_work(&work.kind, &view) {
+        Err(error)
+    } else if !admission.owner_ready {
         disposition = Disposition::IgnoredNotReady;
         Ok(vec![])
     } else {
@@ -2571,16 +2601,18 @@ async fn entity_worker(
         let mut outcome = if bound {
             let view = lock(&shared.view);
             let mut effective_admission = admission.clone();
-            effective_admission.fm_source = view.fm_source.clone();
+            effective_admission.fm_source = shared.fm_authority.source();
             effective_admission.node_activated = view.node.activation.activated;
             effective_admission.generation = view.generations.receive.clone();
-            transition(
-                &work,
-                committed.as_deref(),
-                &effective_admission,
-                &shared.config,
-                &view.peers,
-            )
+            shared.admit_fm_work(&work.kind, &view).and_then(|()| {
+                transition(
+                    &work,
+                    committed.as_deref(),
+                    &effective_admission,
+                    &shared.config,
+                    &view.peers,
+                )
+            })
         } else {
             binding.map(|_| Transition::ignored(Disposition::IgnoredStale))
         };

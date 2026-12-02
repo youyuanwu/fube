@@ -59,6 +59,7 @@ type UploadRequest = Pin<Box<dyn Future<Output = Result<Option<GenerationHeader>
 
 struct LfumRequest {
     upload: u64,
+    source: NodeInstance,
     request: Option<UploadRequest>,
     body: LfumUpload,
     retry_at: Instant,
@@ -110,7 +111,6 @@ impl LfumUploadState {
     pub fn complete(
         &mut self,
         node: &Node,
-        source: &NodeInstance,
         completed: (u64, Result<Option<GenerationHeader>>),
         now: Instant,
     ) -> Result<()> {
@@ -129,7 +129,7 @@ impl LfumUploadState {
                     .max(1),
             );
         if let Some(generation) = reply? {
-            node.complete_lfum_upload(upload, source, &generation)
+            node.complete_lfum_upload(upload, &request.source, &generation)
                 .map_err(err)?;
             self.uploads.remove(index);
         }
@@ -147,6 +147,7 @@ impl LfumUploadState {
         while let Some(inventory) = node.take_lfum_inventory().map_err(err)? {
             self.uploads.push(LfumRequest {
                 upload: inventory.upload,
+                source: inventory.source,
                 body: LfumUpload {
                     generation: inventory.generation,
                     node: description.clone(),
@@ -158,7 +159,8 @@ impl LfumUploadState {
             });
         }
         for upload in &mut self.uploads {
-            if upload.request.is_some() || now < upload.retry_at {
+            if upload.request.is_some() || now < upload.retry_at || link.remote() != &upload.source
+            {
                 continue;
             }
             let request = LfumUploadRequest::new(&upload.body)?;

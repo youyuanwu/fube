@@ -251,7 +251,7 @@ async fn run_owned(launch: &mut Launch) -> Result<()> {
             // not permission to stop an existing app or fake lifecycle replies.
             tokio::select! {
                 reply = upload.receive() => {
-                    if let Err(error) = upload.complete(&node, &launch.fm, reply, Instant::now()) {
+                    if let Err(error) = upload.complete(&node, reply, Instant::now()) {
                         adapter.record_error(error);
                     }
                 }
@@ -3029,7 +3029,7 @@ pub(crate) mod report_tests {
                     .await?;
                 let completed = upload.receive().await;
                 let second_upload = completed.0;
-                upload.complete(&node, &launch.fm, completed, Instant::now())?;
+                upload.complete(&node, completed, Instant::now())?;
                 if node.generation_state().upload_pending
                     || node.pending_lfum_uploads() != 1
                     || upload.frozen_body(second_upload).is_some()
@@ -3054,7 +3054,7 @@ pub(crate) mod report_tests {
                     .lfum_upload(&fm, |_| Ok(generation.clone()))
                     .await?;
                 let completed = upload.receive().await;
-                upload.complete(&node, &launch.fm, completed, Instant::now())?;
+                upload.complete(&node, completed, Instant::now())?;
                 drop(first);
                 let (owned_upload, reply) = upload.receive().await;
                 let reply = reply?;
@@ -3062,7 +3062,7 @@ pub(crate) mod report_tests {
                     return Err("lost LFUM reply unexpectedly completed".into());
                 }
                 let completed = Instant::now();
-                upload.complete(&node, &launch.fm, (owned_upload, Ok(None)), completed)?;
+                upload.complete(&node, (owned_upload, Ok(None)), completed)?;
                 let due = upload
                     .retry_at(owned_upload)
                     .ok_or("lost LFUM request owner")?;
@@ -3095,7 +3095,7 @@ pub(crate) mod report_tests {
                     .lfum_upload(&fm, |_| Ok(generation.clone()))
                     .await?;
                 let reply = upload.receive().await;
-                upload.complete(&node, &launch.fm, reply, Instant::now())?;
+                upload.complete(&node, reply, Instant::now())?;
                 if node.generation_state().upload_pending
                     || node.generation_state().send != generation.number
                     || upload.frozen_body(owned_upload).is_some()

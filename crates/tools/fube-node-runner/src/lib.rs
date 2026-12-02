@@ -433,7 +433,7 @@ impl Owner {
             tokio::select! {
                 biased;
                 reply = self.upload.receive() => {
-                    self.upload.complete(node, &self.config.fm.identity.native()?, reply, Instant::now())?;
+                    self.upload.complete(node, reply, Instant::now())?;
                 }
                 _ = std::future::ready(()) => {}
             }

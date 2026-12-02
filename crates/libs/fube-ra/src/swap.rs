@@ -909,12 +909,6 @@ fn generation(
     if header.number.older_than(&admission.generation) {
         return Ok(false);
     }
-    // A peer may advance before this Node receives its own GenerationUpdate.
-    if source == &admission.fm_source && header.number != admission.generation {
-        return Err(Failure::Unsupported(
-            "swap requires the current FM generation",
-        ));
-    }
     Ok(true)
 }
 fn same_replica(actual: &Replica, expected: &Replica) -> bool {

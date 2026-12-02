@@ -277,8 +277,11 @@ impl Ingress {
         if source != &session.source {
             return Err("FM source must match the Node's admitted incarnation".into());
         }
-        if duplicate || generation.for_fm_replica || generation.number != session.generation {
-            return Err("FM generation must match the Node's admitted receive generation".into());
+        if duplicate
+            || generation.for_fm_replica
+            || generation.number.older_than(&session.generation)
+        {
+            return Err("FM generation must not precede the Node's receive generation".into());
         }
         if stopping
             && !matches!(
