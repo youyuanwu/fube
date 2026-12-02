@@ -1813,7 +1813,7 @@ pub(crate) mod report_tests {
                 foreign_source,
                 launch.generation.clone()
             )),
-            Err(fube_node::local::Error::Protocol)
+            Err(fube_node::local::Error::Ra(ra::Failure::Admission(_)))
         ) {
             return Err("foreign FM incarnation admitted".into());
         }
