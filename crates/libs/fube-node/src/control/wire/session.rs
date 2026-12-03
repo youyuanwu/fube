@@ -150,7 +150,10 @@ impl Incoming {
             .ok_or_else(|| "one-way intake has no original typed handoff".into())
     }
 
-    fn prepared_on(&self, link: &super::Link) -> super::Result<&super::one_way::Prepared> {
+    pub(in crate::control) fn prepared_on(
+        &self,
+        link: &super::Link,
+    ) -> super::Result<&super::one_way::Prepared> {
         let prepared = self.prepared()?;
         if prepared.source_generation != link.session.peer.info().generation {
             return Err("foreign Channel source capability".into());

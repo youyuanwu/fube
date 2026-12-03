@@ -3927,8 +3927,8 @@ async fn standalone_generation_rollover_during_idle_build_preserves_sf_inventory
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn standalone_wrong_generation_refuses_new_authority() {
-    journey(Fault::Generation).await;
+async fn standalone_fmm_generation_refuses_ordinary_fm_authority() {
+    journey(Fault::FmmGeneration).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3956,7 +3956,7 @@ enum Fault {
     None,
     LostFm,
     LostPeer,
-    Generation,
+    FmmGeneration,
     StaleGeneration,
     Resize,
     Promotion,
@@ -5894,7 +5894,10 @@ async fn journey(fault: Fault) {
             let mut invalid = configuration.clone();
             let mut header = generation.clone();
             match fault {
-                Fault::Generation => header.number.generation += 1,
+                Fault::FmmGeneration => {
+                    header.for_fm_replica = true;
+                    fm.expected_loss = Some(selected);
+                }
                 Fault::StaleGeneration => {
                     header.number.generation -= 1;
                     fm.expected_loss = Some(selected);
@@ -5924,7 +5927,7 @@ async fn journey(fault: Fault) {
         }
         let expected = match fault {
             Fault::LostFm => "Channel",
-            Fault::Generation => "generation",
+            Fault::FmmGeneration => "generation",
             Fault::StaleGeneration => "foreign/stale/duplicate",
             Fault::Resize => "immutable for this service",
             Fault::Promotion | Fault::ForeignInstance => "only initial configured admission",

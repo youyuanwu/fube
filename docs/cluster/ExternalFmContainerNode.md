@@ -90,6 +90,12 @@ original-session loss; it does not automatically reconnect, adopt a new
 incarnation, or recover volatile state. Neither an accepted socket nor a
 ListenInstance advertisement grants identity or serving authority.
 
+The shared RA/Node API has a generic
+[FM authority extension](MinimalFmCluster.md#fm-authority-extension), independent
+of native generation semantics. This runner uses its fixed-source profile:
+there is no candidate-session listener, successor policy or recovery opt-in.
+Its model/native-wire tests do not qualify original-process restart or takeover.
+
 Use distinct, static IPv4 addresses for all original Nodes. The runner binds and
 publishes each configured concrete address directly, without `0.0.0.0` or a
 separate advertised-IP field. NAT/port translation, service VIPs and load

@@ -342,6 +342,9 @@ enum LinkKind {
     Peer,
 }
 impl Link {
+    pub fn remote(&self) -> &NodeInstance {
+        &self.remote
+    }
     pub fn generation(&self) -> GenerationHeader {
         self.generation.lock().unwrap().clone()
     }

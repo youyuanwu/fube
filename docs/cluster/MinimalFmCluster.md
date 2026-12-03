@@ -869,6 +869,61 @@ after matching upload completion. This neither reopens replicas nor grants new
 serving authority. Dynamic rebuild configuration, Federation broadcast membership
 and full FM rebuild are not implemented by this harness.
 
+### FM authority extension
+
+Shared RA exposes the generic `entity::FmAuthority` trait; Node hosts install it
+through `Node::new_with_fm_authority`. It supplies trusted source/admission
+decisions independently of the native generation algorithm. The default
+fixed-source host profile has no successor grant or exact-generation policy.
+`fm_session()` observes that source and the receive fence; it is not a socket,
+authentication token, election result or durable recovery record.
+
+The host owns its implementation and authority state. Callbacks run under the
+native generation/admission lock at control ingress and deferred node/entity
+processing. They must be bounded and nonblocking, with no executor reentry.
+Trusted local policy changes use `with_generation_state` to retain that lock
+order. `generation_updated` publishes host source changes inside the same
+native update boundary after validation/reservation. Already-running commits
+retain their outcomes. Kubernetes-specific owner, exact candidate/round and
+pending-grant rules belong to Kuberic's implementation, not fube RA.
+
+Ordinary FM source, domain, receive-floor and host-policy admission share one
+RA helper under that lock. Ingress retains Channel/header-shape validation;
+Node retains profile/lifecycle validation. Deferred work repeats admission,
+with native stale outcomes distinct from errors and equal/higher generations
+still allowed. A prequeue admission result does not survive later revocation.
+
+Queued `DoReconfiguration` explicitly carries `ReconfigurationOrigin::Fm` or
+`Peer` from trusted intake through Node work and RA dispatch. The sender's
+membership in the peer set never chooses its origin: an FM may be hosted on a
+configured peer. FM-origin work still requires the host-authority recheck in
+that case, while genuine peer continuation retains native peer validation.
+Regressions hold a commit across revocation with overlapping identities and
+exercise peer continuation while FM policy rejects the same physical sender.
+
+Native RA retains maximum proposals, matching updates, equal/higher receive
+admission and current-receive LFUM acknowledgement. Generation's counter/owner
+pair is not an FM process incarnation. There is no global prior-LFUM-drain
+condition: each snapshot/request retains its original source and generation.
+The transport adapter never retargets a frozen upload to another source.
+An original correlated reply retires only that upload; a stale generation
+cannot advance send or cancel a newer upload.
+
+Live FM ingress uses its original Link's remote identity; a retained invocation
+cannot be submitted through another Channel. Native tests cover independent
+authority changes, deferred admission behind held commits and generation
+ordering. A native-wire empty-Node fixture keeps the old TCP session and LFUM
+request alive while installing another host-authorized FM source, rejects stale
+source traffic, and completes both requests through their original Links.
+
+This is not an external-runner recovery profile. The standalone runner still
+uses only its original FM connection, with no candidate listener or recovery
+opt-in. The local cluster's separately qualified planned FM restart retains
+its original hosting identity; it is not arbitrary FM-source takeover.
+Original-process handover, discovery/admission policy,
+transport-obligation draining and interrupted-outcome/lifecycle qualification
+remain gated. No application is reopened, and plain TCP remains unauthenticated.
+
 ### Live-session LFUM upload
 
 **Current status:** ordinary-FM generation, committed inventory and correlated

@@ -251,7 +251,7 @@ async fn run_owned(launch: &mut Launch) -> Result<()> {
             // not permission to stop an existing app or fake lifecycle replies.
             tokio::select! {
                 reply = upload.receive() => {
-                    if let Err(error) = upload.complete(&node, &launch.fm, reply, Instant::now()) {
+                    if let Err(error) = upload.complete(&node, reply, Instant::now()) {
                         adapter.record_error(error);
                     }
                 }
@@ -551,7 +551,7 @@ async fn run_owned(launch: &mut Launch) -> Result<()> {
                         Ok(Some(admission)) => Ok(admission),
                         Ok(None) => match adapter.reject_deprecated(&node, &incoming) {
                             Ok(true) => Ok(Admission::Submitted(None)),
-                            Ok(false) => ingress.fm_incoming(&mut node, &incoming, false),
+                            Ok(false) => ingress.fm_incoming(&mut node, current, &incoming, false),
                             Err(error) => Err(error),
                         },
                         Err(error) => Err(error),
@@ -1214,9 +1214,10 @@ fn receive_command_message(
 fn receive_command(
     launch: &Launch,
     node: &mut Node,
+    link: &Link,
     incoming: &wire::Incoming,
 ) -> Result<Option<(u64, SemanticAck)>> {
-    match launch.ingress()?.fm_incoming(node, incoming, false)? {
+    match launch.ingress()?.fm_incoming(node, link, incoming, false)? {
         Admission::Submitted(acknowledgement) => Ok(acknowledgement),
         Admission::Retained => Err("Capacity".into()),
     }
@@ -1417,7 +1418,7 @@ pub(crate) mod report_tests {
             .receive(Instant::now() + Duration::from_millis(1))
             .await?
         {
-            if let Some(ack) = receive_command(launch, node, &incoming)? {
+            if let Some(ack) = receive_command(launch, node, link, &incoming)? {
                 adapter.track_acknowledgement(ack)?;
             }
         }
@@ -1812,7 +1813,7 @@ pub(crate) mod report_tests {
                 foreign_source,
                 launch.generation.clone()
             )),
-            Err(fube_node::local::Error::Protocol)
+            Err(fube_node::local::Error::Ra(ra::Failure::Admission(_)))
         ) {
             return Err("foreign FM incarnation admitted".into());
         }
@@ -3028,7 +3029,7 @@ pub(crate) mod report_tests {
                     .await?;
                 let completed = upload.receive().await;
                 let second_upload = completed.0;
-                upload.complete(&node, &launch.fm, completed, Instant::now())?;
+                upload.complete(&node, completed, Instant::now())?;
                 if node.generation_state().upload_pending
                     || node.pending_lfum_uploads() != 1
                     || upload.frozen_body(second_upload).is_some()
@@ -3053,7 +3054,7 @@ pub(crate) mod report_tests {
                     .lfum_upload(&fm, |_| Ok(generation.clone()))
                     .await?;
                 let completed = upload.receive().await;
-                upload.complete(&node, &launch.fm, completed, Instant::now())?;
+                upload.complete(&node, completed, Instant::now())?;
                 drop(first);
                 let (owned_upload, reply) = upload.receive().await;
                 let reply = reply?;
@@ -3061,7 +3062,7 @@ pub(crate) mod report_tests {
                     return Err("lost LFUM reply unexpectedly completed".into());
                 }
                 let completed = Instant::now();
-                upload.complete(&node, &launch.fm, (owned_upload, Ok(None)), completed)?;
+                upload.complete(&node, (owned_upload, Ok(None)), completed)?;
                 let due = upload
                     .retry_at(owned_upload)
                     .ok_or("lost LFUM request owner")?;
@@ -3094,7 +3095,7 @@ pub(crate) mod report_tests {
                     .lfum_upload(&fm, |_| Ok(generation.clone()))
                     .await?;
                 let reply = upload.receive().await;
-                upload.complete(&node, &launch.fm, reply, Instant::now())?;
+                upload.complete(&node, reply, Instant::now())?;
                 if node.generation_state().upload_pending
                     || node.generation_state().send != generation.number
                     || upload.frozen_body(owned_upload).is_some()

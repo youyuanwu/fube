@@ -640,11 +640,6 @@ fn admitted(
     if generation.number.older_than(&admission.generation) {
         return Ok(false);
     }
-    if generation.number != admission.generation {
-        return Err(Failure::Unsupported(
-            "configuration requires the original FM generation",
-        ));
-    }
     Ok(true)
 }
 pub(super) fn transition(
@@ -663,7 +658,16 @@ pub(super) fn transition(
         return Ok(Transition::ignored(Disposition::IgnoredStale));
     }
     match &work.kind {
-        Kind::DoReconfiguration { source, generation } => {
+        Kind::DoReconfiguration {
+            origin,
+            source,
+            generation,
+        } => {
+            if *origin != ReconfigurationOrigin::Fm {
+                return Err(Failure::Admission(
+                    "peer reconfiguration requires a Primary swap",
+                ));
+            }
             if !admitted(source, generation, &admission.fm_source, admission)? {
                 return Ok(Transition::ignored(Disposition::IgnoredStale));
             }
