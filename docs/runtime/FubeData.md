@@ -158,6 +158,16 @@ in both replication directions before claiming compatibility.
 
 ## Executed qualification
 
+### Engine ownership (2026-12-24)
+
+All 17 `native-data` scenarios passed at `6100d32` on a five-node Linux
+x86-64 onebox running SF 11.8.121.4. This covered both mixed-native
+replication directions, no-write moves, copy cancellation, epoch
+interruption, quorum interruption and provider data loss. The independent
+CI evidence validator passed locally, and teardown verified the owned
+container, volume and network absent. The overlapping idle activation and
+epoch drain is covered separately by a [deterministic regression](../../crates/libs/fube-data/src/engine_tests.rs).
+
 ### Component refactor (2026-12-24)
 
 All 17 `native-data` scenarios passed locally at `73f29f9` against SF
