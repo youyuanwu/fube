@@ -252,11 +252,7 @@ impl ReplicaManager {
                 }
                 None => false,
             };
-            if let Some(build) = peer
-                .build
-                .as_mut()
-                .filter(|b| b.job || !b.disposal.is_complete())
-            {
+            if let Some(build) = peer.build.as_mut().filter(|b| b.busy()) {
                 if replacing {
                     return Err(Error::ResourceLimit(
                         "old incarnation enumeration requires cleanup",
@@ -264,7 +260,7 @@ impl ReplicaManager {
                 }
                 // Cancellation isn't disposal. A retry can retire this session
                 // only after the provider callback and its captures have joined.
-                build.cancellation.cancel();
+                build.cancel();
                 peer.cleanup_required = true;
                 return Err(Error::ResourceLimit(
                     "retired configuration enumeration requires disposal",
@@ -387,8 +383,8 @@ impl ReplicaManager {
         }
         if let Some(peer) = self.sessions.get_mut(&id) {
             if let Some(build) = peer.build.as_mut() {
-                build.cancellation.cancel();
-                if build.job || !build.disposal.is_complete() {
+                build.cancel();
+                if build.busy() {
                     peer.cleanup_required = true;
                     return Ok(RemovalStatus::WaitingForDisposal);
                 }
@@ -404,10 +400,8 @@ impl ReplicaManager {
 
     fn retire(&mut self, id: i64) {
         if let Some(mut build) = self.sessions.remove(&id).and_then(|peer| peer.build) {
-            build.cancellation.cancel();
-            if let Some(reply) = build.reply.take() {
-                let _ = reply.send(Err(Error::Closed));
-            }
+            build.cancel();
+            build.fail(Error::Closed);
         }
     }
 

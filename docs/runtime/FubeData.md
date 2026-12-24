@@ -19,7 +19,8 @@ membership, quorum and catch-up progress. [ReplicationSession](../../crates/libs
 tracks one peer's progress. [CopySender](../../crates/libs/fube-data/src/copy_sender.rs)
 manages its snapshot and build completion. Both use [ReliableOperationSender](../../crates/libs/fube-data/src/reliable_operation_sender.rs)
 for delivery and retries. The [engine owner](../../crates/libs/fube-data/src/engine.rs)
-coordinates callbacks. [OperationDelivery](../../crates/libs/fube-data/src/operation_delivery.rs)
+coordinates [provider jobs](../../crates/libs/fube-data/src/provider_jobs.rs).
+[OperationDelivery](../../crates/libs/fube-data/src/operation_delivery.rs)
 shares one bounded capture budget between the two service streams.
 
 ## Scope and authority
@@ -35,7 +36,9 @@ durability or commit an upper-layer transaction.
 ```text
 FabricReplicator                 Public control and state views
 └── Engine                       Event ordering, resources and shutdown
-    ├── ReplicatorState          Lifecycle and legal transitions
+    ├── ReplicatorState          Lifecycle and role/epoch admission plans
+    ├── Replicator control       Drain, provider barriers and role transfer
+    ├── ProviderJobs             Callback start, typed results and retirement
     ├── OperationDelivery        Stream lifetime, permits and ACK deadlines
     ├── ReplicationQueueManager  Transferable history and queue policy
     └── Active role
@@ -54,6 +57,21 @@ Primary and secondary are alternative roles. Each component owns its protocol
 state and rules, not a separate task or lock. The engine routes events and
 runs bounded work. It should not decide quorum, copy boundaries or ACK policy.
 Both roles reuse the [ordered queue](../../crates/libs/fube-data/src/queue.rs).
+
+### Execution and completion
+
+[Hosted construction](../../crates/libs/fube-data/src/engine_construction.rs)
+binds the runtime's execution and partition services without querying the
+provider. The first Opened progress query or first primary initializes
+progress. Only unit tests can bind an already-open standalone replica.
+
+The [owner loop](../../crates/libs/fube-data/src/engine_loop.rs) selects one
+event, applies it and publishes the resulting state under the same admission
+lock as Stop. It releases that lock before delivering [replies](../../crates/libs/fube-data/src/engine_replies.rs)
+and starting user callbacks. An accepted write's identity is delivered before
+the next Stop check. A control reply awaiting disposal does not block other
+events. Shutdown cancels and joins the callback tasks and waits for actual
+capture disposal before retiring the provider and transport.
 
 ### Runtime/replication boundary
 
@@ -107,6 +125,9 @@ Replication preserves operation order and drains earlier ACKs before crossing
 an original operation epoch.
 
 Copy end-of-stream lets the service flush and acknowledge its final batch.
+The copy sender owns enumeration and reserves capacity before each GetNext.
+It freezes the replication tail at the final item. The owner checks both
+actor and session identity before accepting a callback result.
 Build success requires both copy and replication progress. A replication ACK
 cannot count toward quorum while the replica's snapshot is unacknowledged.
 A completed idle build releases its copy slot but retains replication history
@@ -118,8 +139,11 @@ only a cluster-projected primary can be contacted before receiving traffic.
 
 ### Role changes
 
-Validate each transition before changing state. Only a live secondary exposes
-operation streams. Idle-to-active retains them; promotion to primary drains
+The [control coordinator](../../crates/libs/fube-data/src/replicator_control.rs)
+validates each transition before changing state. Only a live secondary exposes
+operation streams. Idle-to-active retains them, even during a pending secondary
+UpdateEpoch. That update drains its frozen receive boundary without completing
+a second role change or restoring the old idle role. Promotion to primary drains
 outstanding replication. Removal cancels work without requiring a finished
 copy. Demotion creates fresh streams and retains committed queue history
 within the secondary's capacity without applying those operations again.

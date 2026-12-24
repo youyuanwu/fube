@@ -7,7 +7,7 @@
 
 use tokio::time::Instant;
 
-use super::{copy_sender::CopySender, PeerSnapshot, Reply};
+use super::{copy_sender::CopySender, provider_jobs::ProviderJobs, PeerSnapshot, Reply, Shared};
 use crate::{
     extensions::ReplayOperation,
     reliable_operation_sender::ReliableOperationSender,
@@ -95,7 +95,7 @@ impl ReplicationSession {
 
     pub(super) fn retire_completed_copy(&mut self) {
         if self.build.as_ref().is_some_and(|build| {
-            build.reply.is_none() && !build.job && build.complete(self.replication.applied())
+            !build.building() && !build.enumerating() && build.complete(self.replication.applied())
         }) {
             self.build = None;
         }
@@ -105,6 +105,44 @@ impl ReplicationSession {
         self.build
             .as_ref()
             .is_some_and(|build| build.complete(self.replication.applied()))
+    }
+
+    pub(super) fn advance_build(
+        &mut self,
+        settings: &Settings,
+        shared: &Shared,
+        provider: &std::sync::Arc<crate::supervised::OwnedProvider>,
+        jobs: &mut ProviderJobs,
+    ) -> Result<()> {
+        let complete = self.build_complete();
+        let Some(build) = &mut self.build else {
+            return Ok(());
+        };
+        let cleanup = build.cleanup();
+        let _enrollment = cleanup.as_ref().map(|cleanup| cleanup.enter());
+        if build.cancelled() {
+            self.cleanup_required = true;
+            build.fail(Error::Closed);
+        }
+        if self.cleanup_required {
+            build.discard_cancelled(&shared.disposal);
+        } else if complete {
+            if !build.publish_success() {
+                self.cleanup_required = true;
+            } else if self.adopted {
+                self.retire_completed_copy();
+            }
+        } else {
+            build.enumerate(
+                self.endpoint.actor,
+                self.session,
+                settings,
+                shared,
+                provider,
+                jobs,
+            )?;
+        }
+        Ok(())
     }
 
     pub(super) fn received(&self) -> i64 {
@@ -154,7 +192,7 @@ impl ReplicationSession {
             copy_horizon: self.build.as_ref().map(|b| b.horizon),
             copy_finish: self.build.as_ref().and_then(CopySender::finish),
             configured: self.configured,
-            building: self.build.as_ref().is_some_and(|b| b.reply.is_some()),
+            building: self.build.as_ref().is_some_and(CopySender::building),
             cleanup_required: self.cleanup_required,
             native_catchup_prefix: self.native_catchup_prefix,
         }
@@ -201,10 +239,8 @@ impl ReplicationSession {
     fn fail(&mut self, error: Error) {
         self.cleanup_required = true;
         if let Some(build) = &mut self.build {
-            build.cancellation.cancel();
-            if let Some(reply) = build.reply.take() {
-                let _ = reply.send(Err(error));
-            }
+            build.cancel();
+            build.fail(error);
         }
     }
 
