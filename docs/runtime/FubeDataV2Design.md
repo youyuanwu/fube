@@ -52,7 +52,7 @@ lifecycle, provider transitions and readiness across stream generations.
 | LogRecordsDispatcher | Barrier groups, per-transaction ordering and role pauses | [Dispatcher](../../crates/libs/fube-txn/src/kernel/log_records_dispatcher.rs) |
 | OperationProcessor / VersionManager | Apply, Unlock, faults and visibility | [Operation processor](../../crates/libs/fube-txn/src/kernel/operation_processor.rs), [versions](../../crates/libs/fube-txn/src/kernel/version.rs) |
 | SecondaryDrainManager | Copy and replication ingestion, ACKs and drain completion | [Secondary drain](../../crates/libs/fube-txn/src/kernel/secondary_drain_manager.rs), [copy codec](../../crates/libs/fube-txn/src/kernel/copy_codec.rs) |
-| CheckpointManager | Checkpoint selection, stability, log retention and truncation | [Maintenance](../../crates/libs/fube-txn/src/kernel/maintenance.rs), [copy sender](../../crates/libs/fube-txn/src/kernel/copy_sender.rs) |
+| CheckpointManager / LogTruncationManager | Checkpoint selection, stability, log retention and truncation | [Checkpoint manager](../../crates/libs/fube-txn/src/kernel/checkpoint_manager.rs), [size policy](../../crates/libs/fube-txn/src/kernel/log_truncation_manager.rs), [copy sender](../../crates/libs/fube-txn/src/kernel/copy_sender.rs) |
 | StateManager | Provider metadata, name locks, routing, lifecycle and provider checkpoints | [Registry](../../crates/libs/fube-txn/src/kernel/registry.rs), [providers](../../crates/libs/fube-txn/src/kernel/provider.rs), [checkpoint](../../crates/libs/fube-txn/src/kernel/checkpoint.rs) |
 
 ## Behavior to preserve
@@ -125,7 +125,10 @@ source comparison in each phase; neither revision is deployed evidence.
    can overlap flush ACKs; the volatile writer settles contiguous flushes
    inline. Release each capture before polling again. Revisit scheduling
    for asynchronous storage.
-3. **Log pressure (known limit).** The default 50 MiB checkpoint interval
+3. **Truncation (corrected).** A stable LSN could allow reclamation after a
+   failed writer skipped the TruncateHead flush. The [pressure tests](../../crates/libs/fube-txn/src/kernel/phase3_tests.rs)
+   distinguish allocation rejection, flush failure and reader-delayed release.
+4. **Log pressure (known limit).** The default 50 MiB checkpoint interval
    exceeds even the 16 MiB maximum volatile log. Test sustained progress with
    reachable thresholds and exhaustion with defaults. Make any change to
    public defaults a separate decision.
@@ -147,7 +150,7 @@ own the right state.
 | 4 | Extracted LogRecordsDispatcher and corrected the role-change pause. | Independent chains overlap. A pause drains the active group's barrier Apply, not quorum, and prevents the next group from starting. |
 | 5 | Extracted OperationProcessor and corrected log fault reporting and stability waits. | Apply and quorum remain independent. Faults wake checkpoint and truncation waiters without advancing stability. |
 | 6 | Extracted SecondaryDrainManager and unified state and log replay. | One capture reaches the next barrier. Overlap applies once, gaps fail before append, and interrupted copy and failed flushes preserve their distinct ACK and cleanup rules. |
-| 7 | Clarify checkpoint selection and truncation ownership. | Exercise reachable thresholds, pending transactions, pinned readers, slow copies and exhausted allocation without losing history. |
+| 7 | Separated checkpoint and truncation lifetimes from size policy. | Reachable thresholds trigger checkpoints and old-transaction aborts. Reclamation waits for successful flush, stability and pinned readers. |
 | 8 | Separate StateManager metadata decisions from provider callbacks. | Verify hierarchy, locks through Dispose, delayed deletion, copied identities and cleanup after partial failure. |
 | 9 (A2) | Deploy Rust V2 replicas under a pinned SF runtime. | Repeat writes, no-write promotions, failover with pending work, copy cancellation, access loss and pressure. Record settings, traces, caller outcomes and provider state. |
 | 10 (B) | Build a separate native V2 test service with the same small provider. | Test both primary directions and role swaps. Compare native record bytes, copy stages, progress, Apply/Unlock and failures, not only final values. |

@@ -21,9 +21,6 @@ use std::{
 };
 use tokio::sync::Notify;
 
-pub(super) type OrderedCheckpointHook =
-    Arc<dyn Fn(i64) -> Result<Option<Arc<Activity>>> + Send + Sync>;
-
 struct LogState {
     tail: SequenceNumber,
     epoch: Epoch,
@@ -78,7 +75,6 @@ impl LogState {
 pub(super) struct ReplicatedLogManager {
     state: Mutex<LogState>,
     memory: Mutex<Option<Arc<Mutex<MemoryLog>>>>,
-    checkpoint: Mutex<Option<OrderedCheckpointHook>>,
     changed: Notify,
 }
 
@@ -91,7 +87,6 @@ impl ReplicatedLogManager {
         Self {
             state: Mutex::new(LogState::new(tail, epoch, 0)),
             memory: Mutex::new(None),
-            checkpoint: Mutex::new(None),
             changed: Notify::new(),
         }
     }
@@ -208,10 +203,6 @@ impl ReplicatedLogManager {
         Ok(true)
     }
 
-    pub(super) fn set_checkpoint_hook(&self, hook: OrderedCheckpointHook) {
-        *self.checkpoint.lock().unwrap() = Some(hook);
-    }
-
     pub(super) fn insert_checkpoint<T>(
         &self,
         map: &TransactionMap,
@@ -266,6 +257,7 @@ impl ReplicatedLogManager {
         activity: Arc<Activity>,
         map: &TransactionMap,
         faults: &FaultState,
+        checkpoint_on_barrier: impl Fn(i64) -> Result<Option<Arc<Activity>>>,
     ) -> Result<()> {
         let mut log = self.state.lock().unwrap();
         let epoch = matches!(activity.node.record().kind, RecordKind::UpdateEpoch { .. });
@@ -294,7 +286,7 @@ impl ReplicatedLogManager {
                 barrier && record.io_error.lock().unwrap().is_none() && !faults.is_closing();
             log.ordered.push(record);
             if checkpoint {
-                if let Err(error) = self.buffer_checkpoint(&mut log, map) {
+                if let Err(error) = Self::buffer_checkpoint(&mut log, map, &checkpoint_on_barrier) {
                     errors.push(error);
                 }
             }
@@ -320,11 +312,12 @@ impl ReplicatedLogManager {
         }
     }
 
-    fn buffer_checkpoint(&self, log: &mut LogState, map: &TransactionMap) -> Result<()> {
-        let Some(hook) = self.checkpoint.lock().unwrap().clone() else {
-            return Ok(());
-        };
-        if let Some(begin) = hook(log.tail)? {
+    fn buffer_checkpoint(
+        log: &mut LogState,
+        map: &TransactionMap,
+        checkpoint_on_barrier: impl Fn(i64) -> Result<Option<Arc<Activity>>>,
+    ) -> Result<()> {
+        if let Some(begin) = checkpoint_on_barrier(log.tail)? {
             log.insert_physical(map, &begin)?;
             begin.replication.complete(Ok(()));
         }

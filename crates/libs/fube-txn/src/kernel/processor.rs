@@ -6,12 +6,13 @@
 //! offline seams, not a transport, persistence or role-authority implementation.
 
 use super::{
+    checkpoint_manager::CheckpointManager,
     log_records_dispatcher::LogRecordsDispatcher,
     map::{RecordNode, TransactionMap},
     operation_processor::{FaultState, OperationProcessor},
     provider::ProviderDirectory,
     record::{Record, RecordKind},
-    replicated_log_manager::{OrderedCheckpointHook, ReplicatedLogManager},
+    replicated_log_manager::ReplicatedLogManager,
     runtime_lower::RuntimeLower,
     status::{self, Status},
     transaction::{own, KernelTransaction, RetryRuntime},
@@ -28,7 +29,7 @@ use std::{
     collections::VecDeque,
     sync::{
         atomic::{AtomicI64, AtomicU64, Ordering},
-        Arc, Mutex, Weak,
+        Arc, Mutex, OnceLock, Weak,
     },
 };
 
@@ -59,8 +60,17 @@ impl KernelManager {
         self.flush(Ok(()));
         Ok(Some(result))
     }
-    pub(crate) fn set_checkpoint_hook(&self, hook: OrderedCheckpointHook) {
-        self.log.set_checkpoint_hook(hook);
+    pub(super) fn bind_checkpoints(&self, checkpoints: &Arc<CheckpointManager>) {
+        assert!(
+            self.checkpoints.set(Arc::downgrade(checkpoints)).is_ok(),
+            "checkpoint manager already bound"
+        );
+    }
+    pub(super) fn checkpoints(&self) -> Result<Option<Arc<CheckpointManager>>> {
+        self.checkpoints
+            .get()
+            .map(|weak| weak.upgrade().ok_or_else(|| Status::ObjectClosed.error()))
+            .transpose()
     }
     #[cfg(test)]
     fn pause_physical_insertion(&self, kind: i32) {
@@ -240,6 +250,7 @@ pub(crate) struct KernelManager {
     self_weak: Weak<Self>,
     pub(crate) lower: Arc<ControlledLower>,
     runtime: Mutex<Option<Arc<RuntimeLower>>>,
+    checkpoints: OnceLock<Weak<CheckpointManager>>,
     pub(super) transactions: TransactionManager,
     pub(crate) directory: Arc<ProviderDirectory>,
     pub(crate) map: Arc<TransactionMap>,
@@ -290,6 +301,7 @@ impl KernelManager {
             self_weak: self_weak.clone(),
             lower,
             runtime: Mutex::new(None),
+            checkpoints: OnceLock::new(),
             transactions: TransactionManager::new(self_weak.clone(), retry),
             directory: directory.clone(),
             map,
@@ -580,7 +592,10 @@ impl KernelManager {
     }
 
     pub(crate) fn append(&self, activity: Arc<Activity>) -> Result<()> {
-        self.log.append(activity, &self.map, &self.faults)
+        self.log.append(activity, &self.map, &self.faults, |lsn| {
+            self.checkpoints()?
+                .map_or(Ok(None), |manager| manager.checkpoint_on_barrier(lsn))
+        })
     }
 
     pub(crate) fn observe_admission(

@@ -132,11 +132,23 @@ drain. Direct provider cleanup reports do not close the processor.
 
 ## Provider checkpoints and copy
 
+The [checkpoint manager](../../crates/libs/fube-txn/src/kernel/checkpoint_manager.rs)
+selects checkpoints at ordered barriers. The [size policy](../../crates/libs/fube-txn/src/kernel/log_truncation_manager.rs)
+measures bytes from the last completed BeginCheckpoint. Past the interval,
+pending transactions older than half an interval defer the checkpoint.
+Only the primary requests their aborts; the secondary waits for replay.
+
 [Prepare](../../crates/libs/fube-txn/src/kernel/checkpoint.rs) runs in
 order. Perform and Complete each start all eligible provider callbacks,
 wait for all and report the first error in provider order. EndCheckpoint
 precedes provider Complete; CompleteCheckpoint follows successful completion.
 The first checkpoint during Full copy waits for the required log prefix.
+
+Truncation selects the newest eligible flushed index strictly before the
+checkpoint's earliest pending Begin, or before BeginCheckpoint if none.
+Allocation failure leaves the logical head unchanged. After selection,
+physical reclamation requires a successful TruncateHead flush, a stable
+LSN covering that record and release of every reader before the new head.
 
 [Provider copy](../../crates/libs/fube-txn/src/kernel/copy.rs) sends registry
 metadata before active provider streams. An absent provider stream is valid.

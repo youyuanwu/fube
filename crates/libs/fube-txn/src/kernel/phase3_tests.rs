@@ -23,8 +23,8 @@ async fn phase3_round4_actual_full_waits_checkpoint_complete_before_selecting_st
             ..Default::default()
         },
     );
-    let maintenance = source.runtime.maintenance();
-    let checkpoint = maintenance.start_checkpoint(false).unwrap().unwrap();
+    let checkpoints = source.runtime.checkpoints.clone();
+    let checkpoint = checkpoints.start_checkpoint(false).unwrap().unwrap();
     entered.wait().await.as_ref().clone().unwrap();
     assert!(!checkpoint.finished.is_completed());
     assert!(!source
@@ -35,7 +35,7 @@ async fn phase3_round4_actual_full_waits_checkpoint_complete_before_selecting_st
 
     let captured = Completion::new();
     let observed = captured.clone();
-    let consistency = maintenance.consistency.clone();
+    let consistency = checkpoints.consistency.clone();
     source.point(10).inject_callback(
         CallbackKind::GetCopy,
         CallbackPlan {
@@ -53,7 +53,7 @@ async fn phase3_round4_actual_full_waits_checkpoint_complete_before_selecting_st
     let sender = source.host.clone();
     let member = descriptor(&target);
     let building = tokio::spawn(async move { sender.build(member, Cancellation::default()).await });
-    maintenance
+    checkpoints
         .copy_selection_entered
         .wait()
         .await
@@ -160,7 +160,7 @@ async fn phase3_round3_actual_full_snapshot_capture_blocks_deletion_checkpoint_p
         .count();
     let checkpoint = source
         .runtime
-        .maintenance()
+        .checkpoints
         .start_checkpoint(false)
         .unwrap()
         .unwrap();
@@ -296,15 +296,15 @@ async fn phase3_round2_real_secondary_selects_checkpoint_before_reader_delayed_t
     });
     target
         .runtime
-        .maintenance()
+        .checkpoints
         .secondary_blocked
         .wait()
         .await
         .as_ref()
         .clone()
         .unwrap();
-    let checkpoint = target.runtime.maintenance().pending_checkpoint().unwrap();
-    let trunc = target.runtime.maintenance().pending_truncation().unwrap();
+    let checkpoint = target.runtime.checkpoints.pending_checkpoint().unwrap();
+    let trunc = target.runtime.checkpoints.pending_truncation().unwrap();
     trunc.applied.wait().await.as_ref().clone().unwrap();
     assert!(!trunc.done.is_completed());
     let blocked = target.runtime.owner.manager.tail();
@@ -327,12 +327,12 @@ async fn phase3_round2_real_secondary_selects_checkpoint_before_reader_delayed_t
     until(|| {
         target
             .runtime
-            .maintenance()
+            .checkpoints
             .pending_checkpoint()
             .is_some_and(|c| c.lsn > checkpoint.lsn)
     })
     .await;
-    let next = target.runtime.maintenance().pending_checkpoint().unwrap();
+    let next = target.runtime.checkpoints.pending_checkpoint().unwrap();
     until(|| target.runtime.owner.manager.tail() > next.lsn).await;
     assert!(target.runtime.secondary.operation_events.lock().unwrap().iter().any(|(stream, lsn, ack)| *stream == "replication" && *ack && *lsn >= next.lsn),
         "new not-stable checkpoint was selected before the already-stable truncation, allowing its initiating Barrier ACK and next poll");
@@ -454,8 +454,8 @@ async fn phase3_round2_reader_release_between_physical_boundary_insertion_and_fl
         for key in 0..12 {
             wide_single(&source, key).await;
         }
-        until(|| source.runtime.maintenance().pending_truncation().is_some()).await;
-        let trunc = source.runtime.maintenance().pending_truncation().unwrap();
+        until(|| source.runtime.checkpoints.pending_truncation().is_some()).await;
+        let trunc = source.runtime.checkpoints.pending_truncation().unwrap();
         trunc.applied.wait().await.as_ref().clone().unwrap();
         let logging = source
             .runtime
@@ -465,10 +465,10 @@ async fn phase3_round2_reader_release_between_physical_boundary_insertion_and_fl
             .as_ref()
             .unwrap()
             .clone();
-        let maintenance = source.runtime.maintenance();
+        let checkpoints = source.runtime.checkpoints.clone();
         // Finish automatic checkpoint work before pausing a new manual boundary.
         logging.group_idle().await;
-        if let Some(checkpoint) = maintenance.pending_checkpoint() {
+        if let Some(checkpoint) = checkpoints.pending_checkpoint() {
             checkpoint.finished.wait().await.as_ref().clone().unwrap();
         }
         let (entered, observed) = std::sync::mpsc::sync_channel(1);
@@ -488,7 +488,7 @@ async fn phase3_round2_reader_release_between_physical_boundary_insertion_and_fl
             .unwrap()
             .run_owned(move || {
                 if kind == 7 {
-                    let activity = maintenance.start_checkpoint(false)?.unwrap();
+                    let activity = checkpoints.start_checkpoint(false)?.unwrap();
                     Ok(Some(activity))
                 } else {
                     manager.local_boundary(12, 2)?;
@@ -543,8 +543,8 @@ async fn phase3_round2_applied_reader_delayed_truncation_survives_healthy_role_t
     for key in 0..12 {
         wide_single(&source, key).await;
     }
-    until(|| source.runtime.maintenance().pending_truncation().is_some()).await;
-    let trunc = source.runtime.maintenance().pending_truncation().unwrap();
+    until(|| source.runtime.checkpoints.pending_truncation().is_some()).await;
+    let trunc = source.runtime.checkpoints.pending_truncation().unwrap();
     trunc.applied.wait().await.as_ref().clone().unwrap();
     let before = memory.lock().unwrap().allocated_bytes();
     let changing = source.host.clone();
@@ -939,12 +939,12 @@ async fn phase3_corrective_actual_full_sender_pin_delays_head_crossing_old_pendi
     until(|| {
         source
             .runtime
-            .maintenance()
+            .checkpoints
             .pending_truncation()
             .is_some_and(|t| t.position > old.reader_position)
     })
     .await;
-    let trunc = source.runtime.maintenance().pending_truncation().unwrap();
+    let trunc = source.runtime.checkpoints.pending_truncation().unwrap();
     trunc.applied.wait().await.as_ref().clone().unwrap();
     assert!(!trunc.done.is_completed());
     assert!(memory.lock().unwrap().head <= old.reader_position);
@@ -1013,14 +1013,14 @@ async fn phase3_corrective_real_replication_barrier_continues_notstable_then_blo
     transaction.commit().await.unwrap();
     target
         .runtime
-        .maintenance()
+        .checkpoints
         .secondary_blocked
         .wait()
         .await
         .as_ref()
         .clone()
         .unwrap();
-    let checkpoint = target.runtime.maintenance().pending_checkpoint().unwrap();
+    let checkpoint = target.runtime.checkpoints.pending_checkpoint().unwrap();
     assert!(
         target
             .runtime
@@ -1043,7 +1043,7 @@ async fn phase3_corrective_real_replication_barrier_continues_notstable_then_blo
             .lock()
             .unwrap()
             .contains(&("replication", held, true)),
-        "stable pressure Barrier has not ACKed/dropped while maintenance is held"
+        "stable pressure Barrier has not ACKed/dropped while the checkpoint is held"
     );
     perform.complete(Ok(()));
     checkpoint.finished.wait().await.as_ref().clone().unwrap();
@@ -1113,11 +1113,7 @@ async fn phase3_corrective_actual_full_copy_excludes_secondary_throttle_wait_and
     let member = descriptor(&target);
     let building = tokio::spawn(async move { sender.build(member, Cancellation::default()).await });
     until(|| target.runtime.owner.manager.tail() == horizon).await;
-    assert!(!target
-        .runtime
-        .maintenance()
-        .secondary_blocked
-        .is_completed());
+    assert!(!target.runtime.checkpoints.secondary_blocked.is_completed());
     {
         let memory = target.runtime.owner.manager.memory().unwrap();
         let memory = memory.lock().unwrap();
@@ -1584,7 +1580,7 @@ async fn phase3_corrective_applied_checkpoint_survives_healthy_role_transition_w
     );
     let checkpoint = source
         .runtime
-        .maintenance()
+        .checkpoints
         .start_checkpoint(false)
         .unwrap()
         .unwrap();
@@ -2075,7 +2071,7 @@ impl IStatefulServiceReplica for Replica {
                     ..Default::default()
                 },
                 RuntimeConfig {
-                    log_settings: super::maintenance::LogSettings {
+                    log_settings: VolatileLogSettings {
                         checkpoint_mb: 1,
                         min_log_mb: 1,
                         truncate_factor: 2,
@@ -2202,7 +2198,7 @@ impl Fixture {
     async fn checkpoint(&self) {
         let activity = self
             .runtime
-            .maintenance()
+            .checkpoints
             .start_checkpoint(false)
             .unwrap()
             .unwrap();
@@ -2649,6 +2645,91 @@ async fn phase3_actual_full_post_open_factory_failure_retains_cleanup_and_failed
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stable_truncation_cannot_reclaim_history_when_its_writer_fails_before_flush() {
+    let source = Fixture::start(uuid::Uuid::new_v4(), 1, ReplicaRole::Primary, true, rows()).await;
+    source.configure(vec![]).await;
+    let perform = Completion::new();
+    source.point(10).inject_callback(
+        CallbackKind::Perform,
+        CallbackPlan {
+            gate: Some(perform.clone()),
+            ..Default::default()
+        },
+    );
+    // Cross the truncation threshold before publishing an eligible anchor.
+    for key in 0..12 {
+        wide_single(&source, key).await;
+    }
+    let logging = source.runtime.logging.lock().unwrap().clone().unwrap();
+    logging.group_idle().await;
+    let checkpoints = source.runtime.checkpoints.clone();
+    let checkpoint = checkpoints.pending_checkpoint().unwrap();
+    perform.complete(Ok(()));
+    checkpoint.finished.wait().await.as_ref().clone().unwrap();
+
+    let manager = &source.runtime.owner.manager;
+    let memory = manager.memory().unwrap();
+    let head = memory.lock().unwrap().head_identity();
+    let occupied = memory.lock().unwrap().occupy_remaining_allocation();
+    let rejected = checkpoints.check_truncation().unwrap_err();
+    assert!(super::status::Status::InsufficientResources.matches(&rejected));
+    assert_eq!(memory.lock().unwrap().head_identity(), head);
+    assert!(checkpoints.pending_truncation().is_none());
+    drop(occupied);
+
+    let flush = Completion::new();
+    *checkpoints.flush_gate.lock().unwrap() = Some(flush.clone());
+    let group = Completion::new();
+    *logging.group_pause.lock().unwrap() = Some(group.clone());
+    assert!(checkpoints.check_truncation().unwrap());
+    let truncation = checkpoints.pending_truncation().unwrap();
+    assert!(manager.stable() >= truncation.lsn);
+    let error = Error::InvalidInput("writer failed before TruncateHead flush");
+    {
+        let mut log = memory.lock().unwrap();
+        assert!(log.flushed_position < log.tail_position);
+        log.fail_writer(error.clone());
+    }
+    flush.complete(Ok(()));
+    let result = truncation.done.wait().await;
+    let lower = source.runtime.replicator();
+    source
+        .native
+        .execution()
+        .try_reserve()
+        .unwrap()
+        .run_owned(move || {
+            lower.abort();
+            Ok(())
+        })
+        .await
+        .unwrap();
+    until(|| logging.publications_fenced()).await;
+    group.complete(Ok(()));
+    source
+        .runtime
+        .cleanup_done
+        .wait()
+        .await
+        .as_ref()
+        .clone()
+        .unwrap();
+    drop(source.host);
+
+    assert_eq!(
+        result.as_ref().as_ref().unwrap_err().to_string(),
+        error.to_string()
+    );
+    assert!(truncation.ready.wait().await.is_err());
+    assert!(truncation.applied.wait().await.is_err());
+    assert_eq!(
+        manager.faults.log_error().unwrap().to_string(),
+        error.to_string()
+    );
+    assert_eq!(memory.lock().unwrap().head, head.0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn phase3_actual_checkpoint_and_history_reclamation_waits_reader_then_retires_old_ownership()
 {
     let source = Fixture::start(uuid::Uuid::new_v4(), 1, ReplicaRole::Primary, false, rows()).await;
@@ -2708,7 +2789,7 @@ async fn phase3_actual_checkpoint_and_history_reclamation_waits_reader_then_reti
             pending.take().unwrap().commit().await.unwrap();
         }
     }
-    let maintenance = source.runtime.maintenance();
+    let checkpoints = source.runtime.checkpoints.clone();
     let logging = source
         .runtime
         .logging
@@ -2720,7 +2801,7 @@ async fn phase3_actual_checkpoint_and_history_reclamation_waits_reader_then_reti
     logging.group_idle().await;
     let flush = Completion::new();
     let group = Completion::new();
-    *maintenance.flush_gate.lock().unwrap() = Some(flush.clone());
+    *checkpoints.flush_gate.lock().unwrap() = Some(flush.clone());
     *logging.group_pause.lock().unwrap() = Some(group.clone());
     let transaction = source.runtime.owner.create_transaction().unwrap();
     transaction
@@ -2736,8 +2817,8 @@ async fn phase3_actual_checkpoint_and_history_reclamation_waits_reader_then_reti
         )
         .unwrap();
     let commit = transaction.commit(); // independently owned even before polling
-    until(|| source.runtime.maintenance().pending_truncation().is_some()).await;
-    let trunc = maintenance.pending_truncation().unwrap();
+    until(|| source.runtime.checkpoints.pending_truncation().is_some()).await;
+    let trunc = checkpoints.pending_truncation().unwrap();
     assert!(!trunc.ready.is_completed() && !trunc.applied.is_completed());
     {
         let memory = memory.lock().unwrap();
@@ -2807,7 +2888,7 @@ async fn phase3_runtime_checkpoint_prepare_fence_and_abort_retains_actual_perfor
     .await;
     let checkpoint = source
         .runtime
-        .maintenance()
+        .checkpoints
         .start_checkpoint(false)
         .unwrap()
         .unwrap();
@@ -2882,7 +2963,7 @@ async fn processor_fault_prevents_checkpoint_perform_while_waiting_for_stability
     until(|| manager.tail() > stable).await;
     let checkpoint = source
         .runtime
-        .maintenance()
+        .checkpoints
         .start_checkpoint(false)
         .unwrap()
         .unwrap();
@@ -2938,7 +3019,7 @@ async fn phase3_runtime_checkpoint_end_construction_failure_never_calls_complete
     let previous = memory.lock().unwrap().completed.clone().unwrap();
     let checkpoint = source
         .runtime
-        .maintenance()
+        .checkpoints
         .start_checkpoint(false)
         .unwrap()
         .unwrap();

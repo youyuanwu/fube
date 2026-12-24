@@ -6,10 +6,11 @@
 //! memory/checkpoint execution back the supported public service/registry facade.
 use super::{
     checkpoint::await_all,
+    checkpoint_manager::CheckpointManager,
     copy_codec::CopyContext,
     copy_sender::LazyCopy,
     identity,
-    maintenance::{LogSettings, Maintenance},
+    log_truncation_manager::LogTruncationManager,
     processor::KernelManager,
     provider::ProviderDirectory,
     registry::{Registry, RegistrySettings},
@@ -22,7 +23,7 @@ use super::{
 };
 use crate::{
     ApiFuture, Cancellation, Epoch, Error, IDataLossHandler, IStateProvider2, OperationData,
-    ReplicaRole, Result,
+    ReplicaRole, Result, VolatileLogSettings,
 };
 use fube_data::{
     extensions::{ReplicationEndpointOptions, StateProviderCapabilities},
@@ -41,7 +42,7 @@ use std::{
 };
 
 pub(crate) struct RuntimeConfig {
-    pub(crate) log_settings: LogSettings,
+    pub(crate) log_settings: VolatileLogSettings,
     pub(crate) registry: Option<RegistrySettings>,
     pub(crate) providers: Vec<(i64, Arc<dyn IStateProvider2>)>,
     pub(crate) work_folder: PathBuf,
@@ -64,7 +65,7 @@ pub(crate) struct VolatileRuntime {
     #[cfg(test)]
     pub(crate) copy_selection_pause: Mutex<Option<(Completion<()>, Completion<()>)>>,
     pub(super) secondary: SecondaryDrainManager,
-    pub(crate) maintenance: Mutex<Option<Arc<Maintenance>>>,
+    pub(super) checkpoints: Arc<CheckpointManager>,
     pub(crate) registry: Arc<Registry>,
     #[cfg(test)]
     pub(crate) role_events: Mutex<Vec<String>>,
@@ -100,6 +101,7 @@ impl VolatileRuntime {
         settings: Settings,
         mut config: RuntimeConfig,
     ) -> Result<Arc<Self>> {
+        let policy = LogTruncationManager::new(&config.log_settings)?;
         let mut names = std::collections::BTreeSet::new();
         if config
             .providers
@@ -127,8 +129,8 @@ impl VolatileRuntime {
             control_events: Mutex::new(Vec::new()),
             #[cfg(test)]
             copy_selection_pause: Mutex::new(None),
-            secondary: SecondaryDrainManager::new(owner.clone(), &config),
-            maintenance: Mutex::new(None),
+            secondary: SecondaryDrainManager::new(owner.clone(), config.memory_bytes),
+            checkpoints: CheckpointManager::new(weak.clone(), policy),
             registry: registry.clone(),
             #[cfg(test)]
             role_events: Mutex::new(Vec::new()),
@@ -175,32 +177,7 @@ impl VolatileRuntime {
                 .writable()
         }));
         registry.bind(Arc::downgrade(&runtime));
-        let maintenance = Maintenance::new(
-            Arc::downgrade(&runtime),
-            runtime.config.log_settings.clone(),
-        )?;
-        *runtime.maintenance.lock().unwrap() = Some(maintenance.clone());
-        let weak = Arc::downgrade(&maintenance);
-        let throttle = Arc::downgrade(&maintenance);
-        manager.transactions.set_maintenance_hooks(
-            Arc::new(move |record| {
-                weak.upgrade()
-                    .ok_or_else(|| Status::ObjectClosed.error())?
-                    .after_record(record)
-            }),
-            Arc::new(move || {
-                throttle
-                    .upgrade()
-                    .ok_or_else(|| Status::ObjectClosed.error())?
-                    .throttle()
-            }),
-        );
-        let weak = Arc::downgrade(&maintenance);
-        manager.set_checkpoint_hook(Arc::new(move |lsn| {
-            weak.upgrade()
-                .ok_or_else(|| Status::ObjectClosed.error())?
-                .checkpoint_on_barrier(lsn)
-        }));
+        manager.bind_checkpoints(&runtime.checkpoints);
         let weak = Arc::downgrade(&runtime);
         manager.faults.set_hook(Arc::new(move |_| {
             if let Some(runtime) = weak.upgrade() {
@@ -220,9 +197,6 @@ impl VolatileRuntime {
     }
     pub(super) fn is_closing(&self) -> bool {
         self.terminal_started.load(Ordering::Acquire) || self.closing_lower.load(Ordering::Acquire)
-    }
-    pub(crate) fn maintenance(&self) -> Arc<Maintenance> {
-        self.maintenance.lock().unwrap().as_ref().unwrap().clone()
     }
     pub(crate) fn request_group_commit(&self) {
         self.logging().request_group(self.owner.manager.clone());
@@ -444,7 +418,7 @@ impl VolatileRuntime {
             self.owner.manager.set_role(role);
         } else {
             self.secondary.wait_for_drain().await?;
-            self.maintenance().stop().await;
+            self.checkpoints.stop().await;
             if previous == ReplicaRole::Primary
                 || matches!(role, ReplicaRole::None | ReplicaRole::Unknown)
             {
@@ -465,7 +439,7 @@ impl VolatileRuntime {
             self.secondary.retire();
             let _pause = self.owner.manager.pause_dispatch().await?;
             self.owner.manager.set_role(role);
-            self.maintenance().resume();
+            self.checkpoints.resume();
             if role == ReplicaRole::Primary {
                 self.logging().become_primary(&self.owner.manager)?;
             }
@@ -562,7 +536,7 @@ impl VolatileRuntime {
         self.owner.ready.store(false, Ordering::Release);
         self.owner.manager.fence_application();
         let drained = self.secondary.wait_for_drain().await;
-        self.maintenance().stop().await;
+        self.checkpoints.stop().await;
         let processed = self
             .logging()
             .finish_generation(&self.owner.manager, 4)

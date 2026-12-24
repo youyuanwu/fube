@@ -1,8 +1,6 @@
 //! Actual lower primary registry traces. Providers are lifecycle fixtures, not collections.
 use super::*;
-use crate::kernel::{
-    maintenance::LogSettings, provider::PointProvider, runtime::RuntimeConfig, version::Completion,
-};
+use crate::kernel::{provider::PointProvider, runtime::RuntimeConfig, version::Completion};
 use fube_data::extensions::ReplicationEndpointOptions;
 use fube_rap_test_support as rap;
 use fube_runtime::{
@@ -284,7 +282,7 @@ impl IStatefulServiceReplica for Service {
                 },
                 fube_data::Settings::default(),
                 RuntimeConfig {
-                    log_settings: LogSettings {
+                    log_settings: crate::VolatileLogSettings {
                         checkpoint_mb: 1,
                         min_log_mb: 1,
                         truncate_factor: 2,
@@ -1413,7 +1411,7 @@ async fn phase4_registry_actual_primary_created_hierarchy_full_copies_then_promo
     create.dispose().unwrap();
     let checkpoint = source
         .runtime
-        .maintenance()
+        .checkpoints
         .start_checkpoint(false)
         .unwrap()
         .unwrap();

@@ -21,9 +21,6 @@ use std::{
     sync::{Arc, Mutex, OnceLock, Weak},
 };
 
-type AdmissionHook = Arc<dyn Fn(&Record) -> Result<bool> + Send + Sync>;
-type ThrottleHook = Arc<dyn Fn() -> Result<()> + Send + Sync>;
-
 pub(super) struct TransactionManager {
     kernel: Weak<KernelManager>,
     // Borrowed SDK calls need the original shared transaction. The log,
@@ -31,7 +28,6 @@ pub(super) struct TransactionManager {
     owners: Mutex<BTreeMap<TransactionId, Weak<KernelTransaction>>>,
     limits: OnceLock<Arc<Limits>>,
     retry: Arc<RetryRuntime>,
-    maintenance: OnceLock<(AdmissionHook, ThrottleHook)>,
     #[cfg(test)]
     throttle: Mutex<std::collections::VecDeque<Result<()>>>,
 }
@@ -72,7 +68,6 @@ impl TransactionManager {
             owners: Mutex::new(BTreeMap::new()),
             limits: OnceLock::new(),
             retry,
-            maintenance: OnceLock::new(),
             #[cfg(test)]
             throttle: Mutex::default(),
         }
@@ -86,13 +81,6 @@ impl TransactionManager {
 
     pub(super) fn enable_limits(&self) {
         self.limits.get_or_init(Limits::new);
-    }
-
-    pub(super) fn set_maintenance_hooks(&self, admitted: AdmissionHook, throttle: ThrottleHook) {
-        assert!(
-            self.maintenance.set((admitted, throttle)).is_ok(),
-            "maintenance already bound"
-        );
     }
 
     pub(super) fn create(&self) -> Result<Arc<KernelTransaction>> {
@@ -119,9 +107,8 @@ impl TransactionManager {
         Ok(transaction)
     }
 
-    pub(super) fn abort_old(&self, ids: &[TransactionId]) {
+    pub(super) fn abort_old(&self, ids: Vec<TransactionId>) {
         let kernel = self.kernel();
-        let ids = ids.to_vec();
         drop(own(Box::pin(async move {
             // Checkpoint selection can run under the log writer lock.
             tokio::task::yield_now().await;
@@ -229,8 +216,8 @@ impl TransactionManager {
             record.kind,
             RecordKind::Begin { .. } | RecordKind::Operation { .. }
         ) {
-            if let Some((_, throttle)) = self.maintenance.get() {
-                throttle()?;
+            if let Some(checkpoints) = kernel.checkpoints()? {
+                checkpoints.throttle()?;
             }
             #[cfg(test)]
             if let Some(outcome) = self.throttle.lock().unwrap().pop_front() {
@@ -247,17 +234,17 @@ impl TransactionManager {
     }
 
     pub(super) fn needs_group_commit(&self, record: &Record) -> bool {
-        let maintenance =
-            self.maintenance
-                .get()
-                .is_some_and(|(admitted, _)| match admitted(record) {
-                    Ok(requested) => requested,
-                    Err(error) => {
-                        self.kernel().faults.report_checkpoint_fault(error);
-                        false
-                    }
-                });
-        maintenance
+        let kernel = self.kernel();
+        let truncate_head = match kernel.checkpoints().and_then(|checkpoints| {
+            checkpoints.map_or(Ok(false), |manager| manager.after_record(record))
+        }) {
+            Ok(inserted) => inserted,
+            Err(error) => {
+                kernel.faults.report_checkpoint_fault(error);
+                false
+            }
+        };
+        truncate_head
             || matches!(
                 record.kind,
                 RecordKind::Begin { single: true, .. } | RecordKind::End { .. }

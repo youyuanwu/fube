@@ -10,6 +10,7 @@
 #![allow(dead_code, reason = "A0 kernels are private, awaiting A1 integration")]
 
 pub(crate) mod checkpoint;
+mod checkpoint_manager;
 pub(crate) mod composite;
 pub(crate) mod copy;
 pub(crate) mod copy_codec;
@@ -17,7 +18,7 @@ pub(crate) mod copy_sender;
 pub(crate) mod identity;
 pub(crate) mod limits;
 mod log_records_dispatcher;
-pub(crate) mod maintenance;
+mod log_truncation_manager;
 pub(crate) mod map;
 pub(crate) mod memory_log;
 pub(crate) mod named;

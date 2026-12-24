@@ -6,12 +6,12 @@
 //! rather than retaining native asynchronous flush workers.
 
 use super::{
+    checkpoint_manager::CheckpointManager,
     copy::drain_state,
     copy_codec::{CopyHeader, CopyMessage, CopyMetadata, Stage},
-    maintenance::Maintenance,
     processor::KernelManager,
     record::{Record, RecordKind},
-    runtime::{RuntimeConfig, VolatileRuntime},
+    runtime::VolatileRuntime,
     runtime_owner::ProviderOwner,
     status::Status,
     transaction::own,
@@ -32,7 +32,6 @@ pub(super) struct Generation {
 pub(super) struct SecondaryDrainManager {
     owner: Arc<ProviderOwner>,
     memory_bytes: usize,
-    index_interval: u64,
     generation: Mutex<Option<Arc<Generation>>>,
     full_copy_unfinished: AtomicBool,
     #[cfg(test)]
@@ -55,7 +54,7 @@ impl FirstCheckpoint {
     // or at two different positions inside a copied batch.
     async fn advance(
         &mut self,
-        maintenance: &Maintenance,
+        checkpoints: &CheckpointManager,
         tail: i64,
         failure: &mut Option<Error>,
     ) -> Result<()> {
@@ -63,13 +62,13 @@ impl FirstCheckpoint {
             return Ok(());
         }
         if !self.started && tail == self.checkpoint {
-            maintenance
+            checkpoints
                 .start_checkpoint(true)?
                 .ok_or_else(|| Status::InvalidOperation.error())?;
             self.started = true;
         }
         if self.started && !self.completed && tail == self.upto {
-            match maintenance.finish_copy(self.upto).await {
+            match checkpoints.finish_copy(self.upto).await {
                 Ok(()) => self.completed = true,
                 Err(error) => *failure = Some(error),
             }
@@ -79,11 +78,10 @@ impl FirstCheckpoint {
 }
 
 impl SecondaryDrainManager {
-    pub(super) fn new(owner: Arc<ProviderOwner>, config: &RuntimeConfig) -> Self {
+    pub(super) fn new(owner: Arc<ProviderOwner>, memory_bytes: usize) -> Self {
         Self {
             owner,
-            memory_bytes: config.memory_bytes,
-            index_interval: config.log_settings.index_interval(),
+            memory_bytes,
             generation: Mutex::new(None),
             full_copy_unfinished: AtomicBool::new(false),
             #[cfg(test)]
@@ -131,13 +129,12 @@ impl SecondaryDrainManager {
         *runtime.secondary.generation.lock().unwrap() = Some(generation.clone());
         drop(own(Box::pin(async move {
             let drain = &runtime.secondary;
-            let maintenance = runtime.maintenance();
             let result = async {
-                let copied = drain.drain_copy(copy, &maintenance).await;
+                let copied = drain.drain_copy(copy, &runtime.checkpoints).await;
                 generation.copy_done.complete(copied.clone());
                 copied?;
                 let stream = runtime.state_replicator().get_replication_stream()?;
-                drain.drain_replication(stream, &maintenance).await
+                drain.drain_replication(stream, &runtime.checkpoints).await
             }
             .await;
             if let Err(error) = &result {
@@ -179,7 +176,7 @@ impl SecondaryDrainManager {
     async fn drain_copy(
         &self,
         stream: Arc<dyn IOperationStream>,
-        maintenance: &Maintenance,
+        checkpoints: &CheckpointManager,
     ) -> Result<()> {
         let Some(header) = stream.get_operation(Cancellation::default()).await? else {
             return Ok(());
@@ -197,8 +194,8 @@ impl SecondaryDrainManager {
                 }
                 Ok(())
             }
-            Stage::State => self.drain_full(stream.as_ref(), maintenance).await,
-            Stage::Log => self.drain_log(stream.as_ref(), maintenance, None).await,
+            Stage::State => self.drain_full(stream.as_ref(), checkpoints).await,
+            Stage::Log => self.drain_log(stream.as_ref(), checkpoints, None).await,
             _ => Err(Status::NotImplemented.error()),
         }
     }
@@ -206,7 +203,7 @@ impl SecondaryDrainManager {
     async fn drain_full(
         &self,
         stream: &dyn IOperationStream,
-        maintenance: &Maintenance,
+        checkpoints: &CheckpointManager,
     ) -> Result<()> {
         self.full_copy_unfinished.store(true, Ordering::Release);
         let manager = &self.owner.manager;
@@ -222,8 +219,8 @@ impl SecondaryDrainManager {
         };
         let metadata = CopyMetadata::decode_payload(&payload)?;
         manager.processing_drained().await;
-        maintenance.stop().await;
-        maintenance.resume();
+        checkpoints.stop().await;
+        checkpoints.resume();
         manager.reset_copy_log(&metadata, self.memory_bytes)?;
         self.owner
             .read_after
@@ -254,17 +251,17 @@ impl SecondaryDrainManager {
         };
         let result = async {
             first
-                .advance(maintenance, metadata.starting, &mut failure)
+                .advance(checkpoints, metadata.starting, &mut failure)
                 .await?;
             self.acknowledge(progress, "copy")?;
             if let Some(error) = failure {
                 return Err(error);
             }
-            self.drain_log(stream, maintenance, Some(&mut first)).await
+            self.drain_log(stream, checkpoints, Some(&mut first)).await
         }
         .await;
         if result.is_err() && first.started && !first.completed {
-            maintenance.settle_failed_copy(first.upto).await;
+            checkpoints.settle_failed_copy(first.upto).await;
         }
         if result.is_ok() {
             // Only the lifecycle owner publishes readiness after provider roles.
@@ -296,7 +293,7 @@ impl SecondaryDrainManager {
     async fn drain_log(
         &self,
         stream: &dyn IOperationStream,
-        maintenance: &Maintenance,
+        checkpoints: &CheckpointManager,
         mut first: Option<&mut FirstCheckpoint>,
     ) -> Result<()> {
         let manager = &self.owner.manager;
@@ -334,21 +331,12 @@ impl SecondaryDrainManager {
                 if let Some(activity) = activity {
                     if let Err(error) = activity.flush.wait().await.as_ref() {
                         failure.get_or_insert(error.clone());
-                    } else if !epoch {
-                        let tail = manager.tail();
-                        match first.as_ref() {
-                            Some(copy) if tail < copy.checkpoint => {
-                                manager.index_if_needed(self.index_interval)?;
-                            }
-                            Some(copy) if tail == copy.checkpoint => {}
-                            _ => {
-                                maintenance.after_record(activity.node.record())?;
-                            }
-                        }
+                    } else {
+                        checkpoints.after_record(activity.node.record())?;
                     }
                 }
                 if let Some(copy) = first.as_deref_mut() {
-                    copy.advance(maintenance, manager.tail(), &mut failure)
+                    copy.advance(checkpoints, manager.tail(), &mut failure)
                         .await?;
                 }
             }
@@ -374,7 +362,7 @@ impl SecondaryDrainManager {
     async fn drain_replication(
         &self,
         stream: Arc<dyn IOperationStream>,
-        maintenance: &Maintenance,
+        checkpoints: &CheckpointManager,
     ) -> Result<()> {
         let manager = &self.owner.manager;
         while let Some(operation) = stream.get_operation(Cancellation::default()).await? {
@@ -388,9 +376,9 @@ impl SecondaryDrainManager {
                 let activity = manager.replay_decoded(record)?;
                 manager.flush(Ok(()));
                 activity.flush.wait().await.as_ref().clone()?;
-                maintenance.after_record(activity.node.record())?;
+                checkpoints.after_record(activity.node.record())?;
                 if matches!(activity.node.record().kind, RecordKind::Barrier { .. }) {
-                    maintenance.block_secondary(false).await;
+                    checkpoints.block_secondary().await;
                 }
             }
             self.acknowledge(operation, "replication")?;

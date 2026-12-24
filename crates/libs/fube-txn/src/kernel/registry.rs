@@ -1324,7 +1324,7 @@ impl LocalStateCallbacks for Registry {
     }
     fn cleanup(&self, _: Cancellation) -> ApiFuture<'_, ()> {
         Box::pin(async move {
-            self.cleanup_before(self.runtime()?.maintenance().safe_lsn())
+            self.cleanup_before(self.runtime()?.checkpoints.safe_lsn())
                 .await
         })
     }
