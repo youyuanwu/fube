@@ -4,7 +4,7 @@
 while keeping one serialized Rust engine per replica. Refactor the existing
 crate in place, preserving its public API, transport and runtime integration.
 
-This is the **target design**. [ReplicatorState](../../crates/libs/fube-data/src/replicator_state.rs)
+[ReplicatorState](../../crates/libs/fube-data/src/replicator_state.rs)
 owns lifecycle transitions and role eligibility. [ReplicationQueueManager](../../crates/libs/fube-data/src/replication_queue_manager.rs)
 owns queue policy. [SecondaryCopyReceiver](../../crates/libs/fube-data/src/secondary_copy_receiver.rs)
 and [SecondaryReplicationReceiver](../../crates/libs/fube-data/src/secondary_replication_receiver.rs)
@@ -19,7 +19,8 @@ membership, quorum and catch-up progress. [ReplicationSession](../../crates/libs
 tracks one peer's progress. [CopySender](../../crates/libs/fube-data/src/copy_sender.rs)
 manages its snapshot and build completion. Both use [ReliableOperationSender](../../crates/libs/fube-data/src/reliable_operation_sender.rs)
 for delivery and retries. The [engine owner](../../crates/libs/fube-data/src/engine.rs)
-coordinates these components and provider callbacks.
+coordinates callbacks. [OperationDelivery](../../crates/libs/fube-data/src/operation_delivery.rs)
+shares one bounded capture budget between the two service streams.
 
 ## Scope and authority
 
@@ -35,10 +36,11 @@ durability or commit an upper-layer transaction.
 FabricReplicator                 Public control and state views
 └── Engine                       Event ordering, resources and shutdown
     ├── ReplicatorState          Lifecycle and legal transitions
+    ├── OperationDelivery        Stream lifetime, permits and ACK deadlines
+    ├── ReplicationQueueManager  Transferable history and queue policy
     └── Active role
         ├── PrimaryReplicator
         │   └── ReplicaManager   Membership, quorum and catch-up
-        │       ├── ReplicationQueueManager
         │       └── ReplicationSession per peer
         │           ├── ReliableOperationSender
         │           └── CopySender during build
@@ -75,6 +77,8 @@ The primary checks write access before assigning a sequence number. The
 service applies the accepted operation locally before waiting for quorum.
 Canceling that wait does not undo the write. On a secondary, the service
 acknowledges each operation after applying it, not merely after receiving it.
+An acknowledged operation still occupies a capture slot while the service
+holds it. Releasing the last reference wakes blocked delivery.
 
 ### Configuration, quorum and retention
 
@@ -121,10 +125,7 @@ copy. Demotion creates fresh streams and retains committed queue history
 within the secondary's capacity without applying those operations again.
 Retired streams and late ACKs cannot affect a new role.
 
-## Migration and verification
-
-Next, simplify the remaining engine orchestration and repeat native qualification.
-Keep scheduling and cleanup in the engine.
+## Verification
 
 For each component, compare against the [native V1 source][sf], test its
 decisions without a network, then verify integration through the public API.

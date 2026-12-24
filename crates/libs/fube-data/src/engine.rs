@@ -59,6 +59,8 @@ use fube_core::hosting::{OwnedCall, OwnedCallPermit};
 mod binding;
 #[path = "copy_sender.rs"]
 mod copy_sender;
+#[path = "operation_delivery.rs"]
+mod operation_delivery;
 #[path = "primary_replicator.rs"]
 mod primary_replicator;
 #[path = "replica_manager.rs"]
@@ -75,8 +77,9 @@ use fube_core::{
     ReplicaInformation as SdkReplicaInformation, ReplicaSetConfig,
     ReplicaSetQuorumMode as CatchUpMode,
 };
+use operation_delivery::{ApplyAck, OperationDelivery};
 use primary_replicator::PrimaryReplicator;
-use replica_manager::ConfigurationChange;
+use replica_manager::{ConfigurationChange, RemovalStatus};
 use replication_session::ReplicationSession;
 use serde::{ser::SerializeStruct, Serialize, Serializer};
 use tokio::{
@@ -91,11 +94,11 @@ use crate::{
     replication_queue_manager::ReplicationQueueManager,
     replicator_state::{ReplicatorState, RoleTransition, Shutdown},
     secondary_replication_receiver::Dispatch,
-    secondary_replicator::SecondaryReplicator,
+    secondary_replicator::{SecondaryReplicator, StreamKind},
     transport::{Incoming, PeerTransport, SourceTarget},
     wire::{Actor, Body, Endpoint, NativeOperationKind, Packet},
-    Acknowledgment, Cancellation, Epoch, Error, IOperationDataStream, IStateProvider, Operation,
-    OperationData, OperationStream, Progress, ReplicaRole, Result, Settings,
+    Cancellation, Epoch, Error, IOperationDataStream, IStateProvider, OperationData,
+    OperationStream, Progress, ReplicaRole, Result, Settings,
 };
 
 #[cfg(test)]
@@ -560,10 +563,7 @@ impl Engine {
         let (commands, command_rx) = mpsc::channel(settings.control_messages);
         let (writes, write_rx) = mpsc::channel(settings.queue_operations);
         let (ack_tx, ack_rx) = mpsc::channel(settings.provider_operations);
-        let (replication_tx, replication_rx) = mpsc::channel(settings.provider_operations);
-        let (copy_tx, copy_rx) = mpsc::channel(settings.provider_operations);
-        let replication = Arc::new(OperationStream::new(replication_rx));
-        let copy = Arc::new(OperationStream::new(copy_rx));
+        let (delivery, streams) = OperationDelivery::new(settings.provider_operations, ack_tx);
         let (stop, stop_rx) = watch::channel(None);
         let shared = Arc::new(Shared {
             partition: Mutex::new(partition),
@@ -593,7 +593,7 @@ impl Engine {
             command_enqueued: Mutex::new(None),
             #[cfg(any(test, feature = "test-hooks"))]
             epoch_entries: std::sync::atomic::AtomicUsize::new(0),
-            streams: Mutex::new(StreamViews { replication, copy }),
+            streams: Mutex::new(streams),
             #[cfg(test)]
             copy_job_pause: Mutex::new(None),
             events: broadcast::channel(64).0,
@@ -702,9 +702,7 @@ impl Engine {
                         state_settings,
                         state_shared,
                         initial,
-                        ack_tx,
-                        replication_tx,
-                        copy_tx,
+                        delivery,
                         state_host,
                         capabilities,
                         #[cfg(test)]
@@ -1583,13 +1581,6 @@ struct AuthorizedCommand {
     cleanup: Option<Arc<CommandCleanup>>,
 }
 
-#[derive(Clone, Copy)]
-struct ApplyAck {
-    revision: u64,
-    copy: bool,
-    sequence: i64,
-}
-
 enum ControlKind {
     Epoch {
         epoch: Epoch,
@@ -1658,7 +1649,7 @@ enum Event {
     Prequeue(Result<()>),
     Cleanup,
     Deadline,
-    ReplicationRead,
+    DeliveryReady,
     Ack(ApplyAck),
     Command(AuthorizedCommand),
     Job(Option<std::result::Result<(Job, Result<JobValue>), tokio::task::JoinError>>),
@@ -1668,21 +1659,50 @@ enum Event {
     Retry,
 }
 
-struct Removal {
-    replica: ReplicaInformation,
-    reason: ReplicaRemoval,
-    cancellation: Cancellation,
+struct MembershipReceipt {
     reply: Reply<()>,
     disposal: DisposalBatch,
-    result: Option<Result<()>>,
+    cancellation: Cancellation,
     deadline: Instant,
+    outcome: MembershipOutcome,
 }
-struct ConfigurationReceipt {
-    reply: Reply<()>,
-    disposal: DisposalBatch,
-    cancellation: Cancellation,
-    deadline: Instant,
-    result: Result<()>,
+
+enum MembershipOutcome {
+    Finished(Result<()>),
+    RetryRemoval(ReplicaInformation, ReplicaRemoval),
+}
+
+impl MembershipOutcome {
+    fn removal(
+        replica: ReplicaInformation,
+        reason: ReplicaRemoval,
+        result: Result<RemovalStatus>,
+    ) -> Self {
+        match result {
+            Ok(RemovalStatus::WaitingForDisposal) => Self::RetryRemoval(replica, reason),
+            Ok(RemovalStatus::Complete) => Self::Finished(Ok(())),
+            Err(error) => Self::Finished(Err(error)),
+        }
+    }
+}
+
+impl MembershipReceipt {
+    fn publish_or_defer(self, pending: &mut Vec<Self>) {
+        if self.disposal.is_complete() {
+            if let MembershipOutcome::Finished(result) = self.outcome {
+                let result = if self.cancellation.is_cancelled() {
+                    Err(Error::Closed)
+                } else if Instant::now() >= self.deadline {
+                    Err(Error::Timeout)
+                } else {
+                    result.and(self.disposal.result())
+                };
+                let _ = self.reply.send(result);
+                return;
+            }
+        }
+        pending.push(self);
+    }
 }
 
 struct Owner {
@@ -1702,16 +1722,12 @@ struct Owner {
     primary: PrimaryReplicator,
     secondary: Option<SecondaryReplicator>,
     copy_charges: BTreeMap<i64, Arc<Charge>>,
-    apply_deadlines: BTreeMap<(bool, i64), Instant>,
-    dispatch_permits: BTreeMap<(bool, i64), Arc<OwnedSemaphorePermit>>,
+    delivery: OperationDelivery,
     control: Option<Control>,
-    removals: Vec<Removal>,
-    configurations: Vec<ConfigurationReceipt>,
+    removals: Vec<MembershipReceipt>,
+    configurations: Vec<MembershipReceipt>,
     jobs: JoinSet<(Job, Result<JobValue>)>,
     access_jobs: JoinSet<(Submit, Result<()>)>,
-    ack_tx: mpsc::Sender<ApplyAck>,
-    replication_tx: Option<mpsc::Sender<Operation>>,
-    copy_tx: Option<mpsc::Sender<Operation>>,
     fault: Option<Error>,
     host: Option<HostServices>,
     #[cfg(test)]
@@ -1754,9 +1770,7 @@ impl Owner {
         settings: Settings,
         shared: Arc<Shared>,
         queue: OperationQueue,
-        ack_tx: mpsc::Sender<ApplyAck>,
-        replication_tx: mpsc::Sender<Operation>,
-        copy_tx: mpsc::Sender<Operation>,
+        delivery: OperationDelivery,
         host: Option<HostServices>,
         capabilities: crate::extensions::StateProviderCapabilities,
         #[cfg(test)] fixture_control: Option<Arc<dyn FixtureControl>>,
@@ -1778,16 +1792,12 @@ impl Owner {
             epoch: None,
             secondary: None,
             copy_charges: BTreeMap::new(),
-            apply_deadlines: BTreeMap::new(),
-            dispatch_permits: BTreeMap::new(),
+            delivery,
             control: None,
             removals: Vec::new(),
             configurations: Vec::new(),
             jobs: JoinSet::new(),
             access_jobs: JoinSet::new(),
-            ack_tx,
-            replication_tx: Some(replication_tx),
-            copy_tx: Some(copy_tx),
             fault: None,
             host,
             #[cfg(test)]
@@ -1816,7 +1826,7 @@ impl Owner {
                 .control
                 .iter()
                 .map(|control| control.started)
-                .chain(self.apply_deadlines.values().copied())
+                .chain(self.delivery.oldest_pending())
                 .min()
                 .map(|started| started + self.settings.callback_timeout)
                 .into_iter()
@@ -1859,6 +1869,7 @@ impl Owner {
                 } => Event::Deadline,
                 _ = self.primary.catch_up_cancelled() => Event::Deadline,
                 Some(ack) = acks.recv() => Event::Ack(ack),
+                _ = self.delivery.capacity_available(&self.shared) => Event::DeliveryReady,
                 Some(command) = commands.recv() => Event::Command(command),
                 result = self.jobs.join_next(), if !self.jobs.is_empty() => Event::Job(result),
                 _ = async {
@@ -1866,7 +1877,7 @@ impl Owner {
                     stream.reader_requested().await;
                 }, if self.secondary.as_ref().is_some_and(|secondary|
                     !secondary.replication.dispatched_through(self.queue.progress().received)
-                ) => Event::ReplicationRead,
+                ) => Event::DeliveryReady,
                 Some((packet, source)) = incoming.recv_bound() => Event::Packet(packet, source),
                 result = std::future::poll_fn(|cx| {
                     let mut calls = self.shared.prequeue_calls.lock().unwrap();
@@ -1914,7 +1925,7 @@ impl Owner {
                         self.fail(error);
                     }
                 }
-                Event::Cleanup | Event::Deadline | Event::ReplicationRead => {}
+                Event::Cleanup | Event::Deadline | Event::DeliveryReady => {}
                 Event::Ack(ack) => {
                     if let Err(error) = self.apply_ack(ack) {
                         self.fail(error);
@@ -2093,8 +2104,7 @@ impl Owner {
         for reply in self.replies.drain(..) {
             reply.finish().await;
         }
-        self.replication_tx.take();
-        self.copy_tx.take();
+        self.delivery.finish_dispatch();
         let error = self.fault.clone().unwrap_or(Error::Closed);
         self.primary.cancel_pending(error.clone());
         if let Some(control) = self.control.take() {
@@ -2111,13 +2121,9 @@ impl Owner {
         for (_, reply) in self.initial_replies.drain(..) {
             let _ = reply.send(Err(error.clone()));
         }
-        for waiter in self.removals.drain(..) {
+        for waiter in self.removals.drain(..).chain(self.configurations.drain(..)) {
             waiter.disposal.wait().await?;
             let _ = waiter.reply.send(Err(error.clone()));
-        }
-        for configuration in self.configurations.drain(..) {
-            configuration.disposal.wait().await?;
-            let _ = configuration.reply.send(Err(error.clone()));
         }
         for peer in self.primary.replicas.sessions_mut() {
             if let Some(build) = peer.build.as_mut() {
@@ -2132,7 +2138,7 @@ impl Owner {
         while commands.try_recv().is_ok() {}
         while writes.try_recv().is_ok() {}
         self.charges.clear();
-        self.dispatch_permits.clear();
+        self.delivery.clear_pending();
         self.secondary = None;
         self.copy_charges.clear();
         self.queue
@@ -2590,18 +2596,14 @@ impl Owner {
                     } else {
                         self.configure(current, previous, native_prewrite, proof.is_some())
                     };
-                let disposal = capture.finish();
-                if !disposal.is_complete() {
-                    self.configurations.push(ConfigurationReceipt {
-                        reply,
-                        disposal,
-                        cancellation,
-                        deadline,
-                        result,
-                    });
-                } else {
-                    let _ = reply.send(result.and(disposal.result()));
+                MembershipReceipt {
+                    reply,
+                    disposal: capture.finish(),
+                    cancellation,
+                    deadline,
+                    outcome: MembershipOutcome::Finished(result),
                 }
+                .publish_or_defer(&mut self.configurations);
             }
             Command::CatchUp(mode, cancellation, reply) => {
                 if let Err(error) = self.state.require_primary() {
@@ -2633,32 +2635,14 @@ impl Owner {
                             .replicas
                             .remove(&replica, reason, &self.transport)
                     };
-                let disposal = capture.finish();
-                if matches!(
-                    result,
-                    Err(Error::ResourceLimit("enumeration disposal still pending"))
-                ) || !disposal.is_complete()
-                {
-                    let result = if matches!(
-                        result,
-                        Err(Error::ResourceLimit("enumeration disposal still pending"))
-                    ) {
-                        None
-                    } else {
-                        Some(result)
-                    };
-                    self.removals.push(Removal {
-                        replica,
-                        reason,
-                        cancellation,
-                        reply,
-                        disposal,
-                        result,
-                        deadline,
-                    });
-                } else {
-                    let _ = reply.send(result.and(disposal.result()));
+                MembershipReceipt {
+                    reply,
+                    disposal: capture.finish(),
+                    cancellation,
+                    deadline,
+                    outcome: MembershipOutcome::removal(replica, reason, result),
                 }
+                .publish_or_defer(&mut self.removals);
             }
         }
     }
@@ -3225,108 +3209,15 @@ impl Owner {
         }
     }
 
-    fn operation(
-        &self,
-        copy: bool,
-        sequence: i64,
-        epoch: Epoch,
-        data: OperationData,
-    ) -> Result<(Operation, Arc<OwnedSemaphorePermit>)> {
-        let permit = Arc::new(
-            self.shared
-                .callbacks
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| Error::ResourceLimit("dispatched provider operations"))?,
-        );
-        let capture_permit = permit.clone();
-        let charge = if copy {
-            self.copy_charges.get(&sequence)
-        } else {
-            self.charges.get(&sequence)
-        }
-        .cloned()
-        .ok_or(Error::Protocol("dispatch lost its data ownership charge"))?;
-        let shared: Weak<Shared> = Arc::downgrade(&self.shared);
-        let revision = self.shared.revision.load(Ordering::Acquire);
-        let sender = self.ack_tx.clone();
-        Ok((
-            Operation {
-                sequence,
-                epoch,
-                data,
-                acknowledgment: Acknowledgment::new(move || {
-                    let _keep_permit_until_capture_disposal = &capture_permit;
-                    let _keep_bytes_until_capture_disposal = &charge;
-                    let shared = shared.upgrade().ok_or(Error::Closed)?;
-                    if shared.stopped.load(Ordering::Acquire)
-                        || shared.revision.load(Ordering::Acquire) != revision
-                    {
-                        return Err(Error::Closed);
-                    }
-                    sender
-                        .try_send(ApplyAck {
-                            revision,
-                            copy,
-                            sequence,
-                        })
-                        .map_err(|_| Error::Closed)
-                }),
-            },
-            permit,
-        ))
-    }
-
     fn apply_ack(&mut self, ack: ApplyAck) -> Result<()> {
         if ack.revision != self.shared.revision.load(Ordering::Acquire) {
             return Ok(());
         }
         let secondary = self.secondary.as_mut().ok_or(Error::Closed)?;
-        if let Some(applied) = secondary.acknowledge(&mut self.queue, ack.copy, ack.sequence)? {
+        if let Some(applied) = secondary.acknowledge(&mut self.queue, ack.stream, ack.sequence)? {
             self.copy_charges.retain(|sequence, _| *sequence > applied);
         }
-        self.apply_deadlines.remove(&(ack.copy, ack.sequence));
-        self.dispatch_permits.remove(&(ack.copy, ack.sequence));
-        Ok(())
-    }
-
-    fn dispatch_copy(&mut self) -> Result<()> {
-        while let Some(entry) = self
-            .secondary
-            .as_ref()
-            .and_then(|session| session.copy.next())
-            .cloned()
-        {
-            let (operation, permit) =
-                match self.operation(true, entry.sequence, entry.epoch, entry.data) {
-                    Ok(operation) => operation,
-                    Err(Error::ResourceLimit(_)) => break,
-                    Err(error) => return Err(error),
-                };
-            let sender = self.copy_tx.as_ref().ok_or(Error::Closed)?;
-            match sender.try_send(operation) {
-                Ok(()) => {
-                    self.dispatch_permits.insert((true, entry.sequence), permit);
-                    self.secondary
-                        .as_mut()
-                        .ok_or(Error::Closed)?
-                        .copy
-                        .mark_dispatched(entry.sequence)?;
-                    self.apply_deadlines
-                        .insert((true, entry.sequence), Instant::now());
-                }
-                Err(mpsc::error::TrySendError::Full(_)) => break,
-                Err(_) => return Err(Error::Closed),
-            }
-        }
-
-        if self
-            .secondary
-            .as_ref()
-            .is_some_and(|s| s.copy.dispatch_finished())
-        {
-            self.copy_tx.take();
-        }
+        self.delivery.acknowledged(ack);
         Ok(())
     }
 
@@ -3334,50 +3225,64 @@ impl Owner {
         if !self.state.has_secondary() {
             return Ok(());
         }
-        self.dispatch_copy()?;
+        let Some(secondary) = &mut self.secondary else {
+            return Ok(());
+        };
+        while let Some(entry) = secondary.copy.next() {
+            if !self.delivery.try_dispatch(
+                &self.shared,
+                StreamKind::Copy,
+                entry,
+                &self.copy_charges,
+            )? {
+                break;
+            }
+            secondary.copy.mark_dispatched(entry.sequence)?;
+        }
+        if secondary.copy.dispatch_finished() {
+            self.delivery.finish_copy();
+        }
         let drain_boundary = match self.control.as_ref() {
             Some(Control {
                 kind: ControlKind::Epoch { boundary, .. },
                 running: false,
                 drain_barrier: None,
                 ..
-            }) if self.state.role() != ReplicaRole::Primary => *boundary,
+            }) => *boundary,
             Some(_) => return Ok(()),
             None => self.queue.progress().received,
         };
-        while let Some(secondary) = &mut self.secondary {
-            let Some(next) = secondary
-                .replication
-                .next(self.queue.history(), drain_boundary)?
-            else {
-                break;
-            };
-            let reader_waiting = || {
+        while let Some(next) = secondary.next_replication(
+            self.queue.history(),
+            drain_boundary,
+            self.control.is_some(),
+            || {
                 self.shared
                     .streams
                     .lock()
                     .unwrap()
                     .replication
                     .has_waiting_reader()
-            };
-            let entry = match next {
-                // A copy-first consumer must not lose its last capture slot or
-                // start an apply timeout for replication it has not requested.
-                Dispatch::Operation(_) if !secondary.copy.is_complete() && !reader_waiting() => {
-                    break
+            },
+        )? {
+            match next {
+                Dispatch::Operation(entry) => {
+                    if !self.delivery.try_dispatch(
+                        &self.shared,
+                        StreamKind::Replication,
+                        entry,
+                        &self.charges,
+                    )? {
+                        break;
+                    }
+                    secondary.replication.mark_dispatched(entry.sequence)?;
                 }
-                Dispatch::Operation(entry) => entry.clone(),
                 Dispatch::UpdateEpoch {
-                    epoch,
-                    boundary,
-                    after_ack,
+                    epoch, boundary, ..
                 } => {
                     if let Some(control) = self.control.as_mut() {
                         control.drain_barrier = Some((epoch, boundary));
                     } else {
-                        if !after_ack && !reader_waiting() {
-                            break;
-                        }
                         self.control = Some(Control {
                             kind: ControlKind::Barrier { epoch, boundary },
                             cancellation: Cancellation::default(),
@@ -3390,28 +3295,6 @@ impl Owner {
                     }
                     break;
                 }
-            };
-            let (operation, permit) =
-                match self.operation(false, entry.sequence, entry.epoch, entry.data) {
-                    Ok(operation) => operation,
-                    Err(Error::ResourceLimit(_)) => break,
-                    Err(error) => return Err(error),
-                };
-            let sender = self.replication_tx.as_ref().ok_or(Error::Closed)?;
-            match sender.try_send(operation) {
-                Ok(()) => {
-                    self.dispatch_permits
-                        .insert((false, entry.sequence), permit);
-                    self.secondary
-                        .as_mut()
-                        .ok_or(Error::Closed)?
-                        .replication
-                        .mark_dispatched(entry.sequence)?;
-                    self.apply_deadlines
-                        .insert((false, entry.sequence), Instant::now());
-                }
-                Err(mpsc::error::TrySendError::Full(_)) => break,
-                Err(_) => return Err(Error::Closed),
             }
         }
         Ok(())
@@ -3459,9 +3342,9 @@ impl Owner {
             }
         }
         if self
-            .apply_deadlines
-            .values()
-            .any(|started| started.elapsed() >= self.settings.callback_timeout)
+            .delivery
+            .oldest_pending()
+            .is_some_and(|started| started.elapsed() >= self.settings.callback_timeout)
         {
             return Err(Error::Timeout);
         }
@@ -3475,63 +3358,7 @@ impl Owner {
             }
         }
         self.start_control();
-        let mut configurations = Vec::new();
-        for pending in std::mem::take(&mut self.configurations) {
-            if pending.disposal.is_complete() {
-                let result = if pending.cancellation.is_cancelled() {
-                    Err(Error::Closed)
-                } else if Instant::now() >= pending.deadline {
-                    Err(Error::Timeout)
-                } else {
-                    pending.result.and(pending.disposal.result())
-                };
-                let _ = pending.reply.send(result);
-            } else {
-                configurations.push(pending);
-            }
-        }
-        self.configurations = configurations;
-        let mut removals = Vec::new();
-        for mut removal in std::mem::take(&mut self.removals) {
-            let cleanup = removal.reply.cleanup.clone();
-            let _enrollment = cleanup.as_ref().map(|cleanup| cleanup.enter());
-            if !removal.disposal.is_complete() {
-                removals.push(removal);
-                continue;
-            }
-            let result = match removal.result.take() {
-                Some(result) => result,
-                None => {
-                    let capture = self.shared.disposal.capture();
-                    let result = self.primary.replicas.remove(
-                        &removal.replica,
-                        removal.reason,
-                        &self.transport,
-                    );
-                    removal.disposal.append(capture.finish());
-                    result
-                }
-            };
-            if matches!(
-                result,
-                Err(Error::ResourceLimit("enumeration disposal still pending"))
-            ) {
-                removals.push(removal);
-            } else if !removal.disposal.is_complete() {
-                removal.result = Some(result);
-                removals.push(removal);
-            } else {
-                let result = if removal.cancellation.is_cancelled() {
-                    Err(Error::Closed)
-                } else if Instant::now() >= removal.deadline {
-                    Err(Error::Timeout)
-                } else {
-                    result.and(removal.disposal.result())
-                };
-                let _ = removal.reply.send(result);
-            }
-        }
-        self.removals = removals;
+        self.advance_membership();
         self.dispatch()?;
         self.start_control();
         if self.active_primary_epoch().is_some() {
@@ -3547,6 +3374,28 @@ impl Owner {
         }
         self.primary.update_catch_up(&self.queue);
         Ok(())
+    }
+
+    fn advance_membership(&mut self) {
+        for receipt in std::mem::take(&mut self.configurations) {
+            receipt.publish_or_defer(&mut self.configurations);
+        }
+        for mut receipt in std::mem::take(&mut self.removals) {
+            let cleanup = receipt.reply.cleanup.clone();
+            let _enrollment = cleanup.as_ref().map(|cleanup| cleanup.enter());
+            if receipt.disposal.is_complete() {
+                if let MembershipOutcome::RetryRemoval(replica, reason) = receipt.outcome {
+                    let capture = self.shared.disposal.capture();
+                    let result = self
+                        .primary
+                        .replicas
+                        .remove(&replica, reason, &self.transport);
+                    receipt.disposal.append(capture.finish());
+                    receipt.outcome = MembershipOutcome::removal(replica, reason, result);
+                }
+            }
+            receipt.publish_or_defer(&mut self.removals);
+        }
     }
 
     fn start_control(&mut self) {
@@ -3620,8 +3469,7 @@ impl Owner {
             }
             // Successful dispatch EOS must precede the service processing/ACK
             // drain: upper consumers may flush held ACKs only after EOS.
-            self.replication_tx.take();
-            self.copy_tx.take();
+            self.delivery.finish_dispatch();
         }
         if matches!(
             &control.kind,
@@ -3960,7 +3808,7 @@ impl Owner {
                 }
                 if role != self.state.role() || self.epoch != Some(epoch) {
                     self.shared.revision.fetch_add(1, Ordering::AcqRel);
-                    self.apply_deadlines.clear();
+                    self.delivery.clear_pending();
                 }
                 if role == ReplicaRole::ActiveSecondary && self.state.role() == ReplicaRole::Primary
                 {
@@ -3970,20 +3818,8 @@ impl Owner {
                         epoch,
                         self.queue.progress(),
                     )?);
-                    let (replication_tx, replication_rx) =
-                        mpsc::channel(self.settings.provider_operations);
-                    let (copy_tx, copy_rx) = mpsc::channel(self.settings.provider_operations);
-                    let mut views = self.shared.streams.lock().unwrap();
-                    // Only the old role's views terminate; never revive a
-                    // receiver already handed to a previous consumer.
-                    *views = StreamViews {
-                        replication: Arc::new(OperationStream::new(replication_rx)),
-                        copy: Arc::new(OperationStream::new(copy_rx)),
-                    };
-                    self.replication_tx = Some(replication_tx);
-                    // Queue transfer is already copied/applied locally.
-                    drop(copy_tx);
-                    self.copy_tx = None;
+                    *self.shared.streams.lock().unwrap() =
+                        self.delivery.transferred(self.settings.provider_operations);
                 }
                 if role == ReplicaRole::Primary {
                     if self.state.role() != ReplicaRole::Primary {
@@ -3994,12 +3830,10 @@ impl Owner {
                     // Removal aborts buffered delivery, unlike promotion. The
                     // revision fence above rejects application-held late ACKs.
                     self.shared.streams.lock().unwrap().shutdown();
-                    self.dispatch_permits.clear();
                     self.queue.retire();
                     self.charges.clear();
                     self.primary.replicas.retire_all(&self.transport)?;
-                    self.replication_tx.take();
-                    self.copy_tx.take();
+                    self.delivery.finish_dispatch();
                     self.secondary = None;
                     self.copy_charges.clear();
                 }

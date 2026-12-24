@@ -8,13 +8,20 @@
 
 use crate::{
     ack_sender::AckSender,
+    queue::OperationQueue,
     replication_queue_manager::ReplicationQueueManager,
     secondary_copy_receiver::SecondaryCopyReceiver,
-    secondary_replication_receiver::SecondaryReplicationReceiver,
+    secondary_replication_receiver::{Dispatch, SecondaryReplicationReceiver},
     transport::{PeerTransport, SourceTarget},
     wire::{Body, Endpoint, Packet},
     Epoch, Error, Progress, Result, Settings,
 };
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum StreamKind {
+    Copy,
+    Replication,
+}
 
 pub(crate) struct SecondaryReplicator {
     start_epoch: Epoch,
@@ -166,17 +173,38 @@ impl SecondaryReplicator {
         Ok(())
     }
 
+    pub fn next_replication<'a>(
+        &mut self,
+        history: &'a OperationQueue,
+        boundary: i64,
+        draining: bool,
+        reader_waiting: impl FnOnce() -> bool,
+    ) -> Result<Option<Dispatch<'a>>> {
+        let Some(next) = self.replication.next(history, boundary)? else {
+            return Ok(None);
+        };
+        // Copy-first services must not lose their last capture slot to unread
+        // replication. An epoch barrier without preceding ACKs is reader-driven
+        // unless a role/epoch transition already owns the drain.
+        let needs_reader = match &next {
+            Dispatch::Operation(_) => !self.copy.is_complete(),
+            Dispatch::UpdateEpoch { after_ack, .. } => !draining && !after_ack,
+        };
+        Ok((!needs_reader || reader_waiting()).then_some(next))
+    }
+
     pub fn acknowledge(
         &mut self,
         queue: &mut ReplicationQueueManager,
-        copy: bool,
+        stream: StreamKind,
         sequence: i64,
     ) -> Result<Option<i64>> {
-        let release = if copy {
-            self.copy.acknowledge(sequence)?
-        } else {
-            self.replication.acknowledge(queue, sequence)?;
-            None
+        let release = match stream {
+            StreamKind::Copy => self.copy.acknowledge(sequence)?,
+            StreamKind::Replication => {
+                self.replication.acknowledge(queue, sequence)?;
+                None
+            }
         };
         if let Some(sender) = &mut self.acks {
             sender.schedule();

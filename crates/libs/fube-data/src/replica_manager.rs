@@ -50,6 +50,11 @@ pub(super) struct CatchUpProgress {
     pub all: bool,
 }
 
+pub(super) enum RemovalStatus {
+    Complete,
+    WaitingForDisposal,
+}
+
 impl ReplicaManager {
     pub(super) fn new(local: Actor, settings: Settings) -> Self {
         Self {
@@ -358,7 +363,7 @@ impl ReplicaManager {
         replica: &Replica,
         reason: Removal,
         transport: &PeerTransport,
-    ) -> Result<()> {
+    ) -> Result<RemovalStatus> {
         let endpoint: Endpoint = replica.address.parse()?;
         let id = replica.replica_id;
         if endpoint.actor.partition != self.local.partition || endpoint.actor.replica != id {
@@ -366,7 +371,7 @@ impl ReplicaManager {
         }
         let key = (endpoint.actor, replica.incarnation);
         if reason == Removal::Idle && self.tombstones.contains(&key) {
-            return Ok(());
+            return Ok(RemovalStatus::Complete);
         }
         if let Some(peer) = self.sessions.get(&id) {
             if peer.endpoint.actor != endpoint.actor || peer.native_version != replica.incarnation {
@@ -374,7 +379,7 @@ impl ReplicaManager {
             }
             // A delayed RemoveIdle no longer owns an adopted session.
             if peer.adopted && !peer.cleanup_required {
-                return Ok(());
+                return Ok(RemovalStatus::Complete);
             }
         }
         if reason == Removal::Idle && self.tombstones.len() >= self.settings.queue_operations {
@@ -385,7 +390,7 @@ impl ReplicaManager {
                 build.cancellation.cancel();
                 if build.job || !build.disposal.is_complete() {
                     peer.cleanup_required = true;
-                    return Err(Error::ResourceLimit("enumeration disposal still pending"));
+                    return Ok(RemovalStatus::WaitingForDisposal);
                 }
             }
             transport.unregister_peer(&endpoint.actor)?;
@@ -394,7 +399,7 @@ impl ReplicaManager {
         if reason == Removal::Idle {
             self.tombstones.insert(key);
         }
-        Ok(())
+        Ok(RemovalStatus::Complete)
     }
 
     fn retire(&mut self, id: i64) {

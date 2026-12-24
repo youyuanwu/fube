@@ -6,6 +6,7 @@
 use super::*;
 use crate as data_contract;
 use crate::wire::WireOperation;
+use crate::Operation;
 #[path = "engine_disposal_tests.rs"]
 mod disposal_tests;
 #[path = "engine_transport_tests.rs"]
@@ -5678,6 +5679,67 @@ async fn original_operation_epoch_may_precede_start_copy_primary_epoch() {
         abort_owned(&s).await;
         network.shutdown();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_an_acked_capture_wakes_blocked_delivery_without_network_or_retry() {
+    let (s, network, primary, mut incoming) = copying_raw_secondary(
+        EPOCH,
+        Arc::new(Provider::default()),
+        Settings {
+            provider_operations: 1,
+            retry: std::time::Duration::from_secs(2),
+            ..Settings::default()
+        },
+    )
+    .await;
+    let stream = s.copy_stream();
+    for sequence in 1..=2 {
+        raw_send(
+            &network,
+            &primary,
+            &s,
+            copy_item(EPOCH, sequence, vec![vec![1]], false),
+        );
+    }
+    let held = timeout(std::time::Duration::from_secs(2), stream.next(cancel()))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(held.sequence, 1);
+    held.acknowledge().unwrap();
+    // Wait for the owner to process both packets and the service ACK while
+    // the application still owns the only capture slot.
+    timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if matches!(
+                incoming.recv_control().await.unwrap().body,
+                Body::Ack {
+                    copy_received: 2,
+                    copy_applied: 1,
+                    ..
+                }
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    until(|| s.snapshot().dispatched_unacknowledged == 0).await;
+    assert_eq!(s.snapshot().operation_captures, 1);
+    drop(held);
+    let next = timeout(std::time::Duration::from_millis(500), stream.next(cancel()))
+        .await
+        .expect("dispatch stalled until the retry timer")
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.sequence, 2);
+    next.acknowledge().unwrap();
+    drop(next);
+    abort_owned(&s).await;
+    network.shutdown();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
