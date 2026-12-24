@@ -229,7 +229,7 @@ impl State {
             && !self.operations.configuring
             && !self.operations.removing
             && !self.operations.catching_up()
-            && !self.remotes.values().any(|remote| remote.busy)
+            && !self.remotes.busy()
     }
 
     pub(super) fn start_exclusive(&mut self, api: NativeApiName) -> Result<()> {

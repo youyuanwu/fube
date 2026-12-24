@@ -246,6 +246,15 @@ Configuration work follows the full epoch, while remote builds follow the
 primary epoch and the individual peer's ownership. Removing a peer revokes
 its queued build success without canceling unrelated builds.
 
+The [remote replica manager](../../crates/libs/fube-runtime/src/remote_replicas.rs)
+tracks one idle owner per node. A newer build cancels an outstanding build and
+waits for an explicit retry. Replacement cleanup requires the same serving
+primary and readiness checks as Build, then revalidates the captured operation
+sequence before removing the old resource. Cleanup success permits a later
+build; it never acknowledges one. An explicit removal before Build records a
+terminal tombstone. Later removals can advance that tombstone without invoking
+the replicator for a resource that does not exist.
+
 Successful still-current configuration application transfers matching Ready
 idle-build records to retired bookkeeping according to native CC/applicable PC
 selection. A delayed same-incarnation RemoveIdle then acknowledges without

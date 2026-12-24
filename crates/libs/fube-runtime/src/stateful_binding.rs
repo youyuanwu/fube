@@ -223,9 +223,7 @@ impl NativeInvocation {
                     .lock()
                     .unwrap()
                     .remotes
-                    .get_mut(&node)
-                    .unwrap()
-                    .sequence += 1;
+                    .invalidate(node);
             }
             "authority" => self
                 .unit
@@ -306,11 +304,7 @@ impl NativeInvocation {
             return Err(Error::Closed);
         }
         if let Some((node, sequence)) = self.issued.remote {
-            if !state
-                .remotes
-                .get(&node)
-                .is_some_and(|remote| remote.sequence == sequence)
-            {
+            if !state.remotes.owns(node, sequence) {
                 return Err(Error::Closed);
             }
         }

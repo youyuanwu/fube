@@ -1,11 +1,10 @@
 use super::reconfiguration_plan::Plan;
+use super::remote_replicas::RemoteCommand;
 use super::*;
 use fube_core::protocol::{NativeProxyFlags, NativeReplicaRole, NativeReplicaState};
 
 const DEMOTE_COMPLETED: i64 = 0x80071d24u32 as i32 as i64;
 use fube_core::protocol::STATE_CHANGED_ON_DATA_LOSS as STATE_CHANGED;
-const REPLICA_DOES_NOT_EXIST: i64 = 0x80071be8u32 as i32 as i64;
-const MAX_REMOTE_TOMBSTONES: usize = 256;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Update {
@@ -21,28 +20,6 @@ pub(super) struct AppliedConfiguration {
     current: NativeReplicaSetConfiguration,
     previous: Option<NativeReplicaSetConfiguration>,
     observations: Vec<NativeReplicaDescriptor>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RemotePhase {
-    Building,
-    Ready,
-    CleanupRequired,
-    Retryable,
-    Retired,
-    Dropped,
-}
-pub(super) struct Remote {
-    pub(super) descriptor: w::Replica,
-    phase: RemotePhase,
-    pub(super) busy: bool,
-    pub(super) cancel: Cancellation,
-    pub(super) sequence: u64,
-}
-impl Remote {
-    pub(super) fn building(&self) -> bool {
-        self.busy && self.phase == RemotePhase::Building
-    }
 }
 
 impl Registry {
@@ -124,8 +101,14 @@ impl Registry {
                 }
                 Ok(())
             }
-            "ReplicatorBuildIdleReplica" => self.build(unit, request).await,
-            "ReplicatorRemoveIdleReplica" => self.remove(unit, request, true, None).await,
+            "ReplicatorBuildIdleReplica" => {
+                self.remote_control(unit, RemoteCommand::Build, request)
+                    .await
+            }
+            "ReplicatorRemoveIdleReplica" => {
+                self.remote_control(unit, RemoteCommand::Remove, request)
+                    .await
+            }
             "CancelCatchupReplicaSet" => self.cancel_catch_up(unit, request).await,
             "UpdateConfiguration" => self.reconfigure(unit, request).await,
             "ReplicatorGetStatus" | "ReplicatorUpdateEpochAndGetStatus" => {
@@ -662,32 +645,11 @@ impl Registry {
             return Err(Error::Closed);
         }
         if result.is_ok() {
-            // Native transfers accepted Ready idle owners into configuration
-            // ownership without calling custom Remove. Retain the tombstone
-            // to suppress delayed Build/RemoveIdle for that exact incarnation.
-            for remote in state.remotes.values_mut() {
-                let accepted = receipt.current.replicas.iter().any(|r| {
-                    r.node_id == remote.descriptor.node.id.0.as_slice()
-                        && r.incarnation == remote.descriptor.instance
-                        && r.replica_id == remote.descriptor.id
-                        && r.node_instance == remote.descriptor.node.instance
-                }) || receipt.previous.as_ref().is_some_and(|pc| {
-                    pc.replicas.iter().any(|r| {
-                        r.node_id == remote.descriptor.node.id.0.as_slice()
-                            && r.incarnation == remote.descriptor.instance
-                            && r.replica_id == remote.descriptor.id
-                            && r.node_instance == remote.descriptor.node.instance
-                            && receipt
-                                .observations
-                                .iter()
-                                .any(|o| o.node_id == r.node_id && o.role == ReplicaRole::None)
-                    })
-                });
-                if accepted && remote.phase == RemotePhase::Ready && !remote.busy {
-                    remote.phase = RemotePhase::Retired;
-                    remote.cancel.cancel();
-                }
-            }
+            state.remotes.adopt(
+                &receipt.current,
+                receipt.previous.as_ref(),
+                &receipt.observations,
+            );
             state.pending_configuration = None;
             state.applied_configuration = Some(receipt);
             if current_only {
@@ -821,415 +783,6 @@ impl Registry {
         .await
     }
 
-    async fn build(&self, unit: &Arc<Unit>, request: w::ProxyRequest) -> Result<()> {
-        let descriptor = request.remote.0[0].clone();
-        let info = information(&descriptor, false)?;
-        let replacement = {
-            let state = unit.state.lock().unwrap();
-            state
-                .remotes
-                .get(&info.node_id)
-                .filter(|old| {
-                    (descriptor.instance > old.descriptor.instance
-                        || descriptor.instance == old.descriptor.instance
-                            && old.phase == RemotePhase::CleanupRequired)
-                        && !old.busy
-                        && !matches!(old.phase, RemotePhase::Dropped | RemotePhase::Retryable)
-                })
-                .map(|old| (old.descriptor.clone(), old.sequence))
-        };
-        if let Some((old, sequence)) = replacement {
-            #[cfg(test)]
-            self.hold_build_cleanup().await;
-            let mut cleanup = request;
-            cleanup.remote.0[0] = old;
-            self.remove(unit, cleanup, false, Some(sequence)).await?;
-            #[cfg(test)]
-            self.hold_remote_reply().await;
-            return Ok(());
-        }
-        let (cancel, sequence, cached, revision) = {
-            let mut state = unit.state.lock().unwrap();
-            if stale(&state.request, &request) {
-                return Ok(());
-            }
-            {
-                let status = state.status.lock().unwrap();
-                if !state.valid.load(Ordering::Acquire)
-                    || status.lifecycle != ReplicaLifecycle::Open
-                    || !state.operations.can_build()
-                    || !state.ready
-                    || state.last_primary_epoch != api_epoch(&request.unit.current).primary()
-                    || status.service_role != ReplicaRole::Primary
-                    || status.replicator_role != ReplicaRole::Primary
-                {
-                    return Ok(());
-                }
-            }
-            let key = info.node_id;
-            let (cancel, sequence, cached) = if let Some(remote) = state.remotes.get(&key) {
-                if remote.descriptor.instance > descriptor.instance
-                    || matches!(remote.phase, RemotePhase::Dropped | RemotePhase::Retired)
-                        && remote.descriptor.instance == descriptor.instance
-                {
-                    return Ok(());
-                }
-                if remote.busy {
-                    if descriptor.instance > remote.descriptor.instance
-                        && remote.phase == RemotePhase::Building
-                    {
-                        remote.cancel.cancel();
-                    }
-                    return Ok(());
-                }
-                if descriptor.instance > remote.descriptor.instance
-                    && remote.phase == RemotePhase::Ready
-                {
-                    // Native removes the old custom-replicator resource before
-                    // accepting a replacement; require explicit remove retry.
-                    return Ok(());
-                }
-                if descriptor.instance == remote.descriptor.instance
-                    && remote.phase == RemotePhase::Ready
-                {
-                    (remote.cancel.clone(), remote.sequence, true)
-                } else {
-                    let sequence = state.operations.next_sequence()?;
-                    let cancel = Cancellation::default();
-                    state.remotes.insert(
-                        key,
-                        Remote {
-                            descriptor: descriptor.clone(),
-                            phase: RemotePhase::Building,
-                            busy: true,
-                            cancel: cancel.clone(),
-                            sequence,
-                        },
-                    );
-                    (cancel, sequence, false)
-                }
-            } else {
-                if state.remotes.len() >= MAX_REMOTE_TOMBSTONES {
-                    return Err(Error::ResourceLimit("remote tombstones"));
-                }
-                let sequence = state.operations.next_sequence()?;
-                let cancel = Cancellation::default();
-                state.remotes.insert(
-                    key,
-                    Remote {
-                        descriptor: descriptor.clone(),
-                        phase: RemotePhase::Building,
-                        busy: true,
-                        cancel: cancel.clone(),
-                        sequence,
-                    },
-                );
-                (cancel, sequence, false)
-            };
-            (cancel, sequence, cached, state.operations.primary_fence())
-        };
-        if cached {
-            return self
-                .reply_guarded(
-                    unit,
-                    ProxyReplyKind::BuildIdleReplica,
-                    request,
-                    None,
-                    ReplyControl {
-                        api: Some(NativeApi::default()),
-                        revision: Some(revision.with_cancellation(&cancel)),
-                    },
-                )
-                .await;
-        }
-        let Some((replicator, lifetime)) =
-            remote_participants(unit, info.node_id, sequence, false)?
-        else {
-            return Ok(());
-        };
-        let operation_cancel = cancel.clone();
-        let operation_info = info.clone();
-        let bound = super::binding::issue(
-            unit,
-            &request,
-            super::binding::IssueInput {
-                kind: super::binding::NativeInvocationKind::Build,
-                current: None,
-                previous: None,
-                replica: Some(info.clone()),
-                revision: revision.clone(),
-                remote: Some((info.node_id, sequence)),
-                cancellation: cancel.clone(),
-            },
-        )
-        .and_then(|invocation| {
-            super::binding::bind(invocation.clone(), replicator)
-                .map(|control| (invocation, control))
-        });
-        let result = match bound {
-            Err(error) => Err(error),
-            Ok((invocation, replicator)) => self
-                .complete(async move {
-                    replicator
-                        .build_replica(operation_info.sdk(), operation_cancel)
-                        .await
-                })
-                .await
-                .and_then(|()| invocation.validate()),
-        };
-        let revision = revision.with_cancellation(&cancel);
-        {
-            let mut state = unit.state.lock().unwrap();
-            if let Some(remote) = state.remotes.get_mut(&info.node_id) {
-                if remote.sequence == sequence {
-                    remote.busy = false;
-                    remote.phase =
-                        if result.is_ok() && !lifetime.is_cancelled() && revision.is_current() {
-                            RemotePhase::Ready
-                        } else {
-                            RemotePhase::CleanupRequired
-                        };
-                }
-            }
-        }
-        if cancel.is_cancelled() || lifetime.is_cancelled() {
-            return Ok(());
-        }
-        self.reply_guarded(
-            unit,
-            ProxyReplyKind::BuildIdleReplica,
-            request,
-            result.err(),
-            ReplyControl {
-                api: Some(NativeApi::default()),
-                revision: Some(revision),
-            },
-        )
-        .await
-    }
-
-    async fn remove(
-        &self,
-        unit: &Arc<Unit>,
-        request: w::ProxyRequest,
-        emit_reply: bool,
-        expected_sequence: Option<u64>,
-    ) -> Result<()> {
-        let descriptor = request.remote.0[0].clone();
-        let info = information(&descriptor, false)?;
-        let (sequence, cancel, absent, revision) = {
-            let mut state = unit.state.lock().unwrap();
-            if stale(&state.request, &request) {
-                return Ok(());
-            }
-            // A queued Build retry cannot clean up a later remote operation.
-            if expected_sequence.is_some_and(|expected| {
-                state
-                    .remotes
-                    .get(&info.node_id)
-                    .is_none_or(|remote| remote.sequence != expected)
-            }) {
-                return Ok(());
-            }
-            if !state.valid.load(Ordering::Acquire)
-                || state.status.lock().unwrap().lifecycle != ReplicaLifecycle::Open
-                || !state.operations.can_remove()
-            {
-                return Ok(());
-            }
-            if state
-                .remotes
-                .get(&info.node_id)
-                .is_some_and(|remote| remote.descriptor.instance > descriptor.instance)
-            {
-                return Ok(());
-            }
-            // Removing a peer revokes any cached or queued proof that could
-            // count it. This is bookkeeping, not a native membership change.
-            if emit_reply {
-                if let Some(remote) = state.remotes.get_mut(&info.node_id) {
-                    if remote.descriptor.instance == descriptor.instance
-                        && remote.phase == RemotePhase::Retryable
-                    {
-                        // Cleanup already completed, but only this native
-                        // RemoveIdle commits the terminal system tombstone.
-                        remote.phase = RemotePhase::Dropped;
-                        remote.cancel.cancel();
-                    }
-                }
-            }
-            let retired = state.remotes.get(&info.node_id).is_some_and(|r| {
-                r.descriptor.instance == descriptor.instance
-                    && (r.phase == RemotePhase::Dropped
-                        || r.phase == RemotePhase::Retired && emit_reply)
-            });
-            if !retired {
-                state.operations.revoke_configuration()?;
-                state.applied_configuration = None;
-            }
-            let (sequence, cancel, absent) = if let Some(remote) = state.remotes.get(&info.node_id)
-            {
-                if remote.descriptor.instance > descriptor.instance {
-                    return Ok(());
-                }
-                if remote.busy {
-                    if remote.phase == RemotePhase::Building {
-                        remote.cancel.cancel();
-                    }
-                    return Ok(());
-                }
-                if (remote.phase == RemotePhase::Dropped
-                    || remote.phase == RemotePhase::Retired && emit_reply)
-                    && remote.descriptor.instance == descriptor.instance
-                {
-                    (remote.sequence, Cancellation::default(), true)
-                } else {
-                    // A Ready build can still have a queued success reply.
-                    // Revoke that owner before installing removal for this peer.
-                    remote.cancel.cancel();
-                    let sequence = state.operations.next_sequence()?;
-                    let cancel = Cancellation::default();
-                    state.remotes.insert(
-                        info.node_id,
-                        Remote {
-                            descriptor: descriptor.clone(),
-                            phase: RemotePhase::CleanupRequired,
-                            busy: true,
-                            cancel: cancel.clone(),
-                            sequence,
-                        },
-                    );
-                    state.operations.start_remove();
-                    (sequence, cancel, false)
-                }
-            } else {
-                if state.remotes.len() >= MAX_REMOTE_TOMBSTONES {
-                    return Err(Error::ResourceLimit("remote tombstones"));
-                }
-                let sequence = state.operations.next_sequence()?;
-                state.remotes.insert(
-                    info.node_id,
-                    Remote {
-                        descriptor: descriptor.clone(),
-                        phase: RemotePhase::Dropped,
-                        busy: false,
-                        cancel: Cancellation::default(),
-                        sequence,
-                    },
-                );
-                (sequence, Cancellation::default(), true)
-            };
-            (sequence, cancel, absent, state.operations.primary_fence())
-        };
-        if absent {
-            if !emit_reply {
-                return Ok(());
-            }
-            return self
-                .reply_guarded(
-                    unit,
-                    ProxyReplyKind::RemoveIdleReplica,
-                    request,
-                    None,
-                    ReplyControl {
-                        api: Some(NativeApi::default()),
-                        revision: Some(revision),
-                    },
-                )
-                .await;
-        }
-        let Some((replicator, lifetime)) = remote_participants(unit, info.node_id, sequence, true)?
-        else {
-            return Ok(());
-        };
-        unit.state.lock().unwrap().error_api = NativeApi::new(
-            NativeInterfaceName::Replicator,
-            NativeApiName::RemoveReplica,
-        );
-        let operation_info = info.clone();
-        let purpose = if emit_reply {
-            ReplicaRemoval::Idle
-        } else {
-            ReplicaRemoval::BuildRetryCleanup
-        };
-        let bound = super::binding::issue(
-            unit,
-            &request,
-            super::binding::IssueInput {
-                kind: super::binding::NativeInvocationKind::Remove(purpose),
-                current: None,
-                previous: None,
-                replica: Some(info.clone()),
-                revision: revision.clone(),
-                remote: Some((info.node_id, sequence)),
-                cancellation: cancel.clone(),
-            },
-        )
-        .and_then(|invocation| {
-            super::binding::bind(invocation.clone(), replicator)
-                .map(|control| (invocation, control))
-        });
-        let result = match bound {
-            Err(error) => Err(error),
-            Ok((invocation, replicator)) => self
-                .complete(async move {
-                    replicator
-                        .remove_replica(operation_info.replica_id)
-                        .or_else(|error| {
-                            if !error.is_uncertain()
-                                && error.native_code() == Some(REPLICA_DOES_NOT_EXIST)
-                            {
-                                Ok(())
-                            } else {
-                                Err(error)
-                            }
-                        })
-                })
-                .await
-                .and_then(|()| invocation.validate()),
-        };
-        {
-            let mut state = unit.state.lock().unwrap();
-            state.operations.finish_remove();
-            state.operations.revoke_configuration()?;
-            state.applied_configuration = None;
-            if let Some(remote) = state.remotes.get_mut(&info.node_id) {
-                if remote.sequence == sequence {
-                    remote.busy = false;
-                    remote.phase = if result.is_ok() {
-                        if emit_reply {
-                            RemotePhase::Dropped
-                        } else {
-                            RemotePhase::Retryable
-                        }
-                    } else {
-                        RemotePhase::CleanupRequired
-                    };
-                }
-            }
-        }
-        if cancel.is_cancelled() || lifetime.is_cancelled() {
-            return Ok(());
-        }
-        if !emit_reply {
-            return Ok(());
-        }
-        self.reply_guarded(
-            unit,
-            ProxyReplyKind::RemoveIdleReplica,
-            request,
-            result.err(),
-            ReplyControl {
-                api: Some(NativeApi::new(
-                    NativeInterfaceName::Replicator,
-                    NativeApiName::RemoveReplica,
-                )),
-                revision: Some(revision),
-            },
-        )
-        .await
-    }
-
     #[cfg(test)]
     pub(crate) async fn republish_endpoint(&self, id: [u8; 16]) -> Result<()> {
         let unit = self.get(id).ok_or(Error::Closed)?;
@@ -1329,34 +882,6 @@ impl Registry {
     }
 }
 
-// Acquire participants only after callback ownership is busy, and move them
-// directly into supervised execution. Cached replies/cleanup bookkeeping must
-// never retain an unused Arc behind transport backpressure.
-fn remote_participants(
-    unit: &Unit,
-    node: [u8; 16],
-    sequence: u64,
-    removing: bool,
-) -> Result<Option<(Arc<dyn IPrimaryReplicator>, Cancellation)>> {
-    match participants(unit) {
-        Ok(participants) => Ok(Some(participants)),
-        Err(Error::Closed) => {
-            let mut state = unit.state.lock().unwrap();
-            if removing {
-                state.operations.finish_remove();
-            }
-            if let Some(remote) = state.remotes.get_mut(&node) {
-                if remote.sequence == sequence {
-                    remote.busy = false;
-                    remote.phase = RemotePhase::CleanupRequired;
-                }
-            }
-            Ok(None)
-        }
-        Err(error) => Err(error),
-    }
-}
-
 fn participants(unit: &Unit) -> Result<(Arc<dyn IPrimaryReplicator>, Cancellation)> {
     let state = unit.state.lock().unwrap();
     if !state.valid.load(Ordering::Acquire) || !state.status.lock().unwrap().replicator_open {
@@ -1379,7 +904,10 @@ fn role_failure_api(unit: &Unit, requested: ReplicaRole) -> NativeApi {
         NativeApiName::ChangeRole,
     )
 }
-fn information(replica: &w::Replica, must_catch_up: bool) -> Result<NativeReplicaDescriptor> {
+pub(super) fn information(
+    replica: &w::Replica,
+    must_catch_up: bool,
+) -> Result<NativeReplicaDescriptor> {
     if replica.id <= 0
         || replica.instance <= 0
         || replica.node.id.0.len() != 16

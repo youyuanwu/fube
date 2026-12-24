@@ -580,6 +580,14 @@ async fn idle_removal_before_build_is_idempotent_and_suppresses_delayed_build() 
             .wait_remote_idle([2; 16], [2; 16])
             .await;
     }
+    // No build ever ran on this node. A later incarnation only advances the tombstone.
+    idle.instance += 1;
+    let newer = control(&open, "ReplicatorRemoveIdleReplica", vec![idle.clone()]);
+    h.send("ReplicatorRemoveIdleReplica", &newer).await;
+    let reply: ProxyReply =
+        from_slice(&h.receive("ReplicatorRemoveIdleReplicaReply").await.body).unwrap();
+    assert_eq!(reply.error.error, 0);
+    assert_eq!(reply.remote.0[0].instance, idle.instance);
     idle.state = NativeReplicaState::InBuild;
     let build = control(&open, "ReplicatorBuildIdleReplica", vec![idle]);
     h.send("ReplicatorBuildIdleReplica", &build).await;
@@ -726,6 +734,36 @@ async fn replicator_absence_completes_retry_cleanup_and_terminal_idle_removal() 
             if mode == 43 { 2 } else { 1 }
         );
     }
+}
+
+#[tokio::test]
+async fn replacement_cleanup_requires_the_serving_primary_epoch() {
+    let mut h = Harness::new().await;
+    let calls = register(&h);
+    let open = request(&h, 2, 1, 20);
+    h.send("ReplicaOpen", &open).await;
+    h.receive("ReplicaOpenReply").await;
+    h.engine.shared.stateful.wait_idle([2; 16]).await;
+    let mut idle = peer(&open.local, 2);
+    idle.current_role = NativeReplicaRole::Idle;
+    let built = control(&open, "ReplicatorBuildIdleReplica", vec![idle]);
+    h.send("ReplicatorBuildIdleReplica", &built).await;
+    h.receive("ReplicatorBuildIdleReplicaReply").await;
+    let mut replacement = built.clone();
+    replacement.remote.0[0].instance += 1;
+    replacement.unit.current.configuration += 1 << 32;
+    h.engine
+        .shared
+        .stateful
+        .run_build_retry([2; 16], replacement)
+        .await
+        .unwrap();
+    assert!(calls.removals.lock().unwrap().is_empty());
+    h.send("ReplicatorBuildIdleReplica", &built).await;
+    let reply: ProxyReply =
+        from_slice(&h.receive("ReplicatorBuildIdleReplicaReply").await.body).unwrap();
+    assert_eq!(reply.error.error, 0);
+    assert_eq!(calls.builds.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

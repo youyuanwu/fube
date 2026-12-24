@@ -29,6 +29,8 @@ pub(crate) mod binding;
 mod reconfiguration;
 #[path = "reconfiguration_plan.rs"]
 mod reconfiguration_plan;
+#[path = "remote_replicas.rs"]
+mod remote_replicas;
 #[path = "replicator_operations.rs"]
 mod replicator_operations;
 use replicator_operations::{ReplicatorOperations, RevisionFence};
@@ -51,7 +53,7 @@ struct State {
     close_through: i64,
     last_primary_epoch: Epoch,
     operations: ReplicatorOperations,
-    remotes: HashMap<[u8; 16], reconfiguration::Remote>,
+    remotes: remote_replicas::RemoteReplicas,
     endpoint_pending: Option<Cancellation>,
     error_api: NativeApi,
     ready: bool,
@@ -249,8 +251,7 @@ impl Registry {
                     .lock()
                     .unwrap()
                     .remotes
-                    .get(&node)
-                    .is_some_and(|remote| remote.busy);
+                    .busy_on(node);
                 if !busy {
                     return;
                 }
@@ -417,7 +418,7 @@ impl Registry {
                                 close_through: 0,
                                 last_primary_epoch: Epoch::INVALID,
                                 operations: ReplicatorOperations::default(),
-                                remotes: HashMap::new(),
+                                remotes: remote_replicas::RemoteReplicas::default(),
                                 endpoint_pending: None,
                                 error_api: NativeApi::new(
                                     NativeInterfaceName::StatefulServiceReplica,
@@ -483,9 +484,7 @@ impl Registry {
             state.valid.store(false, Ordering::Release);
             state.cancel.cancel();
             state.operations.signal_catch_up();
-            for remote in state.remotes.values() {
-                remote.cancel.cancel();
-            }
+            state.remotes.cancel_all();
             if let Some(pending) = state.endpoint_pending.take() {
                 pending.cancel();
             }
@@ -1239,12 +1238,7 @@ impl Registry {
                 detail.replica_id = local.id;
                 detail.operation = state.operation;
                 detail.operation_start = state.operation_start;
-                detail.replicator_operation = state.operations.query(
-                    state
-                        .remotes
-                        .values()
-                        .any(reconfiguration::Remote::building),
-                );
+                detail.replicator_operation = state.operations.query(state.remotes.building());
                 let (read, write) = status.access();
                 detail.read_status = NativeServicePartitionAccessStatus::from(read);
                 detail.write_status = NativeServicePartitionAccessStatus::from(write);
