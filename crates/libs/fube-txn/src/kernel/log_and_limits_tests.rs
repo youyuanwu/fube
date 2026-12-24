@@ -2,7 +2,7 @@
 use super::{
     map::{RecordNode, TransactionMap},
     memory_log::MemoryLog,
-    record::{Record, RecordKind},
+    record::{InformationEvent, Record, RecordKind},
     version::{Completion, VersionManager},
 };
 use crate::{
@@ -252,7 +252,7 @@ fn native_complete_checkpoint_advances_previous_and_linked_physical_chains() {
     log.begin_checkpoint(1, None).unwrap();
     log.end_checkpoint().unwrap();
     log.complete_checkpoint().unwrap();
-    log.information(1).unwrap();
+    log.information(InformationEvent::Recovered).unwrap();
     let mut previous = None;
     let mut linked = None;
     for entry in &log.entries {
@@ -372,7 +372,8 @@ fn lock(tracking: bool) -> Arc<Lock> {
 #[tokio::test]
 async fn dispose_retains_native_list_and_retries_but_retires_successful_work_permits() {
     use super::{
-        processor::{ControlledLower, KernelManager, ProcessingRole},
+        controlled_lower::ControlledLower,
+        processor::{KernelManager, ProcessingRole},
         provider::ProviderDirectory,
         transaction::RetryRuntime,
     };
@@ -489,7 +490,7 @@ fn uniform_allocation_has_no_control_preference_or_synthetic_information_on_fail
     // Exhaust the REAL allocator remainder without fault injection. A restored
     // preferential physical pool would make this counterexample fail.
     let remainder = memory.lock().unwrap().occupy_remaining_allocation();
-    let rejected = manager.local_boundary(12, 4).err().unwrap();
+    let rejected = manager.information(InformationEvent::Closed).err().unwrap();
     assert!(super::status::Status::InsufficientResources.matches(&rejected));
     let log = memory.lock().unwrap();
     assert_eq!(

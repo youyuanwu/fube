@@ -8,13 +8,12 @@
 //! provider/capture and version/fault observations rather than final-map equality.
 
 use super::{
+    controlled_lower::ControlledLower,
     map::RecordNode,
     named,
-    processor::{ControlledLower, KernelManager, ProcessingRole},
-    provider::{
-        ApplyPlan, CaptureResult, NamedContext, PointContext, PointEvent, PointProvider,
-        ProviderDirectory, ProviderMode, RegistryCallbacks, REGISTRY_ID,
-    },
+    point_provider::{ApplyPlan, CaptureResult, PointContext, PointEvent, PointProvider},
+    processor::{KernelManager, ProcessingRole},
+    provider::{NamedContext, ProviderDirectory, ProviderMode, RegistryCallbacks, REGISTRY_ID},
     record::{Record, RecordKind},
     status::Status,
     transaction::{KernelTransaction, RetryRuntime},
@@ -82,7 +81,7 @@ fn log(manager: &KernelManager) -> Vec<(char, i64, Option<i64>)> {
                 } => 'A',
                 RecordKind::Barrier { .. } => '|',
                 RecordKind::UpdateEpoch { .. } => 'E',
-                RecordKind::Physical { .. } => 'P',
+                RecordKind::BeginCheckpoint | RecordKind::Information(_) => 'P',
             };
             (kind, record.lsn, record.transaction_id())
         })

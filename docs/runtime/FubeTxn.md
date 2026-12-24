@@ -29,9 +29,10 @@ and normal construction, never private engine hooks or queue resets.
 |---|---|
 | Service lifetime, access and role changes | [Volatile runtime](../../crates/libs/fube-txn/src/kernel/runtime.rs), [provider owner](../../crates/libs/fube-txn/src/kernel/runtime_owner.rs) |
 | Transaction decisions and pending chains | [Transaction](../../crates/libs/fube-txn/src/kernel/transaction.rs), [transaction manager](../../crates/libs/fube-txn/src/kernel/transaction_manager.rs), [transaction map](../../crates/libs/fube-txn/src/kernel/map.rs) |
-| V1 admission, ordered publication and storage | [Lower adapter](../../crates/libs/fube-txn/src/kernel/runtime_lower.rs), [replicated log](../../crates/libs/fube-txn/src/kernel/replicated_log_manager.rs), [memory log](../../crates/libs/fube-txn/src/kernel/memory_log.rs) |
+| V1 admission, ordered publication and storage | [Lower adapter](../../crates/libs/fube-txn/src/kernel/runtime_lower.rs), [publication gate](../../crates/libs/fube-txn/src/kernel/publication_gate.rs), [replicated log](../../crates/libs/fube-txn/src/kernel/replicated_log_manager.rs), [memory log](../../crates/libs/fube-txn/src/kernel/memory_log.rs) |
+| Primary establishment and barrier scheduling | [Primary election](../../crates/libs/fube-txn/src/kernel/primary_election.rs), [group commit](../../crates/libs/fube-txn/src/kernel/group_commit_manager.rs) |
 | Dispatch, Apply, Unlock and visibility | [Dispatcher](../../crates/libs/fube-txn/src/kernel/log_records_dispatcher.rs), [operation processor](../../crates/libs/fube-txn/src/kernel/operation_processor.rs), [version manager](../../crates/libs/fube-txn/src/kernel/version.rs) |
-| Provider lifetime, name locks and routing | [State manager](../../crates/libs/fube-txn/src/kernel/state_manager.rs), [registry](../../crates/libs/fube-txn/src/kernel/registry.rs), [provider directory](../../crates/libs/fube-txn/src/kernel/provider.rs) |
+| Provider lifetime, name locks and routing | [State manager](../../crates/libs/fube-txn/src/kernel/state_manager.rs), [registry](../../crates/libs/fube-txn/src/kernel/registry.rs), [metadata manager](../../crates/libs/fube-txn/src/kernel/metadata_manager.rs), [provider directory](../../crates/libs/fube-txn/src/kernel/provider.rs) |
 | Maintenance and replica build | [Checkpoint manager](../../crates/libs/fube-txn/src/kernel/checkpoint_manager.rs), [size policy](../../crates/libs/fube-txn/src/kernel/log_truncation_manager.rs), [copy sender](../../crates/libs/fube-txn/src/kernel/copy_sender.rs), [secondary drain](../../crates/libs/fube-txn/src/kernel/secondary_drain_manager.rs) |
 
 ## Service integration
@@ -108,6 +109,18 @@ records. A record beyond a gap may finish replication before it can flush.
 Flush and dispatcher enqueue share the ordering lock; Apply runs outside it.
 An accepted writer failure remains owned work, not a rejected submission.
 
+Role retirement fences new submissions and waits for outstanding publication
+before appending the final Information record. It then drains accepted work
+through processing and disposal. Waiting for quorum before that boundary
+could strand operations that still need it for dispatch.
+
+Each primary generation owns its group commit schedule. Like native
+`CheckpointManager::GroupCommit`, it frees the scheduling slot before waiting
+for Apply and replication, and advertises new stable progress with an idle
+barrier. The volatile writer flushes inline, so requests coalesce on a 2 ms
+timer instead of a native flush task. Failed admission doubles the delay up
+to 5 seconds while primary and not closing.
+
 Primary UpdateEpoch waits for actual publications and ordering gaps, not
 for an unassigned LSN named in a request. Check monotonicity, accept a
 duplicate epoch, then require tail equality for a new epoch. The local
@@ -173,7 +186,9 @@ map. SF's source retries failed End calls while eligible.
 
 ## Provider ownership
 
-Registration is transactional. A newly admitted GetOrAdd is not a commit.
+The registry coordinates transactions, replay and copy packets. The metadata
+manager owns provider identities, pending and deleted rows, child staging,
+checkpoint snapshots and name locks. A newly admitted GetOrAdd is not a commit.
 Get hides transient creates but still finds transient deletes. Primary
 name locks survive until Dispose. Secondary inserts and deletes retain their
 name lock through Unlock. A duplicate replay matches the original operation
@@ -185,7 +200,8 @@ failure after Open closes the provider immediately, with Abort as fallback.
 Full copy instead tracks each Open before recovery for terminal cleanup.
 Physical deletion waits for the checkpoint and copy-reader safety frontier.
 Role None demotes active and then retained deleted providers before removing
-state from both sets.
+state from both sets. RemovingState is the final log record: subsequent
+Close or Abort still cleans up providers but must not append Closed.
 
 ## Checkpoints, truncation and copy
 
@@ -242,13 +258,17 @@ instead of advancing progress. Accepted records still drain.
 | Resource | Volatile profile |
 |---|---|
 | Shared log | 8 MiB default, 512 KiB to 16 MiB. No reserved End, Barrier or maintenance capacity. |
-| Checkpoint and minimum log | 50 MiB each by default; truncation and throttle factors 2 and 4. |
+| Checkpoint and minimum log | `VolatileRuntimeSettings::default()` uses 1 MiB each; truncation and throttle factors 2 and 4. |
 | [Transactions](../../crates/libs/fube-txn/src/kernel/limits.rs) | 16 owners, 4 MiB cached data and 64 lock contexts. |
 | Admission | 32 payload captures. A record plus the copy stage segment must fit V1's operation limits. |
 
-**The default checkpoint threshold exceeds the maximum volatile log size.**
-The onebox workload uses 1 MiB thresholds to exercise maintenance, not to
-guarantee progress at exhaustion.
+The runtime defaults allow automatic maintenance within the 8 MiB log.
+Explicit `VolatileLogSettings::default()` retains the previous Rust values
+of 50 MiB each, larger than any supported volatile log. Native SF instead
+defaults to a 50 MiB checkpoint and derives a 25 MiB minimum from its zero
+sentinel (`TRConfigMacros.h`, `TransactionalReplicatorSettings::GetMinLogSizeInMB`).
+Rust does not rescale explicit settings or guarantee progress at exhaustion:
+pending transactions and pinned readers can still prevent reclamation.
 
 Unsupported: persisted Open and restart recovery, false-progress undo,
 atomic and redo-only execution, managed formats, backup/restore, public
@@ -262,6 +282,11 @@ Use SF source for algorithm semantics and application behavior for observable
 results. The [SDK](../../crates/libs/fube-txn/src/lib.rs) cites [SF 51a7703][sf].
 The source review also used fork revision `887a7e5bd2de155adab9d4a74c68faa9e691ee0f`;
 the two V2 trees were not verified identical.
+
+The [scripted admission fixture](../../crates/libs/fube-txn/src/kernel/controlled_lower.rs)
+and [point provider](../../crates/libs/fube-txn/src/kernel/point_provider.rs)
+are compiled only for unit tests. The public runtime tests use the real V1
+replicator and exercise repeated checkpoint and truncation with default settings.
 
 | Question | Tests |
 |---|---|

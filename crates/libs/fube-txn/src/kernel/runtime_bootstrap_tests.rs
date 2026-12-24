@@ -1,7 +1,7 @@
 //! Actual constructor/Open/role routing, not an established-tail injection.
 use super::{
-    processor::KernelManager, provider::ProviderDirectory, runtime_lower::RuntimeLower,
-    transaction::RetryRuntime,
+    processor::KernelManager, provider::ProviderDirectory, record::InformationEvent,
+    runtime_lower::RuntimeLower, transaction::RetryRuntime,
 };
 use crate::{ApiFuture, Cancellation, Epoch, Result};
 use fube_data::{
@@ -228,12 +228,21 @@ impl Bridge {
                         | ReplicaRole::IdleSecondary
                 )
             {
-                runtime.deactivate_for_role(&core.manager, role).await?;
-            } else {
-                core.manager.set_role(role);
-                if role == ReplicaRole::Primary {
-                    runtime.enable_barriers(&core.manager)?;
-                }
+                let event = match role {
+                    ReplicaRole::None => InformationEvent::RemovingState,
+                    ReplicaRole::Primary => InformationEvent::ReplicationFinished,
+                    ReplicaRole::ActiveSecondary | ReplicaRole::IdleSecondary
+                        if previous == ReplicaRole::Primary =>
+                    {
+                        InformationEvent::PrimarySwap
+                    }
+                    _ => InformationEvent::Closed,
+                };
+                runtime.finish_generation(&core.manager, event).await?;
+            }
+            core.manager.set_role(role);
+            if role == ReplicaRole::Primary {
+                runtime.enable_barriers(&core.manager)?;
             }
             core.events.lock().unwrap().push("upper-role");
             Ok(())
@@ -246,7 +255,9 @@ impl Bridge {
             core.events.lock().unwrap().push("lower-close");
             core.manager.close_activity_gate();
             let runtime = core.runtime.lock().unwrap().clone().unwrap();
-            runtime.finish_generation(&core.manager, 4).await?;
+            runtime
+                .finish_generation(&core.manager, InformationEvent::Closed)
+                .await?;
             core.events.lock().unwrap().push("upper-close");
             Ok(())
         })
@@ -257,7 +268,9 @@ impl Bridge {
             core.manager.close_activity_gate();
             drop(tokio::spawn(async move {
                 let runtime = core.runtime.lock().unwrap().clone().unwrap();
-                let _ = runtime.finish_generation(&core.manager, 4).await;
+                let _ = runtime
+                    .finish_generation(&core.manager, InformationEvent::Closed)
+                    .await;
                 core.events.lock().unwrap().push("upper-abort-owned");
             }));
         }
@@ -391,7 +404,10 @@ async fn initialized_host_at(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn after_lower_lsn_local_write_error_retains_admission_quorum_and_unlock_on_root_and_bound() {
-    use super::provider::{PointEvent, PointProvider, ProviderEntry, ProviderMode};
+    use super::{
+        point_provider::{PointEvent, PointProvider},
+        provider::{ProviderEntry, ProviderMode},
+    };
     use crate::ITransactionManager;
     for root in [false, true] {
         let (host, core) = initialized_host(root).await;
@@ -537,7 +553,10 @@ async fn after_lower_lsn_local_write_error_retains_admission_quorum_and_unlock_o
             .events
             .clone();
         assert!(
-            runtime.finish_generation(&core.manager, 4).await.is_err(),
+            runtime
+                .finish_generation(&core.manager, InformationEvent::Closed)
+                .await
+                .is_err(),
             "terminal processing is not successful generation completion"
         );
         assert_eq!(
@@ -588,7 +607,10 @@ async fn owned_upper_role_failure_fences_same_lower_on_root_and_bound() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn active_publication_is_fenced_before_final_role_boundary_on_root_and_bound() {
-    use super::provider::{PointProvider, ProviderEntry, ProviderMode};
+    use super::{
+        point_provider::PointProvider,
+        provider::{ProviderEntry, ProviderMode},
+    };
     use crate::ITransactionManager;
     use std::time::Duration;
     for root in [false, true] {
@@ -705,7 +727,10 @@ async fn active_publication_is_fenced_before_final_role_boundary_on_root_and_bou
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn primary_generation_drains_old_scheduler_and_reestablishes_first_barrier() {
-    use super::provider::{PointProvider, ProviderEntry, ProviderMode};
+    use super::{
+        point_provider::PointProvider,
+        provider::{ProviderEntry, ProviderMode},
+    };
     use crate::ITransactionManager;
     let (host, core) = initialized_host(false).await;
     let provider = PointProvider::preinitialized("fabric:/generation-fixture");

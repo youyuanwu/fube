@@ -441,7 +441,11 @@ async fn full_registry_large_individual_rows_split_before_packet_overflow() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reader_release_between_physical_boundary_insertion_and_flush_preserves_owned_dispatch() {
-    for kind in [7, 12] {
+    use super::record::{InformationEvent, PhysicalRecordType};
+    for kind in [
+        PhysicalRecordType::BeginCheckpoint,
+        PhysicalRecordType::Information,
+    ] {
         let source =
             Fixture::start(uuid::Uuid::new_v4(), 1, ReplicaRole::Primary, false, rows()).await;
         source.configure(vec![]).await;
@@ -483,11 +487,11 @@ async fn reader_release_between_physical_boundary_insertion_and_flush_preserves_
             .try_reserve()
             .unwrap()
             .run_owned(move || {
-                if kind == 7 {
+                if kind == PhysicalRecordType::BeginCheckpoint {
                     let activity = checkpoints.start_checkpoint(false)?.unwrap();
                     Ok(Some(activity))
                 } else {
-                    manager.local_boundary(12, 2)?;
+                    manager.information(InformationEvent::CopyFinished)?;
                     Ok(None)
                 }
             });
@@ -711,6 +715,7 @@ async fn controlled_replicate(source: &Fixture, record: super::record::Record) -
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn role_none_demotes_retained_providers_before_removing_either_set() {
+    use super::record::{InformationEvent, RecordKind};
     let mut initial = rows();
     initial[1].mode = ProviderMode::DelayDelete;
     initial[1].delete_lsn = 1;
@@ -724,11 +729,19 @@ async fn role_none_demotes_retained_providers_before_removing_either_set() {
     .await;
     source.configure(vec![]).await;
     source.providers.events.lock().unwrap().clear();
-    let changed = source
+    source
         .runtime
         .replicator()
         .change_role(epoch(), ReplicaRole::None, Cancellation::default())
-        .await;
+        .await
+        .unwrap();
+    let manager = &source.runtime.owner.manager;
+    assert!(matches!(
+        manager.records().last().unwrap().node.record().kind,
+        RecordKind::Information(InformationEvent::RemovingState)
+    ));
+    let log = manager.memory().unwrap();
+    let removed_tail = log.lock().unwrap().tail_position;
     let events = source.providers.events.lock().unwrap().clone();
     drop(source.host);
     source
@@ -739,7 +752,11 @@ async fn role_none_demotes_retained_providers_before_removing_either_set() {
         .as_ref()
         .clone()
         .unwrap();
-    changed.unwrap();
+    assert_eq!(
+        log.lock().unwrap().tail_position,
+        removed_tail,
+        "Close must not append after RemovingState"
+    );
     assert_eq!(
         events,
         [
@@ -1823,7 +1840,8 @@ async fn registry_delete_delay_copy_and_strict_cleanup_frontier() {
 }
 use super::{
     copy_codec::{find_copy_mode, CopyContext, CopyMode, FullReason},
-    provider::{CallbackKind, CallbackPlan, PointEvent, PointProvider, ProviderMode},
+    point_provider::{CallbackKind, CallbackPlan, PointEvent, PointProvider},
+    provider::ProviderMode,
     registry::RegistrySettings,
     registry_codec::Metadata,
     runtime::{RuntimeConfig, VolatileRuntime},
@@ -1918,10 +1936,12 @@ impl IStateProvider2Factory for Providers {
             .insert(provider.id, provider.clone());
         if provider.id == 10 {
             if let Some(gate) = self.apply_gate.lock().unwrap().clone() {
-                provider.point.inject_apply(super::provider::ApplyPlan {
-                    gate: Some(gate),
-                    ..Default::default()
-                });
+                provider
+                    .point
+                    .inject_apply(super::point_provider::ApplyPlan {
+                        gate: Some(gate),
+                        ..Default::default()
+                    });
             }
             if let Some(kind) = *self.checkpoint_failure.lock().unwrap() {
                 provider.point.inject_callback(
@@ -2952,7 +2972,7 @@ async fn checkpoint_and_history_reclamation_waits_reader_then_retires_old_owners
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn runtime_checkpoint_prepare_fence_and_abort_retains_actual_perform_owner() {
-    use super::provider::ApplyPlan;
+    use super::point_provider::ApplyPlan;
     let source = Fixture::start(uuid::Uuid::new_v4(), 1, ReplicaRole::Primary, true, rows()).await;
     source.configure(vec![]).await;
     let apply = Completion::new();

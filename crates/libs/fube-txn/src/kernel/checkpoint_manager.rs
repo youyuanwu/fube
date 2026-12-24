@@ -38,6 +38,7 @@ impl Drop for Work {
 pub(crate) struct Truncation {
     state: Mutex<TruncationState>,
     pub(crate) lsn: i64,
+    #[cfg(test)]
     pub(crate) position: u64,
     pub(crate) ready: Completion<()>,
     pub(crate) applied: Completion<()>,
@@ -334,10 +335,7 @@ impl CheckpointManager {
         let node = RecordNode::new(
             Record {
                 lsn,
-                kind: RecordKind::Physical {
-                    native_type: 7,
-                    event: 0,
-                },
+                kind: RecordKind::BeginCheckpoint,
             },
             None,
             None,
@@ -506,6 +504,7 @@ impl CheckpointManager {
         let trunc = Arc::new(Truncation {
             state: Mutex::new(TruncationState::Invalid),
             lsn,
+            #[cfg(test)]
             position,
             ready: Completion::new(),
             applied: Completion::new(),

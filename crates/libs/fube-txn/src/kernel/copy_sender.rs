@@ -143,6 +143,7 @@ impl CopySender {
             disposed: AtomicBool::new(false),
         }))
     }
+    #[cfg(test)]
     pub(crate) fn mode(&self) -> CopyMode {
         self.mode
     }

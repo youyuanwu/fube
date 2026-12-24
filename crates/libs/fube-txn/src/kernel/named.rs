@@ -13,8 +13,6 @@
 //! Rust rejects impossible counts and quota violations;
 //! source-derived fixtures do not establish native binary interoperability.
 
-#![allow(dead_code)]
-
 use super::record::{check_size, read_i64, read_u32};
 use crate::{Error, OperationData, Result};
 use fube_runtime::ErrorKind;

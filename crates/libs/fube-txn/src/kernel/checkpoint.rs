@@ -103,6 +103,7 @@ pub(crate) struct CheckpointCoordinator {
 }
 
 impl CheckpointCoordinator {
+    #[cfg(test)]
     pub(crate) fn new(
         state_manager: Arc<dyn IStateProviderManager>,
         io: Arc<dyn CheckpointIo>,

@@ -466,11 +466,6 @@ impl IStatefulServiceReplica for Replica {
                 Arc::new(DataLoss(self.providers.events.clone())),
                 VolatileRuntimeSettings {
                     work_folder: PathBuf::from("public-fixture"),
-                    log: VolatileLogSettings {
-                        checkpoint_mb: 1,
-                        min_log_mb: 1,
-                        ..VolatileLogSettings::default()
-                    },
                     ..VolatileRuntimeSettings::default()
                 },
             )?;
@@ -724,6 +719,31 @@ async fn until(condition: impl Fn() -> bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn default_volatile_runtime_reclaims_log_across_multiple_budgets() {
+    let source = Fixture::start(uuid::Uuid::new_v4(), 1, ReplicaRole::Primary, false).await;
+    source.configure(vec![]).await;
+    source.add("fabric:/public").await;
+    let provider = source.provider("fabric:/public");
+    // More than twice the default 8 MiB log, without a manual maintenance call.
+    let markers: Vec<u8> = (1..=84).collect();
+    for &marker in &markers {
+        source.write("fabric:/public", &[marker], 200 * 1024).await;
+    }
+    assert_eq!(*provider.state.lock().unwrap(), markers);
+    let checkpoint = provider.completed.lock().unwrap().clone();
+    assert!(checkpoint.len() > 42 && markers.starts_with(&checkpoint));
+    drop(source.host);
+    until(|| {
+        source
+            .owner
+            .transactional_replicator()
+            .get_last_committed_sequence_number()
+            .is_err()
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn public_factory_primary_registry_incremental_null_full_and_stream_lifecycle() {
     for delegating in [false, true] {
         public_controls_and_progress_error(delegating).await;
@@ -776,7 +796,7 @@ async fn public_full_hierarchy_and_observer(delegating: bool) {
     assert!(position("fabric:/public:open") < position("fabric:/public/child:open"));
     source.write("fabric:/public/child", &[70, 71], 1).await;
 
-    // Native threshold, not a private manual checkpoint helper. Additional
+    // Exercise the default runtime threshold without a manual checkpoint. Additional
     // ordinary transactions/idle Barriers advertise stability for completion.
     for marker in 1..=6 {
         source

@@ -2,7 +2,7 @@
 // Licensed under the MIT License.
 
 //! SF StateManager.cpp:103-179,3211-3300,3483-3522,3665-3911,4797-5011.
-//! The registry owns metadata and name locks. This owner runs provider
+//! MetadataManager owns metadata and name locks. This owner runs provider
 //! callbacks and tracks every successful Open through Close or Abort.
 
 use super::{
@@ -204,9 +204,9 @@ impl StateManager {
         provider: Provider,
         copy: bool,
     ) -> Result<Vec<CopiedMetadata>> {
-        let registry = &self.owner.registry;
-        self.initialize(row.id, &provider, &registry.staged_children(row.id))?;
-        let tree = registry.stage(row, provider)?;
+        let manager = &self.owner.registry.metadata;
+        self.initialize(row.id, &provider, &manager.staged_children(row.id))?;
+        let tree = manager.stage(row, provider)?;
         let mut installed = Vec::new();
         for (row, provider) in tree {
             // Full copy adopts immediately after Open. Redo must instead
@@ -221,7 +221,7 @@ impl StateManager {
                 id: row.id,
                 mode: row.mode,
             };
-            registry.publish_provider(row);
+            manager.publish_provider(row);
             if copy && metadata.mode == ProviderMode::Active {
                 provider.recover_checkpoint(Cancellation::default()).await?;
                 provider

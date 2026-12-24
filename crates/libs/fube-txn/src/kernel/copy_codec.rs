@@ -220,6 +220,7 @@ impl CopyMessage {
     pub(crate) fn encode(self) -> Result<OperationData> {
         CopyMessage::new(self.stage(), self.into_payload().to_segments()).encode()
     }
+    #[cfg(test)]
     pub(crate) fn decode(data: &OperationData) -> Result<Self> {
         CopyMessage::<CopyPayload<'_>>::decode_borrowed(data)?.into_owned()
     }
@@ -253,6 +254,7 @@ impl<'a> CopyMessage<CopyPayload<'a>> {
             .map_err(|_| Status::NotImplemented.error())?;
         Ok(Self::new(stage, CopyPayload(payload)))
     }
+    #[cfg(test)]
     pub(crate) fn into_owned(self) -> Result<CopyMessage> {
         Ok(CopyMessage::new(
             self.stage(),

@@ -144,6 +144,7 @@ impl RecordNode {
     }
 
     /// Observe whether a native capture is retained without consuming it.
+    #[cfg(test)]
     pub(crate) fn context(&self) -> Option<Arc<dyn OperationContext>> {
         self.context
             .lock()
@@ -368,7 +369,9 @@ impl TransactionMap {
             || (node.lsn() == 0
                 && !matches!(
                     node.record.kind,
-                    RecordKind::UpdateEpoch { .. } | RecordKind::Physical { .. }
+                    RecordKind::UpdateEpoch { .. }
+                        | RecordKind::BeginCheckpoint
+                        | RecordKind::Information(_)
                 ))
         {
             return Err(Error::InvalidInput("nonpositive transaction-map LSN"));
@@ -445,7 +448,8 @@ impl TransactionMap {
             }
             RecordKind::Barrier { .. }
             | RecordKind::UpdateEpoch { .. }
-            | RecordKind::Physical { .. } => {
+            | RecordKind::BeginCheckpoint
+            | RecordKind::Information(_) => {
                 node.mark_admitted()?;
             }
         }
@@ -453,6 +457,7 @@ impl TransactionMap {
     }
 
     /// Observe the latest pending chain anchor, including covered orphan chains.
+    #[cfg(test)]
     pub(crate) fn latest(&self, id: TransactionId) -> Option<Arc<RecordNode>> {
         self.state
             .lock()
@@ -485,6 +490,7 @@ impl TransactionMap {
     }
 
     /// Clone completed multi begins, independently of caller completion status.
+    #[cfg(test)]
     pub(crate) fn completed(&self) -> Vec<Arc<RecordNode>> {
         self.state
             .lock()
@@ -494,6 +500,7 @@ impl TransactionMap {
     }
 
     /// Clone unstable multi ends, including the source retained-last-end quirk.
+    #[cfg(test)]
     pub(crate) fn unstable(&self) -> Vec<Arc<RecordNode>> {
         self.state
             .lock()

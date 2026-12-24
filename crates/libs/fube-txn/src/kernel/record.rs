@@ -15,19 +15,40 @@
 //! from pinned source, not produced by a native binary or interoperability test.
 //! Atomic identities and redo-only layout are recognized, not execution support.
 
-#![allow(dead_code)]
-
 use crate::{Epoch, Error, OperationData, Result};
 use fube_data::Settings;
 use fube_runtime::ErrorKind;
 use std::sync::Arc;
 
-/// Supported native logical fields; transaction execution has a narrower gate.
+/// Supported physical writers from LogRecordType.h. Not replication data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i32)]
+pub(crate) enum PhysicalRecordType {
+    BeginCheckpoint = 7,
+    EndCheckpoint = 8,
+    Indexing = 9,
+    TruncateHead = 10,
+    Information = 12,
+    CompleteCheckpoint = 13,
+}
+
+/// InformationEvent.h; the volatile profile does not restore backups.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i32)]
+pub(crate) enum InformationEvent {
+    Recovered = 1,
+    CopyFinished = 2,
+    ReplicationFinished = 3,
+    Closed = 4,
+    PrimarySwap = 5,
+    RemovingState = 7,
+}
+
+/// Supported logical records and local dispatch boundaries.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RecordKind {
-    /// Local native physical boundary only. Never admitted to replication or
-    /// accepted by the logical wire decoder. 7=BeginCheckpoint, 12=Information.
-    Physical { native_type: i32, event: i32 },
+    BeginCheckpoint,
+    Information(InformationEvent),
     /// Native type 1; a single begin is itself the commit record.
     Begin {
         /// Signed native identity, including recognition-only atomic identities.
@@ -87,6 +108,13 @@ pub(crate) struct Record {
 }
 
 impl Record {
+    pub(super) fn barrier(last_stable_lsn: i64) -> Self {
+        Self {
+            lsn: -1,
+            kind: RecordKind::Barrier { last_stable_lsn },
+        }
+    }
+
     /// Serialize native section buffers and nullable metadata/redo/undo framing.
     pub(crate) fn encode(&self) -> Result<OperationData> {
         self.validate()?;
@@ -96,7 +124,7 @@ impl Record {
             RecordKind::End { .. } => 3,
             RecordKind::Barrier { .. } => 4,
             RecordKind::UpdateEpoch { .. } => 5,
-            RecordKind::Physical { .. } => {
+            RecordKind::BeginCheckpoint | RecordKind::Information(_) => {
                 return Err(Error::new(
                     ErrorKind::Unsupported,
                     "physical record is not replication data",
@@ -154,7 +182,9 @@ impl Record {
                     &timestamp_ticks.to_le_bytes(),
                 ])?;
             }
-            RecordKind::Physical { .. } => unreachable!("physical encoding rejected"),
+            RecordKind::BeginCheckpoint | RecordKind::Information(_) => {
+                unreachable!("physical encoding rejected")
+            }
         }
         OperationData::new(wire.segments)
     }

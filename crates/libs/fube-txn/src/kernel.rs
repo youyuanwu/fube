@@ -7,29 +7,27 @@
 //! Controlled lower/callback seams exercise algorithms without claiming native
 //! execution, mixed-replica interoperability or persisted recovery.
 
-#![allow(
-    dead_code,
-    reason = "private kernel also supports deterministic log and provider fixtures"
-)]
-
 pub(crate) mod checkpoint;
 mod checkpoint_manager;
 pub(crate) mod composite;
 pub(crate) mod copy;
 pub(crate) mod copy_codec;
 pub(crate) mod copy_sender;
+mod group_commit_manager;
 pub(crate) mod identity;
 pub(crate) mod limits;
 mod log_records_dispatcher;
 mod log_truncation_manager;
 pub(crate) mod map;
 pub(crate) mod memory_log;
+mod metadata_manager;
 pub(crate) mod named;
 pub(crate) mod native_bytes;
 mod operation_processor;
 pub(crate) mod primary_election;
 pub(crate) mod processor;
 pub(crate) mod provider;
+mod publication_gate;
 pub(crate) mod record;
 pub(crate) mod registry;
 pub(crate) mod registry_codec;
@@ -50,7 +48,11 @@ mod callback_tests;
 #[cfg(test)]
 mod checkpoint_copy_tests;
 #[cfg(test)]
+mod controlled_lower;
+#[cfg(test)]
 mod log_and_limits_tests;
+#[cfg(test)]
+mod point_provider;
 #[cfg(test)]
 mod replica_lifecycle_tests;
 #[cfg(test)]

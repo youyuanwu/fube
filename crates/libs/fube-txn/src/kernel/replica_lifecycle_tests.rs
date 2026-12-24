@@ -22,8 +22,9 @@ async fn initial_state_eos_before_first_data_keeps_native_success_without_begin_
         .is_none());
     assert!(!target.spy.point.events().iter().any(|e| matches!(
         e,
-        super::provider::PointEvent::Callback {
-            kind: super::provider::CallbackKind::BeginCopy | super::provider::CallbackKind::EndCopy,
+        super::point_provider::PointEvent::Callback {
+            kind: super::point_provider::CallbackKind::BeginCopy
+                | super::point_provider::CallbackKind::EndCopy,
             ..
         }
     )));
@@ -81,8 +82,8 @@ async fn interrupted_after_begin_state_eos_is_cancelled_without_replication_end_
         .is_some());
     assert!(!target.spy.point.events().iter().any(|e| matches!(
         e,
-        super::provider::PointEvent::Callback {
-            kind: super::provider::CallbackKind::EndCopy,
+        super::point_provider::PointEvent::Callback {
+            kind: super::point_provider::CallbackKind::EndCopy,
             ..
         }
     )));
@@ -541,7 +542,12 @@ async fn information_allocation_failure_reports_error_retains_real_cleanup() {
         // private ownership evidence, NOT automatic retry/fairness or successful
         // completion of the already-failed terminal attempt.
         drop(pressure);
-        let actual = f.runtime.owner.manager.local_boundary(12, 4).unwrap();
+        let actual = f
+            .runtime
+            .owner
+            .manager
+            .information(InformationEvent::Closed)
+            .unwrap();
         actual.processing.wait().await.as_ref().clone().unwrap();
         timer.complete(Ok(()));
         f.runtime
@@ -683,8 +689,8 @@ async fn native_transient_write_revocation_allows_cache_then_original_lower_retr
     }
 }
 use super::{
-    provider::PointProvider,
-    record::{Record, RecordKind},
+    point_provider::PointProvider,
+    record::{InformationEvent, Record, RecordKind},
     runtime::{RuntimeConfig, VolatileRuntime},
     version::Completion,
 };
@@ -1128,17 +1134,7 @@ impl fube_data::IStateProvider for CopySource {
         }))
     }
 }
-type SourceCreated = Arc<
-    Mutex<
-        Option<
-            oneshot::Sender<(
-                Arc<dyn IPrimaryReplicator>,
-                Arc<dyn fube_data::IStateReplicator>,
-                NativeRuntimeIntegration,
-            )>,
-        >,
-    >,
->;
+type SourceCreated = Arc<Mutex<Option<oneshot::Sender<Arc<dyn fube_data::IStateReplicator>>>>>;
 struct SourceFactory {
     native: NativeIntegrationProvider,
     created: SourceCreated,
@@ -1189,11 +1185,7 @@ impl IStatefulServiceReplica for SourceReplica {
                 .unwrap()
                 .take()
                 .unwrap()
-                .send((
-                    lower.clone(),
-                    lower.get_state_replicator(),
-                    self.native.clone(),
-                ))
+                .send(lower.get_state_replicator())
                 .ok();
             Ok(Box::new((*lower).clone()) as Box<dyn IPrimaryReplicator>)
         })
@@ -1208,7 +1200,6 @@ impl IStatefulServiceReplica for SourceReplica {
 }
 struct Source {
     host: Arc<rap::Host>,
-    lower: Arc<dyn IPrimaryReplicator>,
     state: Arc<dyn fube_data::IStateReplicator>,
     provider: Arc<CopySource>,
 }
@@ -1241,7 +1232,7 @@ impl Source {
             })
         })
         .await;
-        let (lower, state, _) = recv.await.unwrap();
+        let state = recv.await.unwrap();
         host.configure(NativeReplicaSetConfiguration {
             epoch: epoch(),
             replicas: vec![],
@@ -1252,7 +1243,6 @@ impl Source {
         .unwrap();
         Self {
             host,
-            lower,
             state,
             provider,
         }
@@ -1743,10 +1733,7 @@ async fn promotion_waits_real_replication_eof_information_apply_before_provider_
             .iter()
             .any(|a| matches!(
                 a.node.record().kind,
-                RecordKind::Physical {
-                    native_type: 12,
-                    event: 3
-                }
+                RecordKind::Information(InformationEvent::ReplicationFinished)
             ) && a.node.lsn() == sequence));
         drop(source.host);
         drop(target.host);
@@ -1845,7 +1832,7 @@ async fn log_batch_copy_preserves_lsns_and_copy_processing_fence_before_active_r
             .events()
             .into_iter()
             .filter_map(|event| match event {
-                super::provider::PointEvent::Apply {
+                super::point_provider::PointEvent::Apply {
                     operation, commit, ..
                 } => Some((operation, commit)),
                 _ => None,
@@ -1907,10 +1894,7 @@ async fn demotion_information_drains_apply_then_fresh_generation_old_eos_never_r
                 && f.runtime.owner.manager.records().iter().any(|a| {
                     matches!(
                         a.node.record().kind,
-                        RecordKind::Physical {
-                            native_type: 12,
-                            event: 5
-                        }
+                        RecordKind::Information(InformationEvent::PrimarySwap)
                     )
                 })
         })
@@ -2022,10 +2006,7 @@ async fn close_drop_and_sync_abort_retain_owned_apply_before_provider_close() {
                 f.runtime.owner.manager.records().iter().any(|a| {
                     matches!(
                         a.node.record().kind,
-                        RecordKind::Physical {
-                            native_type: 12,
-                            event: 4
-                        }
+                        RecordKind::Information(InformationEvent::Closed)
                     )
                 })
             })
@@ -2599,8 +2580,8 @@ async fn copied_log_flush_failure_settles_then_acks_batch_but_never_ends_state_o
         assert!(!target.spy.has("apply-start"));
         assert!(!target.spy.point.events().iter().any(|e| matches!(
             e,
-            super::provider::PointEvent::Callback {
-                kind: super::provider::CallbackKind::EndCopy,
+            super::point_provider::PointEvent::Callback {
+                kind: super::point_provider::CallbackKind::EndCopy,
                 ..
             }
         )));
