@@ -1,8 +1,6 @@
 use super::reconfiguration_plan::Plan;
 use super::*;
-use fube_core::protocol::{
-    NativeProxyFlags, NativeReplicaRole, NativeReplicaState, NativeReplicatorOperation,
-};
+use fube_core::protocol::{NativeProxyFlags, NativeReplicaRole, NativeReplicaState};
 
 const DEMOTE_COMPLETED: i64 = 0x80071d24u32 as i32 as i64;
 use fube_core::protocol::STATE_CHANGED_ON_DATA_LOSS as STATE_CHANGED;
@@ -25,10 +23,6 @@ pub(super) struct AppliedConfiguration {
     observations: Vec<NativeReplicaDescriptor>,
 }
 
-pub(super) struct Pending {
-    pub(super) cancel: Cancellation,
-    sequence: u64,
-}
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RemotePhase {
     Building,
@@ -141,13 +135,17 @@ impl Registry {
                 let (replicator, cancel) = participants(unit)?;
                 let mut failed_api =
                     NativeApi::new(NativeInterfaceName::Replicator, NativeApiName::UpdateEpoch);
-                let mut revision = primary_fence(unit);
+                let revision = {
+                    let mut state = unit.state.lock().unwrap();
+                    if action == "ReplicatorUpdateEpochAndGetStatus"
+                        && !Self::admit_epoch(&mut state, &request)?
+                    {
+                        return Ok(());
+                    }
+                    state.operations.primary_fence()
+                };
                 let result = async {
                     if action == "ReplicatorUpdateEpochAndGetStatus" {
-                        if !Self::admit_epoch(&mut unit.state.lock().unwrap(), &request)? {
-                            return Err(Error::Closed);
-                        }
-                        revision = primary_fence(unit);
                         self.update_epoch(unit, &replicator, &cancel).await?;
                     }
                     failed_api =
@@ -191,20 +189,13 @@ impl Registry {
         if epoch == Epoch::INVALID {
             return Err(Error::Protocol("invalid stateful current epoch"));
         }
-        if state
-            .cancellation_epoch
-            .is_some_and(|cancelled| epoch <= cancelled)
-        {
+        let current = api_epoch(&state.request.unit.current);
+        let requested = role(request.local.current_role)?;
+        if !state.operations.admit_epoch(current, epoch)? {
             return Ok(false);
         }
-        let requested = role(request.local.current_role)?;
-        let newer = epoch > api_epoch(&state.request.unit.current);
+        let newer = epoch > current;
         if newer {
-            advance(&state.full_revision)?;
-            if epoch.primary() != api_epoch(&state.request.unit.current).primary() {
-                advance(&state.primary_revision)?;
-            }
-            state.cancellation_epoch = None;
             state.pending_configuration = None;
             state.applied_configuration = None;
         }
@@ -243,17 +234,10 @@ impl Registry {
             }
             if !state.valid.load(Ordering::Acquire)
                 || state.status.lock().unwrap().lifecycle != ReplicaLifecycle::Open
-                || state.role_changing
-                || state.configuring
-                || state.removing
-                || state.remotes.values().any(|remote| remote.busy)
             {
                 return Err(Error::Closed);
             }
-            state.role_changing = true;
-            state.error_api =
-                NativeApi::new(NativeInterfaceName::Replicator, NativeApiName::UpdateEpoch);
-            state.replicator_operation = NativeReplicatorOperation::UPDATE_EPOCH;
+            state.start_exclusive(NativeApiName::UpdateEpoch)?;
             epoch
         };
         let replicator = replicator.clone();
@@ -262,14 +246,13 @@ impl Registry {
             .complete(async move { replicator.update_epoch(epoch, operation_cancel).await })
             .await;
         let mut state = unit.state.lock().unwrap();
-        state.role_changing = false;
+        state.operations.finish_exclusive();
         if !state.valid.load(Ordering::Acquire) || cancel.is_cancelled() {
             return Err(Error::Closed);
         }
         if result.is_ok() {
             state.last_primary_epoch = epoch;
         }
-        state.replicator_operation = NativeReplicatorOperation::NONE;
         result
     }
 
@@ -280,15 +263,7 @@ impl Registry {
     ) -> Result<ReplicationProgress> {
         let native = {
             let mut state = unit.state.lock().unwrap();
-            if state.role_changing
-                || state.configuring
-                || state.remotes.values().any(|remote| remote.busy)
-            {
-                return Err(Error::Closed);
-            }
-            state.role_changing = true;
-            state.error_api =
-                NativeApi::new(NativeInterfaceName::Replicator, NativeApiName::GetStatus);
+            state.start_exclusive(NativeApiName::GetStatus)?;
             state.native.clone()
         };
         let progress = self
@@ -306,7 +281,7 @@ impl Registry {
                 Ok(ReplicationProgress { first, last })
             })
             .await;
-        unit.state.lock().unwrap().role_changing = false;
+        unit.state.lock().unwrap().operations.finish_exclusive();
         let progress = progress?;
         progress.ensure_initialized()?;
         let mut state = unit.state.lock().unwrap();
@@ -341,7 +316,7 @@ impl Registry {
             if !Self::admit_epoch(&mut state, &request)? {
                 return Ok(());
             }
-            (plan, permit, full_fence(&state))
+            (plan, permit, state.operations.full_fence())
         };
         let (replicator, cancel) = participants(unit)?;
         let mut failed_api = NativeApi::default();
@@ -351,7 +326,7 @@ impl Registry {
         if plan == Plan::ObserveOnly
             || matches!(result, Err(Error::Closed))
             || cancel.is_cancelled()
-            || unit.state.lock().unwrap().cancellation_epoch.is_some()
+            || unit.state.lock().unwrap().operations.catch_up_cancelled()
         {
             return Ok(());
         }
@@ -541,17 +516,8 @@ impl Registry {
     ) -> Result<bool> {
         {
             let mut state = unit.state.lock().unwrap();
-            if state.role_changing
-                || state.configuring
-                || state.remotes.values().any(|remote| remote.busy)
-            {
-                return Err(Error::Closed);
-            }
-            state.role_changing = true;
+            state.start_exclusive(NativeApiName::OnDataLoss)?;
             state.ready = false;
-            state.error_api =
-                NativeApi::new(NativeInterfaceName::Replicator, NativeApiName::OnDataLoss);
-            state.replicator_operation = NativeReplicatorOperation::ON_DATA_LOSS;
         }
         let replicator = replicator.clone();
         let operation_cancel = cancel.clone();
@@ -560,8 +526,7 @@ impl Registry {
             .await;
         {
             let mut state = unit.state.lock().unwrap();
-            state.role_changing = false;
-            state.replicator_operation = NativeReplicatorOperation::NONE;
+            state.operations.finish_exclusive();
             if result.is_ok() && !cancel.is_cancelled() {
                 state.ready = true;
             }
@@ -589,21 +554,12 @@ impl Registry {
             previous: (!current_only).then(|| previous.clone()),
             observations: remotes.clone(),
         };
-        let (revision_token, revision) = {
+        let revision = {
             let mut state = unit.state.lock().unwrap();
-            if state.configuring
-                || state.role_changing
-                || !state.valid.load(Ordering::Acquire)
-                || state.cancellation_epoch.is_some()
+            if !state.valid.load(Ordering::Acquire)
                 || receipt.epoch != api_epoch(&state.request.unit.current)
             {
                 return Err(Error::Closed);
-            }
-            receipt.revision = state.full_revision.load(Ordering::Acquire);
-            if update == Update::RefreshCompleted
-                && state.applied_configuration.as_ref() == Some(&receipt)
-            {
-                return Ok(());
             }
             let status = state.status.lock().unwrap();
             if status.replicator_role != ReplicaRole::Primary {
@@ -638,10 +594,17 @@ impl Registry {
                 status.configuration_stage
             };
             drop(status);
+            let revision = state.operations.start_configuration()?;
+            receipt.revision = revision.expected;
+            if update == Update::RefreshCompleted
+                && state.applied_configuration.as_ref() == Some(&receipt)
+            {
+                state.operations.finish_configuration(&revision);
+                return Ok(());
+            }
             // CurrentPending rejects late catch-up but must not publish a
             // successful Current configuration to the replication adapter.
             state.pending_configuration = Some(stage);
-            state.configuring = true;
             state.applied_configuration = None;
             state.error_api = NativeApi::new(
                 NativeInterfaceName::Replicator,
@@ -652,7 +615,7 @@ impl Registry {
                 },
             );
             state.status.lock().unwrap().configuration = remotes;
-            (state.full_revision.clone(), receipt.revision)
+            revision
         };
         let bound = super::binding::issue(
             unit,
@@ -666,7 +629,7 @@ impl Registry {
                 current: Some(current.clone()),
                 previous: (!current_only).then(|| previous.clone()),
                 replica: None,
-                revision: (revision_token, revision),
+                revision: revision.clone(),
                 remote: None,
                 cancellation: cancel.clone(),
             },
@@ -692,13 +655,9 @@ impl Registry {
                 .and_then(|()| invocation.validate()),
         };
         let mut state = unit.state.lock().unwrap();
-        state.configuring = false;
-        if cancel.is_cancelled()
+        if !state.operations.finish_configuration(&revision)
+            || cancel.is_cancelled()
             || !state.valid.load(Ordering::Acquire)
-            || state.full_revision.load(Ordering::Acquire) != revision
-            || state
-                .cancellation_epoch
-                .is_some_and(|epoch| api_epoch(&request.unit.current) <= epoch)
         {
             return Err(Error::Closed);
         }
@@ -748,34 +707,19 @@ impl Registry {
         pre_revoke: bool,
         lifetime: &Cancellation,
     ) -> Result<()> {
-        let (cancel, sequence, revision) = {
+        let (sequence, operation_cancel, revision) = {
             let mut state = unit.state.lock().unwrap();
-            if state.cancellation_epoch.is_some() {
+            if lifetime.is_cancelled() {
                 return Err(Error::Closed);
             }
-            state.sequence = state
-                .sequence
-                .checked_add(1)
-                .ok_or(Error::ResourceLimit("stateful operations"))?;
-            let sequence = state.sequence;
-            let cancel = Cancellation::default();
-            state.catch_up_operation = Some(Pending {
-                cancel: cancel.clone(),
-                sequence,
-            });
+            let pending = state.operations.start_catch_up()?;
             state.error_api = NativeApi::new(
                 NativeInterfaceName::Replicator,
                 NativeApiName::CatchupReplicaSet,
             );
-            state.replicator_operation = NativeReplicatorOperation::WAIT_FOR_CATCH_UP;
-            (
-                cancel,
-                sequence,
-                state.full_revision.load(Ordering::Acquire),
-            )
+            pending
         };
         let replicator = replicator.clone();
-        let operation_cancel = cancel.clone();
         let result = self
             .complete(async move {
                 replicator
@@ -784,16 +728,10 @@ impl Registry {
             })
             .await;
         let mut state = unit.state.lock().unwrap();
-        if state
-            .catch_up_operation
-            .as_ref()
-            .is_some_and(|pending| pending.sequence == sequence)
-        {
-            state.catch_up_operation = None;
+        if !state.operations.finish_catch_up(sequence, &revision) || lifetime.is_cancelled() {
+            return Err(Error::Closed);
         }
-        state.replicator_operation = NativeReplicatorOperation::NONE;
-        let current = state.full_revision.load(Ordering::Acquire) == revision;
-        if result.is_ok() && !cancel.is_cancelled() && !lifetime.is_cancelled() && current {
+        if result.is_ok() {
             let mut status = state.status.lock().unwrap();
             if pre_revoke {
                 status.configuration_stage = ConfigurationStage::CatchUp;
@@ -801,42 +739,21 @@ impl Registry {
                 status.catch_up = CatchUpResult::Completed;
             }
         }
-        if cancel.is_cancelled() || lifetime.is_cancelled() || !current {
-            Err(Error::Closed)
-        } else {
-            result
-        }
+        result
     }
 
     async fn cancel_catch_up(&self, unit: &Arc<Unit>, request: w::ProxyRequest) -> Result<()> {
-        let (pending, revision) = {
+        let revision = {
             let mut state = unit.state.lock().unwrap();
             if stale(&state.request, &request) || !state.valid.load(Ordering::Acquire) {
                 return Ok(());
             }
             let epoch = api_epoch(&state.request.unit.current);
-            if state.cancellation_epoch != Some(epoch) {
-                advance(&state.full_revision)?;
-                state.cancellation_epoch = Some(epoch);
-            }
-            let draining = if let Some(pending) = &state.catch_up_operation {
-                pending.cancel.cancel();
-                true
-            } else {
-                state.configuring
+            let Some(revision) = state.operations.cancel_catch_up(epoch)? else {
+                return Ok(());
             };
-            (
-                draining,
-                (
-                    state.full_revision.clone(),
-                    state.full_revision.load(Ordering::Acquire),
-                    None,
-                ),
-            )
+            revision
         };
-        if pending {
-            return Ok(());
-        }
         let Ok(_gate) = unit.gate.clone().try_acquire_owned() else {
             return Ok(());
         };
@@ -844,9 +761,8 @@ impl Registry {
             let state = unit.state.lock().unwrap();
             if stale(&state.request, &request)
                 || !state.valid.load(Ordering::Acquire)
-                || state.configuring
-                || !Arc::ptr_eq(&state.full_revision, &revision.0)
-                || state.full_revision.load(Ordering::Acquire) != revision.1
+                || state.operations.configuring()
+                || !state.operations.owns_full_fence(&revision)
             {
                 return Ok(());
             }
@@ -908,7 +824,6 @@ impl Registry {
     async fn build(&self, unit: &Arc<Unit>, request: w::ProxyRequest) -> Result<()> {
         let descriptor = request.remote.0[0].clone();
         let info = information(&descriptor, false)?;
-        let mut revision = primary_fence(unit);
         let replacement = {
             let state = unit.state.lock().unwrap();
             state
@@ -933,7 +848,7 @@ impl Registry {
             self.hold_remote_reply().await;
             return Ok(());
         }
-        let (cancel, sequence, cached) = {
+        let (cancel, sequence, cached, revision) = {
             let mut state = unit.state.lock().unwrap();
             if stale(&state.request, &request) {
                 return Ok(());
@@ -942,8 +857,7 @@ impl Registry {
                 let status = state.status.lock().unwrap();
                 if !state.valid.load(Ordering::Acquire)
                     || status.lifecycle != ReplicaLifecycle::Open
-                    || state.role_changing
-                    || state.configuring
+                    || !state.operations.can_build()
                     || !state.ready
                     || state.last_primary_epoch != api_epoch(&request.unit.current).primary()
                     || status.service_role != ReplicaRole::Primary
@@ -953,7 +867,7 @@ impl Registry {
                 }
             }
             let key = info.node_id;
-            if let Some(remote) = state.remotes.get(&key) {
+            let (cancel, sequence, cached) = if let Some(remote) = state.remotes.get(&key) {
                 if remote.descriptor.instance > descriptor.instance
                     || matches!(remote.phase, RemotePhase::Dropped | RemotePhase::Retired)
                         && remote.descriptor.instance == descriptor.instance
@@ -980,11 +894,7 @@ impl Registry {
                 {
                     (remote.cancel.clone(), remote.sequence, true)
                 } else {
-                    state.sequence = state
-                        .sequence
-                        .checked_add(1)
-                        .ok_or(Error::ResourceLimit("stateful operations"))?;
-                    let sequence = state.sequence;
+                    let sequence = state.operations.next_sequence()?;
                     let cancel = Cancellation::default();
                     state.remotes.insert(
                         key,
@@ -1002,11 +912,7 @@ impl Registry {
                 if state.remotes.len() >= MAX_REMOTE_TOMBSTONES {
                     return Err(Error::ResourceLimit("remote tombstones"));
                 }
-                state.sequence = state
-                    .sequence
-                    .checked_add(1)
-                    .ok_or(Error::ResourceLimit("stateful operations"))?;
-                let sequence = state.sequence;
+                let sequence = state.operations.next_sequence()?;
                 let cancel = Cancellation::default();
                 state.remotes.insert(
                     key,
@@ -1019,9 +925,9 @@ impl Registry {
                     },
                 );
                 (cancel, sequence, false)
-            }
+            };
+            (cancel, sequence, cached, state.operations.primary_fence())
         };
-        revision.2 = Some(cancel.clone());
         if cached {
             return self
                 .reply_guarded(
@@ -1031,7 +937,7 @@ impl Registry {
                     None,
                     ReplyControl {
                         api: Some(NativeApi::default()),
-                        revision: Some(revision),
+                        revision: Some(revision.with_cancellation(&cancel)),
                     },
                 )
                 .await;
@@ -1051,7 +957,7 @@ impl Registry {
                 current: None,
                 previous: None,
                 replica: Some(info.clone()),
-                revision: (revision.0.clone(), revision.1),
+                revision: revision.clone(),
                 remote: Some((info.node_id, sequence)),
                 cancellation: cancel.clone(),
             },
@@ -1071,20 +977,18 @@ impl Registry {
                 .await
                 .and_then(|()| invocation.validate()),
         };
+        let revision = revision.with_cancellation(&cancel);
         {
             let mut state = unit.state.lock().unwrap();
             if let Some(remote) = state.remotes.get_mut(&info.node_id) {
                 if remote.sequence == sequence {
                     remote.busy = false;
-                    remote.phase = if result.is_ok()
-                        && !cancel.is_cancelled()
-                        && !lifetime.is_cancelled()
-                        && revision.0.load(Ordering::Acquire) == revision.1
-                    {
-                        RemotePhase::Ready
-                    } else {
-                        RemotePhase::CleanupRequired
-                    };
+                    remote.phase =
+                        if result.is_ok() && !lifetime.is_cancelled() && revision.is_current() {
+                            RemotePhase::Ready
+                        } else {
+                            RemotePhase::CleanupRequired
+                        };
                 }
             }
         }
@@ -1113,8 +1017,7 @@ impl Registry {
     ) -> Result<()> {
         let descriptor = request.remote.0[0].clone();
         let info = information(&descriptor, false)?;
-        let revision = primary_fence(unit);
-        let (sequence, cancel, absent) = {
+        let (sequence, cancel, absent, revision) = {
             let mut state = unit.state.lock().unwrap();
             if stale(&state.request, &request) {
                 return Ok(());
@@ -1130,9 +1033,7 @@ impl Registry {
             }
             if !state.valid.load(Ordering::Acquire)
                 || state.status.lock().unwrap().lifecycle != ReplicaLifecycle::Open
-                || state.role_changing
-                || state.configuring
-                || state.removing
+                || !state.operations.can_remove()
             {
                 return Ok(());
             }
@@ -1163,10 +1064,11 @@ impl Registry {
                         || r.phase == RemotePhase::Retired && emit_reply)
             });
             if !retired {
-                advance(&state.full_revision)?;
+                state.operations.revoke_configuration()?;
                 state.applied_configuration = None;
             }
-            if let Some(remote) = state.remotes.get(&info.node_id) {
+            let (sequence, cancel, absent) = if let Some(remote) = state.remotes.get(&info.node_id)
+            {
                 if remote.descriptor.instance > descriptor.instance {
                     return Ok(());
                 }
@@ -1182,11 +1084,10 @@ impl Registry {
                 {
                     (remote.sequence, Cancellation::default(), true)
                 } else {
-                    state.sequence = state
-                        .sequence
-                        .checked_add(1)
-                        .ok_or(Error::ResourceLimit("stateful operations"))?;
-                    let sequence = state.sequence;
+                    // A Ready build can still have a queued success reply.
+                    // Revoke that owner before installing removal for this peer.
+                    remote.cancel.cancel();
+                    let sequence = state.operations.next_sequence()?;
                     let cancel = Cancellation::default();
                     state.remotes.insert(
                         info.node_id,
@@ -1198,18 +1099,14 @@ impl Registry {
                             sequence,
                         },
                     );
-                    state.removing = true;
+                    state.operations.start_remove();
                     (sequence, cancel, false)
                 }
             } else {
                 if state.remotes.len() >= MAX_REMOTE_TOMBSTONES {
                     return Err(Error::ResourceLimit("remote tombstones"));
                 }
-                state.sequence = state
-                    .sequence
-                    .checked_add(1)
-                    .ok_or(Error::ResourceLimit("stateful operations"))?;
-                let sequence = state.sequence;
+                let sequence = state.operations.next_sequence()?;
                 state.remotes.insert(
                     info.node_id,
                     Remote {
@@ -1221,7 +1118,8 @@ impl Registry {
                     },
                 );
                 (sequence, Cancellation::default(), true)
-            }
+            };
+            (sequence, cancel, absent, state.operations.primary_fence())
         };
         if absent {
             if !emit_reply {
@@ -1262,7 +1160,7 @@ impl Registry {
                 current: None,
                 previous: None,
                 replica: Some(info.clone()),
-                revision: (revision.0.clone(), revision.1),
+                revision: revision.clone(),
                 remote: Some((info.node_id, sequence)),
                 cancellation: cancel.clone(),
             },
@@ -1292,8 +1190,8 @@ impl Registry {
         };
         {
             let mut state = unit.state.lock().unwrap();
-            state.removing = false;
-            advance(&state.full_revision)?;
+            state.operations.finish_remove();
+            state.operations.revoke_configuration()?;
             state.applied_configuration = None;
             if let Some(remote) = state.remotes.get_mut(&info.node_id) {
                 if remote.sequence == sequence {
@@ -1445,7 +1343,7 @@ fn remote_participants(
         Err(Error::Closed) => {
             let mut state = unit.state.lock().unwrap();
             if removing {
-                state.removing = false;
+                state.operations.finish_remove();
             }
             if let Some(remote) = state.remotes.get_mut(&node) {
                 if remote.sequence == sequence {
@@ -1468,29 +1366,6 @@ fn participants(unit: &Unit) -> Result<(Arc<dyn IPrimaryReplicator>, Cancellatio
         state.replicator.clone().ok_or(Error::Closed)?,
         state.cancel.clone(),
     ))
-}
-pub(super) fn advance(revision: &AtomicU64) -> Result<()> {
-    revision
-        .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
-            value.checked_add(1)
-        })
-        .map(|_| ())
-        .map_err(|_| Error::ResourceLimit("stateful revision"))
-}
-fn full_fence(state: &State) -> RevisionFence {
-    (
-        state.full_revision.clone(),
-        state.full_revision.load(Ordering::Acquire),
-        None,
-    )
-}
-fn primary_fence(unit: &Unit) -> RevisionFence {
-    let state = unit.state.lock().unwrap();
-    (
-        state.primary_revision.clone(),
-        state.primary_revision.load(Ordering::Acquire),
-        None,
-    )
 }
 fn role_failure_api(unit: &Unit, requested: ReplicaRole) -> NativeApi {
     let state = unit.state.lock().unwrap();

@@ -43,14 +43,14 @@ impl Plan {
         if same_epoch && catch_up && stage == ConfigurationStage::Current && requested == Primary {
             return None;
         }
-        if state.catch_up_operation.is_some() {
+        if state.operations.catching_up() {
             // A membership change may overlap a wait, never a second wait or role change.
             return (aligned && requested == Primary).then_some(Self::RefreshDuringCatchUp);
         }
         // Reporting follows the configuration role even when no lifecycle
         // action is supported or an outstanding build blocks ChangeRole.
         if !matches!(requested, Primary | Secondary)
-            || (replicator != requested && state.remotes.values().any(|remote| remote.busy))
+            || (replicator != requested && !state.can_start_exclusive())
         {
             return Some(Self::ObserveOnly);
         }

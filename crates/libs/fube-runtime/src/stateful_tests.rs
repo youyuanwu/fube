@@ -472,7 +472,7 @@ impl IPrimaryReplicator for ReplicatorFixture {
                     message: "partial build resources require cleanup".into(),
                 });
             }
-            if self.1 == 22 {
+            if matches!(self.1, 22 | 35) {
                 tokio::select! {
                     _ = &mut released => {},
                     _ = cancellation.cancelled() => return Err(Error::Closed),

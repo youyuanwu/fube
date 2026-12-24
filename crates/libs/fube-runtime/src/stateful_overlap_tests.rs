@@ -131,6 +131,75 @@ async fn primary_epoch_change_suppresses_old_build_reply_without_retiring_siblin
 }
 
 #[tokio::test]
+async fn removal_revokes_a_queued_build_reply_for_the_same_remote() {
+    let mut h = Harness::new().await;
+    let calls = register(&h);
+    let open = request(&h, 2, 1, 20);
+    h.send("ReplicaOpen", &open).await;
+    h.receive("ReplicaOpenReply").await;
+    h.engine.shared.stateful.wait_idle([2; 16]).await;
+    let mut idle = peer(&open.local, 2);
+    idle.current_role = NativeReplicaRole::Idle;
+    let build = control(&open, "ReplicatorBuildIdleReplica", vec![idle]);
+    let hook = h.engine.shared.stateful.pause_remote_reply();
+    h.send("ReplicatorBuildIdleReplica", &build).await;
+    hook.reached.notified().await;
+    h.send("ReplicatorRemoveIdleReplica", &build).await;
+    let removed: ProxyReply =
+        from_slice(&h.receive("ReplicatorRemoveIdleReplicaReply").await.body).unwrap();
+    assert_eq!(removed.error.error, 0);
+    assert_eq!(calls.removals.lock().unwrap().len(), 1);
+    hook.release.notify_one();
+    h.no_reply().await;
+}
+
+#[tokio::test]
+async fn build_and_quorum_wait_overlap_but_configuration_blocks_new_builds() {
+    let mut h = Harness::new().await;
+    let calls = register(&h);
+    let open = request(&h, 2, 1, 35);
+    h.send("ReplicaOpen", &open).await;
+    h.receive("ReplicaOpenReply").await;
+    h.engine.shared.stateful.wait_idle([2; 16]).await;
+    let mut update = control(&open, "UpdateConfiguration", vec![open.local.clone()]);
+    update.flags = NativeProxyFlags::CATCH_UP;
+    update.unit.current.configuration += 1;
+    h.send("UpdateConfiguration", &update).await;
+    wait_event(&calls, "waitQuorum", 1).await;
+    let mut idle = peer(&open.local, 2);
+    idle.current_role = NativeReplicaRole::Idle;
+    let mut build = control(&update, "ReplicatorBuildIdleReplica", vec![idle]);
+    h.send("ReplicatorBuildIdleReplica", &build).await;
+    wait_event(&calls, "build", 1).await;
+    h.send("UpdateConfiguration", &update).await;
+    wait_event(&calls, "catchupConfiguration", 2).await;
+    build.remote.0[0] = peer(&open.local, 3);
+    build.remote.0[0].current_role = NativeReplicaRole::Idle;
+    h.engine
+        .shared
+        .stateful
+        .dispatch(RapAction::BuildIdleReplica, build)
+        .await
+        .unwrap();
+    let mut query = control(&open, "RAPQuery", vec![]);
+    query.unit = update.unit.clone();
+    h.send("RAPQuery", &query).await;
+    let active: QueryReply = from_slice(&h.receive("RAPQueryReply").await.body).unwrap();
+    assert_eq!(active.error, 0);
+    assert_eq!(
+        active.detail.replicator_operation,
+        NativeReplicatorOperation::BUILD | NativeReplicatorOperation::WAIT_FOR_CATCH_UP
+    );
+    assert_eq!(calls.builds.lock().unwrap().len(), 1);
+    calls.configuration_release.notify_one();
+    h.receive("UpdateConfigurationReply").await;
+    calls.build_release.notify_one();
+    h.receive("ReplicatorBuildIdleReplicaReply").await;
+    calls.catch_up_release.notify_one();
+    h.receive("UpdateConfigurationReply").await;
+}
+
+#[tokio::test]
 async fn abort_cancels_and_drains_build_before_per_replica_disposal_ack() {
     let mut h = Harness::new().await;
     let calls = register(&h);

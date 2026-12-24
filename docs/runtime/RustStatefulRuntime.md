@@ -233,6 +233,19 @@ to demote, retry finishes its role change and queries progress without repeating
 the replicator transition or quorum waits. An aborted swap can instead require
 a new primary epoch without another service role callback or endpoint notification.
 
+The [replicator operation manager](../../crates/libs/fube-runtime/src/replicator_operations.rs)
+controls callback admission under the same unit lock. The compatibility rules
+are directional: a configuration callback may start while a build or removal
+runs, but not vice versa. Independent builds can overlap each other and a
+quorum wait. RAPQuery combines their active operation flags. CancelCatchup
+blocks new waits for that epoch and requests cancellation of a running wait;
+neither cancellation nor a callback flag alone proves dispatcher retirement.
+
+Issued callbacks and queued semantic replies use the same revision checks.
+Configuration work follows the full epoch, while remote builds follow the
+primary epoch and the individual peer's ownership. Removing a peer revokes
+its queued build success without canceling unrelated builds.
+
 Successful still-current configuration application transfers matching Ready
 idle-build records to retired bookkeeping according to native CC/applicable PC
 selection. A delayed same-incarnation RemoveIdle then acknowledges without

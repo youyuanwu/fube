@@ -29,6 +29,9 @@ pub(crate) mod binding;
 mod reconfiguration;
 #[path = "reconfiguration_plan.rs"]
 mod reconfiguration_plan;
+#[path = "replicator_operations.rs"]
+mod replicator_operations;
+use replicator_operations::{ReplicatorOperations, RevisionFence};
 
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(30);
 const CLOSED: i64 = 0x80071bfeu32 as i32 as i64;
@@ -47,22 +50,14 @@ struct State {
     operation_start: i64,
     close_through: i64,
     last_primary_epoch: Epoch,
-    cancellation_epoch: Option<Epoch>,
-    catch_up_operation: Option<reconfiguration::Pending>,
+    operations: ReplicatorOperations,
     remotes: HashMap<[u8; 16], reconfiguration::Remote>,
     endpoint_pending: Option<Cancellation>,
     error_api: NativeApi,
-    replicator_operation: NativeReplicatorOperation,
-    sequence: u64,
-    full_revision: Arc<AtomicU64>,
-    primary_revision: Arc<AtomicU64>,
-    role_changing: bool,
-    configuring: bool,
     ready: bool,
     progress_initialized: bool,
     reporting: Option<Arc<crate::reporting::Reporting>>,
     open_retry: bool,
-    removing: bool,
     pending_configuration: Option<ConfigurationStage>,
     applied_configuration: Option<reconfiguration::AppliedConfiguration>,
     native: Option<binding::NativeRuntimeIntegration>,
@@ -77,7 +72,6 @@ struct ReplyControl {
     api: Option<NativeApi>,
     revision: Option<RevisionFence>,
 }
-type RevisionFence = (Arc<AtomicU64>, u64, Option<Cancellation>);
 
 pub(crate) struct Registry {
     units: Mutex<HashMap<[u8; 16], Arc<Unit>>>,
@@ -298,20 +292,26 @@ impl Registry {
             .state
             .lock()
             .unwrap()
-            .cancellation_epoch
-            .is_some()
+            .operations
+            .catch_up_cancelled()
     }
     #[cfg(test)]
     pub(crate) fn configuring(&self, id: [u8; 16]) -> bool {
-        self.get(id).unwrap().state.lock().unwrap().configuring
+        self.get(id)
+            .unwrap()
+            .state
+            .lock()
+            .unwrap()
+            .operations
+            .configuring()
     }
     #[cfg(test)]
     pub(crate) fn revisions(&self, id: [u8; 16]) -> (u64, u64) {
         let unit = self.get(id).unwrap();
         let state = unit.state.lock().unwrap();
         (
-            state.full_revision.load(Ordering::Acquire),
-            state.primary_revision.load(Ordering::Acquire),
+            state.operations.full_fence().expected,
+            state.operations.primary_fence().expected,
         )
     }
     #[cfg(test)]
@@ -416,25 +416,17 @@ impl Registry {
                                 operation_start: 0,
                                 close_through: 0,
                                 last_primary_epoch: Epoch::INVALID,
-                                cancellation_epoch: None,
-                                catch_up_operation: None,
+                                operations: ReplicatorOperations::default(),
                                 remotes: HashMap::new(),
                                 endpoint_pending: None,
                                 error_api: NativeApi::new(
                                     NativeInterfaceName::StatefulServiceReplica,
                                     NativeApiName::Open,
                                 ),
-                                replicator_operation: NativeReplicatorOperation::NONE,
-                                sequence: 0,
-                                full_revision: Arc::new(AtomicU64::new(0)),
-                                primary_revision: Arc::new(AtomicU64::new(0)),
-                                role_changing: false,
-                                configuring: false,
                                 ready: false,
                                 progress_initialized: false,
                                 reporting: None,
                                 open_retry: false,
-                                removing: false,
                                 pending_configuration: None,
                                 applied_configuration: None,
                             })),
@@ -490,9 +482,7 @@ impl Registry {
             state.open_retry = false;
             state.valid.store(false, Ordering::Release);
             state.cancel.cancel();
-            if let Some(pending) = &state.catch_up_operation {
-                pending.cancel.cancel();
-            }
+            state.operations.signal_catch_up();
             for remote in state.remotes.values() {
                 remote.cancel.cancel();
             }
@@ -533,13 +523,7 @@ impl Registry {
         if stale(&unit.state.lock().unwrap().request, &request) {
             return Ok(());
         }
-        let draining = {
-            let state = unit.state.lock().unwrap();
-            state.configuring
-                || state.role_changing
-                || state.remotes.values().any(|remote| remote.busy)
-        };
-        if action == "ReplicaClose" && draining {
+        if action == "ReplicaClose" && !unit.state.lock().unwrap().can_start_exclusive() {
             return Ok(());
         }
         match action {
@@ -666,20 +650,13 @@ impl Registry {
                     NativeInterfaceName::StatefulServiceReplica,
                     NativeApiName::Open,
                 );
-                state.replicator_operation = NativeReplicatorOperation::NONE;
                 state.last_primary_epoch = Epoch::INVALID;
-                state.cancellation_epoch = None;
-                state.catch_up_operation = None;
+                state.operations.reopen();
                 state.remotes.clear();
                 state.status.lock().unwrap().configuration.clear();
-                state.full_revision = Arc::new(AtomicU64::new(0));
-                state.primary_revision = Arc::new(AtomicU64::new(0));
-                state.role_changing = false;
-                state.configuring = false;
                 state.ready = false;
                 state.progress_initialized = false;
                 state.open_retry = false;
-                state.removing = false;
                 state.pending_configuration = None;
                 state.applied_configuration = None;
                 state.operation_start = super::lifecycle::filetime();
@@ -809,7 +786,7 @@ impl Registry {
                 state.operation = NativeServiceOperation::None;
                 state.error_api =
                     NativeApi::new(NativeInterfaceName::Replicator, NativeApiName::Open);
-                state.replicator_operation = NativeReplicatorOperation::OPEN;
+                state.operations.track_lifecycle(NativeApiName::Open);
             }
             if cancel.is_cancelled() || !valid.load(Ordering::Acquire) {
                 return Err(Error::Closed);
@@ -818,7 +795,9 @@ impl Registry {
             let open_cancel = cancel.clone();
             let address = self
                 .complete(async move { replicator_open.open(open_cancel).await })
-                .await?;
+                .await;
+            unit.state.lock().unwrap().operations.finish_exclusive();
+            let address = address?;
             {
                 let mut status = snapshot.lock().unwrap();
                 status.replicator_open = true;
@@ -899,7 +878,7 @@ impl Registry {
                 return Err(Error::Protocol("stale stateful Open completion"));
             }
             state.operation = NativeServiceOperation::None;
-            state.replicator_operation = NativeReplicatorOperation::NONE;
+            state.operations.finish_exclusive();
             state.status.lock().unwrap().lifecycle = if outcome.is_ok() || state_changed {
                 ReplicaLifecycle::Open
             } else {
@@ -988,25 +967,16 @@ impl Registry {
             if state.status.lock().unwrap().replicator_role == role {
                 return Ok(());
             }
-            if state.role_changing
-                || state.configuring
-                || state.remotes.values().any(|remote| remote.busy)
-            {
-                return Err(Error::Closed);
-            }
-            state.role_changing = true;
-            state.error_api =
-                NativeApi::new(NativeInterfaceName::Replicator, NativeApiName::ChangeRole);
-            state.replicator_operation = NativeReplicatorOperation::CHANGE_ROLE;
-            state.replicator.clone().ok_or(Error::Closed)?
+            let replicator = state.replicator.clone().ok_or(Error::Closed)?;
+            state.start_exclusive(NativeApiName::ChangeRole)?;
+            replicator
         };
         let operation_cancel = cancel.clone();
         let result = self
             .complete(async move { replicator.change_role(epoch, role, operation_cancel).await })
             .await;
         let mut state = unit.state.lock().unwrap();
-        state.role_changing = false;
-        state.replicator_operation = NativeReplicatorOperation::NONE;
+        state.operations.finish_exclusive();
         if role != ReplicaRole::None
             && (cancel.is_cancelled() || !state.valid.load(Ordering::Acquire))
         {
@@ -1016,7 +986,7 @@ impl Registry {
             state.status.lock().unwrap().replicator_role = role;
             state.last_primary_epoch = epoch;
             if role != ReplicaRole::Primary {
-                reconfiguration::advance(&state.primary_revision)?;
+                state.operations.revoke_primary()?;
                 state.remotes.clear();
                 state.status.lock().unwrap().configuration.clear();
                 state.pending_configuration = None;
@@ -1074,7 +1044,7 @@ impl Registry {
                 {
                     let mut state = unit.state.lock().unwrap();
                     state.operation = NativeServiceOperation::None;
-                    state.replicator_operation = NativeReplicatorOperation::CLOSE;
+                    state.operations.track_lifecycle(NativeApiName::Close);
                 }
                 let replicator = replicator.clone();
                 let operation_cancel = cleanup.clone();
@@ -1087,7 +1057,7 @@ impl Registry {
                         state.status.lock().unwrap().replicator_open = false;
                     }
                 }
-                unit.state.lock().unwrap().replicator_operation = NativeReplicatorOperation::NONE;
+                unit.state.lock().unwrap().operations.finish_exclusive();
                 result?;
             }
             if let Some(service) = &service {
@@ -1138,7 +1108,7 @@ impl Registry {
             state.live = None;
             state.service_open = false;
             state.operation = NativeServiceOperation::None;
-            state.replicator_operation = NativeReplicatorOperation::NONE;
+            state.operations.finish_exclusive();
             let mut status = snapshot.lock().unwrap();
             status.lifecycle = ReplicaLifecycle::Closed;
             status.replicator_open = false;
@@ -1269,15 +1239,12 @@ impl Registry {
                 detail.replica_id = local.id;
                 detail.operation = state.operation;
                 detail.operation_start = state.operation_start;
-                detail.replicator_operation = state.replicator_operation;
-                if state.remotes.values().any(|remote| remote.building()) {
-                    detail
-                        .replicator_operation
-                        .remove(NativeReplicatorOperation::NONE);
-                    detail
-                        .replicator_operation
-                        .insert(NativeReplicatorOperation::BUILD);
-                }
+                detail.replicator_operation = state.operations.query(
+                    state
+                        .remotes
+                        .values()
+                        .any(reconfiguration::Remote::building),
+                );
                 let (read, write) = status.access();
                 detail.read_status = NativeServicePartitionAccessStatus::from(read);
                 detail.write_status = NativeServicePartitionAccessStatus::from(write);
@@ -1381,12 +1348,9 @@ impl Registry {
                         .upgrade()
                         .is_some_and(|authority| authority.check().is_ok())
                         && (!publish || frame_valid.load(Ordering::Acquire))
-                        && frame_revision.as_ref().is_none_or(
-                            |(revision, expected, cancellation)| {
-                                revision.load(Ordering::Acquire) == *expected
-                                    && cancellation.as_ref().is_none_or(|c| !c.is_cancelled())
-                            },
-                        )
+                        && frame_revision
+                            .as_ref()
+                            .is_none_or(RevisionFence::is_current)
                 }),
             )
             .await;
@@ -1395,12 +1359,7 @@ impl Registry {
             // successful endpoint publication or a process-wide fault.
             Err(Error::Closed)
                 if (publish && !valid.load(Ordering::Acquire)
-                    || revision
-                        .as_ref()
-                        .is_some_and(|(revision, expected, cancellation)| {
-                            revision.load(Ordering::Acquire) != *expected
-                                || cancellation.as_ref().is_some_and(|c| c.is_cancelled())
-                        }))
+                    || revision.as_ref().is_some_and(|fence| !fence.is_current()))
                     && self.authority.check().is_ok() =>
             {
                 Ok(())
@@ -1479,11 +1438,11 @@ async fn dispose(
                 if let Some(state) = &monitor {
                     let mut state = state.lock().unwrap();
                     state.operation = NativeServiceOperation::None;
-                    state.replicator_operation = NativeReplicatorOperation::ABORT;
+                    state.operations.track_lifecycle(NativeApiName::Abort);
                 }
                 replicator.abort();
                 if let Some(state) = &monitor {
-                    state.lock().unwrap().replicator_operation = NativeReplicatorOperation::NONE;
+                    state.lock().unwrap().operations.finish_exclusive();
                 }
             }
             if let Some(service) = &service {
