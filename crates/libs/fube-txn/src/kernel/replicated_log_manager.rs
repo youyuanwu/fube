@@ -9,7 +9,8 @@ use super::{
     copy_codec::{epoch_key, CopyMetadata},
     map::{RecordNode, TransactionMap},
     memory_log::{MemoryLog, ProgressEntry},
-    processor::{Activity, FaultState, ProcessingRole},
+    operation_processor::FaultState,
+    processor::{Activity, ProcessingRole},
     record::{Record, RecordKind},
     status::Status,
 };
@@ -78,7 +79,7 @@ pub(super) struct ReplicatedLogManager {
     state: Mutex<LogState>,
     memory: Mutex<Option<Arc<Mutex<MemoryLog>>>>,
     checkpoint: Mutex<Option<OrderedCheckpointHook>>,
-    pub(super) changed: Notify,
+    changed: Notify,
 }
 
 impl ReplicatedLogManager {

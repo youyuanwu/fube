@@ -7,9 +7,7 @@
 //! only the begin record's flush status and rename have checked status branches.
 
 use super::{
-    processor::{FaultState, ProcessingRole},
-    status::Status,
-    transaction::own,
+    operation_processor::FaultState, processor::ProcessingRole, status::Status, transaction::own,
     version::Completion,
 };
 use crate::{internal::IStateProviderManager, ApiFuture, Cancellation, Result, SequenceNumber};

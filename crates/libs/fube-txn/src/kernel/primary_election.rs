@@ -4,7 +4,8 @@
 //! One logging primary generation. LoggingReplicatorImpl.cpp:611-672,989-1245.
 use super::{
     map::RecordNode,
-    processor::{Activity, FaultState, KernelManager},
+    operation_processor::FaultState,
+    processor::{Activity, KernelManager},
     record::{Record, RecordKind},
     runtime_lower::RuntimeLower,
 };

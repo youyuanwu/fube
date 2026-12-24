@@ -6,10 +6,8 @@
 //! the queue; only independent transaction chains within a group overlap.
 
 use super::{
-    checkpoint::await_all,
-    processor::{Activity, KernelManager},
-    record::RecordKind,
-    version::Completion,
+    checkpoint::await_all, operation_processor::OperationProcessor, processor::Activity,
+    record::RecordKind, version::Completion,
 };
 use crate::{ApiFuture, Result, TransactionId};
 use std::{
@@ -104,7 +102,7 @@ impl LogRecordsDispatcher {
         None
     }
 
-    pub(super) async fn run(&self, processor: &Arc<KernelManager>) {
+    pub(super) async fn run(&self, processor: &Arc<OperationProcessor>) {
         while let Some(group) = self.next_group() {
             if !group.chains.is_empty() {
                 let _permit = self.pause.lock().await;
@@ -123,7 +121,7 @@ impl LogRecordsDispatcher {
         }
     }
 
-    async fn process_chains(processor: &Arc<KernelManager>, chains: Chains) {
+    async fn process_chains(processor: &Arc<OperationProcessor>, chains: Chains) {
         let mut chains = chains.into_values();
         if chains.len() == 1 {
             Self::process_chain(processor, chains.next().unwrap()).await;
@@ -143,7 +141,7 @@ impl LogRecordsDispatcher {
             .expect("record errors are published on their activities");
     }
 
-    async fn process_chain(processor: &KernelManager, chain: Vec<Arc<Activity>>) {
+    async fn process_chain(processor: &OperationProcessor, chain: Vec<Arc<Activity>>) {
         for activity in chain {
             processor.process_logged_record(&activity).await;
         }

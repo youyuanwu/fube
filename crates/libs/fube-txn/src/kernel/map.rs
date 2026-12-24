@@ -168,6 +168,9 @@ impl RecordNode {
     /// End is excluded. Covered orphan chains return an input error so processor
     /// covered-prefix paths can handle them explicitly, never invent a begin.
     pub(crate) fn constituents(self: &Arc<Self>) -> Result<Vec<Arc<Self>>> {
+        if matches!(self.record.kind, RecordKind::Begin { single: true, .. }) {
+            return Ok(vec![self.clone()]);
+        }
         let mut reverse = Vec::new();
         let mut current = if matches!(self.record.kind, RecordKind::End { .. }) {
             self.parent()
@@ -345,6 +348,9 @@ impl TransactionMap {
     pub(crate) fn set_covered(&self, lsn: i64) {
         self.covered_prefix.store(lsn, Ordering::Release);
     }
+    pub(super) fn covered_prefix(&self) -> SequenceNumber {
+        self.covered_prefix.load(Ordering::Acquire)
+    }
     /// Construct an empty map with an explicit covered checkpoint LSN.
     pub(crate) fn new(covered_prefix: SequenceNumber) -> Self {
         Self {
@@ -407,11 +413,7 @@ impl TransactionMap {
                 transaction_id: id, ..
             } => {
                 let previous = map.latest.get(id).cloned();
-                let enlisted = validate_previous(
-                    &node,
-                    previous.as_ref(),
-                    self.covered_prefix.load(Ordering::Acquire),
-                )?;
+                let enlisted = validate_previous(&node, previous.as_ref(), self.covered_prefix())?;
                 node.mark_admitted()?;
                 node.link(previous, enlisted);
                 map.latest.insert(*id, Arc::clone(&node));
@@ -420,11 +422,7 @@ impl TransactionMap {
                 transaction_id: id, ..
             } => {
                 let previous = map.latest.get(id).cloned();
-                let enlisted = validate_previous(
-                    &node,
-                    previous.as_ref(),
-                    self.covered_prefix.load(Ordering::Acquire),
-                )?;
+                let enlisted = validate_previous(&node, previous.as_ref(), self.covered_prefix())?;
                 let begin = map.pending_by_id.get(id).cloned();
                 if enlisted != begin.is_some()
                     || begin.as_ref().is_some_and(|begin| {

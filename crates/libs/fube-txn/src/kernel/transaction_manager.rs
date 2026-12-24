@@ -270,7 +270,7 @@ impl TransactionManager {
             let result = activity.primary_result().await;
             // TransactionManager.cpp:498-518: Unlock also runs on failure.
             // Its own service fault does not replace the accepted result.
-            let _ = kernel.unlock(&activity.node);
+            kernel.operations.unlock(&activity.node);
             activity.processing.complete(Ok(()));
             activity
                 .result

@@ -1,14 +1,14 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-//! Admitted-record processing from SF 51a7703 OperationProcessor.cpp:366–1027.
-//! RoleContextDrainState.cpp:54–68 closes lower writes before one-shot reporting.
+//! Coordinates transaction, log, dispatcher and operation processing lifetimes.
 //! Lower sequence assignment/completions and an established role are explicit
 //! offline seams, not a transport, persistence or role-authority implementation.
 
 use super::{
     log_records_dispatcher::LogRecordsDispatcher,
     map::{RecordNode, TransactionMap},
+    operation_processor::{FaultState, OperationProcessor},
     provider::ProviderDirectory,
     record::{Record, RecordKind},
     replicated_log_manager::{OrderedCheckpointHook, ReplicatedLogManager},
@@ -19,15 +19,15 @@ use super::{
     version::{Completion, VersionManager},
 };
 use crate::{
-    internal::ITransactionStateManager, ApiFuture, ApplyContext, AtomicOperation,
-    AtomicRedoOperation, Epoch, Error, ITransactionManager, ITransactionVersionManager,
-    IVersionManager, OperationContext, OperationData, ReplicaRole, Result, SequenceNumber,
-    StateProviderId, Transaction, TransactionBase, TransactionId, TryRemoveVersionResult,
+    internal::ITransactionStateManager, ApiFuture, AtomicOperation, AtomicRedoOperation, Epoch,
+    Error, ITransactionManager, ITransactionVersionManager, IVersionManager, OperationContext,
+    OperationData, ReplicaRole, Result, SequenceNumber, StateProviderId, Transaction,
+    TransactionBase, TransactionId, TryRemoveVersionResult,
 };
 use std::{
     collections::VecDeque,
     sync::{
-        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
+        atomic::{AtomicI64, AtomicU64, Ordering},
         Arc, Mutex, Weak,
     },
 };
@@ -39,16 +39,8 @@ pub(crate) enum ProcessingRole {
     Recovery,
 }
 impl KernelManager {
-    pub(crate) async fn stable_permission(&self, lsn: i64) {
-        loop {
-            let changed = self.log.changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            if self.stable() >= lsn || self.faults.is_closing() {
-                return;
-            }
-            changed.await;
-        }
+    pub(crate) async fn stable_permission(&self, lsn: i64) -> Result<()> {
+        self.operations.stable_permission(lsn).await
     }
     pub(crate) fn index_if_needed(&self, interval: u64) -> Result<()> {
         self.log.index_if_needed(interval)
@@ -98,155 +90,13 @@ impl KernelManager {
         self.log.reset_copy(metadata, capacity)?;
         self.map.reuse();
         self.map.set_covered(metadata.checkpoint);
-        self.covered_prefix
-            .store(metadata.checkpoint, Ordering::Release);
         self.dispatcher.reset();
-        self.last_barrier
-            .store(metadata.starting, Ordering::Release);
-        self.stable.store(metadata.checkpoint, Ordering::Release);
+        self.operations
+            .reset_copy(metadata.starting, metadata.checkpoint);
         Ok(())
     }
 }
-impl ProcessingRole {
-    fn redo(self) -> ApplyContext {
-        match self {
-            Self::Primary => ApplyContext::PrimaryRedo,
-            Self::Secondary => ApplyContext::SecondaryRedo,
-            Self::Recovery => ApplyContext::RecoveryRedo,
-        }
-    }
-}
-
-type ProcessorFaultHook = Arc<dyn Fn(Error) + Send + Sync>;
 type WriteAccessCheck = Arc<dyn Fn() -> Result<()> + Send + Sync>;
-
-#[derive(Default)]
-pub(crate) struct FaultState {
-    hook: Mutex<Option<ProcessorFaultHook>>,
-    provider_hook: Mutex<Option<ProcessorFaultHook>>,
-    service: Mutex<Option<Error>>,
-    log: Mutex<Option<Error>>,
-    reported: Mutex<Vec<Error>>,
-    /// Per-record ProcessError/OnReplicationError, not partition notification.
-    #[cfg(test)]
-    observed: Mutex<Vec<Error>>,
-    closing: AtomicBool,
-}
-
-impl FaultState {
-    pub(crate) fn set_provider_hook(&self, hook: ProcessorFaultHook) {
-        *self.provider_hook.lock().unwrap() = Some(hook);
-    }
-    pub(crate) fn set_hook(&self, hook: Arc<dyn Fn(Error) + Send + Sync>) {
-        *self.hook.lock().unwrap() = Some(hook);
-    }
-    pub(crate) fn service_error(&self) -> Option<Error> {
-        self.service.lock().expect("fault state poisoned").clone()
-    }
-    pub(crate) fn log_error(&self) -> Option<Error> {
-        self.log.lock().expect("fault state poisoned").clone()
-    }
-    pub(crate) fn reported(&self) -> Vec<Error> {
-        self.reported.lock().expect("fault state poisoned").clone()
-    }
-    #[cfg(test)]
-    pub(crate) fn observed(&self) -> Vec<Error> {
-        self.observed.lock().expect("fault state poisoned").clone()
-    }
-    pub(crate) fn is_closing(&self) -> bool {
-        self.closing.load(Ordering::Acquire)
-    }
-    fn report_processor_fault(&self, error: Error) {
-        // RoleContextDrainState::ReportFault closes lower admission before the
-        // one-shot partition notification, independently of the public gate.
-        if self
-            .closing
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            self.reported
-                .lock()
-                .expect("fault state poisoned")
-                .push(error.clone());
-            let hook = self.hook.lock().unwrap().clone();
-            if let Some(hook) = hook {
-                hook(error);
-            }
-        }
-    }
-    pub(crate) fn process_service_error(&self, role: ProcessingRole, error: Error) -> Error {
-        #[cfg(test)]
-        self.observed
-            .lock()
-            .expect("fault state poisoned")
-            .push(error.clone());
-        if role != ProcessingRole::Recovery {
-            self.report_processor_fault(error.clone());
-        }
-        self.service
-            .lock()
-            .expect("fault state poisoned")
-            .get_or_insert(error)
-            .clone()
-    }
-    pub(crate) fn report_provider_fault(&self, error: Error) {
-        self.reported
-            .lock()
-            .expect("fault state poisoned")
-            .push(error.clone());
-        // StateManager.cpp:4055–4059 direct partition notification is NOT the
-        // processor service-error latch or RoleContextDrainState one-shot.
-        if let Some(hook) = self.provider_hook.lock().unwrap().clone() {
-            hook(error);
-        }
-    }
-    pub(crate) fn report_checkpoint_fault(&self, error: Error) {
-        #[cfg(test)]
-        self.observed
-            .lock()
-            .expect("fault state poisoned")
-            .push(error.clone());
-        self.report_processor_fault(error);
-    }
-    fn process_log_error(&self, role: ProcessingRole, error: Error) {
-        #[cfg(test)]
-        self.observed
-            .lock()
-            .expect("fault state poisoned")
-            .push(error.clone());
-        if role != ProcessingRole::Recovery && !Status::ObjectClosed.matches(&error) {
-            self.report_processor_fault(error.clone());
-        }
-        self.log
-            .lock()
-            .expect("fault state poisoned")
-            .get_or_insert(error);
-    }
-    pub(crate) fn replication_error(&self, error: &Error) {
-        #[cfg(test)]
-        self.observed
-            .lock()
-            .expect("fault state poisoned")
-            .push(error.clone());
-        if !Self::expected_replication_error(error) {
-            self.report_processor_fault(error.clone());
-        }
-    }
-    pub(super) fn expected_replication_error(error: &Error) -> bool {
-        // ReplicatedLogManager.cpp:473–516: expected transport failures do not
-        // become service faults. This set is intentionally not the retry set.
-        let expected = [
-            Status::NotPrimary,
-            Status::ReconfigurationPending,
-            Status::QueueFull,
-            Status::NoWriteQuorum,
-            Status::ObjectClosed,
-            Status::OperationTooLarge,
-            Status::Cancelled,
-        ];
-        expected.iter().any(|status| status.matches(error))
-    }
-}
 
 #[derive(Clone)]
 pub(crate) struct LowerAttempt {
@@ -326,7 +176,7 @@ pub(crate) struct Activity {
     pub(crate) replication: Completion<()>,
     pub(crate) processing: Completion<()>,
     pub(crate) result: Completion<SequenceNumber>,
-    primary: bool,
+    pub(super) primary: bool,
 }
 
 impl Activity {
@@ -354,7 +204,6 @@ impl Activity {
     }
 }
 
-type CommitCallback = Arc<dyn Fn(Arc<dyn TransactionBase>) + Send + Sync>;
 struct AccessState {
     application: bool,
     terminal: bool,
@@ -396,15 +245,10 @@ pub(crate) struct KernelManager {
     pub(crate) map: Arc<TransactionMap>,
     pub(crate) versions: VersionManager,
     pub(crate) faults: Arc<FaultState>,
-    role: Mutex<ProcessingRole>,
+    pub(super) operations: Arc<OperationProcessor>,
     replica_role: Mutex<ReplicaRole>,
-    covered_prefix: AtomicI64,
     log: ReplicatedLogManager,
     dispatcher: LogRecordsDispatcher,
-    last_barrier: Arc<AtomicI64>,
-    stable: AtomicI64,
-    notifications: Mutex<Vec<(TransactionId, SequenceNumber)>>,
-    commit_callback: Mutex<Option<CommitCallback>>,
     access: Mutex<AccessState>,
     cleanup: Arc<CleanupState>,
     write_access: Mutex<Option<WriteAccessCheck>>,
@@ -432,8 +276,13 @@ impl KernelManager {
         retry: Arc<RetryRuntime>,
         tail: SequenceNumber,
     ) -> Arc<Self> {
-        let last_barrier = Arc::new(AtomicI64::new(tail));
-        let version_sample = last_barrier.clone();
+        let map = Arc::new(TransactionMap::new(covered_prefix));
+        let operations = Arc::new(OperationProcessor::new(
+            directory.clone(),
+            map.clone(),
+            role,
+            tail,
+        ));
         let faults = directory.faults.clone();
         let manager = Arc::new_cyclic(|self_weak| Self {
             #[cfg(test)]
@@ -443,25 +292,19 @@ impl KernelManager {
             runtime: Mutex::new(None),
             transactions: TransactionManager::new(self_weak.clone(), retry),
             directory: directory.clone(),
-            map: Arc::new(TransactionMap::new(covered_prefix)),
-            versions: VersionManager::new(Arc::new(move || {
-                Ok(version_sample.load(Ordering::Acquire))
-            })),
+            map,
+            versions: operations.versions.clone(),
             faults,
-            role: Mutex::new(role),
+            operations,
             replica_role: Mutex::new(if role == ProcessingRole::Primary {
                 ReplicaRole::Primary
             } else {
                 ReplicaRole::IdleSecondary
             }),
-            covered_prefix: AtomicI64::new(covered_prefix),
             #[cfg(test)]
             physical_insertion_pause: Mutex::new(None),
             log: ReplicatedLogManager::new(tail),
             dispatcher: LogRecordsDispatcher::default(),
-            last_barrier,
-            stable: AtomicI64::new(0),
-            notifications: Mutex::new(Vec::new()),
             access: Mutex::new(AccessState {
                 application: true,
                 terminal: false,
@@ -472,7 +315,6 @@ impl KernelManager {
                 changed: tokio::sync::Notify::new(),
             }),
             write_access: Mutex::new(None),
-            commit_callback: Mutex::new(None),
             unregister_error: Mutex::new(None),
         });
         directory.bind(Arc::downgrade(&manager), role);
@@ -496,7 +338,7 @@ impl KernelManager {
             .clone()
     }
     pub(crate) fn role(&self) -> ProcessingRole {
-        *self.role.lock().unwrap()
+        self.operations.role()
     }
     pub(crate) fn set_role(&self, role: ReplicaRole) {
         let processing = if role == ReplicaRole::Primary {
@@ -509,7 +351,7 @@ impl KernelManager {
         } else {
             ProcessingRole::Recovery
         };
-        *self.role.lock().unwrap() = processing;
+        self.operations.set_role(processing);
         *self.replica_role.lock().unwrap() = role;
         self.directory
             .bind(Arc::downgrade(&self.shared()), processing);
@@ -670,10 +512,10 @@ impl KernelManager {
         self.log.tail()
     }
     pub(crate) fn stable(&self) -> SequenceNumber {
-        self.stable.load(Ordering::Acquire)
+        self.operations.stable()
     }
     pub(crate) fn version(&self) -> SequenceNumber {
-        self.last_barrier.load(Ordering::Acquire)
+        self.operations.version()
     }
     pub(crate) fn records(&self) -> Vec<Arc<Activity>> {
         self.log.records()
@@ -681,19 +523,18 @@ impl KernelManager {
     pub(crate) fn queued_lsns(&self) -> Vec<SequenceNumber> {
         self.log.queued_lsns()
     }
+    #[cfg(test)]
     pub(crate) fn notifications(&self) -> Vec<(TransactionId, SequenceNumber)> {
-        self.notifications
-            .lock()
-            .expect("notifications poisoned")
-            .clone()
+        self.operations.notifications()
     }
     /// Nonthrowing notification observation seam. It does not manufacture the
     /// full ITransactionalReplicator source needed by the public SDK handler.
-    pub(crate) fn set_commit_callback(&self, callback: Option<CommitCallback>) {
-        *self
-            .commit_callback
-            .lock()
-            .expect("commit callback poisoned") = callback;
+    #[cfg(test)]
+    pub(crate) fn set_commit_callback(
+        &self,
+        callback: Option<super::operation_processor::CommitCallback>,
+    ) {
+        self.operations.set_commit_callback(callback);
     }
     /// Recovery-role probes surface the original latched callback/log status;
     /// they do not simulate persisted Open or ReportFault-driven recovery.
@@ -949,11 +790,9 @@ impl KernelManager {
                 "copied epoch must be at secondary tail",
             ));
         }
-        let Some(activity) = self.log.replay_copied_epoch(
-            &self.map,
-            self.covered_prefix.load(Ordering::Acquire),
-            record,
-        )?
+        let Some(activity) =
+            self.log
+                .replay_copied_epoch(&self.map, self.map.covered_prefix(), record)?
         else {
             return Ok(None);
         };
@@ -974,10 +813,8 @@ impl KernelManager {
             let result = activity.primary_result().await;
             if result.is_ok() && matches!(activity.node.record().kind, RecordKind::Barrier { .. }) {
                 let stable = activity.node.lsn();
-                let previous = manager.stable.fetch_max(stable, Ordering::AcqRel);
+                let previous = manager.operations.advance_stable(stable);
                 activity.previous_stable.store(previous, Ordering::Release);
-                manager.map.remove_stable(stable);
-                manager.log.changed.notify_waiters();
             }
             activity.processing.complete(Ok(()));
             activity
@@ -1014,172 +851,9 @@ impl KernelManager {
         }
         let manager = self.shared();
         drop(own(Box::pin(async move {
-            manager.dispatcher.run(&manager).await;
+            manager.dispatcher.run(&manager.operations).await;
             Ok(())
         })));
-    }
-
-    pub(super) async fn process_immediately(&self, activity: &Activity, flush: Result<()>) {
-        let failed_flush = flush.is_err();
-        if !failed_flush {
-            self.last_barrier
-                .store(activity.node.lsn(), Ordering::Release);
-        }
-        let result = flush.and_then(|_| self.faults.service_error().map_or(Ok(()), Err));
-        let prepared = activity.checkpoint_prepared.lock().unwrap().clone();
-        if let Some(prepared) = prepared {
-            activity.checkpoint_entered.complete(result);
-            if !failed_flush {
-                let _ = prepared.wait().await;
-            }
-            return;
-        }
-        activity.apply.complete(result.clone());
-        if !activity.primary {
-            if result.is_ok() {
-                if let RecordKind::Barrier { last_stable_lsn } = activity.node.record().kind {
-                    self.stable.fetch_max(last_stable_lsn, Ordering::AcqRel);
-                    self.map.remove_stable(last_stable_lsn);
-                    self.log.changed.notify_waiters();
-                }
-            }
-            activity
-                .result
-                .complete(result.map(|_| activity.node.lsn()));
-        }
-        // ProcessImmediately failed flush/epoch has no replay Unlock callback.
-        if !activity.primary
-            || failed_flush
-            || matches!(activity.node.record().kind, RecordKind::UpdateEpoch { .. })
-        {
-            activity.processing.complete(Ok(()));
-        }
-    }
-
-    pub(super) async fn process_logged_record(&self, activity: &Activity) {
-        let result = if let Some(error) = self.faults.service_error() {
-            Err(error)
-        } else {
-            self.apply(&activity.node)
-                .await
-                .map_err(|error| self.faults.process_service_error(self.role(), error))
-        };
-        activity.apply.complete(result.clone());
-        if !activity.primary {
-            let _ = self.unlock(&activity.node);
-            activity.processing.complete(Ok(()));
-            activity
-                .result
-                .complete(result.map(|_| activity.node.lsn()));
-        }
-    }
-
-    async fn apply(&self, node: &Arc<RecordNode>) -> Result<()> {
-        if let Some(error) = self.faults.service_error() {
-            return Err(error);
-        }
-        let single = matches!(node.record().kind, RecordKind::Begin { single: true, .. });
-        let committed = matches!(
-            node.record().kind,
-            RecordKind::End {
-                committed: true,
-                ..
-            }
-        );
-        if (!single && !committed) || node.lsn() <= self.covered_prefix.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let transaction = node.transaction().expect("operation has transaction");
-        transaction.set_commit_sequence_number(node.lsn())?;
-        let constituents = if single {
-            vec![node.clone()]
-        } else {
-            node.constituents()?
-        };
-        for constituent in constituents {
-            let transaction = constituent
-                .transaction()
-                .expect("constituent has transaction");
-            if self.role() != ProcessingRole::Primary && !single {
-                transaction.set_commit_sequence_number(node.lsn())?;
-            } else if transaction.get_commit_sequence_number() != node.lsn() {
-                return Err(Error::InvalidInput(
-                    "primary transaction owner/commit LSN mismatch",
-                ));
-            }
-            let (metadata, redo) = match &constituent.record().kind {
-                RecordKind::Begin { metadata, redo, .. }
-                | RecordKind::Operation { metadata, redo, .. } => (metadata.clone(), redo.clone()),
-                _ => unreachable!("constituents exclude end"),
-            };
-            let context = crate::internal::IStateProviderManager::apply(
-                self.directory.as_ref(),
-                constituent.lsn(),
-                transaction,
-                self.role().redo(),
-                metadata,
-                redo,
-            )
-            .await?;
-            constituent.replace_context(context);
-        }
-        Ok(())
-    }
-
-    pub(super) fn unlock(&self, node: &Arc<RecordNode>) -> Result<()> {
-        let single = matches!(node.record().kind, RecordKind::Begin { single: true, .. });
-        let end = matches!(node.record().kind, RecordKind::End { .. });
-        if !single && !end {
-            return Ok(());
-        }
-        let result: Result<()> = (|| {
-            if node.lsn() > self.covered_prefix.load(Ordering::Acquire) {
-                let constituents = if single {
-                    vec![node.clone()]
-                } else {
-                    node.constituents()?
-                };
-                for constituent in constituents {
-                    if let Some(context) = constituent.take_context() {
-                        crate::internal::IStateProviderManager::unlock(
-                            self.directory.as_ref(),
-                            context.as_ref(),
-                        )?;
-                    }
-                }
-            }
-            if single
-                || matches!(
-                    node.record().kind,
-                    RecordKind::End {
-                        committed: true,
-                        ..
-                    }
-                )
-            {
-                self.notifications
-                    .lock()
-                    .expect("notifications poisoned")
-                    .push((
-                        node.transaction_id().expect("transaction notification"),
-                        node.lsn(),
-                    ));
-                let callback = self
-                    .commit_callback
-                    .lock()
-                    .expect("commit callback poisoned")
-                    .clone();
-                if let Some(callback) = callback {
-                    callback(node.transaction().expect("notification owns transaction"));
-                }
-            }
-            Ok(())
-        })();
-        if let Err(error) = &result {
-            self.faults
-                .process_service_error(self.role(), error.clone());
-        }
-        result
     }
 
     pub(crate) fn replication(&self, lsn: SequenceNumber, result: Result<()>) {

@@ -891,9 +891,48 @@ async fn t16_replication_failure_after_apply_does_not_rollback_canonical_commit_
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn processor_fault_wakes_stability_wait_without_another_flush() {
+    let (manager, point) = fixture();
+    let tx = manager.new_transaction().unwrap();
+    add(&point, &tx, 10, 100);
+    let gate = Completion::new();
+    point.inject_apply(ApplyPlan {
+        gate: Some(gate.clone()),
+        result: Err(Status::InvalidOperation.error()),
+        ..ApplyPlan::default()
+    });
+    let commit = tx.commit();
+    let barrier = manager.barrier(0).unwrap();
+    manager.flush(Ok(()));
+    let permission = manager.stable_permission(barrier.node.lsn());
+    tokio::pin!(permission);
+    tokio::select! {
+        biased;
+        _ = &mut permission => panic!("barrier is not stable"),
+        _ = tokio::task::yield_now() => {}
+    }
+    gate.complete(Ok(()));
+    let woke = tokio::time::timeout(Duration::from_secs(1), permission).await;
+    assert_eq!(manager.stable(), 0);
+    finish(&manager).await;
+    code(observe(commit).await, Status::TransactionAborted);
+    tx.dispose().unwrap();
+    code(
+        woke.expect("a processor fault must release the stability waiter without another flush"),
+        Status::InvalidOperation,
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn t17_failed_flush_skips_apply_but_primary_waits_quorum_and_unlocks_originals() {
     for failure in [Status::InvalidOperation, Status::ObjectClosed] {
         let (manager, point) = fixture();
+        let faults = Arc::downgrade(&manager.faults);
+        let at_report = Arc::new(Mutex::new(None));
+        let captured = at_report.clone();
+        manager.faults.set_hook(Arc::new(move |_| {
+            *captured.lock().unwrap() = faults.upgrade().unwrap().log_error();
+        }));
         let transaction = manager.new_transaction().unwrap();
         let a = add(&point, &transaction, 10, 100);
         let b = add(&point, &transaction, 11, 110);
@@ -912,6 +951,15 @@ async fn t17_failed_flush_skips_apply_but_primary_waits_quorum_and_unlocks_origi
         assert_eq!(
             manager.faults.reported().len(),
             usize::from(failure != Status::ObjectClosed)
+        );
+        assert_eq!(
+            at_report
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(Error::native_code),
+            (failure != Status::ObjectClosed).then(|| failure.code()),
+            "the worker reporting the fault must already see the first writer error"
         );
         assert_eq!(manager.faults.observed().len(), 3); // Per-record log errors, one partition report.
         manager.replication(4, Ok(()));

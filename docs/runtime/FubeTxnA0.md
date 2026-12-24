@@ -81,7 +81,7 @@ collects flushed records across batches until a Barrier, UpdateEpoch,
 BeginCheckpoint or Information record. Following the [native dispatcher][dispatch],
 it publishes that boundary's Apply fence before starting a nonempty group.
 Each transaction runs in log order; independent chains can overlap. The
-[processor](../../crates/libs/fube-txn/src/kernel/processor.rs) advances the
+[operation processor](../../crates/libs/fube-txn/src/kernel/operation_processor.rs) advances the
 visible version only after the group drains. A failed batch releases the
 successful prefix without publishing a new fence.
 
@@ -119,9 +119,16 @@ replication queue full and service too busy. Check cancellation and elapsed
 time after a retryable failure. An oversized record or allocation failure is
 not transient queue pressure. Group commit has its own retry rules.
 
-The processor retains the first service fault and stops new work while
-accepted completions drain. Provider cleanup and checkpoint faults have
-distinct reporting paths. A dropped waiter is not an abort or disposal.
+The processor retains the first service error and first log error separately.
+As in [native fault handling][faults], a writer error is visible before the
+partition fault callback runs. Service errors are latched after reporting.
+Recovery records errors without reporting a partition fault. An ObjectClosed
+writer error is also recorded without a report.
+
+A processor fault closes admission once and wakes checkpoint and truncation
+waiters even when no more records arrive. An unmet stability wait returns
+the fault, not a synthetic stable LSN. Already accepted transactions still
+drain. Direct provider cleanup reports do not close the processor.
 
 ## Provider checkpoints and copy
 
@@ -160,3 +167,4 @@ cargo fmt --all -- --check
 [dispatch]: https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/loggingreplicator/ParallelLogRecordsDispatcher.cpp#L111-L320
 [pause]: https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/loggingreplicator/LogRecordsDispatcher.cpp#L185-L285
 [completion]: https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/loggingreplicator/TransactionManager.cpp#L480-L527
+[faults]: https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/loggingreplicator/OperationProcessor.cpp#L969-L1027

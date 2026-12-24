@@ -190,7 +190,12 @@ impl CheckpointIo for Io {
             let runtime = self.runtime();
             let manager = &runtime.owner.manager;
             tokio::select! {
-                _ = manager.stable_permission(lsn) => {},
+                result = manager.stable_permission(lsn) => {
+                    if let Err(error) = result {
+                        self.error.lock().unwrap().get_or_insert(error);
+                        return;
+                    }
+                },
                 _ = self.cancel.cancelled() => {},
             }
             if !self.cancel.is_cancelled() && manager.stable() >= lsn {
@@ -666,7 +671,7 @@ impl Maintenance {
                 }
                 trunc.ready.complete(Ok(()));
                 tokio::select! {
-                    _ = manager.stable_permission(trunc.lsn) => {},
+                    result = manager.stable_permission(trunc.lsn) => result?,
                     _ = cancel.cancelled() => return Err(Status::ObjectClosed.error()),
                 }
                 {

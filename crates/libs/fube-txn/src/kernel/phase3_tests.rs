@@ -2877,6 +2877,58 @@ async fn phase3_runtime_checkpoint_prepare_fence_and_abort_retains_actual_perfor
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn processor_fault_prevents_checkpoint_perform_while_waiting_for_stability() {
+    use super::checkpoint::CheckpointPhase;
+    let source = Fixture::start(uuid::Uuid::new_v4(), 1, ReplicaRole::Primary, true, rows()).await;
+    source.configure(vec![]).await;
+    let logging = source.runtime.logging.lock().unwrap().clone().unwrap();
+    logging.group_idle().await;
+    let group = Completion::new();
+    *logging.group_pause.lock().unwrap() = Some(group.clone());
+    let manager = &source.runtime.owner.manager;
+    let stable = manager.stable();
+    let tx = source.runtime.owner.create_transaction().unwrap();
+    let point = source.point(10);
+    point.write(tx.as_ref(), 10, 1, 10).unwrap();
+    let commit = tx.commit();
+    until(|| manager.tail() > stable).await;
+    let checkpoint = source
+        .runtime
+        .maintenance()
+        .start_checkpoint(false)
+        .unwrap()
+        .unwrap();
+    until(|| checkpoint.phase() == CheckpointPhase::Ready).await;
+    // A replication fault closes processing without setting the log or service latch.
+    let failure = Error::InvalidInput("unexpected replication failure");
+    manager.faults.replication_error(&failure);
+    let finished = tokio::time::timeout(Duration::from_secs(2), checkpoint.finished.wait()).await;
+    group.complete(Ok(()));
+    commit.await.unwrap();
+    tx.dispose().unwrap();
+    let error = finished.unwrap().as_ref().clone().unwrap_err();
+    assert_eq!(error.to_string(), failure.to_string());
+    assert_eq!(checkpoint.phase(), CheckpointPhase::Faulted);
+    assert_eq!(manager.stable(), stable);
+    assert!(!point.events().iter().any(|event| matches!(
+        event,
+        PointEvent::Callback {
+            kind: CallbackKind::Perform | CallbackKind::Complete,
+            ..
+        }
+    )));
+    drop(source.host);
+    source
+        .runtime
+        .cleanup_done
+        .wait()
+        .await
+        .as_ref()
+        .clone()
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn phase3_runtime_checkpoint_end_construction_failure_never_calls_complete_or_publishes_success(
 ) {
     let source = Fixture::start(uuid::Uuid::new_v4(), 1, ReplicaRole::Primary, false, rows()).await;
