@@ -3,8 +3,10 @@
 //! Application captures never enter lower Submit or its owner/destructor locks.
 use super::{
     map::RecordNode,
+    primary_election::PrimaryElection,
     processor::{Activity, KernelManager},
     record::{Record, RecordKind},
+    transaction_manager::TransactionManager,
     version::Completion,
 };
 use crate::{ApiFuture, Cancellation, Error, OperationContext, Result, TransactionBase};
@@ -13,7 +15,7 @@ use fube_runtime::extensions::{
     CallLane, CallOrigin, DisposalTracker, ExecutionRuntime, ObjectQuota,
 };
 use std::sync::{
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicUsize, Ordering},
     mpsc, Arc, Mutex, Weak,
 };
 use std::time::{Duration, Instant};
@@ -45,21 +47,24 @@ pub(crate) struct RuntimeLower {
     execution: ExecutionRuntime,
     drivers: tokio::runtime::Handle,
     payloads: ObjectQuota,
-    barriers_enabled: AtomicBool,
-    first_primary: tokio::sync::Mutex<bool>,
     group: Mutex<GroupCommit>,
     disposal: DisposalTracker,
     live: Arc<Live>,
     publication: Arc<PublicationState>,
 }
 struct PublicationState {
-    state: Mutex<(bool, usize)>, // accepting, not-yet-flushed dispositions
+    state: Mutex<Publication>,
     changed: tokio::sync::Notify,
+}
+struct Publication {
+    accepting: bool,
+    pending: usize,
+    election: Option<Arc<PrimaryElection>>,
 }
 struct PublicationGuard(Arc<PublicationState>);
 impl Drop for PublicationGuard {
     fn drop(&mut self) {
-        self.0.state.lock().unwrap().1 -= 1;
+        self.0.state.lock().unwrap().pending -= 1;
         self.0.changed.notify_waiters();
     }
 }
@@ -103,6 +108,11 @@ struct Admission {
     initial: Completion<Arc<Activity>>,
     synchronous: Mutex<Option<mpsc::SyncSender<Result<Arc<Activity>>>>>,
 }
+enum Entry {
+    Blocking(mpsc::SyncSender<Result<Arc<Activity>>>, Instant),
+    Async,
+    InheritedAbort,
+}
 impl Admission {
     fn publish(&self, result: Result<Arc<Activity>>) {
         if self.initial.complete(result.clone()) {
@@ -142,8 +152,6 @@ impl RuntimeLower {
             lower,
             drivers: tokio::runtime::Handle::current(),
             payloads,
-            barriers_enabled: AtomicBool::new(false),
-            first_primary: tokio::sync::Mutex::new(false),
             group: Mutex::new(GroupCommit {
                 needed: false,
                 running: false,
@@ -152,7 +160,11 @@ impl RuntimeLower {
             disposal: DisposalTracker::default(),
             live: Arc::new(Live::default()),
             publication: Arc::new(PublicationState {
-                state: Mutex::new((true, 0)),
+                state: Mutex::new(Publication {
+                    accepting: true,
+                    pending: 0,
+                    election: None,
+                }),
                 changed: tokio::sync::Notify::new(),
             }),
         }))
@@ -188,34 +200,61 @@ impl RuntimeLower {
         self.self_weak.upgrade().expect("runtime owner")
     }
 
-    /// Enable only native upper scheduling state; lower control remains
-    /// the role/quorum authority. The first replicated record is still emitted
-    /// lazily by the native first-write election gate, not by read-only commit.
-    pub(crate) fn enable_barriers(&self, _: &Arc<KernelManager>) -> Result<()> {
+    pub(crate) fn become_primary(self: &Arc<Self>, manager: &Arc<KernelManager>) -> Result<()> {
+        let pending = manager.map.pending();
+        let election = self.enable_barriers(manager)?;
+        let logging = self.clone();
+        let manager = manager.clone();
+        self.live.count.fetch_add(1, Ordering::AcqRel);
+        let driver = Driver(self.live.clone());
+        drop(self.drivers.spawn(async move {
+            let _driver = driver;
+            election.reconcile(&logging, &manager, pending).await;
+        }));
+        Ok(())
+    }
+
+    pub(super) fn enable_barriers(
+        &self,
+        manager: &Arc<KernelManager>,
+    ) -> Result<Arc<PrimaryElection>> {
+        if manager.role() != super::processor::ProcessingRole::Primary {
+            return Err(super::status::Status::NotPrimary.error());
+        }
         let mut publication = self.publication.state.lock().unwrap();
-        if !publication.0 && self.live.count.load(Ordering::Acquire) != 0 {
+        if publication.election.is_some() || self.live.count.load(Ordering::Acquire) != 0 {
             return Err(Error::InvalidInput(
                 "previous scheduling generation is not drained",
             ));
         }
-        self.barriers_enabled.store(true, Ordering::Release);
-        publication.0 = true;
-        Ok(())
+        let election = Arc::new(PrimaryElection::default());
+        publication.election = Some(election.clone());
+        publication.accepting = true;
+        Ok(election)
     }
 
-    fn reserve_publication(&self) -> Result<PublicationGuard> {
+    fn primary(&self) -> bool {
+        self.publication.state.lock().unwrap().election.is_some()
+    }
+
+    fn reserve_publication(&self) -> Result<(PublicationGuard, Option<Arc<PrimaryElection>>)> {
         let mut state = self.publication.state.lock().unwrap();
-        if !state.0 {
+        if !state.accepting {
             return Err(Error::Closed);
         }
-        state.1 += 1;
-        Ok(PublicationGuard(self.publication.clone()))
+        state.pending += 1;
+        Ok((
+            PublicationGuard(self.publication.clone()),
+            state.election.clone(),
+        ))
     }
 
-    fn fence_publication(&self) {
+    pub(super) fn fence_publication(&self) {
         let mut state = self.publication.state.lock().unwrap();
-        state.0 = false;
-        self.barriers_enabled.store(false, Ordering::Release);
+        state.accepting = false;
+        if let Some(election) = state.election.take() {
+            election.retire();
+        }
     }
 
     async fn publications_drained(&self) {
@@ -223,7 +262,7 @@ impl RuntimeLower {
             let changed = self.publication.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            if self.publication.state.lock().unwrap().1 == 0 {
+            if self.publication.state.lock().unwrap().pending == 0 {
                 return;
             }
             changed.await;
@@ -234,37 +273,8 @@ impl RuntimeLower {
         self.publications_drained().await;
     }
 
-    async fn ensure_first(&self, manager: Arc<KernelManager>, asynchronous: bool) -> Result<()> {
-        let mut established = self.first_primary.lock().await;
-        if *established {
-            return Ok(());
-        }
-        let first = self
-            .admit_async(
-                manager.clone(),
-                Record {
-                    lsn: -1,
-                    kind: RecordKind::Barrier {
-                        last_stable_lsn: manager.stable(),
-                    },
-                },
-                None,
-                None,
-            )
-            .await?;
-        *established = true;
-        drop(established);
-        // Native sync Begin/Add only owns the barrier continuation. The first
-        // async winner waits its processing; subsequent established callers do
-        // not invent a shared serialized transaction coordinator.
-        if asynchronous {
-            first.processing.wait().await.as_ref().clone()?;
-        }
-        Ok(())
-    }
-
     fn schedule_group(&self, manager: Arc<KernelManager>) {
-        if !self.barriers_enabled.load(Ordering::Acquire) {
+        if !self.primary() {
             return;
         }
         let mut group = self.group.lock().unwrap();
@@ -289,10 +299,7 @@ impl RuntimeLower {
                 }
                 let delay = runtime.group.lock().unwrap().delay_ms;
                 tokio::time::sleep(Duration::from_millis(delay)).await;
-                if !runtime.barriers_enabled.load(Ordering::Acquire)
-                    || manager.faults.is_closing()
-                    || manager.gate().is_err()
-                {
+                if !runtime.primary() || manager.faults.is_closing() {
                     runtime.group.lock().unwrap().running = false;
                     break;
                 }
@@ -328,7 +335,7 @@ impl RuntimeLower {
                         // This is not TransactionBase's retry whitelist.
                         // Native GroupCommit retries failed admission only while
                         // Primary/not-closing; unexpected errors fault separately.
-                        if !runtime.barriers_enabled.load(Ordering::Acquire)
+                        if !runtime.primary()
                             || manager.role() != super::processor::ProcessingRole::Primary
                             || manager.faults.is_closing()
                         {
@@ -382,8 +389,7 @@ impl RuntimeLower {
             record,
             transaction,
             context,
-            Some(send),
-            Some(deadline),
+            Entry::Blocking(send, deadline),
         )?;
         // Never use OwnedCall::wait/recv_timeout here. A queued native Begin/Add
         // must reconcile its first cache using the known disposition.
@@ -397,12 +403,31 @@ impl RuntimeLower {
         transaction: Option<Arc<dyn TransactionBase>>,
         context: Option<Arc<dyn OperationContext>>,
     ) -> ApiFuture<'static, Arc<Activity>> {
-        match self.start(manager, record, transaction, context, None, None) {
+        match self.start(manager, record, transaction, context, Entry::Async) {
             Ok(admission) => {
                 Box::pin(async move { admission.initial.wait().await.as_ref().clone() })
             }
             Err(error) => Box::pin(async move { Err(error) }),
         }
+    }
+
+    pub(super) async fn abort_inherited(
+        &self,
+        manager: &Arc<KernelManager>,
+        begin: &RecordNode,
+    ) -> Result<Arc<Activity>> {
+        let id = begin
+            .transaction_id()
+            .expect("pending Begin has a transaction ID");
+        let record = TransactionManager::end_record(id, false);
+        let admission = self.start(
+            manager.clone(),
+            record,
+            begin.transaction(),
+            None,
+            Entry::InheritedAbort,
+        )?;
+        admission.initial.wait().await.as_ref().clone()
     }
 
     fn start(
@@ -411,17 +436,9 @@ impl RuntimeLower {
         record: Record,
         transaction: Option<Arc<dyn TransactionBase>>,
         context: Option<Arc<dyn OperationContext>>,
-        synchronous: Option<mpsc::SyncSender<Result<Arc<Activity>>>>,
-        deadline: Option<Instant>,
+        entry: Entry,
     ) -> Result<Arc<Admission>> {
-        let started = self.start_inner(
-            manager.clone(),
-            record,
-            transaction,
-            context,
-            synchronous,
-            deadline,
-        );
+        let started = self.start_inner(manager.clone(), record, transaction, context, entry);
         if let Err(error) = &started {
             if super::status::Status::InsufficientResources.matches(error) {
                 // FUBE ADAPTATION: bounded pre-record allocation failure.
@@ -439,14 +456,13 @@ impl RuntimeLower {
         record: Record,
         transaction: Option<Arc<dyn TransactionBase>>,
         context: Option<Arc<dyn OperationContext>>,
-        synchronous: Option<mpsc::SyncSender<Result<Arc<Activity>>>>,
-        deadline: Option<Instant>,
+        entry: Entry,
     ) -> Result<Arc<Admission>> {
         self.reject_reentry()?;
         // Atomic with generation retirement, before quotas/capture/driver spawn.
         // The guard ends after disposition + ordered append + successful flush,
         // NOT after Apply/quorum (which may need the retiring final boundary).
-        let publication = self.reserve_publication()?;
+        let (publication, election) = self.reserve_publication()?;
         if record.transaction_id().is_some_and(|id| id <= 0) {
             return Err(super::status::Status::NotImplemented.error());
         }
@@ -463,6 +479,7 @@ impl RuntimeLower {
                 "invalid record ownership before lower admission",
             ));
         }
+        let chain = manager.map.reserve_primary(&record)?;
         let wire = record.encode()?;
         let (segments, bytes) = self.copy_limits;
         if wire.segments().len() + 1 > segments || wire.bytes() + 4 > bytes {
@@ -479,15 +496,13 @@ impl RuntimeLower {
                 .map_err(allocation)?
                 .publish(Mutex::new(None)),
         );
-        let first_needed = self.barriers_enabled.load(Ordering::Acquire)
-            && matches!(
-                record.kind,
-                RecordKind::Begin { .. } | RecordKind::Operation { .. } | RecordKind::End { .. }
-            );
-        let latency_sensitive = matches!(
-            record.kind,
-            RecordKind::Begin { single: true, .. } | RecordKind::End { .. }
-        );
+        let election = election.filter(|_| {
+            record.transaction_id().is_some() && !matches!(entry, Entry::InheritedAbort)
+        });
+        let (synchronous, deadline) = match entry {
+            Entry::Blocking(send, deadline) => (Some(send), Some(deadline)),
+            Entry::Async | Entry::InheritedAbort => (None, None),
+        };
         let memory = manager.reserve_memory(&record)?;
         let mut capture = payload.get().lock().unwrap();
         *capture = Some(Payload {
@@ -514,7 +529,6 @@ impl RuntimeLower {
             synchronous: Mutex::new(synchronous),
         });
         let published = admission.clone();
-        let asynchronous = published.synchronous.lock().unwrap().is_none();
         let lower = self.lower.clone();
         let initial_runtime_for_publication = self.self_owner();
         let continuation = manager.clone();
@@ -526,6 +540,7 @@ impl RuntimeLower {
                 Ok(accepted) => accepted,
                 Err(error) => {
                     manager.faults.replication_error(&error);
+                    drop(chain);
                     // ManagedObject Drop transfers captures to supervised cleanup.
                     // The lower has never owned them. Await physical retirement
                     // before announcing rejection to either observer.
@@ -576,7 +591,8 @@ impl RuntimeLower {
                 manager.append(activity.clone())?;
                 Ok(activity)
             })?;
-            // No transaction-cache lock or provider callback in publication.
+            // A synchronous Begin can immediately submit its next operation.
+            drop(chain);
             published.publish(Ok(activity.clone()));
             // Admission is a bounded invocation. A pending multi-transaction
             // begin must not inherit a callback deadline for its entire lifetime.
@@ -586,9 +602,9 @@ impl RuntimeLower {
         let initial_runtime = self.self_owner();
         let initial_manager = continuation.clone();
         let work: ApiFuture<'static, _> = Box::pin(async move {
-            if first_needed {
-                initial_runtime
-                    .ensure_first(initial_manager, asynchronous)
+            if let Some(election) = election {
+                election
+                    .establish(&initial_runtime, &initial_manager)
                     .await?;
             }
             permit.run_future(body).await
@@ -605,11 +621,10 @@ impl RuntimeLower {
                 Ok((activity, mut accepted, payload)) => {
                     continuation.start_completion(activity.clone());
                     continuation.flush(Ok(()));
-                    let maintenance = continuation.on_admitted(activity.node.record());
-                    if let Err(error) = &maintenance {
-                        continuation.faults.report_checkpoint_fault(error.clone());
-                    }
-                    if latency_sensitive || maintenance.is_ok_and(|v| v) {
+                    if continuation
+                        .transactions
+                        .needs_group_commit(activity.node.record())
+                    {
                         runtime.schedule_group(continuation.clone());
                     }
                     drop(publication);
@@ -654,7 +669,6 @@ impl RuntimeLower {
         self.drained().await;
         // Reset only after every old-generation accepted continuation retires.
         // A subsequent primary must pass native Elected→Established again.
-        *self.first_primary.lock().await = false;
         *self.group.lock().unwrap() = GroupCommit {
             needed: false,
             running: false,
@@ -668,8 +682,8 @@ impl RuntimeLower {
         manager: &Arc<KernelManager>,
         role: crate::ReplicaRole,
     ) -> Result<()> {
-        // Provider/log drains are Phase2; this local native boundary drains only
-        // the accepted processor records before changing their processing role.
+        // The runtime owns provider and stream drains. This boundary drains
+        // accepted records before changing their processing role.
         let event = if role == crate::ReplicaRole::None {
             7 // RemovingState, LoggingReplicatorImpl.cpp:1470–1485
         } else if role == crate::ReplicaRole::Unknown {
@@ -716,7 +730,7 @@ impl RuntimeLower {
 
     #[cfg(test)]
     pub(crate) fn publications_fenced(&self) -> bool {
-        !self.publication.state.lock().unwrap().0
+        !self.publication.state.lock().unwrap().accepting
     }
 
     #[cfg(test)]

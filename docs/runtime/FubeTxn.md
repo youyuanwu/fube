@@ -1,0 +1,347 @@
+# Fube Txn: Service Fabric V2 transactional replicator
+
+`fube-txn` ports Service Fabric's ordinary transaction, logging and state
+provider algorithms to Rust. It runs **volatile stateful replicas** on top of
+the [classic V1 replicator](FubeData.md). The service supplies providers;
+V2 supplies the transaction decision, ordered replay and checkpoint protocol.
+The [deployed workload](#onebox-workload) runs three Rust replicas under
+native Service Fabric (SF), not a mix of Rust and native V2 engines.
+
+## Ownership
+
+```text
+Stateful service
+  |-- ITransactionalReplicator  application transactions and named providers
+  `-- IPrimaryReplicator        composite returned to SF by Open
+        |-- V1                  transport, membership execution, quorum, streams
+        `-- V2                  transaction log, dispatch, checkpoints and copy
+              `-- IStateProvider2 instances created by the service factory
+```
+
+SF chooses membership, epochs and roles. `fube-runtime` validates commands
+and supplies partition access. The [composite](../../crates/libs/fube-txn/src/kernel/composite.rs)
+delegates control to one V1 replicator. V2 is its state provider: it submits
+opaque records, consumes operation streams and answers progress, epoch,
+data-loss and copy callbacks. Production and tests use public V1 contracts
+and normal construction, never private engine hooks or queue resets.
+
+| Responsibility | Rust implementation |
+|---|---|
+| Service lifetime, access and role changes | [Volatile runtime](../../crates/libs/fube-txn/src/kernel/runtime.rs), [provider owner](../../crates/libs/fube-txn/src/kernel/runtime_owner.rs) |
+| Transaction decisions and pending chains | [Transaction](../../crates/libs/fube-txn/src/kernel/transaction.rs), [transaction manager](../../crates/libs/fube-txn/src/kernel/transaction_manager.rs), [transaction map](../../crates/libs/fube-txn/src/kernel/map.rs) |
+| V1 admission, ordered publication and storage | [Lower adapter](../../crates/libs/fube-txn/src/kernel/runtime_lower.rs), [replicated log](../../crates/libs/fube-txn/src/kernel/replicated_log_manager.rs), [memory log](../../crates/libs/fube-txn/src/kernel/memory_log.rs) |
+| Dispatch, Apply, Unlock and visibility | [Dispatcher](../../crates/libs/fube-txn/src/kernel/log_records_dispatcher.rs), [operation processor](../../crates/libs/fube-txn/src/kernel/operation_processor.rs), [version manager](../../crates/libs/fube-txn/src/kernel/version.rs) |
+| Provider lifetime, name locks and routing | [State manager](../../crates/libs/fube-txn/src/kernel/state_manager.rs), [registry](../../crates/libs/fube-txn/src/kernel/registry.rs), [provider directory](../../crates/libs/fube-txn/src/kernel/provider.rs) |
+| Maintenance and replica build | [Checkpoint manager](../../crates/libs/fube-txn/src/kernel/checkpoint_manager.rs), [size policy](../../crates/libs/fube-txn/src/kernel/log_truncation_manager.rs), [copy sender](../../crates/libs/fube-txn/src/kernel/copy_sender.rs), [secondary drain](../../crates/libs/fube-txn/src/kernel/secondary_drain_manager.rs) |
+
+## Service integration
+
+Capture `NativeRuntimeIntegration` for the issued partition and replica in
+the service factory. In replica Open, validate the open mode and create the
+[volatile owner](../../crates/libs/fube-txn/src/runtime.rs):
+
+```rust,ignore
+mode.validate()?;
+let owner = fube_txn::VolatileTransactionalReplicator::create(
+    partition, self.native.clone(), endpoint, fube_data::Settings::default(),
+    provider_factory, data_loss_handler,
+    fube_txn::VolatileRuntimeSettings {
+        work_folder: provider_work_folder,
+        ..Default::default()
+    },
+)?;
+let control = owner.into_service_replicator();
+self.owner.lock().unwrap().replace(owner);
+Ok(control)
+```
+
+Use a nonempty per-replica work folder. Retain the owner through Close or
+Abort. Return the composite, not a second replicator, and let SF drive its
+lifecycle. Construction alone grants no access. Once the replica is ready,
+use `owner.transactional_replicator()` to create transactions:
+
+```rust,ignore
+let tx = transactions.create_transaction()?;
+let result = async {
+    transactions.add(
+        tx.clone(), "fabric:/example".into(), "MyProvider".into(),
+        None, None, fube_txn::Cancellation::default(),
+    ).await?;
+    tx.commit().await
+}.await;
+let disposal = tx.dispose();
+result?;
+disposal?;
+```
+
+The factory must recognize the provider type. Providers own payloads,
+isolation and rollback. For synchronous second and later `add_operation`
+calls outside service execution, enter the host execution lane with
+`native.execution().try_reserve()?.run_owned(...)`. Async registry methods
+do this internally. See the [complete service](../../crates/samples/rust-txn-app/src/main.rs).
+
+## Transaction and log ordering
+
+An LSN identifies a log position, not a successful commit. The getter named
+`get_last_committed_sequence_number` reports the **log tail**. Local flush,
+quorum, provider Apply, snapshot visibility and stable progress are distinct.
+
+| Application action | Log effect |
+|---|---|
+| Read-only commit | No transaction record or commit LSN. |
+| First write | Validate registration and cache the operation and context without assigning an LSN. |
+| Abort a cached write | Release its context without logging End. |
+| Commit one write | Log a single-operation Begin. Its LSN is the commit LSN. |
+| Second write | Log Begin for the cached write, then Operation for the new write. |
+| Further writes | Log individual Operations. Independent transactions may interleave. |
+| Commit or abort a logged chain | Log End with the decision. Only a committed chain reaches provider Apply. |
+
+Failure to admit Begin retains the cache. Once Begin succeeds, failure of
+the next Operation does not undo it. A per-transaction guard rejects an
+overlap, duplicate pending Begin or orphan Operation/End before V1 assigns
+an LSN. It releases on rejection or publication, not quorum. Throttling
+applies to Begin and Operation; End and Barrier still use the ordinary queue.
+
+The map links records at admission. The writer takes only the contiguous
+prefix, inserting a selected checkpoint at its barrier before draining later
+records. A record beyond a gap may finish replication before it can flush.
+Flush and dispatcher enqueue share the ordering lock; Apply runs outside it.
+An accepted writer failure remains owned work, not a rejected submission.
+
+Primary UpdateEpoch waits for actual publications and ordering gaps, not
+for an unassigned LSN named in a request. Check monotonicity, accept a
+duplicate epoch, then require tail equality for a new epoch. The local
+marker reuses the tail LSN.
+
+### Record format
+
+[Transaction IDs](../../crates/libs/fube-txn/src/kernel/identity.rs) use
+100 ns clock ticks and a monotonic high-water mark advanced by replay.
+[Logical records](../../crates/libs/fube-txn/src/kernel/record.rs) use
+little-endian sections: Begin (1), Operation (2), End (3), Barrier (4)
+and UpdateEpoch (5). Absent data, zero segments and one empty segment are
+distinct. [Named routing](../../crates/libs/fube-txn/src/kernel/named.rs)
+appends a 16-byte metadata header or prepends a 12-byte copy header.
+Live replication uses V1's assigned LSN; copy preserves the embedded LSN.
+
+### Dispatch, Apply and Unlock
+
+The dispatcher groups flushed records across batches until Barrier,
+UpdateEpoch, BeginCheckpoint or Information. It publishes the boundary's
+Apply completion before starting a nonempty group. Independent chains can
+run concurrently; each chain runs in log order. Visibility advances after
+the group drains. A failed flush releases a successful prefix without
+inventing a new visibility boundary.
+
+Apply runs for committed work above the copied checkpoint. Each provider
+receives the constituent operation's LSN and the decision's commit LSN.
+A returned context replaces the original; a null result preserves it.
+
+| | Primary | Secondary |
+|---|---|---|
+| Completion | Apply may precede quorum. Wait for both, then attempt Unlock even on failure. | Normal replay includes Unlock before the next group. |
+| Stable progress | Successful barrier's own LSN after Apply and quorum. | Advertised stable LSN after barrier Apply. |
+
+Unlock takes each context before calling the provider. Failure stops the
+traversal and faults the processor without rewriting an already determined
+transaction result. **Commit does not dispose the transaction.** Dispose
+releases retained name locks and reader registrations. Dropping an observer
+or timing out does not cancel accepted work or establish rollback.
+
+## Replica lifecycle and promotion
+
+Open, ChangeRole, Close and Abort enter V1 first. A lower failure skips the
+corresponding upper action. Failed upper Open aborts V1; failed upper role
+change fences admission and reports a fault. Data loss reports whether state
+actually changed. Close and Abort retain ownership until cleanup finishes.
+
+- **Idle to active:** keep the stream generation and wait for copy, not
+  replication end. Pause the next transaction group while changing provider
+  roles. Wait for the previous group's boundary Apply, not quorum.
+- **Promotion:** drain both streams and quiesce processing. The
+  [primary election](../../crates/libs/fube-txn/src/kernel/primary_election.rs)
+  starts reconciliation before provider role callbacks, without blocking
+  role completion. Abort inherited chains with their original IDs. With no
+  chains, attempt a barrier even without a client write. A racing first write
+  shares establishment and waits for barrier admission, not processing.
+- **Demotion:** cancel election retries, drain accepted work and start a
+  fresh secondary generation. An old stream cannot publish into the new role.
+
+If an inherited End was admitted but its processing fails, Rust stops that
+worker rather than resubmitting an End for a chain already removed from the
+map. SF's source retries failed End calls while eligible.
+
+## Provider ownership
+
+Registration is transactional. A newly admitted GetOrAdd is not a commit.
+Get hides transient creates but still finds transient deletes. Primary
+name locks survive until Dispose. Secondary inserts and deletes retain their
+name lock through Unlock. A duplicate replay matches the original operation
+or commit LSN and returns no context without rewriting the stored LSN.
+
+Initialize children before parents and open parents before children.
+Ordinary insert replay publishes only after Recover and ChangeRole succeed;
+failure after Open closes the provider immediately, with Abort as fallback.
+Full copy instead tracks each Open before recovery for terminal cleanup.
+Physical deletion waits for the checkpoint and copy-reader safety frontier.
+Role None demotes active and then retained deleted providers before removing
+state from both sets.
+
+## Checkpoints, truncation and copy
+
+Checkpoint selection measures bytes since the last completed BeginCheckpoint.
+Past the interval, pending transactions older than half an interval defer
+the checkpoint. Only the primary requests their aborts. [Prepare](../../crates/libs/fube-txn/src/kernel/checkpoint.rs)
+runs in order. After stability permits Apply, Perform and Complete each
+start all eligible provider callbacks and wait for all, preserving the first
+error in provider order. EndCheckpoint precedes provider Complete;
+CompleteCheckpoint follows success.
+
+Truncation selects the newest eligible flushed index before the checkpoint's
+earliest pending Begin, or before BeginCheckpoint if none. Allocation
+failure leaves the logical head unchanged. Reclaiming physical history
+requires successful TruncateHead flush, stability covering that record and
+release of all earlier readers.
+
+V2 opts into copy through the latest assigned LSN. The sender selects and
+pins history under the checkpoint consistency lock, releasing it before
+capturing provider streams. The secondary drains copy before live replication.
+With null context, [Full copy](../../crates/libs/fube-txn/src/kernel/copy_codec.rs)
+has three stages:
+
+1. **State (3):** send registry metadata before active provider streams.
+   An absent stream is valid. Empty data is not end-of-stream. Only providers
+   that began installation receive End; interrupted state transfer does not
+   manufacture End. Stream disposal is separate from end-of-stream.
+2. **Progress (4):** retain this operation through successful state End, log
+   setup and any first checkpoint initiation before acknowledging it.
+3. **Log (7):** preflight the entire batch. Reject gaps; skip overlapping
+   ordinary records but process UpdateEpoch at the tail. Finish the first
+   checkpoint at the required copy horizon, which may exceed the original
+   request. Build completion alone does not establish upper readiness.
+
+A copied log batch is acknowledged once all flush results settle, even on
+failure. A failed live flush is **not** acknowledged. Live ACK does not
+require transaction commit or Apply. The volatile writer settles contiguous
+flushes inline and releases each V1 capture before polling again. Native
+asynchronous storage can overlap outstanding acknowledgments.
+
+## Failures and limits
+
+Ordinary transaction retries cover no write quorum, reconfiguration pending,
+replication queue full and service too busy. Check cancellation and elapsed
+time after a retryable failure. Allocation failure and oversized records are
+not transient queue pressure. Group commit and election have separate rules.
+
+The processor latches the first log and service errors separately. It records
+a writer error before reporting a partition fault, and a service error after
+reporting. Recovery and ObjectClosed writer errors do not trigger ordinary
+reporting. Closing admission wakes unmet stability waits with the error
+instead of advancing progress. Accepted records still drain.
+
+| Resource | Volatile profile |
+|---|---|
+| Shared log | 8 MiB default, 512 KiB to 16 MiB. No reserved End, Barrier or maintenance capacity. |
+| Checkpoint and minimum log | 50 MiB each by default; truncation and throttle factors 2 and 4. |
+| [Transactions](../../crates/libs/fube-txn/src/kernel/limits.rs) | 16 owners, 4 MiB cached data and 64 lock contexts. |
+| Admission | 32 payload captures. A record plus the copy stage segment must fit V1's operation limits. |
+
+**The default checkpoint threshold exceeds the maximum volatile log size.**
+The onebox workload uses 1 MiB thresholds to exercise maintenance, not to
+guarantee progress at exhaustion.
+
+Unsupported: persisted Open and restart recovery, false-progress undo,
+atomic and redo-only execution, managed formats, backup/restore, public
+change handlers and Reliable Collections. Persistence requires durable
+flushes, crash-safe checkpoint and copy publication, recovered chains and
+progress-vector reconciliation, not just a file-backed log.
+
+## Verification
+
+Use SF source for algorithm semantics and application behavior for observable
+results. The [SDK](../../crates/libs/fube-txn/src/lib.rs) cites [SF 51a7703][sf].
+The source review also used fork revision `887a7e5bd2de155adab9d4a74c68faa9e691ee0f`;
+the two V2 trees were not verified identical.
+
+| Question | Tests |
+|---|---|
+| Who owns admission, Apply and completion? | [Admission](../../crates/libs/fube-txn/src/kernel/runtime_tests.rs), [transaction traces](../../crates/libs/fube-txn/src/kernel/trace_tests.rs) |
+| Does promotion close every inherited chain? | [Replica lifecycle](../../crates/libs/fube-txn/src/kernel/replica_lifecycle_tests.rs) checks actual abort Ends, not just absent markers. |
+| When can history be released? | [Log and limits](../../crates/libs/fube-txn/src/kernel/log_and_limits_tests.rs), [checkpoint and copy](../../crates/libs/fube-txn/src/kernel/checkpoint_copy_tests.rs) |
+| Are provider callbacks and locks released correctly? | [Callbacks](../../crates/libs/fube-txn/src/kernel/callback_tests.rs), [registry](../../crates/libs/fube-txn/src/kernel/registry_tests.rs) |
+| Can a service use the public contracts alone? | [Public runtime consumer](../../crates/libs/fube-txn/tests/public_runtime.rs), [architecture checks](../../tests/offline/test_runtime_replication_boundary.py) |
+
+Run the public consumer without feature unification from other workspace
+packages. From the repository root:
+
+```sh
+cargo test --locked -j 1 -p fube-txn -- --test-threads=1
+cargo clippy --locked -j 1 -p fube-txn --all-targets -- -D warnings
+python3 -m unittest tests.offline.test_runtime_replication_boundary tests.offline.onebox.native_data.test_txn
+cargo fmt --all -- --check
+```
+
+### Onebox workload
+
+The [sample](../../crates/samples/rust-txn-app/src/main.rs) registers `RustTxnType`
+for one volatile singleton partition. Its [marker provider](../../crates/samples/rust-txn-app/src/provider.rs)
+records each unique byte with its Apply and commit LSNs. The [runner](../../tests/onebox/txn.py)
+compares them with caller receipts and the [independent observer](../../crates/libs/fube-client/examples/runtime_observer.rs)
+checks placement, resolution, deployed processes and HTTP identities.
+
+Use only a disposable, unauthenticated [Linux onebox](../UbuntuOnebox.md)
+with the pinned image. Allow about 16 GiB for SF log preallocation plus
+build and application space. Both SF accounts must be able to traverse
+the volume. Keep the output directory private.
+
+```sh
+umask 077
+mkdir -p build
+run=$(mktemp -d build/txn.XXXXXXXX)
+name=txn-$(date +%s)
+CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_STRIP=debuginfo \
+  python3 -m tests.onebox.txn build "$run/bundle"
+python3 scripts/onebox_ctl.py create "$name" --timeout 2100 \
+  --github-output "$run/owner" >"$run/create.log"
+python3 -m tests.onebox.txn run "$run/bundle" --name "$name" \
+  --owner-file "$run/owner" --report "$run/report.json"
+```
+
+Use a new report path on each attempt. The runner removes its application
+and type, **not the onebox**. After verifying ownership, including on failure:
+
+```sh
+python3 scripts/onebox_ctl.py destroy "$name" --confirm "$name"
+```
+
+### Recorded deployment
+
+SF 11.8.121.4 on Linux x86-64, five nodes in one container, three Rust
+replicas, minimum two. The run used an 8 MiB log, 1 MiB checkpoint and
+minimum-log thresholds, factors 2/4, one V1 provider capture and a 30-second
+callback timeout. The following are observations, not fixed LSN requirements.
+
+| Scenario | Observed behavior |
+|---|---|
+| Interleaving | Markers 2 and 3 applied at 7 and 8 and committed together at 12. Marker 4 committed at 10. Each replica recorded four Unlocks. |
+| No-write promotion | Moving the primary from N0050 to N0040 advanced stable progress from 14 to 15. The demoted route rejected a write with HTTP 503. |
+| Pressure | Sixteen 200 KiB writes produced two completed checkpoints per replica. |
+| Interrupted copy | FM showed InBuild without a client address. RA identified the unreadable idle replica. Non-force removal interrupted the build; a different replica installed the snapshot and converged. |
+| Unavailable ACK quorum | Pausing both secondaries allowed Apply at 50 while stability stayed at 49, Unlock count stayed at 20 and the caller waited. Resuming the same processes allowed commit and exactly one additional Unlock. |
+| Pending-work failover | All tails reached 54 with an open transaction. Primary removal promoted N0010. A later write committed at 59. All replicas agreed on 22 markers, excluding the pending and rejected writes. |
+
+The executable source inputs matched `a2bf075`. Process checks confirmed
+the deployed binary hashes and absence of native SF libraries in the Rust
+hosts. Application, type, container, volume and network removal were verified.
+This is not evidence for mixed-native V2 peers, cold recovery or SF's
+`InQuorumLoss` status.
+
+```text
+SHA-256
+source inputs  2a40e25f3840a5915f1ebd367bcbe9e9a85223524070dfbda55374aa7a38b85a
+rust-txn-app   798e4dee161d80b993428dd86d8cd6e08c84786c7db1fb65b76402ff182563bb
+observer       b00bcb03bbaae64fbb3cdce8a117e28f339b9a7c3bf7c259b495a8efc7843c02
+report         a8f8c419871197ba0ae6f5c0c9e53c1eecfe18c87b4f365b0cc4ffc05054f3e8
+```
+
+[sf]: https://github.com/microsoft/service-fabric/tree/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator

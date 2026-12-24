@@ -1,8 +1,7 @@
-//! Actual lower NULL-context Full Build; providers/time are controlled source
-//! fixtures, not collection products or pinned-native-binary qualification.
+//! Checkpoint, truncation and Full copy through public V1 streams.
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase3_round4_actual_full_waits_checkpoint_complete_before_selecting_state_and_log() {
+async fn full_waits_checkpoint_complete_before_selecting_state_and_log() {
     let partition = uuid::Uuid::new_v4();
     let source = Fixture::start(partition, 1, ReplicaRole::Primary, false, rows()).await;
     source.configure(vec![]).await;
@@ -23,8 +22,8 @@ async fn phase3_round4_actual_full_waits_checkpoint_complete_before_selecting_st
             ..Default::default()
         },
     );
-    let maintenance = source.runtime.maintenance();
-    let checkpoint = maintenance.start_checkpoint(false).unwrap().unwrap();
+    let checkpoints = source.runtime.checkpoints.clone();
+    let checkpoint = checkpoints.start_checkpoint(false).unwrap().unwrap();
     entered.wait().await.as_ref().clone().unwrap();
     assert!(!checkpoint.finished.is_completed());
     assert!(!source
@@ -35,7 +34,7 @@ async fn phase3_round4_actual_full_waits_checkpoint_complete_before_selecting_st
 
     let captured = Completion::new();
     let observed = captured.clone();
-    let consistency = maintenance.consistency.clone();
+    let consistency = checkpoints.consistency.clone();
     source.point(10).inject_callback(
         CallbackKind::GetCopy,
         CallbackPlan {
@@ -53,7 +52,7 @@ async fn phase3_round4_actual_full_waits_checkpoint_complete_before_selecting_st
     let sender = source.host.clone();
     let member = descriptor(&target);
     let building = tokio::spawn(async move { sender.build(member, Cancellation::default()).await });
-    maintenance
+    checkpoints
         .copy_selection_entered
         .wait()
         .await
@@ -95,8 +94,7 @@ async fn phase3_round4_actual_full_waits_checkpoint_complete_before_selecting_st
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase3_round3_actual_full_snapshot_capture_blocks_deletion_checkpoint_publication_atomically(
-) {
+async fn full_snapshot_capture_blocks_deletion_checkpoint_publication_atomically() {
     use super::{
         provider::REGISTRY_ID,
         registry_codec::{ApplyType, RegistryOperation},
@@ -138,7 +136,7 @@ async fn phase3_round3_actual_full_snapshot_capture_blocks_deletion_checkpoint_p
             Some(
                 RegistryOperation {
                     id: 10,
-                    name: "fabric:/phase3".into(),
+                    name: "fabric:/copy".into(),
                     kind: ApplyType::Delete,
                 }
                 .encode()
@@ -160,7 +158,7 @@ async fn phase3_round3_actual_full_snapshot_capture_blocks_deletion_checkpoint_p
         .count();
     let checkpoint = source
         .runtime
-        .maintenance()
+        .checkpoints
         .start_checkpoint(false)
         .unwrap()
         .unwrap();
@@ -205,8 +203,7 @@ async fn phase3_round3_actual_full_snapshot_capture_blocks_deletion_checkpoint_p
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase3_round2_real_secondary_selects_checkpoint_before_reader_delayed_truncation_then_tests_stability(
-) {
+async fn secondary_selects_checkpoint_before_reader_delayed_truncation_then_tests_stability() {
     let partition = uuid::Uuid::new_v4();
     let source =
         Fixture::start_profile(partition, 1, ReplicaRole::Primary, false, rows(), 16, 8).await;
@@ -296,15 +293,15 @@ async fn phase3_round2_real_secondary_selects_checkpoint_before_reader_delayed_t
     });
     target
         .runtime
-        .maintenance()
+        .checkpoints
         .secondary_blocked
         .wait()
         .await
         .as_ref()
         .clone()
         .unwrap();
-    let checkpoint = target.runtime.maintenance().pending_checkpoint().unwrap();
-    let trunc = target.runtime.maintenance().pending_truncation().unwrap();
+    let checkpoint = target.runtime.checkpoints.pending_checkpoint().unwrap();
+    let trunc = target.runtime.checkpoints.pending_truncation().unwrap();
     trunc.applied.wait().await.as_ref().clone().unwrap();
     assert!(!trunc.done.is_completed());
     let blocked = target.runtime.owner.manager.tail();
@@ -313,6 +310,7 @@ async fn phase3_round2_real_secondary_selects_checkpoint_before_reader_delayed_t
     until(|| {
         target
             .runtime
+            .secondary
             .operation_events
             .lock()
             .unwrap()
@@ -326,14 +324,14 @@ async fn phase3_round2_real_secondary_selects_checkpoint_before_reader_delayed_t
     until(|| {
         target
             .runtime
-            .maintenance()
+            .checkpoints
             .pending_checkpoint()
             .is_some_and(|c| c.lsn > checkpoint.lsn)
     })
     .await;
-    let next = target.runtime.maintenance().pending_checkpoint().unwrap();
+    let next = target.runtime.checkpoints.pending_checkpoint().unwrap();
     until(|| target.runtime.owner.manager.tail() > next.lsn).await;
-    assert!(target.runtime.operation_events.lock().unwrap().iter().any(|(stream, lsn, ack)| *stream == "replication" && *ack && *lsn >= next.lsn),
+    assert!(target.runtime.secondary.operation_events.lock().unwrap().iter().any(|(stream, lsn, ack)| *stream == "replication" && *ack && *lsn >= next.lsn),
         "new not-stable checkpoint was selected before the already-stable truncation, allowing its initiating Barrier ACK and next poll");
     memory.lock().unwrap().unpin(reader);
     trunc.done.wait().await.as_ref().clone().unwrap();
@@ -352,7 +350,7 @@ async fn phase3_round2_real_secondary_selects_checkpoint_before_reader_delayed_t
 }
 
 #[test]
-fn phase3_round2_native_bootstrap_periodic_timestamp_caches_are_initialized_and_reused() {
+fn native_bootstrap_periodic_timestamp_caches_are_initialized_and_reused() {
     let mut memory = super::memory_log::MemoryLog::new(1024 * 1024).unwrap();
     let mut clock = vec![70002i64, 70001].into_iter();
     memory
@@ -395,7 +393,7 @@ fn phase3_round2_native_bootstrap_periodic_timestamp_caches_are_initialized_and_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase3_round2_actual_full_registry_large_individual_rows_split_before_packet_overflow() {
+async fn full_registry_large_individual_rows_split_before_packet_overflow() {
     let partition = uuid::Uuid::new_v4();
     let mut metadata = rows();
     metadata[0].name = "fabric:/z".into();
@@ -442,8 +440,7 @@ async fn phase3_round2_actual_full_registry_large_individual_rows_split_before_p
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase3_round2_reader_release_between_physical_boundary_insertion_and_flush_preserves_owned_dispatch(
-) {
+async fn reader_release_between_physical_boundary_insertion_and_flush_preserves_owned_dispatch() {
     for kind in [7, 12] {
         let source =
             Fixture::start(uuid::Uuid::new_v4(), 1, ReplicaRole::Primary, false, rows()).await;
@@ -453,8 +450,8 @@ async fn phase3_round2_reader_release_between_physical_boundary_insertion_and_fl
         for key in 0..12 {
             wide_single(&source, key).await;
         }
-        until(|| source.runtime.maintenance().pending_truncation().is_some()).await;
-        let trunc = source.runtime.maintenance().pending_truncation().unwrap();
+        until(|| source.runtime.checkpoints.pending_truncation().is_some()).await;
+        let trunc = source.runtime.checkpoints.pending_truncation().unwrap();
         trunc.applied.wait().await.as_ref().clone().unwrap();
         let logging = source
             .runtime
@@ -464,10 +461,10 @@ async fn phase3_round2_reader_release_between_physical_boundary_insertion_and_fl
             .as_ref()
             .unwrap()
             .clone();
-        let maintenance = source.runtime.maintenance();
+        let checkpoints = source.runtime.checkpoints.clone();
         // Finish automatic checkpoint work before pausing a new manual boundary.
         logging.group_idle().await;
-        if let Some(checkpoint) = maintenance.pending_checkpoint() {
+        if let Some(checkpoint) = checkpoints.pending_checkpoint() {
             checkpoint.finished.wait().await.as_ref().clone().unwrap();
         }
         let (entered, observed) = std::sync::mpsc::sync_channel(1);
@@ -487,7 +484,7 @@ async fn phase3_round2_reader_release_between_physical_boundary_insertion_and_fl
             .unwrap()
             .run_owned(move || {
                 if kind == 7 {
-                    let activity = maintenance.start_checkpoint(false)?.unwrap();
+                    let activity = checkpoints.start_checkpoint(false)?.unwrap();
                     Ok(Some(activity))
                 } else {
                     manager.local_boundary(12, 2)?;
@@ -534,7 +531,7 @@ async fn phase3_round2_reader_release_between_physical_boundary_insertion_and_fl
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase3_round2_applied_reader_delayed_truncation_survives_healthy_role_transition() {
+async fn applied_reader_delayed_truncation_survives_healthy_role_transition() {
     let source = Fixture::start(uuid::Uuid::new_v4(), 1, ReplicaRole::Primary, true, rows()).await;
     source.configure(vec![]).await;
     let memory = source.runtime.owner.manager.memory().unwrap();
@@ -542,8 +539,8 @@ async fn phase3_round2_applied_reader_delayed_truncation_survives_healthy_role_t
     for key in 0..12 {
         wide_single(&source, key).await;
     }
-    until(|| source.runtime.maintenance().pending_truncation().is_some()).await;
-    let trunc = source.runtime.maintenance().pending_truncation().unwrap();
+    until(|| source.runtime.checkpoints.pending_truncation().is_some()).await;
+    let trunc = source.runtime.checkpoints.pending_truncation().unwrap();
     trunc.applied.wait().await.as_ref().clone().unwrap();
     let before = memory.lock().unwrap().allocated_bytes();
     let changing = source.host.clone();
@@ -575,7 +572,7 @@ async fn phase3_round2_applied_reader_delayed_truncation_survives_healthy_role_t
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase3_corrective_full_eof_apply_fence_does_not_reopen_concurrent_native_role_callbacks() {
+async fn full_eof_apply_fence_does_not_reopen_concurrent_native_role_callbacks() {
     for root in [false, true] {
         let partition = uuid::Uuid::new_v4();
         let source = Fixture::start(partition, 1, ReplicaRole::Primary, root, rows()).await;
@@ -630,17 +627,11 @@ async fn phase3_corrective_full_eof_apply_fence_does_not_reopen_concurrent_nativ
         // boundary. It is NOT upper EOF Information/Apply completion.
         let built_early = tokio::time::timeout(Duration::from_secs(3), &mut building).await;
         let build_completed_early = matches!(built_early, Ok(Ok(Ok(()))));
-        let generation = target
-            .runtime
-            .generation
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .clone();
+        let generation = target.runtime.secondary.generation().unwrap();
         let upper_pending = !generation.copy_done.is_completed();
         let public_eos = target
             .runtime
+            .secondary
             .operation_events
             .lock()
             .unwrap()
@@ -719,8 +710,112 @@ async fn controlled_replicate(source: &Fixture, record: super::record::Record) -
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase3_corrective_native_registry_log_insert_resets_stale_retained_state_and_deleted_insert_is_noop(
-) {
+async fn role_none_demotes_retained_providers_before_removing_either_set() {
+    let mut initial = rows();
+    initial[1].mode = ProviderMode::DelayDelete;
+    initial[1].delete_lsn = 1;
+    let source = Fixture::start(
+        uuid::Uuid::new_v4(),
+        1,
+        ReplicaRole::Primary,
+        false,
+        initial,
+    )
+    .await;
+    source.configure(vec![]).await;
+    source.providers.events.lock().unwrap().clear();
+    let changed = source
+        .runtime
+        .replicator()
+        .change_role(epoch(), ReplicaRole::None, Cancellation::default())
+        .await;
+    let events = source.providers.events.lock().unwrap().clone();
+    drop(source.host);
+    source
+        .runtime
+        .cleanup_done
+        .wait()
+        .await
+        .as_ref()
+        .clone()
+        .unwrap();
+    changed.unwrap();
+    assert_eq!(
+        events,
+        [
+            (10, "role:None".into()),
+            (11, "role:None".into()),
+            (10, "remove".into()),
+            (11, "remove".into()),
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn secondary_delete_replay_keeps_the_copied_commit_lsn_and_rejects_conflicts() {
+    use super::{
+        provider::RegistryCallbacks,
+        registry_codec::{ApplyType, RegistryOperation},
+        transaction::KernelTransaction,
+    };
+    let mut initial = rows();
+    initial[1].mode = ProviderMode::DelayDelete;
+    initial[1].delete_lsn = 9;
+    let delete = RegistryOperation {
+        id: 11,
+        name: initial[1].name.clone(),
+        kind: ApplyType::Delete,
+    }
+    .encode()
+    .unwrap();
+    let target = Fixture::start(
+        uuid::Uuid::new_v4(),
+        2,
+        ReplicaRole::IdleSecondary,
+        false,
+        initial,
+    )
+    .await;
+    let registry = &target.runtime.registry;
+    let transaction = KernelTransaction::replay(1000).unwrap();
+    transaction.set_commit_sequence_number(9).unwrap();
+    registry
+        .apply(
+            7,
+            transaction,
+            ApplyContext::SecondaryRedo,
+            Some(delete.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(registry.rows()[1].delete_lsn, 9);
+    let conflict = KernelTransaction::replay(1001).unwrap();
+    conflict.set_commit_sequence_number(12).unwrap();
+    assert!(registry
+        .apply(
+            10,
+            conflict,
+            ApplyContext::SecondaryRedo,
+            Some(delete),
+            None
+        )
+        .await
+        .is_err());
+    assert_eq!(registry.rows()[1].delete_lsn, 9);
+    drop(target.host);
+    target
+        .runtime
+        .cleanup_done
+        .wait()
+        .await
+        .as_ref()
+        .clone()
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_registry_log_insert_resets_stale_retained_state_and_deleted_insert_is_noop() {
     use super::{
         provider::REGISTRY_ID,
         record::{Record, RecordKind},
@@ -897,8 +992,7 @@ async fn phase3_corrective_native_registry_log_insert_resets_stale_retained_stat
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase3_corrective_actual_full_sender_pin_delays_head_crossing_old_pending_anchor_under_pressure(
-) {
+async fn full_sender_pin_delays_head_crossing_old_pending_anchor_under_pressure() {
     let partition = uuid::Uuid::new_v4();
     let source = Fixture::start(partition, 1, ReplicaRole::Primary, false, rows()).await;
     source.configure(vec![]).await;
@@ -944,12 +1038,12 @@ async fn phase3_corrective_actual_full_sender_pin_delays_head_crossing_old_pendi
     until(|| {
         source
             .runtime
-            .maintenance()
+            .checkpoints
             .pending_truncation()
             .is_some_and(|t| t.position > old.reader_position)
     })
     .await;
-    let trunc = source.runtime.maintenance().pending_truncation().unwrap();
+    let trunc = source.runtime.checkpoints.pending_truncation().unwrap();
     trunc.applied.wait().await.as_ref().clone().unwrap();
     assert!(!trunc.done.is_completed());
     assert!(memory.lock().unwrap().head <= old.reader_position);
@@ -972,8 +1066,7 @@ async fn phase3_corrective_actual_full_sender_pin_delays_head_crossing_old_pendi
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase3_corrective_real_replication_barrier_continues_notstable_then_blocks_stable_maintenance(
-) {
+async fn replication_barrier_blocks_only_for_stable_maintenance_under_pressure() {
     let partition = uuid::Uuid::new_v4();
     let source =
         Fixture::start_profile(partition, 1, ReplicaRole::Primary, false, rows(), 16, 8).await;
@@ -1018,17 +1111,18 @@ async fn phase3_corrective_real_replication_barrier_continues_notstable_then_blo
     transaction.commit().await.unwrap();
     target
         .runtime
-        .maintenance()
+        .checkpoints
         .secondary_blocked
         .wait()
         .await
         .as_ref()
         .clone()
         .unwrap();
-    let checkpoint = target.runtime.maintenance().pending_checkpoint().unwrap();
+    let checkpoint = target.runtime.checkpoints.pending_checkpoint().unwrap();
     assert!(
         target
             .runtime
+            .secondary
             .operation_events
             .lock()
             .unwrap()
@@ -1042,17 +1136,19 @@ async fn phase3_corrective_real_replication_barrier_continues_notstable_then_blo
     assert!(
         !target
             .runtime
+            .secondary
             .operation_events
             .lock()
             .unwrap()
             .contains(&("replication", held, true)),
-        "stable pressure Barrier has not ACKed/dropped while maintenance is held"
+        "stable pressure Barrier has not ACKed/dropped while the checkpoint is held"
     );
     perform.complete(Ok(()));
     checkpoint.finished.wait().await.as_ref().clone().unwrap();
     until(|| {
         target
             .runtime
+            .secondary
             .operation_events
             .lock()
             .unwrap()
@@ -1072,8 +1168,7 @@ async fn phase3_corrective_real_replication_barrier_continues_notstable_then_blo
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase3_corrective_actual_full_copy_excludes_secondary_throttle_wait_and_reaches_first_checkpoint_horizon(
-) {
+async fn full_copy_excludes_secondary_throttle_wait_and_reaches_first_checkpoint_horizon() {
     let partition = uuid::Uuid::new_v4();
     let source =
         Fixture::start_profile(partition, 1, ReplicaRole::Primary, false, rows(), 16, 8).await;
@@ -1115,11 +1210,7 @@ async fn phase3_corrective_actual_full_copy_excludes_secondary_throttle_wait_and
     let member = descriptor(&target);
     let building = tokio::spawn(async move { sender.build(member, Cancellation::default()).await });
     until(|| target.runtime.owner.manager.tail() == horizon).await;
-    assert!(!target
-        .runtime
-        .maintenance()
-        .secondary_blocked
-        .is_completed());
+    assert!(!target.runtime.checkpoints.secondary_blocked.is_completed());
     {
         let memory = target.runtime.owner.manager.memory().unwrap();
         let memory = memory.lock().unwrap();
@@ -1215,8 +1306,7 @@ async fn abort_failed_build(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase3_corrective_owned_first_checkpoint_errors_ack_transition_without_checkpoint_success()
-{
+async fn owned_first_checkpoint_errors_ack_transition_without_checkpoint_success() {
     for kind in [
         CallbackKind::Prepare,
         CallbackKind::Perform,
@@ -1256,6 +1346,7 @@ async fn phase3_corrective_owned_first_checkpoint_errors_ack_transition_without_
         until(|| {
             target
                 .runtime
+                .secondary
                 .operation_events
                 .lock()
                 .unwrap()
@@ -1278,7 +1369,7 @@ async fn phase3_corrective_owned_first_checkpoint_errors_ack_transition_without_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase3_corrective_full_frontier_failed_write_settles_batch_ack_without_fake_checkpoint() {
+async fn full_frontier_failed_write_settles_batch_ack_without_fake_checkpoint() {
     let partition = uuid::Uuid::new_v4();
     let source = Fixture::start(partition, 1, ReplicaRole::Primary, false, rows()).await;
     source.configure(vec![]).await;
@@ -1312,7 +1403,7 @@ async fn phase3_corrective_full_frontier_failed_write_settles_batch_ack_without_
         .clone()
         .unwrap();
     let target = Fixture::start(partition, 2, ReplicaRole::IdleSecondary, false, vec![]).await;
-    *target.runtime.copy_write_failure.lock().unwrap() = Some((
+    *target.runtime.secondary.copy_write_failure.lock().unwrap() = Some((
         checkpoint.lsn,
         Error::InvalidInput("owned copied checkpoint-frontier write failed"),
     ));
@@ -1332,6 +1423,7 @@ async fn phase3_corrective_full_frontier_failed_write_settles_batch_ack_without_
     until(|| {
         target
             .runtime
+            .secondary
             .operation_events
             .lock()
             .unwrap()
@@ -1349,7 +1441,7 @@ async fn phase3_corrective_full_frontier_failed_write_settles_batch_ack_without_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase3_corrective_stream_error_joins_first_copy_perform_before_generation_failure() {
+async fn stream_error_joins_first_copy_perform_before_generation_failure() {
     let partition = uuid::Uuid::new_v4();
     let source = Fixture::start(partition, 1, ReplicaRole::Primary, false, rows()).await;
     source.configure(vec![]).await;
@@ -1378,21 +1470,14 @@ async fn phase3_corrective_stream_error_joins_first_copy_perform_before_generati
     let target = Fixture::start(partition, 2, ReplicaRole::IdleSecondary, false, vec![]).await;
     let perform = Completion::new();
     *target.providers.perform_gate.lock().unwrap() = Some(perform.clone());
-    *target.runtime.copy_log_read_error.lock().unwrap() = Some(1);
+    *target.runtime.secondary.copy_log_read_error.lock().unwrap() = Some(1);
     let cancel = Cancellation::default();
     let token = cancel.clone();
     let sender = source.host.clone();
     let member = descriptor(&target);
     let building = tokio::spawn(async move { sender.build(member, token).await });
     until(|| target.runtime.owner.manager.tail() > 2).await;
-    let generation = target
-        .runtime
-        .generation
-        .lock()
-        .unwrap()
-        .as_ref()
-        .unwrap()
-        .clone();
+    let generation = target.runtime.secondary.generation().unwrap();
     tokio::time::sleep(Duration::from_millis(10)).await;
     assert!(!generation.copy_done.is_completed());
     perform.complete(Ok(()));
@@ -1430,8 +1515,7 @@ async fn phase3_corrective_stream_error_joins_first_copy_perform_before_generati
     drop(target.host);
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase3_corrective_new_checkpoint_extends_original_build_horizon_and_replication_overlap_is_noop(
-) {
+async fn new_checkpoint_extends_original_build_horizon_and_replication_overlap_is_noop() {
     let partition = uuid::Uuid::new_v4();
     let source = Fixture::start(partition, 1, ReplicaRole::Primary, false, rows()).await;
     source.configure(vec![]).await;
@@ -1501,8 +1585,8 @@ async fn phase3_corrective_new_checkpoint_extends_original_build_horizon_and_rep
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase3_corrective_high_segment_records_build_in_distinct_native_batches_and_stage_limits_reject_before_lsn(
-) {
+async fn high_segment_records_build_in_distinct_native_batches_and_stage_limits_reject_before_lsn()
+{
     let partition = uuid::Uuid::new_v4();
     let source = Fixture::start(partition, 1, ReplicaRole::Primary, false, rows()).await;
     source.configure(vec![]).await;
@@ -1577,7 +1661,7 @@ async fn phase3_corrective_high_segment_records_build_in_distinct_native_batches
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase3_corrective_applied_checkpoint_survives_healthy_role_transition_without_fault() {
+async fn applied_checkpoint_survives_healthy_role_transition_without_fault() {
     let source = Fixture::start(uuid::Uuid::new_v4(), 1, ReplicaRole::Primary, true, rows()).await;
     source.configure(vec![]).await;
     source.write(10, 1, 10).await;
@@ -1591,7 +1675,7 @@ async fn phase3_corrective_applied_checkpoint_survives_healthy_role_transition_w
     );
     let checkpoint = source
         .runtime
-        .maintenance()
+        .checkpoints
         .start_checkpoint(false)
         .unwrap()
         .unwrap();
@@ -1635,7 +1719,7 @@ async fn phase3_corrective_applied_checkpoint_survives_healthy_role_transition_w
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase3_actual_registry_delete_delay_copy_and_strict_cleanup_frontier() {
+async fn registry_delete_delay_copy_and_strict_cleanup_frontier() {
     use super::{
         provider::REGISTRY_ID,
         registry_codec::{ApplyType, RegistryOperation},
@@ -1664,7 +1748,7 @@ async fn phase3_actual_registry_delete_delay_copy_and_strict_cleanup_frontier() 
     };
     transaction
         .add_operation(
-            Some(operation(10, "fabric:/phase3")),
+            Some(operation(10, "fabric:/copy")),
             None,
             None,
             REGISTRY_ID,
@@ -1672,7 +1756,7 @@ async fn phase3_actual_registry_delete_delay_copy_and_strict_cleanup_frontier() 
         )
         .unwrap();
     let writing = transaction.clone();
-    let metadata = operation(11, "fabric:/phase3/child");
+    let metadata = operation(11, "fabric:/copy/child");
     source
         .native
         .execution()
@@ -1810,7 +1894,7 @@ impl Provider {
             .unwrap()
             .push((self.id, event.clone()));
         if self.factory().fail.lock().unwrap().as_ref() == Some(&(self.id, event)) {
-            Err(Error::InvalidInput("controlled phase3 callback failure"))
+            Err(Error::InvalidInput("controlled copy callback failure"))
         } else {
             Ok(())
         }
@@ -2082,7 +2166,7 @@ impl IStatefulServiceReplica for Replica {
                     ..Default::default()
                 },
                 RuntimeConfig {
-                    log_settings: super::maintenance::LogSettings {
+                    log_settings: VolatileLogSettings {
                         checkpoint_mb: 1,
                         min_log_mb: 1,
                         truncate_factor: 2,
@@ -2093,7 +2177,7 @@ impl IStatefulServiceReplica for Replica {
                         metadata: self.rows.clone(),
                     }),
                     providers: vec![],
-                    work_folder: PathBuf::from("/tmp/fube-phase3"),
+                    work_folder: PathBuf::from("/tmp/fube-copy"),
                     memory_bytes: self.memory_bytes,
                     data_loss: Arc::new(DataLoss),
                 },
@@ -2116,7 +2200,7 @@ impl IStatefulServiceReplica for Replica {
         })
     }
     fn change_role(&self, _: ReplicaRole, _: Cancellation) -> ApiFuture<'_, String> {
-        Box::pin(async { Ok("model://phase3".into()) })
+        Box::pin(async { Ok("model://copy".into()) })
     }
     fn close(&self, _: Cancellation) -> ApiFuture<'_, ()> {
         Box::pin(async { Ok(()) })
@@ -2200,14 +2284,7 @@ impl Fixture {
             .unwrap();
     }
     async fn copied(&self) {
-        let generation = self
-            .runtime
-            .generation
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .clone();
+        let generation = self.runtime.secondary.generation().unwrap();
         generation.copy_done.wait().await.as_ref().clone().unwrap();
     }
     fn point(&self, id: i64) -> Arc<PointProvider> {
@@ -2216,7 +2293,7 @@ impl Fixture {
     async fn checkpoint(&self) {
         let activity = self
             .runtime
-            .maintenance()
+            .checkpoints
             .start_checkpoint(false)
             .unwrap()
             .unwrap();
@@ -2239,7 +2316,7 @@ fn rows() -> Vec<Metadata> {
         Metadata {
             id: 10,
             parent: 0,
-            name: "fabric:/phase3".into(),
+            name: "fabric:/copy".into(),
             type_name: "point-fixture".into(),
             create_lsn: 0,
             delete_lsn: -1,
@@ -2249,7 +2326,7 @@ fn rows() -> Vec<Metadata> {
         Metadata {
             id: 11,
             parent: 10,
-            name: "fabric:/phase3/child".into(),
+            name: "fabric:/copy/child".into(),
             type_name: "point-fixture".into(),
             create_lsn: 0,
             delete_lsn: -1,
@@ -2284,7 +2361,7 @@ async fn until(condition: impl Fn() -> bool) {
 }
 
 #[test]
-fn phase3_native_null_context_requires_full_and_pv_context_is_exact() {
+fn native_null_context_requires_full_and_pv_context_is_exact() {
     let mut memory = super::memory_log::MemoryLog::new(1024 * 1024).unwrap();
     memory.bootstrap().unwrap();
     let source = CopyContext {
@@ -2310,7 +2387,7 @@ fn phase3_native_null_context_requires_full_and_pv_context_is_exact() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase3_actual_null_context_full_build_registry_hierarchy_state_log_and_epoch() {
+async fn null_context_full_build_registry_hierarchy_state_log_and_epoch() {
     for root in [false, true] {
         let partition = uuid::Uuid::new_v4();
         let source = Fixture::start(partition, 1, ReplicaRole::Primary, root, rows()).await;
@@ -2356,16 +2433,15 @@ async fn phase3_actual_null_context_full_build_registry_hierarchy_state_log_and_
         assert!(target_log.lock().unwrap().completed.is_some());
         assert!(target
             .runtime
-            .generation
-            .lock()
-            .unwrap()
-            .as_ref()
+            .secondary
+            .generation()
             .unwrap()
             .copy_done
             .is_completed());
         assert!(
             target
                 .runtime
+                .secondary
                 .operation_events
                 .lock()
                 .unwrap()
@@ -2387,7 +2463,7 @@ async fn phase3_actual_null_context_full_build_registry_hierarchy_state_log_and_
 }
 
 #[test]
-fn phase3_pv_selection_validates_grouped_prefix_before_none_and_exact_partial_cases() {
+fn pv_selection_validates_grouped_prefix_before_none_and_exact_partial_cases() {
     use super::{copy_codec::*, memory_log::ProgressEntry};
     let entry = |configuration, lsn| ProgressEntry {
         epoch: Epoch {
@@ -2456,7 +2532,7 @@ fn phase3_pv_selection_validates_grouped_prefix_before_none_and_exact_partial_ca
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase3_actual_full_pending_begin_pv_overlap_extended_provider_horizon() {
+async fn full_pending_begin_pv_overlap_extended_provider_horizon() {
     let partition = uuid::Uuid::new_v4();
     let source = Fixture::start(partition, 1, ReplicaRole::Primary, false, rows()).await;
     source.configure(vec![]).await;
@@ -2574,8 +2650,7 @@ async fn phase3_actual_full_pending_begin_pv_overlap_extended_provider_horizon()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase3_actual_full_post_open_factory_failure_retains_cleanup_and_failed_state_no_end_ack()
-{
+async fn full_post_open_factory_failure_retains_cleanup_and_failed_state_no_end_ack() {
     for failure in ["recover", "role:IdleSecondary", "begin", "set"] {
         let partition = uuid::Uuid::new_v4();
         let source = Fixture::start(partition, 1, ReplicaRole::Primary, false, rows()).await;
@@ -2603,6 +2678,7 @@ async fn phase3_actual_full_post_open_factory_failure_retains_cleanup_and_failed
         until(|| {
             target
                 .runtime
+                .secondary
                 .operation_events
                 .lock()
                 .unwrap()
@@ -2610,11 +2686,13 @@ async fn phase3_actual_full_post_open_factory_failure_retains_cleanup_and_failed
         })
         .await;
         assert!(
-            !target.runtime.operation_events.lock().unwrap().contains(&(
-                "copy",
-                last_good_ack + 1,
-                true
-            )),
+            !target
+                .runtime
+                .secondary
+                .operation_events
+                .lock()
+                .unwrap()
+                .contains(&("copy", last_good_ack + 1, true)),
             "failed state/meta record has no public ACK or completed Full transition"
         );
         let point = target.point(10);
@@ -2661,8 +2739,92 @@ async fn phase3_actual_full_post_open_factory_failure_retains_cleanup_and_failed
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase3_actual_checkpoint_and_history_reclamation_waits_reader_then_retires_old_ownership()
-{
+async fn stable_truncation_cannot_reclaim_history_when_its_writer_fails_before_flush() {
+    let source = Fixture::start(uuid::Uuid::new_v4(), 1, ReplicaRole::Primary, true, rows()).await;
+    source.configure(vec![]).await;
+    let perform = Completion::new();
+    source.point(10).inject_callback(
+        CallbackKind::Perform,
+        CallbackPlan {
+            gate: Some(perform.clone()),
+            ..Default::default()
+        },
+    );
+    // Cross the truncation threshold before publishing an eligible anchor.
+    for key in 0..12 {
+        wide_single(&source, key).await;
+    }
+    let logging = source.runtime.logging.lock().unwrap().clone().unwrap();
+    logging.group_idle().await;
+    let checkpoints = source.runtime.checkpoints.clone();
+    let checkpoint = checkpoints.pending_checkpoint().unwrap();
+    perform.complete(Ok(()));
+    checkpoint.finished.wait().await.as_ref().clone().unwrap();
+
+    let manager = &source.runtime.owner.manager;
+    let memory = manager.memory().unwrap();
+    let head = memory.lock().unwrap().head_identity();
+    let occupied = memory.lock().unwrap().occupy_remaining_allocation();
+    let rejected = checkpoints.check_truncation().unwrap_err();
+    assert!(super::status::Status::InsufficientResources.matches(&rejected));
+    assert_eq!(memory.lock().unwrap().head_identity(), head);
+    assert!(checkpoints.pending_truncation().is_none());
+    drop(occupied);
+
+    let flush = Completion::new();
+    *checkpoints.flush_gate.lock().unwrap() = Some(flush.clone());
+    let group = Completion::new();
+    *logging.group_pause.lock().unwrap() = Some(group.clone());
+    assert!(checkpoints.check_truncation().unwrap());
+    let truncation = checkpoints.pending_truncation().unwrap();
+    assert!(manager.stable() >= truncation.lsn);
+    let error = Error::InvalidInput("writer failed before TruncateHead flush");
+    {
+        let mut log = memory.lock().unwrap();
+        assert!(log.flushed_position < log.tail_position);
+        log.fail_writer(error.clone());
+    }
+    flush.complete(Ok(()));
+    let result = truncation.done.wait().await;
+    let lower = source.runtime.replicator();
+    source
+        .native
+        .execution()
+        .try_reserve()
+        .unwrap()
+        .run_owned(move || {
+            lower.abort();
+            Ok(())
+        })
+        .await
+        .unwrap();
+    until(|| logging.publications_fenced()).await;
+    group.complete(Ok(()));
+    source
+        .runtime
+        .cleanup_done
+        .wait()
+        .await
+        .as_ref()
+        .clone()
+        .unwrap();
+    drop(source.host);
+
+    assert_eq!(
+        result.as_ref().as_ref().unwrap_err().to_string(),
+        error.to_string()
+    );
+    assert!(truncation.ready.wait().await.is_err());
+    assert!(truncation.applied.wait().await.is_err());
+    assert_eq!(
+        manager.faults.log_error().unwrap().to_string(),
+        error.to_string()
+    );
+    assert_eq!(memory.lock().unwrap().head, head.0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkpoint_and_history_reclamation_waits_reader_then_retires_old_ownership() {
     let source = Fixture::start(uuid::Uuid::new_v4(), 1, ReplicaRole::Primary, false, rows()).await;
     source.configure(vec![]).await;
     let memory = source.runtime.owner.manager.memory().unwrap();
@@ -2720,7 +2882,7 @@ async fn phase3_actual_checkpoint_and_history_reclamation_waits_reader_then_reti
             pending.take().unwrap().commit().await.unwrap();
         }
     }
-    let maintenance = source.runtime.maintenance();
+    let checkpoints = source.runtime.checkpoints.clone();
     let logging = source
         .runtime
         .logging
@@ -2732,7 +2894,7 @@ async fn phase3_actual_checkpoint_and_history_reclamation_waits_reader_then_reti
     logging.group_idle().await;
     let flush = Completion::new();
     let group = Completion::new();
-    *maintenance.flush_gate.lock().unwrap() = Some(flush.clone());
+    *checkpoints.flush_gate.lock().unwrap() = Some(flush.clone());
     *logging.group_pause.lock().unwrap() = Some(group.clone());
     let transaction = source.runtime.owner.create_transaction().unwrap();
     transaction
@@ -2748,8 +2910,8 @@ async fn phase3_actual_checkpoint_and_history_reclamation_waits_reader_then_reti
         )
         .unwrap();
     let commit = transaction.commit(); // independently owned even before polling
-    until(|| source.runtime.maintenance().pending_truncation().is_some()).await;
-    let trunc = maintenance.pending_truncation().unwrap();
+    until(|| source.runtime.checkpoints.pending_truncation().is_some()).await;
+    let trunc = checkpoints.pending_truncation().unwrap();
     assert!(!trunc.ready.is_completed() && !trunc.applied.is_completed());
     {
         let memory = memory.lock().unwrap();
@@ -2789,7 +2951,7 @@ async fn phase3_actual_checkpoint_and_history_reclamation_waits_reader_then_reti
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase3_runtime_checkpoint_prepare_fence_and_abort_retains_actual_perform_owner() {
+async fn runtime_checkpoint_prepare_fence_and_abort_retains_actual_perform_owner() {
     use super::provider::ApplyPlan;
     let source = Fixture::start(uuid::Uuid::new_v4(), 1, ReplicaRole::Primary, true, rows()).await;
     source.configure(vec![]).await;
@@ -2819,7 +2981,7 @@ async fn phase3_runtime_checkpoint_prepare_fence_and_abort_retains_actual_perfor
     .await;
     let checkpoint = source
         .runtime
-        .maintenance()
+        .checkpoints
         .start_checkpoint(false)
         .unwrap()
         .unwrap();
@@ -2877,8 +3039,59 @@ async fn phase3_runtime_checkpoint_prepare_fence_and_abort_retains_actual_perfor
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase3_runtime_checkpoint_end_construction_failure_never_calls_complete_or_publishes_success(
-) {
+async fn processor_fault_prevents_checkpoint_perform_while_waiting_for_stability() {
+    use super::checkpoint::CheckpointState;
+    let source = Fixture::start(uuid::Uuid::new_v4(), 1, ReplicaRole::Primary, true, rows()).await;
+    source.configure(vec![]).await;
+    let logging = source.runtime.logging.lock().unwrap().clone().unwrap();
+    logging.group_idle().await;
+    let group = Completion::new();
+    *logging.group_pause.lock().unwrap() = Some(group.clone());
+    let manager = &source.runtime.owner.manager;
+    let stable = manager.stable();
+    let tx = source.runtime.owner.create_transaction().unwrap();
+    let point = source.point(10);
+    point.write(tx.as_ref(), 10, 1, 10).unwrap();
+    let commit = tx.commit();
+    until(|| manager.tail() > stable).await;
+    let checkpoint = source
+        .runtime
+        .checkpoints
+        .start_checkpoint(false)
+        .unwrap()
+        .unwrap();
+    until(|| checkpoint.state() == CheckpointState::Ready).await;
+    // A replication fault closes processing without setting the log or service latch.
+    let failure = Error::InvalidInput("unexpected replication failure");
+    manager.faults.replication_error(&failure);
+    let finished = tokio::time::timeout(Duration::from_secs(2), checkpoint.finished.wait()).await;
+    group.complete(Ok(()));
+    commit.await.unwrap();
+    tx.dispose().unwrap();
+    let error = finished.unwrap().as_ref().clone().unwrap_err();
+    assert_eq!(error.to_string(), failure.to_string());
+    assert_eq!(checkpoint.state(), CheckpointState::Faulted);
+    assert_eq!(manager.stable(), stable);
+    assert!(!point.events().iter().any(|event| matches!(
+        event,
+        PointEvent::Callback {
+            kind: CallbackKind::Perform | CallbackKind::Complete,
+            ..
+        }
+    )));
+    drop(source.host);
+    source
+        .runtime
+        .cleanup_done
+        .wait()
+        .await
+        .as_ref()
+        .clone()
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_checkpoint_end_construction_failure_never_calls_complete_or_publishes_success() {
     let source = Fixture::start(uuid::Uuid::new_v4(), 1, ReplicaRole::Primary, false, rows()).await;
     source.configure(vec![]).await;
     source.write(10, 1, 10).await;
@@ -2898,7 +3111,7 @@ async fn phase3_runtime_checkpoint_end_construction_failure_never_calls_complete
     let previous = memory.lock().unwrap().completed.clone().unwrap();
     let checkpoint = source
         .runtime
-        .maintenance()
+        .checkpoints
         .start_checkpoint(false)
         .unwrap()
         .unwrap();
@@ -2942,7 +3155,7 @@ async fn phase3_runtime_checkpoint_end_construction_failure_never_calls_complete
 }
 
 #[test]
-fn phase3_registry_native_empty_initialization_fixture_and_full_reader_range_identity() {
+fn registry_native_empty_initialization_fixture_and_full_reader_range_identity() {
     use super::{memory_log::MemoryLog, registry_codec};
     let row = Metadata {
         id: 10,
@@ -2981,7 +3194,7 @@ fn phase3_registry_native_empty_initialization_fixture_and_full_reader_range_ide
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase3_native_old_transaction_abort_is_real_owned_end_not_forced_map_removal() {
+async fn native_old_transaction_abort_is_real_owned_end_not_forced_map_removal() {
     let source = Fixture::start(uuid::Uuid::new_v4(), 1, ReplicaRole::Primary, false, rows()).await;
     source.configure(vec![]).await;
     let transaction = source.runtime.owner.create_transaction().unwrap();
@@ -3029,8 +3242,7 @@ async fn phase3_native_old_transaction_abort_is_real_owned_end_not_forced_map_re
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase3_actual_full_resurrects_retained_objects_and_checkpoint_cleans_stale_in_native_order(
-) {
+async fn full_resurrects_retained_objects_and_checkpoint_cleans_stale_in_native_order() {
     let partition = uuid::Uuid::new_v4();
     let source = Fixture::start(partition, 1, ReplicaRole::Primary, false, rows()).await;
     source.configure(vec![]).await;
@@ -3098,7 +3310,7 @@ async fn phase3_actual_full_resurrects_retained_objects_and_checkpoint_cleans_st
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase3_native_explicit_context_sender_none_partial_preserves_lsn_and_disposes_reader() {
+async fn native_explicit_context_sender_none_partial_preserves_lsn_and_disposes_reader() {
     use super::copy_codec::{CopyHeader, CopyMessage, Stage};
     use fube_data::IOperationDataStream as _;
     let source = Fixture::start(uuid::Uuid::new_v4(), 1, ReplicaRole::Primary, false, rows()).await;
@@ -3197,10 +3409,11 @@ async fn phase3_native_explicit_context_sender_none_partial_preserves_lsn_and_di
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase3_actual_empty_full_bootstrap_seeds_real_epoch_and_finishes_checkpoint() {
+async fn empty_full_bootstrap_seeds_real_epoch_and_finishes_checkpoint() {
     let partition = uuid::Uuid::new_v4();
     let source = Fixture::start(partition, 1, ReplicaRole::Primary, true, vec![]).await;
     source.configure(vec![]).await;
+    until(|| source.runtime.owner.manager.stable() == 2).await;
     let target = Fixture::start(partition, 2, ReplicaRole::IdleSecondary, true, vec![]).await;
     source
         .host
@@ -3234,7 +3447,12 @@ async fn phase3_actual_empty_full_bootstrap_seeds_real_epoch_and_finishes_checkp
             );
         }
     }
-    assert_eq!(target.runtime.owner.manager.tail(), 1);
+    let manager = &target.runtime.owner.manager;
+    assert_eq!(manager.tail(), 2);
+    assert!(matches!(
+        manager.activity(2).node.record().kind,
+        super::record::RecordKind::Barrier { .. }
+    ));
     assert!(target.runtime.owner.get_is_readable());
     drop(source.host);
     drop(target.host);

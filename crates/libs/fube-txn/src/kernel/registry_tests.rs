@@ -1,8 +1,6 @@
-//! Actual lower primary registry traces. Providers are lifecycle fixtures, not collections.
+//! Transactional registration, name locks and provider lifecycle during replay.
 use super::*;
-use crate::kernel::{
-    maintenance::LogSettings, provider::PointProvider, runtime::RuntimeConfig, version::Completion,
-};
+use crate::kernel::{provider::PointProvider, runtime::RuntimeConfig, version::Completion};
 use fube_data::extensions::ReplicationEndpointOptions;
 use fube_rap_test_support as rap;
 use fube_runtime::{
@@ -284,7 +282,7 @@ impl IStatefulServiceReplica for Service {
                 },
                 fube_data::Settings::default(),
                 RuntimeConfig {
-                    log_settings: LogSettings {
+                    log_settings: crate::VolatileLogSettings {
                         checkpoint_mb: 1,
                         min_log_mb: 1,
                         truncate_factor: 2,
@@ -295,7 +293,7 @@ impl IStatefulServiceReplica for Service {
                         metadata: vec![],
                     }),
                     providers: vec![],
-                    work_folder: PathBuf::from("target/phase4-registry"),
+                    work_folder: PathBuf::from("target/txn-registry"),
                     memory_bytes: 8 * 1024 * 1024,
                     data_loss: Arc::new(DataLoss),
                 },
@@ -378,7 +376,7 @@ async fn until(condition: impl Fn() -> bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase4_registry_actual_cached_insert_visibility_and_dispose_lock_lifetime() {
+async fn cached_insert_visibility_and_dispose_lock_lifetime() {
     let fixture = Fixture::start().await;
     let owner = &fixture.runtime.owner;
     let transaction = owner.create_transaction().unwrap();
@@ -456,7 +454,7 @@ async fn phase4_registry_actual_cached_insert_visibility_and_dispose_lock_lifeti
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase4_registry_actual_dropped_add_observer_continues_after_transient_abort() {
+async fn dropped_add_observer_continues_after_transient_abort() {
     let fixture = Fixture::start().await;
     let owner = &fixture.runtime.owner;
     let first = owner.create_transaction().unwrap();
@@ -503,7 +501,7 @@ async fn phase4_registry_actual_dropped_add_observer_continues_after_transient_a
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase4_registry_actual_remove_transient_abort_and_committed_delete() {
+async fn remove_transient_abort_and_committed_delete() {
     let fixture = Fixture::start().await;
     let owner = &fixture.runtime.owner;
     let create = owner.create_transaction().unwrap();
@@ -588,7 +586,7 @@ async fn phase4_registry_actual_remove_transient_abort_and_committed_delete() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase4_registry_actual_hierarchy_native_flat_parent_and_enumerator() {
+async fn hierarchy_native_flat_parent_and_enumerator() {
     let fixture = Fixture::start().await;
     let owner = &fixture.runtime.owner;
     let transaction = owner.create_transaction().unwrap();
@@ -659,7 +657,7 @@ async fn phase4_registry_actual_hierarchy_native_flat_parent_and_enumerator() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase4_corrective_remove_parent_first_and_root_failure_has_no_child_effects() {
+async fn remove_parent_first_and_root_failure_has_no_child_effects() {
     let fixture = Fixture::start().await;
     let owner = &fixture.runtime.owner;
     let create = owner.create_transaction().unwrap();
@@ -753,7 +751,7 @@ async fn phase4_corrective_remove_parent_first_and_root_failure_has_no_child_eff
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase4_corrective_add_adopts_absent_name_lock_id_and_disposes_transient_tree() {
+async fn add_adopts_absent_name_lock_id_and_disposes_transient_tree() {
     let fixture = Fixture::start().await;
     let owner = &fixture.runtime.owner;
     let registry = &fixture.runtime.registry;
@@ -852,7 +850,7 @@ async fn phase4_corrective_add_adopts_absent_name_lock_id_and_disposes_transient
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase4_corrective_waiting_remove_refreshes_replacement_metadata_and_provider() {
+async fn waiting_remove_refreshes_replacement_metadata_and_provider() {
     let fixture = Fixture::start().await;
     let owner = &fixture.runtime.owner;
     let registry = &fixture.runtime.registry;
@@ -956,7 +954,7 @@ async fn phase4_corrective_waiting_remove_refreshes_replacement_metadata_and_pro
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase4_corrective_initial_remove_metadata_disappearance_returns_not_found_without_panic() {
+async fn initial_remove_metadata_disappearance_returns_not_found_without_panic() {
     let fixture = Fixture::start().await;
     let owner = &fixture.runtime.owner;
     let create = owner.create_transaction().unwrap();
@@ -1008,7 +1006,7 @@ async fn phase4_corrective_initial_remove_metadata_disappearance_returns_not_fou
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase4_corrective_wide_discovery_bounds_factory_captures_before_transient_or_lsn() {
+async fn wide_discovery_bounds_factory_captures_before_transient_or_lsn() {
     let fixture = Fixture::start().await;
     fixture.providers.state.lock().unwrap().fanout = 10_000;
     let owner = &fixture.runtime.owner;
@@ -1053,8 +1051,127 @@ async fn phase4_corrective_wide_discovery_bounds_factory_captures_before_transie
     fixture.close().await;
 }
 
+async fn replay_registry(
+    fixture: &Fixture,
+    kind: ApplyType,
+    lsn: i64,
+) -> Result<Option<Arc<dyn OperationContext>>> {
+    use crate::{
+        internal::IStateProviderManager,
+        kernel::{named, provider::REGISTRY_ID, transaction::KernelTransaction},
+    };
+    let transaction = KernelTransaction::replay(1000 + lsn)?;
+    transaction.set_commit_sequence_number(lsn)?;
+    let metadata = RegistryOperation {
+        id: 12,
+        name: "fabric:/replay".into(),
+        kind,
+    }
+    .encode()?;
+    let redo = if kind == ApplyType::Insert {
+        Some(
+            InsertRedo {
+                parent: 0,
+                type_name: "fixture".into(),
+                initialization: None,
+            }
+            .encode()?,
+        )
+    } else {
+        None
+    };
+    fixture
+        .runtime
+        .owner
+        .manager
+        .directory
+        .apply(
+            lsn,
+            transaction,
+            ApplyContext::SecondaryRedo,
+            Some(named::encode(REGISTRY_ID, Some(&metadata))?),
+            redo,
+        )
+        .await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase4_registry_actual_post_open_failure_closes_once_and_abort_fallback() {
+async fn secondary_registry_apply_holds_name_until_unlock_but_duplicates_are_noops() {
+    use crate::internal::IStateProviderManager;
+    let fixture = Fixture::replica(uuid::Uuid::new_v4(), 2, ReplicaRole::IdleSecondary).await;
+    let registry = &fixture.runtime.registry;
+    for (kind, lsn) in [(ApplyType::Insert, 2), (ApplyType::Delete, 3)] {
+        let context = replay_registry(&fixture, kind, lsn)
+            .await
+            .unwrap()
+            .expect("secondary name lock");
+        let blocked = registry
+            .acquire(
+                "fabric:/replay",
+                12,
+                2000,
+                LockKind::Read,
+                Some(Duration::ZERO),
+            )
+            .await;
+        assert!(matches!(blocked, Err(error) if Status::Timeout.matches(&error)));
+        fixture
+            .runtime
+            .owner
+            .manager
+            .directory
+            .unlock(context.as_ref())
+            .unwrap();
+        let read = registry
+            .acquire(
+                "fabric:/replay",
+                12,
+                2000,
+                LockKind::Read,
+                Some(Duration::ZERO),
+            )
+            .await
+            .unwrap();
+        read.unlock().unwrap();
+        assert!(replay_registry(&fixture, kind, lsn)
+            .await
+            .unwrap()
+            .is_none());
+    }
+    fixture.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn secondary_insert_recovery_failure_closes_before_return_without_publishing_metadata() {
+    let fixture = Fixture::replica(uuid::Uuid::new_v4(), 2, ReplicaRole::IdleSecondary).await;
+    let providers = fixture.providers.clone();
+    providers.state.lock().unwrap().fail_recover = true;
+    let registry = &fixture.runtime.registry;
+    let error = replay_registry(&fixture, ApplyType::Insert, 2)
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(
+        error,
+        Error::InvalidInput("controlled registry Recover failure")
+    ));
+    let before_close = providers.state.lock().unwrap().events.clone();
+    let rows = registry.rows();
+    assert!(registry.state.lock().unwrap().locks.is_empty());
+    fixture.close().await;
+    assert_eq!(
+        before_close
+            .iter()
+            .map(|(_, event)| event.as_str())
+            .collect::<Vec<_>>(),
+        ["initialize", "open", "recover", "close"]
+    );
+    assert_eq!(providers.state.lock().unwrap().events, before_close);
+    assert!(rows.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_open_failure_closes_once_and_abort_fallback() {
     let fixture = Fixture::start().await;
     fixture.providers.state.lock().unwrap().fail_recover = true;
     fixture.providers.state.lock().unwrap().fail_close = true;
@@ -1104,8 +1221,7 @@ async fn phase4_registry_actual_post_open_failure_closes_once_and_abort_fallback
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase4_registry_actual_cancelled_add_retains_transient_until_dispose_and_invalid_no_mutation(
-) {
+async fn cancelled_add_retains_transient_until_dispose_and_invalid_no_mutation() {
     let fixture = Fixture::start().await;
     let owner = &fixture.runtime.owner;
     let transaction = owner.create_transaction().unwrap();
@@ -1187,8 +1303,7 @@ async fn phase4_registry_actual_cancelled_add_retains_transient_until_dispose_an
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase4_registry_actual_native_retry_timeout_and_existing_get_ignores_cancelled_lock_token()
-{
+async fn native_retry_timeout_and_existing_get_ignores_cancelled_lock_token() {
     let fixture = Fixture::start().await;
     let owner = &fixture.runtime.owner;
     let transaction = owner.create_transaction().unwrap();
@@ -1253,7 +1368,7 @@ async fn phase4_registry_actual_native_retry_timeout_and_existing_get_ignores_ca
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase4_registry_actual_close_waits_owned_prepare_for_remove_callback() {
+async fn close_waits_owned_prepare_for_remove_callback() {
     let fixture = Fixture::start().await;
     let runtime = fixture.runtime.clone();
     let create = runtime.owner.create_transaction().unwrap();
@@ -1322,7 +1437,7 @@ async fn phase4_registry_actual_close_waits_owned_prepare_for_remove_callback() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase4_registry_actual_waiting_writer_precedes_later_readers() {
+async fn waiting_writer_precedes_later_readers() {
     let fixture = Fixture::start().await;
     let owner = &fixture.runtime.owner;
     let create = owner.create_transaction().unwrap();
@@ -1392,7 +1507,7 @@ async fn phase4_registry_actual_waiting_writer_precedes_later_readers() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase4_registry_actual_primary_created_hierarchy_full_copies_then_promoted_id_advances() {
+async fn primary_created_hierarchy_full_copies_then_promoted_id_advances() {
     let partition = uuid::Uuid::new_v4();
     let source = Fixture::replica(partition, 1, ReplicaRole::Primary).await;
     let create = source.runtime.owner.create_transaction().unwrap();
@@ -1413,7 +1528,7 @@ async fn phase4_registry_actual_primary_created_hierarchy_full_copies_then_promo
     create.dispose().unwrap();
     let checkpoint = source
         .runtime
-        .maintenance()
+        .checkpoints
         .start_checkpoint(false)
         .unwrap()
         .unwrap();
@@ -1439,14 +1554,7 @@ async fn phase4_registry_actual_primary_created_hierarchy_full_copies_then_promo
         )
         .await
         .unwrap();
-    let generation = target
-        .runtime
-        .generation
-        .lock()
-        .unwrap()
-        .as_ref()
-        .unwrap()
-        .clone();
+    let generation = target.runtime.secondary.generation().unwrap();
     generation.copy_done.wait().await.as_ref().clone().unwrap();
     let original = source.runtime.registry.rows();
     let copied = target.runtime.registry.rows();

@@ -207,6 +207,7 @@ async fn stateful_snapshot(
                 .ok_or("stateful service-address profile")?;
             let rpc = stateful_http(&format!("{base}/diagnostics")).await?;
             let data = rpc["profile"] == "fube-data-v1";
+            let txn = rpc["profile"] == "fube-txn-v2";
             if (if data {
                 rpc["service_address"] != replica.address
                     || deployed.service_name != service
@@ -214,13 +215,22 @@ async fn stateful_snapshot(
                         rpc["engine_kind"].as_str(),
                         Some("rust" | "native-classic-v1")
                     )
+            } else if txn {
+                rpc["service_address"] != replica.address
+                    || rpc["service"] != service
+                    || deployed.service_name != service
             } else {
                 rpc["service"] != service
             }) || rpc["partition"] != id.to_string()
                 || rpc["replica"].as_i64() != Some(replica.replica_id)
                 || rpc["node"] != replica.node_name
                 || rpc["pid"].as_i64() != Some(deployed.host_process_id)
-                || deployed.service_type_name != "RustStatefulRuntimeType"
+                || deployed.service_type_name
+                    != if txn {
+                        "RustTxnType"
+                    } else {
+                        "RustStatefulRuntimeType"
+                    }
             {
                 return Err("independent replica/deployment/HTTP identity mismatch".into());
             }
@@ -240,6 +250,9 @@ async fn stateful_snapshot(
                 item["control"] = serde_json::json!({"protocol":"FabricTCP-classic-V1",
                     "published_replication_address":rpc["replication_address"],
                     "observed_primary":rpc["observed_primary"],"fixture_contacted":false});
+            } else if txn {
+                item["control"] = serde_json::json!({"protocol":"TransactionalReplicator-V2",
+                    "fixture_contacted":false});
             } else {
                 let control = rpc["replication_address"]
                     .as_str()

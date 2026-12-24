@@ -5,7 +5,6 @@
 
 use crate::{
     kernel::{
-        maintenance::LogSettings,
         registry::RegistrySettings,
         runtime::{RuntimeConfig, VolatileRuntime},
     },
@@ -36,12 +35,11 @@ pub struct VolatileLogSettings {
 }
 impl Default for VolatileLogSettings {
     fn default() -> Self {
-        let settings = LogSettings::default();
         Self {
-            checkpoint_mb: settings.checkpoint_mb,
-            min_log_mb: settings.min_log_mb,
-            truncate_factor: settings.truncate_factor,
-            throttle_factor: settings.throttle_factor,
+            checkpoint_mb: 50,
+            min_log_mb: 50,
+            truncate_factor: 2,
+            throttle_factor: 4,
         }
     }
 }
@@ -71,7 +69,7 @@ impl Default for VolatileRuntimeSettings {
     }
 }
 
-/// Constructible supported A1 service owner and its public composite.
+/// Volatile transactional service owner and its public composite.
 ///
 /// Construct during the stateful replica's `open` callback with the runtime-
 /// issued native binding. Retain this owner in that service replica through
@@ -118,13 +116,6 @@ impl VolatileTransactionalReplicator {
         data_loss: Arc<dyn IDataLossHandler>,
         config: VolatileRuntimeSettings,
     ) -> Result<Self> {
-        let log_settings = LogSettings {
-            checkpoint_mb: config.log.checkpoint_mb,
-            min_log_mb: config.log.min_log_mb,
-            truncate_factor: config.log.truncate_factor,
-            throttle_factor: config.log.throttle_factor,
-        };
-        log_settings.validate()?;
         if !(512 * 1024..=16 * 1024 * 1024).contains(&config.memory_bytes)
             || config.work_folder.as_os_str().is_empty()
         {
@@ -139,7 +130,7 @@ impl VolatileTransactionalReplicator {
                 endpoint,
                 settings,
                 RuntimeConfig {
-                    log_settings,
+                    log_settings: config.log,
                     registry: Some(RegistrySettings {
                         factory,
                         metadata: vec![],

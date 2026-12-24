@@ -817,7 +817,7 @@ def native_process_id(value) -> int:
     return number
 
 
-def process_expected(allocation, bundle: Bundle, service: str, replica: dict, mixed: bool) -> dict:
+def deployed_code_package(allocation, service: str, replica: dict) -> dict:
     node, rpc = replica["node"], replica["rpc"]
     sid = service.rsplit("/", 1)[0].removeprefix("fabric:/").replace("/", "~")
     query = runtime.native_read(allocation,
@@ -829,7 +829,12 @@ def process_expected(allocation, bundle: Bundle, service: str, replica: dict, mi
                and native_process_id(item["MainEntryPoint"]["ProcessId"]) == rpc["pid"]]
     require(len(matches) == 1 and replica["deployed"]["host_process_id"] == rpc["pid"],
             "independent native code package/PID identity mismatch")
-    package_info = matches[0]
+    return matches[0]
+
+
+def process_expected(allocation, bundle: Bundle, service: str, replica: dict, mixed: bool) -> dict:
+    node, rpc = replica["node"], replica["rpc"]
+    package_info = deployed_code_package(allocation, service, replica)
     kind = NODE_ENGINES[node] if mixed else "rust"
     engine = bundle.binary(kind)
     launcher_name = "launch-mixed.py" if mixed else engine.name

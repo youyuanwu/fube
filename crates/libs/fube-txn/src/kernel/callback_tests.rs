@@ -1,16 +1,15 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-//! Expected K01–K03/C01–C04 branches are from SF 51a7703, not native execution.
+//! Checkpoint and copy callback ordering derived from SF 51a7703.
 //! Local registry fixtures use source-format bytes and opaque lookup; they do
 //! not implement or qualify the complete registry metadata codec.
 
 use super::{
     checkpoint::{
-        CheckpointCoordinator, CheckpointIo, CheckpointPhase, FlushReason, PhysicalRecord,
+        CheckpointCoordinator, CheckpointIo, CheckpointState, FlushReason, PhysicalRecord,
         VoidFuture,
     },
-    copy::{drain_state, CopyOperation, CopyStageStream},
     named,
     processor::{ControlledLower, KernelManager, ProcessingRole},
     provider::{
@@ -26,6 +25,7 @@ use crate::{
     internal::IStateProviderManager, ApiFuture, Cancellation, IOperationDataStream,
     IStateProvider2, ITransaction, OperationData, Result, TransactionBase,
 };
+use fube_data::{IOperation, IOperationStream, OperationMetadata, OperationType};
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::{Arc, Mutex},
@@ -391,7 +391,7 @@ async fn checkpoint(fixture: &Fixture) {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn k01_checkpoint_fence_stability_all_provider_awaits_and_physical_partial_order() {
+async fn checkpoint_fence_stability_all_provider_awaits_and_physical_partial_order() {
     let f = fixture(&["fabric:/a", "fabric:/z", "fabric:/deleted"]);
     f.directory.set_mode(9, ProviderMode::DelayDelete, None);
     for (index, point) in f.points.iter().take(2).enumerate() {
@@ -428,7 +428,7 @@ async fn k01_checkpoint_fence_stability_all_provider_awaits_and_physical_partial
     let coordinator =
         CheckpointCoordinator::new(f.directory.clone(), io.clone(), f.directory.faults.clone());
     let activity = coordinator.start(10, false).unwrap();
-    assert_eq!(activity.phase(), CheckpointPhase::Ready);
+    assert_eq!(activity.state(), CheckpointState::Ready);
     assert_eq!(
         events(&f.journal),
         vec![
@@ -458,7 +458,7 @@ async fn k01_checkpoint_fence_stability_all_provider_awaits_and_physical_partial
     assert!(completed(&f.points[1], CallbackKind::Perform));
     assert!(!events(&f.journal).contains(&"Local:Perform".into()));
     perform0.complete(Ok(()));
-    observe(activity.phase1.wait())
+    observe(activity.perform_done.wait())
         .await
         .as_ref()
         .clone()
@@ -509,7 +509,7 @@ async fn k01_checkpoint_fence_stability_all_provider_awaits_and_physical_partial
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn k02_begin_flush_local_prepare_and_sequential_provider_prepare_fail_stop() {
+async fn begin_flush_local_prepare_and_sequential_provider_prepare_fail_stop() {
     for failure in ["flush", "local", "provider"] {
         let f = fixture(&["fabric:/a", "fabric:/b"]);
         let io = Io::new(&f.journal, Arc::new(|| 12));
@@ -535,7 +535,7 @@ async fn k02_begin_flush_local_prepare_and_sequential_provider_prepare_fail_stop
             CheckpointCoordinator::new(f.directory.clone(), io, f.directory.faults.clone());
         let activity = coordinator.start(10, false).unwrap();
         assert!(observe(activity.finished.wait()).await.is_err());
-        assert_eq!(activity.phase(), CheckpointPhase::Faulted);
+        assert_eq!(activity.state(), CheckpointState::Faulted);
         assert!(!entered(&f.points[1], CallbackKind::Prepare));
         assert!(!entered(&f.points[0], CallbackKind::Perform));
         assert!(!events(&f.journal).contains(&"Append:EndCheckpoint".into()));
@@ -548,7 +548,7 @@ async fn k02_begin_flush_local_prepare_and_sequential_provider_prepare_fail_stop
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn k02_post_fence_service_latch_suppresses_callbacks_and_failed_flush_takes_precedence() {
+async fn post_fence_service_latch_suppresses_callbacks_and_failed_flush_takes_precedence() {
     for failed_flush in [false, true] {
         let f = fixture(&["fabric:/a", "fabric:/b"]);
         let fence = Completion::new();
@@ -562,13 +562,13 @@ async fn k02_post_fence_service_latch_suppresses_callbacks_and_failed_flush_take
         let coordinator =
             CheckpointCoordinator::new(f.directory.clone(), io, f.directory.faults.clone());
         let activity = coordinator.start(10, false).unwrap();
-        assert_eq!(activity.phase(), CheckpointPhase::Invalid);
+        assert_eq!(activity.state(), CheckpointState::Invalid);
         assert_eq!(events(&f.journal), vec!["Fence"]);
         assert!(f.directory.faults.service_error().is_none());
         f.directory
             .faults
             .process_service_error(ProcessingRole::Secondary, service_error.clone());
-        assert!(!activity.phase1.is_completed() && !activity.finished.is_completed());
+        assert!(!activity.perform_done.is_completed() && !activity.finished.is_completed());
         fence.complete(Ok(()));
         let expected = if failed_flush {
             flush_error
@@ -576,7 +576,7 @@ async fn k02_post_fence_service_latch_suppresses_callbacks_and_failed_flush_take
             service_error.clone()
         };
         for result in [
-            observe(activity.phase1.wait()).await,
+            observe(activity.perform_done.wait()).await,
             observe(activity.finished.wait()).await,
         ] {
             assert_eq!(
@@ -584,7 +584,7 @@ async fn k02_post_fence_service_latch_suppresses_callbacks_and_failed_flush_take
                 expected.native_code()
             );
         }
-        assert_eq!(activity.phase(), CheckpointPhase::Faulted);
+        assert_eq!(activity.state(), CheckpointState::Faulted);
         assert_eq!(events(&f.journal), vec!["Fence", "Begin:FlushStatus"]);
         assert!(f.local.snapshots.lock().unwrap().is_empty());
         assert!(f.directory.checkpoint_metadata().is_empty());
@@ -615,7 +615,7 @@ async fn k02_post_fence_service_latch_suppresses_callbacks_and_failed_flush_take
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn checkpoint_dropped_finish_observer_retains_phase1_and_physical_completion() {
+async fn checkpoint_dropped_finish_observer_retains_perform_and_physical_completion() {
     let f = fixture(&["fabric:/point"]);
     let perform = Completion::new();
     f.points[0].inject_callback(
@@ -639,7 +639,7 @@ async fn checkpoint_dropped_finish_observer_retains_phase1_and_physical_completi
         .as_ref()
         .clone()
         .unwrap();
-    assert_eq!(activity.phase(), CheckpointPhase::Completed);
+    assert_eq!(activity.state(), CheckpointState::Completed);
     assert!(completed(&f.points[0], CallbackKind::Perform));
     assert!(completed(&f.points[0], CallbackKind::Complete));
     assert_eq!(
@@ -720,7 +720,7 @@ async fn aggregate_dropped_callback_observers_retain_peer_drain_and_local_callba
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn k02_perform_and_complete_errors_wait_peers_and_keep_first_array_error() {
+async fn perform_and_complete_errors_wait_peers_and_keep_first_array_error() {
     for kind in [CallbackKind::Perform, CallbackKind::Complete] {
         let f = fixture(&["fabric:/a", "fabric:/b"]);
         let peer = Completion::new();
@@ -760,18 +760,18 @@ async fn k02_perform_and_complete_errors_wait_peers_and_keep_first_array_error()
         assert!(!events(&f.journal).contains(&"Local:Complete".into()));
         assert!(!events(&f.journal).contains(&"Append:CompleteCheckpoint".into()));
         if kind == CallbackKind::Perform {
-            assert_eq!(activity.phase(), CheckpointPhase::Faulted);
+            assert_eq!(activity.state(), CheckpointState::Faulted);
             assert!(!events(&f.journal).contains(&"Local:Perform".into()));
             assert!(!entered(&f.points[1], CallbackKind::Complete));
         } else {
-            assert_eq!(activity.phase(), CheckpointPhase::Completed);
+            assert_eq!(activity.state(), CheckpointState::Completed);
             assert!(events(&f.journal).contains(&"Append:EndCheckpoint".into()));
         }
     }
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn k02_local_perform_complete_cleanup_failure_preserves_prior_effects() {
+async fn local_perform_complete_cleanup_failure_preserves_prior_effects() {
     for kind in ["Local:Perform", "Local:Complete", "Local:Cleanup"] {
         let f = fixture(&["fabric:/a"]);
         f.local
@@ -802,7 +802,7 @@ async fn k02_local_perform_complete_cleanup_failure_preserves_prior_effects() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn k03_first_copy_phase1_delayed_finish_uses_actual_tail_and_rename_order() {
+async fn first_copy_delayed_finish_uses_actual_tail_and_rename_order() {
     let f = fixture(&["fabric:/point"]);
     let manager = KernelManager::established(
         f.directory.clone(),
@@ -861,7 +861,7 @@ async fn k03_first_copy_phase1_delayed_finish_uses_actual_tail_and_rename_order(
         .await
         .is_err());
     let finish = coordinator.finish_first_copy(activity.clone(), manager.tail());
-    assert!(!activity.phase1.is_completed());
+    assert!(!activity.perform_done.is_completed());
     assert!(events(&f.journal).contains(&"Flush:CopyDrain".into()));
     assert!(!events(&f.journal).contains(&"Append:EndCheckpoint".into()));
     perform_gate.complete(Ok(()));
@@ -889,7 +889,7 @@ async fn k03_first_copy_phase1_delayed_finish_uses_actual_tail_and_rename_order(
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn k03_interruption_waits_phase1_faults_without_end_complete_or_rename() {
+async fn interruption_waits_for_perform_and_faults_without_end_complete_or_rename() {
     let f = fixture(&["fabric:/point"]);
     let gate = Completion::new();
     f.points[0].inject_callback(
@@ -908,7 +908,7 @@ async fn k03_interruption_waits_phase1_faults_without_end_complete_or_rename() {
     assert!(!activity.finished.is_completed());
     gate.complete(Ok(()));
     assert!(Status::InvalidOperation.matches(&observe(cancel).await.unwrap_err()));
-    assert!(activity.phase1.is_completed() && completed(&f.points[0], CallbackKind::Perform));
+    assert!(activity.perform_done.is_completed() && completed(&f.points[0], CallbackKind::Perform));
     assert!(!entered(&f.points[0], CallbackKind::Complete));
     assert!(!events(&f.journal)
         .iter()
@@ -917,10 +917,10 @@ async fn k03_interruption_waits_phase1_faults_without_end_complete_or_rename() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn k03_phase1_failure_and_rename_error_never_complete_provider() {
-    for phase1_failure in [true, false] {
+async fn failure_and_rename_error_never_complete_provider() {
+    for perform_failure in [true, false] {
         let f = fixture(&["fabric:/point"]);
-        if phase1_failure {
+        if perform_failure {
             f.points[0].inject_callback(
                 CallbackKind::Perform,
                 CallbackPlan {
@@ -935,7 +935,7 @@ async fn k03_phase1_failure_and_rename_error_never_complete_provider() {
         let coordinator =
             CheckpointCoordinator::new(f.directory.clone(), io, f.directory.faults.clone());
         let activity = coordinator.start(8, true).unwrap();
-        observe(activity.phase1.wait()).await;
+        observe(activity.perform_done.wait()).await;
         assert!(!entered(&f.points[0], CallbackKind::Complete));
         assert!(!events(&f.journal).contains(&"Append:EndCheckpoint".into()));
         assert!(observe(coordinator.finish_first_copy(activity.clone(), 12))
@@ -945,7 +945,7 @@ async fn k03_phase1_failure_and_rename_error_never_complete_provider() {
         assert!(!events(&f.journal).contains(&"Append:CompleteCheckpoint".into()));
         assert_eq!(
             events(&f.journal).contains(&"Rename".into()),
-            !phase1_failure
+            !perform_failure
         );
     }
 }
@@ -955,21 +955,29 @@ struct Operation {
     id: usize,
     journal: Journal,
 }
-impl CopyOperation for Operation {
-    fn data(&self) -> &OperationData {
-        &self.data
+impl IOperation for Operation {
+    fn get_metadata(&self) -> Result<OperationMetadata> {
+        Ok(OperationMetadata {
+            operation_type: OperationType::Normal,
+            sequence_number: self.id as i64,
+            atomic_group_id: -1,
+        })
     }
-    fn acknowledge(&self) {
+    fn get_data(&self) -> Result<OperationData> {
+        Ok(self.data.clone())
+    }
+    fn acknowledge(&self) -> Result<()> {
         event(&self.journal, format!("ACK:{}", self.id));
+        Ok(())
     }
 }
 struct StageStream {
     operations: Mutex<VecDeque<StageResult>>,
     on_transition: Option<Arc<dyn Fn() + Send + Sync>>,
 }
-type StageResult = Result<Option<Arc<dyn CopyOperation>>>;
-impl CopyStageStream for StageStream {
-    fn get_operation(&self) -> ApiFuture<'_, Option<Arc<dyn CopyOperation>>> {
+type StageResult = Result<Option<Arc<dyn IOperation>>>;
+impl IOperationStream for StageStream {
+    fn get_operation(&self, _: Cancellation) -> ApiFuture<'_, Option<Arc<dyn IOperation>>> {
         Box::pin(async {
             let result = self
                 .operations
@@ -979,7 +987,7 @@ impl CopyStageStream for StageStream {
                 .unwrap_or(Ok(None));
             if let Ok(Some(operation)) = &result {
                 if operation
-                    .data()
+                    .get_data()?
                     .segments()
                     .last()
                     .is_some_and(|stage| stage.as_ref() == 4u32.to_le_bytes())
@@ -993,12 +1001,19 @@ impl CopyStageStream for StageStream {
         })
     }
 }
-fn operation(
-    journal: &Journal,
-    id: usize,
-    data: OperationData,
-    stage: u32,
-) -> Arc<dyn CopyOperation> {
+fn drain_state(
+    manager: Arc<dyn IStateProviderManager>,
+    stream: Arc<StageStream>,
+) -> ApiFuture<'static, Option<Arc<dyn IOperation>>> {
+    own(Box::pin(async move {
+        let transition = super::copy::drain_state(manager.as_ref(), stream.as_ref(), |operation| {
+            operation.acknowledge()
+        })
+        .await?;
+        Ok(transition.map(|(operation, _)| operation))
+    }))
+}
+fn operation(journal: &Journal, id: usize, data: OperationData, stage: u32) -> Arc<dyn IOperation> {
     let mut segments = data.to_segments();
     segments.push(stage.to_le_bytes().to_vec());
     Arc::new(Operation {
@@ -1007,7 +1022,7 @@ fn operation(
         journal: journal.clone(),
     })
 }
-fn stages(operations: &[Arc<dyn CopyOperation>]) -> StageStream {
+fn stages(operations: &[Arc<dyn IOperation>]) -> StageStream {
     StageStream {
         operations: Mutex::new(
             operations
@@ -1019,7 +1034,7 @@ fn stages(operations: &[Arc<dyn CopyOperation>]) -> StageStream {
         on_transition: None,
     }
 }
-fn registry_operations(f: &Fixture, providers: &[i64]) -> Vec<Arc<dyn CopyOperation>> {
+fn registry_operations(f: &Fixture, providers: &[i64]) -> Vec<Arc<dyn IOperation>> {
     let packet = f.local.packet(
         providers
             .iter()
@@ -1061,7 +1076,7 @@ async fn copy_stage_prefix_keeps_length_errors_unsupported_status_and_exact_tran
     invalid.push((vec![3i32.to_be_bytes().to_vec()], None));
     for (segments, length_error) in invalid {
         let f = fixture(&["fabric:/point"]);
-        let operation: Arc<dyn CopyOperation> = Arc::new(Operation {
+        let operation: Arc<dyn IOperation> = Arc::new(Operation {
             data: OperationData::new(segments).unwrap(),
             id: 0,
             journal: f.journal.clone(),
@@ -1083,14 +1098,14 @@ async fn copy_stage_prefix_keeps_length_errors_unsupported_status_and_exact_tran
 
     let f = fixture(&["fabric:/point"]);
     let mut operations = registry_operations(&f, &[7]);
-    let mut state_segments = operations[0].data().to_segments();
+    let mut state_segments = operations[0].get_data().unwrap().to_segments();
     state_segments.last_mut().unwrap().extend([8, 9]);
     operations[0] = Arc::new(Operation {
         data: OperationData::new(state_segments).unwrap(),
         id: 0,
         journal: f.journal.clone(),
     });
-    let transition: Arc<dyn CopyOperation> = Arc::new(Operation {
+    let transition: Arc<dyn IOperation> = Arc::new(Operation {
         data: OperationData::new(vec![vec![4, 0, 0, 0, 8, 9]]).unwrap(),
         id: 2,
         journal: f.journal.clone(),
@@ -1111,7 +1126,7 @@ async fn copy_stage_prefix_keeps_length_errors_unsupported_status_and_exact_tran
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn c01_registry_first_descending_names_null_and_header_only_then_explicit_dispose() {
+async fn registry_first_descending_names_null_and_header_only_then_explicit_dispose() {
     let f = fixture(&["fabric:/a", "fabric:/z", "fabric:/m"]);
     f.points[0].set_copy_stream(None);
     f.points[1].set_copy_stream(Some(vec![empty()]));
@@ -1149,7 +1164,7 @@ async fn c01_registry_first_descending_names_null_and_header_only_then_explicit_
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn c01_constituent_error_keeps_cursor_token_and_dispose_order_includes_unvisited() {
+async fn constituent_error_keeps_cursor_token_and_dispose_order_includes_unvisited() {
     let journal = Arc::new(Mutex::new(Vec::new()));
     let registry = TestStream::new("registry", &journal, Vec::new());
     let z = TestStream::new("z", &journal, vec![empty()]);
@@ -1179,7 +1194,7 @@ async fn c01_constituent_error_keeps_cursor_token_and_dispose_order_includes_unv
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn c01_dropped_named_eos_observer_retains_self_and_advances_to_different_child() {
+async fn dropped_named_eos_observer_retains_self_and_advances_to_different_child() {
     let journal = Arc::new(Mutex::new(Vec::new()));
     let gate = Completion::new();
     let registry = Arc::new(GatedEosStream {
@@ -1235,7 +1250,7 @@ async fn c01_dropped_named_eos_observer_retains_self_and_advances_to_different_c
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn c02_dropped_drain_set_observer_retains_ack_transition_poll_and_end() {
+async fn dropped_drain_set_observer_retains_ack_transition_poll_and_end() {
     let f = fixture(&["fabric:/point"]);
     let set_gate = Completion::new();
     let end_gate = Completion::new();
@@ -1307,7 +1322,7 @@ async fn c02_dropped_drain_set_observer_retains_ack_transition_poll_and_end() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn c02_c04_registry_begins_null_stream_provider_global_numbers_and_same_transition() {
+async fn registry_begins_null_stream_provider_global_numbers_and_same_transition() {
     let f = fixture(&["fabric:/null", "fabric:/data", "fabric:/late"]);
     f.points[0].set_copy_stream(None);
     let mut operations = registry_operations(&f, &[7, 8]);
@@ -1370,7 +1385,16 @@ async fn c02_c04_registry_begins_null_stream_provider_global_numbers_and_same_tr
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn c03_zero_first_is_success_interrupted_eos_and_poll_failure_never_end() {
+async fn full_copy_cannot_finish_state_with_progress_instead_of_registry_version() {
+    let f = fixture(&["fabric:/point"]);
+    let progress = operation(&f.journal, 0, empty(), 4);
+    let result = drain_state(f.directory.clone(), Arc::new(stages(&[progress]))).await;
+    assert!(matches!(result, Err(error) if Status::InvalidOperation.matches(&error)));
+    assert_eq!(events(&f.journal), ["Local:Begin"]);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn zero_first_is_success_interrupted_eos_and_poll_failure_never_end() {
     let f = fixture(&["fabric:/point"]);
     assert!(drain_state(f.directory.clone(), Arc::new(stages(&[])))
         .await
@@ -1407,7 +1431,7 @@ async fn c03_zero_first_is_success_interrupted_eos_and_poll_failure_never_end() 
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn c03_set_failure_no_failing_ack_no_end_retains_prior_progress() {
+async fn set_failure_no_failing_ack_no_end_retains_prior_progress() {
     for local_failure in [false, true] {
         let f = fixture(&["fabric:/point"]);
         let mut operations = registry_operations(&f, &[7]);
@@ -1451,7 +1475,7 @@ async fn c03_set_failure_no_failing_ack_no_end_retains_prior_progress() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn c03_end_failure_keeps_progress_and_local_precedes_all_begun_peers() {
+async fn end_failure_keeps_progress_and_local_precedes_all_begun_peers() {
     for local_failure in [false, true] {
         let f = fixture(&["fabric:/a", "fabric:/b"]);
         let mut operations = registry_operations(&f, &[7, 8]);
@@ -1608,7 +1632,7 @@ async fn checkpoint_captures_registry_before_mutation_and_point_snapshot_not_lat
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn k01_void_physical_flush_does_not_invent_checked_record_status_branch() {
+async fn void_physical_flush_does_not_invent_checked_record_status_branch() {
     let f = fixture(&["fabric:/point"]);
     let io = Io::new(&f.journal, Arc::new(|| 10));
     io.stable.complete(Ok(()));
@@ -1634,7 +1658,7 @@ async fn k01_void_physical_flush_does_not_invent_checked_record_status_branch() 
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn c01_factory_failure_explicitly_disposes_already_created_registry_stream() {
+async fn factory_failure_explicitly_disposes_already_created_registry_stream() {
     let f = fixture(&["fabric:/point"]);
     checkpoint(&f).await;
     f.points[0].inject_callback(
@@ -1687,7 +1711,7 @@ async fn checkpoint_dispatch_fence_blocks_prepare_and_faults_even_in_recovery_wi
         CheckpointCoordinator::new(f.directory.clone(), io, f.directory.faults.clone());
     let activity = coordinator.start(10, false).unwrap();
     assert_eq!(events(&f.journal), vec!["Fence"]);
-    assert_eq!(activity.phase(), CheckpointPhase::Invalid);
+    assert_eq!(activity.state(), CheckpointState::Invalid);
     fence.complete(Ok(()));
     assert!(observe(activity.finished.wait()).await.is_err());
     assert_eq!(f.directory.faults.reported().len(), 1);

@@ -1,15 +1,14 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-//! Native aggregate contracts, deliberately not part of the public SDK.
-//! These are aggregate contracts, not a full runtime state/log manager facade.
-//! Private A0 kernels execute supported methods using explicit narrow seams.
+//! Native aggregate contracts used by the private transaction kernel.
+//! Only the supported volatile subset has concrete implementations.
 //! Owned inputs allow implementations to retain accepted work; lazy futures,
 //! cancellation and observer drop do not implement native owned completion.
 
 #![allow(
     dead_code,
-    reason = "full aggregate runtime/lifecycle integration remains outside A0"
+    reason = "native aggregate contracts include methods outside the volatile profile"
 )]
 #![deny(missing_docs)]
 

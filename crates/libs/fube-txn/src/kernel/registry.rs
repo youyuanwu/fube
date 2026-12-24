@@ -1,8 +1,8 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-//! Native primary map and volatile registry checkpoint/copy/factory lifecycle.
-//! StateManager.cpp:217–960,4074–4530,4797–5034,5264–5425 and
+//! Native metadata, transactional name locks and volatile registry checkpoint/copy.
+//! StateManager.cpp:217–960,2092–2420,4074–4530,5264–5425 and
 //! MetadataManager.cpp:547–819,987–1100; no custom registry protocol.
 use super::{
     provider::{
@@ -32,6 +32,7 @@ struct State {
     version: bool,
     seen: BTreeSet<i64>,
     staged: BTreeMap<i64, (Metadata, Arc<dyn IStateProvider2>)>,
+    #[cfg(test)]
     events: Vec<&'static str>,
     pending: BTreeMap<i64, Pending>,
     locks: BTreeMap<String, Arc<NameLock>>,
@@ -103,7 +104,6 @@ impl IStateProviderEnumerator for Enumerator {
 pub(crate) struct Registry {
     weak: Weak<Self>,
     runtime: Mutex<Weak<VolatileRuntime>>,
-    factory: Option<Arc<dyn IStateProvider2Factory>>,
     state: Mutex<State>,
     #[cfg(test)]
     remove_discovery_pause: Mutex<
@@ -139,106 +139,25 @@ impl IOperationDataStream for Frames {
     }
 }
 impl Registry {
-    pub(crate) fn initialize_initial(
-        &self,
-        providers: &[(i64, Arc<dyn IStateProvider2>)],
-    ) -> Result<Vec<(i64, Arc<dyn IStateProvider2>)>> {
-        let runtime = self.runtime()?;
-        let owner: Arc<dyn ITransactionalReplicator> = runtime.owner.clone();
-        let mut objects = providers.iter().cloned().collect::<BTreeMap<_, _>>();
-        let rows = self.rows();
-        for row in &rows {
-            if let std::collections::btree_map::Entry::Vacant(entry) = objects.entry(row.id) {
-                let factory = self
-                    .factory
-                    .as_ref()
-                    .ok_or_else(|| Status::NotImplemented.error())?;
-                let identity = runtime.identity();
-                entry.insert(factory.create(&FactoryArguments {
-                    name: row.name.clone(),
-                    state_provider_id: row.id,
-                    type_name: row.type_name.clone(),
-                    partition_id: identity.0,
-                    replica_id: identity.1,
-                    initialization_parameters: row.initialization.clone(),
-                })?);
-            }
-        }
-        fn depth(row: &Metadata, rows: &[Metadata]) -> Result<usize> {
-            let mut parent = row.parent;
-            let mut seen = vec![row.id];
-            while parent != 0 {
-                if seen.contains(&parent) {
-                    return Err(Status::InvalidParameter.error());
-                }
-                seen.push(parent);
-                parent = rows
-                    .iter()
-                    .find(|r| r.id == parent)
-                    .ok_or_else(|| Status::InvalidParameter.error())?
-                    .parent;
-            }
-            Ok(seen.len())
-        }
-        let mut ordered = rows
-            .iter()
-            .map(|r| Ok((depth(r, &rows)?, r)))
-            .collect::<Result<Vec<_>>>()?;
-        ordered.sort_by_key(|(d, _)| std::cmp::Reverse(*d));
-        for (_, row) in &ordered {
-            let children = rows
-                .iter()
-                .filter(|r| r.parent == row.id)
-                .map(|r| objects[&r.id].clone())
-                .collect::<Vec<_>>();
-            let declared = objects[&row.id].get_children(&row.name)?;
-            if declared.iter().any(|d| {
-                !rows
-                    .iter()
-                    .any(|r| r.parent == row.id && r.name == d.name && r.type_name == d.type_name)
-            }) {
-                return Err(Status::NotImplemented.error());
-            }
-            objects[&row.id].initialize(
-                Arc::downgrade(&owner),
-                &runtime.work_folder().join(row.id.to_string()),
-                if children.is_empty() {
-                    None
-                } else {
-                    Some(&children)
-                },
-            )?;
-        }
-        ordered.sort_by_key(|(d, _)| *d);
-        Ok(ordered
-            .into_iter()
-            .map(|(_, r)| (r.id, objects[&r.id].clone()))
-            .collect())
-    }
     pub(crate) fn new(
-        settings: Option<RegistrySettings>,
+        metadata: Option<Vec<Metadata>>,
         providers: &[(i64, Arc<dyn IStateProvider2>)],
     ) -> Result<Arc<Self>> {
-        let (factory, metadata) = if let Some(settings) = settings {
-            (Some(settings.factory), settings.metadata)
-        } else {
-            (
-                None,
-                providers
-                    .iter()
-                    .map(|(id, p)| Metadata {
-                        id: *id,
-                        parent: 0,
-                        name: p.get_name().into(),
-                        type_name: "fube.supplied".into(),
-                        create_lsn: 0,
-                        delete_lsn: -1,
-                        initialization: None,
-                        mode: ProviderMode::Active,
-                    })
-                    .collect(),
-            )
-        };
+        let metadata = metadata.unwrap_or_else(|| {
+            providers
+                .iter()
+                .map(|(id, p)| Metadata {
+                    id: *id,
+                    parent: 0,
+                    name: p.get_name().into(),
+                    type_name: "fube.supplied".into(),
+                    create_lsn: 0,
+                    delete_lsn: -1,
+                    initialization: None,
+                    mode: ProviderMode::Active,
+                })
+                .collect()
+        });
         let mut rows = BTreeMap::new();
         for row in metadata {
             row.validate()?;
@@ -274,7 +193,6 @@ impl Registry {
         Ok(Arc::new_cyclic(|weak| Self {
             weak: weak.clone(),
             runtime: Mutex::new(Weak::new()),
-            factory,
             #[cfg(test)]
             remove_discovery_pause: Mutex::new(None),
             #[cfg(test)]
@@ -287,6 +205,7 @@ impl Registry {
                 version: false,
                 seen: BTreeSet::new(),
                 staged: BTreeMap::new(),
+                #[cfg(test)]
                 events: Vec::new(),
                 pending: BTreeMap::new(),
                 locks: BTreeMap::new(),
@@ -669,21 +588,6 @@ impl Registry {
             }
         }
     }
-    fn create_provider(&self, row: &Metadata) -> Result<Arc<dyn IStateProvider2>> {
-        let runtime = self.runtime()?;
-        let identity = runtime.identity();
-        self.factory
-            .as_ref()
-            .ok_or_else(|| Status::NotImplemented.error())?
-            .create(&FactoryArguments {
-                name: row.name.clone(),
-                type_name: row.type_name.clone(),
-                state_provider_id: row.id,
-                partition_id: identity.0,
-                replica_id: identity.1,
-                initialization_parameters: row.initialization.clone(),
-            })
-    }
     fn new_row(
         id: i64,
         name: String,
@@ -707,6 +611,7 @@ impl Registry {
         root: Arc<dyn IStateProvider2>,
         parent: i64,
     ) -> Result<Vec<(Metadata, Arc<dyn IStateProvider2>)>> {
+        let runtime = self.runtime()?;
         let mut queue = std::collections::VecDeque::from([root]);
         let mut children = BTreeMap::new();
         let mut visited = BTreeSet::new();
@@ -730,7 +635,7 @@ impl Registry {
                     parent,
                 );
                 row.validate()?;
-                let child = self.create_provider(&row)?;
+                let child = runtime.state_manager.create_provider(&row)?;
                 captured += 1;
                 queue.push_back(child.clone());
                 // Native GetChildren constructs with initialization, but AddSingle
@@ -891,12 +796,9 @@ impl Registry {
         own(Box::pin(async move {
             let runtime = registry.write_entry(transaction.as_ref(), &name)?;
             let _activity = runtime.owner.manager.cleanup_entry()?;
-            if registry.factory.is_none() {
-                return Err(Status::NotImplemented.error());
-            }
             let mut row = Self::new_row(registry.next_id()?, name, type_name, initialization, 0);
             row.validate()?;
-            let provider = registry.create_provider(&row)?;
+            let provider = runtime.state_manager.create_provider(&row)?;
             let mut children = registry.children(provider.clone(), row.id)?;
             let lock = registry
                 .acquire(
@@ -986,7 +888,7 @@ impl Registry {
             }
             let row = Self::new_row(lock.lock.id, name, type_name, initialization, 0);
             row.validate()?;
-            let provider = registry.create_provider(&row)?;
+            let provider = runtime.state_manager.create_provider(&row)?;
             let children = registry.children(provider.clone(), row.id)?;
             registry
                 .add_tree(
@@ -1072,17 +974,25 @@ impl Registry {
             Ok(())
         }))
     }
-    fn event(&self, event: &'static str) {
-        let mut s = self.state.lock().unwrap();
-        if s.events.len() == 1024 {
-            s.events.remove(0);
-        }
-        s.events.push(event);
-    }
+    #[cfg(test)]
     pub(crate) fn events(&self) -> Vec<&'static str> {
         self.state.lock().unwrap().events.clone()
     }
-    fn tree(&self, root: i64) -> Result<Vec<(Metadata, Arc<dyn IStateProvider2>)>> {
+    pub(super) fn staged_children(&self, parent: i64) -> Vec<Arc<dyn IStateProvider2>> {
+        self.state
+            .lock()
+            .unwrap()
+            .staged
+            .values()
+            .filter(|(row, _)| row.parent == parent)
+            .map(|(_, provider)| provider.clone())
+            .collect()
+    }
+    pub(super) fn stage(
+        &self,
+        row: Metadata,
+        provider: Arc<dyn IStateProvider2>,
+    ) -> Result<Vec<(Metadata, Arc<dyn IStateProvider2>)>> {
         fn visit(
             id: i64,
             staged: &BTreeMap<i64, (Metadata, Arc<dyn IStateProvider2>)>,
@@ -1106,10 +1016,27 @@ impl Registry {
             path.pop();
             Ok(())
         }
-        let state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        if state.staged.contains_key(&row.id) {
+            return Err(Status::InvalidOperation.error());
+        }
+        let root = row.id;
+        let child = row.parent != 0;
+        state.staged.insert(root, (row, provider));
+        if child {
+            return Ok(Vec::new());
+        }
         let mut result = Vec::new();
         visit(root, &state.staged, &mut Vec::new(), &mut result)?;
+        for (row, _) in &result {
+            state.staged.remove(&row.id);
+        }
         Ok(result)
+    }
+    pub(super) fn publish_provider(&self, row: Metadata) {
+        let mut state = self.state.lock().unwrap();
+        state.pending.remove(&row.id);
+        state.rows.insert(row.id, row);
     }
     async fn copy_row(&self, row: Metadata, copy: bool) -> Result<Vec<CopiedMetadata>> {
         {
@@ -1153,106 +1080,8 @@ impl Registry {
                 mode: row.mode,
             }]);
         }
-        let factory = self
-            .factory
-            .as_ref()
-            .ok_or_else(|| Status::NotImplemented.error())?;
-        let identity = runtime.identity();
-        let provider = factory.create(&FactoryArguments {
-            name: row.name.clone(),
-            state_provider_id: row.id,
-            type_name: row.type_name.clone(),
-            partition_id: identity.0,
-            replica_id: identity.1,
-            initialization_parameters: row.initialization.clone(),
-        })?;
-        let children: Vec<_> = self
-            .state
-            .lock()
-            .unwrap()
-            .staged
-            .values()
-            .filter(|(child, _)| child.parent == row.id)
-            .map(|(_, p)| p.clone())
-            .collect();
-        let owner: Arc<dyn ITransactionalReplicator> = runtime.owner.clone();
-        provider.initialize(
-            Arc::downgrade(&owner),
-            &runtime.work_folder().join(row.id.to_string()),
-            if children.is_empty() {
-                None
-            } else {
-                Some(&children)
-            },
-        )?;
-        self.state
-            .lock()
-            .unwrap()
-            .staged
-            .insert(row.id, (row.clone(), provider));
-        if row.parent != 0 {
-            return Ok(Vec::new());
-        }
-        let tree = self.tree(row.id)?;
-        let mut installed = Vec::new();
-        for (metadata, provider) in tree {
-            provider.open(Cancellation::default()).await?;
-            // Native cleanup metadata/strong ownership immediately after Open,
-            // before any fallible Recover/role/Begin callback.
-            let registered = runtime.adopt_opened(
-                metadata.id,
-                provider.clone(),
-                if copy {
-                    metadata.mode
-                } else {
-                    ProviderMode::Stale
-                },
-            );
-            if let Err(error) = registered {
-                if provider.close(Cancellation::default()).await.is_err() {
-                    provider.abort();
-                }
-                return Err(error);
-            }
-            self.state
-                .lock()
-                .unwrap()
-                .rows
-                .insert(metadata.id, metadata.clone());
-            if metadata.mode == ProviderMode::Active {
-                provider.recover_checkpoint(Cancellation::default()).await?;
-                let role = crate::ITransactionManager::get_role(runtime.owner.manager.as_ref());
-                provider
-                    .change_role(
-                        if copy || role == ReplicaRole::ActiveSecondary {
-                            ReplicaRole::IdleSecondary
-                        } else {
-                            role
-                        },
-                        Cancellation::default(),
-                    )
-                    .await?;
-                if !copy && role == ReplicaRole::ActiveSecondary {
-                    provider.change_role(role, Cancellation::default()).await?;
-                }
-                if copy {
-                    provider.begin_setting_current_state().await?;
-                }
-            }
-            if !copy {
-                runtime
-                    .owner
-                    .manager
-                    .directory
-                    .set_mode(metadata.id, metadata.mode, None);
-            }
-            installed.push(CopiedMetadata {
-                id: metadata.id,
-                mode: metadata.mode,
-            });
-            self.state.lock().unwrap().staged.remove(&metadata.id);
-        }
-        Ok(installed)
+        let provider = runtime.state_manager.create_provider(&row)?;
+        runtime.state_manager.install(row, provider, copy).await
     }
     pub(crate) async fn cleanup_before(&self, safe: i64) -> Result<()> {
         let runtime = self.runtime()?;
@@ -1275,12 +1104,7 @@ impl Registry {
         // immediately. A later failure must not leave earlier closed objects in
         // the deleted list, nor remove cleanup ownership before actual Close.
         for row in doomed {
-            let provider = runtime.owner.manager.directory.entry(row.id)?.provider;
-            provider
-                .change_role(ReplicaRole::None, Cancellation::default())
-                .await?;
-            provider.remove_state(Cancellation::default()).await?;
-            runtime.retire_provider(row.id).await?;
+            runtime.state_manager.retire(row.id).await?;
             let mut state = self.state.lock().unwrap();
             state.rows.remove(&row.id);
             state.prepared.retain(|m| m.id != row.id);
@@ -1301,30 +1125,38 @@ impl LocalStateCallbacks for Registry {
                     .ok_or_else(|| Status::InvalidParameter.error())
             })
             .collect::<Result<_>>()?;
+        #[cfg(test)]
         s.events.push("registry-prepare");
         Ok(())
     }
     fn perform(&self, _: Cancellation) -> ApiFuture<'_, ()> {
         Box::pin(async move {
-            self.event("registry-perform-ready");
+            #[cfg(test)]
+            self.state
+                .lock()
+                .unwrap()
+                .events
+                .push("registry-perform-ready");
             Ok(())
         })
     }
     fn publish(&self) -> Result<()> {
         let mut state = self.state.lock().unwrap();
         state.published = state.prepared.clone();
+        #[cfg(test)]
         state.events.push("registry-perform");
         Ok(())
     }
     fn complete(&self, _: Cancellation) -> ApiFuture<'_, ()> {
         Box::pin(async move {
-            self.event("registry-complete");
+            #[cfg(test)]
+            self.state.lock().unwrap().events.push("registry-complete");
             Ok(())
         })
     }
     fn cleanup(&self, _: Cancellation) -> ApiFuture<'_, ()> {
         Box::pin(async move {
-            self.cleanup_before(self.runtime()?.maintenance().safe_lsn())
+            self.cleanup_before(self.runtime()?.checkpoints.safe_lsn())
                 .await
         })
     }
@@ -1354,6 +1186,7 @@ impl LocalStateCallbacks for Registry {
         for row in s.rows.values_mut() {
             row.mode = ProviderMode::Stale;
         }
+        #[cfg(test)]
         s.events.push("registry-begin");
         Ok(())
     }
@@ -1412,7 +1245,8 @@ impl LocalStateCallbacks for Registry {
             if !self.state.lock().unwrap().staged.is_empty() {
                 return Err(Status::InvalidOperation.error());
             }
-            self.event("registry-end");
+            #[cfg(test)]
+            self.state.lock().unwrap().events.push("registry-end");
             Ok(())
         })
     }
@@ -1425,32 +1259,21 @@ impl RegistryCallbacks for Registry {
     ) -> Result<()> {
         let op =
             RegistryOperation::decode(metadata.ok_or_else(|| Status::InvalidParameter.error())?)?;
-        if op.kind == ApplyType::Insert {
-            let redo = InsertRedo::decode(data.ok_or_else(|| Status::InvalidParameter.error())?)?;
-            Self::new_row(
-                op.id,
-                op.name.clone(),
-                redo.type_name,
-                redo.initialization,
-                redo.parent,
-            )
-            .validate()?;
+        if let Change::Insert(insert) = Change::decode(op, data, -1)? {
             if self.runtime()?.owner.manager.role() == super::processor::ProcessingRole::Primary {
                 let state = self.state.lock().unwrap();
                 if !state
                     .rows
-                    .get(&op.id)
-                    .is_some_and(|row| row.name == op.name)
+                    .get(&insert.id)
+                    .is_some_and(|row| row.name == insert.name)
                     && !state
                         .pending
-                        .get(&op.id)
-                        .is_some_and(|p| p.row.name == op.name)
+                        .get(&insert.id)
+                        .is_some_and(|p| p.row.name == insert.name)
                 {
                     return Err(Status::InvalidParameter.error());
                 }
             }
-        } else if data.is_some() {
-            return Err(Status::InvalidParameter.error());
         }
         Ok(())
     }
@@ -1477,59 +1300,148 @@ impl RegistryCallbacks for Registry {
                     .as_ref()
                     .ok_or_else(|| Status::InvalidParameter.error())?,
             )?;
-            match op.kind {
-                ApplyType::Delete => {
-                    let runtime = self.runtime()?;
-                    let mut s = self.state.lock().unwrap();
-                    let row = s
-                        .rows
-                        .get_mut(&op.id)
-                        .ok_or_else(|| Status::InvalidParameter.error())?;
-                    if row.name != op.name || data.is_some() {
-                        return Err(Status::InvalidParameter.error());
-                    }
-                    row.mode = ProviderMode::DelayDelete;
-                    row.delete_lsn = lsn;
-                    runtime.owner.manager.directory.set_mode(
-                        op.id,
-                        ProviderMode::DelayDelete,
-                        None,
-                    );
-                }
-                ApplyType::Insert => {
-                    let redo = InsertRedo::decode(
-                        data.as_ref()
-                            .ok_or_else(|| Status::InvalidParameter.error())?,
-                    )?;
-                    let row = Metadata {
-                        id: op.id,
-                        parent: redo.parent,
-                        name: op.name,
-                        type_name: redo.type_name,
-                        create_lsn: lsn,
-                        delete_lsn: -1,
-                        initialization: redo.initialization,
-                        mode: ProviderMode::Active,
-                    };
-                    row.validate()?;
-                    if context == ApplyContext::PrimaryRedo {
-                        self.primary_insert(row, transaction.get_transaction_id())
-                            .await?;
-                    } else {
-                        self.secondary_insert(row, transaction.get_commit_sequence_number())
-                            .await?;
-                    }
-                }
+            let change = Change::decode(op, data.as_ref(), lsn)?;
+            let id = transaction.get_transaction_id();
+            if context == ApplyContext::PrimaryRedo {
+                // Primary name locks already belong to the SDK transaction until Dispose.
+                self.apply_change(change, Some(id)).await?;
+                return Ok(None);
             }
-            Ok(None)
+            let commit = transaction.get_commit_sequence_number();
+            if self.replayed(&change, commit)? {
+                return Ok(None);
+            }
+            let (name, provider, kind) = match &change {
+                Change::Insert(row) => (&row.name, row.id, LockKind::Add),
+                Change::Delete(op, _) => (&op.name, op.id, LockKind::Remove),
+            };
+            let lock = self.acquire(name, provider, id, kind, None).await?;
+            // The name may have changed while acquiring. Only a successful
+            // mutation transfers this context to OperationProcessor::Unlock.
+            let result = match self.replayed(&change, commit) {
+                Ok(false) => self.apply_change(change, None).await,
+                Ok(true) => {
+                    self.release(&lock, true)?;
+                    return Ok(None);
+                }
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result {
+                self.release(&lock, true)?;
+                return Err(error);
+            }
+            Ok(Some(lock as Arc<dyn OperationContext>))
         })
     }
-    fn unlock(&self, _: &dyn OperationContext) -> Result<()> {
-        Ok(())
+    fn unlock(&self, context: &dyn OperationContext) -> Result<()> {
+        let lock = (context as &dyn std::any::Any)
+            .downcast_ref::<RegistryLock>()
+            .ok_or_else(|| Status::InvalidParameter.error())?;
+        lock.unlock()
+    }
+}
+
+enum Change {
+    Insert(Metadata),
+    Delete(RegistryOperation, i64),
+}
+
+impl Change {
+    fn decode(op: RegistryOperation, data: Option<&OperationData>, lsn: i64) -> Result<Self> {
+        match op.kind {
+            ApplyType::Delete if data.is_none() => Ok(Self::Delete(op, lsn)),
+            ApplyType::Delete => Err(Status::InvalidParameter.error()),
+            ApplyType::Insert => {
+                let redo =
+                    InsertRedo::decode(data.ok_or_else(|| Status::InvalidParameter.error())?)?;
+                let mut row = Registry::new_row(
+                    op.id,
+                    op.name,
+                    redo.type_name,
+                    redo.initialization,
+                    redo.parent,
+                );
+                row.create_lsn = lsn;
+                row.validate()?;
+                Ok(Self::Insert(row))
+            }
+        }
     }
 }
 
 impl Registry {
+    // StateManager.cpp:2092-2152,2296-2360. A copied row may identify the
+    // operation by its constituent LSN or by the transaction's commit LSN.
+    fn replayed(&self, change: &Change, commit: i64) -> Result<bool> {
+        let state = self.state.lock().unwrap();
+        match change {
+            Change::Insert(row) => {
+                if let Some(existing) = state.rows.get(&row.id) {
+                    if existing.mode == ProviderMode::DelayDelete {
+                        return Ok(true);
+                    }
+                    if existing.name != row.name {
+                        return Err(Status::InvalidParameter.error());
+                    }
+                }
+                let active = state
+                    .rows
+                    .values()
+                    .find(|r| r.name == row.name && r.mode == ProviderMode::Active);
+                match active {
+                    Some(r)
+                        if r.id == row.id
+                            && (r.create_lsn == row.create_lsn || r.create_lsn == commit) =>
+                    {
+                        Ok(true)
+                    }
+                    Some(_) => Err(Status::InvalidParameter.error()),
+                    None => Ok(false),
+                }
+            }
+            Change::Delete(op, lsn) => {
+                let row = state
+                    .rows
+                    .get(&op.id)
+                    .filter(|row| row.name == op.name)
+                    .ok_or_else(|| Status::InvalidParameter.error())?;
+                match row.mode {
+                    ProviderMode::DelayDelete
+                        if row.delete_lsn == *lsn || row.delete_lsn == commit =>
+                    {
+                        Ok(true)
+                    }
+                    ProviderMode::Active => Ok(false),
+                    _ => Err(Status::InvalidParameter.error()),
+                }
+            }
+        }
+    }
+    async fn apply_change(&self, change: Change, primary: Option<TransactionId>) -> Result<()> {
+        match change {
+            Change::Delete(op, lsn) => {
+                let runtime = self.runtime()?;
+                let mut state = self.state.lock().unwrap();
+                let row = state
+                    .rows
+                    .get_mut(&op.id)
+                    .filter(|row| row.name == op.name && row.mode == ProviderMode::Active)
+                    .ok_or_else(|| Status::InvalidParameter.error())?;
+                row.mode = ProviderMode::DelayDelete;
+                row.delete_lsn = lsn;
+                runtime
+                    .owner
+                    .manager
+                    .directory
+                    .set_mode(op.id, ProviderMode::DelayDelete, None);
+                Ok(())
+            }
+            Change::Insert(row) => match primary {
+                Some(transaction) => self.primary_insert(row, transaction).await,
+                None => self.secondary_insert(row).await,
+            },
+        }
+    }
     async fn primary_insert(&self, row: Metadata, transaction: i64) -> Result<()> {
         let runtime = self.runtime()?;
         let provider = {
@@ -1555,127 +1467,39 @@ impl Registry {
             let _ = self.copy_row(row, false).await?;
             return Ok(());
         };
-        let children = self
-            .state
-            .lock()
-            .unwrap()
-            .staged
-            .values()
-            .filter(|(child, _)| child.parent == row.id)
-            .map(|(_, provider)| provider.clone())
-            .collect::<Vec<_>>();
-        let owner: Arc<dyn ITransactionalReplicator> = runtime.owner.clone();
-        provider.initialize(
-            Arc::downgrade(&owner),
-            &runtime.work_folder().join(row.id.to_string()),
-            if children.is_empty() {
-                None
-            } else {
-                Some(&children)
-            },
-        )?;
-        self.state
-            .lock()
-            .unwrap()
-            .staged
-            .insert(row.id, (row.clone(), provider));
-        if row.parent != 0 {
-            return Ok(());
-        }
-        for (metadata, provider) in self.tree(row.id)? {
-            provider.open(Cancellation::default()).await?;
-            let ready = async {
-                provider.recover_checkpoint(Cancellation::default()).await?;
-                let role = ITransactionManager::get_role(runtime.owner.manager.as_ref());
-                match role {
-                    ReplicaRole::Primary | ReplicaRole::IdleSecondary => {
-                        provider.change_role(role, Cancellation::default()).await?;
-                    }
-                    ReplicaRole::ActiveSecondary => {
-                        provider
-                            .change_role(ReplicaRole::IdleSecondary, Cancellation::default())
-                            .await?;
-                        provider.change_role(role, Cancellation::default()).await?;
-                    }
-                    _ => return Err(Status::InvalidOperation.error()),
-                }
-                runtime.adopt_opened(metadata.id, provider.clone(), ProviderMode::Active)
-            }
-            .await;
-            if let Err(error) = ready {
-                if provider.close(Cancellation::default()).await.is_err() {
-                    provider.abort();
-                }
-                return Err(error);
-            }
-            // Only successful post-Open callbacks reset native TransientCreate.
-            let mut state = self.state.lock().unwrap();
-            state.rows.insert(metadata.id, metadata.clone());
-            state.pending.remove(&metadata.id);
-            state.staged.remove(&metadata.id);
-        }
+        runtime.state_manager.install(row, provider, false).await?;
         Ok(())
     }
-    async fn secondary_insert(&self, row: Metadata, commit: i64) -> Result<()> {
-        {
-            let mut state = self.state.lock().unwrap();
-            state.high_water = state.high_water.max(row.id);
-        }
+    async fn secondary_insert(&self, row: Metadata) -> Result<()> {
         let runtime = self.runtime()?;
-        let existing = self.state.lock().unwrap().rows.get(&row.id).cloned();
-        if existing
-            .as_ref()
-            .is_some_and(|m| m.mode == ProviderMode::DelayDelete)
-        {
-            return Ok(());
-        }
-        let active = self
-            .rows()
-            .into_iter()
-            .find(|m| m.mode == ProviderMode::Active && m.name == row.name);
-        if let Some(active) = active {
-            if active.id != row.id
-                || (active.create_lsn != row.create_lsn && active.create_lsn != commit)
-            {
-                return Err(Status::InvalidParameter.error());
+        let id = row.id;
+        let retained = {
+            let mut state = self.state.lock().unwrap();
+            if let Some(existing) = state.rows.get_mut(&id) {
+                if existing.mode != ProviderMode::Stale || existing.name != row.name {
+                    return Err(Status::InvalidParameter.error());
+                }
+                let directory = &runtime.owner.manager.directory;
+                let provider = directory.entry(id)?.provider;
+                existing.mode = ProviderMode::Active;
+                directory.set_mode(id, ProviderMode::Active, None);
+                Some(provider)
+            } else {
+                None
             }
-            return Ok(());
+        };
+        if let Some(provider) = retained {
+            runtime.state_manager.resurrect(&provider).await?;
+        } else {
+            let provider = runtime.state_manager.create_provider(&row)?;
+            runtime.state_manager.install(row, provider, false).await?;
         }
-        if let Some(retained) = existing.filter(|m| m.mode == ProviderMode::Stale) {
-            if retained.name != row.name {
-                return Err(Status::InvalidParameter.error());
-            }
-            let provider = runtime.owner.manager.directory.entry(row.id)?.provider;
-            self.state
-                .lock()
-                .unwrap()
-                .rows
-                .get_mut(&row.id)
-                .unwrap()
-                .mode = ProviderMode::Active;
-            runtime
-                .owner
-                .manager
-                .directory
-                .set_mode(row.id, ProviderMode::Active, None);
-            provider.begin_setting_current_state().await?;
-            provider
-                .end_setting_current_state(Cancellation::default())
-                .await?;
-            if crate::ITransactionManager::get_role(runtime.owner.manager.as_ref())
-                == ReplicaRole::ActiveSecondary
-            {
-                provider
-                    .change_role(ReplicaRole::ActiveSecondary, Cancellation::default())
-                    .await?;
-            }
-            return Ok(());
-        }
-        let _ = self.copy_row(row, false).await?;
+        let mut state = self.state.lock().unwrap();
+        state.high_water = state.high_water.max(id);
         Ok(())
     }
 }
 
 #[cfg(test)]
-#[path = "phase4_registry_tests.rs"]
+#[path = "registry_tests.rs"]
 mod tests;

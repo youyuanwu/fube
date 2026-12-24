@@ -9,7 +9,7 @@
 //! payload count/length occupies its own segment. Section sizes permit unknown
 //! trailing fields, not a universal schema-version field.
 //!
-//! A0 rejects impossible sizes, noncanonical bools, descriptor/content mismatch,
+//! Rust rejects impossible sizes, noncanonical bools, descriptor/content mismatch,
 //! unexplained trailing bytes/segments and quota violations. These checked-input
 //! exclusions are not native assertion/status guarantees. Fixtures are derived
 //! from pinned source, not produced by a native binary or interoperability test.

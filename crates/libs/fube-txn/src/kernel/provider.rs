@@ -15,9 +15,11 @@ use super::{
     checkpoint::await_all,
     copy::NamedStateStream,
     named,
-    processor::{FaultState, KernelManager, ProcessingRole},
+    operation_processor::FaultState,
+    processor::{KernelManager, ProcessingRole},
     status::Status,
     transaction::own,
+    transaction_manager::{Operation, Write},
     version::Completion,
 };
 use crate::{
@@ -274,8 +276,10 @@ impl ProviderDirectory {
         provider: StateProviderId,
         id: TransactionId,
         metadata: Option<OperationData>,
+        undo: Option<OperationData>,
+        redo: Option<OperationData>,
         context: Option<Arc<dyn OperationContext>>,
-    ) -> Result<(OperationData, Option<Arc<dyn OperationContext>>)> {
+    ) -> Result<Operation> {
         self.registered(provider, id, false)?;
         if provider == REGISTRY_ID && self.registry.is_none() {
             return Err(Status::NotImplemented.error());
@@ -283,7 +287,12 @@ impl ProviderDirectory {
         let metadata = named::encode(provider, metadata.as_ref())?;
         let context = context
             .map(|inner| Arc::new(NamedContext { provider, inner }) as Arc<dyn OperationContext>);
-        Ok((metadata, context))
+        Ok(Operation {
+            metadata,
+            undo,
+            redo,
+            context,
+        })
     }
     fn direct_unlock(
         &self,
@@ -332,26 +341,15 @@ impl ITransactionStateManager for ProviderDirectory {
         context: Option<Arc<dyn OperationContext>>,
     ) -> ApiFuture<'_, SequenceNumber> {
         let admitted = (|| {
-            let (metadata, context) = self.wrap(
+            let operation = self.wrap(
                 provider,
                 transaction.get_transaction_id(),
                 metadata,
+                undo,
+                redo,
                 context,
             )?;
-            Ok(self.manager()?.observe_async(
-                super::record::Record {
-                    lsn: -1,
-                    kind: super::record::RecordKind::Begin {
-                        transaction_id: transaction.get_transaction_id(),
-                        single: true,
-                        metadata: Some(metadata),
-                        undo,
-                        redo,
-                    },
-                },
-                Some(transaction),
-                context,
-            ))
+            Ok(self.manager()?.transactions.single(transaction, operation))
         })();
         match admitted {
             Ok(future) => future,
@@ -367,14 +365,17 @@ impl ITransactionStateManager for ProviderDirectory {
         redo: Option<OperationData>,
         context: Option<Arc<dyn OperationContext>>,
     ) -> Result<()> {
-        let (metadata, context) = self.wrap(
+        let operation = self.wrap(
             provider,
             transaction.get_transaction_id(),
             metadata,
+            undo,
+            redo,
             context,
         )?;
         self.manager()?
-            .admit_borrowed(transaction, metadata, undo, redo, context, true)
+            .transactions
+            .admit_borrowed(transaction, Write::Begin, operation)
     }
     fn add_operation(
         &self,
@@ -385,14 +386,17 @@ impl ITransactionStateManager for ProviderDirectory {
         redo: Option<OperationData>,
         context: Option<Arc<dyn OperationContext>>,
     ) -> Result<()> {
-        let (metadata, context) = self.wrap(
+        let operation = self.wrap(
             provider,
             transaction.get_transaction_id(),
             metadata,
+            undo,
+            redo,
             context,
         )?;
         self.manager()?
-            .admit_borrowed(transaction, metadata, undo, redo, context, false)
+            .transactions
+            .admit_borrowed(transaction, Write::Operation, operation)
     }
     fn add_atomic_operation(
         &self,

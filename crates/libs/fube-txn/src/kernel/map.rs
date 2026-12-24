@@ -9,7 +9,7 @@
 //! weak children. `TransactionManager.cpp:143–214` bounds nonenlisted chains
 //! by the copied/recovered checkpoint seam.
 //!
-//! A0 rejects invalid identities, repeated admission and impossible chains before
+//! The map rejects invalid identities, repeated admission and impossible chains before
 //! mutation; these are checked-input exclusions, not new native rollback paths.
 //! Stable cleanup deliberately retains the last stable end: native
 //! `RemoveRange(0,i)` takes a count, not an inclusive endpoint.
@@ -168,6 +168,9 @@ impl RecordNode {
     /// End is excluded. Covered orphan chains return an input error so processor
     /// covered-prefix paths can handle them explicitly, never invent a begin.
     pub(crate) fn constituents(self: &Arc<Self>) -> Result<Vec<Arc<Self>>> {
+        if matches!(self.record.kind, RecordKind::Begin { single: true, .. }) {
+            return Ok(vec![self.clone()]);
+        }
         let mut reverse = Vec::new();
         let mut current = if matches!(self.record.kind, RecordKind::End { .. }) {
             self.parent()
@@ -257,6 +260,8 @@ impl Drop for RecordNode {
 /// All five native transaction-map structures share this one lock.
 #[derive(Default)]
 struct MapState {
+    /// Primary calls between chain validation and publication of their LSN.
+    admitting: BTreeSet<TransactionId>,
     /// Latest unfinished record for each ordinary transaction.
     latest: BTreeMap<TransactionId, Arc<RecordNode>>,
     /// Original multi-operation begin indexed by native identity.
@@ -267,6 +272,33 @@ struct MapState {
     completed: Vec<Arc<RecordNode>>,
     /// Completed multi ends sorted by end LSN, for either decision.
     unstable: Vec<Arc<RecordNode>>,
+}
+
+impl MapState {
+    fn check_begin(&self, id: TransactionId) -> Result<()> {
+        if self.latest.contains_key(&id)
+            || self.pending_by_id.contains_key(&id)
+            || self
+                .completed
+                .iter()
+                .chain(&self.unstable)
+                .any(|record| record.transaction_id() == Some(id))
+        {
+            return Err(Error::InvalidInput("duplicate native begin"));
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct PrimaryAdmission {
+    map: Arc<TransactionMap>,
+    id: TransactionId,
+}
+
+impl Drop for PrimaryAdmission {
+    fn drop(&mut self) {
+        self.map.state.lock().unwrap().admitting.remove(&self.id);
+    }
 }
 
 /// Native append-time map, with explicit covered-checkpoint input boundary.
@@ -286,8 +318,38 @@ pub(crate) struct EarliestPending {
 }
 
 impl TransactionMap {
+    /// Rust exposes the manager calls directly. Reject invalid or overlapping
+    /// calls before V1 consumes an LSN, without locking across replication.
+    pub(super) fn reserve_primary(
+        self: &Arc<Self>,
+        record: &Record,
+    ) -> Result<Option<PrimaryAdmission>> {
+        let Some(id) = record.transaction_id() else {
+            return Ok(None);
+        };
+        let mut map = self.state.lock().unwrap();
+        if map.admitting.contains(&id) {
+            return Err(Status::MultithreadedTransactions.error());
+        }
+        if matches!(record.kind, RecordKind::Begin { .. }) {
+            map.check_begin(id)?;
+        } else if !map.pending_by_id.contains_key(&id) {
+            return Err(Error::InvalidInput(
+                "operation or end requires an admitted pending begin",
+            ));
+        }
+        map.admitting.insert(id);
+        Ok(Some(PrimaryAdmission {
+            map: self.clone(),
+            id,
+        }))
+    }
+
     pub(crate) fn set_covered(&self, lsn: i64) {
         self.covered_prefix.store(lsn, Ordering::Release);
+    }
+    pub(super) fn covered_prefix(&self) -> SequenceNumber {
+        self.covered_prefix.load(Ordering::Acquire)
     }
     /// Construct an empty map with an explicit covered checkpoint LSN.
     pub(crate) fn new(covered_prefix: SequenceNumber) -> Self {
@@ -335,15 +397,8 @@ impl TransactionMap {
                 single,
                 ..
             } => {
-                if map.latest.contains_key(id)
-                    || map.pending_by_id.contains_key(id)
-                    || map
-                        .completed
-                        .iter()
-                        .chain(&map.unstable)
-                        .any(|record| record.transaction_id() == Some(*id))
-                    || (!*single && map.pending_by_lsn.contains_key(&node.lsn()))
-                {
+                map.check_begin(*id)?;
+                if !*single && map.pending_by_lsn.contains_key(&node.lsn()) {
                     return Err(Error::InvalidInput("duplicate native begin"));
                 }
                 node.mark_admitted()?;
@@ -358,11 +413,7 @@ impl TransactionMap {
                 transaction_id: id, ..
             } => {
                 let previous = map.latest.get(id).cloned();
-                let enlisted = validate_previous(
-                    &node,
-                    previous.as_ref(),
-                    self.covered_prefix.load(Ordering::Acquire),
-                )?;
+                let enlisted = validate_previous(&node, previous.as_ref(), self.covered_prefix())?;
                 node.mark_admitted()?;
                 node.link(previous, enlisted);
                 map.latest.insert(*id, Arc::clone(&node));
@@ -371,11 +422,7 @@ impl TransactionMap {
                 transaction_id: id, ..
             } => {
                 let previous = map.latest.get(id).cloned();
-                let enlisted = validate_previous(
-                    &node,
-                    previous.as_ref(),
-                    self.covered_prefix.load(Ordering::Acquire),
-                )?;
+                let enlisted = validate_previous(&node, previous.as_ref(), self.covered_prefix())?;
                 let begin = map.pending_by_id.get(id).cloned();
                 if enlisted != begin.is_some()
                     || begin.as_ref().is_some_and(|begin| {
@@ -711,7 +758,7 @@ mod tests {
     }
 
     #[test]
-    fn s03_interleaved_admission_completion_and_retained_last_stable_end() {
+    fn interleaved_admission_completion_and_retained_last_stable_end() {
         let map = TransactionMap::new(0);
         let a = begin(1, 2, false);
         let b = begin(2, 3, false);

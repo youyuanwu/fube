@@ -35,7 +35,7 @@ pub(crate) fn own<T: Clone + Send + Sync + 'static>(
             let completion = Completion::new();
             let observer = completion.clone();
             let runtime = tokio::runtime::Handle::try_current()
-                .expect("bounded A0 async activities require a Tokio executor");
+                .expect("transaction activities require a Tokio executor");
             drop(runtime.spawn(async move {
                 completion.complete(work.await);
             }));

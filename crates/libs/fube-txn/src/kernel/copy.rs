@@ -10,6 +10,7 @@ use crate::{
     internal::IStateProviderManager, ApiFuture, Cancellation, Error, IOperationDataStream,
     OperationData, Result, StateProviderId,
 };
+use fube_data::{IOperation, IOperationStream};
 use std::sync::{Arc, Mutex, Weak};
 
 struct StreamCursor {
@@ -90,50 +91,42 @@ impl IOperationDataStream for NamedStateStream {
     }
 }
 
-/// A received native operation owns its data and ACK identity. Returning its Arc
-/// preserves the exact progress transition for the subsequent log-copy path.
-pub(crate) trait CopyOperation: Send + Sync + 'static {
-    fn data(&self) -> &OperationData;
-    fn acknowledge(&self);
-}
-
-pub(crate) trait CopyStageStream: Send + Sync {
-    fn get_operation(&self) -> ApiFuture<'_, Option<Arc<dyn CopyOperation>>>;
-}
-
-/// Retain the entire finite state-stage activity, including post-Set ACK and
-/// subsequent polling/End, independently of its completion observer.
-pub(crate) fn drain_state(
-    manager: Arc<dyn IStateProviderManager>,
-    stream: Arc<dyn CopyStageStream + 'static>,
-) -> ApiFuture<'static, Option<Arc<dyn CopyOperation>>> {
-    own(Box::pin(async move {
-        let Some(mut operation) = stream.get_operation().await? else {
-            return Ok(None);
-        };
-        manager.begin_setting_current_state().await?;
-        let mut number = 0i64;
-        loop {
-            let data = operation.data();
-            match CopyMessage::decode_state(data)? {
-                CopyMessage::State(payload) => {
-                    let payload = payload.into_owned()?;
-                    manager.set_current_state(number, payload).await?;
-                    operation.acknowledge();
-                    number = number
-                        .checked_add(1)
-                        .ok_or(Error::InvalidInput("copy ordinal exhausted"))?;
-                    operation = stream
-                        .get_operation()
-                        .await?
-                        .ok_or_else(|| Status::Cancelled.error())?;
-                }
-                CopyMessage::Progress(_) => {
-                    manager.end_setting_current_state().await?;
-                    return Ok(Some(operation));
-                }
-                _ => return Err(Status::NotImplemented.error()),
+/// The generation owns this entire stage. Return the exact unacknowledged
+/// transition to the log installer, but release each state capture before polling.
+pub(super) async fn drain_state(
+    manager: &dyn IStateProviderManager,
+    stream: &dyn IOperationStream,
+    acknowledge: impl Fn(Arc<dyn IOperation>) -> Result<()>,
+) -> Result<Option<(Arc<dyn IOperation>, OperationData)>> {
+    let Some(mut operation) = stream.get_operation(Cancellation::default()).await? else {
+        return Ok(None);
+    };
+    manager.begin_setting_current_state().await?;
+    let mut number = 0i64;
+    loop {
+        let data = operation.get_data()?;
+        match CopyMessage::decode_state(&data)? {
+            CopyMessage::State(payload) => {
+                manager
+                    .set_current_state(number, payload.into_owned()?)
+                    .await?;
+                acknowledge(operation)?;
+                number = number
+                    .checked_add(1)
+                    .ok_or(Error::InvalidInput("copy ordinal exhausted"))?;
             }
+            // Even an empty registry sends its version before progress.
+            CopyMessage::Progress(_) if number == 0 => return Err(Status::InvalidOperation.error()),
+            CopyMessage::Progress(payload) => {
+                manager.end_setting_current_state().await?;
+                return Ok(Some((operation, payload.into_owned()?)));
+            }
+            _ => return Err(Status::NotImplemented.error()),
         }
-    }))
+        drop(data);
+        operation = stream
+            .get_operation(Cancellation::default())
+            .await?
+            .ok_or_else(|| Status::Cancelled.error())?;
+    }
 }

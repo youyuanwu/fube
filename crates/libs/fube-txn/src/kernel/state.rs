@@ -298,7 +298,7 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     #[test]
-    fn s01_read_commit_and_abort_have_distinct_statuses() {
+    fn read_commit_and_abort_have_distinct_statuses() {
         let state = StateMachine::new();
         state.begin_read().unwrap();
         for error in [
@@ -376,7 +376,7 @@ mod tests {
     }
 
     #[test]
-    fn s05_atomic_retry_does_not_restore_active() {
+    fn atomic_retry_does_not_restore_active() {
         let state = StateMachine::new();
         state.begin_atomic_operation().unwrap();
         state.atomic_retry();

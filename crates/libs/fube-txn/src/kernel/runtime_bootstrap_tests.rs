@@ -390,8 +390,7 @@ async fn initialized_host_at(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn fidelity_after_lower_lsn_local_write_error_retains_admission_quorum_and_unlock_on_root_and_bound(
-) {
+async fn after_lower_lsn_local_write_error_retains_admission_quorum_and_unlock_on_root_and_bound() {
     use super::provider::{PointEvent, PointProvider, ProviderEntry, ProviderMode};
     use crate::ITransactionManager;
     for root in [false, true] {
@@ -563,7 +562,7 @@ async fn fidelity_after_lower_lsn_local_write_error_retains_admission_quorum_and
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase1d_owned_upper_role_failure_fences_same_lower_on_root_and_bound() {
+async fn owned_upper_role_failure_fences_same_lower_on_root_and_bound() {
     for root in [false, true] {
         let (host, core) = initialized_host(root).await;
         let lower = CoreComposite(core.clone());
@@ -588,7 +587,7 @@ async fn phase1d_owned_upper_role_failure_fences_same_lower_on_root_and_bound() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase1d_active_publication_is_fenced_before_final_role_boundary_on_root_and_bound() {
+async fn active_publication_is_fenced_before_final_role_boundary_on_root_and_bound() {
     use super::provider::{PointProvider, ProviderEntry, ProviderMode};
     use crate::ITransactionManager;
     use std::time::Duration;
@@ -705,7 +704,7 @@ async fn phase1d_active_publication_is_fenced_before_final_role_boundary_on_root
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase1d_primary_generation_drains_old_scheduler_and_reestablishes_first_barrier() {
+async fn primary_generation_drains_old_scheduler_and_reestablishes_first_barrier() {
     use super::provider::{PointProvider, ProviderEntry, ProviderMode};
     use crate::ITransactionManager;
     let (host, core) = initialized_host(false).await;

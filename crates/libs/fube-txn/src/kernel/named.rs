@@ -10,7 +10,7 @@
 //! readers do. Writers emit the current one-header native format.
 //!
 //! Managed formats explicitly reject, regardless of their version field.
-//! Impossible counts and quota failures are checked A0 input exclusions;
+//! Rust rejects impossible counts and quota violations;
 //! source-derived fixtures do not establish native binary interoperability.
 
 #![allow(dead_code)]

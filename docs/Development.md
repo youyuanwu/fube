@@ -269,7 +269,7 @@ CARGO_BUILD_JOBS=1 cargo test --locked -p fube-txn --test public_runtime -- --te
 python3 -m unittest tests.offline.test_runtime_replication_boundary -v
 ```
 
-The separate default-feature txn command checks the actual direct/forwarding
+The separate default-feature [transactional replicator](runtime/FubeTxn.md#verification) command checks the actual direct/forwarding
 service-returned routes without sample feature unification. Native proof/
 construction/disposal regressions now belong to runtime's `replication_native`
 and `replication_sdk` integration targets; pure lower algorithms remain in data.

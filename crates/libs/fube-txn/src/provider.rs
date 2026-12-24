@@ -136,7 +136,7 @@ pub trait IStateProvider2: Send + Sync + 'static {
     /// Perform previously prepared checkpoint asynchronously on captured provider set.
     ///
     /// Completion precedes aggregate copy/checkpoint metadata publication; native
-    /// logging serializes phases and faults service on failure. Forwarded token
+    /// logging serializes checkpoint calls and faults the service on failure. The token
     /// is not a guarantee to undo file/state work after cancellation.
     /// [Perform](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/statemanager/StateManager.cpp#L1432-L1467);
     /// [fault path](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/loggingreplicator/CheckpointManager.cpp#L1393-L1552).

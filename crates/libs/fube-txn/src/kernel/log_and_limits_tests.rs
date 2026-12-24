@@ -1,5 +1,4 @@
-//! Direct source fixtures and bounded-unit counterexamples, not Phase3 runtime
-//! provider checkpoint/copy qualification.
+//! Physical log layout, retention and resource limits without a running replica.
 use super::{
     map::{RecordNode, TransactionMap},
     memory_log::MemoryLog,
@@ -303,7 +302,7 @@ async fn pending_snapshot_quota_is_owned_before_spawn_and_survives_observer_drop
 }
 
 #[test]
-fn fidelity_memory_allocation_retires_only_after_final_retained_record_release() {
+fn memory_allocation_retires_only_after_final_retained_record_release() {
     let mut log = MemoryLog::new(512 * 1024).unwrap();
     log.bootstrap().unwrap();
     let wire = Record {
@@ -434,7 +433,7 @@ async fn dispose_retains_native_list_and_retries_but_retires_successful_work_per
 }
 
 #[test]
-fn fidelity_uniform_allocation_has_no_control_preference_or_synthetic_information_on_failure() {
+fn uniform_allocation_has_no_control_preference_or_synthetic_information_on_failure() {
     use super::{processor::KernelManager, provider::ProviderDirectory, transaction::RetryRuntime};
     let execution = tokio::runtime::Builder::new_current_thread()
         .enable_all()

@@ -573,11 +573,8 @@ impl MemoryLog {
     pub(crate) fn latest_index(&self) -> Option<u64> {
         self.indices.keys().next_back().copied()
     }
-    pub(crate) fn candidates(&self) -> Vec<(u64, i64)> {
-        self.indices
-            .iter()
-            .map(|(p, (_, lsn, _))| (*p, *lsn))
-            .collect()
+    pub(super) fn index_positions(&self) -> impl DoubleEndedIterator<Item = u64> + '_ {
+        self.indices.keys().copied()
     }
     pub(crate) fn position_of(&self, node: &Arc<RecordNode>) -> Option<u64> {
         self.entries

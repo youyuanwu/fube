@@ -1,0 +1,343 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+//! SF StateManager.cpp:103-179,3211-3300,3483-3522,3665-3911,4797-5011.
+//! The registry owns metadata and name locks. This owner runs provider
+//! callbacks and tracks every successful Open through Close or Abort.
+
+use super::{
+    checkpoint::await_all,
+    provider::{CopiedMetadata, ProviderEntry, ProviderMode},
+    registry_codec::Metadata,
+    runtime_owner::ProviderOwner,
+    status::Status,
+};
+use crate::{
+    ApiFuture, Cancellation, FactoryArguments, IStateProvider2, IStateProvider2Factory,
+    ITransactionManager, ITransactionalReplicator, ReplicaRole, Result, StateProviderId,
+};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+
+type Provider = Arc<dyn IStateProvider2>;
+
+pub(super) struct StateManager {
+    owner: Arc<ProviderOwner>,
+    factory: Option<Arc<dyn IStateProvider2Factory>>,
+    identity: (uuid::Uuid, i64),
+    work_folder: PathBuf,
+    opened: Mutex<Vec<(StateProviderId, Provider)>>,
+}
+
+impl StateManager {
+    pub(super) fn new(
+        owner: Arc<ProviderOwner>,
+        factory: Option<Arc<dyn IStateProvider2Factory>>,
+        identity: (uuid::Uuid, i64),
+        work_folder: PathBuf,
+    ) -> Self {
+        Self {
+            owner,
+            factory,
+            identity,
+            work_folder,
+            opened: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub(super) fn create_provider(&self, row: &Metadata) -> Result<Provider> {
+        self.factory
+            .as_ref()
+            .ok_or_else(|| Status::NotImplemented.error())?
+            .create(&FactoryArguments {
+                name: row.name.clone(),
+                state_provider_id: row.id,
+                type_name: row.type_name.clone(),
+                partition_id: self.identity.0,
+                replica_id: self.identity.1,
+                initialization_parameters: row.initialization.clone(),
+            })
+    }
+
+    fn initialize(
+        &self,
+        id: StateProviderId,
+        provider: &Provider,
+        children: &[Provider],
+    ) -> Result<()> {
+        let owner: Arc<dyn ITransactionalReplicator> = self.owner.clone();
+        provider.initialize(
+            Arc::downgrade(&owner),
+            &self.work_folder.join(id.to_string()),
+            (!children.is_empty()).then_some(children),
+        )
+    }
+
+    pub(super) async fn open(
+        &self,
+        supplied: &[(StateProviderId, Provider)],
+        cancellation: Cancellation,
+    ) -> Result<()> {
+        let mut objects = supplied.iter().cloned().collect::<BTreeMap<_, _>>();
+        let rows = self.owner.registry.rows();
+        for row in &rows {
+            if let std::collections::btree_map::Entry::Vacant(entry) = objects.entry(row.id) {
+                entry.insert(self.create_provider(row)?);
+            }
+        }
+        // Initial metadata has already been checked for missing parents and cycles.
+        let mut ordered = rows
+            .iter()
+            .map(|row| {
+                let mut depth = 0;
+                let mut parent = row.parent;
+                while parent != 0 {
+                    parent = rows
+                        .iter()
+                        .find(|r| r.id == parent)
+                        .expect("validated parent")
+                        .parent;
+                    depth += 1;
+                }
+                (depth, row)
+            })
+            .collect::<Vec<_>>();
+        ordered.sort_by_key(|(depth, _)| std::cmp::Reverse(*depth));
+        for (_, row) in &ordered {
+            let children = rows
+                .iter()
+                .filter(|r| r.parent == row.id)
+                .map(|r| objects[&r.id].clone())
+                .collect::<Vec<_>>();
+            let declared = objects[&row.id].get_children(&row.name)?;
+            if declared.iter().any(|d| {
+                !rows
+                    .iter()
+                    .any(|r| r.parent == row.id && r.name == d.name && r.type_name == d.type_name)
+            }) {
+                return Err(Status::NotImplemented.error());
+            }
+            self.initialize(row.id, &objects[&row.id], &children)?;
+        }
+        ordered.sort_by_key(|(depth, _)| *depth);
+        for (_, row) in ordered {
+            let provider = &objects[&row.id];
+            self.open_tracked(row, provider, cancellation.clone())
+                .await?;
+            if row.mode == ProviderMode::Active {
+                provider.recover_checkpoint(cancellation.clone()).await?;
+            }
+        }
+        Ok(())
+    }
+
+    fn adopt(&self, row: &Metadata, provider: &Provider) -> Result<()> {
+        let mut opened = self.opened.lock().unwrap();
+        if opened.len() >= 128 {
+            return Err(Status::InsufficientResources.error());
+        }
+        if opened.iter().any(|(id, _)| *id == row.id) {
+            return Err(Status::InvalidOperation.error());
+        }
+        opened.push((row.id, provider.clone()));
+        self.owner.manager.directory.entries.lock().unwrap().insert(
+            row.id,
+            ProviderEntry {
+                provider: provider.clone(),
+                mode: row.mode,
+                deleting_by: None,
+            },
+        );
+        Ok(())
+    }
+
+    async fn close_one(provider: &Provider, cancellation: Cancellation) {
+        if provider.close(cancellation).await.is_err() {
+            provider.abort();
+        }
+    }
+
+    async fn open_tracked(
+        &self,
+        row: &Metadata,
+        provider: &Provider,
+        cancellation: Cancellation,
+    ) -> Result<()> {
+        provider.open(cancellation).await?;
+        if let Err(error) = self.adopt(row, provider) {
+            Self::close_one(provider, Cancellation::default()).await;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    async fn open_for_redo(&self, row: &Metadata, provider: &Provider) -> Result<()> {
+        provider.open(Cancellation::default()).await?;
+        let ready = async {
+            provider.recover_checkpoint(Cancellation::default()).await?;
+            let role = self.owner.manager.get_role();
+            match role {
+                ReplicaRole::ActiveSecondary => {
+                    provider
+                        .change_role(ReplicaRole::IdleSecondary, Cancellation::default())
+                        .await?;
+                }
+                ReplicaRole::Primary | ReplicaRole::IdleSecondary => {}
+                _ => return Err(Status::InvalidOperation.error()),
+            }
+            provider.change_role(role, Cancellation::default()).await?;
+            self.adopt(row, provider)
+        }
+        .await;
+        if ready.is_err() {
+            Self::close_one(provider, Cancellation::default()).await;
+        }
+        ready
+    }
+
+    pub(super) async fn install(
+        &self,
+        row: Metadata,
+        provider: Provider,
+        copy: bool,
+    ) -> Result<Vec<CopiedMetadata>> {
+        let registry = &self.owner.registry;
+        self.initialize(row.id, &provider, &registry.staged_children(row.id))?;
+        let tree = registry.stage(row, provider)?;
+        let mut installed = Vec::new();
+        for (row, provider) in tree {
+            // Full copy adopts immediately after Open. Redo must instead
+            // close on Recover/ChangeRole failure before returning to Apply.
+            if copy {
+                self.open_tracked(&row, &provider, Cancellation::default())
+                    .await?;
+            } else {
+                self.open_for_redo(&row, &provider).await?;
+            }
+            let metadata = CopiedMetadata {
+                id: row.id,
+                mode: row.mode,
+            };
+            registry.publish_provider(row);
+            if copy && metadata.mode == ProviderMode::Active {
+                provider.recover_checkpoint(Cancellation::default()).await?;
+                provider
+                    .change_role(ReplicaRole::IdleSecondary, Cancellation::default())
+                    .await?;
+                provider.begin_setting_current_state().await?;
+            }
+            installed.push(metadata);
+        }
+        Ok(installed)
+    }
+
+    pub(super) async fn resurrect(&self, provider: &Provider) -> Result<()> {
+        provider.begin_setting_current_state().await?;
+        provider
+            .end_setting_current_state(Cancellation::default())
+            .await?;
+        if self.owner.manager.get_role() == ReplicaRole::ActiveSecondary {
+            provider
+                .change_role(ReplicaRole::ActiveSecondary, Cancellation::default())
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn change_roles(
+        providers: &[Provider],
+        role: ReplicaRole,
+        cancellation: &Cancellation,
+    ) -> Result<()> {
+        await_all(
+            providers
+                .iter()
+                .map(|provider| {
+                    let provider = provider.clone();
+                    let cancellation = cancellation.clone();
+                    Box::pin(async move { provider.change_role(role, cancellation).await })
+                        as ApiFuture<'static, ()>
+                })
+                .collect(),
+        )
+        .await
+    }
+
+    pub(super) async fn change_role(
+        &self,
+        role: ReplicaRole,
+        cancellation: Cancellation,
+    ) -> Result<()> {
+        let mut active = Vec::new();
+        let mut deleted = Vec::new();
+        for entry in self
+            .owner
+            .manager
+            .directory
+            .entries
+            .lock()
+            .unwrap()
+            .values()
+        {
+            if entry.mode == ProviderMode::Active {
+                active.push(entry.provider.clone());
+            } else if role == ReplicaRole::None {
+                deleted.push(entry.provider.clone());
+            }
+        }
+        Self::change_roles(&active, role, &cancellation).await?;
+        if role != ReplicaRole::None {
+            return Ok(());
+        }
+        Self::change_roles(&deleted, role, &cancellation).await?;
+        await_all(
+            active
+                .into_iter()
+                .chain(deleted)
+                .map(|provider| {
+                    let cancellation = cancellation.clone();
+                    Box::pin(async move { provider.remove_state(cancellation).await })
+                        as ApiFuture<'static, ()>
+                })
+                .collect(),
+        )
+        .await
+    }
+
+    pub(super) async fn retire(&self, id: StateProviderId) -> Result<()> {
+        let directory = &self.owner.manager.directory;
+        let provider = directory.entry(id)?.provider;
+        provider
+            .change_role(ReplicaRole::None, Cancellation::default())
+            .await?;
+        provider.remove_state(Cancellation::default()).await?;
+        Self::close_one(&provider, Cancellation::default()).await;
+        directory.entries.lock().unwrap().remove(&id);
+        self.opened
+            .lock()
+            .unwrap()
+            .retain(|(opened, _)| *opened != id);
+        directory.retire_checkpoint_metadata(id);
+        Ok(())
+    }
+
+    pub(super) async fn close(&self, cancellation: Cancellation) -> Result<()> {
+        let opened = std::mem::take(&mut *self.opened.lock().unwrap());
+        await_all(
+            opened
+                .into_iter()
+                .map(|(_, provider)| {
+                    let cancellation = cancellation.clone();
+                    Box::pin(async move {
+                        Self::close_one(&provider, cancellation).await;
+                        Ok(())
+                    }) as ApiFuture<'static, ()>
+                })
+                .collect(),
+        )
+        .await
+    }
+}

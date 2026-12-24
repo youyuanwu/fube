@@ -45,11 +45,9 @@ impl CopySender {
         upto: i64,
         target: Option<CopyContext>,
     ) -> Result<Arc<Self>> {
-        let maintenance = runtime.maintenance();
         #[cfg(test)]
-        maintenance.copy_selection_entered.complete(Ok(()));
-        let consistency = maintenance.consistency.clone();
-        let held = consistency.lock().await;
+        runtime.checkpoints.copy_selection_entered.complete(Ok(()));
+        let held = runtime.checkpoints.consistency.lock().await;
         let selected = Self::select(runtime, upto, target);
         drop(held); // native releases descriptor/reader lock BEFORE state capture
         let selected = selected?;

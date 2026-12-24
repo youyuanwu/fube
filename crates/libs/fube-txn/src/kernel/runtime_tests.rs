@@ -1,4 +1,4 @@
-//! Corrective admission counterexamples over actual native-issued fube-data.
+//! Admission, replication and group commit through a runtime-created V1 replicator.
 use super::{
     processor::{ControlledLower, KernelManager, ProcessingRole},
     provider::{PointEvent, PointProvider, ProviderDirectory},
@@ -110,7 +110,7 @@ impl IStatefulServiceReplica for Replica {
         })
     }
     fn change_role(&self, _: ReplicaRole, _: Cancellation) -> ApiFuture<'_, String> {
-        Box::pin(async { Ok("model://corrective-admission".into()) })
+        Box::pin(async { Ok("model://admission".into()) })
     }
     fn close(&self, _: Cancellation) -> ApiFuture<'_, ()> {
         Box::pin(async { Ok(()) })
@@ -308,7 +308,7 @@ fn payload(key: i64) -> OperationData {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn corrective_async_retry_after_timer_uses_actual_lower_not_lost_entry() {
+async fn async_retry_after_timer_uses_actual_lower_not_lost_entry() {
     let f = Fixture::new(true).await;
     f.host
         .configure(NativeReplicaSetConfiguration {
@@ -371,7 +371,46 @@ async fn corrective_async_retry_after_timer_uses_actual_lower_not_lost_entry() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn corrective_sync_begin_add_then_entry_free_async_end_reconcile_once() {
+async fn invalid_transaction_chains_do_not_consume_lower_lsns() {
+    use crate::ITransactionManager;
+    let f = Fixture::new(true).await;
+    let tx = f.manager.new_transaction().unwrap();
+    let manager = f.manager.clone();
+    let writes = tx.clone();
+    f.native
+        .execution()
+        .try_reserve()
+        .unwrap()
+        .run_owned(move || {
+            let begin = || {
+                manager.begin_transaction(writes.as_ref(), None, None, Some(payload(1)), 10, None)
+            };
+            let add =
+                || manager.add_operation(writes.as_ref(), None, None, Some(payload(2)), 10, None);
+            assert_eq!(
+                add().unwrap_err().kind(),
+                fube_runtime::ErrorKind::InvalidArgument
+            );
+            begin()?;
+            assert_eq!(
+                begin().unwrap_err().kind(),
+                fube_runtime::ErrorKind::InvalidArgument
+            );
+            add()
+        })
+        .await
+        .unwrap();
+    assert_eq!(f.lower.get_current_progress().unwrap(), 3);
+    assert_eq!(f.manager.tail(), 3);
+    let abort = f.manager.abort_transaction(tx);
+    f.until(4).await;
+    f.barrier().await;
+    assert_eq!(abort.await.unwrap(), 4);
+    f.runtime.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_begin_add_then_entry_free_async_end_reconcile_once() {
     let f = Fixture::new(true).await;
     let transaction = f.manager.new_transaction().unwrap();
     transaction
@@ -411,7 +450,7 @@ async fn corrective_sync_begin_add_then_entry_free_async_end_reconcile_once() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn corrective_publication_rejects_recursive_async_lower_before_admission_lock() {
+async fn publication_rejects_recursive_async_lower_before_admission_lock() {
     use std::task::{Context, Poll, Waker};
     let f = Fixture::new(true).await;
     let result = f
@@ -440,7 +479,7 @@ async fn corrective_publication_rejects_recursive_async_lower_before_admission_l
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn corrective_rejected_capture_disposal_does_not_block_lower_owner() {
+async fn rejected_capture_disposal_does_not_block_lower_owner() {
     use super::{
         named,
         record::{Record, RecordKind},
@@ -587,6 +626,69 @@ async fn native_first_primary_group_and_idle_barriers_make_real_commits_live() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn promotion_retries_unavailable_quorum_only_in_its_own_generation() {
+    let f = Fixture::new(true).await;
+    f.no_quorum().await;
+    for retire in [true, false] {
+        let before = f.manager.faults.observed().len();
+        f.runtime.become_primary(&f.manager).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while f.manager.faults.observed().len() == before {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(super::status::Status::NoWriteQuorum.matches(&f.manager.faults.observed()[before]));
+        assert_eq!(f.manager.tail(), 1);
+        if !retire {
+            f.configure().await;
+            f.runtime.group_idle().await;
+            assert_eq!((f.manager.tail(), f.manager.stable()), (2, 2));
+        }
+        tokio::time::timeout(Duration::from_secs(2), f.runtime.stop())
+            .await
+            .expect("retirement must interrupt retries without a quorum");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_async_commit_can_apply_before_establishment_barrier_quorum() {
+    use super::record::RecordKind;
+    let f = Fixture::new(true).await;
+    f.runtime.enable_barriers(&f.manager).unwrap();
+    f.withheld_quorum().await;
+    let transaction = f.manager.new_transaction().unwrap();
+    transaction
+        .add_operation(None, None, Some(payload(1)), 10, None)
+        .unwrap();
+    let commit = transaction.commit();
+    f.until(2).await;
+    let barrier = f.manager.activity(2);
+    assert!(matches!(
+        barrier.node.record().kind,
+        RecordKind::Barrier { .. }
+    ));
+    let applied = tokio::time::timeout(Duration::from_secs(2), async {
+        while f.manager.tail() < 3 {
+            tokio::task::yield_now().await;
+        }
+        f.manager.activity(3).apply.wait().await
+    })
+    .await;
+    let pending = !barrier.replication.is_completed();
+    f.configure().await;
+    commit.await.unwrap();
+    f.runtime.stop().await;
+    assert!(pending);
+    applied
+        .expect("first write stalled behind barrier quorum")
+        .as_ref()
+        .clone()
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_apply_visibility_precedes_actual_quorum_and_unlock_on_accepted_failure() {
     use crate::{TransactionBase, TransactionState};
     let f = Fixture::new(true).await;
@@ -718,7 +820,7 @@ async fn native_runtime_bounds_live_cache_and_snapshot_ownership_before_lower_as
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn fidelity_group_barrier_obeys_native_queue_full_backoff_then_actual_retirement() {
+async fn group_barrier_obeys_native_queue_full_backoff_then_actual_retirement() {
     let settings = fube_data::Settings {
         queue_operations: 1,
         operation_bytes: 4096,
@@ -799,7 +901,7 @@ async fn fidelity_group_barrier_obeys_native_queue_full_backoff_then_actual_reti
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn fidelity_end_and_barrier_share_queue_full_with_ordinary_writes_and_transaction_retries() {
+async fn end_and_barrier_share_queue_full_with_ordinary_writes_and_transaction_retries() {
     use super::record::{Record, RecordKind};
     use crate::TransactionBase;
     let f = Fixture::using_settings(
@@ -901,7 +1003,7 @@ async fn fidelity_end_and_barrier_share_queue_full_with_ordinary_writes_and_tran
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn fidelity_native_upper_throttle_applies_only_to_begin_operation_not_end_or_barrier() {
+async fn native_upper_throttle_applies_only_to_begin_operation_not_end_or_barrier() {
     let f = Fixture::new(true).await;
     let transaction = f.manager.new_transaction().unwrap();
     transaction
@@ -944,7 +1046,7 @@ async fn fidelity_native_upper_throttle_applies_only_to_begin_operation_not_end_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase1d_later_group_applies_while_earlier_barrier_quorum_is_pending() {
+async fn later_group_applies_while_earlier_barrier_quorum_is_pending() {
     let f = Fixture::new(true).await;
     f.runtime.enable_barriers(&f.manager).unwrap();
     let warm = f.manager.new_transaction().unwrap();
@@ -992,7 +1094,7 @@ async fn phase1d_later_group_applies_while_earlier_barrier_quorum_is_pending() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn corrective_quorum_completes_retained_activity_while_upper_has_lsn_gap() {
+async fn quorum_completes_retained_activity_while_upper_has_lsn_gap() {
     use super::{
         named,
         record::{Record, RecordKind},
@@ -1003,22 +1105,24 @@ async fn corrective_quorum_completes_retained_activity_while_upper_has_lsn_gap()
     let (release, resumed) = std::sync::mpsc::sync_channel(1);
     *f.runtime.publication_pause.lock().unwrap() = Some((2, entered, resumed));
     let a = f.manager.new_transaction().unwrap();
-    let first = f.runtime.admit_async(
-        f.manager.clone(),
-        Record {
-            lsn: -1,
-            kind: RecordKind::Begin {
-                transaction_id: a.get_transaction_id(),
-                single: true,
-                metadata: Some(named::encode(10, None).unwrap()),
-                undo: None,
-                redo: Some(payload(1)),
-            },
+    let record = Record {
+        lsn: -1,
+        kind: RecordKind::Begin {
+            transaction_id: a.get_transaction_id(),
+            single: true,
+            metadata: Some(named::encode(10, None).unwrap()),
+            undo: None,
+            redo: Some(payload(1)),
         },
-        Some(a),
-        None,
-    );
+    };
+    let first = f
+        .runtime
+        .admit_async(f.manager.clone(), record.clone(), Some(a.clone()), None);
     received.recv_timeout(Duration::from_secs(1)).unwrap();
+    let overlapping = f
+        .runtime
+        .admit_async(f.manager.clone(), record, Some(a), None)
+        .await;
     let b = f.manager.new_transaction().unwrap();
     let later = f
         .runtime
@@ -1049,6 +1153,8 @@ async fn corrective_quorum_completes_retained_activity_while_upper_has_lsn_gap()
     first.result.wait().await.as_ref().clone().unwrap();
     later.result.wait().await.as_ref().clone().unwrap();
     f.runtime.drained().await;
+    assert!(overlapping
+        .is_err_and(|error| super::status::Status::MultithreadedTransactions.matches(&error)));
     quorum.unwrap().as_ref().clone().unwrap();
     assert_eq!(tail_before_gap, 1);
     assert_eq!(queued, vec![3]);
@@ -1071,7 +1177,7 @@ async fn corrective_quorum_completes_retained_activity_while_upper_has_lsn_gap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn corrective_flush_extraction_and_dispatch_enqueue_cannot_be_overtaken() {
+async fn flush_extraction_and_dispatch_enqueue_cannot_be_overtaken() {
     let provider = PointProvider::preinitialized("fabric:/point");
     let directory = ProviderDirectory::preinitialized(
         [(10, provider.clone() as Arc<dyn crate::IStateProvider2>)],
@@ -1086,16 +1192,15 @@ async fn corrective_flush_extraction_and_dispatch_enqueue_cannot_be_overtaken() 
         Arc::new(RetryRuntime::default()),
     );
     let transaction = manager.new_transaction().unwrap();
-    manager
-        .admit_operation(
-            transaction,
-            super::named::encode(10, None).unwrap(),
-            None,
-            Some(payload(1)),
-            None,
-            Some(true),
-        )
-        .unwrap();
+    let committed = crate::ITransactionManager::begin_transaction_async(
+        manager.as_ref(),
+        transaction,
+        None,
+        None,
+        Some(payload(1)),
+        10,
+        None,
+    );
     let (entered, received) = std::sync::mpsc::sync_channel(1);
     let (release, resumed) = std::sync::mpsc::sync_channel(1);
     *manager.flush_extracted.lock().unwrap() = Some((entered, resumed));
@@ -1124,14 +1229,7 @@ async fn corrective_flush_extraction_and_dispatch_enqueue_cannot_be_overtaken() 
     b.join().unwrap();
     manager.replication(2, Ok(()));
     manager.replication(3, Ok(()));
-    manager
-        .activity(2)
-        .result
-        .wait()
-        .await
-        .as_ref()
-        .clone()
-        .unwrap();
+    assert_eq!(committed.await.unwrap(), 2);
     manager
         .activity(3)
         .result

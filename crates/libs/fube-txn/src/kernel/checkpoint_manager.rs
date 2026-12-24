@@ -1,13 +1,15 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-//! Native LogTruncationManager/CheckpointManager runtime policy and physical
-//! ownership. Ordinary allocation only; no guaranteed hard-limit progress.
+//! SF CheckpointManager.cpp:140-191,368-520,727-799,882-955,1071-1098,1642-1706.
+//! Own checkpoint and head-truncation lifetimes across role changes. The
+//! coordinator runs provider callbacks; LogTruncationManager owns size policy.
 use super::{
     checkpoint::{
         CheckpointActivity, CheckpointCoordinator, CheckpointIo, FlushReason, PhysicalRecord,
         VoidFuture,
     },
+    log_truncation_manager::LogTruncationManager,
     map::RecordNode,
     processor::{Activity, KernelManager, ProcessingRole},
     record::{Record, RecordKind},
@@ -19,7 +21,7 @@ use super::{
 use crate::{ApiFuture, Cancellation, Error, Result};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
-    Arc, Mutex, Weak,
+    Arc, Mutex, MutexGuard, Weak,
 };
 #[derive(Default)]
 struct Live {
@@ -33,56 +35,8 @@ impl Drop for Work {
         self.0.changed.notify_waiters();
     }
 }
-#[derive(Clone)]
-pub(crate) struct LogSettings {
-    pub(crate) checkpoint_mb: u64,
-    pub(crate) min_log_mb: u64,
-    pub(crate) truncate_factor: u64,
-    pub(crate) throttle_factor: u64,
-}
-impl Default for LogSettings {
-    fn default() -> Self {
-        Self {
-            checkpoint_mb: 50,
-            min_log_mb: 50,
-            truncate_factor: 2,
-            throttle_factor: 4,
-        }
-    }
-}
-impl LogSettings {
-    pub(crate) fn index_interval(&self) -> u64 {
-        self.checkpoint() / 50
-    }
-    fn checkpoint(&self) -> u64 {
-        self.checkpoint_mb * 1024 * 1024
-    }
-    fn min_log(&self) -> u64 {
-        self.min_log_mb * 1024 * 1024
-    }
-    fn throttle(&self) -> u64 {
-        self.checkpoint().max(self.min_log()) * self.throttle_factor
-    }
-    pub(crate) fn validate(&self) -> Result<()> {
-        if self.checkpoint_mb == 0
-            || self.min_log_mb == 0
-            || self.checkpoint_mb > 1024
-            || self.min_log_mb > 1024
-            || self.truncate_factor < 2
-            || self.throttle_factor <= self.truncate_factor
-            || self
-                .throttle_factor
-                .checked_mul(self.checkpoint().max(self.min_log()))
-                .is_none()
-            || self.truncate_factor.checked_mul(self.min_log()).is_none()
-        {
-            return Err(Status::InvalidParameter.error());
-        }
-        Ok(())
-    }
-}
 pub(crate) struct Truncation {
-    phase: Mutex<TruncationPhase>,
+    state: Mutex<TruncationState>,
     pub(crate) lsn: i64,
     pub(crate) position: u64,
     pub(crate) ready: Completion<()>,
@@ -90,7 +44,7 @@ pub(crate) struct Truncation {
     pub(crate) done: Completion<()>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum TruncationPhase {
+enum TruncationState {
     Invalid,
     Ready,
     Applied,
@@ -100,17 +54,19 @@ enum TruncationPhase {
 }
 impl Truncation {
     fn abort_if_ready(&self) {
-        let mut phase = self.phase.lock().unwrap();
-        if matches!(*phase, TruncationPhase::Invalid | TruncationPhase::Ready) {
-            *phase = TruncationPhase::Aborted;
+        let mut state = self.state.lock().unwrap();
+        if matches!(*state, TruncationState::Invalid | TruncationState::Ready) {
+            *state = TruncationState::Aborted;
         }
     }
 }
+#[derive(Default)]
 struct Pending {
+    cancel: Cancellation,
     checkpoint: Option<(Arc<CheckpointCoordinator>, Arc<CheckpointActivity>)>,
     truncate: Option<Arc<Truncation>>,
 }
-pub(crate) struct Maintenance {
+pub(super) struct CheckpointManager {
     pub(crate) consistency: Arc<tokio::sync::Mutex<()>>,
     #[cfg(test)]
     pub(crate) copy_selection_entered: Completion<()>,
@@ -119,9 +75,8 @@ pub(crate) struct Maintenance {
     live: Arc<Live>,
     weak: Weak<Self>,
     runtime: Weak<VolatileRuntime>,
-    settings: LogSettings,
+    policy: LogTruncationManager,
     pending: Mutex<Pending>,
-    cancel: Mutex<Cancellation>,
     #[cfg(test)]
     pub(crate) flush_gate: Mutex<Option<Completion<()>>>,
 }
@@ -190,7 +145,12 @@ impl CheckpointIo for Io {
             let runtime = self.runtime();
             let manager = &runtime.owner.manager;
             tokio::select! {
-                _ = manager.stable_permission(lsn) => {},
+                result = manager.stable_permission(lsn) => {
+                    if let Err(error) = result {
+                        self.error.lock().unwrap().get_or_insert(error);
+                        return;
+                    }
+                },
                 _ = self.cancel.cancelled() => {},
             }
             if !self.cancel.is_cancelled() && manager.stable() >= lsn {
@@ -243,10 +203,9 @@ impl CheckpointIo for Io {
         Box::pin(async move { self.status_value() })
     }
 }
-impl Maintenance {
-    pub(crate) fn new(runtime: Weak<VolatileRuntime>, settings: LogSettings) -> Result<Arc<Self>> {
-        settings.validate()?;
-        Ok(Arc::new_cyclic(|weak| Self {
+impl CheckpointManager {
+    pub(super) fn new(runtime: Weak<VolatileRuntime>, policy: LogTruncationManager) -> Arc<Self> {
+        Arc::new_cyclic(|weak| Self {
             consistency: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(test)]
             copy_selection_entered: Completion::new(),
@@ -255,15 +214,11 @@ impl Maintenance {
             live: Arc::new(Live::default()),
             weak: weak.clone(),
             runtime,
-            settings,
-            pending: Mutex::new(Pending {
-                checkpoint: None,
-                truncate: None,
-            }),
-            cancel: Mutex::new(Cancellation::default()),
+            policy,
+            pending: Mutex::default(),
             #[cfg(test)]
             flush_gate: Mutex::new(None),
-        }))
+        })
     }
     fn runtime(&self) -> Arc<VolatileRuntime> {
         self.runtime.upgrade().unwrap()
@@ -276,7 +231,7 @@ impl Maintenance {
         Work(self.live.clone())
     }
     pub(crate) fn resume(&self) {
-        *self.cancel.lock().unwrap() = Cancellation::default();
+        self.pending.lock().unwrap().cancel = Cancellation::default();
     }
     #[cfg(test)]
     pub(crate) fn pending_truncation(&self) -> Option<Arc<Truncation>> {
@@ -292,28 +247,23 @@ impl Maintenance {
             .map(|(_, a)| a.clone())
     }
     pub(crate) async fn stop(&self) {
+        // Fence new work in the same critical section that snapshots its owners.
         let (cp, trunc) = {
             let pending = self.pending.lock().unwrap();
+            if let Some((_, cp)) = &pending.checkpoint {
+                cp.abort_if_ready();
+            }
+            if let Some(trunc) = &pending.truncate {
+                trunc.abort_if_ready();
+            }
+            pending.cancel.cancel();
             (pending.checkpoint.clone(), pending.truncate.clone())
         };
-        if let Some((_, cp)) = &cp {
-            cp.abort_if_ready();
-        }
-        if let Some(trunc) = &trunc {
-            trunc.abort_if_ready();
-        }
-        self.cancel.lock().unwrap().cancel();
         if let Some((coordinator, cp)) = cp {
-            let _ = cp.phase1.wait().await;
+            let _ = cp.perform_done.wait().await;
             if cp.first_copy {
-                coordinator.abort_first_copy(cp).await;
-                self.pending.lock().unwrap().checkpoint = None;
-                self.manager()
-                    .memory()
-                    .unwrap()
-                    .lock()
-                    .unwrap()
-                    .abort_checkpoint();
+                coordinator.abort_first_copy(cp.clone()).await;
+                self.retire_checkpoint(&cp, true);
             } else {
                 let _ = cp.finished.wait().await;
             }
@@ -335,9 +285,9 @@ impl Maintenance {
         &self,
         first_copy: bool,
     ) -> Result<Option<Arc<CheckpointActivity>>> {
-        let result = self
-            .manager()
-            .runtime_checkpoint(|lsn| self.begin_checkpoint_at(lsn, first_copy))?;
+        let result = self.manager().runtime_checkpoint(|lsn| {
+            self.begin_checkpoint_at(lsn, first_copy, self.pending.lock().unwrap())
+        })?;
         if result.is_some() && !first_copy {
             self.runtime().request_group_commit();
         }
@@ -347,24 +297,26 @@ impl Maintenance {
         &self,
         lsn: i64,
         first_copy: bool,
+        mut pending: MutexGuard<'_, Pending>,
     ) -> Result<Option<(Arc<Activity>, Arc<CheckpointActivity>)>> {
-        if self.cancel.lock().unwrap().is_cancelled() {
-            return Err(Status::ObjectClosed.error());
-        }
         let manager = self.manager();
-        if manager.faults.is_closing() {
+        if pending.cancel.is_cancelled() || manager.faults.is_closing() {
             return Err(Status::ObjectClosed.error());
         }
-        let mut pending = self.pending.lock().unwrap();
-        if pending
-            .checkpoint
-            .as_ref()
-            .is_some_and(|(_, a)| a.finished.is_completed())
-        {
-            pending.checkpoint = None;
-        }
-        if pending.checkpoint.is_some() {
+        if first_copy && manager.role() == ProcessingRole::Primary {
             return Err(Status::InvalidOperation.error());
+        }
+        if let Some((_, previous)) = &pending.checkpoint {
+            if !previous.finished.is_completed() {
+                return Err(Status::InvalidOperation.error());
+            }
+            // The previous owner's retirement task may not have run yet.
+            let memory = manager.memory().unwrap();
+            let mut log = memory.lock().unwrap();
+            if log.pending.is_some() {
+                log.abort_checkpoint();
+            }
+            pending.checkpoint = None;
         }
         let earliest = manager.map.earliest_pending(lsn);
         if earliest.failed_barrier_check {
@@ -395,14 +347,13 @@ impl Maintenance {
             .physical_position
             .store(descriptor.begin_position, Ordering::Release);
         *begin.checkpoint_prepared.lock().unwrap() = Some(Completion::new());
-        let token = self.cancel.lock().unwrap().clone();
         let coordinator = CheckpointCoordinator::with_consistency(
             manager.directory.clone(),
             Arc::new(Io {
                 lifecycle_applied: std::sync::atomic::AtomicBool::new(false),
                 runtime: self.runtime.clone(),
                 begin: begin.clone(),
-                cancel: token.clone(),
+                cancel: pending.cancel.clone(),
                 error: Mutex::new(None),
             }),
             manager.faults.clone(),
@@ -412,37 +363,35 @@ impl Maintenance {
         let guard = (!first_copy).then(|| self.work());
         pending.checkpoint = Some((coordinator, activity.clone()));
         drop(pending);
-        if !first_copy {
+        if let Some(guard) = guard {
             let owner = self.weak.upgrade().unwrap();
             let work = activity.clone();
-            let guard = guard.unwrap();
             drop(own(Box::pin(async move {
                 let _guard = guard;
-                let result = work.finished.wait().await.as_ref().clone();
-                let retired = {
-                    let mut pending = owner.pending.lock().unwrap();
-                    let current = pending
-                        .checkpoint
-                        .as_ref()
-                        .is_some_and(|(_, a)| Arc::ptr_eq(a, &work));
-                    if current {
-                        pending.checkpoint = None;
-                    }
-                    current
-                };
-                if result.is_err() && retired {
-                    owner
-                        .manager()
-                        .memory()
-                        .unwrap()
-                        .lock()
-                        .unwrap()
-                        .abort_checkpoint();
-                }
+                let result = work.finished.wait().await;
+                owner.retire_checkpoint(&work, result.is_err());
                 Ok(())
             })));
         }
         Ok(Some((begin, activity)))
+    }
+    fn retire_checkpoint(&self, activity: &Arc<CheckpointActivity>, failed: bool) {
+        let mut pending = self.pending.lock().unwrap();
+        if pending
+            .checkpoint
+            .as_ref()
+            .is_some_and(|(_, current)| Arc::ptr_eq(current, activity))
+        {
+            if failed {
+                self.manager()
+                    .memory()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .abort_checkpoint();
+            }
+            pending.checkpoint = None;
+        }
     }
     pub(crate) fn finish_copy(&self, upto: i64) -> ApiFuture<'static, ()> {
         let guard = self.work();
@@ -456,26 +405,7 @@ impl Maintenance {
             } else {
                 coordinator.cancel_first_copy(activity.clone(), upto).await
             };
-            let retired = {
-                let mut pending = owner.pending.lock().unwrap();
-                let current = pending
-                    .checkpoint
-                    .as_ref()
-                    .is_some_and(|(_, a)| Arc::ptr_eq(a, &activity));
-                if current {
-                    pending.checkpoint = None;
-                }
-                current
-            };
-            if result.is_err() && retired {
-                owner
-                    .manager()
-                    .memory()
-                    .unwrap()
-                    .lock()
-                    .unwrap()
-                    .abort_checkpoint();
-            }
+            owner.retire_checkpoint(&activity, result.is_err());
             result
         }))
     }
@@ -489,141 +419,92 @@ impl Maintenance {
             return;
         }
         coordinator.abort_first_copy(activity.clone()).await;
-        let retired = {
-            let mut pending = self.pending.lock().unwrap();
-            let current = pending
-                .checkpoint
-                .as_ref()
-                .is_some_and(|(_, a)| Arc::ptr_eq(a, &activity));
-            if current {
-                pending.checkpoint = None;
-            }
-            current
-        };
-        if retired {
-            self.manager()
-                .memory()
-                .unwrap()
-                .lock()
-                .unwrap()
-                .abort_checkpoint();
-        }
-    }
-    fn old_transactions(&self) -> Vec<i64> {
-        let manager = self.manager();
-        let memory = manager.memory().unwrap();
-        let memory = memory.lock().unwrap();
-        let tail = memory.tail_position;
-        let age = self.settings.checkpoint() / 2;
-        manager
-            .map
-            .pending()
-            .iter()
-            .filter(|node| {
-                memory
-                    .position_of(node)
-                    .is_some_and(|pos| tail > age && pos < tail - age)
-            })
-            .filter_map(|n| n.transaction_id())
-            .collect()
+        self.retire_checkpoint(&activity, true);
     }
     pub(crate) fn throttle(&self) -> Result<()> {
         let manager = self.manager();
         let memory = manager.memory().unwrap();
-        let memory = memory.lock().unwrap();
-        let used = memory.tail_position - memory.head_identity().0;
-        drop(memory);
-        if used > self.settings.throttle() {
+        let old = {
             let pending = self.pending.lock().unwrap();
-            let blocked = pending.checkpoint.is_some() || pending.truncate.is_some();
-            drop(pending);
-            if blocked {
+            let log = memory.lock().unwrap();
+            if !self.policy.should_throttle(&log) {
+                return Ok(());
+            }
+            if pending.checkpoint.is_some() || pending.truncate.is_some() {
                 return Err(Status::ServiceTooBusy.error());
             }
-            manager.abort_old(&self.old_transactions());
+            self.policy.old_transactions(&log, &manager.map)
+        };
+        if !old.is_empty() {
+            manager.transactions.abort_old(old);
         }
         Ok(())
     }
-    pub(crate) fn after_record(&self, record: &super::record::Record) -> Result<bool> {
-        if self.cancel.lock().unwrap().is_cancelled() {
-            return Ok(false);
-        }
-        if matches!(record.kind, super::record::RecordKind::UpdateEpoch { .. }) {
+    pub(crate) fn after_record(&self, record: &Record) -> Result<bool> {
+        if self.pending.lock().unwrap().cancel.is_cancelled()
+            || matches!(record.kind, RecordKind::UpdateEpoch { .. })
+        {
             return Ok(false);
         }
         let manager = self.manager();
-        let barrier = matches!(record.kind, super::record::RecordKind::Barrier { .. });
-        let mut requested = false;
-        if !barrier || manager.role() != ProcessingRole::Primary {
-            manager.index_if_needed(self.settings.checkpoint() / 50)?;
-            requested |= self.check_truncation()?;
+        if manager.role() == ProcessingRole::Primary {
+            if matches!(record.kind, RecordKind::Barrier { .. }) {
+                return Ok(false);
+            }
+        } else {
+            // Copy owns the first BeginCheckpoint at the recovered frontier.
+            let covered = manager.map.covered_prefix();
+            if record.lsn <= covered {
+                if record.lsn < covered {
+                    manager.index_if_needed(self.policy.index_interval())?;
+                }
+                return Ok(false);
+            }
         }
-        Ok(requested)
+        manager.index_if_needed(self.policy.index_interval())?;
+        self.check_truncation()
     }
     pub(crate) fn checkpoint_on_barrier(&self, lsn: i64) -> Result<Option<Arc<Activity>>> {
-        if self.cancel.lock().unwrap().is_cancelled() {
-            return Ok(None);
-        }
-        if self.pending.lock().unwrap().checkpoint.is_some() {
+        let pending = self.pending.lock().unwrap();
+        if pending.cancel.is_cancelled() || pending.checkpoint.is_some() {
             return Ok(None);
         }
         let manager = self.manager();
         let Some(memory) = manager.memory() else {
             return Ok(None);
         };
-        let requested = {
-            let memory = memory.lock().unwrap();
-            memory.completed.as_ref().is_some_and(|cp| {
-                memory.tail_position - cp.begin_position > self.settings.checkpoint()
-            })
+        let old = {
+            let log = memory.lock().unwrap();
+            if !self.policy.should_checkpoint(&log) {
+                return Ok(None);
+            }
+            self.policy.old_transactions(&log, &manager.map)
         };
-        if !requested {
-            return Ok(None);
-        }
-        let old = self.old_transactions();
         if !old.is_empty() {
             if manager.role() == ProcessingRole::Primary {
-                manager.abort_old(&old);
+                manager.transactions.abort_old(old);
             }
             return Ok(None);
         }
-        self.begin_checkpoint_at(lsn, false)
+        self.begin_checkpoint_at(lsn, false, pending)
             .map(|pair| pair.map(|(begin, _)| begin))
     }
     pub(crate) fn check_truncation(&self) -> Result<bool> {
         let mut pending = self.pending.lock().unwrap();
-        if pending.truncate.is_some() || self.cancel.lock().unwrap().is_cancelled() {
+        if pending.truncate.is_some() || pending.cancel.is_cancelled() {
             return Ok(false);
         }
         let manager = self.manager();
         let memory = manager.memory().unwrap();
-        let candidate = {
-            let memory = memory.lock().unwrap();
-            let Some(cp) = &memory.completed else {
+        let (position, lsn) = {
+            let mut log = memory.lock().unwrap();
+            let Some(position) = self.policy.truncation_candidate(&log) else {
                 return Ok(false);
             };
-            let head = memory.head_identity().0;
-            let tail = memory.tail_position;
-            if tail - head < self.settings.min_log() * self.settings.truncate_factor {
-                return Ok(false);
-            }
-            memory
-                .candidates()
-                .into_iter()
-                .rev()
-                .find(|(p, _)| {
-                    *p < cp.reader_position
-                        && p.saturating_sub(head) >= self.settings.checkpoint() / 2
-                        && tail - *p >= self.settings.min_log()
-                })
-                .map(|(p, _)| p)
+            (position, log.select_runtime_head(position)?)
         };
-        let Some(position) = candidate else {
-            return Ok(false);
-        };
-        let lsn = memory.lock().unwrap().select_runtime_head(position)?;
         let trunc = Arc::new(Truncation {
-            phase: Mutex::new(TruncationPhase::Invalid),
+            state: Mutex::new(TruncationState::Invalid),
             lsn,
             position,
             ready: Completion::new(),
@@ -631,10 +512,10 @@ impl Maintenance {
             done: Completion::new(),
         });
         pending.truncate = Some(trunc.clone());
+        let cancel = pending.cancel.clone();
+        let guard = self.work();
         drop(pending);
         let owner = self.weak.upgrade().unwrap();
-        let cancel = self.cancel.lock().unwrap().clone();
-        let guard = self.work();
         drop(own(Box::pin(async move {
             let _guard = guard;
             #[cfg(test)]
@@ -645,7 +526,6 @@ impl Maintenance {
                 }
             }
             let result: Result<()> = async {
-                let manager = owner.manager();
                 if cancel.is_cancelled() {
                     return Err(Status::ObjectClosed.error());
                 }
@@ -656,32 +536,38 @@ impl Maintenance {
                 {
                     return Err(error);
                 }
-                manager.memory().unwrap().lock().unwrap().flush();
+                let (failure, changed) = {
+                    let mut log = memory.lock().unwrap();
+                    log.flush();
+                    (log.writer_error(), log.changed.clone())
+                };
+                if let Some(error) = failure {
+                    manager
+                        .faults
+                        .process_log_error(manager.role(), error.clone());
+                    return Err(error);
+                }
                 {
-                    let mut phase = trunc.phase.lock().unwrap();
-                    if *phase == TruncationPhase::Aborted {
+                    let mut state = trunc.state.lock().unwrap();
+                    if *state == TruncationState::Aborted {
                         return Err(Status::ObjectClosed.error());
                     }
-                    *phase = TruncationPhase::Ready;
+                    *state = TruncationState::Ready;
                 }
                 trunc.ready.complete(Ok(()));
                 tokio::select! {
-                    _ = manager.stable_permission(trunc.lsn) => {},
+                    result = manager.stable_permission(trunc.lsn) => result?,
                     _ = cancel.cancelled() => return Err(Status::ObjectClosed.error()),
                 }
                 {
-                    let mut phase = trunc.phase.lock().unwrap();
-                    if *phase == TruncationPhase::Aborted || manager.faults.is_closing() {
+                    let mut state = trunc.state.lock().unwrap();
+                    if *state == TruncationState::Aborted || manager.faults.is_closing() {
                         return Err(Status::ObjectClosed.error());
                     }
-                    *phase = TruncationPhase::Applied;
+                    *state = TruncationState::Applied;
                     trunc.applied.complete(Ok(()));
                 }
                 loop {
-                    if manager.physical_truncate(position)? {
-                        break;
-                    }
-                    let changed = manager.memory().unwrap().lock().unwrap().changed.clone();
                     let wait = changed.notified();
                     tokio::pin!(wait);
                     wait.as_mut().enable();
@@ -698,23 +584,23 @@ impl Maintenance {
                 trunc.applied.complete(Err(error.clone()));
             }
             {
-                let mut phase = trunc.phase.lock().unwrap();
+                let mut state = trunc.state.lock().unwrap();
                 if result.is_ok() {
-                    *phase = TruncationPhase::Completed;
-                } else if *phase != TruncationPhase::Aborted {
-                    *phase = TruncationPhase::Faulted;
+                    *state = TruncationState::Completed;
+                } else if *state != TruncationState::Aborted {
+                    *state = TruncationState::Faulted;
                 }
             }
-            trunc.done.complete(result.clone());
             owner.pending.lock().unwrap().truncate = None;
+            trunc.done.complete(result.clone());
             if let Err(error) = result {
-                if !cancel.is_cancelled() {
-                    owner.manager().faults.report_checkpoint_fault(error);
+                if !cancel.is_cancelled() && manager.faults.log_error().is_none() {
+                    manager.faults.report_checkpoint_fault(error);
                 }
             }
             Ok(())
         })));
-        self.runtime().request_group_commit();
+        // TransactionManager requests group commit for an inserted TruncateHead.
         Ok(true)
     }
     pub(crate) fn safe_lsn(&self) -> i64 {
@@ -723,17 +609,12 @@ impl Maintenance {
         let memory = memory.lock().unwrap();
         memory.safe_provider_lsn()
     }
-    pub(crate) async fn block_secondary(&self, copy: bool) {
-        if copy {
-            return;
-        }
+    pub(crate) async fn block_secondary(&self) {
         let manager = self.manager();
         {
             let memory = manager.memory().unwrap();
             let memory = memory.lock().unwrap();
-            if memory.completed.is_none()
-                || memory.tail_position - memory.head_identity().0 <= self.settings.throttle()
-            {
+            if memory.completed.is_none() || !self.policy.should_throttle(&memory) {
                 return;
             }
         }

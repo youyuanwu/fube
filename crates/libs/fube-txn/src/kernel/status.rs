@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-//! Narrow native status identities at the A0/SDK boundary.
+//! Native status identities at the transaction kernel's SDK boundary.
 //!
 //! Native TransactionBase.cpp:192–209 retries exactly four statuses.
 //! SfStatus.h defines NTSTATUS; StatusConverter.cpp:15–67 maps SF HRESULTs.
