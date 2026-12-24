@@ -1,7 +1,9 @@
 //! Admission, replication and group commit through a runtime-created V1 replicator.
 use super::{
-    processor::{ControlledLower, KernelManager, ProcessingRole},
-    provider::{PointEvent, PointProvider, ProviderDirectory},
+    controlled_lower::ControlledLower,
+    point_provider::{PointEvent, PointProvider},
+    processor::{KernelManager, ProcessingRole},
+    provider::ProviderDirectory,
     runtime_lower::RuntimeLower,
     transaction::RetryRuntime,
 };

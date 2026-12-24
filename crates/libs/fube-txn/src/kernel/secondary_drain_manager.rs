@@ -10,7 +10,7 @@ use super::{
     copy::drain_state,
     copy_codec::{CopyHeader, CopyMessage, CopyMetadata, Stage},
     processor::KernelManager,
-    record::{Record, RecordKind},
+    record::{InformationEvent, Record, RecordKind},
     runtime::VolatileRuntime,
     runtime_owner::ProviderOwner,
     status::Status,
@@ -166,8 +166,8 @@ impl SecondaryDrainManager {
         result
     }
 
-    async fn boundary(&self, event: i32) -> Result<()> {
-        let boundary = self.owner.manager.local_boundary(12, event)?;
+    async fn boundary(&self, event: InformationEvent) -> Result<()> {
+        let boundary = self.owner.manager.information(event)?;
         boundary.flush.wait().await.as_ref().clone()?;
         boundary.apply.wait().await.as_ref().clone()?;
         boundary.processing.wait().await.as_ref().clone()
@@ -356,7 +356,7 @@ impl SecondaryDrainManager {
         if first.is_some_and(|copy| !copy.completed) {
             return Err(Status::Cancelled.error());
         }
-        self.boundary(2).await
+        self.boundary(InformationEvent::CopyFinished).await
     }
 
     async fn drain_replication(
@@ -383,7 +383,7 @@ impl SecondaryDrainManager {
             }
             self.acknowledge(operation, "replication")?;
         }
-        self.boundary(3).await
+        self.boundary(InformationEvent::ReplicationFinished).await
     }
 
     #[cfg(test)]

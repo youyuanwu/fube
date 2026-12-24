@@ -37,6 +37,7 @@ pub(crate) struct IdGenerator {
 
 impl IdGenerator {
     /// Initialize from a native tick sample; zero is allowed only as a test seed.
+    #[cfg(test)]
     pub(crate) fn new(initial_ticks: i64) -> Result<Self> {
         if initial_ticks < 0 {
             return Err(Error::InvalidInput("negative native identity clock"));

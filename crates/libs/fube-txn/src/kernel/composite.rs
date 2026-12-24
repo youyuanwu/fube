@@ -38,6 +38,7 @@ impl Composite {
             cleanup: self.0.execution().command_cleanup(),
         }))
     }
+    #[cfg(test)]
     pub(crate) fn owned_control<T: Clone + Send + Sync + 'static>(
         execution: &fube_runtime::extensions::ExecutionRuntime,
         work: ApiFuture<'static, T>,

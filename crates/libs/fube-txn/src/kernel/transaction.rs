@@ -167,6 +167,7 @@ impl KernelTransaction {
             .ok_or_else(|| Status::ObjectClosed.error())
     }
 
+    #[cfg(test)]
     pub(crate) fn has_cached_first(&self) -> bool {
         self.writes.lock().expect("writes poisoned").first.is_some()
     }

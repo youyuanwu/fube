@@ -3,10 +3,11 @@
 
 //! One logging primary generation. LoggingReplicatorImpl.cpp:611-672,989-1245.
 use super::{
+    group_commit_manager::GroupCommitManager,
     map::RecordNode,
     operation_processor::FaultState,
     processor::{Activity, KernelManager},
-    record::{Record, RecordKind},
+    record::Record,
     runtime_lower::RuntimeLower,
 };
 use crate::{Cancellation, Error, Result};
@@ -15,7 +16,8 @@ use std::{sync::Arc, time::Duration};
 #[derive(Default)]
 pub(super) struct PrimaryElection {
     established: tokio::sync::Mutex<bool>,
-    retired: Cancellation,
+    pub(super) retired: Cancellation,
+    pub(super) groups: GroupCommitManager,
 }
 
 impl PrimaryElection {
@@ -27,7 +29,7 @@ impl PrimaryElection {
     // waits for processing, and neither holds the election lock during quorum.
     pub(super) async fn establish(
         &self,
-        logging: &RuntimeLower,
+        logging: &Arc<RuntimeLower>,
         manager: &Arc<KernelManager>,
     ) -> Result<Option<Arc<Activity>>> {
         let mut established = self.established.lock().await;
@@ -40,12 +42,7 @@ impl PrimaryElection {
         let barrier = logging
             .admit_async(
                 manager.clone(),
-                Record {
-                    lsn: -1,
-                    kind: RecordKind::Barrier {
-                        last_stable_lsn: manager.stable(),
-                    },
-                },
+                Record::barrier(manager.stable()),
                 None,
                 None,
             )
@@ -56,7 +53,7 @@ impl PrimaryElection {
 
     pub(super) async fn reconcile(
         &self,
-        logging: &RuntimeLower,
+        logging: &Arc<RuntimeLower>,
         manager: &Arc<KernelManager>,
         pending: Vec<Arc<RecordNode>>,
     ) {

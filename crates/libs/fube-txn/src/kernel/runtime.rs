@@ -12,6 +12,7 @@ use super::{
     log_truncation_manager::LogTruncationManager,
     processor::KernelManager,
     provider::ProviderDirectory,
+    record::InformationEvent,
     registry::{Registry, RegistrySettings},
     runtime_lower::RuntimeLower,
     runtime_owner::ProviderOwner,
@@ -120,6 +121,7 @@ impl VolatileRuntime {
         let registry = Registry::new(metadata, &config.providers)?;
         let directory =
             ProviderDirectory::preinitialized(config.providers.clone(), Some(registry.clone()))?;
+        registry.metadata.bind(&directory);
         directory.set_local_callbacks(registry.clone());
         let manager = KernelManager::fresh(directory, Arc::new(RetryRuntime::default()));
         manager.fence_application();
@@ -238,6 +240,7 @@ impl VolatileRuntime {
     pub(crate) fn composite(&self) -> Arc<super::composite::Composite> {
         Arc::new(super::composite::Composite(self.shared()))
     }
+    #[cfg(test)]
     pub(crate) fn replicator(&self) -> Arc<super::composite::Composite> {
         self.composite()
     }
@@ -311,11 +314,11 @@ impl VolatileRuntime {
                 || matches!(role, ReplicaRole::None | ReplicaRole::Unknown)
             {
                 let event = if role == ReplicaRole::None {
-                    7
+                    InformationEvent::RemovingState
                 } else if role == ReplicaRole::Unknown {
-                    4
+                    InformationEvent::Closed
                 } else {
-                    5
+                    InformationEvent::PrimarySwap
                 };
                 self.logging()
                     .finish_generation(&self.owner.manager, event)
@@ -426,10 +429,16 @@ impl VolatileRuntime {
         self.owner.manager.fence_application();
         let drained = self.secondary.wait_for_drain().await;
         self.checkpoints.stop().await;
-        let processed = self
-            .logging()
-            .finish_generation(&self.owner.manager, 4)
-            .await;
+        // LoggingReplicatorImpl::CloseAsync leaves RemovingState as the final record.
+        let processed = if crate::ITransactionManager::get_role(self.owner.manager.as_ref())
+            == ReplicaRole::None
+        {
+            Ok(())
+        } else {
+            self.logging()
+                .finish_generation(&self.owner.manager, InformationEvent::Closed)
+                .await
+        };
         if let Err(error) = processed {
             // No physical record was fabricated. Report failed terminal attempt
             // independently of unresolved logical processing, keeping a strong

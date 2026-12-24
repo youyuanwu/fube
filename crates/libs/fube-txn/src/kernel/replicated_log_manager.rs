@@ -11,7 +11,7 @@ use super::{
     memory_log::{MemoryLog, ProgressEntry},
     operation_processor::FaultState,
     processor::{Activity, ProcessingRole},
-    record::{Record, RecordKind},
+    record::{InformationEvent, Record, RecordKind},
     status::Status,
 };
 use crate::{Epoch, Error, Result, SequenceNumber};
@@ -48,7 +48,7 @@ impl LogState {
         Ok(())
     }
 
-    fn release_before(&mut self, memory: &MemoryLog, physical_head: Option<u64>) {
+    fn release_before(&mut self, memory: &MemoryLog, physical_head: u64) {
         let retained: BTreeSet<_> = memory
             .entries
             .iter()
@@ -60,10 +60,10 @@ impl LogState {
             let keep = index >= old_flushed
                 || !activity.flush.is_completed()
                 || !activity.processing.is_completed()
-                || (matches!(activity.node.record().kind, RecordKind::Physical { .. })
-                    && physical_head.is_none_or(|head| {
-                        activity.physical_position.load(Ordering::Acquire) >= head
-                    }))
+                || (matches!(
+                    activity.node.record().kind,
+                    RecordKind::BeginCheckpoint | RecordKind::Information(_)
+                ) && activity.physical_position.load(Ordering::Acquire) >= physical_head)
                 || retained.contains(&Arc::as_ptr(&activity.node));
             index += 1;
             keep
@@ -99,10 +99,12 @@ impl ReplicatedLogManager {
         self.state.lock().unwrap().epoch
     }
 
+    #[cfg(test)]
     pub(super) fn records(&self) -> Vec<Arc<Activity>> {
         self.state.lock().unwrap().ordered.clone()
     }
 
+    #[cfg(test)]
     pub(super) fn queued_lsns(&self) -> Vec<SequenceNumber> {
         self.state.lock().unwrap().queue.keys().copied().collect()
     }
@@ -117,7 +119,10 @@ impl ReplicatedLogManager {
                 .collect::<Vec<_>>()
         };
         for activity in records {
-            if !matches!(activity.node.record().kind, RecordKind::Physical { .. }) {
+            if !matches!(
+                activity.node.record().kind,
+                RecordKind::BeginCheckpoint | RecordKind::Information(_)
+            ) {
                 let _ = activity.processing.wait().await;
             }
         }
@@ -179,19 +184,6 @@ impl ReplicatedLogManager {
         Ok(())
     }
 
-    pub(super) fn reclaim_memory(&self, position: u64) -> Result<bool> {
-        let mut log = self.state.lock().unwrap();
-        let Some(memory) = self.memory() else {
-            return Ok(false);
-        };
-        let mut memory = memory.lock().unwrap();
-        if !memory.reclaim(position)? {
-            return Ok(false);
-        }
-        log.release_before(&memory, None);
-        Ok(true)
-    }
-
     pub(super) fn physical_truncate(&self, position: u64) -> Result<bool> {
         let mut log = self.state.lock().unwrap();
         let memory = self.memory().ok_or_else(|| Status::ObjectClosed.error())?;
@@ -199,7 +191,7 @@ impl ReplicatedLogManager {
         if !memory.physical_truncate_selected(position)? {
             return Ok(false);
         }
-        log.release_before(&memory, Some(position));
+        log.release_before(&memory, position);
         Ok(true)
     }
 
@@ -216,37 +208,29 @@ impl ReplicatedLogManager {
         Ok(Some((activity, result)))
     }
 
-    pub(super) fn local_boundary(
+    pub(super) fn information(
         &self,
         map: &TransactionMap,
         role: ProcessingRole,
-        native_type: i32,
-        event: i32,
+        event: InformationEvent,
     ) -> Result<Arc<Activity>> {
-        if (native_type != 7 && native_type != 12)
-            || (native_type == 12 && !(1..=7).contains(&event))
-        {
-            return Err(Error::InvalidInput("unsupported native local boundary"));
-        }
         let mut log = self.state.lock().unwrap();
         let node = RecordNode::new(
             Record {
                 lsn: log.tail,
-                kind: RecordKind::Physical { native_type, event },
+                kind: RecordKind::Information(event),
             },
             None,
             None,
         )?;
         let activity = Activity::new(node, role == ProcessingRole::Primary);
-        if native_type == 12 {
-            if let Some(memory) = self.memory() {
-                let mut memory = memory.lock().unwrap();
-                activity
-                    .physical_position
-                    .store(memory.tail_position, Ordering::Release);
-                memory.information(event)?;
-                memory.flush();
-            }
+        if let Some(memory) = self.memory() {
+            let mut memory = memory.lock().unwrap();
+            activity
+                .physical_position
+                .store(memory.tail_position, Ordering::Release);
+            memory.information(event)?;
+            memory.flush();
         }
         log.insert_physical(map, &activity)?;
         Ok(activity)

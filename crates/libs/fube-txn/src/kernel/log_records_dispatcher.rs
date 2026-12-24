@@ -80,10 +80,8 @@ impl LogRecordsDispatcher {
                     activity.node.record().kind,
                     RecordKind::Barrier { .. }
                         | RecordKind::UpdateEpoch { .. }
-                        | RecordKind::Physical {
-                            native_type: 7 | 12,
-                            ..
-                        }
+                        | RecordKind::BeginCheckpoint
+                        | RecordKind::Information(_)
                 )
             {
                 return Some(Group {

@@ -46,6 +46,7 @@ pub(crate) enum Status {
     /// Explicitly excluded API.
     NotImplemented,
     /// Source copy corruption.
+    #[cfg(test)]
     InternalDbCorruption,
     /// Native state-manager read/access refusal.
     NotReadable,
@@ -75,6 +76,7 @@ impl Status {
             Self::InvalidParameter => 0x80070057,
             Self::InsufficientResources => 0x8007000e,
             Self::NotImplemented => 0x80004001,
+            #[cfg(test)]
             Self::InternalDbCorruption => 0xc00000e4,
         };
         bits as i32 as i64
@@ -97,6 +99,7 @@ impl Status {
                 Self::InvalidParameter => 0xc000000d,
                 Self::InsufficientResources => 0xc000009a,
                 Self::NotImplemented => 0xc0000002,
+                #[cfg(test)]
                 Self::InternalDbCorruption => 0xc00000e4,
                 _ => (self.code() as u32 & 0xffff) | 0xe0430000,
             };
@@ -125,6 +128,7 @@ impl Status {
     }
 
     /// Preserve exact four-status retry set, never classify by text.
+    #[cfg(test)]
     pub(crate) fn is_retryable(self) -> bool {
         matches!(
             self,

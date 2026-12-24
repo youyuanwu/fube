@@ -80,6 +80,7 @@ impl StateMachine {
     }
 
     /// Observe native abort reason separately from state.
+    #[cfg(test)]
     pub(crate) fn abort_reason(&self) -> AbortReason {
         self.state.lock().expect("state lock poisoned").abort_reason
     }
@@ -192,21 +193,13 @@ impl StateMachine {
     }
 
     /// Recognition-only atomic hook, not an enabled atomic execution API.
+    #[cfg(test)]
     pub(crate) fn begin_atomic_operation(&self) -> Result<()> {
         self.begin(TransactionState::Committing)
     }
 
-    /// Native atomic success uses the same predecessor as ordinary commit.
-    pub(crate) fn atomic_successful(&self) {
-        self.finish(TransactionState::Committing, TransactionState::Committed);
-    }
-
-    /// Native atomic failure uses the same predecessor as ordinary commit.
-    pub(crate) fn atomic_faulted(&self) {
-        self.finish(TransactionState::Committing, TransactionState::Faulted);
-    }
-
     /// Preserve the nonassigning native retry expression: remains Committing.
+    #[cfg(test)]
     pub(crate) fn atomic_retry(&self) {
         let state = self.state.lock().expect("state lock poisoned");
         assert_eq!(state.value, TransactionState::Committing);

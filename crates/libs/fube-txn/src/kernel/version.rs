@@ -170,6 +170,7 @@ impl VersionManager {
     }
 
     /// Observe duplicate registrations for deterministic bookkeeping evidence.
+    #[cfg(test)]
     pub(crate) fn registered_versions(&self) -> Vec<SequenceNumber> {
         self.inner
             .readers
@@ -185,16 +186,6 @@ impl VersionManager {
         self.inner
             .max_notifications
             .store(notifications, std::sync::atomic::Ordering::Release);
-    }
-
-    /// Reset native lifecycle lists/fence without synthesizing reader releases.
-    pub(crate) fn reuse(&self) {
-        *self.inner.readers.lock().expect("version readers poisoned") = Readers::default();
-        *self
-            .inner
-            .dispatching_barrier
-            .lock()
-            .expect("version fence poisoned") = None;
     }
 
     /// Sample and append while holding the exclusive native reader-list lock.

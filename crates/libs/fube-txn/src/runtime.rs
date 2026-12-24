@@ -18,10 +18,11 @@ use std::{path::PathBuf, sync::Arc};
 
 /// Native MB-based checkpoint/truncation policy for the volatile log.
 ///
-/// Defaults retain native 50 MiB checkpoint/minimum-log thresholds and factors
-/// 2/4. The finite Rust log may fill first: no checkpoint or preferential
-/// admission progress is promised at allocation exhaustion. For a small offline
-/// profile, 1 MiB thresholds with an 8 MiB log exercise actual maintenance.
+/// Explicit Rust defaults retain 50 MiB for both thresholds and factors 2/4.
+/// Native SF instead derives a 25 MiB minimum from a 50 MiB checkpoint when
+/// its minimum is unspecified. The finite Rust log may fill first: no checkpoint or preferential
+/// admission progress is promised at allocation exhaustion. The default
+/// [`VolatileRuntimeSettings`] instead uses 1 MiB thresholds with an 8 MiB log.
 #[derive(Clone, Debug)]
 pub struct VolatileLogSettings {
     /// Checkpoint interval in MiB (1 through 1024).
@@ -56,7 +57,8 @@ pub struct VolatileRuntimeSettings {
     ///
     /// The host must provide a suitable per-replica location for its provider.
     pub work_folder: PathBuf,
-    /// Native maintenance settings, independent of the finite allocation budget.
+    /// Defaults to 1 MiB checkpoint and minimum log, with native factors 2/4.
+    /// Explicit settings are not rescaled when the allocation budget changes.
     pub log: VolatileLogSettings,
 }
 impl Default for VolatileRuntimeSettings {
@@ -64,7 +66,11 @@ impl Default for VolatileRuntimeSettings {
         Self {
             memory_bytes: 8 * 1024 * 1024,
             work_folder: PathBuf::new(),
-            log: VolatileLogSettings::default(),
+            log: VolatileLogSettings {
+                checkpoint_mb: 1,
+                min_log_mb: 1,
+                ..VolatileLogSettings::default()
+            },
         }
     }
 }

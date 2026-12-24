@@ -11,7 +11,7 @@ use super::{
     map::{RecordNode, TransactionMap},
     operation_processor::{FaultState, OperationProcessor},
     provider::ProviderDirectory,
-    record::{Record, RecordKind},
+    record::{InformationEvent, Record, RecordKind},
     replicated_log_manager::ReplicatedLogManager,
     runtime_lower::RuntimeLower,
     status::{self, Status},
@@ -19,18 +19,17 @@ use super::{
     transaction_manager::TransactionManager,
     version::{Completion, VersionManager},
 };
+#[cfg(test)]
+use super::{controlled_lower::ControlledLower, record::PhysicalRecordType};
 use crate::{
     internal::ITransactionStateManager, ApiFuture, AtomicOperation, AtomicRedoOperation, Epoch,
     Error, ITransactionManager, ITransactionVersionManager, IVersionManager, OperationContext,
     OperationData, ReplicaRole, Result, SequenceNumber, StateProviderId, Transaction,
     TransactionBase, TransactionId, TryRemoveVersionResult,
 };
-use std::{
-    collections::VecDeque,
-    sync::{
-        atomic::{AtomicI64, AtomicU64, Ordering},
-        Arc, Mutex, OnceLock, Weak,
-    },
+use std::sync::{
+    atomic::{AtomicI64, AtomicU64, Ordering},
+    Arc, Mutex, OnceLock, Weak,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,7 +53,7 @@ impl KernelManager {
             return Ok(None);
         };
         #[cfg(test)]
-        self.pause_physical_insertion(7);
+        self.pause_physical_insertion(PhysicalRecordType::BeginCheckpoint);
         activity.replication.complete(Ok(()));
         self.start_completion(activity.clone());
         self.flush(Ok(()));
@@ -73,7 +72,7 @@ impl KernelManager {
             .transpose()
     }
     #[cfg(test)]
-    fn pause_physical_insertion(&self, kind: i32) {
+    fn pause_physical_insertion(&self, kind: PhysicalRecordType) {
         let pause = {
             let mut slot = self.physical_insertion_pause.lock().unwrap();
             if slot.as_ref().is_some_and(|(k, _, _)| *k == kind) {
@@ -107,72 +106,6 @@ impl KernelManager {
     }
 }
 type WriteAccessCheck = Arc<dyn Fn() -> Result<()> + Send + Sync>;
-
-#[derive(Clone)]
-pub(crate) struct LowerAttempt {
-    pub(crate) wire: OperationData,
-    pub(crate) assigned: Result<SequenceNumber>,
-}
-
-struct LowerState {
-    next: SequenceNumber,
-    scripted: VecDeque<Result<SequenceNumber>>,
-    attempts: Vec<LowerAttempt>,
-}
-
-/// Controlled lower *admission* supplies the authoritative LSN, independently
-/// of flush/apply/quorum. Default assignment is the lower's sequence, not a
-/// transaction-local sequence or derived commit timestamp.
-pub(crate) struct ControlledLower {
-    state: Mutex<LowerState>,
-}
-
-impl ControlledLower {
-    pub(crate) fn new(next_lsn: SequenceNumber) -> Self {
-        Self {
-            state: Mutex::new(LowerState {
-                next: next_lsn,
-                scripted: VecDeque::new(),
-                attempts: Vec::new(),
-            }),
-        }
-    }
-    pub(crate) fn script(&self, outcomes: impl IntoIterator<Item = Result<SequenceNumber>>) {
-        self.state
-            .lock()
-            .expect("lower poisoned")
-            .scripted
-            .extend(outcomes);
-    }
-    pub(crate) fn attempts(&self) -> Vec<LowerAttempt> {
-        self.state.lock().expect("lower poisoned").attempts.clone()
-    }
-    fn admit(&self, wire: OperationData) -> Result<SequenceNumber> {
-        let mut lower = self.state.lock().expect("lower poisoned");
-        let assigned = match lower.scripted.pop_front() {
-            Some(outcome) => outcome,
-            None => Ok(lower.next),
-        }
-        .and_then(|lsn| {
-            if lsn <= 0 {
-                Err(Error::InvalidInput("lower assigned nonpositive LSN"))
-            } else {
-                Ok(lsn)
-            }
-        });
-        lower.attempts.push(LowerAttempt {
-            wire,
-            assigned: assigned.clone(),
-        });
-        if let Ok(lsn) = assigned {
-            lower.next = lower.next.max(
-                lsn.checked_add(1)
-                    .ok_or(Error::ResourceLimit("lower LSN exhausted"))?,
-            );
-        }
-        assigned
-    }
-}
 
 pub(crate) struct Activity {
     pub(crate) physical_position: AtomicU64,
@@ -233,7 +166,7 @@ impl Drop for CleanupEntry {
 
 #[cfg(test)]
 type PhysicalInsertionPause = (
-    i32,
+    PhysicalRecordType,
     std::sync::mpsc::SyncSender<()>,
     std::sync::mpsc::Receiver<()>,
 );
@@ -248,8 +181,9 @@ pub(crate) struct KernelManager {
         )>,
     >,
     self_weak: Weak<Self>,
+    #[cfg(test)]
     pub(crate) lower: Arc<ControlledLower>,
-    runtime: Mutex<Option<Arc<RuntimeLower>>>,
+    runtime: OnceLock<Arc<RuntimeLower>>,
     checkpoints: OnceLock<Weak<CheckpointManager>>,
     pub(super) transactions: TransactionManager,
     pub(crate) directory: Arc<ProviderDirectory>,
@@ -263,12 +197,14 @@ pub(crate) struct KernelManager {
     access: Mutex<AccessState>,
     cleanup: Arc<CleanupState>,
     write_access: Mutex<Option<WriteAccessCheck>>,
+    #[cfg(test)]
     unregister_error: Mutex<Option<Error>>,
 }
 
 impl KernelManager {
     /// Already-established bootstrap has logical tail/version1 (LogManager.cpp:
     /// 286–336). Physical bootstrap and primary election are not synthesized here.
+    #[cfg(test)]
     pub(crate) fn established(
         directory: Arc<ProviderDirectory>,
         lower: Arc<ControlledLower>,
@@ -281,7 +217,7 @@ impl KernelManager {
 
     fn with_tail(
         directory: Arc<ProviderDirectory>,
-        lower: Arc<ControlledLower>,
+        #[cfg(test)] lower: Arc<ControlledLower>,
         role: ProcessingRole,
         covered_prefix: SequenceNumber,
         retry: Arc<RetryRuntime>,
@@ -299,8 +235,9 @@ impl KernelManager {
             #[cfg(test)]
             flush_extracted: Mutex::new(None),
             self_weak: self_weak.clone(),
+            #[cfg(test)]
             lower,
-            runtime: Mutex::new(None),
+            runtime: OnceLock::new(),
             checkpoints: OnceLock::new(),
             transactions: TransactionManager::new(self_weak.clone(), retry),
             directory: directory.clone(),
@@ -327,6 +264,7 @@ impl KernelManager {
                 changed: tokio::sync::Notify::new(),
             }),
             write_access: Mutex::new(None),
+            #[cfg(test)]
             unregister_error: Mutex::new(None),
         });
         directory.bind(Arc::downgrade(&manager), role);
@@ -341,13 +279,10 @@ impl KernelManager {
     pub(crate) fn bind_runtime(&self, lower: Arc<RuntimeLower>) {
         self.transactions.enable_limits();
         self.versions.set_limits(64, 512);
-        *self.runtime.lock().expect("runtime binding poisoned") = Some(lower);
+        assert!(self.runtime.set(lower).is_ok(), "runtime already bound");
     }
     fn runtime(&self) -> Option<Arc<RuntimeLower>> {
-        self.runtime
-            .lock()
-            .expect("runtime binding poisoned")
-            .clone()
+        self.runtime.get().cloned()
     }
     pub(crate) fn role(&self) -> ProcessingRole {
         self.operations.role()
@@ -379,15 +314,13 @@ impl KernelManager {
             .map(|memory| memory.lock().unwrap().reserve(record))
             .transpose()
     }
-    pub(crate) fn reclaim_memory(&self, position: u64) -> Result<bool> {
-        self.log.reclaim_memory(position)
-    }
     pub(crate) fn physical_truncate(&self, position: u64) -> Result<bool> {
         self.log.physical_truncate(position)
     }
     pub(crate) fn fresh(directory: Arc<ProviderDirectory>, retry: Arc<RetryRuntime>) -> Arc<Self> {
         let manager = Self::with_tail(
             directory,
+            #[cfg(test)]
             Arc::new(ControlledLower::new(2)),
             ProcessingRole::Recovery,
             0,
@@ -431,6 +364,7 @@ impl KernelManager {
             Err(Status::ObjectClosed.error())
         }
     }
+    #[cfg(test)]
     pub(crate) fn close_activity_gate(&self) {
         self.fence_terminal();
         self.cleanup.state.lock().unwrap().0 = false;
@@ -507,6 +441,7 @@ impl KernelManager {
     pub(crate) async fn wait_flushed(&self, upto: i64) -> Result<()> {
         self.log.wait_flushed(upto, &self.faults).await
     }
+    #[cfg(test)]
     pub(crate) fn inject_unregister_error(&self, error: Error) {
         *self
             .unregister_error
@@ -529,9 +464,11 @@ impl KernelManager {
     pub(crate) fn version(&self) -> SequenceNumber {
         self.operations.version()
     }
+    #[cfg(test)]
     pub(crate) fn records(&self) -> Vec<Arc<Activity>> {
         self.log.records()
     }
+    #[cfg(test)]
     pub(crate) fn queued_lsns(&self) -> Vec<SequenceNumber> {
         self.log.queued_lsns()
     }
@@ -550,6 +487,7 @@ impl KernelManager {
     }
     /// Recovery-role probes surface the original latched callback/log status;
     /// they do not simulate persisted Open or ReportFault-driven recovery.
+    #[cfg(test)]
     pub(crate) fn recovery_result(&self) -> Result<()> {
         if self.role() != ProcessingRole::Recovery {
             return Err(Status::NotImplemented.error());
@@ -559,6 +497,7 @@ impl KernelManager {
             .or_else(|| self.faults.log_error())
             .map_or(Ok(()), Err)
     }
+    #[cfg(test)]
     pub(crate) fn activity(&self, lsn: SequenceNumber) -> Arc<Activity> {
         self.records()
             .into_iter()
@@ -577,6 +516,19 @@ impl KernelManager {
         if let Some(runtime) = self.runtime() {
             return runtime.admit(self.shared(), record, transaction, context);
         }
+        #[cfg(not(test))]
+        return Err(Error::Closed);
+        #[cfg(test)]
+        self.admit_controlled(record, transaction, context)
+    }
+
+    #[cfg(test)]
+    fn admit_controlled(
+        &self,
+        mut record: Record,
+        transaction: Option<Arc<dyn TransactionBase>>,
+        context: Option<Arc<dyn OperationContext>>,
+    ) -> Result<Arc<Activity>> {
         let _chain = self.map.reserve_primary(&record)?;
         let wire = record.encode()?;
         let lsn = self
@@ -598,6 +550,7 @@ impl KernelManager {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn observe_admission(
         admitted: Result<Arc<Activity>>,
     ) -> ApiFuture<'static, SequenceNumber> {
@@ -606,27 +559,16 @@ impl KernelManager {
             Ok(activity) => Box::pin(async move { activity.result.wait().await.as_ref().clone() }),
         }
     }
+    #[cfg(test)]
     pub(crate) fn barrier(&self, advertised: SequenceNumber) -> Result<Arc<Activity>> {
-        self.admit(
-            Record {
-                lsn: -1,
-                kind: RecordKind::Barrier {
-                    last_stable_lsn: advertised,
-                },
-            },
-            None,
-            None,
-        )
+        self.admit(Record::barrier(advertised), None, None)
     }
 
-    /// Native local Information/BeginCheckpoint dispatch boundary; no lower LSN
-    /// is assigned and no physical record enters replication/copy logical data.
-    pub(crate) fn local_boundary(&self, native_type: i32, event: i32) -> Result<Arc<Activity>> {
-        let activity = self
-            .log
-            .local_boundary(&self.map, self.role(), native_type, event)?;
+    /// Local dispatch boundary; no lower LSN is assigned.
+    pub(crate) fn information(&self, event: InformationEvent) -> Result<Arc<Activity>> {
+        let activity = self.log.information(&self.map, self.role(), event)?;
         #[cfg(test)]
-        self.pause_physical_insertion(native_type);
+        self.pause_physical_insertion(PhysicalRecordType::Information);
         activity.replication.complete(Ok(()));
         self.start_completion(activity.clone());
         self.flush(Ok(()));
@@ -653,11 +595,15 @@ impl KernelManager {
                 }
             }));
         }
+        #[cfg(not(test))]
+        return Box::pin(async { Err(Error::Closed) });
+        #[cfg(test)]
         Self::observe_admission(self.admit(record, transaction, context))
     }
 
     /// Progress-vector monotonicity is a narrow input seam. Same-epoch success
     /// precedes native tail equality; a local marker retains the existing tail.
+    #[cfg(test)]
     pub(crate) fn update_epoch(
         &self,
         epoch: Epoch,
@@ -696,6 +642,7 @@ impl KernelManager {
     /// Native control entry waits already-admitted primary ordering before its
     /// no-suspension epoch prefix. Flush remains an independent lower completion
     /// seam; AwaitProcessing does not invent a new returned flush-status branch.
+    #[cfg(test)]
     pub(crate) fn update_epoch_async(
         &self,
         epoch: Epoch,
@@ -871,6 +818,7 @@ impl KernelManager {
         })));
     }
 
+    #[cfg(test)]
     pub(crate) fn replication(&self, lsn: SequenceNumber, result: Result<()>) {
         self.complete_replication(&self.activity(lsn), result);
     }
@@ -911,6 +859,7 @@ impl ITransactionVersionManager for KernelManager {
     }
     fn unregister(&self, version: SequenceNumber) -> Result<()> {
         self.gate()?;
+        #[cfg(test)]
         if let Some(error) = self
             .unregister_error
             .lock()

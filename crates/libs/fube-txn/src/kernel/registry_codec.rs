@@ -146,6 +146,7 @@ pub(crate) fn decode_copy(data: &OperationData) -> Result<RegistryPacket> {
         _ => Err(unsupported("native registry-copy opcode")),
     }
 }
+#[cfg(test)]
 pub(crate) fn encode_copy(rows: Vec<Metadata>) -> Result<Vec<OperationData>> {
     encode_copy_with_limits(rows, &fube_data::Settings::default())
 }

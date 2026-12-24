@@ -111,11 +111,6 @@ impl IStatefulServiceReplica for Replica {
             };
             let upper = VolatileRuntimeSettings {
                 work_folder: self.work.clone(),
-                log: VolatileLogSettings {
-                    checkpoint_mb: 1,
-                    min_log_mb: 1,
-                    ..Default::default()
-                },
                 ..Default::default()
             };
             let settings = json!({

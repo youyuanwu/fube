@@ -1,6 +1,6 @@
 //! Transactional registration, name locks and provider lifecycle during replay.
 use super::*;
-use crate::kernel::{provider::PointProvider, runtime::RuntimeConfig, version::Completion};
+use crate::kernel::{point_provider::PointProvider, runtime::RuntimeConfig, version::Completion};
 use fube_data::extensions::ReplicationEndpointOptions;
 use fube_rap_test_support as rap;
 use fube_runtime::{
@@ -756,8 +756,9 @@ async fn add_adopts_absent_name_lock_id_and_disposes_transient_tree() {
     let owner = &fixture.runtime.owner;
     let registry = &fixture.runtime.registry;
     let transaction = owner.create_transaction().unwrap();
-    let id = registry.next_id().unwrap();
+    let id = registry.metadata.next_id().unwrap();
     let held = registry
+        .metadata
         .acquire("fabric:/cancel-id", id, 1001, LockKind::Read, None)
         .await
         .unwrap();
@@ -772,18 +773,13 @@ async fn add_adopts_absent_name_lock_id_and_disposes_transient_tree() {
         None,
         cancel,
     );
-    until(|| !held.lock.grants.lock().unwrap().writers.is_empty()).await;
-    registry.release(&held, false).unwrap(); // native read→write window retains lock ID
+    until(|| held.has_waiting_writer()).await;
+    registry.metadata.release(&held, false).unwrap(); // native read→write window retains lock ID
     assert!(Status::Cancelled.matches(&adding.await.unwrap_err()));
-    assert!(registry.state.lock().unwrap().pending.contains_key(&id));
+    assert!(registry.metadata.pending_ids().contains(&id));
     transaction.dispose().unwrap();
-    assert!(registry.state.lock().unwrap().pending.is_empty());
-    assert!(!registry
-        .state
-        .lock()
-        .unwrap()
-        .locks
-        .contains_key("fabric:/cancel-id"));
+    assert!(registry.metadata.pending_ids().is_empty());
+    assert!(!registry.metadata.locks().contains_key("fabric:/cancel-id"));
     assert_eq!(owner.manager.tail(), before);
     let transaction = owner.create_transaction().unwrap();
     owner
@@ -800,8 +796,9 @@ async fn add_adopts_absent_name_lock_id_and_disposes_transient_tree() {
     transaction.commit().await.unwrap();
     transaction.dispose().unwrap();
 
-    let id = registry.next_id().unwrap();
+    let id = registry.metadata.next_id().unwrap();
     let held = registry
+        .metadata
         .acquire("fabric:/tree", id, 1002, LockKind::Read, None)
         .await
         .unwrap();
@@ -814,8 +811,8 @@ async fn add_adopts_absent_name_lock_id_and_disposes_transient_tree() {
         None,
         Cancellation::default(),
     );
-    until(|| !held.lock.grants.lock().unwrap().writers.is_empty()).await;
-    registry.release(&held, false).unwrap();
+    until(|| held.has_waiting_writer()).await;
+    registry.metadata.release(&held, false).unwrap();
     adding.await.unwrap();
     transaction.commit().await.unwrap();
     transaction.dispose().unwrap();
@@ -881,7 +878,8 @@ async fn waiting_remove_refreshes_replacement_metadata_and_provider() {
         .unwrap(); // retains old write lock
     let entered = Completion::new();
     let release = Completion::new();
-    *registry.disposed_lock_pause.lock().unwrap() = Some((entered.clone(), release.clone()));
+    *registry.metadata.disposed_lock_pause.lock().unwrap() =
+        Some((entered.clone(), release.clone()));
     let waiting = owner.create_transaction().unwrap();
     let removing = owner.remove(
         waiting.clone(),
@@ -890,7 +888,7 @@ async fn waiting_remove_refreshes_replacement_metadata_and_provider() {
         Cancellation::default(),
     );
     until(|| {
-        !registry.state.lock().unwrap().locks["fabric:/replace"]
+        !registry.metadata.locks()["fabric:/replace"]
             .grants
             .lock()
             .unwrap()
@@ -915,7 +913,10 @@ async fn waiting_remove_refreshes_replacement_metadata_and_provider() {
         .unwrap();
     replacing.commit().await.unwrap();
     replacing.dispose().unwrap();
-    let (new_row, current) = registry.lookup_metadata("fabric:/replace").unwrap();
+    let (new_row, current) = registry
+        .metadata
+        .lookup_metadata("fabric:/replace")
+        .unwrap();
     assert_ne!(new_row.id, old_id);
     let current_pointer = Arc::as_ptr(&current) as *const () as usize;
     release.complete(Ok(()));
@@ -1030,22 +1031,8 @@ async fn wide_discovery_bounds_factory_captures_before_transient_or_lsn() {
         64,
         "root plus children are bounded before next factory capture"
     );
-    assert!(fixture
-        .runtime
-        .registry
-        .state
-        .lock()
-        .unwrap()
-        .pending
-        .is_empty());
-    assert!(fixture
-        .runtime
-        .registry
-        .state
-        .lock()
-        .unwrap()
-        .locks
-        .is_empty());
+    assert!(fixture.runtime.registry.metadata.pending_ids().is_empty());
+    assert!(fixture.runtime.registry.metadata.locks().is_empty());
     assert_eq!(owner.manager.tail(), before);
     transaction.dispose().unwrap();
     fixture.close().await;
@@ -1106,6 +1093,7 @@ async fn secondary_registry_apply_holds_name_until_unlock_but_duplicates_are_noo
             .unwrap()
             .expect("secondary name lock");
         let blocked = registry
+            .metadata
             .acquire(
                 "fabric:/replay",
                 12,
@@ -1123,6 +1111,7 @@ async fn secondary_registry_apply_holds_name_until_unlock_but_duplicates_are_noo
             .unlock(context.as_ref())
             .unwrap();
         let read = registry
+            .metadata
             .acquire(
                 "fabric:/replay",
                 12,
@@ -1157,7 +1146,7 @@ async fn secondary_insert_recovery_failure_closes_before_return_without_publishi
     ));
     let before_close = providers.state.lock().unwrap().events.clone();
     let rows = registry.rows();
-    assert!(registry.state.lock().unwrap().locks.is_empty());
+    assert!(registry.metadata.locks().is_empty());
     fixture.close().await;
     assert_eq!(
         before_close
@@ -1192,14 +1181,7 @@ async fn post_open_failure_closes_once_and_abort_fallback() {
     assert!(Status::TransactionAborted.matches(&transaction.commit().await.unwrap_err()));
     transaction.dispose().unwrap();
     assert!(fixture.runtime.registry.rows().is_empty());
-    assert!(fixture
-        .runtime
-        .registry
-        .state
-        .lock()
-        .unwrap()
-        .pending
-        .is_empty());
+    assert!(fixture.runtime.registry.metadata.pending_ids().is_empty());
     let events = fixture.providers.state.lock().unwrap().events.clone();
     assert_eq!(
         events.iter().map(|(_, e)| e.as_str()).collect::<Vec<_>>(),
@@ -1243,19 +1225,12 @@ async fn cancelled_add_retains_transient_until_dispose_and_invalid_no_mutation()
     ));
     assert_eq!(owner.manager.tail(), before);
     assert_eq!(
-        fixture.runtime.registry.state.lock().unwrap().pending.len(),
+        fixture.runtime.registry.metadata.pending_ids().len(),
         1,
         "native cancellation happens at ReplicateAsync after transient mutation"
     );
     transaction.dispose().unwrap();
-    assert!(fixture
-        .runtime
-        .registry
-        .state
-        .lock()
-        .unwrap()
-        .pending
-        .is_empty());
+    assert!(fixture.runtime.registry.metadata.pending_ids().is_empty());
     let invalid = owner.create_transaction().unwrap();
     assert!(owner
         .add(
@@ -1269,14 +1244,7 @@ async fn cancelled_add_retains_transient_until_dispose_and_invalid_no_mutation()
         .await
         .is_err());
     assert_eq!(owner.manager.tail(), before);
-    assert!(fixture
-        .runtime
-        .registry
-        .state
-        .lock()
-        .unwrap()
-        .pending
-        .is_empty());
+    assert!(fixture.runtime.registry.metadata.pending_ids().is_empty());
     let metadata = RegistryOperation {
         id: 999,
         name: "fabric:/raw".into(),
@@ -1324,19 +1292,9 @@ async fn native_retry_timeout_and_existing_get_ignores_cancelled_lock_token() {
         .unwrap_err();
     assert!(Status::Timeout.matches(&error), "timeout is checked after classified AddOperation failure, not before successful first cache");
     assert_eq!(owner.manager.tail(), before);
-    assert_eq!(
-        fixture.runtime.registry.state.lock().unwrap().pending.len(),
-        2
-    );
+    assert_eq!(fixture.runtime.registry.metadata.pending_ids().len(), 2);
     transaction.dispose().unwrap();
-    assert!(fixture
-        .runtime
-        .registry
-        .state
-        .lock()
-        .unwrap()
-        .pending
-        .is_empty());
+    assert!(fixture.runtime.registry.metadata.pending_ids().is_empty());
     let create = owner.create_transaction().unwrap();
     owner
         .add(
@@ -1482,7 +1440,7 @@ async fn waiting_writer_precedes_later_readers() {
         None,
         Cancellation::default(),
     );
-    let lock = fixture.runtime.registry.state.lock().unwrap().locks["fabric:/queue"].clone();
+    let lock = fixture.runtime.registry.metadata.locks()["fabric:/queue"].clone();
     assert_eq!(lock.grants.lock().unwrap().writers.len(), 1);
     assert_eq!(lock.grants.lock().unwrap().waiting_readers.len(), 1);
     read.dispose().unwrap();
