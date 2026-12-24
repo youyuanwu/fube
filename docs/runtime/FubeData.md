@@ -134,6 +134,18 @@ in both replication directions before claiming compatibility.
 
 ## Executed qualification
 
+### Component refactor (2026-12-24)
+
+All 17 `native-data` scenarios passed locally at `73f29f9` against SF
+11.8.121.4 on a five-node Linux x86-64 onebox. Both replication directions
+passed, including four no-write primary moves per direction. The local
+evidence validator passed and teardown verified the original resources absent.
+
+The first deployment passed 16/17: SF rejected removal of an `InBuild`
+replica with `FABRIC_E_INVALID_REPLICA_STATE`. A fresh deployment of the
+unchanged bundle passed the complete profile. This does not qualify the
+separate Rust-only or full legacy profiles.
+
 ### Furpc native-data qualification (2026-11-20)
 
 All 17 scenarios passed at `154b4f1` on Linux x86-64 with SF 11.8.121.4,
