@@ -12,11 +12,12 @@ track their own delivery and ACK progress. [SecondaryReplicator](../../crates/li
 coordinates both receivers and primary changes. [AckSender](../../crates/libs/fube-data/src/ack_sender.rs)
 schedules replies.
 
-On the primary, [ReplicationSession](../../crates/libs/fube-data/src/replication_session.rs)
+On the primary, [ReplicaManager](../../crates/libs/fube-data/src/replica_manager.rs)
+owns membership, quorum and catch-up. [ReplicationSession](../../crates/libs/fube-data/src/replication_session.rs)
 tracks one peer's progress. [CopySender](../../crates/libs/fube-data/src/copy_sender.rs)
 manages its snapshot and build completion. Both use [ReliableOperationSender](../../crates/libs/fube-data/src/reliable_operation_sender.rs)
 for delivery and retries. The [engine owner](../../crates/libs/fube-data/src/engine.rs)
-still manages membership and coordinates provider callbacks.
+coordinates these components and provider callbacks.
 
 ## Scope and authority
 
@@ -75,7 +76,8 @@ acknowledges each operation after applying it, not merely after receiving it.
 
 ### Configuration, quorum and retention
 
-The replica manager evaluates current and previous configurations separately.
+Current and previous configurations share sessions but vote separately.
+The replica manager admits replacement routes together before retiring voters.
 Even a previous quorum of one can require a remote replica's apply ACK.
 Commitment, catch-up and release of retained history are separate decisions.
 
@@ -117,7 +119,7 @@ Retired streams and late ACKs cannot affect a new role.
 
 ## Migration and verification
 
-Next, extract replica management and the primary role.
+Next, extract the primary role and simplify the remaining engine orchestration.
 Keep scheduling and cleanup in the engine. Separate
 structural changes from fixes to observable behavior.
 

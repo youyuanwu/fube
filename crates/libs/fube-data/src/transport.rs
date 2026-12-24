@@ -496,51 +496,66 @@ impl PeerTransport {
     /// not a destination address; the engine registers membership endpoints.
     /// DNS resolution, if needed, runs on this caller, never the network thread.
     pub fn register_peer(&self, endpoint: &Endpoint) -> Result<()> {
-        self.handle.check()?;
-        endpoint.to_string().parse::<Endpoint>()?;
-        let local = self
-            .address
-            .parse()
-            .map_err(|_| Error::InvalidInput("local peer listener address"))?;
-        let socket = peer_socket(endpoint.address.to_socket_addrs()?, local)?;
-        let _admission = self.handle.admission.lock().unwrap();
-        self.handle.check()?;
-        let mut routes = self.handle.network.routes.lock().unwrap();
-        if !routes.contains_key(&endpoint.actor)
-            && routes.len() >= self.handle.network.settings.connections
-        {
-            return Err(Error::ResourceLimit("peer routes"));
-        }
-        routes.insert(
-            endpoint.actor,
-            Route {
-                // Session/accounting keys are resolved socket identities, not
-                // interchangeable DNS spellings. Wire actor addresses remain
-                // unchanged and are still compared exactly.
-                address: socket.to_string(),
-                socket: Some(socket),
-                learned_on: None,
-            },
-        );
-        Ok(())
+        self.update_peers(&[], [endpoint])
     }
 
     /// Retire this actor route. Unshared sockets are canceled and joined by the
     /// network owner after all queued frame captures drain. Other legitimate
     /// actors at the same address retain their duplex socket.
     pub fn unregister_peer(&self, actor: &Actor) -> Result<()> {
+        self.update_peers(std::slice::from_ref(actor), [])
+    }
+
+    /// Resolve and admit a membership change as a unit. Rejected configurations
+    /// must not strand the old sessions without their registered routes.
+    pub(crate) fn update_peers<'a>(
+        &self,
+        retiring: &[Actor],
+        endpoints: impl IntoIterator<Item = &'a Endpoint>,
+    ) -> Result<()> {
+        self.handle.check()?;
+        let local = self
+            .address
+            .parse()
+            .map_err(|_| Error::InvalidInput("local peer listener address"))?;
+        let mut updates = HashMap::new();
+        for endpoint in endpoints {
+            endpoint.to_string().parse::<Endpoint>()?;
+            let socket = peer_socket(endpoint.address.to_socket_addrs()?, local)?;
+            updates.insert(
+                endpoint.actor,
+                Route {
+                    // Accounting uses resolved sockets; wire identity still compares
+                    // the exact advertised address, not interchangeable DNS names.
+                    address: socket.to_string(),
+                    socket: Some(socket),
+                    learned_on: None,
+                },
+            );
+        }
         let _admission = self.handle.admission.lock().unwrap();
         self.handle.check()?;
-        if let Some(route) = self.handle.network.routes.lock().unwrap().remove(actor) {
+        let mut routes = self.handle.network.routes.lock().unwrap();
+        let retained = routes
+            .keys()
+            .filter(|actor| !retiring.contains(actor) && !updates.contains_key(*actor))
+            .count();
+        if retained + updates.len() > self.handle.network.settings.connections {
+            return Err(Error::ResourceLimit("peer routes"));
+        }
+        let removed: Vec<_> = retiring
+            .iter()
+            .filter_map(|actor| routes.remove(actor))
+            .collect();
+        routes.extend(updates);
+        if !removed.is_empty() {
             let live = self.handle.network.live_addresses.lock().unwrap();
             let outgoing = self.handle.network.outgoing_addresses.lock().unwrap();
-            if live.contains_key(&route.address) || outgoing.contains_key(&route.address) {
-                self.handle
-                    .network
-                    .retired_addresses
-                    .lock()
-                    .unwrap()
-                    .insert(route.address);
+            let mut retired = self.handle.network.retired_addresses.lock().unwrap();
+            for route in removed {
+                if live.contains_key(&route.address) || outgoing.contains_key(&route.address) {
+                    retired.insert(route.address);
+                }
             }
             self.handle
                 .network

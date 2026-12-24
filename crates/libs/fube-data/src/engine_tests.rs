@@ -1463,6 +1463,82 @@ async fn configuration_captures_preexisting_assigned_fence_but_not_later_writes(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejected_route_set_preserves_current_voter_and_its_ack_path() {
+    let partition = Uuid::new_v4();
+    let p = engine_with_settings(
+        partition,
+        1,
+        Arc::new(Provider::default()),
+        Settings {
+            connections: 2,
+            ..Settings::default()
+        },
+    );
+    initial_primary(&p).await;
+    let (network, mut incoming) = PeerTransport::bind("127.0.0.1:0", Settings::default()).unwrap();
+    network.register_peer(&p.endpoint()).unwrap();
+    let voter = endpoint(&network, partition, 2);
+    let member = |endpoint: &Endpoint| ReplicaInformation {
+        replica_id: endpoint.actor.replica,
+        address: endpoint.to_string(),
+        ..descriptor(&p)
+    };
+    p.update_current_configuration(configuration(vec![member(&voter)], true, 2), cancel())
+        .await
+        .unwrap();
+    // A route independent of the current voter still occupies transport capacity.
+    p.transport
+        .register_peer(&endpoint(&network, partition, 3))
+        .unwrap();
+    let replacement = configuration(
+        vec![
+            member(&endpoint(&network, partition, 4)),
+            member(&endpoint(&network, partition, 5)),
+        ],
+        true,
+        2,
+    );
+    assert!(matches!(
+        p.update_current_configuration(replacement, cancel()).await,
+        Err(Error::ResourceLimit("peer routes"))
+    ));
+    let snapshot = p.snapshot();
+    assert!(snapshot.ready);
+    assert_eq!(snapshot.peers.len(), 1);
+    assert_eq!(snapshot.peers[0].replica, 2);
+    let mut write = p
+        .submit(OperationData::new(vec![vec![1]]).unwrap(), cancel())
+        .await
+        .unwrap();
+    let packet = timeout(std::time::Duration::from_secs(2), incoming.recv_data())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(packet.to, voter.actor);
+    raw_send(
+        &network,
+        &voter,
+        &p,
+        Body::Ack {
+            received: 1,
+            applied: 1,
+            copy_received: -1,
+            copy_applied: -1,
+            error: 0,
+        },
+    );
+    assert_eq!(
+        timeout(std::time::Duration::from_secs(2), write.wait(cancel()))
+            .await
+            .unwrap()
+            .unwrap(),
+        1
+    );
+    abort_owned(&p).await;
+    network.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn configured_peer_retirement_releases_session_capacity_before_replacement() {
     let partition = Uuid::new_v4();
     let p = engine_with_settings(

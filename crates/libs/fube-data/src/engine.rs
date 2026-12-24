@@ -40,7 +40,7 @@
 //! storage, persisted copy context, an election system, or a native qualification.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::BTreeMap,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc as std_mpsc, Arc, Mutex, Weak,
@@ -59,6 +59,8 @@ use fube_core::hosting::{OwnedCall, OwnedCallPermit};
 mod binding;
 #[path = "copy_sender.rs"]
 mod copy_sender;
+#[path = "replica_manager.rs"]
+mod replica_manager;
 #[path = "replication_session.rs"]
 mod replication_session;
 use crate::hosting::{
@@ -71,6 +73,7 @@ use fube_core::{
     ReplicaInformation as SdkReplicaInformation, ReplicaSetConfig,
     ReplicaSetQuorumMode as CatchUpMode,
 };
+use replica_manager::{ConfigurationChange, ReplicaManager};
 use replication_session::ReplicationSession;
 use serde::{ser::SerializeStruct, Serialize, Serializer};
 use tokio::{
@@ -82,7 +85,6 @@ use tokio::{
 use crate::extensions::{ReplayCheckpointProvider, ReplayOperation};
 use crate::{
     queue::OperationQueue,
-    quorum::{configuration_progress, ConfigurationProgress, PeerProgress},
     replication_queue_manager::ReplicationQueueManager,
     replicator_state::{ReplicatorState, RoleTransition, Shutdown},
     secondary_replication_receiver::Dispatch,
@@ -315,19 +317,6 @@ impl StreamViews {
     fn shutdown(&self) {
         self.replication.shutdown();
         self.copy.shutdown();
-    }
-}
-
-impl NativePreWrite {
-    fn matches(
-        self,
-        current: &ReplicaSetConfiguration,
-        previous: Option<&ReplicaSetConfiguration>,
-    ) -> bool {
-        self.current == current.epoch.primary()
-            && previous
-                .filter(|pc| pc.write_quorum != 0)
-                .is_none_or(|pc| self.previous == pc.epoch.primary())
     }
 }
 
@@ -1720,11 +1709,7 @@ struct Owner {
     completions: BTreeMap<i64, watch::Sender<Option<Result<i64>>>>,
     state: ReplicatorState,
     epoch: Option<Epoch>,
-    current: Option<ReplicaSetConfiguration>,
-    previous: Option<ReplicaSetConfiguration>,
-    peers: HashMap<i64, ReplicationSession>,
-    tombstones: HashSet<(Actor, i64)>,
-    session: u64,
+    replicas: ReplicaManager,
     secondary: Option<SecondaryReplicator>,
     copy_charges: BTreeMap<i64, Arc<Charge>>,
     apply_deadlines: BTreeMap<(bool, i64), Instant>,
@@ -1794,6 +1779,7 @@ impl Owner {
             initial_progress: None,
             initial_replies: Vec::new(),
             initial_query: None,
+            replicas: ReplicaManager::new(endpoint.actor, settings.clone()),
             endpoint,
             transport,
             provider: Some(provider),
@@ -1805,11 +1791,6 @@ impl Owner {
             completions: BTreeMap::new(),
             state: ReplicatorState::new(),
             epoch: None,
-            current: None,
-            previous: None,
-            peers: HashMap::new(),
-            tombstones: HashSet::new(),
-            session: 0,
             secondary: None,
             copy_charges: BTreeMap::new(),
             apply_deadlines: BTreeMap::new(),
@@ -1864,8 +1845,8 @@ impl Owner {
                 .chain(
                     (self.state.role() == ReplicaRole::Primary && self.control.is_none())
                         .then(|| {
-                            self.peers
-                                .values()
+                            self.replicas
+                                .sessions()
                                 .filter_map(ReplicationSession::retry_at)
                                 .min()
                         })
@@ -2113,7 +2094,7 @@ impl Owner {
         if let Some(control) = &self.control {
             control.cancellation.cancel();
         }
-        for peer in self.peers.values_mut() {
+        for peer in self.replicas.sessions_mut() {
             if let Some(build) = &mut peer.build {
                 build.cancellation.cancel();
             }
@@ -2171,7 +2152,7 @@ impl Owner {
             configuration.disposal.wait().await?;
             let _ = configuration.reply.send(Err(error.clone()));
         }
-        for peer in self.peers.values_mut() {
+        for peer in self.replicas.sessions_mut() {
             if let Some(build) = peer.build.as_mut() {
                 if let Some(reply) = build.reply.take() {
                     let _ = reply.send(Err(error.clone()));
@@ -2202,7 +2183,7 @@ impl Owner {
     async fn dispose_provider_resources(&mut self) -> Result<()> {
         let resources = (
             self.provider.take(),
-            std::mem::take(&mut self.peers),
+            self.replicas.take_sessions(),
             self.shared.partition.lock().unwrap().take(),
         );
         let partition_disposal = resources
@@ -2246,27 +2227,6 @@ impl Owner {
         }
     }
 
-    fn progress_for(
-        &self,
-        configuration: &ReplicaSetConfiguration,
-        previous: bool,
-    ) -> Option<ConfigurationProgress> {
-        configuration_progress(
-            configuration,
-            self.queue.progress().assigned,
-            previous,
-            |id| {
-                self.peers
-                    .get(&id)
-                    .filter(|peer| !peer.cleanup_required)
-                    .map(|peer| PeerProgress {
-                        received: peer.received(),
-                        applied: peer.voting_applied(),
-                    })
-            },
-        )
-    }
-
     fn copy_done(&self) -> bool {
         self.state.role() == ReplicaRole::Primary
             || self
@@ -2280,22 +2240,14 @@ impl Owner {
             && self.control.is_none()
             && self.fault.is_none()
             && !self.shared.stopped.load(Ordering::Acquire)
-            && self.current.as_ref().is_some_and(|c| {
-                c.local_member
-                    && c.write_quorum > 0
-                    && self.progress_for(c, false).is_some()
-                    && Some(c.epoch.primary()) == self.epoch
-            })
-            && self
-                .previous
-                .as_ref()
-                .is_none_or(|c| self.progress_for(c, true).is_some())
+            && self.replicas.write_configured(self.epoch)
+            && self.replicas.has_quorum(self.queue.progress().assigned)
     }
 
     fn publish(&self) {
         let mut peers: Vec<_> = self
-            .peers
-            .values()
+            .replicas
+            .sessions()
             .map(ReplicationSession::snapshot)
             .collect();
         peers.sort_by_key(|peer| peer.replica);
@@ -2356,11 +2308,7 @@ impl Owner {
         if !self.ready() {
             let kind = if self.fault.is_some() || self.shared.stopped.load(Ordering::Acquire) {
                 fube_core::ErrorKind::ObjectClosed
-            } else if self.control.is_some()
-                || self.current.as_ref().is_none_or(|c| {
-                    !c.local_member || c.write_quorum == 0 || Some(c.epoch.primary()) != self.epoch
-                })
-            {
+            } else if self.control.is_some() || !self.replicas.write_configured(self.epoch) {
                 fube_core::ErrorKind::ReconfigurationPending
             } else {
                 fube_core::ErrorKind::NoWriteQuorum
@@ -2642,13 +2590,12 @@ impl Owner {
                         for (_, completion) in std::mem::take(&mut self.completions) {
                             complete_replication(&completion, Err(Error::Closed));
                         }
-                        self.current = None;
-                        self.previous = None;
+                        self.replicas.clear_configuration();
                         for record in &self.dispositions {
                             record.cancel();
                         }
                     }
-                    for peer in self.peers.values_mut() {
+                    for peer in self.replicas.sessions_mut() {
                         peer.retire_completed_copy();
                         if let Some(build) = peer.build.as_mut() {
                             build.cancellation.cancel();
@@ -2728,7 +2675,7 @@ impl Owner {
             Command::CatchUp(mode, cancellation, reply) => {
                 if let Err(error) = self.state.require_primary() {
                     let _ = reply.send(Err(error));
-                } else if self.current.is_none() {
+                } else if !self.replicas.configured() {
                     let _ = reply.send(Err(Error::InvalidInput(
                         "catch-up requires configured primary",
                     )));
@@ -2761,7 +2708,7 @@ impl Owner {
                     } else if self.removals.len() >= self.settings.control_messages {
                         Err(Error::ResourceLimit("removal disposal receipts"))
                     } else {
-                        self.remove(replica.clone(), reason)
+                        self.replicas.remove(&replica, reason, &self.transport)
                     };
                 let disposal = capture.finish();
                 if matches!(
@@ -2807,8 +2754,8 @@ impl Owner {
         }
         let primary = self.state.role() == ReplicaRole::Primary;
         let peer = if primary {
-            self.peers
-                .values()
+            self.replicas
+                .sessions()
                 .find(|peer| {
                     peer.configured
                         && !peer.cleanup_required
@@ -2921,59 +2868,6 @@ impl Owner {
         ))
     }
 
-    fn validate_configuration(&self, configuration: &ReplicaSetConfiguration) -> Result<()> {
-        self.state.require_primary()?;
-        if configuration.replicas.len() > self.settings.connections
-            || configuration.write_quorum > 65
-        {
-            return Err(Error::InvalidInput("configuration role, epoch or limit"));
-        }
-        let mut ids = HashSet::new();
-        for replica in &configuration.replicas {
-            if replica.replica_id == self.endpoint.actor.replica || !ids.insert(replica.replica_id)
-            {
-                return Err(Error::InvalidInput(
-                    "duplicate/local remote configuration member",
-                ));
-            }
-            if !replica.address.is_empty() {
-                self.validate_replica(replica)?;
-            } else if replica.up && replica.ready {
-                return Err(Error::InvalidInput(
-                    "ready member lacks replication endpoint",
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    fn validate_replica(&self, replica: &ReplicaInformation) -> Result<Endpoint> {
-        let endpoint: Endpoint = replica.address.parse()?;
-        if endpoint.actor.partition != self.endpoint.actor.partition
-            || endpoint.actor.replica != replica.replica_id
-            || endpoint.actor == self.endpoint.actor
-        {
-            return Err(Error::InvalidInput("replica endpoint identity mismatch"));
-        }
-        if self.tombstones.iter().any(|(actor, version)| {
-            *actor == endpoint.actor
-                || actor.replica == endpoint.actor.replica && *version >= replica.incarnation
-        }) {
-            return Err(Error::InvalidInput("removed replica incarnation"));
-        }
-        if let Some(old) = self.peers.get(&replica.replica_id) {
-            if replica.incarnation < old.native_version {
-                return Err(Error::InvalidInput("stale native replica incarnation"));
-            }
-            if old.endpoint.actor == endpoint.actor && old.native_version != replica.incarnation {
-                return Err(Error::InvalidInput(
-                    "native incarnation reused replication actor",
-                ));
-            }
-        }
-        Ok(endpoint)
-    }
-
     fn configure(
         &mut self,
         current: ReplicaSetConfiguration,
@@ -2984,180 +2878,35 @@ impl Owner {
         let epoch = self
             .epoch
             .ok_or(Error::InvalidInput("configuration before native epoch"))?;
-        let current_epoch = current.epoch.primary();
-        // Native Update*ReplicaSetConfiguration has no epoch argument. Owned
-        // CC/PC epochs describe distinct node-selected configurations, not one
-        // shared quorum epoch (ComReplicator.cpp:815-861,893-915). RAP demotion
-        // installs CC before UpdateEpoch, but only in PreWriteRevoke.
-        let prewrite = current_epoch > epoch
-            && native_prewrite.is_some_and(|proof| proof.matches(&current, previous.as_ref()));
-        if current.epoch.data_loss_number < 0
-            || current.epoch.configuration_number < 0
-            || (current_epoch != epoch && !prewrite)
-            || self
-                .current
-                .as_ref()
-                .is_some_and(|old| current_epoch < old.epoch.primary())
-        {
-            return Err(Error::InvalidInput("configuration epoch"));
-        }
-        if let Some(pc) = &previous {
-            let absent = pc.write_quorum == 0 && pc.epoch == Epoch::INVALID;
-            if !absent
-                && (pc.epoch.data_loss_number < 0
-                    || pc.epoch.configuration_number < 0
-                    || pc.epoch.primary() > current_epoch
-                    || (pc.write_quorum != 0 && pc.epoch.primary() == Epoch::INVALID))
-            {
-                return Err(Error::InvalidInput("previous configuration epoch"));
-            }
-        }
-        self.validate_configuration(&current)?;
-        if let Some(previous) = &previous {
-            self.validate_configuration(previous)?;
-        }
-        let mut desired: HashMap<i64, (&ReplicaInformation, Endpoint)> = HashMap::new();
-        for replica in current.replicas.iter().chain(
-            previous
-                .as_ref()
-                .filter(|configuration| configuration.write_quorum != 0)
-                .into_iter()
-                .flat_map(|configuration| configuration.replicas.iter()),
-        ) {
-            if replica.address.is_empty() || !replica.up || !replica.ready {
-                continue;
-            }
-            let endpoint = self.validate_replica(replica)?;
-            if let Some((old, address)) = desired.get(&replica.replica_id) {
-                if old.incarnation != replica.incarnation || address.actor != endpoint.actor {
-                    return Err(Error::InvalidInput("current/previous incarnation conflict"));
-                }
-            }
-            desired.insert(replica.replica_id, (replica, endpoint));
-        }
-        let selected: HashSet<_> = current
-            .replicas
-            .iter()
-            .chain(
-                previous
-                    .as_ref()
-                    .filter(|pc| pc.write_quorum != 0)
-                    .into_iter()
-                    .flat_map(|pc| pc.replicas.iter()),
-            )
-            .map(|replica| replica.replica_id)
-            .collect();
-        let retiring: Vec<_> = self
-            .peers
-            .iter()
-            .filter(|(id, peer)| peer.adopted && !selected.contains(id))
-            .map(|(&id, _)| id)
-            .collect();
-        // A canceled callback is not disposed. Keep its ownership charged and
-        // reject this configuration until the tracked job has actually joined.
-        for id in &retiring {
-            let peer = self.peers.get_mut(id).unwrap();
-            if let Some(build) = peer
-                .build
-                .as_mut()
-                .filter(|build| build.job || !build.disposal.is_complete())
-            {
-                build.cancellation.cancel();
-                peer.cleanup_required = true;
-                return Err(Error::ResourceLimit(
-                    "retired configuration enumeration requires disposal",
-                ));
-            }
-        }
-        let additions = desired
-            .iter()
-            .filter(|(id, _)| !self.peers.contains_key(id))
-            .count();
-        if self.peers.len() - retiring.len() + additions > self.settings.connections {
-            return Err(Error::ResourceLimit("peer sessions"));
-        }
-        for (&id, (_, endpoint)) in &desired {
-            if self.peers.get(&id).is_some_and(|peer| {
-                !peer.matches(endpoint) && peer.build.as_ref().is_some_and(|build| build.job)
-            }) {
-                return Err(Error::ResourceLimit(
-                    "old incarnation enumeration requires cleanup",
-                ));
-            }
-        }
-        for id in retiring {
-            self.retire_peer(id, Error::Closed);
-        }
-        for (_, endpoint) in desired.values() {
-            if let Some(old) = self.peers.get(&endpoint.actor.replica) {
-                if old.endpoint.actor != endpoint.actor {
-                    self.transport.unregister_peer(&old.endpoint.actor)?;
-                }
-            }
-            self.transport.register_peer(endpoint)?;
-        }
-        for peer in self.peers.values_mut() {
-            peer.configured = false;
-        }
-        for (id, (replica, endpoint)) in desired {
-            let replace = self
-                .peers
-                .get(&id)
-                .is_some_and(|peer| !peer.matches(&endpoint));
-            if replace {
-                let old = self.peers.get(&id).unwrap();
-                if old.build.as_ref().is_some_and(|b| b.job) {
-                    return Err(Error::ResourceLimit(
-                        "old incarnation enumeration requires cleanup",
-                    ));
-                }
-                self.retire_peer(id, Error::Closed);
-                self.transport.register_peer(&endpoint)?;
-            }
-            if !self.peers.contains_key(&id) {
-                // Only an entered runtime invocation can supply an initial vote.
-                let prefix = issued.then_some(replica.progress.last.max(0));
-                let peer = self.new_peer(endpoint.clone(), replica.incarnation, prefix);
-                self.peers.insert(id, peer);
-            }
-            self.peers.get_mut(&id).unwrap().adopt(endpoint);
-        }
-        self.queue.snapshot_configuration();
-        self.current = Some(current);
-        // Updating CC alone terminates the prior joint configuration, just as
-        // the native UpdateCurrentReplicaSetConfiguration control does.
-        self.previous = previous.filter(|configuration| configuration.write_quorum != 0);
+        self.state.require_primary()?;
+        self.replicas.configure(
+            epoch,
+            ConfigurationChange {
+                current,
+                previous,
+                native_prewrite,
+                issued,
+            },
+            &mut self.queue,
+            &self.transport,
+        )?;
         self.send_operations();
         Ok(())
-    }
-
-    fn new_peer(
-        &mut self,
-        endpoint: Endpoint,
-        native_version: i64,
-        prefix: Option<i64>,
-    ) -> ReplicationSession {
-        self.session += 1;
-        ReplicationSession::new(
-            &self.settings,
-            endpoint,
-            native_version,
-            self.session,
-            self.queue.progress().completed,
-            prefix,
-        )
     }
 
     fn build(&mut self, replica: ReplicaInformation, cancellation: Cancellation, reply: Reply<()>) {
         match self.prepare_build(&replica, &cancellation) {
             Ok(horizon) => {
-                self.peers.get_mut(&replica.replica_id).unwrap().start_copy(
-                    &self.settings,
-                    self.epoch.unwrap(),
-                    horizon,
-                    cancellation,
-                    reply,
-                );
+                self.replicas
+                    .session_mut(replica.replica_id)
+                    .unwrap()
+                    .start_copy(
+                        &self.settings,
+                        self.epoch.unwrap(),
+                        horizon,
+                        cancellation,
+                        reply,
+                    );
             }
             Err(error) => {
                 let _ = reply.send(Err(error));
@@ -3177,27 +2926,7 @@ impl Owner {
         if self.control.is_some() {
             return Err(Error::InvalidInput("build requires reconciled primary"));
         }
-        let endpoint = self.validate_replica(replica)?;
-        let id = replica.replica_id;
-        if self
-            .peers
-            .get(&id)
-            .is_some_and(|peer| peer.build.is_some() || peer.cleanup_required)
-        {
-            return Err(Error::InvalidInput("previous build requires cleanup"));
-        }
-        if self
-            .peers
-            .values()
-            .filter(|peer| peer.build.as_ref().is_some_and(|build| build.holds_slot()))
-            .count()
-            >= self.settings.copies
-        {
-            return Err(Error::ResourceLimit("copy enumerations"));
-        }
-        if !self.peers.contains_key(&id) && self.peers.len() >= self.settings.connections {
-            return Err(Error::ResourceLimit("peer sessions"));
-        }
+        let endpoint = self.replicas.validate_build(replica)?;
         let horizon = self
             .queue
             .copy_horizon(self.capabilities.supports_copy_until_latest_lsn)?;
@@ -3210,79 +2939,9 @@ impl Owner {
             .shared
             .budget
             .acquire(maximum_copy_bytes(&self.settings))?;
-        self.transport.register_peer(&endpoint)?;
-        if self
-            .peers
-            .get(&id)
-            .is_some_and(|peer| !peer.matches(&endpoint))
-        {
-            self.retire_peer(id, Error::Closed);
-            self.transport.register_peer(&endpoint)?;
-        }
-        if !self.peers.contains_key(&id) {
-            let peer = self.new_peer(endpoint, replica.incarnation, None);
-            self.peers.insert(id, peer);
-        }
+        self.replicas
+            .add_idle(endpoint, replica.incarnation, &self.transport)?;
         Ok(horizon)
-    }
-
-    fn remove(&mut self, replica: ReplicaInformation, reason: ReplicaRemoval) -> Result<()> {
-        let endpoint: Endpoint = replica.address.parse()?;
-        if endpoint.actor.partition != self.endpoint.actor.partition
-            || endpoint.actor.replica != replica.replica_id
-        {
-            return Err(Error::InvalidInput("remove identity mismatch"));
-        }
-        if reason == ReplicaRemoval::Idle {
-            if self
-                .tombstones
-                .contains(&(endpoint.actor, replica.incarnation))
-            {
-                return Ok(());
-            }
-            let adopted = self
-                .peers
-                .get(&replica.replica_id)
-                .is_some_and(|peer| peer.configured && !peer.cleanup_required);
-            if !adopted && self.tombstones.len() >= self.settings.queue_operations {
-                return Err(Error::ResourceLimit("replica removal tombstones"));
-            }
-        }
-        if let Some(peer) = self.peers.get_mut(&replica.replica_id) {
-            if peer.endpoint.actor != endpoint.actor || peer.native_version != replica.incarnation {
-                return Err(Error::InvalidInput("stale remove incarnation"));
-            }
-            // RAP may adopt an idle build into CC before its delayed RemoveIdle
-            // arrives. That message no longer owns this configured session.
-            if peer.adopted && !peer.cleanup_required {
-                return Ok(());
-            }
-            if let Some(build) = peer.build.as_mut() {
-                build.cancellation.cancel();
-                if build.job || !build.disposal.is_complete() {
-                    peer.cleanup_required = true;
-                    return Err(Error::ResourceLimit("enumeration disposal still pending"));
-                }
-            }
-            self.retire_peer(replica.replica_id, Error::Closed);
-        }
-        if reason == ReplicaRemoval::Idle {
-            self.tombstones
-                .insert((endpoint.actor, replica.incarnation));
-        }
-        Ok(())
-    }
-
-    fn retire_peer(&mut self, id: i64, error: Error) {
-        if let Some(mut peer) = self.peers.remove(&id) {
-            let _ = self.transport.unregister_peer(&peer.endpoint.actor);
-            if let Some(mut build) = peer.build.take() {
-                build.cancellation.cancel();
-                if let Some(reply) = build.reply.take() {
-                    let _ = reply.send(Err(error));
-                }
-            }
-        }
     }
 
     fn send_operations(&mut self) {
@@ -3291,7 +2950,7 @@ impl Owner {
         }
         let now = Instant::now();
         let primary_epoch = self.epoch.unwrap();
-        for peer in self.peers.values_mut() {
+        for peer in self.replicas.sessions_mut() {
             let actor = peer.endpoint.actor;
             peer.drive(&self.settings, now, primary_epoch, &self.queue, |body| {
                 self.transport.send(Packet {
@@ -3384,7 +3043,10 @@ impl Owner {
             && progress.assigned > 0
             && progress.completed == progress.assigned
             && self.queue.history().get(progress.assigned).is_none()
-            && self.peers.values().any(ReplicationSession::needs_replay)
+            && self
+                .replicas
+                .sessions()
+                .any(ReplicationSession::needs_replay)
     }
 }
 
@@ -3626,7 +3288,7 @@ impl Owner {
                 error,
             } => {
                 if self.state.role() == ReplicaRole::Primary && self.control.is_none() {
-                    if let Some(peer) = self.peers.get_mut(&from.actor.replica) {
+                    if let Some(peer) = self.replicas.session_mut(from.actor.replica) {
                         peer.acknowledge(
                             &self.settings,
                             &from,
@@ -3870,7 +3532,7 @@ impl Owner {
         if Some(epoch) != self.epoch {
             return Ok(());
         }
-        let mut endpoint = self.validate_replica(&primary)?;
+        let mut endpoint = self.replicas.validate_replica(&primary)?;
         // REFrom has actor/address only; public transport IDs are not identity.
         endpoint.transport_id = None;
         self.secondary
@@ -3887,19 +3549,13 @@ impl Owner {
         // RAP can complete a native singleton Primary without a separate
         // Update*ReplicaSetConfiguration callback. Project only its actual
         // stable singleton view; role alone (or standalone binding) is not proof.
-        if self.current.is_none()
+        if !self.replicas.configured()
             && self.control.is_none()
             && self.state.role() == ReplicaRole::Primary
         {
             if let Some(epoch) = self.membership().ok().and_then(|facts| facts.singleton) {
                 if Some(epoch) == self.epoch {
-                    self.queue.snapshot_configuration();
-                    self.current = Some(ReplicaSetConfiguration {
-                        epoch,
-                        replicas: Vec::new(),
-                        write_quorum: 1,
-                        local_member: true,
-                    });
+                    self.replicas.install_singleton(epoch, &mut self.queue);
                 }
             }
         }
@@ -3948,7 +3604,9 @@ impl Owner {
                 Some(result) => result,
                 None => {
                     let capture = self.shared.disposal.capture();
-                    let result = self.remove(removal.replica.clone(), removal.reason);
+                    let result =
+                        self.replicas
+                            .remove(&removal.replica, removal.reason, &self.transport);
                     removal.disposal.append(capture.finish());
                     result
                 }
@@ -3984,45 +3642,10 @@ impl Owner {
                 self.charges.retain(|sequence, _| *sequence > release);
             }
         }
-        let current = self
-            .current
-            .as_ref()
-            .and_then(|current| self.progress_for(current, false));
-        let catchup_current = self.current.as_ref().and_then(|configuration| {
-            configuration_progress(configuration, self.queue.progress().assigned, false, |id| {
-                self.peers
-                    .get(&id)
-                    .filter(|peer| !peer.cleanup_required)
-                    .map(|peer| PeerProgress {
-                        received: peer.received().max(peer.native_catchup_prefix),
-                        applied: peer.voting_applied().max(peer.native_catchup_prefix),
-                    })
-            })
-        });
-        let ready_quorum = catchup_current.is_some_and(|progress| {
-            progress.quorum >= self.queue.catch_up_target()
-                && self
-                    .current
-                    .as_ref()
-                    .unwrap()
-                    .replicas
-                    .iter()
-                    .filter(|replica| replica.must_catch_up)
-                    .all(|replica| {
-                        self.peers.get(&replica.replica_id).is_some_and(|peer| {
-                            !peer.cleanup_required
-                                && peer.voting_applied().max(peer.native_catchup_prefix)
-                                    >= progress.quorum
-                                && peer.configured
-                                && replica.up
-                                && replica.ready
-                        })
-                    })
-        });
-        // Native ALL is the CC all-apply frontier, not combined PC commitment
-        // or the WRITE must-catch-up constraint. CC<=1 resolves to latest.
-        let ready_all =
-            current.is_some_and(|progress| progress.all_applied >= self.queue.progress().assigned);
+        if self.catchups.is_empty() {
+            return Ok(());
+        }
+        let progress = self.replicas.catch_up(&self.queue);
         let mut pending = Vec::new();
         for waiter in self.catchups.drain(..) {
             if waiter.cancellation.is_cancelled() {
@@ -4032,8 +3655,8 @@ impl Owner {
                     .reply
                     .send(Err(Error::InvalidInput("catch-up role retired")));
             } else if match waiter.mode {
-                CatchUpMode::All => ready_all,
-                CatchUpMode::Write => ready_quorum,
+                CatchUpMode::All => progress.all,
+                CatchUpMode::Write => progress.write,
                 CatchUpMode::Invalid => false,
             } {
                 let _ = waiter.reply.send(Ok(()));
@@ -4077,7 +3700,7 @@ impl Owner {
             {
                 return;
             }
-            if self.peers.values().any(|peer| {
+            if self.replicas.sessions().any(|peer| {
                 peer.build
                     .as_ref()
                     .is_some_and(|build| build.job || !build.disposal.is_complete())
@@ -4085,7 +3708,7 @@ impl Owner {
                 return;
             }
             let capture = self.shared.disposal.capture();
-            for peer in self.peers.values_mut() {
+            for peer in self.replicas.sessions_mut() {
                 if let Some(build) = peer.build.as_mut() {
                     build.discard();
                     if let Some(reply) = build.reply.take() {
@@ -4232,8 +3855,8 @@ impl Owner {
                 .first()
                 .and_then(|(_, r)| r.cleanup.clone()),
             Job::CopyOpen(actor, _) | Job::CopyNext(actor, _) => self
-                .peers
-                .get(&actor.replica)
+                .replicas
+                .session_mut(actor.replica)
                 .and_then(|peer| peer.build.as_ref())
                 .and_then(|build| build.reply.as_ref())
                 .and_then(|reply| reply.cleanup.clone()),
@@ -4316,7 +3939,7 @@ impl Owner {
                             self.fail(Error::Protocol("invalid authentic replay checkpoint"));
                             return;
                         }
-                        for peer in self.peers.values_mut() {
+                        for peer in self.replicas.sessions_mut() {
                             let to = peer.endpoint.actor;
                             peer.replay(epoch, sequence, &operation, |body| {
                                 self.transport.send(Packet {
@@ -4340,7 +3963,7 @@ impl Owner {
                 }
             }
             Job::CopyOpen(actor, session) | Job::CopyNext(actor, session) => {
-                let Some(peer) = self.peers.get_mut(&actor.replica) else {
+                let Some(peer) = self.replicas.session_mut(actor.replica) else {
                     return;
                 };
                 if peer.endpoint.actor != actor || peer.session != session {
@@ -4452,11 +4075,7 @@ impl Owner {
                 if self.state.role() != ReplicaRole::Primary && role != ReplicaRole::None {
                     if role == ReplicaRole::Primary {
                         self.queue.promote(boundary)?;
-                        self.current = None;
-                        self.previous = None;
-                        for peer in self.peers.values_mut() {
-                            peer.reset_for_promotion(&self.settings, boundary);
-                        }
+                        self.replicas.promote(boundary);
                     } else {
                         self.queue.discard_out_of_order(boundary)?;
                     }
@@ -4470,8 +4089,7 @@ impl Owner {
                     for (_, completion) in std::mem::take(&mut self.completions) {
                         complete_replication(&completion, Err(Error::Closed));
                     }
-                    self.current = None;
-                    self.previous = None;
+                    self.replicas.clear_configuration();
                     if role == ReplicaRole::ActiveSecondary {
                         self.queue.demote()?;
                         self.secondary = Some(SecondaryReplicator::transferred(
@@ -4507,10 +4125,7 @@ impl Owner {
                     self.dispatch_permits.clear();
                     self.queue.retire();
                     self.charges.clear();
-                    let ids: Vec<_> = self.peers.keys().copied().collect();
-                    for id in ids {
-                        self.retire_peer(id, Error::Closed);
-                    }
+                    self.replicas.retire_all(&self.transport)?;
                     self.replication_tx.take();
                     self.copy_tx.take();
                     self.secondary = None;
@@ -4541,21 +4156,16 @@ impl Owner {
                     self.shared.revision.fetch_add(1, Ordering::AcqRel);
                     self.queue.reset(authoritative)?;
                     self.charges.clear();
-                    self.current = None;
-                    self.previous = None;
-                    let ids: Vec<_> = self.peers.keys().copied().collect();
-                    for id in ids {
-                        if self
-                            .peers
-                            .get(&id)
-                            .is_some_and(|peer| peer.build.as_ref().is_some_and(|build| build.job))
-                        {
-                            let _ = reply
-                                .send(Err(Error::Protocol("data loss during copy enumeration")));
-                            return Err(Error::Protocol("data loss during copy enumeration"));
-                        }
-                        self.retire_peer(id, Error::Closed);
+                    if self
+                        .replicas
+                        .sessions()
+                        .any(|peer| peer.build.as_ref().is_some_and(|build| build.job))
+                    {
+                        let _ =
+                            reply.send(Err(Error::Protocol("data loss during copy enumeration")));
+                        return Err(Error::Protocol("data loss during copy enumeration"));
                     }
+                    self.replicas.retire_all(&self.transport)?;
                 }
                 if control.started.elapsed() >= self.settings.callback_timeout {
                     let _ = reply.send(Err(Error::Timeout));
@@ -4573,31 +4183,9 @@ impl Owner {
     }
 
     fn update_commit(&mut self) -> Result<()> {
-        let Some(current) = &self.current else {
+        let Some(update) = self.replicas.update_progress(&mut self.queue)? else {
             return Ok(());
         };
-        let Some(current) = self.progress_for(current, false) else {
-            return Ok(());
-        };
-        let previous = match &self.previous {
-            Some(configuration) => match self.progress_for(configuration, true) {
-                Some(progress) => Some(progress),
-                None => return Ok(()),
-            },
-            None => None,
-        };
-        let quorum = current.quorum.min(previous.map_or(i64::MAX, |p| p.quorum));
-        let mut release = current
-            .all_received
-            .min(previous.map_or(i64::MAX, |p| p.all_received));
-        for idle in self
-            .peers
-            .values()
-            .filter_map(ReplicationSession::idle_progress)
-        {
-            release = release.min(idle);
-        }
-        let update = self.queue.update(quorum, release)?;
         for sequence in update.newly_committed {
             if let Some(completion) = self.completions.remove(&sequence) {
                 complete_replication(&completion, Ok(sequence));
@@ -4610,7 +4198,7 @@ impl Owner {
     }
 
     fn advance_builds(&mut self) -> Result<()> {
-        for peer in self.peers.values_mut() {
+        for peer in self.replicas.sessions_mut() {
             let complete = peer.build_complete();
             let Some(build) = peer.build.as_mut() else {
                 continue;
