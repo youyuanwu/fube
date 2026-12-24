@@ -4513,6 +4513,132 @@ async fn canceled_epoch_drain_faults_and_changed_data_loss_resets_assignment_fro
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn primary_requests_missing_apply_but_stops_after_full_ack() {
+    let partition = Uuid::new_v4();
+    let retry = std::time::Duration::from_millis(60);
+    let p = engine_with_settings(
+        partition,
+        1,
+        Arc::new(Provider::default()),
+        Settings {
+            retry,
+            ..Settings::default()
+        },
+    );
+    initial_primary(&p).await;
+    let (network, mut incoming) = PeerTransport::bind("127.0.0.1:0", Settings::default()).unwrap();
+    network.register_peer(&p.endpoint()).unwrap();
+    let target = endpoint(&network, partition, 2);
+    let mut remote = descriptor(&p);
+    remote.replica_id = 2;
+    remote.address = target.to_string();
+    p.update_current_configuration(configuration(vec![remote], true, 2), cancel())
+        .await
+        .unwrap();
+    let mut write = p
+        .submit(OperationData::new(vec![vec![1]]).unwrap(), cancel())
+        .await
+        .unwrap();
+    let packet = timeout(std::time::Duration::from_secs(2), incoming.recv_data())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(packet.body, Body::Replication { .. }));
+    let ack = |applied| {
+        raw_send(
+            &network,
+            &target,
+            &p,
+            Body::Ack {
+                received: 1,
+                applied,
+                copy_received: -1,
+                copy_applied: -1,
+                error: 0,
+            },
+        )
+    };
+    ack(0);
+    until(|| p.snapshot().peers[0].received == 1).await;
+    let request = timeout(std::time::Duration::from_secs(2), incoming.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(request.body, Body::RequestAck);
+    assert_eq!(p.snapshot().progress.committed, 0);
+    ack(1);
+    assert_eq!(write.wait(cancel()).await.unwrap(), 1);
+    assert!(
+        timeout(retry * 3, incoming.recv()).await.is_err(),
+        "idle sender kept polling"
+    );
+    abort_owned(&p).await;
+    network.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn duplicate_ack_does_not_resend_copy_before_its_retry_deadline() {
+    let partition = Uuid::new_v4();
+    let p = engine_with_settings(
+        partition,
+        1,
+        Arc::new(Provider::default()),
+        Settings {
+            retry: std::time::Duration::from_secs(1),
+            ..Settings::default()
+        },
+    );
+    initial_primary(&p).await;
+    let (network, mut incoming) = PeerTransport::bind("127.0.0.1:0", Settings::default()).unwrap();
+    network.register_peer(&p.endpoint()).unwrap();
+    let target = endpoint(&network, partition, 2);
+    let mut replica = descriptor(&p);
+    replica.replica_id = 2;
+    replica.address = target.to_string();
+    let owner = p.clone();
+    let build = tokio::spawn(async move { owner.build_replica(replica, cancel()).await });
+    let start = timeout(std::time::Duration::from_secs(2), incoming.recv_control())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(start.body, Body::StartCopy { .. }));
+    let ack = |copy| {
+        raw_send(
+            &network,
+            &target,
+            &p,
+            Body::Ack {
+                received: 0,
+                applied: 0,
+                copy_received: copy,
+                copy_applied: copy,
+                error: 0,
+            },
+        )
+    };
+    ack(0);
+    let eos = timeout(std::time::Duration::from_secs(2), incoming.recv_data())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(eos.body, Body::Copy { last: true, .. }));
+    ack(0);
+    assert!(
+        timeout(std::time::Duration::from_millis(100), incoming.recv_data())
+            .await
+            .is_err()
+    );
+    ack(-1);
+    timeout(std::time::Duration::from_secs(2), build)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    abort_owned(&p).await;
+    network.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retransmission_recovers_after_actual_tcp_disconnect_without_send_as_commit() {
     let partition = Uuid::new_v4();
     let p = engine(partition, 1, Arc::new(Provider::default()));
@@ -6655,7 +6781,8 @@ async fn current_quorum_one_releases_and_all_catches_up_without_remote_acks_or_i
     let (network, _incoming) = PeerTransport::bind("127.0.0.1:0", Settings::default()).unwrap();
     let mut remote = descriptor(&p);
     remote.replica_id = 2;
-    remote.address = endpoint(&network, partition, 2).to_string();
+    let target = endpoint(&network, partition, 2);
+    remote.address = target.to_string();
     p.update_current_configuration(configuration(vec![remote], true, 1), cancel())
         .await
         .unwrap();
@@ -6673,6 +6800,34 @@ async fn current_quorum_one_releases_and_all_catches_up_without_remote_acks_or_i
     assert_eq!(p.snapshot().peers[0].received, 0);
     assert_eq!(p.snapshot().peers[0].applied, 0);
     assert_eq!(p.snapshot().peers[0].copy_horizon, None);
+    // An admitted write can leave a quorum-one queue before its receipt
+    // arrives. That is not yet a failed attempt to retransmit missing history.
+    network.register_peer(&p.endpoint()).unwrap();
+    let ack = |lsn| {
+        raw_send(
+            &network,
+            &target,
+            &p,
+            Body::Ack {
+                received: lsn,
+                applied: lsn,
+                copy_received: -1,
+                copy_applied: -1,
+                error: 0,
+            },
+        )
+    };
+    ack(1);
+    until(|| p.snapshot().peers[0].applied == 1).await;
+    let mut second = p
+        .submit(OperationData::new(vec![vec![2]]).unwrap(), cancel())
+        .await
+        .unwrap();
+    provider.last.store(2, Ordering::Release);
+    assert_eq!(second.wait(cancel()).await.unwrap(), 2);
+    assert!(!p.snapshot().peers[0].cleanup_required);
+    ack(2);
+    until(|| p.snapshot().peers[0].applied == 2).await;
     abort_owned(&p).await;
     network.shutdown();
 }

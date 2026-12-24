@@ -78,6 +78,7 @@ use crate::extensions::{ReplayCheckpointProvider, ReplayOperation};
 use crate::{
     queue::OperationQueue,
     quorum::{configuration_progress, ConfigurationProgress, PeerProgress},
+    reliable_operation_sender::ReliableOperationSender,
     replication_queue_manager::ReplicationQueueManager,
     replicator_state::{ReplicatorState, RoleTransition, Shutdown},
     secondary_replication_receiver::Dispatch,
@@ -1613,7 +1614,7 @@ struct Build {
     disposal: DisposalBatch,
     epoch: Epoch,
     horizon: i64,
-    start_sent: bool,
+    sender: ReliableOperationSender,
     established: bool,
     stream: Option<Arc<dyn IOperationDataStream>>,
     job: bool,
@@ -1634,25 +1635,36 @@ struct Peer {
     // promotion temporarily clears the active sender flag.
     adopted: bool,
     native_catchup_prefix: i64,
-    received: i64,
-    applied: i64,
-    maximum_sent: i64,
-    receipt_seen: bool,
+    replication: ReliableOperationSender,
     copy_received: i64,
     copy_applied: i64,
-    maximum_copy_sent: i64,
     cleanup_required: bool,
     build: Option<Build>,
 }
 
 impl Peer {
+    fn retry_at(&self) -> Option<Instant> {
+        if self.cleanup_required || (!self.configured && self.build.is_none()) {
+            return None;
+        }
+        self.replication
+            .retry_at()
+            .into_iter()
+            .chain(
+                self.build
+                    .as_ref()
+                    .and_then(|build| build.sender.retry_at()),
+            )
+            .min()
+    }
+
     fn voting_applied(&self) -> i64 {
         // A build may be adopted before its snapshot is acknowledged. Keep
         // the real tail ACK for build progress, not as a vote for that prefix.
         if self.build.is_some() && self.copy_applied != -1 {
             0
         } else {
-            self.applied
+            self.replication.applied()
         }
     }
 }
@@ -1914,6 +1926,11 @@ impl Owner {
                 .chain(
                     (!self.replay_job && self.prefix_replay_needed()).then_some(self.replay_next),
                 )
+                .chain(
+                    (self.state.role() == ReplicaRole::Primary && self.control.is_none())
+                        .then(|| self.peers.values().filter_map(Peer::retry_at).min())
+                        .flatten(),
+                )
                 .min();
             let cancellation = self
                 .control
@@ -2056,7 +2073,11 @@ impl Owner {
                     self.fail(Error::Protocol("partition callback panicked"))
                 }
                 Event::WriteChecked(None) => {}
-                Event::Retry => self.retry(),
+                Event::Retry => {
+                    if let Some(secondary) = &mut self.secondary {
+                        secondary.retry_ack();
+                    }
+                }
             }
             if self.fault.is_none() {
                 if let Err(error) = self.advance() {
@@ -2299,7 +2320,7 @@ impl Owner {
                     .get(&id)
                     .filter(|peer| !peer.cleanup_required)
                     .map(|peer| PeerProgress {
-                        received: peer.received,
+                        received: peer.replication.received(),
                         applied: peer.voting_applied(),
                     })
             },
@@ -2339,9 +2360,9 @@ impl Owner {
                 replica: peer.endpoint.actor.replica,
                 incarnation: peer.endpoint.actor.incarnation.to_string(),
                 address: peer.endpoint.to_string(),
-                received: peer.received,
-                applied: peer.applied,
-                maximum_sent: peer.maximum_sent,
+                received: peer.replication.received(),
+                applied: peer.replication.applied(),
+                maximum_sent: peer.replication.maximum_sent(),
                 copy_received: peer.copy_received,
                 copy_applied: peer.copy_applied,
                 copy_horizon: peer.build.as_ref().map(|b| b.horizon),
@@ -2458,7 +2479,7 @@ impl Owner {
                     sequence,
                     completion: receiver,
                 }));
-                self.send_replication();
+                self.send_operations();
             }
             Err(error) => {
                 let _ = write.reply.take().unwrap().send(Err(error));
@@ -2706,7 +2727,9 @@ impl Owner {
                         if peer.copy_applied == -1
                             && peer.build.as_ref().is_some_and(|build| {
                                 !build.job
-                                    && build.finish.is_some_and(|finish| peer.applied >= finish)
+                                    && build
+                                        .finish
+                                        .is_some_and(|finish| peer.replication.applied() >= finish)
                             })
                         {
                             peer.build = None;
@@ -3182,9 +3205,7 @@ impl Owner {
                     // This descriptor came from the entered, frozen runtime
                     // invocation, never from a diagnostic/public projection.
                     let initial = replica.progress.last.max(0);
-                    peer.received = initial;
-                    peer.applied = initial;
-                    peer.maximum_sent = initial;
+                    peer.replication = ReliableOperationSender::new(&self.settings, initial);
                     peer.native_catchup_prefix = initial;
                 }
                 self.peers.insert(id, peer);
@@ -3197,7 +3218,9 @@ impl Owner {
                 !build.job
                     && build.reply.is_none()
                     && peer.copy_applied == -1
-                    && build.finish.is_some_and(|finish| peer.applied >= finish)
+                    && build
+                        .finish
+                        .is_some_and(|finish| peer.replication.applied() >= finish)
             }) {
                 peer.build = None;
             }
@@ -3207,12 +3230,14 @@ impl Owner {
         // Updating CC alone terminates the prior joint configuration, just as
         // the native UpdateCurrentReplicaSetConfiguration control does.
         self.previous = previous.filter(|configuration| configuration.write_quorum != 0);
-        self.send_replication();
+        self.send_operations();
         Ok(())
     }
 
     fn new_peer(&mut self, endpoint: Endpoint, native_version: i64) -> Peer {
         self.session += 1;
+        let mut replication = ReliableOperationSender::new(&self.settings, 0);
+        replication.allow_prefix(self.queue.progress().completed);
         Peer {
             endpoint,
             native_version,
@@ -3220,17 +3245,9 @@ impl Owner {
             configured: false,
             adopted: false,
             native_catchup_prefix: 0,
-            received: 0,
-            applied: 0,
-            // A promoted primary may have an authoritative reconciled prefix
-            // but no retained suffix to resend. Native existing peers still
-            // ACK that prefix. It is an upper bound, never a peer vote; newer
-            // receipts remain bounded by actual subsequent sends.
-            maximum_sent: self.queue.progress().completed,
-            receipt_seen: false,
+            replication,
             copy_received: 0,
             copy_applied: 0,
-            maximum_copy_sent: 0,
             cleanup_required: false,
             build: None,
         }
@@ -3247,7 +3264,6 @@ impl Owner {
                     .as_mut()
                     .unwrap()
                     .reply = Some(reply);
-                self.send_start(id);
             }
             Err(error) => {
                 let _ = reply.send(Err(error));
@@ -3315,19 +3331,15 @@ impl Owner {
         }
         let peer = self.peers.get_mut(&id).unwrap();
         // A build is a new reliable sender, not permission to inherit a receipt.
-        peer.received = 0;
-        peer.applied = 0;
+        peer.replication = ReliableOperationSender::new(&self.settings, 0);
         peer.native_catchup_prefix = 0;
-        peer.maximum_sent = 0;
-        peer.receipt_seen = false;
         peer.copy_received = 0;
         peer.copy_applied = 0;
-        peer.maximum_copy_sent = 0;
         peer.build = Some(Build {
             disposal: DisposalBatch::default(),
             epoch: self.epoch.unwrap(),
             horizon,
-            start_sent: false,
+            sender: ReliableOperationSender::new(&self.settings, 0),
             established: false,
             stream: None,
             job: false,
@@ -3400,69 +3412,64 @@ impl Owner {
         }
     }
 
-    fn send(&self, endpoint: &Endpoint, body: Body) -> Result<()> {
-        self.transport.send(Packet {
-            from: self.endpoint.clone(),
-            to: endpoint.actor,
-            body,
-        })
-    }
-
-    fn send_start(&mut self, id: i64) {
-        let Some(peer) = self.peers.get(&id) else {
-            return;
-        };
-        let Some(build) = &peer.build else { return };
-        if build.established || peer.cleanup_required {
-            return;
-        }
-        let horizon = build.horizon;
-        if self
-            .send(
-                &peer.endpoint,
-                Body::StartCopy {
-                    epoch: build.epoch,
-                    target: id,
-                    start: horizon + 1,
-                },
-            )
-            .is_ok()
-        {
-            let peer = self.peers.get_mut(&id).unwrap();
-            peer.maximum_sent = horizon;
-            peer.build.as_mut().unwrap().start_sent = true;
-        }
-    }
-
-    fn send_replication(&mut self) {
-        self.send_replication_mode(false);
-    }
-
-    fn send_replication_mode(&mut self, retransmit: bool) {
+    fn send_operations(&mut self) {
         if self.state.role() != ReplicaRole::Primary || self.control.is_some() {
             return;
         }
+        let now = Instant::now();
         let progress = self.queue.progress();
         let primary_epoch = self.epoch.unwrap();
         for peer in self.peers.values_mut() {
-            if peer.cleanup_required
-                || peer.build.as_ref().is_some_and(|build| !build.established)
-                || (!peer.configured && peer.build.is_none())
-            {
+            if peer.cleanup_required || (!peer.configured && peer.build.is_none()) {
                 continue;
             }
-            let mut from = peer
-                .received
-                .saturating_add(1)
-                .max(peer.build.as_ref().map_or(1, |build| build.horizon + 1));
-            if !retransmit {
-                // New admission/progress sends only the unsent suffix. A
-                // duplicate cumulative ACK must not amplify into another copy
-                // of every outstanding operation and starve newer data.
-                from = from.max(peer.maximum_sent.saturating_add(1));
+            let actor = peer.endpoint.actor;
+            let send = |body| {
+                self.transport.send(Packet {
+                    from: self.endpoint.clone(),
+                    to: actor,
+                    body,
+                })
+            };
+            let mut request_ack = false;
+            if let Some(build) = &mut peer.build {
+                if !build.established {
+                    build.sender.drive(&self.settings, now, 1..=1, false, |_| {
+                        send(Body::StartCopy {
+                            epoch: build.epoch,
+                            target: actor.replica,
+                            start: build.horizon + 1,
+                        })
+                    });
+                    if build.sender.maximum_sent() == 1 {
+                        peer.replication.allow_prefix(build.horizon);
+                    }
+                    continue;
+                }
+                request_ack = build.sender.drive(
+                    &self.settings,
+                    now,
+                    1..=build.next - 1,
+                    false,
+                    |sequence| {
+                        let copy = &build.pending[&sequence];
+                        send(Body::Copy {
+                            epoch: build.epoch,
+                            target: actor.replica,
+                            sequence,
+                            data: copy.data.to_segments(),
+                            last: copy.last,
+                        })
+                    },
+                );
             }
+            let mut from = peer.replication.received().saturating_add(1);
             if from < progress.first_retained && from <= progress.assigned {
-                if !peer.receipt_seen && peer.build.is_none() {
+                if (peer.build.is_none() && !peer.replication.receipt_seen())
+                    || peer
+                        .replication
+                        .awaiting_receipt(progress.first_retained - 1, now)
+                {
                     // A promoted active peer can already own this authoritative
                     // prefix. Sending the retained suffix grants no vote until
                     // an explicit receipt within the sent boundary arrives.
@@ -3478,16 +3485,18 @@ impl Owner {
                     continue;
                 }
             }
-            for entry in self
-                .queue
-                .history()
-                .range(from)
-                .take(self.settings.provider_operations)
-            {
-                let packet = Packet {
-                    from: self.endpoint.clone(),
-                    to: peer.endpoint.actor,
-                    body: Body::Replication {
+            request_ack |= peer.replication.drive(
+                &self.settings,
+                now,
+                from..=progress.assigned,
+                peer.build.is_none(),
+                |sequence| {
+                    let entry = self
+                        .queue
+                        .history()
+                        .get(sequence)
+                        .expect("contiguous primary history");
+                    send(Body::Replication {
                         primary_epoch,
                         operation_epoch: entry.epoch,
                         operations: vec![WireOperation {
@@ -3498,12 +3507,11 @@ impl Owner {
                         }],
                         batch_end: entry.sequence,
                         completed: progress.completed,
-                    },
-                };
-                if self.transport.send(packet).is_err() {
-                    break;
-                }
-                peer.maximum_sent = peer.maximum_sent.max(entry.sequence);
+                    })
+                },
+            );
+            if request_ack {
+                let _ = send(Body::RequestAck);
             }
         }
         self.start_prefix_replay();
@@ -3593,55 +3601,8 @@ impl Owner {
                 peer.configured
                     && !peer.cleanup_required
                     && peer.build.is_none()
-                    && !peer.receipt_seen
+                    && !peer.replication.receipt_seen()
             })
-    }
-
-    fn send_copies(&mut self) {
-        for peer in self.peers.values_mut() {
-            if peer.cleanup_required {
-                continue;
-            }
-            let Some(build) = &peer.build else { continue };
-            for (&sequence, copy) in build.pending.iter().take(self.settings.provider_operations) {
-                if self
-                    .transport
-                    .send(Packet {
-                        from: self.endpoint.clone(),
-                        to: peer.endpoint.actor,
-                        body: Body::Copy {
-                            epoch: build.epoch,
-                            target: peer.endpoint.actor.replica,
-                            sequence,
-                            data: copy.data.to_segments(),
-                            last: copy.last,
-                        },
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-                peer.maximum_copy_sent = peer.maximum_copy_sent.max(sequence);
-            }
-        }
-    }
-
-    fn retry(&mut self) {
-        let ids: Vec<_> = self.peers.keys().copied().collect();
-        for id in ids {
-            self.send_start(id);
-        }
-        self.send_copies();
-        self.send_replication_mode(true);
-        if self.state.role() == ReplicaRole::Primary {
-            for peer in self.peers.values() {
-                if !peer.cleanup_required {
-                    let _ = self.send(&peer.endpoint, Body::RequestAck);
-                }
-            }
-        } else if let Some(secondary) = &mut self.secondary {
-            secondary.retry_ack();
-        }
     }
 }
 
@@ -3930,11 +3891,7 @@ impl Owner {
         if peer.endpoint.actor != from.actor
             || peer.endpoint.address != from.address
             || peer.cleanup_required
-            || received < peer.received
-            || applied < peer.applied
-            || received > peer.maximum_sent
-            || applied > received
-            || applied < 0
+            || !peer.replication.accepts_ack(received, applied)
             || copy_received < -1
             || copy_applied < -1
             || (copy_applied == -1 && copy_received != -1)
@@ -3942,34 +3899,42 @@ impl Owner {
         {
             return;
         }
-        if let Some(build) = &peer.build {
-            if !build.start_sent {
-                return;
-            }
+        let copy_progress = if let Some(build) = &peer.build {
             if !build.established {
+                if build.sender.maximum_sent() == 0 {
+                    return;
+                }
                 // StartCopy is the receipt proof for the horizon only. A
                 // retrying secondary may report an old partial/finished copy;
                 // that establishes contact, never the new copy's progress.
                 copy_received = 0;
                 copy_applied = 0;
-            }
-            if peer.copy_received == -1 && copy_received != -1
-                || peer.copy_applied == -1 && copy_applied != -1
-                || peer.copy_received >= 0
-                    && copy_received >= 0
-                    && copy_received < peer.copy_received
-                || peer.copy_applied >= 0 && copy_applied >= 0 && copy_applied < peer.copy_applied
-                || copy_received > peer.maximum_copy_sent
-                || copy_applied > peer.maximum_copy_sent
-                || ((copy_received == -1 || copy_applied == -1)
-                    && build.eos.is_none_or(|eos| eos > peer.maximum_copy_sent))
-            {
-                return;
+                None
+            } else {
+                // The reliable sender uses ordinary LSNs, including the
+                // legacy null marker. -1 cannot precede admission of that marker.
+                let decode = |lsn| if lsn == -1 { build.eos } else { Some(lsn) };
+                let (Some(receipt), Some(apply)) = (decode(copy_received), decode(copy_applied))
+                else {
+                    return;
+                };
+                if !build.sender.accepts_ack(receipt, apply) {
+                    return;
+                }
+                if Some(receipt) == build.eos {
+                    copy_received = -1;
+                }
+                if Some(apply) == build.eos {
+                    copy_applied = -1;
+                }
+                Some((receipt, apply))
             }
         } else if copy_received != -1 || copy_applied != -1 {
             // A configured sender without a build cannot invent copy state.
             return;
-        }
+        } else {
+            None
+        };
         if error != 0 {
             peer.cleanup_required = true;
             if let Some(build) = &mut peer.build {
@@ -3983,26 +3948,19 @@ impl Owner {
             }
             return;
         }
-        let receive_advanced = received > peer.received;
-        let establishing = peer.build.as_ref().is_some_and(|build| !build.established);
-        peer.received = received;
-        peer.applied = applied;
-        peer.receipt_seen = true;
+        peer.replication
+            .acknowledge(&self.settings, received, applied);
         peer.copy_received = copy_received;
         peer.copy_applied = copy_applied;
         if let Some(build) = &mut peer.build {
-            if !build.established && received >= build.horizon {
+            if let Some((receipt, apply)) = copy_progress {
+                build.sender.acknowledge(&self.settings, receipt, apply);
+                build.pending.retain(|sequence, _| *sequence > receipt);
+            } else if received >= build.horizon {
+                // The StartCopy sender retires; copy data starts at LSN 1.
+                build.sender = ReliableOperationSender::new(&self.settings, 0);
                 build.established = true;
             }
-            let through = if copy_received == -1 {
-                build.eos.unwrap_or(0)
-            } else {
-                copy_received
-            };
-            build.pending.retain(|sequence, _| *sequence > through);
-        }
-        if receive_advanced || establishing {
-            self.send_replication();
         }
     }
 
@@ -4337,7 +4295,7 @@ impl Owner {
                     .get(&id)
                     .filter(|peer| !peer.cleanup_required)
                     .map(|peer| PeerProgress {
-                        received: peer.received.max(peer.native_catchup_prefix),
+                        received: peer.replication.received().max(peer.native_catchup_prefix),
                         applied: peer.voting_applied().max(peer.native_catchup_prefix),
                     })
             })
@@ -4664,7 +4622,7 @@ impl Owner {
                             peer.configured
                                 && !peer.cleanup_required
                                 && peer.build.is_none()
-                                && !peer.receipt_seen
+                                && !peer.replication.receipt_seen()
                         }) {
                             // Genuine duplicate: no new assignment, mutation,
                             // provider epoch, or vote. Native accepts the real
@@ -4690,7 +4648,7 @@ impl Owner {
                                 })
                                 .is_ok()
                             {
-                                peer.maximum_sent = peer.maximum_sent.max(sequence);
+                                peer.replication.allow_prefix(sequence);
                             }
                         }
                     }
@@ -4845,12 +4803,10 @@ impl Owner {
                         self.current = None;
                         self.previous = None;
                         for peer in self.peers.values_mut() {
-                            peer.received = 0;
-                            peer.applied = 0;
+                            peer.replication = ReliableOperationSender::new(&self.settings, 0);
                             // Retained peers need the same reconciled-prefix
                             // bound as new peers, but no vote before fresh ACK.
-                            peer.maximum_sent = boundary;
-                            peer.receipt_seen = false;
+                            peer.replication.allow_prefix(boundary);
                             peer.configured = false;
                             peer.native_catchup_prefix = 0;
                         }
@@ -4990,15 +4946,20 @@ impl Owner {
         for peer in self.peers.values() {
             if let Some(build) = &peer.build {
                 let done = peer.copy_applied == -1
-                    && build.finish.is_some_and(|finish| peer.applied >= finish);
+                    && build
+                        .finish
+                        .is_some_and(|finish| peer.replication.applied() >= finish);
                 // Build success is not CC adoption. A copied but still idle
                 // session remains a history-retention owner while writes
                 // continue (native ReplicationSession::IdleReplicaProgress).
                 if !done || !peer.adopted {
                     let idle_release = build
                         .finish
-                        .map_or(peer.received, |finish| {
-                            peer.received.min(finish).max(peer.applied)
+                        .map_or(peer.replication.received(), |finish| {
+                            peer.replication
+                                .received()
+                                .min(finish)
+                                .max(peer.replication.applied())
                         })
                         .max(build.horizon);
                     release = release.min(idle_release);
@@ -5039,7 +5000,10 @@ impl Owner {
                 }
                 continue;
             }
-            if peer.copy_applied == -1 && build.finish.is_some_and(|finish| peer.applied >= finish)
+            if peer.copy_applied == -1
+                && build
+                    .finish
+                    .is_some_and(|finish| peer.replication.applied() >= finish)
             {
                 if let Some(reply) = build.reply.take() {
                     if reply.send(Ok(())).is_ok() {
@@ -5150,8 +5114,7 @@ impl Owner {
                 });
             }
         }
-        self.send_copies();
-        self.send_replication();
+        self.send_operations();
         Ok(())
     }
 }

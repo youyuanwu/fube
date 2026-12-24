@@ -84,9 +84,6 @@ impl OperationQueue {
     pub fn get(&self, sequence: i64) -> Option<&Entry> {
         self.entries.get(&sequence)
     }
-    pub fn range(&self, from: i64) -> impl Iterator<Item = &Entry> {
-        self.entries.range(from..).map(|(_, entry)| entry)
-    }
     /// Release terminal ownership without claiming commitment or rollback.
     pub fn retire(&mut self) {
         self.entries.clear();

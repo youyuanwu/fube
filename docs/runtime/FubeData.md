@@ -10,7 +10,8 @@ owns queue policy. [SecondaryCopyReceiver](../../crates/libs/fube-data/src/secon
 and [SecondaryReplicationReceiver](../../crates/libs/fube-data/src/secondary_replication_receiver.rs)
 track their own delivery and ACK progress. [SecondaryReplicator](../../crates/libs/fube-data/src/secondary_replicator.rs)
 coordinates both receivers and primary changes. [AckSender](../../crates/libs/fube-data/src/ack_sender.rs)
-schedules replies. The [engine owner](../../crates/libs/fube-data/src/engine.rs)
+schedules replies. [ReliableOperationSender](../../crates/libs/fube-data/src/reliable_operation_sender.rs)
+tracks delivery and retries per stream. The [engine owner](../../crates/libs/fube-data/src/engine.rs)
 runs these components and still manages primary sessions.
 
 ## Scope and authority
@@ -74,6 +75,10 @@ The replica manager evaluates current and previous configurations separately.
 Even a previous quorum of one can require a remote replica's apply ACK.
 Commitment, catch-up and release of retained history are separate decisions.
 
+StartCopy, copy and replication use independent send windows. Progress expands
+a window; repeated stalls shrink it. Receipt stops payload retries. If only
+application progress is missing, the sender requests an ACK on its timer.
+
 ### Copy horizon and build completion
 
 The primary queue manager chooses which operations belong in the initial
@@ -106,7 +111,7 @@ Retired streams and late ACKs cannot affect a new role.
 
 ## Migration and verification
 
-Next, extract reliable operation sending, copy sending and primary sessions.
+Next, extract copy sending and primary sessions.
 Keep scheduling and cleanup in the engine. Separate
 structural changes from fixes to observable behavior.
 

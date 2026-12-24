@@ -126,6 +126,7 @@ mod owned_lifecycle;
 pub mod provider;
 mod queue;
 mod quorum;
+mod reliable_operation_sender;
 mod replication_queue_manager;
 mod replicator_state;
 mod secondary_copy_receiver;
