@@ -87,19 +87,7 @@ impl Registry {
         }
         match action {
             "ProxyReplicaEndpointUpdatedReply" => {
-                let mut state = unit.state.lock().unwrap();
-                let status = state.status.lock().unwrap();
-                let matches = request.local.id == state.request.local.id
-                    && request.local.instance == state.request.local.instance
-                    && role(request.local.current_role)? == status.current_role
-                    && request.local.service_endpoint == status.service_address;
-                drop(status);
-                if matches {
-                    if let Some(pending) = state.endpoint_pending.take() {
-                        pending.cancel();
-                    }
-                }
-                Ok(())
+                unit.state.lock().unwrap().acknowledge_endpoint(&request)
             }
             "ReplicatorBuildIdleReplica" => {
                 self.remote_control(unit, RemoteCommand::Build, request)
@@ -452,12 +440,9 @@ impl Registry {
             NativeInterfaceName::StatefulServiceReplica,
             NativeApiName::ChangeRole,
         );
-        if self
-            .change_service_role(unit, ReplicaRole::Primary, cancel.clone())
-            .await?
-        {
-            self.notify_endpoint(unit, request).await?;
-        }
+        self.change_service_role(unit, ReplicaRole::Primary, cancel.clone())
+            .await?;
+        self.publish_endpoint(unit, request)?;
         let previous = api_epoch(&request.unit.previous);
         if previous != Epoch::INVALID && previous.data_loss_number != request.unit.current.data_loss
         {
@@ -781,104 +766,6 @@ impl Registry {
             },
         )
         .await
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn republish_endpoint(&self, id: [u8; 16]) -> Result<()> {
-        let unit = self.get(id).ok_or(Error::Closed)?;
-        let request = unit.state.lock().unwrap().request.clone();
-        self.notify_endpoint(&unit, &request).await
-    }
-
-    async fn notify_endpoint(&self, unit: &Arc<Unit>, request: &w::ProxyRequest) -> Result<()> {
-        let completed = {
-            let mut retries = self.retries.lock().unwrap();
-            let mut completed = Vec::new();
-            let mut index = 0;
-            while index < retries.len() {
-                if retries[index].is_finished() {
-                    completed.push(retries.swap_remove(index));
-                } else {
-                    index += 1;
-                }
-            }
-            completed
-        };
-        for task in completed {
-            if task.await.is_err() {
-                self.authority.retire();
-                self.connection.abort();
-                return Err(Error::Protocol("endpoint retry worker panicked"));
-            }
-        }
-        let mut state = unit.state.lock().unwrap();
-        let body = {
-            let status = state.status.lock().unwrap();
-            let mut local = request.local.clone();
-            local.service_endpoint = status.service_address.clone();
-            local.replication_endpoint = status.replication_address.clone();
-            #[cfg(test)]
-            if let Some(error) = self.endpoint_prepare_error.lock().unwrap().take() {
-                return Err(error);
-            }
-            crate::ipc_client::ReplicaEndpointUpdate::prepare(w::ReplicaMessage {
-                unit: request.unit.clone(),
-                local,
-                service: state.request.service.clone(),
-            })?
-        };
-        // Preparation and retry-owner admission must both succeed before supersession.
-        let mut retries = self.retries.lock().unwrap();
-        if retries.len() >= crate::MAX_SERVICE_UNITS * 2 {
-            return Err(Error::ResourceLimit("endpoint retry owners"));
-        }
-        let cancel = Cancellation::default();
-        if let Some(old) = state.endpoint_pending.replace(cancel.clone()) {
-            old.cancel();
-        }
-        let valid = state.valid.clone();
-        drop(state);
-        let connection = self.connection.clone();
-        let authority = self.authority.clone();
-        let task = self.core.spawn(async move {
-            let mut rap = connection.rap();
-            loop {
-                let fence_authority = Arc::downgrade(&authority);
-                let fence_valid = valid.clone();
-                let fence_cancel = cancel.clone();
-                let sent = rap
-                    .notify_replica_endpoint_updated(
-                        body.clone(),
-                        match deadline_after(Duration::from_secs(5)) {
-                            Ok(d) => d,
-                            Err(_) => {
-                                authority.retire();
-                                return;
-                            }
-                        },
-                        Arc::new(move || {
-                            fence_authority.upgrade().is_some_and(|a| a.check().is_ok())
-                                && fence_valid.load(Ordering::Acquire)
-                                && !fence_cancel.is_cancelled()
-                        }),
-                    )
-                    .await;
-                if cancel.is_cancelled() || !valid.load(Ordering::Acquire) {
-                    return;
-                }
-                if let Err(error) = sent {
-                    authority.retire();
-                    connection.abort_with_error(error);
-                    return;
-                }
-                tokio::select! {
-                    _ = cancel.cancelled() => return,
-                    _ = tokio::time::sleep(Duration::from_secs(30)) => {}
-                }
-            }
-        });
-        retries.push(task);
-        Ok(())
     }
 }
 

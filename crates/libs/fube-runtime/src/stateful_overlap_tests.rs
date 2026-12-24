@@ -242,6 +242,39 @@ async fn abort_cancels_and_drains_build_before_per_replica_disposal_ack() {
 }
 
 #[tokio::test]
+async fn close_during_service_promotion_cannot_install_an_endpoint_retry() {
+    let mut h = Harness::new().await;
+    let calls = register(&h);
+    let mut open = request(&h, 2, 1, 30);
+    open.local.current_role = NativeReplicaRole::Idle;
+    h.send("ReplicaOpen", &open).await;
+    h.receive("ReplicaOpenReply").await;
+    h.engine.shared.stateful.wait_idle([2; 16]).await;
+    let mut promote = control(&open, "UpdateConfiguration", vec![open.local.clone()]);
+    promote.local.current_role = NativeReplicaRole::Primary;
+    promote.remote.0[0].current_role = NativeReplicaRole::Primary;
+    promote.unit.current.configuration += 1 << 32;
+    promote.unit.previous = open.unit.current.clone();
+    promote.flags = NativeProxyFlags::CATCH_UP;
+    h.send("UpdateConfiguration", &promote).await;
+    wait_event(&calls, "servicePrimary", 1).await;
+    let mut close = open;
+    close.unit = promote.unit;
+    close.local = promote.local;
+    h.engine
+        .shared
+        .stateful
+        .dispatch(RapAction::ReplicaClose, close.clone())
+        .await
+        .unwrap();
+    calls.release.notify_one();
+    h.engine.shared.stateful.wait_idle([2; 16]).await;
+    assert!(!h.engine.shared.stateful.endpoint_is_pending([2; 16]));
+    h.send("ReplicaClose", &close).await;
+    h.receive("ReplicaCloseReply").await;
+}
+
+#[tokio::test]
 async fn query_observes_blocked_role_callback_without_protocol_locks_or_access_grant() {
     let mut h = Harness::new().await;
     let calls = register(&h);

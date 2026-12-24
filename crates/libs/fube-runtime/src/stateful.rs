@@ -25,6 +25,9 @@ use w::{
 };
 #[path = "stateful_binding.rs"]
 pub(crate) mod binding;
+#[path = "endpoint_publisher.rs"]
+mod endpoint_publisher;
+use endpoint_publisher::Endpoint;
 #[path = "stateful_reconfiguration.rs"]
 mod reconfiguration;
 #[path = "reconfiguration_plan.rs"]
@@ -54,7 +57,7 @@ struct State {
     last_primary_epoch: Epoch,
     operations: ReplicatorOperations,
     remotes: remote_replicas::RemoteReplicas,
-    endpoint_pending: Option<Cancellation>,
+    endpoint: Endpoint,
     error_api: NativeApi,
     ready: bool,
     progress_initialized: bool,
@@ -84,7 +87,7 @@ pub(crate) struct Registry {
     live: Arc<Semaphore>,
     metrics: Arc<RuntimeMetrics>,
     reports: Arc<Semaphore>,
-    retries: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    endpoint_retries: Mutex<tokio::task::JoinSet<()>>,
     callback_timeout_millis: AtomicU64,
     execution: crate::extensions::ExecutionRuntime,
     core: tokio::runtime::Handle,
@@ -152,7 +155,7 @@ impl Registry {
             live,
             metrics,
             reports,
-            retries: Mutex::new(Vec::new()),
+            endpoint_retries: Mutex::new(tokio::task::JoinSet::new()),
             callback_timeout_millis: AtomicU64::new(CALLBACK_TIMEOUT.as_millis() as u64),
             execution,
             core: tokio::runtime::Handle::current(),
@@ -260,31 +263,6 @@ impl Registry {
         })
         .await
         .unwrap();
-    }
-    #[cfg(test)]
-    pub(crate) fn endpoint_is_pending(&self, id: [u8; 16]) -> bool {
-        self.endpoint_cancellation(id).is_some()
-    }
-    #[cfg(test)]
-    pub(crate) fn endpoint_cancellation(&self, id: [u8; 16]) -> Option<Cancellation> {
-        self.get(id)
-            .unwrap()
-            .state
-            .lock()
-            .unwrap()
-            .endpoint_pending
-            .clone()
-    }
-    #[cfg(test)]
-    pub(crate) fn fail_next_endpoint_preparation(&self, error: Error) {
-        *self.endpoint_prepare_error.lock().unwrap() = Some(error);
-    }
-    #[cfg(test)]
-    pub(crate) fn hold_endpoint_retry_capacity(&self) {
-        let mut retries = self.retries.lock().unwrap();
-        while retries.len() < crate::MAX_SERVICE_UNITS * 2 {
-            retries.push(self.core.spawn(std::future::pending()));
-        }
     }
     #[cfg(test)]
     pub(crate) fn catchup_is_cancelled(&self, id: [u8; 16]) -> bool {
@@ -419,7 +397,7 @@ impl Registry {
                                 last_primary_epoch: Epoch::INVALID,
                                 operations: ReplicatorOperations::default(),
                                 remotes: remote_replicas::RemoteReplicas::default(),
-                                endpoint_pending: None,
+                                endpoint: Endpoint::Idle,
                                 error_api: NativeApi::new(
                                     NativeInterfaceName::StatefulServiceReplica,
                                     NativeApiName::Open,
@@ -485,9 +463,7 @@ impl Registry {
             state.cancel.cancel();
             state.operations.signal_catch_up();
             state.remotes.cancel_all();
-            if let Some(pending) = state.endpoint_pending.take() {
-                pending.cancel();
-            }
+            state.endpoint.clear();
             state.status.lock().unwrap().lifecycle = ReplicaLifecycle::Closing;
         }
         if !matches!(
@@ -914,8 +890,7 @@ impl Registry {
     ) -> Result<()> {
         self.change_replicator_role(unit, role, epoch, &cancel)
             .await?;
-        self.change_service_role(unit, role, cancel).await?;
-        Ok(())
+        self.change_service_role(unit, role, cancel).await
     }
 
     async fn change_service_role(
@@ -923,11 +898,11 @@ impl Registry {
         unit: &Unit,
         role: ReplicaRole,
         cancel: Cancellation,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         let (service, status) = {
             let mut state = unit.state.lock().unwrap();
             if state.status.lock().unwrap().service_role == role {
-                return Ok(false);
+                return Ok(());
             }
             let service = state.service.clone().ok_or(Error::Closed)?;
             state.error_api = NativeApi::new(
@@ -941,7 +916,11 @@ impl Registry {
         let result = self
             .complete(async move { service.change_role(role, cancel).await })
             .await;
-        unit.state.lock().unwrap().operation = NativeServiceOperation::None;
+        let mut state = unit.state.lock().unwrap();
+        state.operation = NativeServiceOperation::None;
+        if role != ReplicaRole::None && !state.valid.load(Ordering::Acquire) {
+            return Err(Error::Closed);
+        }
         let endpoint = result?;
         if role == ReplicaRole::Primary && endpoint.is_empty() {
             return Err(Error::InvalidInput(
@@ -951,7 +930,10 @@ impl Registry {
         let mut snapshot = status.lock().unwrap();
         snapshot.service_role = role;
         snapshot.service_address = endpoint;
-        Ok(true)
+        if role == ReplicaRole::Primary && snapshot.lifecycle == ReplicaLifecycle::Open {
+            state.endpoint = Endpoint::Required;
+        }
+        Ok(())
     }
 
     async fn change_replicator_role(
@@ -990,9 +972,7 @@ impl Registry {
                 state.status.lock().unwrap().configuration.clear();
                 state.pending_configuration = None;
                 state.applied_configuration = None;
-                if let Some(pending) = state.endpoint_pending.take() {
-                    pending.cancel();
-                }
+                state.endpoint.clear();
             }
         }
         result
@@ -1372,9 +1352,7 @@ impl Registry {
                 let mut state = unit.state.lock().unwrap();
                 state.valid.store(false, Ordering::Release);
                 state.cancel.cancel();
-                if let Some(pending) = state.endpoint_pending.take() {
-                    pending.cancel();
-                }
+                state.endpoint.clear();
                 state.live = None;
                 state.status.lock().unwrap().lifecycle = ReplicaLifecycle::Closed;
                 if let Some(native) = &state.native {
@@ -1393,15 +1371,7 @@ impl Registry {
             }
             dispose(replicator, service, None, self.execution.clone()).await?;
         }
-        let retries = std::mem::take(&mut *self.retries.lock().unwrap());
-        for retry in retries {
-            retry.abort();
-            match retry.await {
-                Ok(()) => {}
-                Err(error) if error.is_cancelled() => {}
-                Err(_) => return Err(Error::Protocol("endpoint retry task panicked")),
-            }
-        }
+        self.stop_endpoint_retries().await?;
         let factories = std::mem::take(&mut *self.factories.lock().unwrap());
         final_release(factories, self.execution.clone()).await?;
         Ok(())

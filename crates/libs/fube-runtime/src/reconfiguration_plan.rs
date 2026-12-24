@@ -55,7 +55,9 @@ impl Plan {
             return Some(Self::ObserveOnly);
         }
         match requested {
-            Primary if !aligned || status.current_role != Primary => Some(Self::Promote),
+            Primary if !aligned || status.current_role != Primary || state.endpoint.required() => {
+                Some(Self::Promote)
+            }
             Primary if flags.contains(NativeProxyFlags::END_RECONFIGURATION) => {
                 Some(Self::UpdateCurrent)
             }

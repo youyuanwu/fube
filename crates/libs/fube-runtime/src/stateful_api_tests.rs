@@ -1,4 +1,5 @@
 use super::*;
+use crate::extensions::EpochDomains;
 use ReplicaRole::{ActiveSecondary as Secondary, IdleSecondary as Idle, None, Primary};
 use ServicePartitionAccessStatus::{
     Granted as G, NoWriteQuorum as Q, NotPrimary as N, ReconfigurationPending as T,

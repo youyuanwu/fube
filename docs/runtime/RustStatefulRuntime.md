@@ -265,10 +265,15 @@ requires cleanup of its older owned resources before Build retry.
 The native RA envelope is actor **12 in both directions**. Lifecycle semantic
 replies are one-way, not ordinary correlated replies. UC/build/remove use native
 default service/runtime fields; admission binds the existing replica owner,
-not stateless-era defaults. Endpoint notifications retain the original body
-until an exact incarnation/role/location acknowledgment or disposal. Volatile
-access revokes locally; persisted-only read/write-revoked notifications are not
-invented.
+not stateless-era defaults. The [endpoint publisher](../../crates/libs/fube-runtime/src/endpoint_publisher.rs)
+distinguishes a service location still owed to RA from a notification awaiting
+acknowledgment. If preparation or worker admission fails, a promotion retry
+publishes the location before data-loss processing and catch-up without
+repeating the successful service role callback. A running worker resends the
+original body until an accepted acknowledgment matches the replica ID,
+incarnation, role and service location, or the owner retires. Demotion and
+Close cancel publication. Volatile access revokes locally; persisted-only
+read/write-revoked notifications are not invented.
 
 Initiating Hosting/RAP IPC now uses the
 [furpc client](../../crates/libs/fube-runtime/src/ipc_client.rs), not a parallel
@@ -286,7 +291,14 @@ replicator roles. Access uses native role/stage/minimum/PC/CC availability rules
 then the partition overlays lifetime and host authority. Pre-write revocation
 cannot be undone by a same-epoch retry. Granted diagnostics **do not introduce
 an application write operation**; canonical `ReplicaStatus` is only Invalid/Down/Up
-([access state machine](../../crates/libs/fube-runtime/src/stateful_api.rs#L168-L276)).
+([access calculator](../../crates/libs/fube-runtime/src/read_write_status.rs)).
+The calculator uses the full configured current set for minimum size and
+counts only up, Ready votes for the majority. During an unchanged-primary
+reconfiguration, the previous set must also have a majority until Current.
+Native `GetReconfigurationStateForPrimary` treats `CurrentPending` as completed
+after catch-up. Fube deliberately keeps the public CatchUp stage until the
+current-configuration callback succeeds: a failed promotion finalization
+does not grant write access or publish a stable singleton to the replicator.
 
 The sample's service route requires live authority, matching desired/service/
 replicator Primary roles and granted read access; its diagnostic route is

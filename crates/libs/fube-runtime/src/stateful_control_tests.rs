@@ -808,9 +808,9 @@ async fn promotion_notifies_original_endpoint_until_exact_ack_then_current_confi
     promotion_endpoint_scenario(None).await;
 }
 
-async fn endpoint_secondary_fixture() -> (Harness, ProxyRequest, ProxyRequest) {
+async fn endpoint_secondary_fixture() -> (Harness, Arc<StatefulCalls>, ProxyRequest, ProxyRequest) {
     let mut h = Harness::new().await;
-    register(&h);
+    let calls = register(&h);
     let mut open = request(&h, 2, 1, 20);
     open.local.current_role = NativeReplicaRole::Idle;
     h.send("ReplicaOpen", &open).await;
@@ -824,7 +824,7 @@ async fn endpoint_secondary_fixture() -> (Harness, ProxyRequest, ProxyRequest) {
     h.send("UpdateConfiguration", &secondary).await;
     h.receive("UpdateConfigurationReply").await;
     h.engine.shared.stateful.wait_idle([2; 16]).await;
-    (h, open, secondary)
+    (h, calls, open, secondary)
 }
 
 async fn receive_endpoint_notification(h: &mut Harness) -> Message {
@@ -853,7 +853,7 @@ async fn endpoint_retry_is_superseded_only_after_preparation_and_owner_admission
         Capacity,
     }
     for failure in [Some(Failure::Encoding), Some(Failure::Capacity), None] {
-        let (mut h, open, mut promote) = endpoint_secondary_fixture().await;
+        let (mut h, _, open, mut promote) = endpoint_secondary_fixture().await;
         promote.local.current_role = NativeReplicaRole::Primary;
         promote.remote.0[0].current_role = NativeReplicaRole::Primary;
         promote.unit.current.configuration += 1 << 32;
@@ -877,7 +877,7 @@ async fn endpoint_retry_is_superseded_only_after_preparation_and_owner_admission
             Some(Failure::Capacity) => h.engine.shared.stateful.hold_endpoint_retry_capacity(),
             None => {}
         }
-        let result = h.engine.shared.stateful.republish_endpoint([2; 16]).await;
+        let result = h.engine.shared.stateful.republish_endpoint([2; 16]);
         let expected = if failure.is_some() {
             assert!(matches!(result, Err(Error::ResourceLimit(_))));
             assert!(!original_cancel.is_cancelled());
@@ -941,7 +941,7 @@ async fn endpoint_retry_is_superseded_only_after_preparation_and_owner_admission
 #[tokio::test]
 async fn failed_endpoint_admission_without_a_previous_retry_does_not_install_a_phantom_owner() {
     for capacity in [false, true] {
-        let (mut h, open, mut promote) = endpoint_secondary_fixture().await;
+        let (mut h, calls, open, mut promote) = endpoint_secondary_fixture().await;
         if capacity {
             h.engine.shared.stateful.hold_endpoint_retry_capacity();
         } else {
@@ -953,6 +953,7 @@ async fn failed_endpoint_admission_without_a_previous_retry_does_not_install_a_p
         promote.local.current_role = NativeReplicaRole::Primary;
         promote.remote.0[0].current_role = NativeReplicaRole::Primary;
         promote.unit.current.configuration += 1 << 32;
+        promote.unit.current.data_loss += 1;
         promote.unit.previous = open.unit.current.clone();
         promote.flags = NativeProxyFlags::CATCH_UP;
         h.send("UpdateConfiguration", &promote).await;
@@ -961,7 +962,21 @@ async fn failed_endpoint_admission_without_a_previous_retry_does_not_install_a_p
         assert_eq!(reply.error.error, 0x8007000eu32 as i32 as i64);
         h.engine.shared.stateful.wait_idle([2; 16]).await;
         assert!(!h.engine.shared.stateful.endpoint_is_pending([2; 16]));
+        let partition = calls.partitions.lock().unwrap()[0].clone();
+        assert_eq!(partition.access_status().unwrap(), (T, T));
         h.no_reply().await;
+        if !capacity {
+            let before = calls.events.lock().unwrap().len();
+            h.send("UpdateConfiguration", &promote).await;
+            let notification = receive_endpoint_notification(&mut h).await;
+            let body: ReplicaMessage = from_slice(&notification.body).unwrap();
+            assert_eq!(body.local.service_endpoint, "model://stateful/client");
+            assert_eq!(
+                &calls.events.lock().unwrap()[before..],
+                ["dataLoss", "catchupConfiguration", "waitQuorum"]
+            );
+            assert_eq!(partition.access_status().unwrap(), (G, T));
+        }
         h.engine.quiesce().await.unwrap();
         crate::execution::shutdown(&h.engine.shared.execution, &h.engine.shared.authority)
             .await
@@ -1005,7 +1020,7 @@ async fn promotion_endpoint_scenario(application: Option<tokio::runtime::Handle>
     let application_stalled = application.is_some();
     let mut h = Harness::new_with_application(application).await;
     let calls = register(&h);
-    let mut open = request(&h, 2, 1, 20);
+    let mut open = request(&h, 2, 1, 36);
     open.local.current_role = NativeReplicaRole::Idle;
     h.send("ReplicaOpen", &open).await;
     h.receive("ReplicaOpenReply").await;
@@ -1099,8 +1114,20 @@ async fn promotion_endpoint_scenario(application: Option<tokio::runtime::Handle>
     let mut end = promote;
     end.flags = NativeProxyFlags::END_RECONFIGURATION;
     h.engine.shared.stateful.wait_idle([2; 16]).await;
+    calls.configuration_failure.store(true, Ordering::Release);
     h.send("UpdateConfiguration", &end).await;
-    h.receive("UpdateConfigurationReply").await;
+    let failed: ProxyReply = from_slice(&h.receive("UpdateConfigurationReply").await.body).unwrap();
+    assert_eq!(failed.error.error, -994);
+    assert_eq!(
+        calls.partitions.lock().unwrap()[0].access_status().unwrap(),
+        (G, T)
+    );
+    h.engine.shared.stateful.wait_idle([2; 16]).await;
+    calls.configuration_failure.store(false, Ordering::Release);
+    h.send("UpdateConfiguration", &end).await;
+    let applied: ProxyReply =
+        from_slice(&h.receive("UpdateConfigurationReply").await.body).unwrap();
+    assert_eq!(applied.error.error, 0);
     assert_eq!(
         calls.partitions.lock().unwrap()[0].access_status().unwrap(),
         (G, G)
