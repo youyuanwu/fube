@@ -26,6 +26,8 @@ members = [
 ]
 
 [workspace.dependencies]
+async-trait = "0.1"
+bytes = "1"
 clap = { version = "4", features = ["derive"] }
 fube-core = { path = "./crates/libs/fube-core" }
 fubst = { path = "./crates/libs/fubst" }
@@ -34,10 +36,24 @@ fube-client = { path = "./crates/libs/fube-client" }
 fube-runtime = { path = "./crates/libs/fube-runtime" }
 fube-rap-test-support = { path = "./crates/libs/fube-rap-test-support" }
 fube-data = { path = "./crates/libs/fube-data" }
+fube-hosting = { path = "./crates/libs/fube-hosting" }
+fube-local-host = { path = "./crates/libs/fube-local-host" }
+fube-node = { path = "./crates/libs/fube-node" }
+fube-ra = { path = "./crates/libs/fube-ra" }
+fube-ra-store = { path = "./crates/libs/fube-ra-store" }
+http = "1"
+libc = "0.2"
+mssf-com = { version = "0.10", features = ["ServiceFabric_FabricRuntime", "ServiceFabric_FabricCommon", "ServiceFabric_FabricTypes"] }
 mssf-core = "0.10"
 mssf-util = "0.10"
+windows_core = { package = "mssf-pal", version = "0.10" }
+windows-interface = "0.100"
+roxmltree = "0.21"
+sha2 = "0.11"
+socket2 = { version = "0.6", features = ["all"] }
 uuid = { version = "1", features = ["v4"] }
 tokio = { version = "1", features = ["full"] }
+tokio-rusqlite = "0.10.0"
 tower-service = "0.3"
 tracing = "0.1"
 futures-util = { version = "0.3", default-features = false, features = ["std", "async-await"] }

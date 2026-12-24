@@ -12,7 +12,7 @@ qualification = []
 [dependencies]
 furpc.workspace = true
 fubst.workspace = true
-fube-ra-store = { path = "../fube-ra-store" }
+fube-ra-store.workspace = true
 serde.workspace = true
 tokio.workspace = true
 fube-core.workspace = true

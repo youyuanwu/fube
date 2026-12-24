@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-libc = "0.2"
-roxmltree = "0.21"
+libc.workspace = true
+roxmltree.workspace = true
 serde_json.workspace = true
 uuid.workspace = true

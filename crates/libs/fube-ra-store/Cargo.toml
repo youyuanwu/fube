@@ -7,8 +7,8 @@ description = "Bounded logical RA typed-record storage"
 
 [dependencies]
 tokio.workspace = true
-tokio-rusqlite = { version = "0.10.0", features = ["bundled", "limits"] }
-libc = "0.2"
+tokio-rusqlite = { workspace = true, features = ["bundled", "limits"] }
+libc.workspace = true
 
 [dev-dependencies]
-tokio-rusqlite = { version = "0.10.0", features = ["hooks"] }
+tokio-rusqlite = { workspace = true, features = ["hooks"] }

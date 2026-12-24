@@ -13,8 +13,8 @@ uuid.workspace = true
 
 [dev-dependencies]
 fubst.workspace = true
-fube-hosting = { path = "../../libs/fube-hosting" }
-fube-node = { path = "../../libs/fube-node", features = ["qualification"] }
-fube-ra = { path = "../../libs/fube-ra" }
-fube-ra-store = { path = "../../libs/fube-ra-store" }
+fube-hosting.workspace = true
+fube-node = { workspace = true, features = ["qualification"] }
+fube-ra.workspace = true
+fube-ra-store.workspace = true
 furpc.workspace = true

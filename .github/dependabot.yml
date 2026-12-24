@@ -9,6 +9,8 @@ updates:
   - package-ecosystem: "cargo"
     directory: "/"
     patterns: ["*"]
+    ignore:
+      - dependency-name: "windows-interface"
     multi-ecosystem-group: "all-dependencies"
 
   - package-ecosystem: "rust-toolchain"
