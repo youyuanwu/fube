@@ -3201,6 +3201,7 @@ async fn phase3_actual_empty_full_bootstrap_seeds_real_epoch_and_finishes_checkp
     let partition = uuid::Uuid::new_v4();
     let source = Fixture::start(partition, 1, ReplicaRole::Primary, true, vec![]).await;
     source.configure(vec![]).await;
+    until(|| source.runtime.owner.manager.stable() == 2).await;
     let target = Fixture::start(partition, 2, ReplicaRole::IdleSecondary, true, vec![]).await;
     source
         .host
@@ -3234,7 +3235,12 @@ async fn phase3_actual_empty_full_bootstrap_seeds_real_epoch_and_finishes_checkp
             );
         }
     }
-    assert_eq!(target.runtime.owner.manager.tail(), 1);
+    let manager = &target.runtime.owner.manager;
+    assert_eq!(manager.tail(), 2);
+    assert!(matches!(
+        manager.activity(2).node.record().kind,
+        super::record::RecordKind::Barrier { .. }
+    ));
     assert!(target.runtime.owner.get_is_readable());
     drop(source.host);
     drop(target.host);

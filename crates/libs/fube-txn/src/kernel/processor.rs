@@ -231,6 +231,7 @@ pub(crate) struct FaultState {
     log: Mutex<Option<Error>>,
     reported: Mutex<Vec<Error>>,
     /// Per-record ProcessError/OnReplicationError, not partition notification.
+    #[cfg(test)]
     observed: Mutex<Vec<Error>>,
     closing: AtomicBool,
 }
@@ -251,6 +252,7 @@ impl FaultState {
     pub(crate) fn reported(&self) -> Vec<Error> {
         self.reported.lock().expect("fault state poisoned").clone()
     }
+    #[cfg(test)]
     pub(crate) fn observed(&self) -> Vec<Error> {
         self.observed.lock().expect("fault state poisoned").clone()
     }
@@ -276,6 +278,7 @@ impl FaultState {
         }
     }
     pub(crate) fn process_service_error(&self, role: ProcessingRole, error: Error) -> Error {
+        #[cfg(test)]
         self.observed
             .lock()
             .expect("fault state poisoned")
@@ -301,6 +304,7 @@ impl FaultState {
         }
     }
     pub(crate) fn report_checkpoint_fault(&self, error: Error) {
+        #[cfg(test)]
         self.observed
             .lock()
             .expect("fault state poisoned")
@@ -308,6 +312,7 @@ impl FaultState {
         self.report_processor_fault(error);
     }
     fn process_log_error(&self, role: ProcessingRole, error: Error) {
+        #[cfg(test)]
         self.observed
             .lock()
             .expect("fault state poisoned")
@@ -321,10 +326,16 @@ impl FaultState {
             .get_or_insert(error);
     }
     pub(crate) fn replication_error(&self, error: &Error) {
+        #[cfg(test)]
         self.observed
             .lock()
             .expect("fault state poisoned")
             .push(error.clone());
+        if !Self::expected_replication_error(error) {
+            self.report_processor_fault(error.clone());
+        }
+    }
+    pub(super) fn expected_replication_error(error: &Error) -> bool {
         // ReplicatedLogManager.cpp:473–516: expected transport failures do not
         // become service faults. This set is intentionally not the retry set.
         let expected = [
@@ -336,9 +347,7 @@ impl FaultState {
             Status::OperationTooLarge,
             Status::Cancelled,
         ];
-        if !expected.iter().any(|status| status.matches(error)) {
-            self.report_processor_fault(error.clone());
-        }
+        expected.iter().any(|status| status.matches(error))
     }
 }
 

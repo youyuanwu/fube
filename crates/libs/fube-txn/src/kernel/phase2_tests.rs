@@ -667,6 +667,7 @@ async fn phase2_native_transient_write_revocation_allows_cache_then_original_low
             f.runtime.owner.partition.get_write_status().unwrap(),
             fube_runtime::ServicePartitionAccessStatus::NoWriteQuorum
         );
+        let before = f.runtime.replicator().get_current_progress().unwrap();
         let transaction = f.runtime.owner.create_transaction().unwrap();
         transaction
             .add_operation(None, None, Some(payload(1)), 10, None)
@@ -681,7 +682,10 @@ async fn phase2_native_transient_write_revocation_allows_cache_then_original_low
             .await
             .unwrap_err();
         assert!(super::status::Status::NoWriteQuorum.matches(&failure));
-        assert_eq!(f.runtime.replicator().get_current_progress().unwrap(), 1);
+        assert_eq!(
+            f.runtime.replicator().get_current_progress().unwrap(),
+            before
+        );
         assert!(!f.runtime.owner.manager.faults.is_closing());
         transaction.abort().unwrap();
         drop(f.host);
@@ -1590,35 +1594,100 @@ async fn phase2_copy_wait_idle_active_keeps_live_replication_and_single_capture_
     }
 }
 
+async fn promotion_pair(root: bool) -> (Source, Fixture) {
+    let partition = uuid::Uuid::new_v4();
+    let target = Fixture::start(partition, 2, ReplicaRole::IdleSecondary, root, Spy::new()).await;
+    let source = Source::start(partition, vec![header(2)], None).await;
+    source
+        .host
+        .build(descriptor(&target), Cancellation::default())
+        .await
+        .unwrap();
+    target
+        .host
+        .change_role(ReplicaRole::ActiveSecondary)
+        .await
+        .unwrap();
+    let mut node = descriptor(&target);
+    node.role = ReplicaRole::ActiveSecondary;
+    source
+        .host
+        .configure(NativeReplicaSetConfiguration {
+            epoch: epoch(),
+            replicas: vec![node],
+            write_quorum: 2,
+            local_member: true,
+        })
+        .await
+        .unwrap();
+    (source, target)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn promotion_aborts_inherited_chain_without_a_client_write() {
+    let (source, target) = promotion_pair(true).await;
+    let mut begin = single(303, 1);
+    let RecordKind::Begin { single, .. } = &mut begin.kind else {
+        unreachable!()
+    };
+    *single = false;
+    source.replicate(begin).await;
+    let last = source
+        .replicate(Record {
+            lsn: -1,
+            kind: RecordKind::Operation {
+                transaction_id: 303,
+                redo_only: false,
+                metadata: Some(super::named::encode(10, None).unwrap()),
+                redo: Some(payload(2)),
+                undo: None,
+            },
+        })
+        .await;
+    let manager = &target.runtime.owner.manager;
+    assert_eq!(manager.map.pending().len(), 1);
+    let logging = target.runtime.logging.lock().unwrap().clone().unwrap();
+    let pause = Completion::new();
+    *logging.group_pause.lock().unwrap() = Some(pause.clone());
+    let promoted = tokio::time::timeout(
+        Duration::from_secs(3),
+        target.host.change_role(ReplicaRole::Primary),
+    )
+    .await;
+    pause.complete(Ok(()));
+    promoted
+        .expect("promotion must not await abort processing")
+        .unwrap();
+    target.configure().await;
+    until(|| manager.stable() > last).await;
+    let end = manager.activity(last + 1);
+    assert!(matches!(
+        end.node.record().kind,
+        RecordKind::End {
+            transaction_id: 303,
+            committed: false
+        }
+    ));
+    assert!(end.node.is_enlisted());
+    assert_eq!(end.node.parent().unwrap().lsn(), last);
+    assert!(manager.map.pending().is_empty());
+    assert!(!target.spy.has("apply-start"));
+    drop(source.host);
+    drop(target.host);
+    target
+        .runtime
+        .terminal
+        .wait()
+        .await
+        .as_ref()
+        .clone()
+        .unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn phase2_promotion_waits_real_replication_eof_information_apply_before_provider_role() {
     for root in [false, true] {
-        let partition = uuid::Uuid::new_v4();
-        let target =
-            Fixture::start(partition, 2, ReplicaRole::IdleSecondary, root, Spy::new()).await;
-        let source = Source::start(partition, vec![header(2)], None).await;
-        source
-            .host
-            .build(descriptor(&target), Cancellation::default())
-            .await
-            .unwrap();
-        target
-            .host
-            .change_role(ReplicaRole::ActiveSecondary)
-            .await
-            .unwrap();
-        let mut node = descriptor(&target);
-        node.role = ReplicaRole::ActiveSecondary;
-        source
-            .host
-            .configure(NativeReplicaSetConfiguration {
-                epoch: epoch(),
-                replicas: vec![node],
-                write_quorum: 2,
-                local_member: true,
-            })
-            .await
-            .unwrap();
+        let (source, target) = promotion_pair(root).await;
         let gate = Completion::new();
         *target.spy.apply_gate.lock().unwrap() = Some(gate.clone());
         let sequence = source.replicate(single(300, 1)).await;
@@ -1645,7 +1714,14 @@ async fn phase2_promotion_waits_real_replication_eof_information_apply_before_pr
             events.iter().position(|e| e == "unlock").unwrap()
                 < events.iter().position(|e| e == "role:Primary").unwrap()
         );
-        assert_eq!(target.runtime.owner.manager.tail(), sequence);
+        target.configure().await;
+        let manager = &target.runtime.owner.manager;
+        until(|| manager.stable() > sequence).await;
+        assert_eq!(manager.tail(), sequence + 1);
+        assert!(matches!(
+            manager.activity(sequence + 1).node.record().kind,
+            RecordKind::Barrier { .. }
+        ));
         assert!(target
             .runtime
             .owner

@@ -508,6 +508,9 @@ impl VolatileRuntime {
             let _pause = self.owner.manager.pause_dispatch().await;
             self.owner.manager.set_role(role);
             self.maintenance().resume();
+            if role == ReplicaRole::Primary {
+                self.logging().become_primary(&self.owner.manager)?;
+            }
             // Native newly initialized ActiveSecondary providers pass Idle first.
             if previous == ReplicaRole::Unknown && role == ReplicaRole::ActiveSecondary {
                 self.provider_role(ReplicaRole::IdleSecondary, cancellation.clone())
@@ -527,9 +530,6 @@ impl VolatileRuntime {
                 ReplicaRole::IdleSecondary | ReplicaRole::ActiveSecondary
             ) {
                 self.start_generation()?;
-            }
-            if role == ReplicaRole::Primary {
-                self.logging().enable_barriers(&self.owner.manager)?;
             }
         }
         if self.owner.manager.faults.is_closing() {
@@ -905,6 +905,7 @@ impl VolatileRuntime {
         }
         self.owner.ready.store(false, Ordering::Release);
         self.owner.manager.fence_fault();
+        self.logging().fence_publication();
         let runtime = self.shared();
         drop(own(Box::pin(async move {
             // RoleContextDrainState.cpp:54–68 closes UPPER admission and reports

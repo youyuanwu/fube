@@ -587,6 +587,69 @@ async fn native_first_primary_group_and_idle_barriers_make_real_commits_live() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn promotion_retries_unavailable_quorum_only_in_its_own_generation() {
+    let f = Fixture::new(true).await;
+    f.no_quorum().await;
+    for retire in [true, false] {
+        let before = f.manager.faults.observed().len();
+        f.runtime.become_primary(&f.manager).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while f.manager.faults.observed().len() == before {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(super::status::Status::NoWriteQuorum.matches(&f.manager.faults.observed()[before]));
+        assert_eq!(f.manager.tail(), 1);
+        if !retire {
+            f.configure().await;
+            f.runtime.group_idle().await;
+            assert_eq!((f.manager.tail(), f.manager.stable()), (2, 2));
+        }
+        tokio::time::timeout(Duration::from_secs(2), f.runtime.stop())
+            .await
+            .expect("retirement must interrupt retries without a quorum");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_async_commit_can_apply_before_establishment_barrier_quorum() {
+    use super::record::RecordKind;
+    let f = Fixture::new(true).await;
+    f.runtime.enable_barriers(&f.manager).unwrap();
+    f.withheld_quorum().await;
+    let transaction = f.manager.new_transaction().unwrap();
+    transaction
+        .add_operation(None, None, Some(payload(1)), 10, None)
+        .unwrap();
+    let commit = transaction.commit();
+    f.until(2).await;
+    let barrier = f.manager.activity(2);
+    assert!(matches!(
+        barrier.node.record().kind,
+        RecordKind::Barrier { .. }
+    ));
+    let applied = tokio::time::timeout(Duration::from_secs(2), async {
+        while f.manager.tail() < 3 {
+            tokio::task::yield_now().await;
+        }
+        f.manager.activity(3).apply.wait().await
+    })
+    .await;
+    let pending = !barrier.replication.is_completed();
+    f.configure().await;
+    commit.await.unwrap();
+    f.runtime.stop().await;
+    assert!(pending);
+    applied
+        .expect("first write stalled behind barrier quorum")
+        .as_ref()
+        .clone()
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_apply_visibility_precedes_actual_quorum_and_unlock_on_accepted_failure() {
     use crate::{TransactionBase, TransactionState};
     let f = Fixture::new(true).await;

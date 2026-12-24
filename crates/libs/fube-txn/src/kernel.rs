@@ -21,6 +21,7 @@ pub(crate) mod map;
 pub(crate) mod memory_log;
 pub(crate) mod named;
 pub(crate) mod native_bytes;
+pub(crate) mod primary_election;
 pub(crate) mod processor;
 pub(crate) mod provider;
 pub(crate) mod record;

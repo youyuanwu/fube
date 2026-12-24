@@ -1,181 +1,123 @@
-# Fube transaction A0: private native kernels
+# Fube Txn A0: transaction kernel
 
-**Status:** implemented, offline source-derived A0 kernels. This document records
-the A0 boundary; [A1](FubeTxnA1.md) now supplies the public volatile integration.
-Neither milestone establishes native interoperability or persisted support.
-**Native source:** Service Fabric
-`51a7703a1f83749a9234d3ceb4296d8622e42cca`.
-**Validation:** deterministic Rust tests, not executions of a native binary.
+The [private kernel](../../crates/libs/fube-txn/src/kernel.rs) implements
+ordinary transaction processing. A0 tests control admission, flush and quorum
+independently to expose ordering and failures. They do not run native SF.
+See the [V2 design and plan](FubeDataV2Design.md) for component boundaries
+and [A1](FubeTxnA1.md) for public service integration.
 
-## 1. Architecture and access boundary
+## From application calls to log records
 
-The public [`fube-txn`](../../crates/libs/fube-txn/src/lib.rs) contracts are
-unchanged. Concrete components live in private
-[`kernel`](../../crates/libs/fube-txn/src/kernel.rs). A maintainer can exercise
-them with crate-local tests. The later [A1 service owner](FubeTxnA1.md) exposes
-supported integrated execution without exporting kernel internals.
-The same lower engine/binder and native membership/role/quorum/epoch authority
-remain the [design](FubeDataV2Design.md). A0 itself added no runtime adapter.
-
-| Component | Implemented responsibility |
+| Application action | Transaction records and ownership |
 |---|---|
-| [record.rs:88–249](../../crates/libs/fube-txn/src/kernel/record.rs#L88-L249), [named.rs](../../crates/libs/fube-txn/src/kernel/named.rs) | Native little-endian supported logical and named routing codecs. |
-| [identity.rs:40–125](../../crates/libs/fube-txn/src/kernel/identity.rs#L40-L125), [state.rs:90–254](../../crates/libs/fube-txn/src/kernel/state.rs#L90-L254) | Clock/high-water signed IDs, replay advancement, native state/reason gates. |
-| [map.rs:285–458](../../crates/libs/fube-txn/src/kernel/map.rs#L285-L458), [version.rs:186–350](../../crates/libs/fube-txn/src/kernel/version.rs#L186-L350) | Admission-time chains/indexes; duplicate-reader/version retention. |
-| [transaction.rs:286–447](../../crates/libs/fube-txn/src/kernel/transaction.rs#L286-L447) | Existing transaction traits, first-write cache, commit/abort/read/dispose. |
-| [processor.rs:787–1082](../../crates/libs/fube-txn/src/kernel/processor.rs#L787-L1082) | Barrier-batched dispatch, Apply, role-specific completion/Unlock and failures. |
-| [provider.rs:267–664](../../crates/libs/fube-txn/src/kernel/provider.rs#L267-L664) | Existing aggregate routing/admission/checkpoint/copy methods over initialized providers. |
-| [checkpoint.rs:107–281](../../crates/libs/fube-txn/src/kernel/checkpoint.rs#L107-L281), [copy.rs:44–150](../../crates/libs/fube-txn/src/kernel/copy.rs#L44-L150) | Ordered callback phases, delayed first-copy completion and owned stream/drain continuation. |
+| Read-only commit | No transaction record. The commit LSN remains invalid. |
+| First write | Cache the operation and its context. No LSN yet. |
+| Abort before a second write | Release the cached context; do not emit End. |
+| Commit a single write | Emit one Begin marked as a single operation. |
+| Second write | Emit Begin for the cached operation, then Operation for the second. |
+| Further writes | Emit individual Operation records. Other transactions may interleave. |
+| Commit or abort a logged transaction | Emit End with the decision. Dispose remains separate. |
 
-Lower admission/LSN, flush and quorum completion are separate finite test inputs
-([processor.rs:172–226](../../crates/libs/fube-txn/src/kernel/processor.rs#L172-L226)).
-The processor executes actual codecs/map/provider callbacks between them;
-it is not a fake transaction manager that returns success. An established
-bootstrap role/tail/version is an explicit offline input, not election control.
-Registry metadata/stream and physical checkpoint I/O are opaque source-format
-side-effect seams, not implemented hierarchy, disk or negotiation codecs.
+The [transaction](../../crates/libs/fube-txn/src/kernel/transaction.rs)
+uses [state transitions](../../crates/libs/fube-txn/src/kernel/state.rs)
+to serialize calls on that transaction, not the partition. The
+[transaction map](../../crates/libs/fube-txn/src/kernel/map.rs) links
+records at admission. A later Apply or replication failure does not erase
+an accepted record. Pending Begin records constrain checkpoint replay;
+completed chains remain available until stability permits cleanup.
 
-## 2. Records and transaction identity
+## Identity and encoding
 
-Supported logical types retain native values: begin1, operation2, end3,
-barrier4, update-epoch5. Inherited sections each occupy a segment, with a
-32-bit size including itself and independent unknown-field skipping.
-Payloads are metadata, redo, undo; native count/length framing distinguishes
-absent data, nonnull zero segments and empty segments. Native metadata has a
-trailing 16-byte routing header; copy data has a leading 12-byte header.
+- [Identifiers](../../crates/libs/fube-txn/src/kernel/identity.rs) follow
+  native 100 ns clock units and a monotonic high-water mark. Replay advances
+  the allocator. Recognizing a negative atomic ID does not enable execution.
+- [Logical records](../../crates/libs/fube-txn/src/kernel/record.rs) use
+  native little-endian sections: Begin (1), Operation (2), End (3), Barrier
+  (4) and UpdateEpoch (5). Preserve segmented metadata, redo and undo.
+  Absent data, zero segments and an empty segment are different values.
+- [Named routing](../../crates/libs/fube-txn/src/kernel/named.rs) uses a
+  trailing 16-byte metadata header and a leading 12-byte copy header.
+  Validate provider routing even when a checkpoint covers the record.
+- Replication encodes before V1 assigns an LSN. The receiver uses the
+  operation metadata LSN for live replication and the original record LSN
+  for copy. Rust fixtures derived from the [native writer][writer] are not
+  captures from a native binary.
 
-The [59-byte begin fixture](../../crates/libs/fube-txn/src/kernel/record.rs)
-is derived from native writer fields; it is **not** generated by a native
-binary. Checked malformed framing/length/bool/quota/overflow rejection is an
-A0 safe-input boundary, not a claim that native assertions return those errors.
-Replication serializes before lower LSN assignment, and secondary metadata
-overrides embedded LSN; copied records retain original LSN
-([trace_tests.rs:1413–1460](../../crates/libs/fube-txn/src/kernel/trace_tests.rs#L1413-L1460)).
+## Dispatch, Apply and Unlock
 
-IDs use native 100-ns UTC clock units and a shared high-water lock: newer time
-wins, otherwise previous+1. Replay advances to absolute signed ID. Negative
-atomic recognition is not permission to execute atomic APIs. No UUID,
-incarnation/request ID, digest, ordinal or fabricated transaction LSN is added.
-Authority: [TransactionBase.cpp:78–128][ids], [native logical reader][codec] and
-[writer:845–873][writer].
+The [processor](../../crates/libs/fube-txn/src/kernel/processor.rs) groups
+flushed records at explicit boundaries. Within a group, independent
+transactions may run concurrently. Operations on one chain stay ordered.
+The [dispatcher][dispatch] publishes the Apply fence for the following
+barrier before launching the group. The visible barrier version advances
+only after the preceding group finishes the required processing.
 
-## 3. Decisions, visibility and failure
+Apply runs for a single-operation Begin or a committed End, not for each
+uncommitted write. Each provider receives the constituent operation's LSN
+and the transaction's commit LSN. A returned context replaces the original;
+no returned context leaves the original in place.
 
-First write is cached. Second emits begin and operation; subsequent writes are
-incremental and can interleave. Read-only commit emits nothing and keeps invalid
-commit LSN; cached abort invokes original-context cleanup without an end.
-Single commit is one flagged begin, multi commit is an end.
-Admission mutates map even if later Apply/quorum fails.
+| Decision | Primary | Secondary |
+|---|---|---|
+| Completion | Apply may precede quorum. Observe both results, then attempt Unlock even on failure. | Normal replay includes Unlock before the next group. |
+| Stable progress | Successful barrier's own LSN after Apply and quorum. | Barrier's advertised stable LSN after Apply. |
+| Failed flush | Preserve assigned work and its error. | Do not invent successful Apply, Unlock or notification. |
 
-Successful flush alone does not dispatch a transaction group: the native
-parallel algorithm accumulates until a barrier. It publishes the dispatching
-Apply fence before launching that group, but identifies the sampled barrier
-version only after preceding processing completes. Independent transaction
-groups run concurrently, preserving their own record order
-([processor.rs:787–960](../../crates/libs/fube-txn/src/kernel/processor.rs#L787-L960),
-[native dispatcher][dispatch]).
-The A0 dispatcher profile uses explicit native barriers; the optional native
-commits-as-barriers setting is not enabled by this private profile.
+An Unlock failure stops cleanup at the failing context and faults the
+processor. It need not change the caller's already determined result.
+Tests must inspect both the result and retained contexts. Provider locks
+and [version registrations](../../crates/libs/fube-txn/src/kernel/version.rs)
+protect reads; quorum alone does not define snapshot visibility.
 
-Operation Apply LSN differs from multi commit LSN. Primary Apply may precede
-quorum; completion awaits Apply then replication and invokes Unlock regardless
-of those results. Either failed accepted boundary becomes TransactionAborted.
-Nonnull Apply capture replaces the original; null retains it. Unlock takes a
-slot first and stops at its first failure, retaining later slots. The caller can
-still return success while cleanup faults and notification is suppressed.
-Secondary normal processing includes Unlock before the following group/barrier;
-failed-flush immediate replay does not synthesize Unlock/notification
-([processor.rs:960–1082](../../crates/libs/fube-txn/src/kernel/processor.rs#L960-L1082),
-[native completion][completion]).
+## Retry and faults
 
-Processor faults latch the first service status, close new lower write admission
-and notify once, while accepted work continues. Recovery-role error probes
-surface failure without ordinary processor fault reporting; checkpoint faults
-have their distinct native reporting path. These probes do not implement open/
-persisted recovery. Cached-abort StateManager cleanup faults separately and the
-successful wrapper discards its inner status, allowing worker Aborted.
+The [primary election](../../crates/libs/fube-txn/src/kernel/primary_election.rs)
+is independent of client commit. A first write waits for admission of the
+establishment barrier, not its quorum result. On promotion with pending
+chains, the runtime submits abort records directly and awaits their outcomes.
 
-Retry is only native no-write-quorum, reconfiguration-pending, queue-full and
-service-too-busy. Timeout/cancellation is checked after those failures, not
-successful accepted work; elapsed equality does not time out. Source quirks
-remain: 32-ms retry setter no-op, atomic retry leaves Committing, expired manager
-can leave Committing/Aborting, dispose ignores snapshot-unregister status,
-inclusive upper retaining sets and last stable end retained in the map.
+Ordinary transaction retries cover no write quorum, reconfiguration pending,
+replication queue full and service too busy. Check cancellation and elapsed
+time after a retryable failure. An oversized record or allocation failure is
+not transient queue pressure. Group commit has its own retry rules.
 
-The point fixture uses per-key transaction locks/captures and versions, not a
-whole-root transaction swap. Repeatable conflicts wait; snapshot reads use a
-cached Apply-fenced VSN and may see eligible applied state before quorum/Unlock.
-Own writes publish only after successful operation admission. Payload/read/fault
-policy is fixture-specific, not TStore/Reliable Collections compatibility
-([provider.rs:972–1155](../../crates/libs/fube-txn/src/kernel/provider.rs#L972-L1155)).
-Primary stability uses successful barrier's own LSN after Apply/quorum;
-secondary uses advertised stable LSN after Apply. Neither is actual log tail.
+The processor retains the first service fault and stops new work while
+accepted completions drain. Provider cleanup and checkpoint faults have
+distinct reporting paths. A dropped waiter is not an abort or disposal.
 
-## 4. Checkpoint and copy
+## Provider checkpoints and copy
 
-Checkpoint waits dispatch and begin-flush status; a successful flush then
-inherits prior service error before any Prepare. Prepare is sequential after
-local metadata capture; Perform and Complete start all provider callbacks and
-await all, preserving first array-order error and peer effects. Local Perform/
-Complete follow providers. EndCheckpoint/flush precedes Complete; successful
-Complete precedes CompleteCheckpoint/flush. Physical void flush completion does
-not invent checked record-flush/durability guarantees.
+[Prepare](../../crates/libs/fube-txn/src/kernel/checkpoint.rs) runs in
+order. Perform and Complete each start all eligible provider callbacks,
+wait for all and report the first error in provider order. EndCheckpoint
+precedes provider Complete; CompleteCheckpoint follows successful completion.
+The first checkpoint during Full copy waits for the required log prefix.
 
-First copy signals phase1 after Perform; Complete waits copy drain and actual
-tail equality. Interruption cancels instead of reporting completed installation.
-Aggregate copy always has a registry stream, then descending-name active provider
-streams; absent individual stream is valid. Some(empty) is header-only data,
-not EOS. Registry metadata starts only applicable initialized/resurrected
-providers; Set preserves global signed number and no aggregate token; End is
-local-first and only for actually begun providers. Interrupted EOS/error after
-Begin does not call End. Dropping observers does not abandon owned ACK/cursor/
-End continuation. Explicit Dispose remains separate from EOS and observer drop
-([callback_tests.rs:804–1408](../../crates/libs/fube-txn/src/kernel/callback_tests.rs#L804-L1408),
-[native copy caller][copycaller]).
+[Provider copy](../../crates/libs/fube-txn/src/kernel/copy.rs) sends registry
+metadata before active provider streams. An absent provider stream is valid.
+Preserve the global record number across providers. Only providers that
+began installation receive End. Interrupted state transfer after Begin must
+not manufacture End. Stream disposal is independent of end-of-stream.
 
-## 5. Maintainer validation
+## Verification
 
-Use the existing workspace toolchain; no native build or cluster is required:
+Use [transaction traces](../../crates/libs/fube-txn/src/kernel/trace_tests.rs)
+for record, map, visibility and failure ordering, and
+[callback tests](../../crates/libs/fube-txn/src/kernel/callback_tests.rs)
+for context ownership, checkpoints and copy. Compare with the native
+[completion path][completion]. [SDK witnesses](../../crates/libs/fube-txn/tests/sdk_contracts.rs)
+check signatures, not behavior.
+
+Run the public integration test separately when checking the V1 dependency
+boundary. It must not rely on features enabled by other workspace tests.
 
 ```sh
+CARGO_BUILD_JOBS=1 cargo test --locked -p fube-txn --test public_runtime -- --test-threads=1
 CARGO_BUILD_JOBS=1 cargo test --locked -p fube-txn -- --test-threads=1
 CARGO_BUILD_JOBS=1 cargo clippy --locked -p fube-txn --all-targets -- -D warnings
 cargo fmt --all -- --check
-CARGO_BUILD_JOBS=1 RUSTDOCFLAGS='-D warnings' cargo doc --locked -p fube-txn --no-deps
-CARGO_BUILD_JOBS=1 RUSTDOCFLAGS='-D warnings' cargo doc --locked -p fube-txn --no-deps --document-private-items
 ```
 
-The suite has 125 deterministic kernel tests at the final local checkpoint.
-T01–T21 and S/V/W/K/C source projections are named in trace/callback and adjacent
-tests. They assert caller versus canonical log/map, provider versions, retained
-captures, faults, ACKs and intermediate partial orders. Compile-only SDK/internal
-witnesses remain signature checks and contribute **zero behavioral tests**.
-Neither equal final maps nor success from a fake engine is acceptance evidence.
-
-## 6. Unsupported and qualification boundaries
-
-Atomic/atomic-redo execution, backup, false progress, managed named/copy formats,
-physical codecs, persisted recovery/restore and full registry creation/hierarchy
-are unsupported. Negative IDs/redo-only codec recognition and the atomic state
-hook do not enable those APIs; rejected execution never substitutes record kinds.
-Ordinary stale/false-progress provider state is excluded; only DelayDelete takes
-the supported skip/closed paths.
-Active registration is distinct from retaining a deleted provider object.
-Already-deleted providers reject before first-cache/logged admission; a valid
-late DelayDelete Apply can still skip. Replay preflights native named routing
-before append even for covered-prefix records; codec ID advancement remains
-separate from this execution-support gate.
-
-At the A0 checkpoint, lower lifecycle/engine stream/ACK pumps and native copy
-negotiation were absent; [A1](FubeTxnA1.md) now implements the volatile paths,
-physical codecs and primary registry/hierarchy. Full collections, deployment qualification, mixed-native replicas,
-native binary format provenance and persisted manifests remain unclaimed.
-This source pin is not deployed-binary evidence. Private logs/provider captures
-are test-bounded, not a production memory-quota/recovery/lifecycle guarantee.
-
-[ids]: https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/common/TransactionBase.cpp#L78-L128
-[codec]: https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/logrecordlib/LogRecord.cpp#L486-L595
 [writer]: https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/logrecordlib/LogRecord.cpp#L845-L873
 [dispatch]: https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/loggingreplicator/ParallelLogRecordsDispatcher.cpp#L111-L320
 [completion]: https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/loggingreplicator/TransactionManager.cpp#L480-L527
-[copycaller]: https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/loggingreplicator/SecondaryDrainManager.cpp#L974-L1100
