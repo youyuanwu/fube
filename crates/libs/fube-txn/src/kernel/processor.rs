@@ -2,7 +2,7 @@
 // Licensed under the MIT License.
 
 //! Admitted-record processing from SF 51a7703 TransactionManager.cpp:236–527,
-//! ReplicatedLogManager.cpp:638–845,915–978 and OperationProcessor.cpp:366–1027.
+//! and OperationProcessor.cpp:366–1027.
 //! ParallelLogRecordsDispatcher.cpp:111–320 retains successful flush prefixes
 //! until a boundary, publishes its Apply fence before the preceding parallel
 //! transaction group, then identifies the boundary after group processing.
@@ -14,6 +14,7 @@ use super::{
     map::{RecordNode, TransactionMap},
     provider::ProviderDirectory,
     record::{Record, RecordKind},
+    replicated_log_manager::{OrderedCheckpointHook, ReplicatedLogManager},
     runtime_lower::RuntimeLower,
     status::{self, Status},
     transaction::{own, KernelTransaction, RetryRuntime},
@@ -78,7 +79,7 @@ impl KernelManager {
     }
     pub(crate) async fn stable_permission(&self, lsn: i64) {
         loop {
-            let changed = self.log_changed.notified();
+            let changed = self.log.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
             if self.stable() >= lsn || self.faults.is_closing() {
@@ -88,29 +89,15 @@ impl KernelManager {
         }
     }
     pub(crate) fn index_if_needed(&self, interval: u64) -> Result<()> {
-        let log = self.log.lock().unwrap();
-        let memory = self.memory().unwrap();
-        let mut memory = memory.lock().unwrap();
-        if memory
-            .latest_index()
-            .is_none_or(|p| memory.tail_position - p >= interval)
-        {
-            memory.indexing(log.tail, log.epoch)?;
-            memory.flush();
-        }
-        Ok(())
+        self.log.index_if_needed(interval)
     }
     pub(crate) fn runtime_checkpoint<T>(
         &self,
         create: impl FnOnce(i64) -> Result<Option<(Arc<Activity>, T)>>,
     ) -> Result<Option<T>> {
-        let mut log = self.log.lock().unwrap();
-        let Some((activity, result)) = create(log.tail)? else {
+        let Some((activity, result)) = self.log.insert_checkpoint(&self.map, create)? else {
             return Ok(None);
         };
-        self.map.admit(activity.node.clone())?;
-        log.ordered.push(activity.clone());
-        drop(log);
         #[cfg(test)]
         self.pause_physical_insertion(7);
         activity.replication.complete(Ok(()));
@@ -119,7 +106,7 @@ impl KernelManager {
         Ok(Some(result))
     }
     pub(crate) fn set_checkpoint_hook(&self, hook: OrderedCheckpointHook) {
-        *self.checkpoint_hook.lock().unwrap() = Some(hook);
+        self.log.set_checkpoint_hook(hook);
     }
     #[cfg(test)]
     fn pause_physical_insertion(&self, kind: i32) {
@@ -138,34 +125,6 @@ impl KernelManager {
                 .unwrap();
         }
     }
-    fn buffered_checkpoint(
-        &self,
-        log: &mut LogState,
-        activity: &Activity,
-        errors: &mut Vec<Error>,
-    ) {
-        if !matches!(activity.node.record().kind, RecordKind::Barrier { .. }) {
-            return;
-        }
-        if activity.io_error.lock().unwrap().is_some() || self.faults.is_closing() {
-            return;
-        }
-        if let Some(hook) = self.checkpoint_hook.lock().unwrap().clone() {
-            match hook(log.tail) {
-                Ok(Some(begin)) => {
-                    if let Err(error) = self.map.admit(begin.node.clone()) {
-                        errors.push(error);
-                        return;
-                    }
-                    log.ordered.push(begin.clone());
-                    begin.replication.complete(Ok(()));
-                    self.start_completion(begin);
-                }
-                Ok(None) => {}
-                Err(error) => errors.push(error),
-            }
-        }
-    }
     pub(crate) fn reset_copy_log(
         &self,
         metadata: &super::copy_codec::CopyMetadata,
@@ -174,37 +133,15 @@ impl KernelManager {
         if self.role() != ProcessingRole::Secondary {
             return Err(Status::InvalidOperation.error());
         }
-        let mut memory = super::memory_log::MemoryLog::new(capacity)?;
-        memory.periodic_times = self
-            .memory()
-            .ok_or_else(|| Status::ObjectClosed.error())?
-            .lock()
-            .unwrap()
-            .periodic_times;
-        memory.indexing(metadata.starting, metadata.starting_epoch)?;
-        memory.tail_lsn = metadata.starting;
-        memory.vector = metadata.vector.clone();
-        memory.flush();
+        self.log.reset_copy(metadata, capacity)?;
         self.map.reuse();
         self.map.set_covered(metadata.checkpoint);
         self.covered_prefix
             .store(metadata.checkpoint, Ordering::Release);
-        let ordering = Completion::new();
-        ordering.complete(Ok(()));
-        *self.log.lock().unwrap() = LogState {
-            tail: metadata.starting,
-            ordered: Vec::new(),
-            queue: BTreeMap::new(),
-            flushed: 0,
-            epoch: metadata.starting_epoch,
-            epoch_lsn: metadata.starting,
-            ordering,
-        };
         *self.dispatch.lock().unwrap() = DispatchState::default();
         self.last_barrier
             .store(metadata.starting, Ordering::Release);
         self.stable.store(metadata.checkpoint, Ordering::Release);
-        *self.memory.lock().unwrap() = Some(Arc::new(Mutex::new(memory)));
         Ok(())
     }
 }
@@ -221,7 +158,6 @@ impl ProcessingRole {
 type ProcessorFaultHook = Arc<dyn Fn(Error) + Send + Sync>;
 type WriteAccessCheck = Arc<dyn Fn() -> Result<()> + Send + Sync>;
 type AdmissionHook = Arc<dyn Fn(&Record) -> Result<bool> + Send + Sync>;
-type OrderedCheckpointHook = Arc<dyn Fn(i64) -> Result<Option<Arc<Activity>>> + Send + Sync>;
 
 #[derive(Default)]
 pub(crate) struct FaultState {
@@ -421,7 +357,7 @@ pub(crate) struct Activity {
     pub(crate) physical_position: AtomicU64,
     pub(crate) checkpoint_entered: Completion<()>,
     pub(crate) checkpoint_prepared: Mutex<Option<Completion<()>>>,
-    io_error: Mutex<Option<Error>>,
+    pub(super) io_error: Mutex<Option<Error>>,
     pub(crate) previous_stable: AtomicI64,
     pub(crate) node: Arc<RecordNode>,
     pub(crate) flush: Completion<()>,
@@ -449,16 +385,6 @@ impl Activity {
             primary,
         })
     }
-}
-
-struct LogState {
-    tail: SequenceNumber,
-    ordered: Vec<Arc<Activity>>,
-    queue: BTreeMap<SequenceNumber, Arc<Activity>>,
-    flushed: usize,
-    epoch: Epoch,
-    epoch_lsn: SequenceNumber,
-    ordering: Completion<()>,
 }
 
 #[derive(Default)]
@@ -500,7 +426,6 @@ type PhysicalInsertionPause = (
 pub(crate) struct KernelManager {
     #[cfg(test)]
     pub(crate) physical_insertion_pause: Mutex<Option<PhysicalInsertionPause>>,
-    checkpoint_hook: Mutex<Option<OrderedCheckpointHook>>,
     #[cfg(test)]
     pub(crate) flush_extracted: Mutex<
         Option<(
@@ -511,8 +436,6 @@ pub(crate) struct KernelManager {
     self_weak: Weak<Self>,
     pub(crate) lower: Arc<ControlledLower>,
     runtime: Mutex<Option<Arc<RuntimeLower>>>,
-    memory: Mutex<Option<Arc<Mutex<super::memory_log::MemoryLog>>>>,
-    log_changed: tokio::sync::Notify,
     limits: Mutex<Option<Arc<super::limits::Limits>>>,
     pub(crate) directory: Arc<ProviderDirectory>,
     pub(crate) map: TransactionMap,
@@ -521,7 +444,7 @@ pub(crate) struct KernelManager {
     role: Mutex<ProcessingRole>,
     replica_role: Mutex<ReplicaRole>,
     covered_prefix: AtomicI64,
-    log: Mutex<LogState>,
+    log: ReplicatedLogManager,
     dispatch: Mutex<DispatchState>,
     last_barrier: Arc<AtomicI64>,
     stable: AtomicI64,
@@ -551,19 +474,26 @@ impl KernelManager {
         covered_prefix: SequenceNumber,
         retry: Arc<RetryRuntime>,
     ) -> Arc<Self> {
-        let last_barrier = Arc::new(AtomicI64::new(1));
+        Self::with_tail(directory, lower, role, covered_prefix, retry, 1)
+    }
+
+    fn with_tail(
+        directory: Arc<ProviderDirectory>,
+        lower: Arc<ControlledLower>,
+        role: ProcessingRole,
+        covered_prefix: SequenceNumber,
+        retry: Arc<RetryRuntime>,
+        tail: SequenceNumber,
+    ) -> Arc<Self> {
+        let last_barrier = Arc::new(AtomicI64::new(tail));
         let version_sample = last_barrier.clone();
         let faults = directory.faults.clone();
-        let ordering = Completion::new();
-        ordering.complete(Ok(()));
         let manager = Arc::new_cyclic(|self_weak| Self {
             #[cfg(test)]
             flush_extracted: Mutex::new(None),
             self_weak: self_weak.clone(),
             lower,
             runtime: Mutex::new(None),
-            memory: Mutex::new(None),
-            log_changed: tokio::sync::Notify::new(),
             limits: Mutex::new(None),
             directory: directory.clone(),
             map: TransactionMap::new(covered_prefix),
@@ -578,21 +508,9 @@ impl KernelManager {
                 ReplicaRole::IdleSecondary
             }),
             covered_prefix: AtomicI64::new(covered_prefix),
-            checkpoint_hook: Mutex::new(None),
             #[cfg(test)]
             physical_insertion_pause: Mutex::new(None),
-            log: Mutex::new(LogState {
-                tail: 1,
-                ordered: Vec::new(),
-                queue: BTreeMap::new(),
-                flushed: 0,
-                epoch: Epoch {
-                    data_loss_number: 0,
-                    configuration_number: 0,
-                },
-                epoch_lsn: 0,
-                ordering,
-            }),
+            log: ReplicatedLogManager::new(tail),
             dispatch: Mutex::new(DispatchState::default()),
             last_barrier,
             stable: AtomicI64::new(0),
@@ -658,7 +576,7 @@ impl KernelManager {
             .bind(Arc::downgrade(&self.shared()), processing);
     }
     pub(crate) fn memory(&self) -> Option<Arc<Mutex<super::memory_log::MemoryLog>>> {
-        self.memory.lock().unwrap().clone()
+        self.log.memory()
     }
     pub(crate) fn reserve_memory(
         &self,
@@ -669,79 +587,20 @@ impl KernelManager {
             .transpose()
     }
     pub(crate) fn reclaim_memory(&self, position: u64) -> Result<bool> {
-        let mut log = self.log.lock().unwrap();
-        let Some(memory) = self.memory() else {
-            return Ok(false);
-        };
-        let mut memory = memory.lock().unwrap();
-        if !memory.reclaim(position)? {
-            return Ok(false);
-        }
-        let retained: std::collections::BTreeSet<_> = memory
-            .entries
-            .iter()
-            .filter_map(|entry| entry.logical.as_ref())
-            .map(|node| Arc::as_ptr(node) as usize)
-            .collect();
-        let mut removed_flushed = 0;
-        let old_flushed = log.flushed;
-        let mut index = 0;
-        log.ordered.retain(|activity| {
-            let keep = index >= old_flushed
-                || !activity.processing.is_completed()
-                || matches!(activity.node.record().kind, RecordKind::Physical { .. })
-                || retained.contains(&(Arc::as_ptr(&activity.node) as usize));
-            if !keep && index < old_flushed {
-                removed_flushed += 1;
-            }
-            index += 1;
-            keep
-        });
-        log.flushed -= removed_flushed;
-        Ok(true)
+        self.log.reclaim_memory(position)
     }
     pub(crate) fn physical_truncate(&self, position: u64) -> Result<bool> {
-        let mut log = self.log.lock().unwrap();
-        let memory = self.memory().ok_or_else(|| Status::ObjectClosed.error())?;
-        let mut memory = memory.lock().unwrap();
-        if !memory.physical_truncate_selected(position)? {
-            return Ok(false);
-        }
-        let retained: std::collections::BTreeSet<_> = memory
-            .entries
-            .iter()
-            .filter_map(|entry| entry.logical.as_ref())
-            .map(|node| Arc::as_ptr(node) as usize)
-            .collect();
-        let old = log.flushed;
-        let mut index = 0;
-        let mut removed = 0;
-        log.ordered.retain(|activity| {
-            let keep = index >= old
-                || !activity.flush.is_completed()
-                || !activity.processing.is_completed()
-                || (matches!(activity.node.record().kind, RecordKind::Physical { .. })
-                    && activity.physical_position.load(Ordering::Acquire) >= position)
-                || retained.contains(&(Arc::as_ptr(&activity.node) as usize));
-            if !keep && index < old {
-                removed += 1;
-            }
-            index += 1;
-            keep
-        });
-        log.flushed -= removed;
-        Ok(true)
+        self.log.physical_truncate(position)
     }
     pub(crate) fn fresh(directory: Arc<ProviderDirectory>, retry: Arc<RetryRuntime>) -> Arc<Self> {
-        let manager = Self::established(
+        let manager = Self::with_tail(
             directory,
             Arc::new(ControlledLower::new(2)),
             ProcessingRole::Recovery,
             0,
             retry,
+            0,
         );
-        manager.log.lock().unwrap().tail = 0;
-        manager.last_barrier.store(0, Ordering::Release);
         manager.set_role(ReplicaRole::Unknown);
         *manager.limits.lock().unwrap() = Some(super::limits::Limits::new());
         manager.versions.set_limits(64, 512);
@@ -768,7 +627,7 @@ impl KernelManager {
             }
         }
         self.flush(Ok(()));
-        *self.memory.lock().unwrap() = Some(Arc::new(Mutex::new(memory)));
+        self.log.install_memory(memory);
         Ok(())
     }
     pub(crate) fn gate(&self) -> Result<()> {
@@ -828,35 +687,13 @@ impl KernelManager {
         }
     }
     pub(crate) async fn processing_drained(&self) {
-        // OperationProcessor.cpp:1085–1133 owns this independently of lower
-        // stream/capture and primary admission-driver completion.
-        let records = {
-            let log = self.log.lock().unwrap();
-            log.ordered
-                .iter()
-                .chain(log.queue.values())
-                .cloned()
-                .collect::<Vec<_>>()
-        };
-        for activity in records {
-            if !matches!(activity.node.record().kind, RecordKind::Physical { .. }) {
-                let _ = activity.processing.wait().await;
-            }
-        }
+        self.log.processing_drained().await;
     }
-    pub(crate) async fn wait_lsn_ordering(&self, previous: i64) {
-        loop {
-            let changed = self.log_changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            {
-                let log = self.log.lock().unwrap();
-                if log.tail >= previous && log.queue.is_empty() {
-                    return;
-                }
-            }
-            changed.await;
+    pub(crate) async fn wait_lsn_ordering(&self) {
+        if let Some(runtime) = self.runtime() {
+            runtime.wait_publications().await;
         }
+        self.log.wait_for_ordering().await;
     }
     pub(crate) fn set_write_access(&self, access: Arc<dyn Fn() -> Result<()> + Send + Sync>) {
         *self.write_access.lock().unwrap() = Some(access);
@@ -874,24 +711,10 @@ impl KernelManager {
         self.dispatch_gate.clone().write_owned().await
     }
     pub(crate) fn epoch(&self) -> Epoch {
-        self.log.lock().unwrap().epoch
+        self.log.epoch()
     }
     pub(crate) async fn wait_flushed(&self, upto: i64) -> Result<()> {
-        loop {
-            let changed = self.log_changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            if let Some(error) = self.faults.log_error() {
-                return Err(error);
-            }
-            if self
-                .memory()
-                .is_some_and(|memory| memory.lock().unwrap().flushed_lsn >= upto)
-            {
-                return Ok(());
-            }
-            changed.await;
-        }
+        self.log.wait_flushed(upto, &self.faults).await
     }
     pub(crate) fn inject_unregister_error(&self, error: Error) {
         *self
@@ -946,7 +769,7 @@ impl KernelManager {
             ))
     }
     pub(crate) fn tail(&self) -> SequenceNumber {
-        self.log.lock().expect("log poisoned").tail
+        self.log.tail()
     }
     pub(crate) fn stable(&self) -> SequenceNumber {
         self.stable.load(Ordering::Acquire)
@@ -955,16 +778,10 @@ impl KernelManager {
         self.last_barrier.load(Ordering::Acquire)
     }
     pub(crate) fn records(&self) -> Vec<Arc<Activity>> {
-        self.log.lock().expect("log poisoned").ordered.clone()
+        self.log.records()
     }
     pub(crate) fn queued_lsns(&self) -> Vec<SequenceNumber> {
-        self.log
-            .lock()
-            .expect("log poisoned")
-            .queue
-            .keys()
-            .copied()
-            .collect()
+        self.log.queued_lsns()
     }
     pub(crate) fn notifications(&self) -> Vec<(TransactionId, SequenceNumber)> {
         self.notifications
@@ -1084,70 +901,7 @@ impl KernelManager {
     }
 
     pub(crate) fn append(&self, activity: Arc<Activity>) -> Result<()> {
-        let mut log = self.log.lock().expect("log poisoned");
-        let mut checkpoint_errors = Vec::new();
-        let epoch = matches!(activity.node.record().kind, RecordKind::UpdateEpoch { .. });
-        let lsn = activity.node.lsn();
-        activity.node.set_epoch(log.epoch);
-        if (epoch && lsn != log.tail) || (!epoch && lsn <= log.tail) || log.queue.contains_key(&lsn)
-        {
-            return Err(Error::InvalidInput("invalid native ordered append LSN"));
-        }
-        // Native map mutation precedes ordered append, including gap admission.
-        self.map.admit(activity.node.clone())?;
-        if epoch {
-            if let Some(memory) = self.memory() {
-                let mut memory = memory.lock().unwrap();
-                if let Err(error) = memory.append_logical(activity.node.clone()) {
-                    memory.fail_writer(error.clone());
-                    *activity.io_error.lock().unwrap() = Some(error);
-                }
-            }
-            log.ordered.push(activity);
-        } else if lsn == log.tail + 1 {
-            log.tail = lsn;
-            if let Some(memory) = self.memory() {
-                let mut memory = memory.lock().unwrap();
-                if let Err(error) = memory.append_logical(activity.node.clone()) {
-                    // Actual lower admission/map/LSN are already owned. Local
-                    // write failure is failed flush, never an admission rollback.
-                    memory.fail_writer(error.clone());
-                    *activity.io_error.lock().unwrap() = Some(error);
-                }
-            }
-            log.ordered.push(activity.clone());
-            self.buffered_checkpoint(&mut log, &activity, &mut checkpoint_errors);
-            loop {
-                let next = log.tail + 1;
-                let Some(queued) = log.queue.remove(&next) else {
-                    break;
-                };
-                log.tail = next;
-                if let Some(memory) = self.memory() {
-                    let mut memory = memory.lock().unwrap();
-                    if let Err(error) = memory.append_logical(queued.node.clone()) {
-                        memory.fail_writer(error.clone());
-                        *queued.io_error.lock().unwrap() = Some(error);
-                    }
-                }
-                log.ordered.push(queued.clone());
-                self.buffered_checkpoint(&mut log, &queued, &mut checkpoint_errors);
-            }
-            if log.queue.is_empty() {
-                log.ordering.complete(Ok(()));
-            }
-        } else {
-            if log.queue.is_empty() {
-                log.ordering = Completion::new();
-            }
-            log.queue.insert(lsn, activity);
-        }
-        drop(log);
-        for error in checkpoint_errors {
-            self.faults.report_checkpoint_fault(error);
-        }
-        self.log_changed.notify_waiters();
-        Ok(())
+        self.log.append(activity, &self.map, &self.faults)
     }
 
     pub(crate) fn admit_operation(
@@ -1238,36 +992,9 @@ impl KernelManager {
     /// Native local Information/BeginCheckpoint dispatch boundary; no lower LSN
     /// is assigned and no physical record enters replication/copy logical data.
     pub(crate) fn local_boundary(&self, native_type: i32, event: i32) -> Result<Arc<Activity>> {
-        if (native_type != 7 && native_type != 12)
-            || (native_type == 12 && !(1..=7).contains(&event))
-        {
-            return Err(Error::InvalidInput("unsupported native local boundary"));
-        }
-        let mut log = self.log.lock().unwrap();
-        let mut physical_position = u64::MAX;
-        if native_type == 12 {
-            if let Some(memory) = self.memory() {
-                let mut memory = memory.lock().unwrap();
-                physical_position = memory.tail_position;
-                memory.information(event)?;
-                memory.flush();
-            }
-        }
-        let node = RecordNode::new(
-            Record {
-                lsn: log.tail,
-                kind: RecordKind::Physical { native_type, event },
-            },
-            None,
-            None,
-        )?;
-        self.map.admit(node.clone())?;
-        let activity = Activity::new(node, self.role() == ProcessingRole::Primary);
-        activity
-            .physical_position
-            .store(physical_position, Ordering::Release);
-        log.ordered.push(activity.clone());
-        drop(log);
+        let activity = self
+            .log
+            .local_boundary(&self.map, self.role(), native_type, event)?;
         #[cfg(test)]
         self.pause_physical_insertion(native_type);
         activity.replication.complete(Ok(()));
@@ -1320,73 +1047,17 @@ impl KernelManager {
         replica_id: i64,
         ticks: i64,
     ) -> Result<Option<Arc<Activity>>> {
-        let mut log = self.log.lock().expect("log poisoned");
-        if self.role() == ProcessingRole::Primary && !log.queue.is_empty() {
-            return Err(Error::InvalidInput(
-                "use owned UpdateEpoch ordering wait for admitted gaps",
-            ));
-        }
-        let key = |epoch: Epoch| (epoch.data_loss_number, epoch.configuration_number);
-        if key(epoch) < key(log.epoch) || previous_lsn < log.epoch_lsn {
-            return Err(Error::InvalidInput("nonmonotonic progress-vector seam"));
-        }
-        if epoch == log.epoch {
+        let Some(activity) = self.log.update_epoch(
+            &self.map,
+            self.role(),
+            epoch,
+            previous_lsn,
+            replica_id,
+            ticks,
+        )?
+        else {
             return Ok(None);
-        }
-        if previous_lsn != log.tail {
-            return Err(if self.role() == ProcessingRole::Secondary {
-                Status::InvalidOperation.error()
-            } else {
-                Error::InvalidInput("native epoch/tail invariant")
-            });
-        }
-        let node = RecordNode::new(
-            Record {
-                lsn: previous_lsn,
-                kind: RecordKind::UpdateEpoch {
-                    epoch,
-                    primary_replica_id: replica_id,
-                    timestamp_ticks: ticks,
-                },
-            },
-            None,
-            None,
-        )?;
-        let activity = Activity::new(node, self.role() == ProcessingRole::Primary);
-        // Uniform allocation/PV admission is preflighted before any
-        // map/log/epoch mutation. Holding log→memory prevents a stale preview.
-        let memory_owner = self.memory();
-        let mut memory = memory_owner.as_ref().map(|memory| memory.lock().unwrap());
-        if let Some(memory) = memory.as_mut() {
-            if memory.vector.len() >= 128 {
-                return Err(Status::InsufficientResources.error());
-            }
-            let retention = memory.reserve(activity.node.record())?;
-            activity.node.retain_memory(retention);
-            memory.preflight_logical(&activity.node)?;
-            memory
-                .vector
-                .try_reserve(1)
-                .map_err(|_| Status::InsufficientResources.error())?;
-        }
-        self.map.admit(activity.node.clone())?;
-        if let Some(memory) = memory.as_mut() {
-            // preflight and append use the same locked state; no checked failure
-            // remains after the write except an invariant violation/fatal OOM.
-            memory.append_logical(activity.node.clone())?;
-            memory.vector.push(super::memory_log::ProgressEntry {
-                epoch,
-                lsn: previous_lsn,
-                primary: replica_id,
-                ticks,
-            });
-            memory.flush();
-        }
-        log.ordered.push(activity.clone());
-        log.epoch = epoch;
-        log.epoch_lsn = previous_lsn;
-        drop(memory);
-        drop(log);
+        };
         activity.replication.complete(Ok(()));
         self.start_completion(activity.clone());
         Ok(Some(activity))
@@ -1402,18 +1073,10 @@ impl KernelManager {
         replica_id: i64,
         ticks: i64,
     ) -> ApiFuture<'static, ()> {
-        let ordering = self.log.lock().expect("log poisoned").ordering.clone();
         let manager = self.shared();
         own(Box::pin(async move {
             if manager.role() == ProcessingRole::Primary {
-                let _ = ordering.wait().await;
-                loop {
-                    let changed = manager.log_changed.notified();
-                    if manager.tail() >= previous_lsn {
-                        break;
-                    }
-                    changed.await;
-                }
+                manager.wait_lsn_ordering().await;
             }
             if let Some(activity) = manager.update_epoch(epoch, previous_lsn, replica_id, ticks)? {
                 let _ = activity.processing.wait().await;
@@ -1507,96 +1170,20 @@ impl KernelManager {
     /// record ownership through the writer's failed-flush path, unlike a new
     /// primary control's preflight. No new lower LSN or counterfeit success.
     pub(crate) fn replay_copied_epoch(&self, record: Record) -> Result<Option<Arc<Activity>>> {
-        let RecordKind::UpdateEpoch {
-            epoch,
-            primary_replica_id,
-            timestamp_ticks,
-        } = record.kind
-        else {
-            return Err(Error::InvalidInput("copied epoch requires UpdateEpoch"));
-        };
-        let mut log = self.log.lock().unwrap();
-        if self.role() == ProcessingRole::Primary || record.lsn != log.tail {
+        if self.role() == ProcessingRole::Primary {
             return Err(Error::InvalidInput(
                 "copied epoch must be at secondary tail",
             ));
         }
-        let memory_owner = self.memory();
-        let mut memory = memory_owner.as_ref().map(|m| m.lock().unwrap());
-        let key = super::copy_codec::epoch_key;
-        let last_epoch = memory
-            .as_ref()
-            .and_then(|m| m.vector.last())
-            .map_or(log.epoch, |v| v.epoch);
-        let full_prefix = key(log.epoch) < key(last_epoch) && key(epoch) <= key(last_epoch);
-        if full_prefix && record.lsn > self.covered_prefix.load(Ordering::Acquire) {
-            return Err(Error::InvalidInput("copied PV prefix exceeds checkpoint"));
-        }
-        let insert = if full_prefix {
-            None
-        } else if let Some(memory) = &memory {
-            if let Some(existing) = memory.vector.iter().find(|v| v.epoch == epoch) {
-                if existing.lsn != record.lsn {
-                    return Err(Error::InvalidInput("copied PV epoch has different LSN"));
-                }
-                return Ok(None);
-            }
-            let position = memory.vector.partition_point(|v| key(v.epoch) < key(epoch));
-            if memory.vector[position..]
-                .iter()
-                .any(|v| v.lsn != record.lsn)
-            {
-                return Err(Error::InvalidInput("copied retry PV LSN differs"));
-            }
-            Some(position)
-        } else {
-            if epoch == log.epoch {
-                return Ok(None);
-            }
-            Some(0)
+        let Some(activity) = self.log.replay_copied_epoch(
+            &self.map,
+            self.covered_prefix.load(Ordering::Acquire),
+            record,
+        )?
+        else {
+            return Ok(None);
         };
-        if let Some(memory) = &mut memory {
-            if insert.is_some() && memory.vector.len() >= 128 {
-                return Err(Status::InsufficientResources.error());
-            }
-            if insert.is_some() {
-                memory
-                    .vector
-                    .try_reserve(1)
-                    .map_err(|_| Status::InsufficientResources.error())?;
-            }
-        }
-        let node = RecordNode::new(record, None, None)?;
-        if let Some(memory) = &memory {
-            node.retain_memory(memory.reserve(node.record())?);
-        }
-        node.set_epoch(log.epoch);
-        let activity = Activity::new(node, false);
-        self.map.admit(activity.node.clone())?;
-        if let Some(memory) = &mut memory {
-            if let Err(error) = memory.append_logical(activity.node.clone()) {
-                memory.fail_writer(error.clone());
-                *activity.io_error.lock().unwrap() = Some(error);
-            }
-            if let Some(position) = insert {
-                memory.vector.insert(
-                    position,
-                    super::memory_log::ProgressEntry {
-                        epoch,
-                        lsn: activity.node.lsn(),
-                        primary: primary_replica_id,
-                        ticks: timestamp_ticks,
-                    },
-                );
-            }
-        }
-        if key(epoch) > key(log.epoch) {
-            log.epoch = epoch;
-        }
-        log.epoch_lsn = activity.node.lsn();
-        log.ordered.push(activity.clone());
         activity.replication.complete(Ok(()));
-        self.log_changed.notify_waiters();
         Ok(Some(activity))
     }
 
@@ -1627,7 +1214,7 @@ impl KernelManager {
                     let previous = manager.stable.fetch_max(stable, Ordering::AcqRel);
                     activity.previous_stable.store(previous, Ordering::Release);
                     manager.map.remove_stable(stable);
-                    manager.log_changed.notify_waiters();
+                    manager.log.changed.notify_waiters();
                 }
                 activity.processing.complete(Ok(()));
             } else if matches!(activity.node.record().kind, RecordKind::UpdateEpoch { .. }) {
@@ -1646,30 +1233,7 @@ impl KernelManager {
     /// A successful flush buffers records until an explicit native boundary.
     /// Flush neither admits group-commit barriers nor completes quorum.
     pub(crate) fn flush(&self, result: Result<()>) {
-        let launch = {
-            let mut log = self.log.lock().expect("log poisoned");
-            let batch = log.ordered[log.flushed..].to_vec();
-            // Native terminal writer error affects this/later batches; earlier
-            // already-completed successful flush/Apply is not retroactively failed.
-            let failed = self
-                .faults
-                .log_error()
-                .or_else(|| result.as_ref().err().cloned())
-                .or_else(|| {
-                    batch
-                        .iter()
-                        .find_map(|a| a.io_error.lock().unwrap().clone())
-                });
-            if let Some(error) = &failed {
-                if let Some(memory) = self.memory() {
-                    memory.lock().unwrap().fail_writer(error.clone());
-                }
-            } else {
-                if let Some(memory) = self.memory() {
-                    memory.lock().unwrap().flush();
-                }
-            }
-            log.flushed = log.ordered.len();
+        let launch = self.log.flush(result, &self.faults, |batch, flushed| {
             #[cfg(test)]
             if let Some((entered, release)) = self.flush_extracted.lock().unwrap().take() {
                 let _ = entered.send(());
@@ -1682,7 +1246,6 @@ impl KernelManager {
             // overtake this extracted prefix. No Apply/provider runs here.
             let mut dispatch = self.dispatch.lock().expect("dispatch poisoned");
             dispatch.flushed.extend(batch.into_iter().map(|activity| {
-                let flushed = failed.clone().map_or(Ok(()), Err);
                 // Native completes each actual owned record with its failed
                 // writer status, then dispatches it (LoggingReplicatorImpl.cpp:
                 // 1306–1337). First global flush result must not hide local I/O.
@@ -1690,13 +1253,12 @@ impl KernelManager {
                     self.faults.process_log_error(self.role(), error.clone());
                 }
                 activity.flush.complete(flushed.clone());
-                (activity, flushed)
+                (activity, flushed.clone())
             }));
             let launch = !dispatch.running;
             dispatch.running = true;
             launch
-        };
-        self.log_changed.notify_waiters();
+        });
         if !launch {
             return;
         }
@@ -1813,7 +1375,7 @@ impl KernelManager {
                 if let RecordKind::Barrier { last_stable_lsn } = activity.node.record().kind {
                     self.stable.fetch_max(last_stable_lsn, Ordering::AcqRel);
                     self.map.remove_stable(last_stable_lsn);
-                    self.log_changed.notify_waiters();
+                    self.log.changed.notify_waiters();
                 }
             }
             activity

@@ -2013,6 +2013,35 @@ async fn supported_version_traits_retain_and_signal_real_reader_release() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn update_epoch_does_not_wait_for_an_unassigned_lsn() {
+    let (manager, _) = fixture();
+    let current = manager.epoch();
+    let next = crate::Epoch {
+        configuration_number: current.configuration_number + 1,
+        ..current
+    };
+    for epoch in [current, next] {
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            manager.update_epoch_async(epoch, 2, 42, 123),
+        )
+        .await
+        .expect("no accepted publication or LSN gap to drain");
+        if epoch == current {
+            result.unwrap();
+        } else {
+            assert_eq!(
+                result.unwrap_err().kind(),
+                fube_runtime::ErrorKind::InvalidArgument
+            );
+        }
+    }
+    assert_eq!(manager.tail(), 1);
+    assert_eq!(manager.epoch(), current);
+    assert!(log(&manager).is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn update_epoch_owned_prefix_waits_primary_gap_then_appends_at_tail_without_lower_submission()
 {
     let (manager, point) = fixture();

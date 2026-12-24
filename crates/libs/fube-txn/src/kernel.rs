@@ -27,6 +27,7 @@ pub(crate) mod provider;
 pub(crate) mod record;
 pub(crate) mod registry;
 pub(crate) mod registry_codec;
+pub(crate) mod replicated_log_manager;
 pub(crate) mod runtime;
 pub(crate) mod runtime_lower;
 pub(crate) mod runtime_owner;

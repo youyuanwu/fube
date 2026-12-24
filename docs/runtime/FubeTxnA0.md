@@ -43,6 +43,20 @@ completed chains remain available until stability permits cleanup.
   for copy. Rust fixtures derived from the [native writer][writer] are not
   captures from a native binary.
 
+## Ordered publication
+
+The [replicated log](../../crates/libs/fube-txn/src/kernel/replicated_log_manager.rs)
+orders assigned records before handing them to the memory log. An out-of-order
+record can finish replication while its flush is still pending. When a gap
+closes, insert each barrier's checkpoint at that barrier, before the next
+queued record. Publish a flush batch to dispatch under the same ordering lock
+so a later barrier cannot overtake it. Provider Apply runs outside the lock.
+
+For UpdateEpoch, check progress-vector monotonicity, then handle duplicate
+epochs before testing tail equality. A new marker at a mismatched tail fails
+without changing the log. The [epoch traces](../../crates/libs/fube-txn/src/kernel/trace_tests.rs)
+distinguish a real gap from a request naming an LSN that was never assigned.
+
 ## Dispatch, Apply and Unlock
 
 The [processor](../../crates/libs/fube-txn/src/kernel/processor.rs) groups

@@ -1010,8 +1010,7 @@ impl IStateProvider for Adapter {
         Box::pin(async move {
             let runtime = self.runtime()?;
             if runtime.owner.manager.role() == super::processor::ProcessingRole::Primary {
-                runtime.logging().wait_publications().await;
-                runtime.owner.manager.wait_lsn_ordering(previous).await;
+                runtime.owner.manager.wait_lsn_ordering().await;
             }
             if let Some(activity) = runtime.owner.manager.update_epoch_provider(
                 epoch,
