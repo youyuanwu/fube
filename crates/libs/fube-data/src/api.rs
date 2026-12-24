@@ -213,9 +213,9 @@ pub trait IOperation: Send + Sync + 'static {
     fn acknowledge(&self) -> Result<()>;
 }
 
-/// Bounded single-consumer destination stream. None is EOS, including internal
-/// legacy-null EOS retirement; no synthetic application operation/ACK is added.
-/// Internal EOS retirement cannot bridge an unapplied data gap.
+/// Bounded single-consumer destination stream. `None` ends delivery; it is
+/// not an operation or ACK. Copy consumers can flush after EOS, but must still
+/// apply and acknowledge every outstanding item before the build can finish.
 pub trait IOperationStream: Send + Sync + 'static {
     /// Async operation receipt, distinct from application apply and explicit ACK.
     fn get_operation(

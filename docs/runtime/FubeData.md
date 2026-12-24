@@ -6,8 +6,9 @@ crate in place, preserving its public API, transport and runtime integration.
 
 This is the **target design**. [ReplicatorState](../../crates/libs/fube-data/src/replicator_state.rs)
 owns lifecycle transitions and role eligibility. [ReplicationQueueManager](../../crates/libs/fube-data/src/replication_queue_manager.rs)
-owns queue policy. The [engine owner](../../crates/libs/fube-data/src/engine.rs)
-still coordinates receivers and peer sessions.
+owns queue policy. [SecondaryCopyReceiver](../../crates/libs/fube-data/src/secondary_copy_receiver.rs)
+tracks copy delivery and acknowledgments. The [engine owner](../../crates/libs/fube-data/src/engine.rs)
+still coordinates replication delivery and peer sessions.
 
 ## Scope and authority
 
@@ -78,9 +79,10 @@ of current commitment and committed progress saved at configuration changes,
 not live votes from the previous configuration alone. Only an
 explicitly capable provider can copy through the latest assigned operation.
 
-The secondary delivers copy and replication independently. Copy end-of-stream
-means no more copy items will arrive. Build success still requires the service
-to acknowledge the copy and the required replication progress.
+Copy end-of-stream means all copy items have been delivered. The service can
+then flush and acknowledge its final batch. Build success still requires all
+copy ACKs and the required replication progress. The target is independent
+delivery on both streams; today replication dispatch waits for copy ACKs.
 
 ### Role changes
 
@@ -93,7 +95,7 @@ Retired streams and late ACKs cannot affect a new role.
 
 ## Migration and verification
 
-Next, extract secondary receivers and primary sessions.
+Next, extract the secondary replication receiver and primary sessions.
 Keep scheduling and cleanup in the engine. Separate
 structural changes from fixes to observable behavior.
 

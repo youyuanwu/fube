@@ -2326,7 +2326,7 @@ async fn failed_build_cleanup_allows_retry_but_actual_remove_tombstones_native_i
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn copy_gap_empty_data_duplicate_and_legacy_eos_require_every_explicit_apply() {
+async fn copy_eos_closes_dispatch_before_the_last_service_ack() {
     let partition = Uuid::new_v4();
     let secondary = engine(partition, 2, Arc::new(Provider::default()));
     secondary
@@ -2378,13 +2378,29 @@ async fn copy_gap_empty_data_duplicate_and_legacy_eos_require_every_explicit_app
     assert_eq!((one.sequence, two.sequence), (1, 2));
     assert_eq!(two.data.to_segments(), vec![Vec::<u8>::new()]);
     two.acknowledge().unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    assert!(!secondary.snapshot().copy_done);
     assert!(
-        timeout(std::time::Duration::from_millis(20), stream.next(cancel()))
+        timeout(std::time::Duration::from_secs(2), stream.next(cancel()))
             .await
-            .is_err()
+            .expect("EOS must not wait for a service that flushes after EOS")
+            .unwrap()
+            .is_none()
     );
+    assert!(!secondary.snapshot().copy_done);
+    timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if let Body::Ack {
+                copy_received: -1,
+                copy_applied,
+                ..
+            } = incoming.recv_control().await.unwrap().body
+            {
+                assert_eq!(copy_applied, 0, "out-of-order ACK must not fill the gap");
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
     one.acknowledge().unwrap();
     until(|| secondary.snapshot().copy_done).await;
     assert!(stream.next(cancel()).await.unwrap().is_none());
@@ -5366,14 +5382,26 @@ async fn staged_replication_cannot_starve_copy_items_under_operation_or_byte_exh
         assert!(s.snapshot().owned_operations <= settings.queue_operations);
         assert!(s.snapshot().owned_bytes <= settings.queue_bytes);
         raw_send(&network, &primary, &s, copy_item(EPOCH, 2, vec![], true));
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(timeout(
+            std::time::Duration::from_secs(2),
+            s.copy_stream().next(cancel())
+        )
+        .await
+        .expect("the null marker must not require an extra data slot")
+        .unwrap()
+        .is_none());
         assert!(!s.snapshot().copy_done);
         assert_eq!(s.snapshot().progress.applied, 0);
         copy.acknowledge().unwrap();
-        until(|| s.snapshot().dispatched_unacknowledged == 0).await;
-        assert!(s.snapshot().owned_bytes >= data.retained_bytes());
+        until(|| s.snapshot().copy_done).await;
+        // Staged replication can now dispatch even while the caller holds
+        // the acknowledged copy capture and its byte charge.
+        assert_eq!(s.snapshot().dispatched_unacknowledged, staged as usize);
+        assert_eq!(
+            s.snapshot().owned_bytes,
+            (staged as usize + 1) * data.retained_bytes()
+        );
         drop(copy);
-        retry_raw_eos(&s, &network, &primary, 2).await;
         assert!(s.copy_stream().next(cancel()).await.unwrap().is_none());
         for sequence in 1..=total {
             let op = retry_raw_operation(

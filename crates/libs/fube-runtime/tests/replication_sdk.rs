@@ -860,6 +860,14 @@ async fn standard_provider_sync_shapes_one_owner_copy_gap_early_lsn_and_explicit
     }
     two.acknowledge().unwrap();
     three.acknowledge().unwrap();
+    assert!(tokio::time::timeout(
+        Duration::from_secs(2),
+        copy.get_operation(Cancellation::default())
+    )
+    .await
+    .expect("service may wait for EOS before flushing outstanding ACKs")
+    .unwrap()
+    .is_none());
     assert!(tokio::time::timeout(Duration::from_millis(30), &mut build)
         .await
         .is_err());
@@ -1073,11 +1081,13 @@ async fn canonical_destination_some_empty_is_not_legacy_eos_and_ack_gap_is_prese
     assert_eq!(applied[0].to_segments(), vec![vec![9]]);
     two.acknowledge().unwrap();
     assert!(tokio::time::timeout(
-        Duration::from_millis(30),
+        Duration::from_secs(2),
         copy.get_operation(Cancellation::default())
     )
     .await
-    .is_err());
+    .unwrap()
+    .unwrap()
+    .is_none());
     assert!(!secondary.fabric.snapshot().copy_done);
     one.acknowledge().unwrap();
     until(|| secondary.fabric.snapshot().copy_done).await;

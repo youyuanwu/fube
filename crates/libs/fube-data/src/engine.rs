@@ -80,6 +80,7 @@ use crate::{
     quorum::{configuration_progress, ConfigurationProgress, PeerProgress},
     replication_queue_manager::ReplicationQueueManager,
     replicator_state::{ReplicatorState, RoleTransition, Shutdown},
+    secondary_copy_receiver::SecondaryCopyReceiver,
     transport::{Incoming, PeerTransport, SourceTarget},
     wire::{Actor, Body, Endpoint, NativeOperationKind, Packet, WireOperation},
     Acknowledgment, Cancellation, Epoch, Error, IOperationDataStream, IStateProvider, Operation,
@@ -1643,16 +1644,14 @@ struct Peer {
     build: Option<Build>,
 }
 
-struct SecondaryCopy {
+struct SecondarySession {
     primary: Endpoint,
     source: Option<SourceTarget>,
     primary_epoch: Epoch,
     copy_epoch: Epoch,
     horizon: i64,
-    queue: OperationQueue,
+    receiver: SecondaryCopyReceiver,
     charges: BTreeMap<i64, Arc<Charge>>,
-    dispatched: i64,
-    eos: Option<i64>,
 }
 
 enum ControlKind {
@@ -1777,7 +1776,7 @@ struct Owner {
     peers: HashMap<i64, Peer>,
     tombstones: HashSet<(Actor, i64)>,
     session: u64,
-    secondary: Option<SecondaryCopy>,
+    secondary: Option<SecondarySession>,
     dispatched: i64,
     announced_completed: i64,
     apply_deadlines: BTreeMap<(bool, i64), Instant>,
@@ -2345,9 +2344,10 @@ impl Owner {
             .collect();
         peers.sort_by_key(|peer| peer.replica);
         let dispatched = (self.dispatched - self.queue.progress().applied).max(0) as usize
-            + self.secondary.as_ref().map_or(0, |copy| {
-                (copy.dispatched - copy.queue.progress().applied).max(0) as usize
-            });
+            + self
+                .secondary
+                .as_ref()
+                .map_or(0, |session| session.receiver.pending_apply());
         let mut progress = self.queue.progress();
         if self.secondary.is_some() && !self.copy_done {
             progress.applied = 0;
@@ -3698,16 +3698,14 @@ impl Owner {
                 self.announced_completed = 0;
                 self.copy_done = false;
                 self.provider_epoch = None;
-                self.secondary = Some(SecondaryCopy {
+                self.secondary = Some(SecondarySession {
                     primary: from,
                     source: Some(source),
                     primary_epoch: epoch,
                     copy_epoch: epoch,
                     horizon: start - 1,
-                    queue: OperationQueue::new(self.settings.clone(), 0).unwrap(),
+                    receiver: SecondaryCopyReceiver::new(self.settings.clone()).unwrap(),
                     charges: BTreeMap::new(),
-                    dispatched: 0,
-                    eos: None,
                 });
                 self.send_ack();
             }
@@ -3741,16 +3739,15 @@ impl Owner {
                     && self.epoch == Some(primary_epoch)
                     && self.transport.register_peer(&from).is_ok()
                 {
-                    self.secondary = Some(SecondaryCopy {
+                    self.secondary = Some(SecondarySession {
                         primary: from.clone(),
                         source: Some(source.clone()),
                         primary_epoch,
                         copy_epoch: primary_epoch,
                         horizon: self.queue.progress().applied,
-                        queue: OperationQueue::new(self.settings.clone(), 1).unwrap(),
+                        receiver: SecondaryCopyReceiver::already_copied(self.settings.clone())
+                            .unwrap(),
                         charges: BTreeMap::new(),
-                        dispatched: 1,
-                        eos: Some(1),
                     });
                     self.copy_tx.take();
                 }
@@ -3859,49 +3856,33 @@ impl Owner {
                 {
                     return;
                 }
-                // This profile deliberately retains native legacy null EOS:
-                // an ordinary empty operation is data, an empty last item is not.
-                if last && !data.is_empty() {
-                    self.fail(Error::Protocol("nonempty legacy copy EOS"));
-                    return;
-                }
                 let Some(copy) = &mut self.secondary else {
                     return;
                 };
                 copy.source = Some(source);
-                if last && copy.queue.progress().assigned > sequence
-                    || !last && copy.eos == Some(sequence)
-                {
-                    self.fail(Error::Protocol("copy EOS conflicts with buffered data"));
-                    return;
-                }
-                if copy
-                    .eos
-                    .is_some_and(|end| sequence > end || (last && sequence != end))
-                {
-                    self.fail(Error::Protocol("copy after EOS"));
+                if last {
+                    if !data.is_empty() {
+                        self.fail(Error::Protocol("nonempty legacy copy EOS"));
+                    } else if let Err(error) = copy.receiver.receive_end(sequence) {
+                        self.fail(error);
+                    }
                     return;
                 }
                 let data = match OperationData::with_settings(data, &self.settings) {
                     Ok(data) => data,
                     Err(_) => return,
                 };
-                let charge = if copy.queue.get(sequence).is_some()
-                    || sequence <= copy.queue.progress().completed
-                {
-                    None
-                } else {
+                let charge = if copy.receiver.needs_charge(sequence) {
                     match self.shared.budget.acquire(data.retained_bytes()) {
                         Ok(charge) => Some(charge),
                         Err(_) => return,
                     }
+                } else {
+                    None
                 };
-                match copy.queue.receive(sequence, epoch, data) {
+                match copy.receiver.receive(sequence, epoch, data) {
                     Ok(true) => {
                         copy.charges.insert(sequence, Arc::new(charge.unwrap()));
-                        if last {
-                            copy.eos = Some(sequence);
-                        }
                     }
                     Ok(false) => {}
                     Err(error)
@@ -4063,9 +4044,7 @@ impl Owner {
 
     fn send_ack(&self) {
         let Some(copy) = &self.secondary else { return };
-        let copy_progress = copy.queue.progress();
-        let received_all = copy.eos.is_some_and(|eos| copy_progress.received >= eos);
-        let applied_all = copy.eos.is_some_and(|eos| copy_progress.applied >= eos);
+        let (copy_received, copy_applied) = copy.receiver.ack_progress();
         let body = Body::Ack {
             received: self.queue.progress().received,
             applied: if self.copy_done {
@@ -4073,16 +4052,8 @@ impl Owner {
             } else {
                 0
             },
-            copy_received: if received_all {
-                -1
-            } else {
-                copy_progress.received
-            },
-            copy_applied: if applied_all {
-                -1
-            } else {
-                copy_progress.applied
-            },
+            copy_received,
+            copy_applied,
             error: 0,
         };
         let packet = Packet {
@@ -4159,10 +4130,10 @@ impl Owner {
         }
         if ack.copy {
             let copy = self.secondary.as_mut().ok_or(Error::Closed)?;
-            if ack.sequence > copy.dispatched {
-                return Err(Error::Protocol("copy ACK beyond dispatch"));
+            if let Some(applied) = copy.receiver.acknowledge(ack.sequence)? {
+                copy.charges.retain(|sequence, _| *sequence > applied);
             }
-            copy.queue.acknowledge(ack.sequence)?;
+            self.copy_done = copy.receiver.is_complete();
         } else {
             if ack.sequence > self.dispatched {
                 return Err(Error::Protocol("replication ACK beyond dispatch"));
@@ -4175,28 +4146,13 @@ impl Owner {
         Ok(())
     }
 
-    fn dispatch(&mut self) -> Result<()> {
-        if !self.state.has_secondary() {
-            return Ok(());
-        }
-        loop {
-            let next_copy = self.secondary.as_ref().and_then(|copy| {
-                let next = copy.dispatched + 1;
-                if next <= copy.queue.progress().received {
-                    copy.queue
-                        .get(next)
-                        .map(|entry| (entry.clone(), copy.eos == Some(next)))
-                } else {
-                    None
-                }
-            });
-            let Some((entry, eos)) = next_copy else { break };
-            if eos {
-                let copy = self.secondary.as_mut().unwrap();
-                copy.dispatched = entry.sequence;
-                copy.queue.acknowledge(entry.sequence)?;
-                break;
-            }
+    fn dispatch_copy(&mut self) -> Result<()> {
+        while let Some(entry) = self
+            .secondary
+            .as_ref()
+            .and_then(|copy| copy.receiver.next())
+            .cloned()
+        {
             let (operation, permit) =
                 match self.operation(true, entry.sequence, entry.epoch, entry.data) {
                     Ok(operation) => operation,
@@ -4207,7 +4163,11 @@ impl Owner {
             match sender.try_send(operation) {
                 Ok(()) => {
                     self.dispatch_permits.insert((true, entry.sequence), permit);
-                    self.secondary.as_mut().unwrap().dispatched = entry.sequence;
+                    self.secondary
+                        .as_mut()
+                        .ok_or(Error::Closed)?
+                        .receiver
+                        .mark_dispatched(entry.sequence)?;
                     self.apply_deadlines
                         .insert((true, entry.sequence), Instant::now());
                 }
@@ -4216,19 +4176,20 @@ impl Owner {
             }
         }
 
-        if let Some(copy) = &mut self.secondary {
-            let applied = copy.queue.progress().applied;
-            if applied > copy.queue.progress().completed {
-                copy.queue.commit(applied)?;
-                copy.queue.complete(applied)?;
-                copy.queue.release_through(applied)?;
-                copy.charges.retain(|sequence, _| *sequence > applied);
-            }
-            if copy.eos.is_some_and(|eos| applied >= eos) {
-                self.copy_done = true;
+        if let Some(copy) = &self.secondary {
+            if copy.receiver.dispatch_finished() {
                 self.copy_tx.take();
             }
+            self.copy_done = copy.receiver.is_complete();
         }
+        Ok(())
+    }
+
+    fn dispatch(&mut self) -> Result<()> {
+        if !self.state.has_secondary() {
+            return Ok(());
+        }
+        self.dispatch_copy()?;
         let drain_boundary = match self.control.as_ref() {
             Some(Control {
                 kind: ControlKind::Epoch { boundary, .. },
@@ -4354,16 +4315,14 @@ impl Owner {
         } else {
             // This is an already reconciled active replica, NOT a new copy.
             // No provider data, progress or ACK is synthesized.
-            self.secondary = Some(SecondaryCopy {
+            self.secondary = Some(SecondarySession {
                 primary: endpoint,
                 source: None,
                 primary_epoch: epoch,
                 copy_epoch: epoch,
                 horizon: self.queue.progress().applied,
-                queue: OperationQueue::new(self.settings.clone(), 1)?,
+                receiver: SecondaryCopyReceiver::already_copied(self.settings.clone())?,
                 charges: BTreeMap::new(),
-                dispatched: 1,
-                eos: Some(1),
             });
             self.copy_tx.take();
         }
