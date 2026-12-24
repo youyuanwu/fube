@@ -5127,6 +5127,74 @@ async fn retry_raw_eos(secondary: &Engine, network: &PeerTransport, primary: &En
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_admitted_secondary_events_schedule_acknowledgments() {
+    let (s, network, primary, mut incoming) = copying_raw_secondary(
+        EPOCH,
+        Arc::new(Provider::default()),
+        Settings {
+            retry: std::time::Duration::from_millis(20),
+            ..Settings::default()
+        },
+    )
+    .await;
+    // The helper consumed the initial StartCopy ACK. Neither an unrelated
+    // actor nor the retry clock should solicit another one.
+    let mut other = primary.clone();
+    other.actor.incarnation = Uuid::new_v4();
+    raw_send(&network, &other, &s, Body::RequestAck);
+    assert!(timeout(
+        std::time::Duration::from_millis(80),
+        incoming.recv_control()
+    )
+    .await
+    .is_err());
+    raw_send(&network, &primary, &s, Body::RequestAck);
+    assert!(matches!(
+        timeout(std::time::Duration::from_secs(2), incoming.recv_control())
+            .await
+            .unwrap()
+            .unwrap()
+            .body,
+        Body::Ack {
+            copy_received: 0,
+            copy_applied: 0,
+            ..
+        }
+    ));
+    raw_send(&network, &primary, &s, copy_item(EPOCH, 1, vec![], true));
+    assert!(matches!(
+        timeout(std::time::Duration::from_secs(2), incoming.recv_control())
+            .await
+            .unwrap()
+            .unwrap()
+            .body,
+        Body::Ack {
+            copy_received: -1,
+            copy_applied: -1,
+            ..
+        }
+    ));
+    abort_owned(&s).await;
+    network.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copy_from_a_newer_epoch_faults_instead_of_continuing_the_old_snapshot() {
+    let (s, network, primary, _incoming) =
+        copying_raw_secondary(EPOCH, Arc::new(Provider::default()), Settings::default()).await;
+    raw_send(
+        &network,
+        &primary,
+        &s,
+        copy_item(NEXT_EPOCH, 1, vec![], true),
+    );
+    until(|| s.snapshot().fault.is_some()).await;
+    assert!(!s.snapshot().copy_done);
+    abort_owned(&s).await;
+    network.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn primary_rebinding_requires_node_accepted_newer_epoch_and_fences_old_actor() {
     let provider = Arc::new(Provider::default());
     let (s, old_network, old_primary, _old_incoming) =

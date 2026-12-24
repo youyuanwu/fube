@@ -116,6 +116,7 @@
 //! }
 //! ```
 
+mod ack_sender;
 mod api;
 mod engine;
 pub mod extensions;
@@ -129,6 +130,7 @@ mod replication_queue_manager;
 mod replicator_state;
 mod secondary_copy_receiver;
 mod secondary_replication_receiver;
+mod secondary_replicator;
 mod supervised;
 /// Low-level bounded peer protocol tooling for source-contract fixtures and
 /// qualification. This exposes no engine/control/admission authority.

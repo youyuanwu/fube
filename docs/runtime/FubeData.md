@@ -8,8 +8,10 @@ This is the **target design**. [ReplicatorState](../../crates/libs/fube-data/src
 owns lifecycle transitions and role eligibility. [ReplicationQueueManager](../../crates/libs/fube-data/src/replication_queue_manager.rs)
 owns queue policy. [SecondaryCopyReceiver](../../crates/libs/fube-data/src/secondary_copy_receiver.rs)
 and [SecondaryReplicationReceiver](../../crates/libs/fube-data/src/secondary_replication_receiver.rs)
-track their own delivery and ACK progress. The [engine owner](../../crates/libs/fube-data/src/engine.rs)
-coordinates these components and peer sessions.
+track their own delivery and ACK progress. [SecondaryReplicator](../../crates/libs/fube-data/src/secondary_replicator.rs)
+coordinates both receivers and primary changes. [AckSender](../../crates/libs/fube-data/src/ack_sender.rs)
+schedules replies. The [engine owner](../../crates/libs/fube-data/src/engine.rs)
+runs these components and still manages primary sessions.
 
 ## Scope and authority
 
@@ -89,6 +91,10 @@ Copy end-of-stream lets the service flush and acknowledge its final batch.
 Build success requires both copy and replication progress. A replication ACK
 cannot count toward quorum while the replica's snapshot is unacknowledged.
 
+The secondary sends combined ACKs immediately, without a batch timer. An ACK
+request cannot select a primary. Replies stay on the admitted connection;
+only a cluster-projected primary can be contacted before receiving traffic.
+
 ### Role changes
 
 Validate each transition before changing state. Only a live secondary exposes
@@ -100,7 +106,7 @@ Retired streams and late ACKs cannot affect a new role.
 
 ## Migration and verification
 
-Next, group the secondary receivers and extract ACK scheduling and primary sessions.
+Next, extract reliable operation sending, copy sending and primary sessions.
 Keep scheduling and cleanup in the engine. Separate
 structural changes from fixes to observable behavior.
 
