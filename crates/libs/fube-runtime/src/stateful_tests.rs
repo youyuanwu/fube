@@ -225,6 +225,23 @@ impl IStatefulServiceReplica for StatefulFixture {
             if self.mode == 30 && role == ReplicaRole::Primary {
                 self.calls.release.notified().await;
             }
+            if self.mode == 38
+                && role == ReplicaRole::ActiveSecondary
+                && self
+                    .calls
+                    .events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|e| **e == "serviceSecondary")
+                    .count()
+                    == 1
+            {
+                return Err(Error::Remote {
+                    code: -992,
+                    message: "first service demotion fails".into(),
+                });
+            }
             Ok(if role == ReplicaRole::Primary {
                 "model://stateful/client"
             } else {
@@ -401,6 +418,12 @@ impl IPrimaryReplicator for ReplicatorFixture {
         }
         self.0.record("currentConfiguration");
         self.0.configurations.lock().unwrap().push((current, None));
+        if self.1 == 36 && self.0.configuration_failure.load(Ordering::Acquire) {
+            return Err(Error::Remote {
+                code: -994,
+                message: "current configuration failed".into(),
+            });
+        }
         Ok(())
     }
     fn wait_for_catch_up_quorum(

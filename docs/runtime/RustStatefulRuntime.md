@@ -216,6 +216,23 @@ receipts and canceled overlap cannot reinstall success
 ([adapter](../../crates/libs/fube-runtime/src/stateful_reconfiguration.rs),
 [review regressions](../../crates/libs/fube-runtime/src/stateful_review_tests.rs)).
 
+The [reconfiguration planner](../../crates/libs/fube-runtime/src/reconfiguration_plan.rs)
+selects work from the requested role, the previous target, the actual service
+and replicator roles, and the epoch and catch-up state. Selection, gate admission
+and epoch publication share the unit lock; callbacks run outside it. A new epoch
+clears the previous catch-up outcome even if the first message only updates
+membership. A same-epoch update may refresh membership during a quorum wait
+without starting another wait or acknowledging catch-up.
+
+The pending configuration target is private. Once a current-configuration
+update starts, late catch-up for that full configuration epoch is ignored, even after a
+callback error. An ordinary same-epoch membership retry invokes the current
+configuration API again. Pending work does not count as an applied receipt or
+advance the public stage from CatchUp to Current. If only the service failed
+to demote, retry finishes its role change and queries progress without repeating
+the replicator transition or quorum waits. An aborted swap can instead require
+a new primary epoch without another service role callback or endpoint notification.
+
 Successful still-current configuration application transfers matching Ready
 idle-build records to retired bookkeeping according to native CC/applicable PC
 selection. A delayed same-incarnation RemoveIdle then acknowledges without

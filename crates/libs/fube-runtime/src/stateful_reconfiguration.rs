@@ -1,13 +1,21 @@
+use super::reconfiguration_plan::Plan;
 use super::*;
 use fube_core::protocol::{
     NativeProxyFlags, NativeReplicaRole, NativeReplicaState, NativeReplicatorOperation,
-    NativeServiceOperation,
 };
 
 const DEMOTE_COMPLETED: i64 = 0x80071d24u32 as i32 as i64;
 use fube_core::protocol::STATE_CHANGED_ON_DATA_LOSS as STATE_CHANGED;
 const REPLICA_DOES_NOT_EXIST: i64 = 0x80071be8u32 as i32 as i64;
 const MAX_REMOTE_TOMBSTONES: usize = 256;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Update {
+    Current,
+    CatchUp,
+    RefreshCompleted,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct AppliedConfiguration {
     epoch: Epoch,
@@ -136,7 +144,7 @@ impl Registry {
                 let mut revision = primary_fence(unit);
                 let result = async {
                     if action == "ReplicatorUpdateEpochAndGetStatus" {
-                        if !self.admit_epoch(unit, &request)? {
+                        if !Self::admit_epoch(&mut unit.state.lock().unwrap(), &request)? {
                             return Err(Error::Closed);
                         }
                         revision = primary_fence(unit);
@@ -175,8 +183,7 @@ impl Registry {
         }
     }
 
-    fn admit_epoch(&self, unit: &Unit, request: &w::ProxyRequest) -> Result<bool> {
-        let mut state = unit.state.lock().unwrap();
+    fn admit_epoch(state: &mut State, request: &w::ProxyRequest) -> Result<bool> {
         if stale(&state.request, request) || !state.valid.load(Ordering::Acquire) {
             return Ok(false);
         }
@@ -190,19 +197,16 @@ impl Registry {
         {
             return Ok(false);
         }
-        if epoch > api_epoch(&state.request.unit.current) {
+        let requested = role(request.local.current_role)?;
+        let newer = epoch > api_epoch(&state.request.unit.current);
+        if newer {
             advance(&state.full_revision)?;
             if epoch.primary() != api_epoch(&state.request.unit.current).primary() {
                 advance(&state.primary_revision)?;
             }
             state.cancellation_epoch = None;
-            let mut status = state.status.lock().unwrap();
-            status.configuration_stage =
-                if role(request.local.current_role)? == ReplicaRole::ActiveSecondary {
-                    ConfigurationStage::PreWriteRevoke
-                } else {
-                    ConfigurationStage::CatchUp
-                };
+            state.pending_configuration = None;
+            state.applied_configuration = None;
         }
         state.request.unit = request.unit.clone();
         state.request.local.current_role = request.local.current_role;
@@ -211,9 +215,17 @@ impl Registry {
             reporting.update(&state.request);
         }
         let mut status = state.status.lock().unwrap();
+        if newer {
+            status.catch_up = CatchUpResult::NotStarted;
+            status.configuration_stage = if requested == ReplicaRole::ActiveSecondary {
+                ConfigurationStage::PreWriteRevoke
+            } else {
+                ConfigurationStage::CatchUp
+            };
+        }
         status.current_epoch = epoch;
         status.previous_epoch = api_epoch(&request.unit.previous);
-        status.current_role = role(request.local.current_role)?;
+        status.current_role = requested;
         Ok(true)
     }
 
@@ -306,39 +318,45 @@ impl Registry {
         Ok(progress)
     }
 
-    async fn reconfigure(&self, unit: &Arc<Unit>, request: w::ProxyRequest) -> Result<()> {
-        // A membership update is compatible with an existing catch-up wait,
-        // but cannot launch a second wait or run configuration callbacks twice.
+    async fn reconfigure(&self, unit: &Arc<Unit>, mut request: w::ProxyRequest) -> Result<()> {
         let requested = role(request.local.current_role)?;
-        let pending = {
-            let state = unit.state.lock().unwrap();
-            if state.catch_up_operation.is_some() {
-                let status = state.status.lock().unwrap();
-                if status.service_role != requested || status.replicator_role != requested {
-                    return Ok(());
-                }
-                true
-            } else {
-                false
-            }
-        };
-        if pending {
-            if !self.admit_epoch(unit, &request)? {
-                return Ok(());
-            }
-            let Ok(_configuration) = unit.configuration_gate.clone().try_acquire_owned() else {
+        let (plan, _gate, revision) = {
+            let mut state = unit.state.lock().unwrap();
+            let Some(plan) = Plan::select(
+                &state,
+                requested,
+                api_epoch(&request.unit.current),
+                request.flags,
+            ) else {
                 return Ok(());
             };
-            let (replicator, cancel) = participants(unit)?;
-            let revision = full_fence(unit);
-            let result = self
-                .configuration(unit, &replicator, &request, false, &cancel)
-                .await;
-            if cancel.is_cancelled() || matches!(result, Err(Error::Closed)) {
+            let gate = if plan == Plan::RefreshDuringCatchUp {
+                &unit.configuration_gate
+            } else {
+                &unit.gate
+            };
+            let Ok(permit) = gate.clone().try_acquire_owned() else {
+                return Ok(());
+            };
+            if !Self::admit_epoch(&mut state, &request)? {
                 return Ok(());
             }
-            let mut response = request;
-            response.flags = NativeProxyFlags::NONE;
+            (plan, permit, full_fence(&state))
+        };
+        let (replicator, cancel) = participants(unit)?;
+        let mut failed_api = NativeApi::default();
+        let result = self
+            .execute_plan(unit, plan, &request, &replicator, &cancel, &mut failed_api)
+            .await;
+        if plan == Plan::ObserveOnly
+            || matches!(result, Err(Error::Closed))
+            || cancel.is_cancelled()
+            || unit.state.lock().unwrap().cancellation_epoch.is_some()
+        {
+            return Ok(());
+        }
+        if plan == Plan::RefreshDuringCatchUp {
+            request.flags = NativeProxyFlags::NONE;
             #[cfg(test)]
             {
                 let hook = self.configuration_reply_hook.lock().unwrap().take();
@@ -347,299 +365,6 @@ impl Registry {
                     hook.release.notified().await;
                 }
             }
-            return self
-                .reply_guarded(
-                    unit,
-                    ProxyReplyKind::UpdateConfiguration,
-                    response,
-                    result.err(),
-                    ReplyControl {
-                        api: Some(NativeApi::new(
-                            NativeInterfaceName::Replicator,
-                            NativeApiName::UpdateCatchupConfiguration,
-                        )),
-                        revision: Some(revision),
-                    },
-                )
-                .await;
-        }
-        let Ok(_gate) = unit.gate.clone().try_acquire_owned() else {
-            return Ok(());
-        };
-        let same_epoch = {
-            let state = unit.state.lock().unwrap();
-            api_epoch(&state.request.unit.current) == api_epoch(&request.unit.current)
-        };
-        if !self.admit_epoch(unit, &request)? {
-            return Ok(());
-        }
-        if !matches!(
-            requested,
-            ReplicaRole::Primary | ReplicaRole::ActiveSecondary
-        ) {
-            return Ok(());
-        }
-        let (replicator, cancel) = participants(unit)?;
-        let (old_service, old_replicator) = {
-            let state = unit.state.lock().unwrap();
-            let status = state.status.lock().unwrap();
-            (status.service_role, status.replicator_role)
-        };
-        let revision = full_fence(unit);
-        let (data_loss_reported, late_catch_up, completed_catch_up) = {
-            let state = unit.state.lock().unwrap();
-            let status = state.status.lock().unwrap();
-            let primary = requested == ReplicaRole::Primary
-                && old_service == requested
-                && old_replicator == requested
-                && !request
-                    .flags
-                    .contains(NativeProxyFlags::END_RECONFIGURATION);
-            (
-                primary
-                    && same_epoch
-                    && request.flags.contains(NativeProxyFlags::CATCH_UP)
-                    && status.catch_up == CatchUpResult::DataLossReported,
-                primary
-                    && request.flags.contains(NativeProxyFlags::CATCH_UP)
-                    && status.configuration_stage == ConfigurationStage::Current,
-                primary
-                    && same_epoch
-                    && request.flags.contains(NativeProxyFlags::CATCH_UP)
-                    && status.catch_up == CatchUpResult::Completed,
-            )
-        };
-        if late_catch_up {
-            return Ok(());
-        }
-        if data_loss_reported {
-            return self
-                .reply_guarded(
-                    unit,
-                    ProxyReplyKind::UpdateConfiguration,
-                    request,
-                    Some(Error::Remote {
-                        code: STATE_CHANGED,
-                        message: "state changed on data loss".into(),
-                    }),
-                    ReplyControl {
-                        api: Some(NativeApi::default()),
-                        revision: Some(revision),
-                    },
-                )
-                .await;
-        }
-        if completed_catch_up {
-            let (current, previous, observations) = project(&request)?;
-            let receipt = AppliedConfiguration {
-                epoch: api_epoch(&request.unit.current),
-                revision: revision.1,
-                current,
-                previous: Some(previous),
-                observations,
-            };
-            let unchanged =
-                unit.state.lock().unwrap().applied_configuration.as_ref() == Some(&receipt);
-            let result = if unchanged {
-                Ok(())
-            } else {
-                self.configuration(unit, &replicator, &request, false, &cancel)
-                    .await
-            };
-            if matches!(result, Err(Error::Closed)) {
-                return Ok(());
-            }
-            return self
-                .reply_guarded(
-                    unit,
-                    ProxyReplyKind::UpdateConfiguration,
-                    request,
-                    result.err(),
-                    ReplyControl {
-                        api: Some(NativeApi::new(
-                            NativeInterfaceName::Replicator,
-                            NativeApiName::UpdateCatchupConfiguration,
-                        )),
-                        revision: Some(revision),
-                    },
-                )
-                .await;
-        }
-        // Native API admission blocks actual replicator ChangeRole while Build
-        // runs. Ordinary role transitions do not implicitly cancel those builds.
-        if old_replicator != requested
-            && unit.state.lock().unwrap().remotes.values().any(|r| r.busy)
-        {
-            return Ok(());
-        }
-        let mut failed_api = NativeApi::default();
-        let result = async {
-            if requested == ReplicaRole::ActiveSecondary && old_replicator == ReplicaRole::Primary {
-                {
-                    let state = unit.state.lock().unwrap();
-                    let mut status = state.status.lock().unwrap();
-                    status.catch_up = CatchUpResult::NotStarted;
-                    // Only a newer native epoch can enter PreWriteRevoke.
-                    // A retry must not undo an already completed revocation.
-                }
-                failed_api = NativeApi::new(
-                    NativeInterfaceName::Replicator,
-                    NativeApiName::UpdateCatchupConfiguration,
-                );
-                self.configuration(unit, &replicator, &request, false, &cancel)
-                    .await?;
-                failed_api = NativeApi::new(
-                    NativeInterfaceName::Replicator,
-                    NativeApiName::CatchupReplicaSet,
-                );
-                self.catch_up(unit, &replicator, ReplicaSetQuorumMode::All, true, &cancel)
-                    .await?;
-                failed_api =
-                    NativeApi::new(NativeInterfaceName::Replicator, NativeApiName::UpdateEpoch);
-                self.update_epoch(unit, &replicator, &cancel).await?;
-                failed_api = NativeApi::new(
-                    NativeInterfaceName::Replicator,
-                    NativeApiName::UpdateCatchupConfiguration,
-                );
-                self.configuration(unit, &replicator, &request, false, &cancel)
-                    .await?;
-                failed_api = NativeApi::new(
-                    NativeInterfaceName::Replicator,
-                    NativeApiName::CatchupReplicaSet,
-                );
-                self.catch_up(unit, &replicator, ReplicaSetQuorumMode::All, false, &cancel)
-                    .await?;
-                let changed = self
-                    .change_role(
-                        unit,
-                        requested,
-                        api_epoch(&request.unit.current).primary(),
-                        cancel.clone(),
-                    )
-                    .await;
-                failed_api = role_failure_api(unit, requested);
-                changed?;
-                {
-                    let state = unit.state.lock().unwrap();
-                    state.status.lock().unwrap().configuration_stage = ConfigurationStage::Current;
-                }
-                failed_api =
-                    NativeApi::new(NativeInterfaceName::Replicator, NativeApiName::GetStatus);
-                self.progress(unit, replicator.clone()).await?;
-            } else if requested == ReplicaRole::Primary
-                && (old_replicator != ReplicaRole::Primary || old_service != ReplicaRole::Primary)
-            {
-                {
-                    let mut state = unit.state.lock().unwrap();
-                    state.ready = false;
-                    state.status.lock().unwrap().catch_up = CatchUpResult::NotStarted;
-                }
-                self.promote(unit, &replicator, &request, &cancel, &mut failed_api)
-                    .await?;
-                failed_api = NativeApi::new(
-                    NativeInterfaceName::Replicator,
-                    NativeApiName::UpdateCatchupConfiguration,
-                );
-                self.configuration(unit, &replicator, &request, false, &cancel)
-                    .await?;
-                failed_api = NativeApi::new(
-                    NativeInterfaceName::Replicator,
-                    NativeApiName::CatchupReplicaSet,
-                );
-                self.catch_up(
-                    unit,
-                    &replicator,
-                    ReplicaSetQuorumMode::Write,
-                    false,
-                    &cancel,
-                )
-                .await?;
-            } else if requested == ReplicaRole::ActiveSecondary {
-                let changed = self
-                    .change_role(
-                        unit,
-                        requested,
-                        api_epoch(&request.unit.current).primary(),
-                        cancel.clone(),
-                    )
-                    .await;
-                failed_api = role_failure_api(unit, requested);
-                changed?;
-                if request.flags.contains(NativeProxyFlags::CATCH_UP) {
-                    failed_api =
-                        NativeApi::new(NativeInterfaceName::Replicator, NativeApiName::GetStatus);
-                    self.progress(unit, replicator.clone()).await?;
-                }
-            } else if request
-                .flags
-                .contains(NativeProxyFlags::END_RECONFIGURATION)
-            {
-                failed_api = NativeApi::new(
-                    NativeInterfaceName::Replicator,
-                    NativeApiName::UpdateCurrentConfiguration,
-                );
-                self.configuration(unit, &replicator, &request, true, &cancel)
-                    .await?;
-                let state = unit.state.lock().unwrap();
-                let mut status = state.status.lock().unwrap();
-                status.catch_up = CatchUpResult::Completed;
-                status.configuration_stage = ConfigurationStage::Current;
-            } else if request.flags.contains(NativeProxyFlags::CATCH_UP) {
-                {
-                    let state = unit.state.lock().unwrap();
-                    let mut status = state.status.lock().unwrap();
-                    status.catch_up = CatchUpResult::NotStarted;
-                }
-                failed_api =
-                    NativeApi::new(NativeInterfaceName::Replicator, NativeApiName::UpdateEpoch);
-                self.update_epoch(unit, &replicator, &cancel).await?;
-                failed_api = NativeApi::new(
-                    NativeInterfaceName::Replicator,
-                    NativeApiName::UpdateCatchupConfiguration,
-                );
-                self.configuration(unit, &replicator, &request, false, &cancel)
-                    .await?;
-                failed_api = NativeApi::new(
-                    NativeInterfaceName::Replicator,
-                    NativeApiName::CatchupReplicaSet,
-                );
-                self.catch_up(
-                    unit,
-                    &replicator,
-                    ReplicaSetQuorumMode::Write,
-                    false,
-                    &cancel,
-                )
-                .await?;
-            } else {
-                let current = unit
-                    .state
-                    .lock()
-                    .unwrap()
-                    .status
-                    .lock()
-                    .unwrap()
-                    .configuration_stage
-                    == ConfigurationStage::Current;
-                failed_api = NativeApi::new(
-                    NativeInterfaceName::Replicator,
-                    if current {
-                        NativeApiName::UpdateCurrentConfiguration
-                    } else {
-                        NativeApiName::UpdateCatchupConfiguration
-                    },
-                );
-                self.configuration(unit, &replicator, &request, current, &cancel)
-                    .await?;
-            }
-            Ok(())
-        }
-        .await;
-        if matches!(result, Err(Error::Closed))
-            || cancel.is_cancelled()
-            || unit.state.lock().unwrap().cancellation_epoch.is_some()
-        {
-            return Ok(());
         }
         let control_error =
             matches!(&result, Err(Error::Remote { code, .. }) if *code == STATE_CHANGED);
@@ -660,6 +385,97 @@ impl Registry {
         .await
     }
 
+    async fn execute_plan(
+        &self,
+        unit: &Arc<Unit>,
+        plan: Plan,
+        request: &w::ProxyRequest,
+        replicator: &Arc<dyn IPrimaryReplicator>,
+        cancel: &Cancellation,
+        failed_api: &mut NativeApi,
+    ) -> Result<()> {
+        let api = |name| NativeApi::new(NativeInterfaceName::Replicator, name);
+        let secondary = ReplicaRole::ActiveSecondary;
+        let epoch = api_epoch(&request.unit.current).primary();
+        if matches!(plan, Plan::Promote | Plan::Demote | Plan::UpdateAndCatchUp) {
+            let mut state = unit.state.lock().unwrap();
+            if plan == Plan::Promote {
+                state.ready = false;
+            }
+            state.status.lock().unwrap().catch_up = CatchUpResult::NotStarted;
+        }
+        match plan {
+            Plan::Promote | Plan::UpdateAndCatchUp => {
+                if plan == Plan::Promote {
+                    self.promote(unit, replicator, request, cancel, failed_api)
+                        .await?;
+                } else {
+                    *failed_api = api(NativeApiName::UpdateEpoch);
+                    self.update_epoch(unit, replicator, cancel).await?;
+                }
+                *failed_api = api(NativeApiName::UpdateCatchupConfiguration);
+                self.configuration(unit, replicator, request, Update::CatchUp, cancel)
+                    .await?;
+                *failed_api = api(NativeApiName::CatchupReplicaSet);
+                self.catch_up(unit, replicator, ReplicaSetQuorumMode::Write, false, cancel)
+                    .await
+            }
+            Plan::Demote | Plan::FinishDemotion | Plan::Activate | Plan::GetStatus => {
+                if plan == Plan::Demote {
+                    *failed_api = api(NativeApiName::UpdateCatchupConfiguration);
+                    self.configuration(unit, replicator, request, Update::CatchUp, cancel)
+                        .await?;
+                    *failed_api = api(NativeApiName::CatchupReplicaSet);
+                    self.catch_up(unit, replicator, ReplicaSetQuorumMode::All, true, cancel)
+                        .await?;
+                    *failed_api = api(NativeApiName::UpdateEpoch);
+                    self.update_epoch(unit, replicator, cancel).await?;
+                    *failed_api = api(NativeApiName::UpdateCatchupConfiguration);
+                    self.configuration(unit, replicator, request, Update::CatchUp, cancel)
+                        .await?;
+                    *failed_api = api(NativeApiName::CatchupReplicaSet);
+                    self.catch_up(unit, replicator, ReplicaSetQuorumMode::All, false, cancel)
+                        .await?;
+                }
+                if plan != Plan::GetStatus {
+                    let changed = self
+                        .change_role(unit, secondary, epoch, cancel.clone())
+                        .await;
+                    *failed_api = role_failure_api(unit, secondary);
+                    changed?;
+                    if plan == Plan::Activate {
+                        return Ok(());
+                    }
+                    let state = unit.state.lock().unwrap();
+                    state.status.lock().unwrap().configuration_stage = ConfigurationStage::Current;
+                }
+                *failed_api = api(NativeApiName::GetStatus);
+                self.progress(unit, replicator.clone()).await?;
+                Ok(())
+            }
+            Plan::UpdateCurrent => {
+                *failed_api = api(NativeApiName::UpdateCurrentConfiguration);
+                self.configuration(unit, replicator, request, Update::Current, cancel)
+                    .await
+            }
+            Plan::UpdateCatchUp | Plan::RefreshDuringCatchUp | Plan::RefreshAfterCatchUp => {
+                *failed_api = api(NativeApiName::UpdateCatchupConfiguration);
+                let update = if plan == Plan::RefreshAfterCatchUp {
+                    Update::RefreshCompleted
+                } else {
+                    Update::CatchUp
+                };
+                self.configuration(unit, replicator, request, update, cancel)
+                    .await
+            }
+            Plan::DataLossReported => Err(Error::Remote {
+                code: STATE_CHANGED,
+                message: "state changed on data loss".into(),
+            }),
+            Plan::ObserveOnly | Plan::Acknowledge => Ok(()),
+        }
+    }
+
     async fn promote(
         &self,
         unit: &Arc<Unit>,
@@ -669,70 +485,21 @@ impl Registry {
         failed_api: &mut NativeApi,
     ) -> Result<()> {
         let epoch = api_epoch(&request.unit.current).primary();
-        let old = unit
-            .state
-            .lock()
-            .unwrap()
-            .status
-            .lock()
-            .unwrap()
-            .replicator_role;
-        if old != ReplicaRole::Primary {
-            *failed_api =
-                NativeApi::new(NativeInterfaceName::Replicator, NativeApiName::ChangeRole);
-            {
-                let mut state = unit.state.lock().unwrap();
-                state.error_api =
-                    NativeApi::new(NativeInterfaceName::Replicator, NativeApiName::ChangeRole);
-                state.replicator_operation = NativeReplicatorOperation::CHANGE_ROLE;
-            }
-            self.change_replicator_role(unit, ReplicaRole::Primary, epoch, cancel)
-                .await?;
-        }
+        *failed_api = NativeApi::new(NativeInterfaceName::Replicator, NativeApiName::ChangeRole);
+        self.change_replicator_role(unit, ReplicaRole::Primary, epoch, cancel)
+            .await?;
         *failed_api = NativeApi::new(NativeInterfaceName::Replicator, NativeApiName::UpdateEpoch);
         self.update_epoch(unit, replicator, cancel).await?;
-        let service = unit
-            .state
-            .lock()
-            .unwrap()
-            .service
-            .clone()
-            .ok_or(Error::Closed)?;
-        {
-            let mut state = unit.state.lock().unwrap();
-            state.error_api = NativeApi::new(
-                NativeInterfaceName::StatefulServiceReplica,
-                NativeApiName::ChangeRole,
-            );
-            state.operation = NativeServiceOperation::ChangeRole;
-            state.operation_start = super::super::lifecycle::filetime();
-        }
         *failed_api = NativeApi::new(
             NativeInterfaceName::StatefulServiceReplica,
             NativeApiName::ChangeRole,
         );
-        let operation_cancel = cancel.clone();
-        let changed = self
-            .complete(async move {
-                service
-                    .change_role(ReplicaRole::Primary, operation_cancel)
-                    .await
-            })
-            .await;
-        unit.state.lock().unwrap().operation = NativeServiceOperation::None;
-        let address = changed?;
-        if address.is_empty() {
-            return Err(Error::InvalidInput(
-                "Primary returned empty service endpoint",
-            ));
-        }
+        if self
+            .change_service_role(unit, ReplicaRole::Primary, cancel.clone())
+            .await?
         {
-            let state = unit.state.lock().unwrap();
-            let mut status = state.status.lock().unwrap();
-            status.service_role = ReplicaRole::Primary;
-            status.service_address = address;
+            self.notify_endpoint(unit, request).await?;
         }
-        self.notify_endpoint(unit, request).await?;
         let previous = api_epoch(&request.unit.previous);
         if previous != Epoch::INVALID && previous.data_loss_number != request.unit.current.data_loss
         {
@@ -810,9 +577,10 @@ impl Registry {
         unit: &Unit,
         replicator: &Arc<dyn IPrimaryReplicator>,
         request: &w::ProxyRequest,
-        current_only: bool,
+        update: Update,
         cancel: &Cancellation,
     ) -> Result<()> {
+        let current_only = update == Update::Current;
         let (current, previous, remotes) = project(request)?;
         let mut receipt = AppliedConfiguration {
             epoch: api_epoch(&request.unit.current),
@@ -821,8 +589,22 @@ impl Registry {
             previous: (!current_only).then(|| previous.clone()),
             observations: remotes.clone(),
         };
-        {
-            let state = unit.state.lock().unwrap();
+        let (revision_token, revision) = {
+            let mut state = unit.state.lock().unwrap();
+            if state.configuring
+                || state.role_changing
+                || !state.valid.load(Ordering::Acquire)
+                || state.cancellation_epoch.is_some()
+                || receipt.epoch != api_epoch(&state.request.unit.current)
+            {
+                return Err(Error::Closed);
+            }
+            receipt.revision = state.full_revision.load(Ordering::Acquire);
+            if update == Update::RefreshCompleted
+                && state.applied_configuration.as_ref() == Some(&receipt)
+            {
+                return Ok(());
+            }
             let status = state.status.lock().unwrap();
             if status.replicator_role != ReplicaRole::Primary {
                 return Err(Error::Closed);
@@ -850,16 +632,15 @@ impl Registry {
                     }
                 }
             }
-        }
-        let revision = {
-            let mut state = unit.state.lock().unwrap();
-            if state.configuring
-                || state.role_changing
-                || !state.valid.load(Ordering::Acquire)
-                || state.cancellation_epoch.is_some()
-            {
-                return Err(Error::Closed);
-            }
+            let stage = if current_only {
+                ConfigurationStage::Current
+            } else {
+                status.configuration_stage
+            };
+            drop(status);
+            // CurrentPending rejects late catch-up but must not publish a
+            // successful Current configuration to the replication adapter.
+            state.pending_configuration = Some(stage);
             state.configuring = true;
             state.applied_configuration = None;
             state.error_api = NativeApi::new(
@@ -871,11 +652,8 @@ impl Registry {
                 },
             );
             state.status.lock().unwrap().configuration = remotes;
-            let revision = state.full_revision.load(Ordering::Acquire);
-            receipt.revision = revision;
-            revision
+            (state.full_revision.clone(), receipt.revision)
         };
-        let revision_token = unit.state.lock().unwrap().full_revision.clone();
         let bound = super::binding::issue(
             unit,
             request,
@@ -951,7 +729,13 @@ impl Registry {
                     remote.cancel.cancel();
                 }
             }
+            state.pending_configuration = None;
             state.applied_configuration = Some(receipt);
+            if current_only {
+                let mut status = state.status.lock().unwrap();
+                status.configuration_stage = ConfigurationStage::Current;
+                status.catch_up = CatchUpResult::Completed;
+            }
         }
         result
     }
@@ -1693,8 +1477,7 @@ pub(super) fn advance(revision: &AtomicU64) -> Result<()> {
         .map(|_| ())
         .map_err(|_| Error::ResourceLimit("stateful revision"))
 }
-fn full_fence(unit: &Unit) -> RevisionFence {
-    let state = unit.state.lock().unwrap();
+fn full_fence(state: &State) -> RevisionFence {
     (
         state.full_revision.clone(),
         state.full_revision.load(Ordering::Acquire),

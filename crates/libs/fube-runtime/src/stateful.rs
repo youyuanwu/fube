@@ -27,6 +27,8 @@ use w::{
 pub(crate) mod binding;
 #[path = "stateful_reconfiguration.rs"]
 mod reconfiguration;
+#[path = "reconfiguration_plan.rs"]
+mod reconfiguration_plan;
 
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(30);
 const CLOSED: i64 = 0x80071bfeu32 as i32 as i64;
@@ -61,6 +63,7 @@ struct State {
     reporting: Option<Arc<crate::reporting::Reporting>>,
     open_retry: bool,
     removing: bool,
+    pending_configuration: Option<ConfigurationStage>,
     applied_configuration: Option<reconfiguration::AppliedConfiguration>,
     native: Option<binding::NativeRuntimeIntegration>,
 }
@@ -432,6 +435,7 @@ impl Registry {
                                 reporting: None,
                                 open_retry: false,
                                 removing: false,
+                                pending_configuration: None,
                                 applied_configuration: None,
                             })),
                             gate: Arc::new(Semaphore::new(1)),
@@ -676,6 +680,7 @@ impl Registry {
                 state.progress_initialized = false;
                 state.open_retry = false;
                 state.removing = false;
+                state.pending_configuration = None;
                 state.applied_configuration = None;
                 state.operation_start = super::lifecycle::filetime();
                 Some((
@@ -929,42 +934,46 @@ impl Registry {
         epoch: Epoch,
         cancel: Cancellation,
     ) -> Result<()> {
-        let (service, status) = {
-            let state = unit.state.lock().unwrap();
-            (
-                state.service.clone().ok_or(Error::Closed)?,
-                state.status.clone(),
-            )
-        };
         self.change_replicator_role(unit, role, epoch, &cancel)
             .await?;
-        let old_service_role = status.lock().unwrap().service_role;
-        if old_service_role != role {
-            {
-                let mut state = unit.state.lock().unwrap();
-                state.error_api = NativeApi::new(
-                    NativeInterfaceName::StatefulServiceReplica,
-                    NativeApiName::ChangeRole,
-                );
-                state.operation = NativeServiceOperation::ChangeRole;
-                state.operation_start = super::lifecycle::filetime();
-            }
-            let operation_cancel = cancel.clone();
-            let result = self
-                .complete(async move { service.change_role(role, operation_cancel).await })
-                .await;
-            unit.state.lock().unwrap().operation = NativeServiceOperation::None;
-            let endpoint = result?;
-            if role == ReplicaRole::Primary && endpoint.is_empty() {
-                return Err(Error::InvalidInput(
-                    "stateful Primary returned empty service endpoint",
-                ));
-            }
-            let mut snapshot = status.lock().unwrap();
-            snapshot.service_role = role;
-            snapshot.service_address = endpoint;
-        }
+        self.change_service_role(unit, role, cancel).await?;
         Ok(())
+    }
+
+    async fn change_service_role(
+        &self,
+        unit: &Unit,
+        role: ReplicaRole,
+        cancel: Cancellation,
+    ) -> Result<bool> {
+        let (service, status) = {
+            let mut state = unit.state.lock().unwrap();
+            if state.status.lock().unwrap().service_role == role {
+                return Ok(false);
+            }
+            let service = state.service.clone().ok_or(Error::Closed)?;
+            state.error_api = NativeApi::new(
+                NativeInterfaceName::StatefulServiceReplica,
+                NativeApiName::ChangeRole,
+            );
+            state.operation = NativeServiceOperation::ChangeRole;
+            state.operation_start = super::lifecycle::filetime();
+            (service, state.status.clone())
+        };
+        let result = self
+            .complete(async move { service.change_role(role, cancel).await })
+            .await;
+        unit.state.lock().unwrap().operation = NativeServiceOperation::None;
+        let endpoint = result?;
+        if role == ReplicaRole::Primary && endpoint.is_empty() {
+            return Err(Error::InvalidInput(
+                "stateful Primary returned empty service endpoint",
+            ));
+        }
+        let mut snapshot = status.lock().unwrap();
+        snapshot.service_role = role;
+        snapshot.service_address = endpoint;
+        Ok(true)
     }
 
     async fn change_replicator_role(
@@ -1010,6 +1019,7 @@ impl Registry {
                 reconfiguration::advance(&state.primary_revision)?;
                 state.remotes.clear();
                 state.status.lock().unwrap().configuration.clear();
+                state.pending_configuration = None;
                 state.applied_configuration = None;
                 if let Some(pending) = state.endpoint_pending.take() {
                     pending.cancel();
