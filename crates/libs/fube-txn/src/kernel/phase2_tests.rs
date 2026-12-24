@@ -1612,28 +1612,35 @@ async fn promotion_pair(root: bool) -> (Source, Fixture) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn promotion_aborts_inherited_chain_without_a_client_write() {
+async fn promotion_aborts_interleaved_inherited_chains_without_a_client_write() {
     let (source, target) = promotion_pair(true).await;
-    let mut begin = single(303, 1);
-    let RecordKind::Begin { single, .. } = &mut begin.kind else {
-        unreachable!()
-    };
-    *single = false;
-    source.replicate(begin).await;
-    let last = source
-        .replicate(Record {
-            lsn: -1,
-            kind: RecordKind::Operation {
-                transaction_id: 303,
-                redo_only: false,
-                metadata: Some(super::named::encode(10, None).unwrap()),
-                redo: Some(payload(2)),
-                undo: None,
-            },
-        })
-        .await;
+    for id in [303, 304] {
+        let mut begin = single(id, id);
+        let RecordKind::Begin { single, .. } = &mut begin.kind else {
+            unreachable!()
+        };
+        *single = false;
+        source.replicate(begin).await;
+    }
+    let mut parents = std::collections::BTreeMap::new();
+    for id in [304, 303] {
+        let lsn = source
+            .replicate(Record {
+                lsn: -1,
+                kind: RecordKind::Operation {
+                    transaction_id: id,
+                    redo_only: false,
+                    metadata: Some(super::named::encode(10, None).unwrap()),
+                    redo: Some(payload(id + 10)),
+                    undo: None,
+                },
+            })
+            .await;
+        parents.insert(id, lsn);
+    }
     let manager = &target.runtime.owner.manager;
-    assert_eq!(manager.map.pending().len(), 1);
+    let last = manager.tail();
+    assert_eq!(manager.map.pending().len(), 2);
     let logging = target.runtime.logging.lock().unwrap().clone().unwrap();
     let pause = Completion::new();
     *logging.group_pause.lock().unwrap() = Some(pause.clone());
@@ -1647,19 +1654,36 @@ async fn promotion_aborts_inherited_chain_without_a_client_write() {
         .expect("promotion must not await abort processing")
         .unwrap();
     target.configure().await;
-    until(|| manager.stable() > last).await;
-    let end = manager.activity(last + 1);
+    until(|| manager.map.pending().is_empty() && manager.stable() > last).await;
     assert!(matches!(
-        end.node.record().kind,
+        manager.activity(last + 1).node.record().kind,
         RecordKind::End {
-            transaction_id: 303,
-            committed: false
+            committed: false,
+            ..
         }
     ));
-    assert!(end.node.is_enlisted());
-    assert_eq!(end.node.parent().unwrap().lsn(), last);
-    assert!(manager.map.pending().is_empty());
+    for activity in manager.records() {
+        if let RecordKind::End {
+            transaction_id,
+            committed,
+        } = activity.node.record().kind
+        {
+            assert!(!committed && activity.node.is_enlisted());
+            assert_eq!(
+                parents.remove(&transaction_id),
+                Some(activity.node.parent().unwrap().lsn())
+            );
+            activity.result.wait().await.as_ref().clone().unwrap();
+        }
+    }
+    assert!(parents.is_empty());
     assert!(!target.spy.has("apply-start"));
+    let tx = target.runtime.owner.create_transaction().unwrap();
+    target.spy.point.write(tx.as_ref(), 10, 1, 10).unwrap();
+    tx.commit().await.unwrap();
+    tx.dispose().unwrap();
+    assert_eq!(target.spy.point.versions(1).len(), 1);
+    assert!(!target.spy.point.is_locked(1));
     drop(source.host);
     drop(target.host);
     target

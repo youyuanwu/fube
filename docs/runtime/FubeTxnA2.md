@@ -66,7 +66,8 @@ incorrect assumption that FM publishes InBuild client addresses. The final
 run verified application deletion and type unprovisioning. Separate guarded
 teardown verified container, volume and network absence.
 
-The build used the Phase 8 commit `0e466d5` plus the uncommitted A2 changes.
+The build used the Phase 8 commit `0e466d5` plus the A2 changes. The source
+input digest was rechecked against the committed tree `a2bf075`.
 SHA-256 identifiers for this run:
 
 ```text
@@ -76,6 +77,26 @@ observer       b00bcb03bbaae64fbb3cdce8a117e28f339b9a7c3bf7c259b495a8efc7843c02
 report         a8f8c419871197ba0ae6f5c0c9e53c1eecfe18c87b4f365b0cc4ffc05054f3e8
 ```
 
+## Source and application checks
+
+The [runner](../../tests/onebox/txn.py) checks relationships rather than
+requiring the example LSNs above. The recorded run also passed these
+checks when re-evaluated offline:
+
+- `OperationProcessor::ApplyCallback`: a single-operation Begin has the
+  same Apply and commit LSN. Each constituent of a multi-write transaction
+  has its own earlier LSN and shares the End LSN. A role change or Full
+  copy must preserve these pairs and the provider ID.
+- `TransactionManager::ProcessLogicalRecordOnPrimaryAsync`: Apply can
+  precede quorum, but Unlock must wait. During the pause the primary
+  reported 20 Unlocks. Resumption raised that count to 21 without a
+  second Apply.
+- `LoggingReplicatorImpl::AbortPendingTransactionsOrAddBarrierOnBecomingPrimary`:
+  failover must advance stable progress beyond pending work without a
+  client write. The [promotion test](../../crates/libs/fube-txn/src/kernel/phase2_tests.rs)
+  independently checks abort Ends for two interleaved chains and a
+  subsequent successful write. Marker absence alone cannot prove an End.
+
 This establishes the observed all-Rust profile only. It does not prove
-native V2 wire compatibility, a specific internal abort record, cold
-recovery, or SF's `InQuorumLoss` status. See the [next phase](FubeDataV2Design.md#refactor-plan).
+native V2 wire compatibility, cold recovery, or SF's `InQuorumLoss` status.
+See the [scope and deferred work](FubeDataV2Design.md#refactor-plan).

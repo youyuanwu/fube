@@ -1,6 +1,7 @@
 """A2: deploy one volatile Rust transactional service on an owned, ready onebox."""
 
 import argparse
+from collections import Counter
 import concurrent.futures
 from contextlib import ExitStack
 import hashlib
@@ -112,7 +113,35 @@ def post(endpoint, action, expected=200):
         connection.close()
 
 
-def validate(value, service, commits):
+def validate_markers(markers, commits):
+    # A2 records every operation in each marker transaction. A single write
+    # commits at Begin; a multi-write End never goes to provider Apply.
+    require(set(markers) == set(commits), "missing or extra markers")
+    sizes = Counter(commits.values())
+    positions = set()
+    for key, commit in commits.items():
+        pair = markers[key]
+        require(isinstance(pair, list) and len(pair) == 2 and pair[1] == commit
+                and type(pair[0]) is int and 0 < pair[0] <= commit and pair[0] not in positions,
+                "invalid or repeated provider Apply LSN")
+        valid_position = pair[0] == commit if sizes[commit] == 1 else pair[0] not in sizes
+        require(valid_position,
+                "provider Apply does not match the transaction boundary")
+        positions.add(pair[0])
+
+
+def validate_held_apply(before, held):
+    require(held["host"] == before["host"] and held["replica"] == before["replica"]
+            and held["role"] == "Primary" and held["provider"]["id"] == before["provider"]["id"],
+            "primary changed during ACK interruption")
+    probe = held["provider"]
+    apply, commit = probe["markers"]["210"]
+    require(held["stable"] < apply == commit <= held["tail"]
+            and probe["unlocks"] == before["provider"]["unlocks"],
+            "primary advanced stability or unlocked a write without quorum")
+
+
+def validate(value, service, commits, previous=None):
     require(value["observer"] == "fube-client" and value["service"] == service, "service drift")
     partition = value["native_partition"]
     require((partition["target"], partition["minimum"], partition["status"]) == (3, 2, "Ready"),
@@ -125,7 +154,10 @@ def validate(value, service, commits):
             and all(r.get("rpc") for r in replicas)
             and len({r["rpc"]["pid"] for r in replicas}) == 3, "incomplete native replica set")
     primary = value["primary"]
+    # FM reports the primary epoch, not the full configuration epoch.
+    loss, configuration = primary["rpc"]["epoch"]
     require(primary["resolver"] == "fube-client" and primary["rpc"]["writable"]
+            and (loss, configuration & ~0xFFFFFFFF) == runtime.epoch_of(value)
             and primary["native_pid"] == primary["rpc"]["pid"], "no authoritative primary")
     settings = primary["rpc"]["settings"]
     require(settings["provider_operations"] == 1 and settings["checkpoint_mb"] == settings["min_log_mb"] == 1
@@ -133,6 +165,11 @@ def validate(value, service, commits):
     reference = primary["rpc"]["provider"]
     if commits is not None:
         require(reference is not None and reference["id"] > 0, "primary provider not ready")
+        validate_markers(reference["markers"], commits)
+        if previous is not None:
+            require(previous["id"] == reference["id"] and all(
+                reference["markers"].get(key) == pair for key, pair in previous["markers"].items()
+            ), "provider identity or previously observed Apply history changed")
     for replica in replicas:
         rpc = replica["rpc"]
         is_primary = replica["role"] == "Primary"
@@ -142,6 +179,7 @@ def validate(value, service, commits):
                 and replica["deployed"]["service_type_name"] == "RustTxnType"
                 and replica["deployed"]["host_process_id"] == rpc["pid"]
                 and rpc["replica"] == replica["replica"] and rpc["role"] == replica["role"]
+                and 0 <= rpc["stable"] <= rpc["tail"]
                 and rpc["node"] == replica["node"] and rpc["readable"]
                 and rpc["writable"] is is_primary
                 and replica["service_http_status"] == (200 if is_primary else 503)
@@ -152,11 +190,7 @@ def validate(value, service, commits):
             require(probe is not None and probe["id"] == reference["id"]
                     and probe["markers"] == reference["markers"],
                     "provider identities or Apply traces differ")
-            markers = probe["markers"]
-            require(set(markers) == set(commits) and all(
-                len(markers[key]) == 2 and 0 < markers[key][0] <= markers[key][1] == commit <= rpc["tail"]
-                for key, commit in commits.items()
-            ), "missing, extra, or incorrectly committed markers")
+            require(rpc["tail"] >= max(commits.values(), default=0), "commit beyond replica tail")
     return value
 
 
@@ -167,6 +201,7 @@ class Workload:
         self.service = result["application"] + "/Transactions"
         self.result = result
         self.commits = None
+        self.previous_provider = None
 
     def snapshot(self):
         self.allocation.verify()
@@ -177,10 +212,11 @@ class Workload:
 
     def wait(self, label, accept=lambda _: True):
         def check():
-            value = validate(self.snapshot(), self.service, self.commits)
+            value = validate(self.snapshot(), self.service, self.commits, self.previous_provider)
             return value if accept(value) else False
         value = runtime.wait_condition(check, label, 180)
         self.result["observations"][label] = value
+        self.previous_provider = value["primary"]["rpc"]["provider"]
         print(label, value["primary"]["rpc"]["node"], value["primary"]["rpc"]["tail"], flush=True)
         return value
 
@@ -190,7 +226,8 @@ class Workload:
         reply = post(endpoint, action)
         attempt.update(reply=reply, outcome="accepted")
         if markers:
-            require(reply["commit"] > 0 and reply["transaction"] > 0, "missing commit receipt")
+            require(reply["commit"] > max(self.commits.values(), default=0) and reply["transaction"] > 0,
+                    "missing or non-advancing commit receipt")
             for marker in markers:
                 require(str(marker) not in self.commits, "marker reused")
                 self.commits[str(marker)] = reply["commit"]
@@ -292,13 +329,17 @@ class Workload:
                     return rpc if status == 200 and "210" in rpc["provider"]["markers"] else False
                 rpc = runtime.wait_condition(applied, "Apply without quorum", 5)
                 done, _ = concurrent.futures.wait([future], timeout=0.5)
-                require(not done and rpc["stable"] < rpc["provider"]["markers"]["210"][1],
-                        "unavailable quorum reported commit or advanced stability")
+                require(not done, "write completed without quorum")
+                validate_held_apply(before["primary"]["rpc"], rpc)
                 self.result["without_quorum"] = rpc
             future.result(timeout=25)
         after = self.wait("quorum_restored", lambda v: v["primary"]["rpc"]["stable"] >= self.commits["210"])
         require({r["rpc"]["host"] for r in before["replicas"]} == {r["rpc"]["host"] for r in after["replicas"]},
                 "quorum test replaced a paused process")
+        restored = after["primary"]["rpc"]
+        require(restored["host"] == rpc["host"] and restored["provider"]["unlocks"] == rpc["provider"]["unlocks"] + 1
+                and restored["provider"]["markers"] == rpc["provider"]["markers"],
+                "restored quorum did not unlock the original Apply exactly once")
         return after
 
     def run(self):
@@ -334,7 +375,7 @@ class Workload:
         victim = next(r for r in before["replicas"] if r["role"] == "Primary")
         self.remove(before, victim)
         after = self.wait("pending_failover", lambda v: runtime.epoch_of(v) > runtime.epoch_of(before)
-                          and v["primary"]["endpoint"] != endpoint and v["primary"]["rpc"]["tail"] > pending["tail"])
+                          and v["primary"]["endpoint"] != endpoint and v["primary"]["rpc"]["stable"] > pending["tail"])
         self.command(after["primary"]["endpoint"], "write/222", [222])
         final = self.wait("post_failover")
         for replica in final["replicas"]:

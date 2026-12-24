@@ -141,11 +141,11 @@ source comparison in each phase; neither revision is deployed evidence.
 
 ## Refactor plan
 
-Work within `fube-txn`. For each phase, compare the relevant native code,
-write a failing regression for each demonstrated mismatch, then move the
-decision and its state together. Keep behavior-only fixes distinguishable
-from mechanical extraction. Retain existing components where they already
-own the right state.
+For the volatile profile, use SF source to define the algorithm and verify
+its observable results in the Rust application. Use kernel tests for
+internal decisions the application cannot see, such as which transaction
+an inherited abort End closes. Exact native peer compatibility is a
+separate, deferred qualification, not a prerequisite for this work.
 
 | Phase | Work | Exit evidence |
 |---|---|---|
@@ -159,7 +159,7 @@ own the right state.
 | 7 | Separated checkpoint and truncation lifetimes from size policy. | Reachable thresholds trigger checkpoints and old-transaction aborts. Reclamation waits for successful flush, stability and pinned readers. |
 | 8 | Separated StateManager provider callbacks from registry metadata and locks. | Primary locks survive to Dispose, secondary locks to Unlock. Hierarchy, copied IDs, delayed deletion and partial-open cleanup are exercised offline. |
 | 9 (A2) | Qualified a volatile three-Rust-replica deployment on SF 11.8.121.4. | [Live evidence](FubeTxnA2.md#observed-results): interleaved writes, no-write promotion, access loss, checkpoint pressure, interrupted Full copy, unavailable quorum and pending-work failover. |
-| 10 (B) | Build a separate native V2 test service with the same small provider. | Test both primary directions and role swaps. Compare native record bytes, copy stages, progress, Apply/Unlock and failures, not only final values. |
+| 10 (B, deferred) | Mixed Rust/native V2 peers. | A separate native provider and bidirectional qualification would be needed before claiming wire compatibility. |
 
 Run the [offline checks](FubeTxnA0.md#verification) throughout. Record the
 exact source, binary, provider, settings and scenarios for each deployment.
