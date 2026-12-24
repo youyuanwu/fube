@@ -146,3 +146,5 @@ support, not native binaries or private V1 hooks. A fresh one-capture Build
 and a repeated Build with default settings are different tests; neither
 proves repeated Build progress at one capture. See the
 [verification commands](FubeTxnA0.md#verification).
+The separate [A2 onebox workload](FubeTxnA2.md) records deployed results
+for a specific one-capture profile, not a general liveness guarantee.

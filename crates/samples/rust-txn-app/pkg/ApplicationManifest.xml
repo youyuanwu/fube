@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ApplicationManifest ApplicationTypeName="FubeTxnTemplateType" ApplicationTypeVersion="1.0"
+ xmlns="http://schemas.microsoft.com/2011/01/fabric">
+  <ServiceManifestImport>
+    <ServiceManifestRef ServiceManifestName="RustRuntimeService" ServiceManifestVersion="1.0" />
+  </ServiceManifestImport>
+  <DefaultServices>
+    <Service Name="Transactions" ServicePackageActivationMode="SharedProcess">
+      <StatefulService ServiceTypeName="RustTxnType" TargetReplicaSetSize="3" MinReplicaSetSize="2">
+        <SingletonPartition />
+      </StatefulService>
+    </Service>
+  </DefaultServices>
+</ApplicationManifest>

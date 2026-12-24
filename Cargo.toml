@@ -17,6 +17,7 @@ members = [
   "crates/libs/fube-node",
   "crates/samples/stateless-test-app",
   "crates/samples/rust-runtime-app",
+  "crates/samples/rust-txn-app",
   "crates/samples/hosting-local-app",
   "crates/samples/cluster-stateless-app",
   "crates/samples/native-replicator-oracle",
@@ -36,6 +37,7 @@ fube-client = { path = "./crates/libs/fube-client" }
 fube-runtime = { path = "./crates/libs/fube-runtime" }
 fube-rap-test-support = { path = "./crates/libs/fube-rap-test-support" }
 fube-data = { path = "./crates/libs/fube-data" }
+fube-txn = { path = "./crates/libs/fube-txn" }
 fube-hosting = { path = "./crates/libs/fube-hosting" }
 fube-local-host = { path = "./crates/libs/fube-local-host" }
 fube-node = { path = "./crates/libs/fube-node" }

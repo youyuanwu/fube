@@ -1,0 +1,458 @@
+//! A2 onebox fixture: a single volatile partition, one replica per ExeHost.
+mod provider;
+
+use fube_data::extensions::ReplicationEndpointOptions;
+use fube_runtime::{
+    extensions::{NativeIntegrationProvider, NativeRuntimeIntegration, ReplicaLifecycle},
+    IPrimaryReplicator, IStatefulServiceFactory, IStatefulServiceReplica, OpenMode, Runtime,
+    ServicePartitionAccessStatus as Access,
+};
+use fube_txn::*;
+use serde_json::{json, Value};
+use std::{
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    task::{JoinHandle, JoinSet},
+};
+use uuid::Uuid;
+
+const SERVICE_TYPE: &str = "RustTxnType";
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+struct DataLoss;
+impl IDataLossHandler for DataLoss {
+    fn data_loss(&self, _: Cancellation) -> ApiFuture<'_, bool> {
+        Box::pin(async { Ok(false) })
+    }
+}
+
+struct Factory {
+    native: NativeIntegrationProvider,
+    rpc: SocketAddr,
+    node: String,
+    host: String,
+    work: PathBuf,
+}
+struct Replica {
+    native: NativeRuntimeIntegration,
+    rpc: SocketAddr,
+    node: String,
+    host: String,
+    work: PathBuf,
+    server: Mutex<Option<Server>>,
+}
+struct Server {
+    route: Arc<Route>,
+    task: JoinHandle<Result<()>>,
+}
+struct Route {
+    native: NativeRuntimeIntegration,
+    node: String,
+    host: String,
+    base: String,
+    settings: Value,
+    owner: VolatileTransactionalReplicator,
+    providers: Arc<provider::Factory>,
+    pending: Mutex<Option<Arc<dyn Transaction>>>,
+    stopped: Cancellation,
+}
+
+impl IStatefulServiceFactory for Factory {
+    fn create_replica(
+        &self,
+        service_type: String,
+        service: String,
+        _: &[u8],
+        partition: Uuid,
+        id: i64,
+    ) -> Result<Box<dyn IStatefulServiceReplica>> {
+        let native = self.native.capture(partition, id)?;
+        if native.identity().service_type != service_type
+            || native.identity().service_name != service
+        {
+            return Err(Error::InvalidInput("A2 activation identity mismatch"));
+        }
+        Ok(Box::new(Replica {
+            native,
+            rpc: self.rpc,
+            node: self.node.clone(),
+            host: self.host.clone(),
+            work: self.work.join(format!("{partition}-{id}")),
+            server: Mutex::new(None),
+        }))
+    }
+}
+
+impl IStatefulServiceReplica for Replica {
+    fn open(
+        &self,
+        mode: OpenMode,
+        partition: Arc<dyn IStatefulServicePartition>,
+        cancel: Cancellation,
+    ) -> ApiFuture<'_, Box<dyn IPrimaryReplicator>> {
+        Box::pin(async move {
+            mode.validate()?;
+            self.native.validate()?;
+            let listener = TcpListener::bind(self.rpc).await?;
+            let incarnation = Uuid::new_v4();
+            let providers = Arc::new(provider::Factory::default());
+            let lower = fube_data::Settings {
+                provider_operations: 1,
+                callback_timeout: Duration::from_secs(30),
+                ..Default::default()
+            };
+            let upper = VolatileRuntimeSettings {
+                work_folder: self.work.clone(),
+                log: VolatileLogSettings {
+                    checkpoint_mb: 1,
+                    min_log_mb: 1,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let settings = json!({
+                "provider_operations":lower.provider_operations, "queue_operations":lower.queue_operations,
+                "queue_bytes":lower.queue_bytes, "callback_timeout_seconds":lower.callback_timeout.as_secs(),
+                "memory_bytes":upper.memory_bytes, "checkpoint_mb":upper.log.checkpoint_mb,
+                "min_log_mb":upper.log.min_log_mb, "truncate_factor":upper.log.truncate_factor,
+                "throttle_factor":upper.log.throttle_factor,
+            });
+            let owner = VolatileTransactionalReplicator::create(
+                partition,
+                self.native.clone(),
+                ReplicationEndpointOptions {
+                    listen_address: SocketAddr::new(self.rpc.ip(), 0).to_string(),
+                    advertised_ip: None,
+                    actor_incarnation: incarnation,
+                },
+                lower,
+                providers.clone(),
+                Arc::new(DataLoss),
+                upper,
+            )?;
+            let control = owner.into_service_replicator();
+            let route = Arc::new(Route {
+                native: self.native.clone(),
+                node: self.node.clone(),
+                host: self.host.clone(),
+                base: format!("http://{}/txn/{incarnation}", listener.local_addr()?),
+                settings,
+                owner,
+                providers,
+                pending: Mutex::new(None),
+                stopped: Cancellation::default(),
+            });
+            let mut server = self.server.lock().unwrap();
+            if server.is_some() || cancel.is_cancelled() {
+                return Err(Error::Closed);
+            }
+            let task = tokio::spawn(route.clone().serve(listener));
+            *server = Some(Server { route, task });
+            Ok(control)
+        })
+    }
+
+    fn change_role(&self, role: ReplicaRole, _: Cancellation) -> ApiFuture<'_, String> {
+        Box::pin(async move {
+            let server = self.server.lock().unwrap();
+            let route = &server.as_ref().ok_or(Error::Closed)?.route;
+            if role != ReplicaRole::Primary {
+                route.dispose_pending()?;
+            }
+            println!(
+                "ROLE node={} role={role:?} endpoint={}",
+                self.node, route.base
+            );
+            Ok(format!("{}/service", route.base))
+        })
+    }
+
+    fn close(&self, _: Cancellation) -> ApiFuture<'_, ()> {
+        Box::pin(async move {
+            let server = self.server.lock().unwrap().take();
+            if let Some(server) = server {
+                server.route.stopped.cancel();
+                server
+                    .task
+                    .await
+                    .map_err(|_| Error::InvalidInput("A2 listener failed"))??;
+                server.route.dispose_pending()?;
+            }
+            Ok(())
+        })
+    }
+
+    fn abort(&self) {
+        if let Some(server) = self.server.lock().unwrap().take() {
+            server.route.stopped.cancel();
+            server.task.abort();
+            if let Err(error) = server.route.dispose_pending() {
+                eprintln!("A2 abort cleanup: {error}");
+            }
+        }
+    }
+}
+
+impl Route {
+    fn dispose_pending(&self) -> Result<()> {
+        if let Some(tx) = self.pending.lock().unwrap().take() {
+            tx.dispose()?;
+        }
+        Ok(())
+    }
+
+    fn writable(&self) -> Result<bool> {
+        let status = self.native.status()?;
+        let root = self.owner.transactional_replicator();
+        Ok(!self.stopped.is_cancelled()
+            && status.lifecycle == ReplicaLifecycle::Open
+            && status.replicator_open
+            && status.current_role == ReplicaRole::Primary
+            && status.service_role == ReplicaRole::Primary
+            && status.replicator_role == ReplicaRole::Primary
+            && root.get_role() == ReplicaRole::Primary
+            && root.get_is_readable()
+            && root.get_stateful_partition().get_write_status()? == Access::Granted)
+    }
+
+    fn diagnostics(&self) -> Result<Value> {
+        let root = self.owner.transactional_replicator();
+        let id = self.native.identity();
+        let epoch = root.get_current_epoch()?;
+        Ok(json!({
+            "profile":"fube-txn-v2", "node":self.node, "host":self.host, "pid":std::process::id(),
+            "service":id.service_name, "partition":id.partition_id.to_string(), "replica":id.replica_id,
+            "incarnation":id.incarnation, "service_address":format!("{}/service",self.base),
+            "role":format!("{:?}",root.get_role()), "writable":self.writable()?,
+            "readable":root.get_is_readable(), "tail":root.get_last_committed_sequence_number()?,
+            "stable":root.get_last_stable_sequence_number()?,
+            "epoch":[epoch.data_loss_number, epoch.configuration_number], "settings":self.settings,
+            "pending":self.pending.lock().unwrap().as_ref().map(|t|t.get_transaction_id()),
+            "provider":self.providers.current().map(|p|p.diagnostics()),
+        }))
+    }
+
+    async fn command(&self, path: &str) -> Result<Value> {
+        let root = self.owner.transactional_replicator();
+        if path == "commit" {
+            let tx = self
+                .pending
+                .lock()
+                .unwrap()
+                .take()
+                .ok_or(Error::InvalidInput("no pending transaction"))?;
+            return self.commit(tx).await;
+        }
+        if matches!(path, "hold-copy" | "release-copy") {
+            self.providers
+                .current()
+                .ok_or(Error::Closed)?
+                .hold_copy(path == "hold-copy")?;
+            return Ok(json!({"command":path}));
+        }
+        let tx = root.create_transaction()?;
+        let accepted = async {
+            if path == "register" {
+                root.add(
+                    tx.clone(),
+                    provider::NAME.into(),
+                    provider::TYPE.into(),
+                    None,
+                    Some(TIMEOUT),
+                    self.stopped.clone(),
+                )
+                .await?;
+                return Ok(false);
+            }
+            let (action, value) = path
+                .split_once('/')
+                .ok_or(Error::InvalidInput("A2 action"))?;
+            let marker = value
+                .parse::<u8>()
+                .map_err(|_| Error::InvalidInput("A2 marker"))?;
+            let (count, width) = match action {
+                "write" => (1, 1),
+                "large" => (1, provider::LARGE),
+                "begin" => (2, 1),
+                _ => return Err(Error::InvalidInput("unknown A2 action")),
+            };
+            if marker == 0 || marker.checked_add(count - 1).is_none() {
+                return Err(Error::InvalidInput("A2 marker range"));
+            }
+            let provider = self.providers.current().ok_or(Error::Closed)?;
+            let id = provider.id;
+            let registered: Arc<dyn IStateProvider2> = provider;
+            if !Arc::ptr_eq(&registered, &root.get(provider::NAME)?) {
+                return Err(Error::InvalidInput("provider identity mismatch"));
+            }
+            let input = tx.clone();
+            self.native
+                .execution()
+                .try_reserve()?
+                .run_owned(move || {
+                    for i in 0..count {
+                        input.add_operation(
+                            None,
+                            None,
+                            Some(OperationData::new(vec![vec![marker + i; width]])?),
+                            id,
+                            None,
+                        )?;
+                    }
+                    Ok(())
+                })
+                .await?;
+            Ok(action == "begin")
+        }
+        .await;
+        match accepted {
+            Ok(true) => {
+                let mut pending = self.pending.lock().unwrap();
+                let writable = self.writable();
+                if pending.is_some() || !matches!(writable, Ok(true)) {
+                    tx.dispose()?;
+                    writable?;
+                    return Err(Error::InvalidInput("pending slot unavailable"));
+                }
+                let id = tx.get_transaction_id();
+                *pending = Some(tx);
+                Ok(json!({"pending":id, "tail":root.get_last_committed_sequence_number()?}))
+            }
+            Ok(false) => self.commit(tx).await,
+            Err(error) => {
+                tx.dispose()?;
+                Err(error)
+            }
+        }
+    }
+
+    async fn commit(&self, tx: Arc<dyn Transaction>) -> Result<Value> {
+        let result = tx
+            .commit_with_options(Some(TIMEOUT), self.stopped.clone())
+            .await;
+        let disposal = tx.dispose();
+        result?;
+        disposal?;
+        Ok(json!({"transaction":tx.get_transaction_id(),"commit":tx.get_commit_sequence_number()}))
+    }
+
+    async fn serve(self: Arc<Self>, listener: TcpListener) -> Result<()> {
+        let mut requests = JoinSet::new();
+        loop {
+            tokio::select! {
+                biased;
+                _ = self.stopped.cancelled() => break,
+                result = requests.join_next(), if !requests.is_empty() => {
+                    result.unwrap().map_err(|_| Error::InvalidInput("A2 request task failed"))?;
+                }
+                incoming = listener.accept(), if requests.len() < 8 => {
+                    let (socket, _) = incoming?;
+                    let route = self.clone();
+                    requests.spawn(async move {
+                        match tokio::time::timeout(Duration::from_secs(35), route.request(socket)).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(error)) => eprintln!("A2 RPC: {error}"),
+                            Err(_) => eprintln!("A2 RPC timeout; outcome uncertain"),
+                        }
+                    });
+                }
+            }
+        }
+        requests.shutdown().await;
+        Ok(())
+    }
+
+    async fn request(&self, mut socket: TcpStream) -> Result<()> {
+        let mut buf = [0; 4096];
+        let mut size = 0;
+        while !buf[..size].windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = socket.read(&mut buf[size..]).await?;
+            if n == 0 {
+                return Err(Error::InvalidInput("incomplete A2 HTTP header"));
+            }
+            size += n;
+        }
+        let request = std::str::from_utf8(&buf[..size])
+            .map_err(|_| Error::InvalidInput("A2 HTTP encoding"))?;
+        let (method, path) = request
+            .lines()
+            .next()
+            .and_then(|line| line.strip_suffix(" HTTP/1.1"))
+            .and_then(|line| line.split_once(' '))
+            .ok_or(Error::InvalidInput("A2 HTTP request"))?;
+        let prefix = self
+            .base
+            .strip_prefix("http://")
+            .unwrap()
+            .split_once('/')
+            .unwrap()
+            .1;
+        let path = path
+            .strip_prefix('/')
+            .and_then(|p| p.strip_prefix(prefix))
+            .and_then(|p| p.strip_prefix('/'));
+        let (status, body) = match (method, path) {
+            ("GET", Some("diagnostics")) => (200, self.diagnostics()?),
+            ("GET", Some("service")) if self.writable()? => (200, self.diagnostics()?),
+            ("POST", Some(action)) if self.writable()? => match self.command(action).await {
+                Ok(body) if self.writable()? => (200, body),
+                Ok(_) => (503, json!({"outcome":"uncertain"})),
+                Err(error) => (
+                    503,
+                    json!({"outcome":"uncertain","error":error.to_string()}),
+                ),
+            },
+            (_, Some(_)) => (503, json!({"outcome":"not-writable"})),
+            _ => (404, json!({"error":"unknown route"})),
+        };
+        let body = body.to_string();
+        let response = format!("HTTP/1.1 {status} Response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
+        socket.write_all(response.as_bytes()).await?;
+        socket.shutdown().await?;
+        Ok(())
+    }
+}
+
+#[tokio::main(worker_threads = 2)]
+async fn main() -> Result<()> {
+    let runtime = Runtime::attach().await?;
+    let activation = runtime.activation_context();
+    let port = *activation
+        .endpoints
+        .get("Rpc")
+        .ok_or(Error::InvalidInput("missing SF Rpc endpoint"))?;
+    let factory = Factory {
+        native: runtime.native_integration_provider(),
+        rpc: SocketAddr::new(
+            activation
+                .node_ip
+                .parse()
+                .map_err(|_| Error::InvalidInput("node IP"))?,
+            port,
+        ),
+        node: runtime.node_context().name.clone(),
+        host: activation.host_id.clone(),
+        work: PathBuf::from(&activation.work_directory),
+    };
+    let runtime = runtime
+        .execution_runtime()
+        .try_reserve()?
+        .run_owned(move || {
+            runtime.register_stateful_service_factory(SERVICE_TYPE, Box::new(factory))?;
+            Ok(runtime)
+        })
+        .await?;
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::select! {
+        _ = term.recv() => {},
+        _ = tokio::signal::ctrl_c() => {},
+        error = runtime.closed() => return Err(error),
+    }
+    runtime.shutdown().await
+}

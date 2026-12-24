@@ -7,11 +7,12 @@ and build on the [classic V1 replicator](FubeData.md).
 
 **Today:** ordinary transactions, provider registration, a volatile log,
 checkpoints, Full copy and primary reconciliation work in offline Rust tests.
-Deployed V2 behavior, mixed-native replicas and
-restart recovery are not qualified. V1 qualification does not cover V2.
+The [A2 workload](FubeTxnA2.md) also ran with three Rust replicas under
+native SF. Mixed-native V2 peers and restart recovery remain unqualified.
 
 - [Kernel semantics (A0)](FubeTxnA0.md): records, transactions, processing and tests.
 - [Service integration (A1)](FubeTxnA1.md): construction, lifecycle, limits and examples.
+- [Deployed Rust workload (A2)](FubeTxnA2.md): reproduction, results and evidence limits.
 - [Refactor plan](#refactor-plan): close the volatile gaps before adding products.
 
 ## Authority and composition
@@ -157,7 +158,7 @@ own the right state.
 | 6 | Extracted SecondaryDrainManager and unified state and log replay. | One capture reaches the next barrier. Overlap applies once, gaps fail before append, and interrupted copy and failed flushes preserve their distinct ACK and cleanup rules. |
 | 7 | Separated checkpoint and truncation lifetimes from size policy. | Reachable thresholds trigger checkpoints and old-transaction aborts. Reclamation waits for successful flush, stability and pinned readers. |
 | 8 | Separated StateManager provider callbacks from registry metadata and locks. | Primary locks survive to Dispose, secondary locks to Unlock. Hierarchy, copied IDs, delayed deletion and partial-open cleanup are exercised offline. |
-| 9 (A2) | Deploy Rust V2 replicas under a pinned SF runtime. | Repeat writes, no-write promotions, failover with pending work, copy cancellation, access loss and pressure. Record settings, traces, caller outcomes and provider state. |
+| 9 (A2) | Qualified a volatile three-Rust-replica deployment on SF 11.8.121.4. | [Live evidence](FubeTxnA2.md#observed-results): interleaved writes, no-write promotion, access loss, checkpoint pressure, interrupted Full copy, unavailable quorum and pending-work failover. |
 | 10 (B) | Build a separate native V2 test service with the same small provider. | Test both primary directions and role swaps. Compare native record bytes, copy stages, progress, Apply/Unlock and failures, not only final values. |
 
 Run the [offline checks](FubeTxnA0.md#verification) throughout. Record the
