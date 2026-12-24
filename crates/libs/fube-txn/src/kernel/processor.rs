@@ -762,7 +762,7 @@ impl KernelManager {
             return Err(Status::NotImplemented.error());
         }
         // Logical payloads stay opaque in the codec. Execution, including
-        // covered-prefix replay, must preflight A0's native-only routing format
+        // covered-prefix replay, must preflight the native routing format
         // before append/map mutation. Decode-time ID advancement is separate.
         if let RecordKind::Begin { metadata, .. } | RecordKind::Operation { metadata, .. } =
             &record.kind

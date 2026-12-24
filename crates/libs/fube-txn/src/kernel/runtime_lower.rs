@@ -682,8 +682,8 @@ impl RuntimeLower {
         manager: &Arc<KernelManager>,
         role: crate::ReplicaRole,
     ) -> Result<()> {
-        // Provider/log drains are Phase2; this local native boundary drains only
-        // the accepted processor records before changing their processing role.
+        // The runtime owns provider and stream drains. This boundary drains
+        // accepted records before changing their processing role.
         let event = if role == crate::ReplicaRole::None {
             7 // RemovingState, LoggingReplicatorImpl.cpp:1470–1485
         } else if role == crate::ReplicaRole::Unknown {

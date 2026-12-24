@@ -1,4 +1,4 @@
-"""A2: deploy one volatile Rust transactional service on an owned, ready onebox."""
+"""Deploy a volatile Rust transactional service on an owned, ready onebox."""
 
 import argparse
 from collections import Counter
@@ -49,7 +49,7 @@ def build(bundle):
                         "-p", APP, "-p", "fube-client", "--bin", APP, "--example", OBSERVER, timeout=900)
     binaries = [Path(record["executable"]) for record in map(json.loads, built.splitlines())
                 if record.get("executable") and record["target"]["name"] in (APP, OBSERVER)]
-    require(len(binaries) == 2 and {path.name for path in binaries} == {APP, OBSERVER}, "missing A2 build output")
+    require(len(binaries) == 2 and {path.name for path in binaries} == {APP, OBSERVER}, "missing transaction build output")
     require(before == source(), "source changed during build")
     bundle.mkdir(parents=True, exist_ok=False)
     shutil.copytree(PKG, bundle / "pkg")
@@ -67,7 +67,7 @@ def deploy(allocation, bundle, result, attempts):
     allocation.sf("cluster", "select", "--endpoint", "http://127.0.0.1:19080")
     for kind, expected in (("list", app), ("type-list", name)):
         require(not any(v["name"] == expected for v in runtime.items(allocation.sf("application", kind))),
-                "minted A2 identity collision")
+                "minted transaction identity collision")
     with tempfile.TemporaryDirectory() as tmp:
         package = Path(tmp) / "pkg"
         for filename in FILES:
@@ -78,7 +78,7 @@ def deploy(allocation, bundle, result, attempts):
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(bundle / filename, target)
             target.chmod(0o755 if executable else 0o644)
-            require(runtime.digest(target) == result["build"]["sha256"][filename], "A2 package drift")
+            require(runtime.digest(target) == result["build"]["sha256"][filename], "transaction package drift")
         manifest = package / "ApplicationManifest.xml"
         tree = ET.parse(manifest)
         tree.getroot().set("ApplicationTypeName", name)
@@ -99,13 +99,13 @@ def post(endpoint, action, expected=200):
     url = urlsplit(endpoint)
     require(url.scheme == "http" and url.hostname and url.port and not url.username and not url.password
             and not url.query and not url.fragment and re.fullmatch(r"/txn/[a-f0-9-]{36}/service", url.path),
-            "not an observed A2 service endpoint")
+            "not an observed transaction service endpoint")
     connection = http.client.HTTPConnection(url.hostname, url.port, timeout=25)
     try:
         connection.request("POST", url.path.removesuffix("service") + action, body=b"")
         response = connection.getresponse()
         body = response.read(16385)
-        require(len(body) <= 16384, "oversized A2 reply")
+        require(len(body) <= 16384, "oversized transaction reply")
         reply = data.strict_json(body.decode())
         require(response.status == expected, f"{action}: HTTP {response.status}: {reply}")
         return reply
@@ -114,7 +114,7 @@ def post(endpoint, action, expected=200):
 
 
 def validate_markers(markers, commits):
-    # A2 records every operation in each marker transaction. A single write
+    # The probe records every operation in each transaction. A single write
     # commits at Begin; a multi-write End never goes to provider Apply.
     require(set(markers) == set(commits), "missing or extra markers")
     sizes = Counter(commits.values())
@@ -161,7 +161,7 @@ def validate(value, service, commits, previous=None):
             and primary["native_pid"] == primary["rpc"]["pid"], "no authoritative primary")
     settings = primary["rpc"]["settings"]
     require(settings["provider_operations"] == 1 and settings["checkpoint_mb"] == settings["min_log_mb"] == 1
-            and settings["memory_bytes"] == 8 * 1024 * 1024, "unexpected A2 storage profile")
+            and settings["memory_bytes"] == 8 * 1024 * 1024, "unexpected transaction storage profile")
     reference = primary["rpc"]["provider"]
     if commits is not None:
         require(reference is not None and reference["id"] > 0, "primary provider not ready")

@@ -1501,5 +1501,5 @@ impl Registry {
 }
 
 #[cfg(test)]
-#[path = "phase4_registry_tests.rs"]
+#[path = "registry_tests.rs"]
 mod tests;

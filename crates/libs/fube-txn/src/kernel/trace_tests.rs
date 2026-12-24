@@ -2,10 +2,9 @@
 // Licensed under the MIT License.
 
 //! Source-derived deterministic traces at SF 51a7703, not native executions.
-//! T01–T21: Transaction.cpp:238–485, TransactionManager.cpp:459–527,
+//! Transaction.cpp:238–485, TransactionManager.cpp:459–527,
 //! OperationProcessor.cpp:366–616,657–935; native processor test projections
-//! OperationProcessor.Test.cpp:226–370,412–510. S02/S04, V01/V03, W02/W03
-//! cite their specific branches below. Assertions distinguish caller, log/map,
+//! OperationProcessor.Test.cpp:226–370,412–510. Assertions distinguish caller, log/map,
 //! provider/capture and version/fault observations rather than final-map equality.
 
 use super::{
@@ -175,7 +174,7 @@ fn add(
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn t01_read_only_commit_has_no_lsn_record_or_operation_unlock() {
+async fn read_only_commit_has_no_lsn_record_or_operation_unlock() {
     let (manager, point) = fixture();
     let transaction = manager.new_transaction().unwrap();
     assert_eq!(transaction.get_state(), TransactionState::Active);
@@ -202,7 +201,7 @@ async fn t01_read_only_commit_has_no_lsn_record_or_operation_unlock() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn t02_first_operation_validates_and_caches_without_admission() {
+async fn first_operation_validates_and_caches_without_admission() {
     let (manager, point) = fixture();
     let transaction = manager.new_transaction().unwrap();
     let context = add(&point, &transaction, 10, 100);
@@ -224,7 +223,7 @@ async fn t02_first_operation_validates_and_caches_without_admission() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn t03_single_apply_precedes_quorum_and_snapshot_has_no_release_gate() {
+async fn single_apply_precedes_quorum_and_snapshot_has_no_release_gate() {
     let (manager, point) = fixture();
     let writer = manager.new_transaction().unwrap();
     let original = add(&point, &writer, 10, 100);
@@ -291,7 +290,7 @@ async fn t03_single_apply_precedes_quorum_and_snapshot_has_no_release_gate() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn t04_multi_incremental_map_mutates_at_end_admission_before_apply() {
+async fn multi_incremental_map_mutates_at_end_admission_before_apply() {
     let (manager, point) = fixture();
     let transaction = manager.new_transaction().unwrap();
     let a = add(&point, &transaction, 10, 100);
@@ -348,7 +347,7 @@ async fn t04_multi_incremental_map_mutates_at_end_admission_before_apply() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn t05_interleaved_chains_can_apply_concurrently_without_cross_tx_total_order() {
+async fn interleaved_chains_can_apply_concurrently_without_cross_tx_total_order() {
     let (manager, point) = fixture();
     let a = manager.new_transaction().unwrap();
     let b = manager.new_transaction().unwrap();
@@ -470,7 +469,7 @@ async fn t05_interleaved_chains_can_apply_concurrently_without_cross_tx_total_or
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn t06_cached_begin_admission_failure_retains_original_then_can_retry() {
+async fn cached_begin_admission_failure_retains_original_then_can_retry() {
     let (manager, point) = fixture();
     let transaction = manager.new_transaction().unwrap();
     let original = add(&point, &transaction, 10, 100);
@@ -517,7 +516,7 @@ async fn t06_cached_begin_admission_failure_retains_original_then_can_retry() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn t07_begin_success_second_op_failure_clears_cache_and_abort_logs_end() {
+async fn begin_success_second_op_failure_clears_cache_and_abort_logs_end() {
     let (manager, point) = fixture();
     let transaction = manager.new_transaction().unwrap();
     let original = add(&point, &transaction, 10, 100);
@@ -558,7 +557,7 @@ async fn t07_begin_success_second_op_failure_clears_cache_and_abort_logs_end() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn t08_retry_cancellation_restores_active_but_pre_cancelled_success_wins() {
+async fn retry_cancellation_restores_active_but_pre_cancelled_success_wins() {
     let (manager, point) = fixture();
     let transaction = manager.new_transaction().unwrap();
     add(&point, &transaction, 10, 100);
@@ -581,7 +580,7 @@ async fn t08_retry_cancellation_restores_active_but_pre_cancelled_success_wins()
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn t09_strict_elapsed_timeout_and_native_noop_delay_setter() {
+async fn strict_elapsed_timeout_and_native_noop_delay_setter() {
     let times = Arc::new(Mutex::new(VecDeque::from([0, 10, 10, 11])));
     let delays = Arc::new(Mutex::new(Vec::new()));
     let gate = Completion::new();
@@ -629,7 +628,7 @@ async fn t09_strict_elapsed_timeout_and_native_noop_delay_setter() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn t10_permanent_admission_error_faults_without_retry_or_operation_unlock() {
+async fn permanent_admission_error_faults_without_retry_or_operation_unlock() {
     let calls = Arc::new(Mutex::new(0));
     let timer_calls = calls.clone();
     let retry = Arc::new(RetryRuntime {
@@ -660,7 +659,7 @@ async fn t10_permanent_admission_error_faults_without_retry_or_operation_unlock(
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn t11_cached_abort_uses_original_and_masks_provider_failure_after_wrapper_gate() {
+async fn cached_abort_uses_original_and_masks_provider_failure_after_wrapper_gate() {
     for fail in [false, true] {
         let (manager, point) = fixture();
         let transaction = manager.new_transaction().unwrap();
@@ -698,7 +697,7 @@ async fn t11_cached_abort_uses_original_and_masks_provider_failure_after_wrapper
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn t12_multi_abort_is_owned_not_drain_and_retries_end_admission() {
+async fn multi_abort_is_owned_not_drain_and_retries_end_admission() {
     let timer = Completion::new();
     let gate = timer.clone();
     let retry = Arc::new(RetryRuntime {
@@ -740,7 +739,7 @@ async fn t12_multi_abort_is_owned_not_drain_and_retries_end_admission() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn t13_expired_weak_manager_leaves_committing_or_aborting_and_read_restores_active() {
+async fn expired_weak_manager_leaves_committing_or_aborting_and_read_restores_active() {
     let (manager, point) = fixture();
     let committing = manager.new_transaction().unwrap();
     let aborting = manager.new_transaction().unwrap();
@@ -765,7 +764,7 @@ async fn t13_expired_weak_manager_leaves_committing_or_aborting_and_read_restore
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn t14_accepted_first_apply_error_assigns_lsn_then_waits_quorum_and_unlocks_original() {
+async fn accepted_first_apply_error_assigns_lsn_then_waits_quorum_and_unlocks_original() {
     let (manager, point) = fixture();
     let transaction = manager.new_transaction().unwrap();
     let original = add(&point, &transaction, 10, 100);
@@ -807,7 +806,7 @@ async fn t14_accepted_first_apply_error_assigns_lsn_then_waits_quorum_and_unlock
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn t15_middle_apply_error_keeps_partial_versions_and_unlocks_unseen_originals() {
+async fn middle_apply_error_keeps_partial_versions_and_unlocks_unseen_originals() {
     let (manager, point) = fixture();
     let transaction = manager.new_transaction().unwrap();
     let a = add(&point, &transaction, 10, 100);
@@ -859,7 +858,7 @@ async fn t15_middle_apply_error_keeps_partial_versions_and_unlocks_unseen_origin
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn t16_replication_failure_after_apply_does_not_rollback_canonical_commit_or_versions() {
+async fn replication_failure_after_apply_does_not_rollback_canonical_commit_or_versions() {
     let (manager, point) = fixture();
     let transaction = manager.new_transaction().unwrap();
     add(&point, &transaction, 10, 100);
@@ -924,7 +923,7 @@ async fn processor_fault_wakes_stability_wait_without_another_flush() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn t17_failed_flush_skips_apply_but_primary_waits_quorum_and_unlocks_originals() {
+async fn failed_flush_skips_apply_but_primary_waits_quorum_and_unlocks_originals() {
     for failure in [Status::InvalidOperation, Status::ObjectClosed] {
         let (manager, point) = fixture();
         let faults = Arc::downgrade(&manager.faults);
@@ -975,7 +974,7 @@ async fn t17_failed_flush_skips_apply_but_primary_waits_quorum_and_unlocks_origi
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn t18_first_or_middle_unlock_failure_takes_failed_slot_stops_and_does_not_change_success() {
+async fn first_or_middle_unlock_failure_takes_failed_slot_stops_and_does_not_change_success() {
     for failed_index in [0usize, 1] {
         let (manager, point) = fixture();
         let transaction = manager.new_transaction().unwrap();
@@ -1022,7 +1021,7 @@ async fn t18_first_or_middle_unlock_failure_takes_failed_slot_stops_and_does_not
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn t19_prior_service_error_suppresses_next_apply_but_not_required_unlock() {
+async fn prior_service_error_suppresses_next_apply_but_not_required_unlock() {
     let (manager, point) = fixture();
     let first = manager.new_transaction().unwrap();
     let second = manager.new_transaction().unwrap();
@@ -1103,7 +1102,7 @@ fn op_kind(id: i64, key: i64, value: i64) -> RecordKind {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn t20_replay_has_per_record_active_objects_commit_assignment_and_covered_prefix_gates() {
+async fn replay_has_per_record_active_objects_commit_assignment_and_covered_prefix_gates() {
     let (manager, point) = fixture_with(
         ProcessingRole::Secondary,
         0,
@@ -1188,7 +1187,7 @@ async fn t20_replay_has_per_record_active_objects_commit_assignment_and_covered_
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn t21_dropped_commit_observation_keeps_eager_accepted_shared_work() {
+async fn dropped_commit_observation_keeps_eager_accepted_shared_work() {
     let (manager, point) = fixture();
     let transaction = manager.new_transaction().unwrap();
     add(&point, &transaction, 10, 100);
@@ -1245,7 +1244,7 @@ impl LockContext for InspectLock {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn s02_dispose_unregisters_before_terminal_state_validation_and_unlocks_only_nontracking() {
+async fn dispose_unregisters_before_terminal_state_validation_and_unlocks_only_nontracking() {
     // TransactionStateMachine.h:90–120 / Transaction.cpp:162–190.
     for ignore_failure in [false, true] {
         let (manager, point) = fixture();
@@ -1309,8 +1308,7 @@ async fn s02_dispose_unregisters_before_terminal_state_validation_and_unlocks_on
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn s04_pending_demotion_cleanup_takes_only_operations_latest_backwards_retains_begin_and_map()
-{
+async fn pending_demotion_cleanup_takes_only_operations_latest_backwards_retains_begin_and_map() {
     // LoggingReplicatorImpl.cpp:1693–1731, not TransactionMap::Reuse.
     let (manager, point) = fixture();
     let transaction = manager.new_transaction().unwrap();
@@ -1414,7 +1412,7 @@ async fn dispatch_pause_does_not_hold_a_barrier_without_a_transaction_group() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn v01_dispatching_apply_fence_owns_dropped_read_caches_vsn12_before_quorum() {
+async fn dispatching_apply_fence_owns_dropped_read_caches_vsn12_before_quorum() {
     // VersionManager.cpp:276–319 / Transaction.cpp:387–404.
     let (manager, point) = fixture();
     for _ in 2..=10 {
@@ -1479,7 +1477,7 @@ async fn v01_dispatching_apply_fence_owns_dropped_read_caches_vsn12_before_quoru
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn v03_primary_stable_uses_own_lsn_after_quorum_secondary_uses_advertisement_after_apply() {
+async fn primary_stable_uses_own_lsn_after_quorum_secondary_uses_advertisement_after_apply() {
     // CheckpointManager.cpp:1188–1205,1554–1630; physical checkpoint deferred.
     let (primary, _) = fixture();
     for _ in 2..=11 {
@@ -1538,8 +1536,7 @@ async fn v03_primary_stable_uses_own_lsn_after_quorum_secondary_uses_advertiseme
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn w02_replication_embedded_minus_one_is_overwritten_by_lower_metadata_copy_retains_embedded()
-{
+async fn replication_embedded_minus_one_is_overwritten_by_lower_metadata_copy_retains_embedded() {
     // ReplicatedLogManager.cpp:935–978 / SecondaryDrainManager.cpp:559–610,827–835.
     let (primary, point) = fixture();
     let transaction = primary.new_transaction().unwrap();
@@ -1587,7 +1584,7 @@ async fn w02_replication_embedded_minus_one_is_overwritten_by_lower_metadata_cop
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn w03_epoch_duplicate_precedes_tail_validation_new_marker_is_local_at_same_tail() {
+async fn epoch_duplicate_precedes_tail_validation_new_marker_is_local_at_same_tail() {
     // LoggingReplicatorImpl.cpp:1370–1419 / ReplicatedLogManager.cpp:751–775.
     let (manager, _) = fixture();
     for _ in 2..=10 {
@@ -3340,7 +3337,7 @@ async fn final_deleted_registration_rejects_before_cache_or_logged_admission() {
     }
 }
 
-// A0 deliberately excludes native-supported managed named formats. Codec
+// The volatile profile excludes native-supported managed named formats. Codec
 // recognition may advance ID high water, but execution rejects before append,
 // even when covered-prefix processing would otherwise avoid provider Apply.
 #[tokio::test(flavor = "current_thread")]

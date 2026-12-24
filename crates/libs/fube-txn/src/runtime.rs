@@ -69,7 +69,7 @@ impl Default for VolatileRuntimeSettings {
     }
 }
 
-/// Constructible supported A1 service owner and its public composite.
+/// Volatile transactional service owner and its public composite.
 ///
 /// Construct during the stateful replica's `open` callback with the runtime-
 /// issued native binding. Retain this owner in that service replica through

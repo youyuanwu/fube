@@ -1,4 +1,4 @@
-//! A2 onebox fixture: a single volatile partition, one replica per ExeHost.
+//! Transactional onebox fixture: a single volatile partition, one replica per ExeHost.
 mod provider;
 
 use fube_data::extensions::ReplicationEndpointOptions;
@@ -76,7 +76,9 @@ impl IStatefulServiceFactory for Factory {
         if native.identity().service_type != service_type
             || native.identity().service_name != service
         {
-            return Err(Error::InvalidInput("A2 activation identity mismatch"));
+            return Err(Error::InvalidInput(
+                "transaction activation identity mismatch",
+            ));
         }
         Ok(Box::new(Replica {
             native,
@@ -181,7 +183,7 @@ impl IStatefulServiceReplica for Replica {
                 server
                     .task
                     .await
-                    .map_err(|_| Error::InvalidInput("A2 listener failed"))??;
+                    .map_err(|_| Error::InvalidInput("transaction listener failed"))??;
                 server.route.dispose_pending()?;
             }
             Ok(())
@@ -193,7 +195,7 @@ impl IStatefulServiceReplica for Replica {
             server.route.stopped.cancel();
             server.task.abort();
             if let Err(error) = server.route.dispose_pending() {
-                eprintln!("A2 abort cleanup: {error}");
+                eprintln!("transaction abort cleanup: {error}");
             }
         }
     }
@@ -272,18 +274,18 @@ impl Route {
             }
             let (action, value) = path
                 .split_once('/')
-                .ok_or(Error::InvalidInput("A2 action"))?;
+                .ok_or(Error::InvalidInput("transaction action"))?;
             let marker = value
                 .parse::<u8>()
-                .map_err(|_| Error::InvalidInput("A2 marker"))?;
+                .map_err(|_| Error::InvalidInput("transaction marker"))?;
             let (count, width) = match action {
                 "write" => (1, 1),
                 "large" => (1, provider::LARGE),
                 "begin" => (2, 1),
-                _ => return Err(Error::InvalidInput("unknown A2 action")),
+                _ => return Err(Error::InvalidInput("unknown transaction action")),
             };
             if marker == 0 || marker.checked_add(count - 1).is_none() {
-                return Err(Error::InvalidInput("A2 marker range"));
+                return Err(Error::InvalidInput("transaction marker range"));
             }
             let provider = self.providers.current().ok_or(Error::Closed)?;
             let id = provider.id;
@@ -349,7 +351,7 @@ impl Route {
                 biased;
                 _ = self.stopped.cancelled() => break,
                 result = requests.join_next(), if !requests.is_empty() => {
-                    result.unwrap().map_err(|_| Error::InvalidInput("A2 request task failed"))?;
+                    result.unwrap().map_err(|_| Error::InvalidInput("transaction request task failed"))?;
                 }
                 incoming = listener.accept(), if requests.len() < 8 => {
                     let (socket, _) = incoming?;
@@ -357,8 +359,8 @@ impl Route {
                     requests.spawn(async move {
                         match tokio::time::timeout(Duration::from_secs(35), route.request(socket)).await {
                             Ok(Ok(())) => {}
-                            Ok(Err(error)) => eprintln!("A2 RPC: {error}"),
-                            Err(_) => eprintln!("A2 RPC timeout; outcome uncertain"),
+                            Ok(Err(error)) => eprintln!("transaction RPC: {error}"),
+                            Err(_) => eprintln!("transaction RPC timeout; outcome uncertain"),
                         }
                     });
                 }
@@ -374,18 +376,18 @@ impl Route {
         while !buf[..size].windows(4).any(|w| w == b"\r\n\r\n") {
             let n = socket.read(&mut buf[size..]).await?;
             if n == 0 {
-                return Err(Error::InvalidInput("incomplete A2 HTTP header"));
+                return Err(Error::InvalidInput("incomplete transaction HTTP header"));
             }
             size += n;
         }
         let request = std::str::from_utf8(&buf[..size])
-            .map_err(|_| Error::InvalidInput("A2 HTTP encoding"))?;
+            .map_err(|_| Error::InvalidInput("transaction HTTP encoding"))?;
         let (method, path) = request
             .lines()
             .next()
             .and_then(|line| line.strip_suffix(" HTTP/1.1"))
             .and_then(|line| line.split_once(' '))
-            .ok_or(Error::InvalidInput("A2 HTTP request"))?;
+            .ok_or(Error::InvalidInput("transaction HTTP request"))?;
         let prefix = self
             .base
             .strip_prefix("http://")

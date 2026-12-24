@@ -3,7 +3,7 @@
 
 //! SF CheckpointManager.cpp:140-191,368-520,727-799,882-955,1071-1098,1642-1706.
 //! Own checkpoint and head-truncation lifetimes across role changes. The
-//! coordinator runs provider phases; LogTruncationManager owns size policy.
+//! coordinator runs provider callbacks; LogTruncationManager owns size policy.
 use super::{
     checkpoint::{
         CheckpointActivity, CheckpointCoordinator, CheckpointIo, FlushReason, PhysicalRecord,
@@ -36,7 +36,7 @@ impl Drop for Work {
     }
 }
 pub(crate) struct Truncation {
-    phase: Mutex<TruncationPhase>,
+    state: Mutex<TruncationState>,
     pub(crate) lsn: i64,
     pub(crate) position: u64,
     pub(crate) ready: Completion<()>,
@@ -44,7 +44,7 @@ pub(crate) struct Truncation {
     pub(crate) done: Completion<()>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum TruncationPhase {
+enum TruncationState {
     Invalid,
     Ready,
     Applied,
@@ -54,9 +54,9 @@ enum TruncationPhase {
 }
 impl Truncation {
     fn abort_if_ready(&self) {
-        let mut phase = self.phase.lock().unwrap();
-        if matches!(*phase, TruncationPhase::Invalid | TruncationPhase::Ready) {
-            *phase = TruncationPhase::Aborted;
+        let mut state = self.state.lock().unwrap();
+        if matches!(*state, TruncationState::Invalid | TruncationState::Ready) {
+            *state = TruncationState::Aborted;
         }
     }
 }
@@ -260,7 +260,7 @@ impl CheckpointManager {
             (pending.checkpoint.clone(), pending.truncate.clone())
         };
         if let Some((coordinator, cp)) = cp {
-            let _ = cp.phase1.wait().await;
+            let _ = cp.perform_done.wait().await;
             if cp.first_copy {
                 coordinator.abort_first_copy(cp.clone()).await;
                 self.retire_checkpoint(&cp, true);
@@ -504,7 +504,7 @@ impl CheckpointManager {
             (position, log.select_runtime_head(position)?)
         };
         let trunc = Arc::new(Truncation {
-            phase: Mutex::new(TruncationPhase::Invalid),
+            state: Mutex::new(TruncationState::Invalid),
             lsn,
             position,
             ready: Completion::new(),
@@ -548,11 +548,11 @@ impl CheckpointManager {
                     return Err(error);
                 }
                 {
-                    let mut phase = trunc.phase.lock().unwrap();
-                    if *phase == TruncationPhase::Aborted {
+                    let mut state = trunc.state.lock().unwrap();
+                    if *state == TruncationState::Aborted {
                         return Err(Status::ObjectClosed.error());
                     }
-                    *phase = TruncationPhase::Ready;
+                    *state = TruncationState::Ready;
                 }
                 trunc.ready.complete(Ok(()));
                 tokio::select! {
@@ -560,11 +560,11 @@ impl CheckpointManager {
                     _ = cancel.cancelled() => return Err(Status::ObjectClosed.error()),
                 }
                 {
-                    let mut phase = trunc.phase.lock().unwrap();
-                    if *phase == TruncationPhase::Aborted || manager.faults.is_closing() {
+                    let mut state = trunc.state.lock().unwrap();
+                    if *state == TruncationState::Aborted || manager.faults.is_closing() {
                         return Err(Status::ObjectClosed.error());
                     }
-                    *phase = TruncationPhase::Applied;
+                    *state = TruncationState::Applied;
                     trunc.applied.complete(Ok(()));
                 }
                 loop {
@@ -584,11 +584,11 @@ impl CheckpointManager {
                 trunc.applied.complete(Err(error.clone()));
             }
             {
-                let mut phase = trunc.phase.lock().unwrap();
+                let mut state = trunc.state.lock().unwrap();
                 if result.is_ok() {
-                    *phase = TruncationPhase::Completed;
-                } else if *phase != TruncationPhase::Aborted {
-                    *phase = TruncationPhase::Faulted;
+                    *state = TruncationState::Completed;
+                } else if *state != TruncationState::Aborted {
+                    *state = TruncationState::Faulted;
                 }
             }
             owner.pending.lock().unwrap().truncate = None;

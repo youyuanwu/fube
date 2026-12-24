@@ -48,7 +48,7 @@ pub(crate) trait CheckpointIo: Send + Sync + 'static {
     fn tail(&self) -> SequenceNumber;
     fn append(&self, record: PhysicalRecord) -> Result<()>;
     /// Observe actual owned record/writer failure separately from native void
-    /// FlushAsync completion. Opaque A0 fixtures default to no supplied error.
+    /// FlushAsync completion. Test fixtures can omit the writer status.
     fn status(&self) -> Result<()> {
         Ok(())
     }
@@ -57,7 +57,7 @@ pub(crate) trait CheckpointIo: Send + Sync + 'static {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CheckpointPhase {
+pub(crate) enum CheckpointState {
     Invalid,
     Ready,
     Applied,
@@ -69,27 +69,27 @@ pub(crate) enum CheckpointPhase {
 pub(crate) struct CheckpointActivity {
     pub(crate) lsn: SequenceNumber,
     pub(crate) first_copy: bool,
-    pub(crate) phase1: Completion<()>,
+    pub(crate) perform_done: Completion<()>,
     pub(crate) finished: Completion<()>,
-    phase: Mutex<CheckpointPhase>,
+    state: Mutex<CheckpointState>,
     drain_claimed: AtomicBool,
 }
 
 impl CheckpointActivity {
     pub(crate) fn abort_if_ready(&self) -> bool {
-        let mut phase = self.phase.lock().unwrap();
-        if matches!(*phase, CheckpointPhase::Invalid | CheckpointPhase::Ready) {
-            *phase = CheckpointPhase::Aborted;
+        let mut state = self.state.lock().unwrap();
+        if matches!(*state, CheckpointState::Invalid | CheckpointState::Ready) {
+            *state = CheckpointState::Aborted;
             true
         } else {
             false
         }
     }
-    pub(crate) fn phase(&self) -> CheckpointPhase {
-        *self.phase.lock().expect("checkpoint phase poisoned")
+    pub(crate) fn state(&self) -> CheckpointState {
+        *self.state.lock().expect("checkpoint state poisoned")
     }
-    fn set_phase(&self, phase: CheckpointPhase) {
-        *self.phase.lock().expect("checkpoint phase poisoned") = phase;
+    fn set_state(&self, state: CheckpointState) {
+        *self.state.lock().expect("checkpoint state poisoned") = state;
     }
 }
 
@@ -147,9 +147,9 @@ impl CheckpointCoordinator {
         let activity = Arc::new(CheckpointActivity {
             lsn,
             first_copy,
-            phase1: Completion::new(),
+            perform_done: Completion::new(),
             finished: Completion::new(),
-            phase: Mutex::new(CheckpointPhase::Invalid),
+            state: Mutex::new(CheckpointState::Invalid),
             drain_claimed: AtomicBool::new(false),
         });
         {
@@ -163,7 +163,7 @@ impl CheckpointCoordinator {
         let work = activity.clone();
         drop(own(Box::pin(async move {
             let result = coordinator.prepare_perform(&work).await;
-            work.phase1.complete(result.clone());
+            work.perform_done.complete(result.clone());
             if !work.first_copy {
                 let result = match result {
                     Ok(()) => coordinator.complete(&work, false).await,
@@ -194,33 +194,33 @@ impl CheckpointCoordinator {
         self.io.prepared();
         if let Err(error) = prepare {
             self.io.applied(Err(error.clone()));
-            activity.set_phase(CheckpointPhase::Faulted);
+            activity.set_state(CheckpointState::Faulted);
             self.faults.report_checkpoint_fault(error.clone());
             return Err(error);
         }
         {
-            let mut phase = activity.phase.lock().unwrap();
-            if *phase == CheckpointPhase::Invalid {
-                *phase = CheckpointPhase::Ready;
+            let mut state = activity.state.lock().unwrap();
+            if *state == CheckpointState::Invalid {
+                *state = CheckpointState::Ready;
             }
         }
-        if activity.phase() == CheckpointPhase::Aborted {
+        if activity.state() == CheckpointState::Aborted {
             self.io.applied(Ok(()));
             return Err(Status::ObjectClosed.error());
         }
         self.io.stability_permission(activity.lsn).await;
         {
-            let mut phase = activity.phase.lock().unwrap();
-            if *phase == CheckpointPhase::Aborted {
+            let mut state = activity.state.lock().unwrap();
+            if *state == CheckpointState::Aborted {
                 self.io.applied(Ok(()));
                 return Err(Status::ObjectClosed.error());
             }
             if let Err(error) = self.io.status() {
                 self.io.applied(Err(error.clone()));
-                *phase = CheckpointPhase::Faulted;
+                *state = CheckpointState::Faulted;
                 return Err(error);
             }
-            *phase = CheckpointPhase::Applied;
+            *state = CheckpointState::Applied;
             self.io.applied(Ok(()));
         }
         let result = {
@@ -231,11 +231,11 @@ impl CheckpointCoordinator {
         };
         match result {
             Ok(()) => {
-                activity.set_phase(CheckpointPhase::Completed);
+                activity.set_state(CheckpointState::Completed);
                 Ok(())
             }
             Err(error) => {
-                activity.set_phase(CheckpointPhase::Faulted);
+                activity.set_state(CheckpointState::Faulted);
                 self.faults.report_checkpoint_fault(error.clone());
                 Err(error)
             }
@@ -304,7 +304,7 @@ impl CheckpointCoordinator {
         let coordinator = self.clone();
         own(Box::pin(async move {
             coordinator.io.flush(FlushReason::CopyDrain).await;
-            let result = match activity.phase1.wait().await.as_ref().clone() {
+            let result = match activity.perform_done.wait().await.as_ref().clone() {
                 Ok(()) => coordinator.complete(&activity, true).await,
                 Err(error) => {
                     coordinator.faults.report_checkpoint_fault(error.clone());
@@ -327,7 +327,7 @@ impl CheckpointCoordinator {
         let coordinator = self.clone();
         own(Box::pin(async move {
             // Drain must wait even when Perform is currently suspended or failed.
-            let _ = activity.phase1.wait().await;
+            let _ = activity.perform_done.wait().await;
             let error = Status::InvalidOperation.error();
             coordinator.faults.report_checkpoint_fault(error.clone());
             coordinator.finish(&activity, Err(error.clone()));
@@ -343,7 +343,7 @@ impl CheckpointCoordinator {
                 && !activity.drain_claimed.swap(true, Ordering::AcqRel)
         };
         if claimed {
-            let _ = activity.phase1.wait().await;
+            let _ = activity.perform_done.wait().await;
             self.finish(&activity, Err(Status::ObjectClosed.error()));
         } else {
             let _ = activity.finished.wait().await;

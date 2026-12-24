@@ -25,7 +25,7 @@ use tokio::sync::watch;
 /// Cloneable one-shot owned result with race-free independent observations.
 ///
 /// A completion owner need not retain or poll any observation future. Results
-/// remain shared as an Arc, so phase3 can distinguish Apply/quorum/processing
+/// remain shared as an Arc, so callers can distinguish Apply/quorum/processing
 /// results while accepted workers survive observer drop.
 pub(crate) struct Completion<T> {
     /// Shared sender retains the result even with no subscribed observers.
@@ -143,8 +143,8 @@ pub(crate) struct VersionManager {
 impl VersionManager {
     /// Construct with the source last-applied-barrier observation callback.
     ///
-    /// Native weak version-provider expiry asserts. An unavailable A0 observation
-    /// can return a seam error; that is not an inferred native expiry status.
+    /// Native weak version-provider expiry asserts. A failed Rust observation
+    /// does not imply a corresponding native expiry status.
     pub(crate) fn new(
         version_provider: Arc<dyn Fn() -> Result<SequenceNumber> + Send + Sync>,
     ) -> Self {
@@ -262,7 +262,7 @@ impl ITransactionVersionManager for VersionManager {
             Err(_) => {
                 return Box::pin(async {
                     Err(Error::InvalidInput(
-                        "A0 registration requires an owned Tokio executor",
+                        "version registration requires a Tokio executor",
                     ))
                 });
             }
@@ -497,7 +497,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v02_duplicates_notification_dedup_and_last_release() {
+    async fn duplicates_notification_dedup_and_last_release() {
         let (manager, sample) = manager(10);
         assert_eq!(manager.register().await.unwrap(), 10);
         assert_eq!(manager.register().await.unwrap(), 10);

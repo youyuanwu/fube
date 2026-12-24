@@ -10,7 +10,7 @@ use std::{
 };
 
 pub const NAME: &str = "fabric:/markers";
-pub const TYPE: &str = "A2Markers";
+pub const TYPE: &str = "TxnMarkers";
 pub const LARGE: usize = 200 * 1024;
 type Markers = BTreeMap<u8, (i64, i64)>;
 
@@ -26,11 +26,11 @@ impl Factory {
 impl IStateProvider2Factory for Factory {
     fn create(&self, args: &FactoryArguments) -> Result<Arc<dyn IStateProvider2>> {
         if args.name != NAME || args.type_name != TYPE || args.initialization_parameters.is_some() {
-            return Err(Error::InvalidInput("unexpected A2 provider"));
+            return Err(Error::InvalidInput("unexpected marker provider"));
         }
         let mut current = self.0.lock().unwrap();
         if current.upgrade().is_some() {
-            return Err(Error::InvalidInput("duplicate A2 factory creation"));
+            return Err(Error::InvalidInput("duplicate marker factory creation"));
         }
         let probe = Arc::new(Probe {
             id: args.state_provider_id,
@@ -74,7 +74,7 @@ impl Probe {
                 gate.cancel();
                 state.hold = None;
             }
-            _ => return Err(Error::InvalidInput("unexpected A2 copy gate state")),
+            _ => return Err(Error::InvalidInput("unexpected marker copy gate state")),
         }
         Ok(())
     }
@@ -131,7 +131,7 @@ impl IStateProvider2 for Probe {
         children: Option<&[Arc<dyn IStateProvider2>]>,
     ) -> Result<()> {
         if owner.upgrade().is_none() || children.is_some() {
-            return Err(Error::InvalidInput("invalid A2 initialization"));
+            return Err(Error::InvalidInput("invalid marker initialization"));
         }
         Ok(())
     }
@@ -163,10 +163,10 @@ impl IStateProvider2 for Probe {
         })
     }
     fn backup_checkpoint(&self, _: PathBuf, _: Cancellation) -> ApiFuture<'_, ()> {
-        Box::pin(async { Err(Error::InvalidInput("no A2 backup")) })
+        Box::pin(async { Err(Error::InvalidInput("no marker backup")) })
     }
     fn restore_checkpoint(&self, _: PathBuf, _: Cancellation) -> ApiFuture<'_, ()> {
-        Box::pin(async { Err(Error::InvalidInput("no A2 restore")) })
+        Box::pin(async { Err(Error::InvalidInput("no marker restore")) })
     }
     fn remove_state(&self, _: Cancellation) -> ApiFuture<'_, ()> {
         Box::pin(async move {
@@ -184,7 +184,7 @@ impl IStateProvider2 for Probe {
     fn get_current_state(&self) -> Result<Option<Arc<dyn IOperationDataStream>>> {
         let mut state = self.state.lock().unwrap();
         let bytes = serde_json::to_vec(&state.completed)
-            .map_err(|_| Error::InvalidInput("A2 snapshot encoding"))?;
+            .map_err(|_| Error::InvalidInput("marker snapshot encoding"))?;
         state.streams += 1;
         Ok(Some(Arc::new(Stream {
             data: Mutex::new(Some(OperationData::new(vec![bytes])?)),
@@ -200,15 +200,15 @@ impl IStateProvider2 for Probe {
     fn set_current_state(&self, _: i64, data: OperationData, _: Cancellation) -> ApiFuture<'_, ()> {
         Box::pin(async move {
             let [blob] = data.segments() else {
-                return Err(Error::InvalidInput("A2 snapshot framing"));
+                return Err(Error::InvalidInput("marker snapshot framing"));
             };
             let markers: Markers = serde_json::from_slice(blob)
-                .map_err(|_| Error::InvalidInput("A2 snapshot decoding"))?;
+                .map_err(|_| Error::InvalidInput("marker snapshot decoding"))?;
             if markers
                 .iter()
                 .any(|(&marker, &(lsn, commit))| marker == 0 || lsn <= 0 || commit < lsn)
             {
-                return Err(Error::InvalidInput("invalid A2 snapshot"));
+                return Err(Error::InvalidInput("invalid marker snapshot"));
             }
             let mut state = self.state.lock().unwrap();
             *state
@@ -238,9 +238,9 @@ impl IStateProvider2 for Probe {
         redo: Option<OperationData>,
     ) -> ApiFuture<'_, Option<Arc<dyn OperationContext>>> {
         Box::pin(async move {
-            let redo = redo.ok_or(Error::InvalidInput("missing A2 redo"))?;
+            let redo = redo.ok_or(Error::InvalidInput("missing marker redo"))?;
             let [data] = redo.segments() else {
-                return Err(Error::InvalidInput("A2 redo framing"));
+                return Err(Error::InvalidInput("marker redo framing"));
             };
             let commit = tx.get_commit_sequence_number();
             if !matches!(data.len(), 1 | LARGE)
@@ -249,11 +249,11 @@ impl IStateProvider2 for Probe {
                 || lsn <= 0
                 || commit < lsn
             {
-                return Err(Error::InvalidInput("invalid A2 redo"));
+                return Err(Error::InvalidInput("invalid marker redo"));
             }
             let mut state = self.state.lock().unwrap();
             if state.applied.contains_key(&data[0]) {
-                return Err(Error::InvalidInput("duplicate A2 marker"));
+                return Err(Error::InvalidInput("duplicate marker"));
             }
             state.applied.insert(data[0], (lsn, commit));
             Ok(Some(Arc::new(Applied(data[0])) as Arc<dyn OperationContext>))
@@ -262,10 +262,10 @@ impl IStateProvider2 for Probe {
     fn unlock(&self, context: &dyn OperationContext) -> Result<()> {
         let applied = (context as &dyn std::any::Any)
             .downcast_ref::<Applied>()
-            .ok_or(Error::InvalidInput("invalid A2 context"))?;
+            .ok_or(Error::InvalidInput("invalid marker context"))?;
         let mut state = self.state.lock().unwrap();
         if !state.applied.contains_key(&applied.0) {
-            return Err(Error::InvalidInput("unlock without A2 Apply"));
+            return Err(Error::InvalidInput("unlock without marker Apply"));
         }
         state.unlocks += 1;
         Ok(())

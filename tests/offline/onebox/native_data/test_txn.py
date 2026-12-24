@@ -1,4 +1,4 @@
-"""Reject incomplete or contradictory A2 observations before recording success."""
+"""Reject incomplete or contradictory transaction observations before recording success."""
 
 import copy
 import unittest

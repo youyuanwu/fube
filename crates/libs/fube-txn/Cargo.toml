@@ -3,7 +3,7 @@ name = "fube-txn"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Service Fabric V2 contracts and private source-derived A0 transaction kernels"
+description = "Volatile Service Fabric V2 transactional replication over the classic replicator"
 
 [dependencies]
 fube-data.workspace = true

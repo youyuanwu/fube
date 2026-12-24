@@ -66,7 +66,7 @@ Diagnostics grant no authority.
 ### Production boundary
 
 The dependency direction is `fube-runtime → fube-data → fube-core / furpc`.
-Production replication needs no native SF libraries. [Transactional replication](FubeDataV2Design.md)
+Production replication needs no native SF libraries. [Transactional replication](FubeTxn.md)
 uses the public V1 contracts, not engine internals.
 
 ## Replication behavior

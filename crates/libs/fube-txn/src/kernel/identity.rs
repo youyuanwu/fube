@@ -6,8 +6,8 @@
 //! SF 51a7703 `common/TransactionBase.cpp:11–13,78–128` uses a process-static
 //! lock and a system-time sample, not an LSN or an incarnation counter.
 //! `ktl/src/src/knt.cpp:527–550` specifies 100-ns UTC ticks since 1601.
-//! Zero, negative clock samples and arithmetic overflow are checked A0 input
-//! exclusions; native does not provide recoverable exhaustion branches.
+//! Rust rejects nonpositive clock samples and arithmetic overflow. The native
+//! implementation does not provide recoverable exhaustion branches.
 
 use crate::{Error, Result, TransactionId};
 use std::{
@@ -88,7 +88,7 @@ pub(crate) fn replay(id: TransactionId) -> Result<IdentityKind> {
 pub(crate) fn native_system_time() -> Result<i64> {
     let elapsed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_err(|_| Error::InvalidInput("A0 clock predates Unix epoch"))?;
+        .map_err(|_| Error::InvalidInput("system clock predates Unix epoch"))?;
     let seconds = elapsed
         .as_secs()
         .checked_add(NATIVE_EPOCH_SECONDS)
@@ -130,7 +130,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn w04_native_clock_high_water_and_replay() {
+    fn native_clock_high_water_and_replay() {
         let generator = IdGenerator::new(100).unwrap();
         assert_eq!(generator.next(99).unwrap(), 101);
         assert_eq!(generator.next(100).unwrap(), 102);

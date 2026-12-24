@@ -1,13 +1,16 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-//! Private source-derived A0 kernels, not an A1 runtime construction surface.
+//! Private implementation of the volatile transactional replicator.
 //!
 //! Native authority: Service Fabric 51a7703a1f83749a9234d3ceb4296d8622e42cca.
 //! Controlled lower/callback seams exercise algorithms without claiming native
 //! execution, mixed-replica interoperability or persisted recovery.
 
-#![allow(dead_code, reason = "A0 kernels are private, awaiting A1 integration")]
+#![allow(
+    dead_code,
+    reason = "private kernel also supports deterministic log and provider fixtures"
+)]
 
 pub(crate) mod checkpoint;
 mod checkpoint_manager;
@@ -45,11 +48,11 @@ pub(crate) mod version;
 #[cfg(test)]
 mod callback_tests;
 #[cfg(test)]
-mod phase1d_tests;
+mod checkpoint_copy_tests;
 #[cfg(test)]
-mod phase2_tests;
+mod log_and_limits_tests;
 #[cfg(test)]
-mod phase3_tests;
+mod replica_lifecycle_tests;
 #[cfg(test)]
 mod runtime_bootstrap_tests;
 #[cfg(test)]

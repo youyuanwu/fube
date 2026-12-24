@@ -9,7 +9,7 @@
 //! weak children. `TransactionManager.cpp:143–214` bounds nonenlisted chains
 //! by the copied/recovered checkpoint seam.
 //!
-//! A0 rejects invalid identities, repeated admission and impossible chains before
+//! The map rejects invalid identities, repeated admission and impossible chains before
 //! mutation; these are checked-input exclusions, not new native rollback paths.
 //! Stable cleanup deliberately retains the last stable end: native
 //! `RemoveRange(0,i)` takes a count, not an inclusive endpoint.
@@ -758,7 +758,7 @@ mod tests {
     }
 
     #[test]
-    fn s03_interleaved_admission_completion_and_retained_last_stable_end() {
+    fn interleaved_admission_completion_and_retained_last_stable_end() {
         let map = TransactionMap::new(0);
         let a = begin(1, 2, false);
         let b = begin(2, 3, false);

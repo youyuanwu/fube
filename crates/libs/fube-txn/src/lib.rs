@@ -1,18 +1,18 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-//! Service Fabric V2 contracts and supported ordinary volatile A1 execution.
-//! [`VolatileTransactionalReplicator`] constructs the real runtime and primary
-//! provider registry over one normally constructed public lower replicator.
-//! The service returns the actual common/primary transactional composite.
-//! Production and tests use public state/provider/operation/stream contracts
-//! plus normal settings/copy capability; no lower lifecycle, rebase, execution,
-//! identity, diagnostic or qualification hooks. Public host execution retains
-//! owned synchronous admission; exact native invocation dispatch stays internal
-//! to the framework, not an upper binder or authority.
-//! Existing private A0 algorithms supply incremental records, transactions,
-//! map/version bookkeeping, Apply/Unlock, checkpoint and staged Full copy.
-//! Test payload providers are not ReliableCollections implementations.
+//! Volatile Service Fabric V2 transactional replication.
+//!
+//! Construct a [`VolatileTransactionalReplicator`] in the service's Open
+//! callback. Return its [composite replicator](VolatileTransactionalReplicator::into_service_replicator)
+//! to the runtime and retain the owner for the lifetime of the replica.
+//! Use [`ITransactionalReplicator`] for transactions and provider registration.
+//!
+//! The private kernel handles incremental transactions, versions, Apply/Unlock,
+//! checkpoints and Full copy. Production and tests use the public V1 replicator
+//! contracts for admission, replication and operation streams. The runtime
+//! supplies partition access and controls lifecycle. Providers own isolation
+//! and rollback; this crate does not implement Reliable Collections.
 //!
 //! Source authority is the native `data/txnreplicator` headers and implementations at
 //! [SF commit 51a7703](https://github.com/microsoft/service-fabric/tree/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator).
@@ -34,12 +34,8 @@
 //! Cancellation and dropped futures are observations, not proof of rollback or
 //! disposal. Implementations must preserve native owned completion,
 //! Apply/replication/Unlock ordering and synchronous Abort's owned async work.
-//! Native concrete transaction classes remain public trait projections;
-//! supported concrete kernels execute behind the public A1 service facade.
-//! Runtime control remains in fube-runtime/fube-data, not here.
-//!
-//! The four aggregate state/log manager interfaces are crate-internal and are not
-//! SDK exports. Private-item Rustdoc exposes those contracts to maintainers only.
+//! The aggregate state and log manager interfaces are private contracts,
+//! not SDK exports.
 
 #![deny(missing_docs)]
 

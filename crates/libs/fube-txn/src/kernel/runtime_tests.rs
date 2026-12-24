@@ -1,4 +1,4 @@
-//! Corrective admission counterexamples over actual native-issued fube-data.
+//! Admission, replication and group commit through a runtime-created V1 replicator.
 use super::{
     processor::{ControlledLower, KernelManager, ProcessingRole},
     provider::{PointEvent, PointProvider, ProviderDirectory},
@@ -110,7 +110,7 @@ impl IStatefulServiceReplica for Replica {
         })
     }
     fn change_role(&self, _: ReplicaRole, _: Cancellation) -> ApiFuture<'_, String> {
-        Box::pin(async { Ok("model://corrective-admission".into()) })
+        Box::pin(async { Ok("model://admission".into()) })
     }
     fn close(&self, _: Cancellation) -> ApiFuture<'_, ()> {
         Box::pin(async { Ok(()) })
@@ -308,7 +308,7 @@ fn payload(key: i64) -> OperationData {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn corrective_async_retry_after_timer_uses_actual_lower_not_lost_entry() {
+async fn async_retry_after_timer_uses_actual_lower_not_lost_entry() {
     let f = Fixture::new(true).await;
     f.host
         .configure(NativeReplicaSetConfiguration {
@@ -410,7 +410,7 @@ async fn invalid_transaction_chains_do_not_consume_lower_lsns() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn corrective_sync_begin_add_then_entry_free_async_end_reconcile_once() {
+async fn sync_begin_add_then_entry_free_async_end_reconcile_once() {
     let f = Fixture::new(true).await;
     let transaction = f.manager.new_transaction().unwrap();
     transaction
@@ -450,7 +450,7 @@ async fn corrective_sync_begin_add_then_entry_free_async_end_reconcile_once() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn corrective_publication_rejects_recursive_async_lower_before_admission_lock() {
+async fn publication_rejects_recursive_async_lower_before_admission_lock() {
     use std::task::{Context, Poll, Waker};
     let f = Fixture::new(true).await;
     let result = f
@@ -479,7 +479,7 @@ async fn corrective_publication_rejects_recursive_async_lower_before_admission_l
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn corrective_rejected_capture_disposal_does_not_block_lower_owner() {
+async fn rejected_capture_disposal_does_not_block_lower_owner() {
     use super::{
         named,
         record::{Record, RecordKind},
@@ -820,7 +820,7 @@ async fn native_runtime_bounds_live_cache_and_snapshot_ownership_before_lower_as
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn fidelity_group_barrier_obeys_native_queue_full_backoff_then_actual_retirement() {
+async fn group_barrier_obeys_native_queue_full_backoff_then_actual_retirement() {
     let settings = fube_data::Settings {
         queue_operations: 1,
         operation_bytes: 4096,
@@ -901,7 +901,7 @@ async fn fidelity_group_barrier_obeys_native_queue_full_backoff_then_actual_reti
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn fidelity_end_and_barrier_share_queue_full_with_ordinary_writes_and_transaction_retries() {
+async fn end_and_barrier_share_queue_full_with_ordinary_writes_and_transaction_retries() {
     use super::record::{Record, RecordKind};
     use crate::TransactionBase;
     let f = Fixture::using_settings(
@@ -1003,7 +1003,7 @@ async fn fidelity_end_and_barrier_share_queue_full_with_ordinary_writes_and_tran
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn fidelity_native_upper_throttle_applies_only_to_begin_operation_not_end_or_barrier() {
+async fn native_upper_throttle_applies_only_to_begin_operation_not_end_or_barrier() {
     let f = Fixture::new(true).await;
     let transaction = f.manager.new_transaction().unwrap();
     transaction
@@ -1046,7 +1046,7 @@ async fn fidelity_native_upper_throttle_applies_only_to_begin_operation_not_end_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase1d_later_group_applies_while_earlier_barrier_quorum_is_pending() {
+async fn later_group_applies_while_earlier_barrier_quorum_is_pending() {
     let f = Fixture::new(true).await;
     f.runtime.enable_barriers(&f.manager).unwrap();
     let warm = f.manager.new_transaction().unwrap();
@@ -1094,7 +1094,7 @@ async fn phase1d_later_group_applies_while_earlier_barrier_quorum_is_pending() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn corrective_quorum_completes_retained_activity_while_upper_has_lsn_gap() {
+async fn quorum_completes_retained_activity_while_upper_has_lsn_gap() {
     use super::{
         named,
         record::{Record, RecordKind},
@@ -1177,7 +1177,7 @@ async fn corrective_quorum_completes_retained_activity_while_upper_has_lsn_gap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn corrective_flush_extraction_and_dispatch_enqueue_cannot_be_overtaken() {
+async fn flush_extraction_and_dispatch_enqueue_cannot_be_overtaken() {
     let provider = PointProvider::preinitialized("fabric:/point");
     let directory = ProviderDirectory::preinitialized(
         [(10, provider.clone() as Arc<dyn crate::IStateProvider2>)],
