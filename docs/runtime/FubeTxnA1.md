@@ -85,6 +85,14 @@ failure skips the corresponding upper step. Upper Open failure aborts V1;
 upper role failure fences admission without unconditionally aborting V1.
 Close and Abort retain cleanup ownership even if the observer leaves.
 
+The [state manager](../../crates/libs/fube-txn/src/kernel/state_manager.rs)
+initializes children before parents and opens parents before children.
+Ordinary insert replay publishes a provider only after recovery and role
+callbacks succeed. Failure after Open closes it immediately, with Abort
+as fallback. Full copy instead tracks each Open before recovery so that
+terminal cleanup owns interrupted builds. Role None demotes active providers,
+then retained deleted providers, before removing state from both sets.
+
 The [secondary drain](../../crates/libs/fube-txn/src/kernel/secondary_drain_manager.rs)
 finishes copy before reading live replication:
 

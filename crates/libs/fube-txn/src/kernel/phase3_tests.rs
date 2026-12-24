@@ -714,6 +714,111 @@ async fn controlled_replicate(source: &Fixture, record: super::record::Record) -
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn role_none_demotes_retained_providers_before_removing_either_set() {
+    let mut initial = rows();
+    initial[1].mode = ProviderMode::DelayDelete;
+    initial[1].delete_lsn = 1;
+    let source = Fixture::start(
+        uuid::Uuid::new_v4(),
+        1,
+        ReplicaRole::Primary,
+        false,
+        initial,
+    )
+    .await;
+    source.configure(vec![]).await;
+    source.providers.events.lock().unwrap().clear();
+    let changed = source
+        .runtime
+        .replicator()
+        .change_role(epoch(), ReplicaRole::None, Cancellation::default())
+        .await;
+    let events = source.providers.events.lock().unwrap().clone();
+    drop(source.host);
+    source
+        .runtime
+        .cleanup_done
+        .wait()
+        .await
+        .as_ref()
+        .clone()
+        .unwrap();
+    changed.unwrap();
+    assert_eq!(
+        events,
+        [
+            (10, "role:None".into()),
+            (11, "role:None".into()),
+            (10, "remove".into()),
+            (11, "remove".into()),
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn secondary_delete_replay_keeps_the_copied_commit_lsn_and_rejects_conflicts() {
+    use super::{
+        provider::RegistryCallbacks,
+        registry_codec::{ApplyType, RegistryOperation},
+        transaction::KernelTransaction,
+    };
+    let mut initial = rows();
+    initial[1].mode = ProviderMode::DelayDelete;
+    initial[1].delete_lsn = 9;
+    let delete = RegistryOperation {
+        id: 11,
+        name: initial[1].name.clone(),
+        kind: ApplyType::Delete,
+    }
+    .encode()
+    .unwrap();
+    let target = Fixture::start(
+        uuid::Uuid::new_v4(),
+        2,
+        ReplicaRole::IdleSecondary,
+        false,
+        initial,
+    )
+    .await;
+    let registry = &target.runtime.registry;
+    let transaction = KernelTransaction::replay(1000).unwrap();
+    transaction.set_commit_sequence_number(9).unwrap();
+    registry
+        .apply(
+            7,
+            transaction,
+            ApplyContext::SecondaryRedo,
+            Some(delete.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(registry.rows()[1].delete_lsn, 9);
+    let conflict = KernelTransaction::replay(1001).unwrap();
+    conflict.set_commit_sequence_number(12).unwrap();
+    assert!(registry
+        .apply(
+            10,
+            conflict,
+            ApplyContext::SecondaryRedo,
+            Some(delete),
+            None
+        )
+        .await
+        .is_err());
+    assert_eq!(registry.rows()[1].delete_lsn, 9);
+    drop(target.host);
+    target
+        .runtime
+        .cleanup_done
+        .wait()
+        .await
+        .as_ref()
+        .clone()
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn phase3_corrective_native_registry_log_insert_resets_stale_retained_state_and_deleted_insert_is_noop(
 ) {
     use super::{

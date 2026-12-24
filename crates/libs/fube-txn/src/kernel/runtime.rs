@@ -5,7 +5,6 @@
 //! Native staged volatile copy and
 //! memory/checkpoint execution back the supported public service/registry facade.
 use super::{
-    checkpoint::await_all,
     checkpoint_manager::CheckpointManager,
     copy_codec::CopyContext,
     copy_sender::LazyCopy,
@@ -17,6 +16,7 @@ use super::{
     runtime_lower::RuntimeLower,
     runtime_owner::ProviderOwner,
     secondary_drain_manager::SecondaryDrainManager,
+    state_manager::StateManager,
     status::Status,
     transaction::{own, RetryRuntime},
     version::Completion,
@@ -66,6 +66,8 @@ pub(crate) struct VolatileRuntime {
     pub(crate) copy_selection_pause: Mutex<Option<(Completion<()>, Completion<()>)>>,
     pub(super) secondary: SecondaryDrainManager,
     pub(super) checkpoints: Arc<CheckpointManager>,
+    pub(super) state_manager: StateManager,
+    #[cfg(test)]
     pub(crate) registry: Arc<Registry>,
     #[cfg(test)]
     pub(crate) role_events: Mutex<Vec<String>>,
@@ -76,9 +78,10 @@ pub(crate) struct VolatileRuntime {
     pub(crate) closing_lower: AtomicBool,
     pub(crate) logging: Mutex<Option<Arc<RuntimeLower>>>,
     native: NativeRuntimeIntegration,
-    config: RuntimeConfig,
+    memory_bytes: usize,
+    providers: Vec<(i64, Arc<dyn IStateProvider2>)>,
+    data_loss: Arc<dyn IDataLossHandler>,
     life: tokio::sync::Mutex<()>,
-    opened: Mutex<Vec<Arc<dyn IStateProvider2>>>,
     terminal_started: AtomicBool,
     pub(crate) terminal: Completion<()>,
     pub(crate) cleanup_done: Completion<()>,
@@ -99,7 +102,7 @@ impl VolatileRuntime {
         native: NativeRuntimeIntegration,
         endpoint: ReplicationEndpointOptions,
         settings: Settings,
-        mut config: RuntimeConfig,
+        config: RuntimeConfig,
     ) -> Result<Arc<Self>> {
         let policy = LogTruncationManager::new(&config.log_settings)?;
         let mut names = std::collections::BTreeSet::new();
@@ -110,7 +113,11 @@ impl VolatileRuntime {
         {
             return Err(Error::InvalidInput("duplicate supplied provider name"));
         }
-        let registry = Registry::new(config.registry.take(), &config.providers)?;
+        let (factory, metadata) = match config.registry {
+            Some(settings) => (Some(settings.factory), Some(settings.metadata)),
+            None => (None, None),
+        };
+        let registry = Registry::new(metadata, &config.providers)?;
         let directory =
             ProviderDirectory::preinitialized(config.providers.clone(), Some(registry.clone()))?;
         directory.set_local_callbacks(registry.clone());
@@ -124,6 +131,7 @@ impl VolatileRuntime {
             ready: AtomicBool::new(false),
             read_after: AtomicI64::new(i64::MAX),
         });
+        let identity = native.identity();
         let runtime = Arc::new_cyclic(|weak| Self {
             #[cfg(test)]
             control_events: Mutex::new(Vec::new()),
@@ -131,6 +139,13 @@ impl VolatileRuntime {
             copy_selection_pause: Mutex::new(None),
             secondary: SecondaryDrainManager::new(owner.clone(), config.memory_bytes),
             checkpoints: CheckpointManager::new(weak.clone(), policy),
+            state_manager: StateManager::new(
+                owner.clone(),
+                factory,
+                (identity.partition_id, identity.replica_id),
+                config.work_folder,
+            ),
+            #[cfg(test)]
             registry: registry.clone(),
             #[cfg(test)]
             role_events: Mutex::new(Vec::new()),
@@ -141,9 +156,10 @@ impl VolatileRuntime {
             closing_lower: AtomicBool::new(false),
             logging: Mutex::new(None),
             native: native.clone(),
-            config,
+            memory_bytes: config.memory_bytes,
+            providers: config.providers,
+            data_loss: config.data_loss,
             life: tokio::sync::Mutex::new(()),
-            opened: Mutex::new(Vec::new()),
             terminal_started: AtomicBool::new(false),
             terminal: Completion::new(),
             cleanup_done: Completion::new(),
@@ -205,60 +221,8 @@ impl VolatileRuntime {
         let identity = self.native.identity();
         (identity.partition_id, identity.replica_id)
     }
-    pub(crate) fn work_folder(&self) -> PathBuf {
-        self.config.work_folder.clone()
-    }
     pub(crate) fn copy_limits(&self) -> (usize, usize) {
         self.logging().copy_limits()
-    }
-    pub(crate) fn adopt_opened(
-        &self,
-        id: i64,
-        provider: Arc<dyn IStateProvider2>,
-        mode: super::provider::ProviderMode,
-    ) -> Result<()> {
-        let mut opened = self.opened.lock().unwrap();
-        if opened.len() >= 128 {
-            return Err(Status::InsufficientResources.error());
-        }
-        opened.push(provider.clone());
-        self.owner.manager.directory.entries.lock().unwrap().insert(
-            id,
-            super::provider::ProviderEntry {
-                provider,
-                mode,
-                deleting_by: None,
-            },
-        );
-        Ok(())
-    }
-    pub(crate) async fn retire_provider(&self, id: i64) -> Result<()> {
-        let entry = self
-            .owner
-            .manager
-            .directory
-            .entries
-            .lock()
-            .unwrap()
-            .get(&id)
-            .cloned()
-            .ok_or_else(|| Status::InvalidParameter.error())?;
-        if entry.provider.close(Cancellation::default()).await.is_err() {
-            entry.provider.abort();
-        }
-        self.owner
-            .manager
-            .directory
-            .entries
-            .lock()
-            .unwrap()
-            .remove(&id);
-        self.opened
-            .lock()
-            .unwrap()
-            .retain(|p| !Arc::ptr_eq(p, &entry.provider));
-        self.owner.manager.directory.retire_checkpoint_metadata(id);
-        Ok(())
     }
     pub(crate) fn state_replicator(&self) -> Arc<dyn IStateReplicator> {
         self.lower
@@ -292,97 +256,21 @@ impl VolatileRuntime {
     fn logging(&self) -> Arc<RuntimeLower> {
         self.logging.lock().unwrap().as_ref().unwrap().clone()
     }
-    fn providers(&self) -> Vec<Arc<dyn IStateProvider2>> {
-        self.owner
-            .manager
-            .directory
-            .entries
-            .lock()
-            .unwrap()
-            .values()
-            .filter(|entry| entry.mode == super::provider::ProviderMode::Active)
-            .map(|entry| entry.provider.clone())
-            .collect()
-    }
-    async fn close_providers(&self, cancellation: Cancellation) -> Result<()> {
-        let providers = std::mem::take(&mut *self.opened.lock().unwrap());
-        // ApiDispatcher::Close(AbortStateProvider): all peers start, failed Close
-        // invokes native synchronous Abort fallback and terminal result is success.
-        await_all(
-            providers
-                .into_iter()
-                .map(|provider| {
-                    let cancellation = cancellation.clone();
-                    Box::pin(async move {
-                        if provider.close(cancellation).await.is_err() {
-                            provider.abort();
-                        }
-                        Ok(())
-                    }) as ApiFuture<'static, ()>
-                })
-                .collect(),
-        )
-        .await
-    }
     pub(crate) async fn open(&self, cancellation: Cancellation) -> Result<()> {
         let _life = self.life.lock().await;
-        self.owner.manager.open_memory(self.config.memory_bytes)?;
+        self.owner.manager.open_memory(self.memory_bytes)?;
         self.owner.opened.store(true, Ordering::Release); // callback-ready, NOT app-ready
         self.owner.manager.open_cleanup_gate();
         self.owner
             .read_after
             .store(self.owner.manager.tail(), Ordering::Release);
-        let result: Result<()> = async {
-            for (id, provider) in self.registry.initialize_initial(&self.config.providers)? {
-                provider.open(cancellation.clone()).await?;
-                let mode = self
-                    .registry
-                    .rows()
-                    .into_iter()
-                    .find(|r| r.id == id)
-                    .unwrap()
-                    .mode;
-                self.adopt_opened(id, provider.clone(), mode)?;
-                if mode == super::provider::ProviderMode::Active {
-                    provider.recover_checkpoint(cancellation.clone()).await?;
-                }
-            }
-            Ok(())
-        }
-        .await;
+        let result = self.state_manager.open(&self.providers, cancellation).await;
         if result.is_err() {
             self.owner.manager.close_cleanup_gate().await;
-            self.close_providers(Cancellation::default()).await?;
+            self.state_manager.close(Cancellation::default()).await?;
             self.owner.opened.store(false, Ordering::Release);
         }
         result
-    }
-    async fn provider_role(&self, role: ReplicaRole, cancellation: Cancellation) -> Result<()> {
-        await_all(
-            self.providers()
-                .into_iter()
-                .map(|provider| {
-                    let cancellation = cancellation.clone();
-                    Box::pin(async move { provider.change_role(role, cancellation).await })
-                        as ApiFuture<'static, ()>
-                })
-                .collect(),
-        )
-        .await?;
-        if role == ReplicaRole::None {
-            await_all(
-                self.providers()
-                    .into_iter()
-                    .map(|provider| {
-                        let cancellation = cancellation.clone();
-                        Box::pin(async move { provider.remove_state(cancellation).await })
-                            as ApiFuture<'static, ()>
-                    })
-                    .collect(),
-            )
-            .await?;
-        }
-        Ok(())
     }
     pub(crate) async fn role(&self, role: ReplicaRole, cancellation: Cancellation) -> Result<()> {
         let _life = self.life.lock().await;
@@ -408,7 +296,7 @@ impl VolatileRuntime {
         if previous == ReplicaRole::IdleSecondary && role == ReplicaRole::ActiveSecondary {
             self.secondary.wait_for_copy().await?;
             let _pause = self.owner.manager.pause_dispatch().await?;
-            if let Err(error) = self.provider_role(role, cancellation).await {
+            if let Err(error) = self.state_manager.change_role(role, cancellation).await {
                 self.owner
                     .manager
                     .faults
@@ -445,10 +333,11 @@ impl VolatileRuntime {
             }
             // Native newly initialized ActiveSecondary providers pass Idle first.
             if previous == ReplicaRole::Unknown && role == ReplicaRole::ActiveSecondary {
-                self.provider_role(ReplicaRole::IdleSecondary, cancellation.clone())
+                self.state_manager
+                    .change_role(ReplicaRole::IdleSecondary, cancellation.clone())
                     .await?;
             }
-            if let Err(error) = self.provider_role(role, cancellation).await {
+            if let Err(error) = self.state_manager.change_role(role, cancellation).await {
                 if role == ReplicaRole::ActiveSecondary {
                     self.owner
                         .manager
@@ -527,7 +416,7 @@ impl VolatileRuntime {
         self.logging().drained().await;
         self.owner.manager.close_cleanup_gate().await;
         self.owner.manager.cleanup_pending_operations();
-        self.close_providers(cancellation).await?;
+        self.state_manager.close(cancellation).await?;
         self.owner.opened.store(false, Ordering::Release);
         Ok(())
     }
@@ -606,13 +495,7 @@ impl IStateProvider for Adapter {
         })
     }
     fn on_data_loss(&self, cancellation: Cancellation) -> ApiFuture<'_, bool> {
-        Box::pin(async move {
-            self.runtime()?
-                .config
-                .data_loss
-                .data_loss(cancellation)
-                .await
-        })
+        Box::pin(async move { self.runtime()?.data_loss.data_loss(cancellation).await })
     }
     fn get_copy_context(&self) -> Result<Arc<dyn fube_data::IOperationDataStream>> {
         let runtime = self.runtime()?;

@@ -1051,6 +1051,125 @@ async fn phase4_corrective_wide_discovery_bounds_factory_captures_before_transie
     fixture.close().await;
 }
 
+async fn replay_registry(
+    fixture: &Fixture,
+    kind: ApplyType,
+    lsn: i64,
+) -> Result<Option<Arc<dyn OperationContext>>> {
+    use crate::{
+        internal::IStateProviderManager,
+        kernel::{named, provider::REGISTRY_ID, transaction::KernelTransaction},
+    };
+    let transaction = KernelTransaction::replay(1000 + lsn)?;
+    transaction.set_commit_sequence_number(lsn)?;
+    let metadata = RegistryOperation {
+        id: 12,
+        name: "fabric:/replay".into(),
+        kind,
+    }
+    .encode()?;
+    let redo = if kind == ApplyType::Insert {
+        Some(
+            InsertRedo {
+                parent: 0,
+                type_name: "fixture".into(),
+                initialization: None,
+            }
+            .encode()?,
+        )
+    } else {
+        None
+    };
+    fixture
+        .runtime
+        .owner
+        .manager
+        .directory
+        .apply(
+            lsn,
+            transaction,
+            ApplyContext::SecondaryRedo,
+            Some(named::encode(REGISTRY_ID, Some(&metadata))?),
+            redo,
+        )
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn secondary_registry_apply_holds_name_until_unlock_but_duplicates_are_noops() {
+    use crate::internal::IStateProviderManager;
+    let fixture = Fixture::replica(uuid::Uuid::new_v4(), 2, ReplicaRole::IdleSecondary).await;
+    let registry = &fixture.runtime.registry;
+    for (kind, lsn) in [(ApplyType::Insert, 2), (ApplyType::Delete, 3)] {
+        let context = replay_registry(&fixture, kind, lsn)
+            .await
+            .unwrap()
+            .expect("secondary name lock");
+        let blocked = registry
+            .acquire(
+                "fabric:/replay",
+                12,
+                2000,
+                LockKind::Read,
+                Some(Duration::ZERO),
+            )
+            .await;
+        assert!(matches!(blocked, Err(error) if Status::Timeout.matches(&error)));
+        fixture
+            .runtime
+            .owner
+            .manager
+            .directory
+            .unlock(context.as_ref())
+            .unwrap();
+        let read = registry
+            .acquire(
+                "fabric:/replay",
+                12,
+                2000,
+                LockKind::Read,
+                Some(Duration::ZERO),
+            )
+            .await
+            .unwrap();
+        read.unlock().unwrap();
+        assert!(replay_registry(&fixture, kind, lsn)
+            .await
+            .unwrap()
+            .is_none());
+    }
+    fixture.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn secondary_insert_recovery_failure_closes_before_return_without_publishing_metadata() {
+    let fixture = Fixture::replica(uuid::Uuid::new_v4(), 2, ReplicaRole::IdleSecondary).await;
+    let providers = fixture.providers.clone();
+    providers.state.lock().unwrap().fail_recover = true;
+    let registry = &fixture.runtime.registry;
+    let error = replay_registry(&fixture, ApplyType::Insert, 2)
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(
+        error,
+        Error::InvalidInput("controlled registry Recover failure")
+    ));
+    let before_close = providers.state.lock().unwrap().events.clone();
+    let rows = registry.rows();
+    assert!(registry.state.lock().unwrap().locks.is_empty());
+    fixture.close().await;
+    assert_eq!(
+        before_close
+            .iter()
+            .map(|(_, event)| event.as_str())
+            .collect::<Vec<_>>(),
+        ["initialize", "open", "recover", "close"]
+    );
+    assert_eq!(providers.state.lock().unwrap().events, before_close);
+    assert!(rows.is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn phase4_registry_actual_post_open_failure_closes_once_and_abort_fallback() {
     let fixture = Fixture::start().await;

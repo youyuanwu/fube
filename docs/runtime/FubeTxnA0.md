@@ -132,6 +132,11 @@ drain. Direct provider cleanup reports do not close the processor.
 
 ## Provider checkpoints and copy
 
+Primary registry name locks belong to the transaction until Dispose.
+On secondary replay, a successful insert or delete returns a named context
+for Unlock. A copied duplicate returns no context. Match the stored create
+or delete LSN against the operation or commit LSN without rewriting it.
+
 The [checkpoint manager](../../crates/libs/fube-txn/src/kernel/checkpoint_manager.rs)
 selects checkpoints at ordered barriers. The [size policy](../../crates/libs/fube-txn/src/kernel/log_truncation_manager.rs)
 measures bytes from the last completed BeginCheckpoint. Past the interval,
