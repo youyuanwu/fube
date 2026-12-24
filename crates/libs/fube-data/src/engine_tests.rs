@@ -5,6 +5,7 @@
 
 use super::*;
 use crate as data_contract;
+use crate::wire::WireOperation;
 #[path = "engine_disposal_tests.rs"]
 mod disposal_tests;
 #[path = "engine_transport_tests.rs"]
@@ -628,7 +629,16 @@ impl IStateProvider for SnapshotProvider {
 async fn classic_copy_uses_joint_commit_not_live_previous_votes_and_waits_for_finish_ack() {
     let partition = Uuid::new_v4();
     let source = Arc::new(SnapshotProvider::default());
-    let p = engine(partition, 1, source.clone());
+    // Completed idle replicas retain replication history, not enumeration slots.
+    let p = engine_with_settings(
+        partition,
+        1,
+        source.clone(),
+        Settings {
+            copies: 1,
+            ..Settings::default()
+        },
+    );
     let slow_provider = Arc::new(Provider::default());
     let slow = engine(partition, 2, slow_provider.clone());
     let fast_provider = Arc::new(Provider::default());
@@ -816,7 +826,7 @@ async fn classic_copy_uses_joint_commit_not_live_previous_votes_and_waits_for_fi
         p.snapshot()
             .peers
             .iter()
-            .any(|peer| peer.replica == 4 && peer.applied == 110)
+            .any(|peer| peer.replica == 4 && peer.applied == 110 && peer.copy_horizon.is_none())
     })
     .await;
     abort_owned(&p).await;

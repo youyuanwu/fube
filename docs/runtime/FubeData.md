@@ -10,9 +10,13 @@ owns queue policy. [SecondaryCopyReceiver](../../crates/libs/fube-data/src/secon
 and [SecondaryReplicationReceiver](../../crates/libs/fube-data/src/secondary_replication_receiver.rs)
 track their own delivery and ACK progress. [SecondaryReplicator](../../crates/libs/fube-data/src/secondary_replicator.rs)
 coordinates both receivers and primary changes. [AckSender](../../crates/libs/fube-data/src/ack_sender.rs)
-schedules replies. [ReliableOperationSender](../../crates/libs/fube-data/src/reliable_operation_sender.rs)
-tracks delivery and retries per stream. The [engine owner](../../crates/libs/fube-data/src/engine.rs)
-runs these components and still manages primary sessions.
+schedules replies.
+
+On the primary, [ReplicationSession](../../crates/libs/fube-data/src/replication_session.rs)
+tracks one peer's progress. [CopySender](../../crates/libs/fube-data/src/copy_sender.rs)
+manages its snapshot and build completion. Both use [ReliableOperationSender](../../crates/libs/fube-data/src/reliable_operation_sender.rs)
+for delivery and retries. The [engine owner](../../crates/libs/fube-data/src/engine.rs)
+still manages membership and coordinates provider callbacks.
 
 ## Scope and authority
 
@@ -95,6 +99,8 @@ an original operation epoch.
 Copy end-of-stream lets the service flush and acknowledge its final batch.
 Build success requires both copy and replication progress. A replication ACK
 cannot count toward quorum while the replica's snapshot is unacknowledged.
+A completed idle build releases its copy slot but retains replication history
+until configuration adoption or removal.
 
 The secondary sends combined ACKs immediately, without a batch timer. An ACK
 request cannot select a primary. Replies stay on the admitted connection;
@@ -111,7 +117,7 @@ Retired streams and late ACKs cannot affect a new role.
 
 ## Migration and verification
 
-Next, extract copy sending and primary sessions.
+Next, extract replica management and the primary role.
 Keep scheduling and cleanup in the engine. Separate
 structural changes from fixes to observable behavior.
 
