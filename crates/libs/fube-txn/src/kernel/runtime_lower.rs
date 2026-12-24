@@ -6,6 +6,7 @@ use super::{
     primary_election::PrimaryElection,
     processor::{Activity, KernelManager},
     record::{Record, RecordKind},
+    transaction_manager::TransactionManager,
     version::Completion,
 };
 use crate::{ApiFuture, Cancellation, Error, OperationContext, Result, TransactionBase};
@@ -418,18 +419,7 @@ impl RuntimeLower {
         let id = begin
             .transaction_id()
             .expect("pending Begin has a transaction ID");
-        if manager.map.latest(id).is_none() {
-            return Err(Error::InvalidInput(
-                "inherited transaction no longer pending",
-            ));
-        }
-        let record = Record {
-            lsn: -1,
-            kind: RecordKind::End {
-                transaction_id: id,
-                committed: false,
-            },
-        };
+        let record = TransactionManager::end_record(id, false);
         let admission = self.start(
             manager.clone(),
             record,
@@ -489,6 +479,7 @@ impl RuntimeLower {
                 "invalid record ownership before lower admission",
             ));
         }
+        let chain = manager.map.reserve_primary(&record)?;
         let wire = record.encode()?;
         let (segments, bytes) = self.copy_limits;
         if wire.segments().len() + 1 > segments || wire.bytes() + 4 > bytes {
@@ -512,10 +503,6 @@ impl RuntimeLower {
             Entry::Blocking(send, deadline) => (Some(send), Some(deadline)),
             Entry::Async | Entry::InheritedAbort => (None, None),
         };
-        let latency_sensitive = matches!(
-            record.kind,
-            RecordKind::Begin { single: true, .. } | RecordKind::End { .. }
-        );
         let memory = manager.reserve_memory(&record)?;
         let mut capture = payload.get().lock().unwrap();
         *capture = Some(Payload {
@@ -553,6 +540,7 @@ impl RuntimeLower {
                 Ok(accepted) => accepted,
                 Err(error) => {
                     manager.faults.replication_error(&error);
+                    drop(chain);
                     // ManagedObject Drop transfers captures to supervised cleanup.
                     // The lower has never owned them. Await physical retirement
                     // before announcing rejection to either observer.
@@ -603,7 +591,8 @@ impl RuntimeLower {
                 manager.append(activity.clone())?;
                 Ok(activity)
             })?;
-            // No transaction-cache lock or provider callback in publication.
+            // A synchronous Begin can immediately submit its next operation.
+            drop(chain);
             published.publish(Ok(activity.clone()));
             // Admission is a bounded invocation. A pending multi-transaction
             // begin must not inherit a callback deadline for its entire lifetime.
@@ -632,11 +621,10 @@ impl RuntimeLower {
                 Ok((activity, mut accepted, payload)) => {
                     continuation.start_completion(activity.clone());
                     continuation.flush(Ok(()));
-                    let maintenance = continuation.on_admitted(activity.node.record());
-                    if let Err(error) = &maintenance {
-                        continuation.faults.report_checkpoint_fault(error.clone());
-                    }
-                    if latency_sensitive || maintenance.is_ok_and(|v| v) {
+                    if continuation
+                        .transactions
+                        .needs_group_commit(activity.node.record())
+                    {
                         runtime.schedule_group(continuation.clone());
                     }
                     drop(publication);

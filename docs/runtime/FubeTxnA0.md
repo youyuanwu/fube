@@ -26,6 +26,23 @@ records at admission. A later Apply or replication failure does not erase
 an accepted record. Pending Begin records constrain checkpoint replay;
 completed chains remain available until stability permits cleanup.
 
+## Primary admission
+
+The provider directory wraps the provider ID and context. The
+[transaction manager](../../crates/libs/fube-txn/src/kernel/transaction_manager.rs)
+builds Begin, Operation and End records. Synchronous Begin and Add report
+admission. Single-write commit and End report the decision LSN only after
+Apply, replication and the Unlock attempt. Writer throttling applies to
+Begin and Operation, not End or Barrier; all still use the ordinary V1 queue.
+
+The Rust SDK also exposes direct manager calls. A per-transaction guard
+rejects overlapping submissions, duplicate pending Begin and Operation or End
+without a pending Begin **before** V1 can assign an LSN. The guard is released
+on rejection or publication, not at quorum. Other transactions remain free
+to submit. Secondary replay uses the separate covered-checkpoint rules.
+The [runtime tests](../../crates/libs/fube-txn/src/kernel/runtime_tests.rs)
+check both the lower sequence and the upper log after rejected calls.
+
 ## Identity and encoding
 
 - [Identifiers](../../crates/libs/fube-txn/src/kernel/identity.rs) follow

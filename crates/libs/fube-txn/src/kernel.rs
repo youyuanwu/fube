@@ -34,6 +34,7 @@ pub(crate) mod runtime_owner;
 pub(crate) mod state;
 pub(crate) mod status;
 pub(crate) mod transaction;
+mod transaction_manager;
 pub(crate) mod version;
 
 #[cfg(test)]

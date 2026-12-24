@@ -371,6 +371,45 @@ async fn corrective_async_retry_after_timer_uses_actual_lower_not_lost_entry() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_transaction_chains_do_not_consume_lower_lsns() {
+    use crate::ITransactionManager;
+    let f = Fixture::new(true).await;
+    let tx = f.manager.new_transaction().unwrap();
+    let manager = f.manager.clone();
+    let writes = tx.clone();
+    f.native
+        .execution()
+        .try_reserve()
+        .unwrap()
+        .run_owned(move || {
+            let begin = || {
+                manager.begin_transaction(writes.as_ref(), None, None, Some(payload(1)), 10, None)
+            };
+            let add =
+                || manager.add_operation(writes.as_ref(), None, None, Some(payload(2)), 10, None);
+            assert_eq!(
+                add().unwrap_err().kind(),
+                fube_runtime::ErrorKind::InvalidArgument
+            );
+            begin()?;
+            assert_eq!(
+                begin().unwrap_err().kind(),
+                fube_runtime::ErrorKind::InvalidArgument
+            );
+            add()
+        })
+        .await
+        .unwrap();
+    assert_eq!(f.lower.get_current_progress().unwrap(), 3);
+    assert_eq!(f.manager.tail(), 3);
+    let abort = f.manager.abort_transaction(tx);
+    f.until(4).await;
+    f.barrier().await;
+    assert_eq!(abort.await.unwrap(), 4);
+    f.runtime.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn corrective_sync_begin_add_then_entry_free_async_end_reconcile_once() {
     let f = Fixture::new(true).await;
     let transaction = f.manager.new_transaction().unwrap();
@@ -1066,22 +1105,24 @@ async fn corrective_quorum_completes_retained_activity_while_upper_has_lsn_gap()
     let (release, resumed) = std::sync::mpsc::sync_channel(1);
     *f.runtime.publication_pause.lock().unwrap() = Some((2, entered, resumed));
     let a = f.manager.new_transaction().unwrap();
-    let first = f.runtime.admit_async(
-        f.manager.clone(),
-        Record {
-            lsn: -1,
-            kind: RecordKind::Begin {
-                transaction_id: a.get_transaction_id(),
-                single: true,
-                metadata: Some(named::encode(10, None).unwrap()),
-                undo: None,
-                redo: Some(payload(1)),
-            },
+    let record = Record {
+        lsn: -1,
+        kind: RecordKind::Begin {
+            transaction_id: a.get_transaction_id(),
+            single: true,
+            metadata: Some(named::encode(10, None).unwrap()),
+            undo: None,
+            redo: Some(payload(1)),
         },
-        Some(a),
-        None,
-    );
+    };
+    let first = f
+        .runtime
+        .admit_async(f.manager.clone(), record.clone(), Some(a.clone()), None);
     received.recv_timeout(Duration::from_secs(1)).unwrap();
+    let overlapping = f
+        .runtime
+        .admit_async(f.manager.clone(), record, Some(a), None)
+        .await;
     let b = f.manager.new_transaction().unwrap();
     let later = f
         .runtime
@@ -1112,6 +1153,8 @@ async fn corrective_quorum_completes_retained_activity_while_upper_has_lsn_gap()
     first.result.wait().await.as_ref().clone().unwrap();
     later.result.wait().await.as_ref().clone().unwrap();
     f.runtime.drained().await;
+    assert!(overlapping
+        .is_err_and(|error| super::status::Status::MultithreadedTransactions.matches(&error)));
     quorum.unwrap().as_ref().clone().unwrap();
     assert_eq!(tail_before_gap, 1);
     assert_eq!(queued, vec![3]);
@@ -1149,16 +1192,15 @@ async fn corrective_flush_extraction_and_dispatch_enqueue_cannot_be_overtaken() 
         Arc::new(RetryRuntime::default()),
     );
     let transaction = manager.new_transaction().unwrap();
-    manager
-        .admit_operation(
-            transaction,
-            super::named::encode(10, None).unwrap(),
-            None,
-            Some(payload(1)),
-            None,
-            Some(true),
-        )
-        .unwrap();
+    let committed = crate::ITransactionManager::begin_transaction_async(
+        manager.as_ref(),
+        transaction,
+        None,
+        None,
+        Some(payload(1)),
+        10,
+        None,
+    );
     let (entered, received) = std::sync::mpsc::sync_channel(1);
     let (release, resumed) = std::sync::mpsc::sync_channel(1);
     *manager.flush_extracted.lock().unwrap() = Some((entered, resumed));
@@ -1187,14 +1229,7 @@ async fn corrective_flush_extraction_and_dispatch_enqueue_cannot_be_overtaken() 
     b.join().unwrap();
     manager.replication(2, Ok(()));
     manager.replication(3, Ok(()));
-    manager
-        .activity(2)
-        .result
-        .wait()
-        .await
-        .as_ref()
-        .clone()
-        .unwrap();
+    assert_eq!(committed.await.unwrap(), 2);
     manager
         .activity(3)
         .result

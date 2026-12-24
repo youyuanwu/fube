@@ -48,7 +48,7 @@ make several of these decisions together.
 | TransactionalReplicator | Public facade and lower-first lifecycle | [Composite](../../crates/libs/fube-txn/src/kernel/composite.rs), [provider owner](../../crates/libs/fube-txn/src/kernel/runtime_owner.rs) |
 | LoggingReplicator | Role changes, primary establishment, admission and shutdown | [Primary election](../../crates/libs/fube-txn/src/kernel/primary_election.rs), [runtime](../../crates/libs/fube-txn/src/kernel/runtime.rs), [lower adapter](../../crates/libs/fube-txn/src/kernel/runtime_lower.rs) |
 | ReplicatedLogManager / LogManager | Ordered publication, epochs, log positions and flush | [Replicated log](../../crates/libs/fube-txn/src/kernel/replicated_log_manager.rs), [memory log](../../crates/libs/fube-txn/src/kernel/memory_log.rs) |
-| TransactionManager / TransactionMap | Begin, incremental operations, End, pending chains and completion | [Transaction](../../crates/libs/fube-txn/src/kernel/transaction.rs), [map](../../crates/libs/fube-txn/src/kernel/map.rs), [processor](../../crates/libs/fube-txn/src/kernel/processor.rs) |
+| TransactionManager / TransactionMap | Begin, incremental operations, End, pending chains and completion | [Transaction manager](../../crates/libs/fube-txn/src/kernel/transaction_manager.rs), [map](../../crates/libs/fube-txn/src/kernel/map.rs) |
 | LogRecordsDispatcher | Barrier groups and per-transaction ordering | Processor |
 | OperationProcessor / VersionManager | Apply, Unlock, faults and visibility | Processor, [versions](../../crates/libs/fube-txn/src/kernel/version.rs) |
 | SecondaryDrainManager | Copy and replication ingestion, ACKs and drain completion | Runtime, [copy codec](../../crates/libs/fube-txn/src/kernel/copy_codec.rs) |
@@ -68,9 +68,10 @@ only the contiguous prefix. A primary epoch update drains in-flight
 publications and actual gaps. It never waits for an unassigned LSN to
 materialize. A new epoch marker shares the tail LSN; it is not replicated.
 
-**Writes.** Cache the first operation. Replicate subsequent operations
-incrementally, not as a replacement state image. A committed End identifies
-the decision for a multi-operation transaction. Apply may precede quorum.
+**Writes.** The [transaction](../../crates/libs/fube-txn/src/kernel/transaction.rs)
+caches the first operation. The transaction manager submits incremental
+records and observes the commit or abort decision. Validate the primary
+chain before V1 assigns an LSN. Apply may precede quorum.
 Providers own isolation and operation contexts. A canceled observer cannot
 roll back accepted work or release another owner's context.
 
@@ -140,7 +141,7 @@ own the right state.
 | 0 | Initial source audit above; extend it as each component moves. | Distinguish reproduced defects, scheduling differences and unsupported features. |
 | 1 | Implemented primary establishment and retirement. | Verify both no-write branches, first-write progress, retries and generation retirement without relying on a specific role-return LSN. |
 | 2 | Extracted ReplicatedLogManager; V1 admission and physical storage remain separate. | Queue-full consumes no LSN. Gaps preserve append order, epoch updates wait only for admitted work, and writer failure retains the assigned record. |
-| 3 | Move transaction admission and decision completion into TransactionManager. | Read-only, single, interleaved multi-provider, abort and dropped-waiter traces agree with the transaction map. |
+| 3 | Extracted TransactionManager and guarded primary chain admission. | Invalid chains consume no LSN. Independent transactions interleave; dropping a waiter does not abandon Apply, replication or Unlock. |
 | 4 | Extract LogRecordsDispatcher. | Independent chains overlap; each chain stays ordered; failed batches and barriers release only eligible work. |
 | 5 | Isolate OperationProcessor and its fault rules. | Hold Apply and quorum independently; verify context replacement, Unlock, failure reporting and version visibility on both roles. |
 | 6 | Extract SecondaryDrainManager. | Verify one-capture progress, interrupted Full copy, copied/live overlap, flush failures, ACK disposal and repeated role cycles. |

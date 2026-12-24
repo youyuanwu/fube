@@ -540,7 +540,7 @@ impl Maintenance {
             if blocked {
                 return Err(Status::ServiceTooBusy.error());
             }
-            manager.abort_old(&self.old_transactions());
+            manager.transactions.abort_old(&self.old_transactions());
         }
         Ok(())
     }
@@ -583,7 +583,7 @@ impl Maintenance {
         let old = self.old_transactions();
         if !old.is_empty() {
             if manager.role() == ProcessingRole::Primary {
-                manager.abort_old(&old);
+                manager.transactions.abort_old(&old);
             }
             return Ok(None);
         }

@@ -257,6 +257,8 @@ impl Drop for RecordNode {
 /// All five native transaction-map structures share this one lock.
 #[derive(Default)]
 struct MapState {
+    /// Primary calls between chain validation and publication of their LSN.
+    admitting: BTreeSet<TransactionId>,
     /// Latest unfinished record for each ordinary transaction.
     latest: BTreeMap<TransactionId, Arc<RecordNode>>,
     /// Original multi-operation begin indexed by native identity.
@@ -267,6 +269,33 @@ struct MapState {
     completed: Vec<Arc<RecordNode>>,
     /// Completed multi ends sorted by end LSN, for either decision.
     unstable: Vec<Arc<RecordNode>>,
+}
+
+impl MapState {
+    fn check_begin(&self, id: TransactionId) -> Result<()> {
+        if self.latest.contains_key(&id)
+            || self.pending_by_id.contains_key(&id)
+            || self
+                .completed
+                .iter()
+                .chain(&self.unstable)
+                .any(|record| record.transaction_id() == Some(id))
+        {
+            return Err(Error::InvalidInput("duplicate native begin"));
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct PrimaryAdmission {
+    map: Arc<TransactionMap>,
+    id: TransactionId,
+}
+
+impl Drop for PrimaryAdmission {
+    fn drop(&mut self) {
+        self.map.state.lock().unwrap().admitting.remove(&self.id);
+    }
 }
 
 /// Native append-time map, with explicit covered-checkpoint input boundary.
@@ -286,6 +315,33 @@ pub(crate) struct EarliestPending {
 }
 
 impl TransactionMap {
+    /// Rust exposes the manager calls directly. Reject invalid or overlapping
+    /// calls before V1 consumes an LSN, without locking across replication.
+    pub(super) fn reserve_primary(
+        self: &Arc<Self>,
+        record: &Record,
+    ) -> Result<Option<PrimaryAdmission>> {
+        let Some(id) = record.transaction_id() else {
+            return Ok(None);
+        };
+        let mut map = self.state.lock().unwrap();
+        if map.admitting.contains(&id) {
+            return Err(Status::MultithreadedTransactions.error());
+        }
+        if matches!(record.kind, RecordKind::Begin { .. }) {
+            map.check_begin(id)?;
+        } else if !map.pending_by_id.contains_key(&id) {
+            return Err(Error::InvalidInput(
+                "operation or end requires an admitted pending begin",
+            ));
+        }
+        map.admitting.insert(id);
+        Ok(Some(PrimaryAdmission {
+            map: self.clone(),
+            id,
+        }))
+    }
+
     pub(crate) fn set_covered(&self, lsn: i64) {
         self.covered_prefix.store(lsn, Ordering::Release);
     }
@@ -335,15 +391,8 @@ impl TransactionMap {
                 single,
                 ..
             } => {
-                if map.latest.contains_key(id)
-                    || map.pending_by_id.contains_key(id)
-                    || map
-                        .completed
-                        .iter()
-                        .chain(&map.unstable)
-                        .any(|record| record.transaction_id() == Some(*id))
-                    || (!*single && map.pending_by_lsn.contains_key(&node.lsn()))
-                {
+                map.check_begin(*id)?;
+                if !*single && map.pending_by_lsn.contains_key(&node.lsn()) {
                     return Err(Error::InvalidInput("duplicate native begin"));
                 }
                 node.mark_admitted()?;

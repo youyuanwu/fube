@@ -201,7 +201,7 @@ impl VolatileRuntime {
         *runtime.maintenance.lock().unwrap() = Some(maintenance.clone());
         let weak = Arc::downgrade(&maintenance);
         let throttle = Arc::downgrade(&maintenance);
-        manager.set_maintenance_hooks(
+        manager.transactions.set_maintenance_hooks(
             Arc::new(move |record| {
                 weak.upgrade()
                     .ok_or_else(|| Status::ObjectClosed.error())?
@@ -616,7 +616,7 @@ impl VolatileRuntime {
             let records = Record::decode_batch(&batch)?;
             for record in &records {
                 KernelManager::preflight_replay(record)?;
-                self.owner.manager.preflight_replay_routing(record)?;
+                self.owner.manager.preflight_routing(record)?;
             }
             let mut failure = None;
             for record in records {
@@ -651,7 +651,7 @@ impl VolatileRuntime {
             let mut record = Record::decode(&operation.get_data()?)?;
             record.lsn = operation.get_metadata()?.sequence_number;
             KernelManager::preflight_replay(&record)?;
-            self.owner.manager.preflight_replay_routing(&record)?;
+            self.owner.manager.preflight_routing(&record)?;
             if record.lsn <= self.owner.manager.tail()
                 && !matches!(record.kind, RecordKind::UpdateEpoch { .. })
             {
@@ -808,7 +808,7 @@ impl VolatileRuntime {
                 let records = Record::decode_batch(&payload)?;
                 for record in &records {
                     KernelManager::preflight_replay(record)?;
-                    self.owner.manager.preflight_replay_routing(record)?;
+                    self.owner.manager.preflight_routing(record)?;
                 }
                 let mut failure = None;
                 for record in records {

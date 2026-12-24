@@ -1,8 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-//! Admitted-record processing from SF 51a7703 TransactionManager.cpp:236–527,
-//! and OperationProcessor.cpp:366–1027.
+//! Admitted-record processing from SF 51a7703 OperationProcessor.cpp:366–1027.
 //! ParallelLogRecordsDispatcher.cpp:111–320 retains successful flush prefixes
 //! until a boundary, publishes its Apply fence before the preceding parallel
 //! transaction group, then identifies the boundary after group processing.
@@ -18,6 +17,7 @@ use super::{
     runtime_lower::RuntimeLower,
     status::{self, Status},
     transaction::{own, KernelTransaction, RetryRuntime},
+    transaction_manager::TransactionManager,
     version::{Completion, VersionManager},
 };
 use crate::{
@@ -41,42 +41,6 @@ pub(crate) enum ProcessingRole {
     Recovery,
 }
 impl KernelManager {
-    pub(crate) fn set_maintenance_hooks(
-        &self,
-        admitted: AdmissionHook,
-        throttle: WriteAccessCheck,
-    ) {
-        *self.admission_hook.lock().unwrap() = Some(admitted);
-        *self.throttle_hook.lock().unwrap() = Some(throttle);
-    }
-    pub(crate) fn on_admitted(&self, record: &Record) -> Result<bool> {
-        if let Some(hook) = self.admission_hook.lock().unwrap().clone() {
-            hook(record)
-        } else {
-            Ok(false)
-        }
-    }
-    pub(crate) fn abort_old(&self, ids: &[i64]) {
-        let manager = self.shared();
-        let ids = ids.to_vec();
-        drop(own(Box::pin(async move {
-            // Native CheckpointManager::AbortOldTransactions queues a work item;
-            // do not first-poll an End under the writer lock/engine reentry scope.
-            tokio::task::yield_now().await;
-            for id in ids {
-                if let Some(owner) = manager
-                    .owners
-                    .lock()
-                    .unwrap()
-                    .get(&id)
-                    .and_then(Weak::upgrade)
-                {
-                    let _ = owner.system_abort();
-                }
-            }
-            Ok(())
-        })));
-    }
     pub(crate) async fn stable_permission(&self, lsn: i64) {
         loop {
             let changed = self.log.changed.notified();
@@ -157,7 +121,6 @@ impl ProcessingRole {
 
 type ProcessorFaultHook = Arc<dyn Fn(Error) + Send + Sync>;
 type WriteAccessCheck = Arc<dyn Fn() -> Result<()> + Send + Sync>;
-type AdmissionHook = Arc<dyn Fn(&Record) -> Result<bool> + Send + Sync>;
 
 #[derive(Default)]
 pub(crate) struct FaultState {
@@ -369,6 +332,12 @@ pub(crate) struct Activity {
 }
 
 impl Activity {
+    pub(super) async fn primary_result(&self) -> Result<()> {
+        let apply = self.apply.wait().await;
+        let replication = self.replication.wait().await;
+        status::accepted_result(apply.as_ref(), replication.as_ref())
+    }
+
     pub(crate) fn new(node: Arc<RecordNode>, primary: bool) -> Arc<Self> {
         Arc::new(Self {
             physical_position: AtomicU64::new(u64::MAX),
@@ -436,9 +405,9 @@ pub(crate) struct KernelManager {
     self_weak: Weak<Self>,
     pub(crate) lower: Arc<ControlledLower>,
     runtime: Mutex<Option<Arc<RuntimeLower>>>,
-    limits: Mutex<Option<Arc<super::limits::Limits>>>,
+    pub(super) transactions: TransactionManager,
     pub(crate) directory: Arc<ProviderDirectory>,
-    pub(crate) map: TransactionMap,
+    pub(crate) map: Arc<TransactionMap>,
     pub(crate) versions: VersionManager,
     pub(crate) faults: Arc<FaultState>,
     role: Mutex<ProcessingRole>,
@@ -448,12 +417,6 @@ pub(crate) struct KernelManager {
     dispatch: Mutex<DispatchState>,
     last_barrier: Arc<AtomicI64>,
     stable: AtomicI64,
-    /// Weak capture bridge for borrowed SDK begin/add, not a request ledger or
-    /// successful-outcome index. Record nodes retain their own shared owners.
-    owners: Mutex<BTreeMap<TransactionId, Weak<KernelTransaction>>>,
-    admission_hook: Mutex<Option<AdmissionHook>>,
-    throttle_hook: Mutex<Option<WriteAccessCheck>>,
-    retry: Arc<RetryRuntime>,
     notifications: Mutex<Vec<(TransactionId, SequenceNumber)>>,
     commit_callback: Mutex<Option<CommitCallback>>,
     access: Mutex<AccessState>,
@@ -461,7 +424,6 @@ pub(crate) struct KernelManager {
     dispatch_gate: Arc<tokio::sync::RwLock<()>>,
     write_access: Mutex<Option<WriteAccessCheck>>,
     unregister_error: Mutex<Option<Error>>,
-    throttle: Mutex<VecDeque<Result<()>>>,
 }
 
 impl KernelManager {
@@ -494,9 +456,9 @@ impl KernelManager {
             self_weak: self_weak.clone(),
             lower,
             runtime: Mutex::new(None),
-            limits: Mutex::new(None),
+            transactions: TransactionManager::new(self_weak.clone(), retry),
             directory: directory.clone(),
-            map: TransactionMap::new(covered_prefix),
+            map: Arc::new(TransactionMap::new(covered_prefix)),
             versions: VersionManager::new(Arc::new(move || {
                 Ok(version_sample.load(Ordering::Acquire))
             })),
@@ -514,10 +476,6 @@ impl KernelManager {
             dispatch: Mutex::new(DispatchState::default()),
             last_barrier,
             stable: AtomicI64::new(0),
-            owners: Mutex::new(BTreeMap::new()),
-            admission_hook: Mutex::new(None),
-            throttle_hook: Mutex::new(None),
-            retry,
             notifications: Mutex::new(Vec::new()),
             access: Mutex::new(AccessState {
                 application: true,
@@ -532,7 +490,6 @@ impl KernelManager {
             write_access: Mutex::new(None),
             commit_callback: Mutex::new(None),
             unregister_error: Mutex::new(None),
-            throttle: Mutex::new(VecDeque::new()),
         });
         directory.bind(Arc::downgrade(&manager), role);
         manager
@@ -544,10 +501,8 @@ impl KernelManager {
             .expect("manager activity has shared owner")
     }
     pub(crate) fn bind_runtime(&self, lower: Arc<RuntimeLower>) {
-        if self.limits.lock().unwrap().is_none() {
-            *self.limits.lock().unwrap() = Some(super::limits::Limits::new());
-            self.versions.set_limits(64, 512);
-        }
+        self.transactions.enable_limits();
+        self.versions.set_limits(64, 512);
         *self.runtime.lock().expect("runtime binding poisoned") = Some(lower);
     }
     fn runtime(&self) -> Option<Arc<RuntimeLower>> {
@@ -602,7 +557,7 @@ impl KernelManager {
             0,
         );
         manager.set_role(ReplicaRole::Unknown);
-        *manager.limits.lock().unwrap() = Some(super::limits::Limits::new());
+        manager.transactions.enable_limits();
         manager.versions.set_limits(64, 512);
         manager
     }
@@ -722,51 +677,12 @@ impl KernelManager {
             .lock()
             .expect("unregister seam poisoned") = Some(error);
     }
-    /// TransactionManager::InitiateLogicalRecordProcessingOnPrimary checks
-    /// CheckpointManager::ErrorIfThrottled before ReplicatedLogManager admission.
+    #[cfg(test)]
     pub(crate) fn script_throttle(&self, outcomes: impl IntoIterator<Item = Result<()>>) {
-        let outcomes: Vec<_> = outcomes.into_iter().collect();
-        assert!(outcomes.iter().all(|outcome| outcome
-            .as_ref()
-            .err()
-            .is_none_or(|error| Status::ServiceTooBusy.matches(error))));
-        self.throttle
-            .lock()
-            .expect("throttle seam poisoned")
-            .extend(outcomes);
+        self.transactions.script_throttle(outcomes);
     }
     pub(crate) fn new_transaction(&self) -> Result<Arc<KernelTransaction>> {
-        self.gate()?;
-        let manager: Arc<dyn ITransactionManager> = self.shared();
-        let transaction = KernelTransaction::create(
-            Arc::downgrade(&manager),
-            self.role() == ProcessingRole::Primary,
-            self.retry.clone(),
-        )?;
-        if let Some(limits) = self.limits.lock().unwrap().clone() {
-            transaction.bind_limits(limits)?;
-        }
-        let mut owners = self.owners.lock().expect("transaction owners poisoned");
-        owners.retain(|_, owner| owner.strong_count() > 0);
-        if owners.len() >= 1024 {
-            return Err(Status::InsufficientResources.error());
-        }
-        owners.insert(
-            transaction.get_transaction_id(),
-            Arc::downgrade(&transaction),
-        );
-        Ok(transaction)
-    }
-    fn retain_borrowed(&self, transaction: &dyn Transaction) -> Result<Arc<dyn Transaction>> {
-        self.owners
-            .lock()
-            .expect("transaction owners poisoned")
-            .get(&transaction.get_transaction_id())
-            .and_then(Weak::upgrade)
-            .map(|owner| owner as Arc<dyn Transaction>)
-            .ok_or(Error::InvalidInput(
-                "borrowed transaction has no bounded shared owner",
-            ))
+        self.transactions.create()
     }
     pub(crate) fn tail(&self) -> SequenceNumber {
         self.log.tail()
@@ -815,78 +731,18 @@ impl KernelManager {
             .expect("admitted LSN exists")
     }
 
-    fn preflight(&self, record: &Record) -> Result<()> {
-        self.gate()?;
-        if let RecordKind::Begin {
-            metadata: Some(metadata),
-            redo,
-            ..
-        }
-        | RecordKind::Operation {
-            metadata: Some(metadata),
-            redo,
-            ..
-        } = &record.kind
-        {
-            self.directory.preflight_record(metadata, redo.as_ref())?;
-        }
-        if record.transaction_id().is_some_and(|id| id <= 0)
-            || matches!(
-                record.kind,
-                RecordKind::Operation {
-                    redo_only: true,
-                    ..
-                }
-            )
-        {
-            return Err(Status::NotImplemented.error());
-        }
-        if matches!(
-            record.kind,
-            RecordKind::Begin { .. } | RecordKind::Operation { .. }
-        ) {
-            if let Some(throttle) = self.throttle_hook.lock().unwrap().clone() {
-                throttle()?;
-            }
-            self.throttle
-                .lock()
-                .expect("throttle seam poisoned")
-                .pop_front()
-                .unwrap_or(Ok(()))?;
-        }
-        if self.faults.is_closing() {
-            return Err(Status::ObjectClosed.error());
-        }
-        if self.role() != ProcessingRole::Primary {
-            return Err(Status::NotPrimary.error());
-        }
-        if let RecordKind::End { transaction_id, .. } = record.kind {
-            if self.runtime().is_some()
-                && !self
-                    .map
-                    .latest_records()
-                    .iter()
-                    .any(|r| r.transaction_id() == Some(transaction_id))
-            {
-                return Err(Error::InvalidInput(
-                    "end requires an admitted pending begin",
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    fn admit(
+    pub(super) fn admit(
         &self,
         mut record: Record,
         transaction: Option<Arc<dyn TransactionBase>>,
         context: Option<Arc<dyn OperationContext>>,
     ) -> Result<Arc<Activity>> {
-        self.preflight(&record)?;
+        self.transactions.preflight(&record)?;
         record.lsn = -1;
         if let Some(runtime) = self.runtime() {
             return runtime.admit(self.shared(), record, transaction, context);
         }
+        let _chain = self.map.reserve_primary(&record)?;
         let wire = record.encode()?;
         let lsn = self
             .lower
@@ -904,70 +760,6 @@ impl KernelManager {
         self.log.append(activity, &self.map, &self.faults)
     }
 
-    pub(crate) fn admit_operation(
-        &self,
-        transaction: Arc<dyn Transaction>,
-        metadata: OperationData,
-        undo: Option<OperationData>,
-        redo: Option<OperationData>,
-        context: Option<Arc<dyn OperationContext>>,
-        begin: Option<bool>,
-    ) -> Result<Arc<Activity>> {
-        let id = transaction.get_transaction_id();
-        let kind = match begin {
-            Some(single) => RecordKind::Begin {
-                transaction_id: id,
-                single,
-                metadata: Some(metadata),
-                undo,
-                redo,
-            },
-            None => RecordKind::Operation {
-                transaction_id: id,
-                redo_only: false,
-                metadata: Some(metadata),
-                undo,
-                redo,
-            },
-        };
-        self.admit(Record { lsn: -1, kind }, Some(transaction), context)
-    }
-
-    pub(crate) fn admit_borrowed(
-        &self,
-        transaction: &dyn Transaction,
-        metadata: OperationData,
-        undo: Option<OperationData>,
-        redo: Option<OperationData>,
-        context: Option<Arc<dyn OperationContext>>,
-        begin: bool,
-    ) -> Result<()> {
-        self.admit_operation(
-            self.retain_borrowed(transaction)?,
-            metadata,
-            undo,
-            redo,
-            context,
-            if begin { Some(false) } else { None },
-        )
-        .map(|_| ())
-    }
-
-    fn end(
-        &self,
-        transaction: Arc<dyn Transaction>,
-        committed: bool,
-    ) -> ApiFuture<'static, SequenceNumber> {
-        let id = transaction.get_transaction_id();
-        let record = Record {
-            lsn: -1,
-            kind: RecordKind::End {
-                transaction_id: id,
-                committed,
-            },
-        };
-        self.observe_async(record, Some(transaction), None)
-    }
     pub(crate) fn observe_admission(
         admitted: Result<Arc<Activity>>,
     ) -> ApiFuture<'static, SequenceNumber> {
@@ -1010,7 +802,7 @@ impl KernelManager {
         context: Option<Arc<dyn OperationContext>>,
     ) -> ApiFuture<'static, SequenceNumber> {
         if let Some(runtime) = self.runtime() {
-            if let Err(error) = self.preflight(&record) {
+            if let Err(error) = self.transactions.preflight(&record) {
                 return Box::pin(async move { Err(error) });
             }
             record.lsn = -1;
@@ -1100,10 +892,10 @@ impl KernelManager {
             record.lsn = lsn;
         }
         Self::preflight_replay(&record)?;
-        self.preflight_replay_routing(&record)?;
+        self.preflight_routing(&record)?;
         self.replay_decoded(record)
     }
-    pub(crate) fn preflight_replay_routing(&self, record: &Record) -> Result<()> {
+    pub(super) fn preflight_routing(&self, record: &Record) -> Result<()> {
         if let RecordKind::Begin {
             metadata: Some(metadata),
             redo,
@@ -1149,7 +941,7 @@ impl KernelManager {
     }
     pub(crate) fn replay_decoded(&self, record: Record) -> Result<Arc<Activity>> {
         Self::preflight_replay(&record)?;
-        self.preflight_replay_routing(&record)?;
+        self.preflight_routing(&record)?;
         let transaction = record
             .transaction_id()
             .map(KernelTransaction::replay)
@@ -1191,38 +983,21 @@ impl KernelManager {
         if !activity.primary || activity.checkpoint_prepared.lock().unwrap().is_some() {
             return;
         }
+        if activity.node.transaction_id().is_some() {
+            self.transactions.start_completion(activity);
+            return;
+        }
         let manager = self.shared();
         drop(own(Box::pin(async move {
-            let apply = activity.apply.wait().await;
-            let replication = if activity.primary {
-                activity.replication.wait().await
-            } else {
-                Arc::new(Ok(()))
-            };
-            let result = if activity.primary {
-                status::accepted_result(apply.as_ref(), replication.as_ref())
-            } else {
-                apply.as_ref().clone()
-            };
-            if let RecordKind::Barrier { last_stable_lsn } = activity.node.record().kind {
-                if result.is_ok() {
-                    let stable = if activity.primary {
-                        activity.node.lsn()
-                    } else {
-                        last_stable_lsn
-                    };
-                    let previous = manager.stable.fetch_max(stable, Ordering::AcqRel);
-                    activity.previous_stable.store(previous, Ordering::Release);
-                    manager.map.remove_stable(stable);
-                    manager.log.changed.notify_waiters();
-                }
-                activity.processing.complete(Ok(()));
-            } else if matches!(activity.node.record().kind, RecordKind::UpdateEpoch { .. }) {
-                activity.processing.complete(Ok(()));
-            } else {
-                let _ = manager.unlock(&activity.node);
-                activity.processing.complete(Ok(()));
+            let result = activity.primary_result().await;
+            if result.is_ok() && matches!(activity.node.record().kind, RecordKind::Barrier { .. }) {
+                let stable = activity.node.lsn();
+                let previous = manager.stable.fetch_max(stable, Ordering::AcqRel);
+                activity.previous_stable.store(previous, Ordering::Release);
+                manager.map.remove_stable(stable);
+                manager.log.changed.notify_waiters();
             }
+            activity.processing.complete(Ok(()));
             activity
                 .result
                 .complete(result.map(|_| activity.node.lsn()));
@@ -1477,7 +1252,7 @@ impl KernelManager {
         Ok(())
     }
 
-    fn unlock(&self, node: &Arc<RecordNode>) -> Result<()> {
+    pub(super) fn unlock(&self, node: &Arc<RecordNode>) -> Result<()> {
         let single = matches!(node.record().kind, RecordKind::Begin { single: true, .. });
         let end = matches!(node.record().kind, RecordKind::End { .. });
         if !single && !end {
@@ -1704,12 +1479,12 @@ impl ITransactionManager for KernelManager {
         &self,
         transaction: Arc<dyn Transaction>,
     ) -> ApiFuture<'_, SequenceNumber> {
-        self.end(transaction, true)
+        self.transactions.end(transaction, true)
     }
     fn abort_transaction(
         &self,
         transaction: Arc<dyn Transaction>,
     ) -> ApiFuture<'_, SequenceNumber> {
-        self.end(transaction, false)
+        self.transactions.end(transaction, false)
     }
 }
