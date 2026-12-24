@@ -211,9 +211,13 @@ async fn promoted_prefix_without_retained_suffix_accepts_bounded_existing_peer_r
 }
 
 #[tokio::test]
-async fn public_open_endpoint_includes_native_required_empty_transport_suffix() {
+async fn duplicate_open_does_not_replace_the_bound_endpoint() {
     let node = engine(Uuid::new_v4(), 1, Arc::new(Provider::default()));
-    let published = node.open(cancel()).await.unwrap();
+    let published = node.endpoint().to_string();
+    assert_eq!(
+        node.open(cancel()).await.unwrap_err().kind(),
+        fube_core::ErrorKind::InvalidState
+    );
     // Native ReplicaInformation first finds the actor-incarnation ';', then
     // requires another ';' delimiting the transport ID (which may be empty).
     let first = published.find(';').unwrap();
@@ -222,6 +226,71 @@ async fn public_open_endpoint_includes_native_required_empty_transport_suffix() 
     assert_eq!(published.parse::<Endpoint>().unwrap(), node.endpoint());
     assert_eq!(node.endpoint().transport_id.as_deref(), Some(""));
     node.close(cancel()).await.unwrap();
+}
+
+#[tokio::test]
+async fn rejected_role_changes_preserve_primary_state_and_do_not_invoke_the_provider() {
+    let provider = Arc::new(Provider::default());
+    let node = engine(Uuid::new_v4(), 1, provider.clone());
+    node.change_role(EPOCH, ReplicaRole::Primary, cancel())
+        .await
+        .unwrap();
+    node.update_current_configuration(configuration(vec![], true, 1), cancel())
+        .await
+        .unwrap();
+    let before = node.snapshot();
+    for role in [ReplicaRole::IdleSecondary, ReplicaRole::Primary] {
+        let error = node
+            .change_role(NEXT_EPOCH, role, cancel())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), fube_core::ErrorKind::InvalidState);
+        let after = node.snapshot();
+        assert_eq!(after.role, ReplicaRole::Primary);
+        assert_eq!(after.epoch, before.epoch);
+        assert_eq!(after.progress, before.progress);
+        assert!(after.ready);
+    }
+    assert_eq!(*provider.epochs.lock().unwrap(), [(EPOCH, 0)]);
+    node.update_epoch(NEXT_EPOCH, cancel()).await.unwrap();
+    assert_eq!(node.snapshot().epoch, Some(NEXT_EPOCH));
+    node.close(cancel()).await.unwrap();
+}
+
+#[tokio::test]
+async fn removing_secondary_cancels_copy_or_replication_without_acking_or_faulting() {
+    for copying in [true, false] {
+        let provider = Arc::new(Provider::default());
+        let (node, network, primary, _incoming) = if copying {
+            raw_secondary_started(provider, 1).await
+        } else {
+            initialized_raw_secondary(provider).await
+        };
+        let (stream, body) = if copying {
+            (
+                node.copy_stream(),
+                copy_item(EPOCH, 1, vec![vec![1]], false),
+            )
+        } else {
+            (node.replication_stream(), replication(EPOCH, EPOCH, 1, 1))
+        };
+        let held = retry_raw_operation(&node, &network, &primary, body, stream.clone()).await;
+        node.change_role(NEXT_EPOCH, ReplicaRole::None, cancel())
+            .await
+            .unwrap();
+        let retired = node.snapshot();
+        assert_eq!(retired.role, ReplicaRole::None);
+        assert!(retired.fault.is_none());
+        assert_eq!(retired.progress.applied, 0);
+        assert_eq!(retired.dispatched_unacknowledged, 0);
+        assert!(node.secondary_streams().is_err());
+        assert!(stream.next(cancel()).await.unwrap().is_none());
+        assert!(matches!(held.acknowledge(), Err(Error::Closed)));
+        drop(held);
+        assert_eq!(node.snapshot().owned_operations, 0);
+        node.close(cancel()).await.unwrap();
+        network.shutdown_checked().unwrap();
+    }
 }
 
 #[cfg(feature = "qualification")]
@@ -2643,10 +2712,6 @@ async fn listener_role_alone_is_not_readiness_and_singleton_admission_is_owned()
     let provider = Arc::new(Provider::default());
     let engine = engine(Uuid::new_v4(), 1, provider);
     assert!(!engine.snapshot().ready);
-    assert_eq!(
-        engine.open(cancel()).await.unwrap(),
-        engine.endpoint().to_string()
-    );
     engine
         .change_role(EPOCH, ReplicaRole::Primary, cancel())
         .await

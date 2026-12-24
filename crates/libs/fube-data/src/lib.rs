@@ -31,7 +31,8 @@
 //! local primary state **before** awaiting [`ReplicationCompletion::wait`]. Admission and
 //! local application must remain owned if the client disconnects. Canceling or
 //! dropping the waiter is ambiguous and cannot undo admission. Secondary pumps
-//! consume copy/replication streams, apply each item, then explicitly call
+//! acquire copy/replication streams after entering the secondary role,
+//! apply each item, then explicitly call
 //! [`IOperation::acknowledge`]; polling, receiving or dropping never ACKs.
 //! Secondary-to-Primary promotion supplies role-generation EOS before ACK drain
 //! completes; reacquire streams on a later secondary role on that same owner.
@@ -119,6 +120,7 @@ mod owned_lifecycle;
 pub mod provider;
 mod queue;
 mod quorum;
+mod replicator_state;
 mod supervised;
 /// Low-level bounded peer protocol tooling for source-contract fixtures and
 /// qualification. This exposes no engine/control/admission authority.

@@ -577,7 +577,10 @@ impl Drop for ReentryProvider {
     fn drop(&mut self) {
         let engine = self.engine.get_mut().unwrap().upgrade().unwrap();
         let before = engine.shared.revision.load(Ordering::Acquire);
-        assert!(matches!(engine.shutdown(), Err(Error::InvalidInput(_))));
+        assert!(matches!(
+            engine.shutdown(Shutdown::Close),
+            Err(Error::InvalidInput(_))
+        ));
         assert_eq!(engine.shared.revision.load(Ordering::Acquire), before);
         self.dropped
             .get_mut()

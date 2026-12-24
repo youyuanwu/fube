@@ -239,9 +239,9 @@ pub trait IStateReplicator: Send + Sync + 'static {
         data: OperationData,
         cancellation: Cancellation,
     ) -> ServiceFuture<'_, ReplicationAdmission>;
-    /// Immediate fallible getter; destination copy items require service ACK.
+    /// Requires a live secondary. Destination copy items require service ACK.
     fn get_copy_stream(&self) -> Result<Arc<dyn IOperationStream>>;
-    /// Immediate fallible getter; shares the owner's bounded single consumer.
+    /// Requires a live secondary. Shares the owner's bounded single consumer.
     fn get_replication_stream(&self) -> Result<Arc<dyn IOperationStream>>;
 }
 

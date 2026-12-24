@@ -22,7 +22,7 @@ async fn rap_role(route: &Arc<Route>, role: ReplicaRole) -> RuntimeResult<()> {
         role,
         ReplicaRole::IdleSecondary | ReplicaRole::ActiveSecondary
     ) {
-        route.stream_refresh.send_replace(());
+        route.refresh_secondary_streams()?;
     }
     Ok(())
 }
@@ -165,6 +165,12 @@ async fn route_using(
     )
     .unwrap();
     Arc::get_mut(&mut route).unwrap().native_host = Some(model);
+    if matches!(
+        role,
+        ReplicaRole::IdleSecondary | ReplicaRole::ActiveSecondary
+    ) {
+        route.refresh_secondary_streams().unwrap();
+    }
     if role == ReplicaRole::Primary {
         set_current(&route, configuration(vec![], 1)).await.unwrap();
         until(|| engine.snapshot().ready).await;
@@ -1080,12 +1086,14 @@ fn pump_fixture_with_hold(
     let fault = Arc::new(Mutex::new(None));
     let pump = Pump::start(
         PumpInput {
-            stream_refresh: watch::channel(()).1,
+            stream_refresh: watch::channel(Some(SecondaryStreams {
+                copy: Arc::new(TestStream(tokio::sync::Mutex::new(copy_rx))),
+                replication: Arc::new(TestStream(tokio::sync::Mutex::new(replication_rx))),
+            }))
+            .1,
             native,
             engine: Weak::new(),
             provider,
-            copy: Arc::new(TestStream(tokio::sync::Mutex::new(copy_rx))),
-            replication: Arc::new(TestStream(tokio::sync::Mutex::new(replication_rx))),
             requests,
             delay: Arc::new(AtomicU64::new(delay)),
             copy_ack_hold,
@@ -1311,11 +1319,11 @@ async fn sample_pump_refreshes_demoted_role_streams_without_recopy_or_new_engine
     assert_eq!(a.write(mutation(2)).await.outcome, Outcome::Committed);
     rap_role(&b, ReplicaRole::Primary).await.unwrap();
     *b_native.status.lock().unwrap() = status(ReplicaRole::Primary);
-    let old = a
+    assert!(a
         .engine
         .get_state_replicator()
         .get_replication_stream()
-        .unwrap();
+        .is_err());
     rap_role(&a, ReplicaRole::ActiveSecondary).await.unwrap();
     *a_native.status.lock().unwrap() = status(ReplicaRole::ActiveSecondary);
     let fresh = a
@@ -1323,7 +1331,10 @@ async fn sample_pump_refreshes_demoted_role_streams_without_recopy_or_new_engine
         .get_state_replicator()
         .get_replication_stream()
         .unwrap();
-    assert!(!Arc::ptr_eq(&old, &fresh));
+    assert!(Arc::ptr_eq(
+        &a.stream_refresh.borrow().as_ref().unwrap().replication,
+        &fresh
+    ));
     let mut peer = descriptor(&a);
     peer.role = ReplicaRole::ActiveSecondary;
     peer.ready = true;

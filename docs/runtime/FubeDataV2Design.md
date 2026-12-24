@@ -81,13 +81,13 @@ optimistic root coordinator or copy negotiation protocol.
 | Current fube integration source | `youyuanwu/fube`, `2f28b963b2b55020bb32ac73e7874b37b3a509fc` (SF API alignment, #19) |
 | Original design's historical fube baseline | `3e0c334262ce228df6fb2f6f56863c11862f4ae7` (#13); removed `Engine`/provider/control APIs are not compatibility interfaces |
 | Native reference source | `microsoft/service-fabric`, `51a7703a1f83749a9234d3ceb4296d8622e42cca`; immutable source links below |
-| Historical fube qualification | Linux x86-64, SF **11.8.121.4**, volatile **classic V1**, `RequireServiceAck=true`, trusted clear loopback TCP, activated ExeHost/SharedProcess; no V2, persistence, TLS, rolling-upgrade or whole-set restart guarantee ([FubeData.md:3–20][f-profile]) |
+| Historical fube qualification | Linux x86-64, SF **11.8.121.4**, volatile **classic V1**, `RequireServiceAck=true`, trusted clear loopback TCP, activated ExeHost/SharedProcess; no V2, persistence, TLS, rolling-upgrade or whole-set restart guarantee ([V1 profile][f-profile]) |
 
 Current production engine/runtime/application are documented as independent of
 FabricRuntime, FabricCommon, COM and a native replicator
-([FubeData.md:35–40][f-native-free]). Native nodes remain the membership, role,
+([V1 production boundary][f-native-free]). Native nodes remain the membership, role,
 epoch and placement authority in the current design
-([FubeData.md:3–8][f-authority]).
+([V1 scope and authority][f-authority]).
 
 **Evidence limit:** the pinned native source is an architectural and algorithmic
 reference, not proof of the behavior or build provenance of SF 11.8.121.4 or any
@@ -134,10 +134,10 @@ lower seams below are corrected by R0, without implementing upper kernels.
 
 | Finding | Priority | Required design resolution |
 |---|---|---|
-| [DD-04: secondary-to-Primary stream completion](FubeData.md#dd-04-secondary-to-primary-promotion-does-not-finish-the-stream-generation) (Astra N1) | P1 | Role-scoped EOS, native processing/ACK drain completion and a new stream generation after demotion, in the same engine (§5.3, §6.2) |
-| [DD-05: admission retry distinction](FubeData.md#dd-05-admission-errors-lose-the-native-retry-distinction) (Astra N2) | P2 | Lossless typed/native-coded or admission-stage mapping of transient queue fullness versus permanent sizing/resource rejection (§5.4) |
-| [DD-06: local-not-PC general quorum](FubeData.md#dd-06-local-not-pc-quorum-greater-than-one-requires-an-extra-vote) (Astra N3) | P2 | Native PC availability/order statistic for quorum greater than one, retaining the separate remote-PC-quorum-one rule and issued membership (§8, §10.1) |
-| [DD-07: extended-copy epoch validation](FubeData.md#dd-07-extended-copy-tails-fail-unconditional-epoch-reconciliation) (Astra N4) | P1 | Independent upper/lower tails, duplicate-control no-op gates and source role/copy-specific validation; preserve genuine new-epoch mismatch errors (§4, §6.2, §7.3) |
+| [DD-04: secondary-to-Primary stream completion][f-v1-differences] (Astra N1) | P1 | Role-scoped EOS, native processing/ACK drain completion and a new stream generation after demotion, in the same engine (§5.3, §6.2) |
+| [DD-05: admission retry distinction][f-v1-differences] (Astra N2) | P2 | Lossless typed/native-coded or admission-stage mapping of transient queue fullness versus permanent sizing/resource rejection (§5.4) |
+| [DD-06: local-not-PC general quorum][f-v1-differences] (Astra N3) | P2 | Native PC availability/order statistic for quorum greater than one, retaining the separate remote-PC-quorum-one rule and issued membership (§8, §10.1) |
+| [DD-07: extended-copy epoch validation][f-v1-differences] (Astra N4) | P1 | Independent upper/lower tails, duplicate-control no-op gates and source role/copy-specific validation; preserve genuine new-epoch mismatch errors (§4, §6.2, §7.3) |
 
 The source audit is bounded, not an exhaustive or deployed equivalence proof.
 The earlier custom-core review remains superseded; this review does not authorize
@@ -928,15 +928,16 @@ This is an existing local provider capability, not a new peer negotiation.
 `native.create_replicator_with_capabilities`
 ([construction](../../crates/libs/fube-runtime/src/replication.rs#L205-L272)).
 Its true flag selects assigned+1 replication start and inclusive assigned
-provider horizon; default classic still selects max(committed,previous quorum)+1
-([selection](../../crates/libs/fube-data/src/engine.rs#L3198-L3203)).
+provider horizon. The [classic path](../../crates/libs/fube-data/src/engine.rs#L3243)
+has a separate [configuration snapshot correction](FubeData.md#copy-horizon-and-build-completion)
+planned; it does not change the latest-assigned capability.
 The provider factory keeps the exact requested argument, volatile null context,
 supervision/bounds and enumeration-EOS finish-tail snapshot. A staged upper
 provider owns checkpoint horizon extension and its metadata, not a fabricated
 lower prefix. The latest-copy test proves horizon100/start101/finish101 with
 committed0 and real finish-tail ACK.
 Do not add discovery to SDK traits or infer V2 support from a type name.
-Classic providers without the capability retain their current copy policy.
+Classic providers without the capability must not opt into latest-assigned copy.
 Native staged copy serialization is A0/A1; this implemented construction seam
 is not a substitute custom snapshot protocol.
 
@@ -1183,7 +1184,7 @@ they may differ without violating the unknown-outcome contract.
 Use a **new native transactional** test service with the same deliberately small
 custom provider contract and a known native transactional-replicator version.
 The historical classic V1 profile is not a current-migration or native V2 oracle
-([FubeData.md:3–20][f-profile]).
+([V1 profile][f-profile]).
 
 Test Rust-primary/native-secondary **and** native-primary/Rust-secondary,
 including promotion both ways, transaction commit/abort, provider registry
@@ -1284,10 +1285,10 @@ and C extends the source recovery paths to persistence.
 Link labels in the text identify files and line ranges. Fube references are
 relative to this document; native references are pinned to the baseline in §2.
 
-[f-profile]: FubeData.md#L3-L20
-[f-native-free]: FubeData.md#L35-L40
-[f-authority]: FubeData.md#L3-L8
-[f-v1-differences]: FubeData.md#known-semantic-differences-from-native-v1
+[f-profile]: FubeData.md#furpc-native-data-qualification-2026-11-20
+[f-native-free]: FubeData.md#production-boundary
+[f-authority]: FubeData.md#scope-and-authority
+[f-v1-differences]: https://github.com/youyuanwu/fube/blob/42cd315227b50c21495d48f3ef7485031c293ad0/docs/runtime/FubeData.md#known-semantic-differences-from-native-v1
 [f-qualification]: SfApiAlignment.md#L242-L263
 [f-data-provider]: ../../crates/libs/fube-data/src/api.rs#L77-L165
 [f-stream]: ../../crates/libs/fube-data/src/api.rs#L168-L229

@@ -324,6 +324,8 @@ impl IReplicator for PublicComposite {
     fn open(&self, cancel: Cancellation) -> ApiFuture<'_, String> {
         Box::pin(async move {
             let address = self.lower.open(cancel).await?;
+            let endpoint = address.parse::<fube_data::wire::Endpoint>().unwrap();
+            assert_eq!(endpoint.transport_id.as_deref(), Some(""));
             if let Some(upper) = &self.upper {
                 assert_eq!(
                     upper.getters.load(std::sync::atomic::Ordering::Acquire),
@@ -794,11 +796,13 @@ async fn standard_provider_sync_shapes_one_owner_copy_gap_early_lsn_and_explicit
     );
     primary.host.configure(config(vec![], 1)).await.unwrap();
     let state: Arc<dyn IStateReplicator> = primary.fabric.get_state_replicator();
-    let stream_a: Result<Arc<dyn IOperationStream>> = state.get_replication_stream();
-    let stream_b: Result<Arc<dyn IOperationStream>> = state.get_replication_stream();
-    assert!(
-        Arc::ptr_eq(&stream_a.unwrap(), &stream_b.unwrap()),
-        "one shared stream, no relay"
+    assert_eq!(
+        state.get_copy_stream().err().unwrap().kind(),
+        ErrorKind::ObjectClosed
+    );
+    assert_eq!(
+        state.get_replication_stream().err().unwrap().kind(),
+        ErrorKind::ObjectClosed
     );
     let provider: Arc<dyn IStateProvider> = primary.provider.clone();
     let context: Result<Arc<dyn IOperationDataStream>> = provider.get_copy_context();
@@ -832,6 +836,12 @@ async fn standard_provider_sync_shapes_one_owner_copy_gap_early_lsn_and_explicit
     );
     let secondary = Fixture::new(partition, 2, ReplicaRole::IdleSecondary).await;
     let secondary_state: Arc<dyn IStateReplicator> = secondary.fabric.get_state_replicator();
+    let stream_a = secondary_state.get_replication_stream().unwrap();
+    let stream_b = secondary_state.get_replication_stream().unwrap();
+    assert!(
+        Arc::ptr_eq(&stream_a, &stream_b),
+        "one shared stream, no relay"
+    );
     let copy: Result<Arc<dyn IOperationStream>> = secondary_state.get_copy_stream();
     let copy = copy.unwrap();
     let node = primary.host.clone();

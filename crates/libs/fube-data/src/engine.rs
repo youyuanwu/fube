@@ -78,6 +78,7 @@ use crate::extensions::{ReplayCheckpointProvider, ReplayOperation};
 use crate::{
     queue::OperationQueue,
     quorum::{configuration_progress, ConfigurationProgress, PeerProgress},
+    replicator_state::{ReplicatorState, RoleTransition, Shutdown},
     transport::{Incoming, PeerTransport, SourceTarget},
     wire::{Actor, Body, Endpoint, NativeOperationKind, Packet, WireOperation},
     Acknowledgment, Cancellation, Epoch, Error, IOperationDataStream, IStateProvider, Operation,
@@ -91,6 +92,7 @@ mod tests;
 /// Diagnostic boundaries, never an independent grant of native write access.
 #[derive(Clone, Debug)]
 pub struct EngineSnapshot {
+    state: ReplicatorState,
     pub(crate) queue_initialized: bool,
     pub role: ReplicaRole,
     pub epoch: Option<Epoch>,
@@ -250,7 +252,6 @@ pub struct Shared {
     pub initial_publication_pause:
         Mutex<Option<(std_mpsc::SyncSender<()>, std_mpsc::Receiver<()>)>>,
     secondary_progress_fault: AtomicBool,
-    opened: AtomicBool,
     pub initial_progress: Mutex<Option<i64>>,
     #[cfg(any(test, feature = "test-hooks"))]
     pub write_deadline: Mutex<Option<std::time::Instant>>,
@@ -297,9 +298,10 @@ trait FixtureControl: Send + Sync {
     fn report_fault(&self, fault: fube_core::FaultType) -> ServiceFuture<'_, ()>;
 }
 
-struct StreamViews {
-    replication: Arc<OperationStream>,
-    copy: Arc<OperationStream>,
+#[derive(Clone)]
+pub(crate) struct StreamViews {
+    pub(crate) replication: Arc<OperationStream>,
+    pub(crate) copy: Arc<OperationStream>,
 }
 impl StreamViews {
     fn shutdown(&self) {
@@ -330,7 +332,7 @@ pub struct Engine {
     settings: Settings,
     commands: mpsc::Sender<AuthorizedCommand>,
     writes: mpsc::Sender<Submit>,
-    stop: watch::Sender<bool>,
+    stop: watch::Sender<Option<ReplicatorState>>,
     pub shared: Arc<Shared>,
     thread: Mutex<Option<JoinHandle<()>>>,
     transport: PeerTransport,
@@ -562,7 +564,7 @@ impl Engine {
         let (copy_tx, copy_rx) = mpsc::channel(settings.provider_operations);
         let replication = Arc::new(OperationStream::new(replication_rx));
         let copy = Arc::new(OperationStream::new(copy_rx));
-        let (stop, stop_rx) = watch::channel(false);
+        let (stop, stop_rx) = watch::channel(None);
         let shared = Arc::new(Shared {
             partition: Mutex::new(partition),
             prequeue_calls: Mutex::new(Vec::new()),
@@ -574,7 +576,6 @@ impl Engine {
             #[cfg(any(test, feature = "test-hooks"))]
             initial_publication_pause: Mutex::new(None),
             secondary_progress_fault: AtomicBool::new(false),
-            opened: AtomicBool::new(false),
             initial_progress: Mutex::new(None),
             #[cfg(any(test, feature = "test-hooks"))]
             write_deadline: Mutex::new(None),
@@ -600,6 +601,7 @@ impl Engine {
             stopped: AtomicBool::new(false),
             revision: AtomicU64::new(1),
             snapshot: Mutex::new(EngineSnapshot {
+                state: ReplicatorState::new(),
                 queue_initialized: false,
                 role: ReplicaRole::Unknown,
                 epoch: None,
@@ -708,6 +710,11 @@ impl Engine {
                         #[cfg(test)]
                         state_fixture_control,
                     );
+                    // Standalone algorithm fixtures bind with an initialized
+                    // queue. Hosted replicas enter Opened only on SDK Open.
+                    if !deferred {
+                        owner.state.open()?;
+                    }
                     owner.publish();
                     let outcome = if ready.send(Ok(())).is_ok() {
                         owner
@@ -800,13 +807,20 @@ impl Engine {
         self.transport.diagnostics()
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn replication_stream(&self) -> Arc<OperationStream> {
         self.shared.streams.lock().unwrap().replication.clone()
     }
-    pub(crate) fn ensure_open(&self) -> Result<()> {
-        self.check()
+    pub(crate) fn secondary_streams(&self) -> Result<StreamViews> {
+        let snapshot = self.shared.snapshot.lock().unwrap();
+        self.check()?;
+        if !snapshot.state.has_secondary() {
+            return Err(Error::Closed);
+        }
+        Ok(self.shared.streams.lock().unwrap().clone())
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn copy_stream(&self) -> Arc<OperationStream> {
         self.shared.streams.lock().unwrap().copy.clone()
     }
@@ -1228,16 +1242,27 @@ impl Engine {
         })
     }
 
-    fn shutdown(&self) -> Result<DisposalReceipt> {
+    fn shutdown(&self, shutdown: Shutdown) -> Result<DisposalReceipt> {
         ExecutionRuntime::reject_engine_reentry(self.shared.engine_id)?;
-        self.shutdown_owned()
+        self.shutdown_owned(shutdown)
     }
 
-    fn shutdown_owned(&self) -> Result<DisposalReceipt> {
+    fn shutdown_owned(&self, shutdown: Shutdown) -> Result<DisposalReceipt> {
         let mut disposed = self.disposal_done.lock().unwrap();
         if let Some(disposed) = &*disposed {
             return Ok(disposed.clone());
         }
+        let admission = self
+            .shared
+            .admission
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut state = self.shared.snapshot.lock().unwrap().state;
+        // Forced teardown must also fence an interrupted transition.
+        if shutdown == Shutdown::Abort && state.is_transitioning() {
+            state.fault();
+        }
+        state.begin_shutdown(shutdown)?;
         let mut terminal = self.terminal.lock().unwrap();
         let record = terminal.as_mut().unwrap().begin()?;
         {
@@ -1247,14 +1272,9 @@ impl Engine {
                     Some(record.cleanup_after_callbacks(std::time::Duration::from_millis(250))?);
             }
         }
-        let admission = self
-            .shared
-            .admission
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
         self.shared.stopped.store(true, Ordering::Release);
         self.shared.revision.fetch_add(1, Ordering::AcqRel);
-        self.stop.send_replace(true);
+        self.stop.send_replace(Some(state));
         drop(admission);
         self.shared.streams.lock().unwrap().shutdown();
         let thread = self.thread.lock().unwrap().take().unwrap();
@@ -1281,7 +1301,7 @@ impl Drop for Engine {
             return;
         }
         let reentrant = ExecutionRuntime::reject_engine_reentry(self.shared.engine_id).is_err();
-        if !reentrant && self.shutdown_owned().is_ok() {
+        if !reentrant && self.shutdown_owned(Shutdown::Abort).is_ok() {
             return;
         }
         self.shared.execution.retire();
@@ -1504,6 +1524,7 @@ impl ProbeKind {
 }
 
 enum Command {
+    Open(Cancellation, Reply<String>),
     InitialProgress(Option<OwnedCallPermit>, InitialQuery, Reply<i64>),
     #[cfg(feature = "qualification")]
     Probe {
@@ -1746,11 +1767,10 @@ struct Owner {
     queue: OperationQueue,
     charges: BTreeMap<i64, Arc<Charge>>,
     completions: BTreeMap<i64, watch::Sender<Option<Result<i64>>>>,
-    role: ReplicaRole,
+    state: ReplicatorState,
     epoch: Option<Epoch>,
     provider_epoch: Option<Epoch>,
     copy_done: bool,
-    reconciled: bool,
     current: Option<ReplicaSetConfiguration>,
     previous: Option<ReplicaSetConfiguration>,
     previous_quorum: i64,
@@ -1838,11 +1858,10 @@ impl Owner {
             queue,
             charges: BTreeMap::new(),
             completions: BTreeMap::new(),
-            role: ReplicaRole::Unknown,
+            state: ReplicatorState::new(),
             epoch: None,
             provider_epoch: None,
             copy_done: false,
-            reconciled: false,
             current: None,
             previous: None,
             previous_quorum: 0,
@@ -1883,7 +1902,7 @@ impl Owner {
         mut commands: mpsc::Receiver<AuthorizedCommand>,
         mut writes: mpsc::Receiver<Submit>,
         mut acks: mpsc::Receiver<ApplyAck>,
-        mut stop: watch::Receiver<bool>,
+        mut stop: watch::Receiver<Option<ReplicatorState>>,
     ) -> Result<()> {
         let mut retry = interval(self.settings.retry);
         retry.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -2095,6 +2114,9 @@ impl Owner {
         }
         let prequeue = {
             let _admission = self.shared.admission.lock().unwrap();
+            if let Some(state) = *stop.borrow_and_update() {
+                self.state = state;
+            }
             self.shared.stopped.store(true, Ordering::Release);
             self.shared.revision.fetch_add(1, Ordering::AcqRel);
             std::mem::take(&mut *self.shared.prequeue_calls.lock().unwrap())
@@ -2108,7 +2130,7 @@ impl Owner {
                     biased;
                     _ = view.report_fault(fube_core::FaultType::Transient) => {},
                     _ = async {
-                        if !*stop.borrow_and_update() {
+                        if stop.borrow_and_update().is_none() {
                             let _ = stop.changed().await;
                         }
                     } => {},
@@ -2121,7 +2143,7 @@ impl Owner {
                         biased;
                         _ = view.report_fault(fube_core::FaultType::Transient) => {},
                         _ = async {
-                            if !*stop.borrow_and_update() {
+                            if stop.borrow_and_update().is_none() {
                                 let _ = stop.changed().await;
                             }
                         } => {},
@@ -2210,6 +2232,9 @@ impl Owner {
             .expect("an applied boundary is an initialized LSN");
         self.dispose_provider_resources().await?;
         self.transport.request_stop();
+        if self.fault.is_none() {
+            self.state.finish_shutdown()?;
+        }
         self.publish();
         Ok(())
     }
@@ -2257,7 +2282,7 @@ impl Owner {
     fn fail(&mut self, error: Error) {
         if self.fault.is_none() {
             self.fault = Some(error);
-            self.reconciled = false;
+            self.state.fault();
         }
     }
 
@@ -2283,8 +2308,7 @@ impl Owner {
     }
 
     fn ready(&self) -> bool {
-        self.role == ReplicaRole::Primary
-            && self.reconciled
+        self.state.role() == ReplicaRole::Primary
             && self.copy_done
             && self.control.is_none()
             && self.fault.is_none()
@@ -2335,8 +2359,9 @@ impl Owner {
             progress.client_completed = 0;
         }
         *self.shared.snapshot.lock().unwrap() = EngineSnapshot {
+            state: self.state,
             queue_initialized: self.queue.is_initialized(),
-            role: self.role,
+            role: self.state.role(),
             epoch: self.epoch,
             progress,
             copy_done: self.copy_done,
@@ -2371,13 +2396,14 @@ impl Owner {
             )));
             return;
         }
+        if let Err(error) = self.state.require_primary() {
+            let _ = write.reply.take().unwrap().send(Err(error));
+            return;
+        }
         if !self.ready() {
-            let kind = if self.role != ReplicaRole::Primary {
-                fube_core::ErrorKind::NotPrimary
-            } else if self.fault.is_some() || self.shared.stopped.load(Ordering::Acquire) {
+            let kind = if self.fault.is_some() || self.shared.stopped.load(Ordering::Acquire) {
                 fube_core::ErrorKind::ObjectClosed
-            } else if !self.reconciled
-                || !self.copy_done
+            } else if !self.copy_done
                 || self.control.is_some()
                 || self.current.as_ref().is_none_or(|c| {
                     !c.local_member || c.write_quorum == 0 || Some(c.epoch.primary()) != self.epoch
@@ -2444,10 +2470,18 @@ impl Owner {
         } = envelope;
         let _enrollment = cleanup.as_ref().map(|cleanup| cleanup.enter());
         match command {
+            Command::Open(cancellation, reply) => {
+                let result = if cancellation.is_cancelled() {
+                    Err(Error::Closed)
+                } else {
+                    self.state.open().map(|()| self.endpoint.to_string())
+                };
+                let _ = reply.send(result);
+            }
             Command::InitialProgress(execution, query, reply) => {
                 if let Err(error) = query.validate(&self.shared) {
                     let _ = reply.send(Err(error));
-                } else if self.role != ReplicaRole::Unknown || self.control.is_some() {
+                } else if !self.state.is_opened() || self.control.is_some() {
                     let _ =
                         reply.send(Err(Error::InvalidInput("initial progress requires Opened")));
                 } else if let Some(initial) = self.initial_progress {
@@ -2537,7 +2571,9 @@ impl Owner {
                         self.control
                             .as_ref()
                             .and_then(|control| match &control.kind {
-                                ControlKind::Epoch { epoch, role, .. } if *role == self.role => {
+                                ControlKind::Epoch { epoch, role, .. }
+                                    if *role == self.state.role() =>
+                                {
                                     Some(*epoch)
                                 }
                                 _ => None,
@@ -2550,11 +2586,28 @@ impl Owner {
                     let _ = reply.send(Err(Error::InvalidInput("stale epoch")));
                     return;
                 }
-                if role.is_none()
-                    && matches!(
-                        self.role,
-                        ReplicaRole::IdleSecondary | ReplicaRole::ActiveSecondary
-                    )
+                // Stage the transition until queue and control admission have
+                // succeeded. A rejected demotion must leave the primary live.
+                let mut next = self.state;
+                let action = match role {
+                    Some(target) => match next.begin_change(target) {
+                        Ok(action) => Some(action),
+                        Err(error) => {
+                            let _ = reply.send(Err(error));
+                            return;
+                        }
+                    },
+                    None if self.state.has_role() => None,
+                    None => {
+                        let _ = reply.send(Err(Error::new(
+                            fube_core::ErrorKind::InvalidState,
+                            "epoch update requires an assigned role",
+                        )));
+                        return;
+                    }
+                };
+                if action.is_none()
+                    && self.state.has_secondary()
                     && admission_epoch == Some(epoch.primary())
                 {
                     // Native equal minAllowedEpoch is a no-op, including during
@@ -2563,9 +2616,7 @@ impl Owner {
                     let _ = reply.send(Ok(()));
                     return;
                 }
-                if self.role == ReplicaRole::IdleSecondary
-                    && role == Some(ReplicaRole::ActiveSecondary)
-                {
+                if action == Some(RoleTransition::PromoteIdleToActive) {
                     // ChangeRoleAsyncOperation.cpp:253–275 and
                     // SecondaryReplicator.cpp:2110–2154: reuse the secondary,
                     // not an epoch barrier/queue transfer. This lower's supported
@@ -2575,17 +2626,17 @@ impl Owner {
                     // neither join copy/replication EOS nor invalidate captures.
                     // The no-service-ACK dispatch-drain profile is not exposed by
                     // Settings and is not emulated by waiting for application ACKs.
-                    self.role = ReplicaRole::ActiveSecondary;
-                    let _ = reply.send(Ok(()));
+                    let result = next.finish_change();
+                    self.state = next;
+                    let _ = reply.send(result);
                     return;
                 }
                 if self.control.is_some() {
                     let _ = reply.send(Err(Error::ResourceLimit("provider control callback")));
                     return;
                 }
-                let role = role.unwrap_or(self.role);
-                if self.role == ReplicaRole::Unknown
-                    && role == ReplicaRole::Primary
+                let role = role.unwrap_or(self.state.role());
+                if action == Some(RoleTransition::CreateInitialPrimary)
                     && !self.queue.is_initialized()
                 {
                     let Some(initial) = self.initial_progress else {
@@ -2602,21 +2653,16 @@ impl Owner {
                     self.dispatched = initial;
                     self.announced_completed = initial;
                 }
-                if self.secondary.is_some() && !self.copy_done {
+                if action != Some(RoleTransition::CloseSecondary)
+                    && self.secondary.is_some()
+                    && !self.copy_done
+                {
                     let error = Error::Protocol("epoch or promotion during unfinished copy");
                     let _ = reply.send(Err(error.clone()));
                     self.fail(error);
                     return;
                 }
-                if matches!(role, ReplicaRole::Unknown) {
-                    let _ = reply.send(Err(Error::InvalidInput("unknown native role")));
-                    return;
-                }
-                if self.role == ReplicaRole::Primary
-                    && matches!(
-                        role,
-                        ReplicaRole::IdleSecondary | ReplicaRole::ActiveSecondary
-                    )
+                if action == Some(RoleTransition::DemotePrimaryToSecondary)
                     && self.queue.progress().assigned != self.queue.progress().committed
                 {
                     // Native queue transfer requires no uncommitted tail.
@@ -2627,7 +2673,7 @@ impl Owner {
                     )));
                     return;
                 }
-                let boundary = if self.role == ReplicaRole::Primary {
+                let boundary = if self.state.role() == ReplicaRole::Primary {
                     self.queue.progress().assigned
                 } else {
                     // A contiguous received operation may already have been
@@ -2635,8 +2681,11 @@ impl Owner {
                     // Provider capture backpressure cannot authorize its loss.
                     self.queue.progress().received
                 };
-                if self.role == ReplicaRole::Primary && role != ReplicaRole::Primary {
-                    if role == ReplicaRole::None {
+                if matches!(
+                    action,
+                    Some(RoleTransition::ClosePrimary | RoleTransition::DemotePrimaryToSecondary)
+                ) {
+                    if action == Some(RoleTransition::ClosePrimary) {
                         // Retire observers before sessions/configuration can
                         // disappear and accidentally make a quorum of one.
                         for (_, completion) in std::mem::take(&mut self.completions) {
@@ -2663,7 +2712,7 @@ impl Owner {
                         }
                     }
                 }
-                self.reconciled = false;
+                self.state = next;
                 self.control = Some(Control {
                     kind: ControlKind::Epoch {
                         epoch: epoch.primary(),
@@ -2682,12 +2731,13 @@ impl Owner {
             Command::Loss(cancellation, reply, execution) => {
                 if cancellation.is_cancelled() {
                     let _ = reply.send(Err(Error::Closed));
-                } else if self.role != ReplicaRole::Primary || self.control.is_some() {
+                } else if self.control.is_some() {
                     let _ = reply.send(Err(Error::InvalidInput(
                         "data loss requires an idle primary control slot",
                     )));
+                } else if let Err(error) = self.state.begin_data_loss() {
+                    let _ = reply.send(Err(error));
                 } else {
-                    self.reconciled = false;
                     self.control = Some(Control {
                         kind: ControlKind::Loss(reply),
                         cancellation,
@@ -2732,7 +2782,9 @@ impl Owner {
                 }
             }
             Command::CatchUp(mode, cancellation, reply) => {
-                if self.role != ReplicaRole::Primary || self.current.is_none() {
+                if let Err(error) = self.state.require_primary() {
+                    let _ = reply.send(Err(error));
+                } else if self.current.is_none() {
                     let _ = reply.send(Err(Error::InvalidInput(
                         "catch-up requires configured primary",
                     )));
@@ -2760,6 +2812,8 @@ impl Owner {
                         Err(error)
                     } else if cancellation.is_cancelled() {
                         Err(Error::Closed)
+                    } else if let Err(error) = self.state.require_primary() {
+                        Err(error)
                     } else if self.removals.len() >= self.settings.control_messages {
                         Err(Error::ResourceLimit("removal disposal receipts"))
                     } else {
@@ -2807,7 +2861,7 @@ impl Owner {
         if self.control.is_some() || !self.copy_done || self.fault.is_some() {
             return Err(Error::Closed);
         }
-        let primary = self.role == ReplicaRole::Primary;
+        let primary = self.state.role() == ReplicaRole::Primary;
         let peer = if primary {
             self.peers
                 .values()
@@ -2817,7 +2871,7 @@ impl Owner {
                         && target.is_none_or(|id| peer.endpoint.actor.replica == id)
                 })
                 .map(|peer| peer.endpoint.clone())
-        } else if self.role == ReplicaRole::ActiveSecondary {
+        } else if self.state.role() == ReplicaRole::ActiveSecondary {
             self.secondary
                 .as_ref()
                 .map(|copy| copy.primary.clone())
@@ -2923,8 +2977,8 @@ impl Owner {
     }
 
     fn validate_configuration(&self, configuration: &ReplicaSetConfiguration) -> Result<()> {
-        if self.role != ReplicaRole::Primary
-            || configuration.replicas.len() > self.settings.connections
+        self.state.require_primary()?;
+        if configuration.replicas.len() > self.settings.connections
             || configuration.write_quorum > 65
         {
             return Err(Error::InvalidInput("configuration role, epoch or limit"));
@@ -3216,7 +3270,8 @@ impl Owner {
         if cancellation.is_cancelled() {
             return Err(Error::Closed);
         }
-        if self.role != ReplicaRole::Primary || !self.reconciled || self.control.is_some() {
+        self.state.require_primary()?;
+        if self.control.is_some() {
             return Err(Error::InvalidInput("build requires reconciled primary"));
         }
         let endpoint = self.validate_replica(replica)?;
@@ -3400,7 +3455,7 @@ impl Owner {
     }
 
     fn send_replication_mode(&mut self, retransmit: bool) {
-        if self.role != ReplicaRole::Primary || self.control.is_some() {
+        if self.state.role() != ReplicaRole::Primary || self.control.is_some() {
             return;
         }
         let progress = self.queue.progress();
@@ -3543,10 +3598,9 @@ impl Owner {
         self.provider
             .as_ref()
             .is_some_and(|provider| provider.has_replay())
-            && self.role == ReplicaRole::Primary
+            && self.state.role() == ReplicaRole::Primary
             && !self.replay_rearm_pending
             && self.control.is_none()
-            && self.reconciled
             && progress.assigned > 0
             && progress.completed == progress.assigned
             && self.queue.get(progress.assigned).is_none()
@@ -3594,7 +3648,7 @@ impl Owner {
         }
         self.send_copies();
         self.send_replication_mode(true);
-        if self.role == ReplicaRole::Primary {
+        if self.state.role() == ReplicaRole::Primary {
             for peer in self.peers.values() {
                 if !peer.cleanup_required {
                     let _ = self.send(&peer.endpoint, Body::RequestAck);
@@ -3633,10 +3687,7 @@ impl Owner {
             } => {
                 if target != self.endpoint.actor.replica
                     || start <= 0
-                    || !matches!(
-                        self.role,
-                        ReplicaRole::IdleSecondary | ReplicaRole::ActiveSecondary
-                    )
+                    || !self.state.has_secondary()
                     || self.control.is_some()
                     || self.epoch.is_none_or(|minimum| epoch < minimum)
                 {
@@ -3713,7 +3764,7 @@ impl Owner {
                 {
                     return;
                 }
-                if self.role == ReplicaRole::ActiveSecondary
+                if self.state.role() == ReplicaRole::ActiveSecondary
                     && self.copy_done
                     && self.secondary.is_none()
                     && self.control.is_none()
@@ -3733,7 +3784,7 @@ impl Owner {
                     });
                     self.copy_tx.take();
                 }
-                if self.role == ReplicaRole::ActiveSecondary
+                if self.state.role() == ReplicaRole::ActiveSecondary
                     && self.copy_done
                     && self.control.is_none()
                     && self.epoch == Some(primary_epoch)
@@ -3821,10 +3872,7 @@ impl Owner {
                 // Copy retains StartCopy's epoch even when the same sender
                 // pipelines replication in a newer primary epoch.
                 if target != self.endpoint.actor.replica
-                    || !matches!(
-                        self.role,
-                        ReplicaRole::IdleSecondary | ReplicaRole::ActiveSecondary
-                    )
+                    || !self.state.has_secondary()
                     || self.epoch.is_none_or(|minimum| epoch < minimum)
                     || self
                         .secondary
@@ -3931,10 +3979,8 @@ impl Owner {
     }
 
     fn valid_primary(&self, from: &Endpoint, epoch: Epoch) -> bool {
-        matches!(
-            self.role,
-            ReplicaRole::IdleSecondary | ReplicaRole::ActiveSecondary
-        ) && self.epoch.is_some_and(|minimum| epoch >= minimum)
+        self.state.has_secondary()
+            && self.epoch.is_some_and(|minimum| epoch >= minimum)
             && self
                 .secondary
                 .as_ref()
@@ -3950,7 +3996,7 @@ impl Owner {
         mut copy_applied: i64,
         error: i32,
     ) {
-        if self.role != ReplicaRole::Primary || self.control.is_some() {
+        if self.state.role() != ReplicaRole::Primary || self.control.is_some() {
             return;
         }
         let Some(peer) = self.peers.get_mut(&from.actor.replica) else {
@@ -4152,10 +4198,7 @@ impl Owner {
     }
 
     fn dispatch(&mut self) -> Result<()> {
-        if !matches!(
-            self.role,
-            ReplicaRole::IdleSecondary | ReplicaRole::ActiveSecondary
-        ) {
+        if !self.state.has_secondary() {
             return Ok(());
         }
         loop {
@@ -4214,7 +4257,7 @@ impl Owner {
                 running: false,
                 drain_barrier: None,
                 ..
-            }) if self.role != ReplicaRole::Primary => *boundary,
+            }) if self.state.role() != ReplicaRole::Primary => *boundary,
             Some(_) => {
                 self.send_ack();
                 return Ok(());
@@ -4290,7 +4333,10 @@ impl Owner {
 
 impl Owner {
     fn project_native_primary(&mut self) -> Result<()> {
-        if self.role != ReplicaRole::ActiveSecondary || !self.copy_done || self.control.is_some() {
+        if self.state.role() != ReplicaRole::ActiveSecondary
+            || !self.copy_done
+            || self.control.is_some()
+        {
             return Ok(());
         }
         let Some((epoch, primary)) = self.membership()?.primary else {
@@ -4353,8 +4399,7 @@ impl Owner {
         // stable singleton view; role alone (or standalone binding) is not proof.
         if self.current.is_none()
             && self.control.is_none()
-            && self.role == ReplicaRole::Primary
-            && self.reconciled
+            && self.state.role() == ReplicaRole::Primary
             && self.copy_done
         {
             if let Some(epoch) = self.membership().ok().and_then(|facts| facts.singleton) {
@@ -4440,11 +4485,11 @@ impl Owner {
         self.removals = removals;
         self.dispatch()?;
         self.start_control();
-        if self.role == ReplicaRole::Primary && self.control.is_none() {
+        if self.state.role() == ReplicaRole::Primary && self.control.is_none() {
             self.update_commit()?;
             self.advance_builds()?;
         }
-        if self.role != ReplicaRole::Primary {
+        if self.state.role() != ReplicaRole::Primary {
             let release = self
                 .announced_completed
                 .min(self.queue.progress().applied)
@@ -4498,7 +4543,7 @@ impl Owner {
         for waiter in self.catchups.drain(..) {
             if waiter.cancellation.is_cancelled() {
                 let _ = waiter.reply.send(Err(Error::Closed));
-            } else if self.role != ReplicaRole::Primary {
+            } else if self.state.role() != ReplicaRole::Primary {
                 let _ = waiter
                     .reply
                     .send(Err(Error::InvalidInput("catch-up role retired")));
@@ -4535,7 +4580,7 @@ impl Owner {
                 ControlKind::Loss(_) => self.dispatched,
             });
         if matches!(&control.kind, ControlKind::Epoch { role, .. } if *role != ReplicaRole::Primary)
-            && self.role == ReplicaRole::Primary
+            && self.state.role() == ReplicaRole::Primary
         {
             if matches!(
                 &control.kind,
@@ -4576,7 +4621,7 @@ impl Owner {
                 role: ReplicaRole::Primary,
                 ..
             }
-        ) && self.role != ReplicaRole::Primary
+        ) && self.state.role() != ReplicaRole::Primary
             && control.drain_barrier.is_none()
         {
             if self.dispatched < boundary {
@@ -4587,15 +4632,13 @@ impl Owner {
             self.replication_tx.take();
             self.copy_tx.take();
         }
-        if self.role == ReplicaRole::Primary
-            && matches!(
-                &control.kind,
-                ControlKind::Epoch {
-                    role: ReplicaRole::None,
-                    ..
-                }
-            )
-        {
+        if matches!(
+            &control.kind,
+            ControlKind::Epoch {
+                role: ReplicaRole::None,
+                ..
+            }
+        ) {
             // Terminal retirement has no secondary queue or provider
             // reconciliation to construct.
             if let Err(error) = self.finish_control(Ok(JobValue::Retired)) {
@@ -4603,7 +4646,7 @@ impl Owner {
             }
             return;
         }
-        if self.role != ReplicaRole::Primary && self.queue.progress().applied < boundary {
+        if self.state.role() != ReplicaRole::Primary && self.queue.progress().applied < boundary {
             return;
         }
         // Secondary node controls drain admission, not original-operation
@@ -4735,7 +4778,7 @@ impl Owner {
                 let validity = query.validate(&self.shared);
                 let outcome = match validity.clone().and(result) {
                     Ok(JobValue::InitialProgress(initial))
-                        if self.role == ReplicaRole::Unknown && self.control.is_none() =>
+                        if self.state.is_opened() && self.control.is_none() =>
                     {
                         self.initial_progress = Some(initial);
                         *self.shared.initial_progress.lock().unwrap() = Some(initial);
@@ -4764,7 +4807,7 @@ impl Owner {
             } => {
                 self.replay_job = false;
                 self.replay_rearm_pending = true;
-                if self.role != ReplicaRole::Primary
+                if self.state.role() != ReplicaRole::Primary
                     || self.control.is_some()
                     || self.epoch != Some(epoch)
                     || revision != self.shared.revision.load(Ordering::Acquire)
@@ -4950,17 +4993,18 @@ impl Owner {
             ) => {
                 if match value {
                     JobValue::Epoch => role != ReplicaRole::Primary,
-                    JobValue::Retired => {
-                        self.role != ReplicaRole::Primary || role != ReplicaRole::None
-                    }
-                    JobValue::Admission => role == ReplicaRole::Primary,
+                    JobValue::Retired => role != ReplicaRole::None,
+                    JobValue::Admission => !matches!(
+                        role,
+                        ReplicaRole::IdleSecondary | ReplicaRole::ActiveSecondary
+                    ),
                     _ => unreachable!(),
                 } {
                     let error = Error::Protocol("provider epoch control result mismatch");
                     let _ = reply.send(Err(error.clone()));
                     return Err(error);
                 }
-                if self.role != ReplicaRole::Primary {
+                if self.state.role() != ReplicaRole::Primary && role != ReplicaRole::None {
                     self.queue.truncate_after(boundary)?;
                     self.charges.retain(|sequence, _| *sequence <= boundary);
                     if role == ReplicaRole::Primary {
@@ -4981,29 +5025,22 @@ impl Owner {
                         }
                     }
                 }
-                if role != self.role || self.epoch != Some(epoch) {
+                if role != self.state.role() || self.epoch != Some(epoch) {
                     self.shared.revision.fetch_add(1, Ordering::AcqRel);
                     self.apply_deadlines.clear();
                 }
-                if role != ReplicaRole::Primary && self.role == ReplicaRole::Primary {
+                if role != ReplicaRole::Primary && self.state.role() == ReplicaRole::Primary {
                     for (_, completion) in std::mem::take(&mut self.completions) {
                         complete_replication(&completion, Err(Error::Closed));
                     }
                     self.current = None;
                     self.previous = None;
-                    if role == ReplicaRole::None {
-                        self.queue.retire();
-                    } else {
+                    if role == ReplicaRole::ActiveSecondary {
                         self.queue.reset(boundary)?;
-                    }
-                    self.charges.clear();
-                    self.dispatched = boundary;
-                    self.secondary = None;
-                    self.announced_completed = boundary;
-                    if matches!(
-                        role,
-                        ReplicaRole::IdleSecondary | ReplicaRole::ActiveSecondary
-                    ) {
+                        self.charges.clear();
+                        self.dispatched = boundary;
+                        self.secondary = None;
+                        self.announced_completed = boundary;
                         let (replication_tx, replication_rx) =
                             mpsc::channel(self.settings.provider_operations);
                         let (copy_tx, copy_rx) = mpsc::channel(self.settings.provider_operations);
@@ -5022,12 +5059,19 @@ impl Owner {
                     }
                 }
                 if role == ReplicaRole::Primary {
-                    if self.role != ReplicaRole::Primary {
+                    if self.state.role() != ReplicaRole::Primary {
                         self.secondary = None;
                         self.copy_done = true;
                         self.dispatched = boundary;
                     }
-                } else if matches!(role, ReplicaRole::None) {
+                } else if role == ReplicaRole::None {
+                    // Removal aborts buffered delivery, unlike promotion. The
+                    // revision fence above rejects application-held late ACKs.
+                    self.shared.streams.lock().unwrap().shutdown();
+                    self.dispatch_permits.clear();
+                    self.queue.retire();
+                    self.dispatched = self.queue.progress().applied;
+                    self.charges.clear();
                     let ids: Vec<_> = self.peers.keys().copied().collect();
                     for id in ids {
                         self.retire_peer(id, Error::Closed);
@@ -5041,12 +5085,13 @@ impl Owner {
                     let _ = reply.send(Err(Error::Timeout));
                     return Err(Error::Timeout);
                 }
-                self.role = role;
+                if role != self.state.role() {
+                    self.state.finish_change()?;
+                }
                 self.epoch = Some(epoch);
                 if role == ReplicaRole::Primary {
                     self.provider_epoch = Some(epoch);
                 }
-                self.reconciled = true;
                 let _ = reply.send(Ok(()));
             }
             (ControlKind::Barrier { epoch, .. }, JobValue::Epoch) => {
@@ -5083,7 +5128,7 @@ impl Owner {
                     let _ = reply.send(Err(Error::Timeout));
                     return Err(Error::Timeout);
                 }
-                self.reconciled = true;
+                self.state.finish_data_loss()?;
                 let _ = reply.send(Ok(changed));
             }
             (kind, _) => {
@@ -5315,7 +5360,7 @@ impl Engine {
         Ok(query)
     }
     fn initial_progress_permit(&self) -> Result<OwnedCallPermit> {
-        if !self.shared.opened.load(Ordering::Acquire) {
+        if !self.shared.snapshot.lock().unwrap().state.is_opened() {
             return Err(Error::InvalidInput("replicator is not Opened"));
         }
         self.validate_host()?;
@@ -5351,12 +5396,9 @@ impl Engine {
                 if cancellation.is_cancelled() {
                     return Err(Error::Closed);
                 }
-                engine.check()?;
-                if cancellation.is_cancelled() {
-                    return Err(Error::Closed);
-                }
-                engine.shared.opened.store(true, Ordering::Release);
-                Ok(engine.endpoint.to_string())
+                engine
+                    .request(|reply| Command::Open(cancellation, reply))
+                    .await
             }),
         )
     }
@@ -5375,7 +5417,7 @@ impl Engine {
                     return Err(Error::Closed);
                 }
                 if engine.host.is_some()
-                    && engine.snapshot().role == ReplicaRole::Unknown
+                    && engine.snapshot().state.is_opened()
                     && role == ReplicaRole::Primary
                     && engine.shared.initial_progress.lock().unwrap().is_none()
                 {
@@ -5416,11 +5458,17 @@ impl Engine {
     pub fn progress(&self) -> Result<ReplicationProgress> {
         self.check()?;
         let snapshot = self.snapshot();
-        if self.host.is_some() && snapshot.role == ReplicaRole::Unknown {
+        if self.host.is_some() && snapshot.state.is_opened() {
             return Ok(ReplicationProgress {
                 first: 0,
                 last: self.initial_progress_sync()?,
             });
+        }
+        if !snapshot.state.has_role() {
+            return Err(Error::new(
+                fube_core::ErrorKind::InvalidState,
+                "progress requires an open replicator with a stable role",
+            ));
         }
         if self.host.is_some()
             && matches!(
@@ -5547,7 +5595,7 @@ impl Engine {
         crate::owned_lifecycle::own(
             &self.shared.execution,
             Box::pin(async move {
-                engine.shutdown()?.wait().await?;
+                engine.shutdown(Shutdown::Close)?.wait().await?;
                 if engine.owns_execution && !engine.shared.execution.is_current_entry() {
                     engine.shared.execution.finish_standalone().await?;
                 }
@@ -5574,7 +5622,7 @@ impl Engine {
             self.shared.execution.retire();
             return;
         }
-        match self.shutdown() {
+        match self.shutdown(Shutdown::Abort) {
             Ok(receipt) => {
                 if receipt.wait_blocking().is_err() {
                     self.shared.execution.retire();

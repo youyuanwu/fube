@@ -380,14 +380,17 @@ impl IStateProvider for CopyProvider {
         }))
     }
 }
+#[derive(Clone)]
+struct SecondaryStreams {
+    copy: Arc<dyn IOperationStream>,
+    replication: Arc<dyn IOperationStream>,
+}
 struct PumpInput {
     native: Arc<dyn NativeView>,
     engine: Weak<FabricReplicator>,
     provider: Arc<MemoryProvider>,
-    copy: Arc<dyn IOperationStream>,
-    replication: Arc<dyn IOperationStream>,
     requests: mpsc::Receiver<Submit>,
-    stream_refresh: watch::Receiver<()>,
+    stream_refresh: watch::Receiver<Option<SecondaryStreams>>,
     delay: Arc<AtomicU64>,
     copy_ack_hold: Arc<CopyAckHold>,
     fault: Arc<Mutex<Option<String>>>,
@@ -503,6 +506,7 @@ async fn apply_ack(
 async fn pump(mut input: PumpInput, stopped: Cancellation) -> RuntimeResult<()> {
     // Both streams have independent EOS. In particular copy EOS never stops
     // the replication consumer. No task/capture is detached from this thread.
+    let mut streams = input.stream_refresh.borrow_and_update().clone();
     let (mut copy_done, mut replication_done) = (false, false);
     let mut refresh_open = true;
     // Only this loop receives from requests, serializing admission + local apply.
@@ -513,27 +517,21 @@ async fn pump(mut input: PumpInput, stopped: Cancellation) -> RuntimeResult<()> 
             refresh = input.stream_refresh.changed(), if refresh_open => {
                 if refresh.is_err() {
                     refresh_open = false;
-                } else if let Some(engine) = input.engine.upgrade() {
-                    let state = engine.get_state_replicator();
-                    let copy = state.get_copy_stream()?;
-                    let replication = state.get_replication_stream()?;
-                    if !Arc::ptr_eq(&copy, &input.copy) {
-                        input.copy = copy;
-                        copy_done = false;
-                    }
-                    if !Arc::ptr_eq(&replication, &input.replication) {
-                        input.replication = replication;
-                        replication_done = false;
-                    }
+                } else {
+                    streams = input.stream_refresh.borrow_and_update().clone();
+                    copy_done = false;
+                    replication_done = false;
                 }
             }
-            item = input.copy.get_operation(stopped.clone()), if !copy_done => {
+            item = async { streams.as_ref().unwrap().copy.get_operation(stopped.clone()).await },
+                if streams.is_some() && !copy_done => {
                 match item? {
                     Some(operation) => apply_ack(input.native.as_ref(), &input.provider, operation, true, &input.delay, &input.copy_ack_hold, &stopped).await?,
                     None => copy_done = true,
                 }
             }
-            item = input.replication.get_operation(stopped.clone()), if !replication_done => {
+            item = async { streams.as_ref().unwrap().replication.get_operation(stopped.clone()).await },
+                if streams.is_some() && !replication_done => {
                 match item? {
                     Some(operation) => apply_ack(input.native.as_ref(), &input.provider, operation, false, &input.delay, &input.copy_ack_hold, &stopped).await?,
                     None => replication_done = true,
@@ -562,7 +560,7 @@ pub(super) struct Route {
     stopped: Cancellation,
     pump: Mutex<Option<Pump>>,
     requests: mpsc::Sender<Submit>,
-    stream_refresh: watch::Sender<()>,
+    stream_refresh: watch::Sender<Option<SecondaryStreams>>,
     delay: Arc<AtomicU64>,
     copy_delay: Arc<AtomicU64>,
     copy_ack_hold: Arc<CopyAckHold>,
@@ -573,6 +571,24 @@ pub(super) struct Route {
     native_host: Option<Arc<fube_rap_test_support::Host>>,
 }
 impl Route {
+    fn refresh_secondary_streams(&self) -> RuntimeResult<()> {
+        // Acquire while the lower is still in this role, not when the pump
+        // eventually wakes (which can be during the next promotion).
+        let state = self.engine.get_state_replicator();
+        let copy = state.get_copy_stream()?;
+        let replication = state.get_replication_stream()?;
+        self.stream_refresh.send_if_modified(|current| {
+            if current.as_ref().is_some_and(|streams| {
+                Arc::ptr_eq(&streams.copy, &copy) && Arc::ptr_eq(&streams.replication, &replication)
+            }) {
+                return false;
+            }
+            *current = Some(SecondaryStreams { copy, replication });
+            true
+        });
+        Ok(())
+    }
+
     fn start(
         native: Arc<dyn NativeView>,
         identity: ReplicaIdentity,
@@ -583,19 +599,16 @@ impl Route {
         copy_delay: Arc<AtomicU64>,
     ) -> RuntimeResult<Arc<Self>> {
         let (sender, receiver) = mpsc::channel(64);
-        let (stream_refresh, refresh) = watch::channel(());
+        let (stream_refresh, refresh) = watch::channel(None);
         let stopped = Cancellation::default();
         let delay = Arc::new(AtomicU64::new(0));
         let fault = Arc::new(Mutex::new(None));
         let copy_ack_hold = Arc::new(CopyAckHold::default());
-        let state = engine.get_state_replicator();
         let pump = Pump::start(
             PumpInput {
                 native: native.clone(),
                 engine: Arc::downgrade(&engine),
                 provider: provider.clone(),
-                copy: state.get_copy_stream()?,
-                replication: state.get_replication_stream()?,
                 requests: receiver,
                 stream_refresh: refresh,
                 delay: delay.clone(),
@@ -820,7 +833,7 @@ impl IStatefulServiceReplica for Service {
             ) {
                 // Runtime invokes the lower role transition before this
                 // service callback. Refresh only after new views exist.
-                route.stream_refresh.send_replace(());
+                route.refresh_secondary_streams()?;
             }
             Ok(route.service_address.clone())
         })
