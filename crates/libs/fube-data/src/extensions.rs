@@ -96,7 +96,8 @@ pub struct ReplicationEndpointOptions {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StateProviderCapabilities {
     /// Copy receives the inclusive assigned horizon; replication starts at
-    /// assigned+1. The default classic horizon is max(committed, previous quorum).
+    /// assigned+1. Classic copy uses the greater of current commitment and
+    /// the committed high-water mark saved at configuration installation.
     pub supports_copy_until_latest_lsn: bool,
 }
 

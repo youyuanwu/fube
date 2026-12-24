@@ -78,6 +78,7 @@ use crate::extensions::{ReplayCheckpointProvider, ReplayOperation};
 use crate::{
     queue::OperationQueue,
     quorum::{configuration_progress, ConfigurationProgress, PeerProgress},
+    replication_queue_manager::ReplicationQueueManager,
     replicator_state::{ReplicatorState, RoleTransition, Shutdown},
     transport::{Incoming, PeerTransport, SourceTarget},
     wire::{Actor, Body, Endpoint, NativeOperationKind, Packet, WireOperation},
@@ -1764,7 +1765,7 @@ struct Owner {
     settings: Settings,
     capabilities: crate::extensions::StateProviderCapabilities,
     shared: Arc<Shared>,
-    queue: OperationQueue,
+    queue: ReplicationQueueManager,
     charges: BTreeMap<i64, Arc<Charge>>,
     completions: BTreeMap<i64, watch::Sender<Option<Result<i64>>>>,
     state: ReplicatorState,
@@ -1773,8 +1774,6 @@ struct Owner {
     copy_done: bool,
     current: Option<ReplicaSetConfiguration>,
     previous: Option<ReplicaSetConfiguration>,
-    previous_quorum: i64,
-    catch_up_fence: i64,
     peers: HashMap<i64, Peer>,
     tombstones: HashSet<(Actor, i64)>,
     session: u64,
@@ -1855,7 +1854,7 @@ impl Owner {
             settings,
             capabilities,
             shared,
-            queue,
+            queue: ReplicationQueueManager::new(queue),
             charges: BTreeMap::new(),
             completions: BTreeMap::new(),
             state: ReplicatorState::new(),
@@ -1864,8 +1863,6 @@ impl Owner {
             copy_done: false,
             current: None,
             previous: None,
-            previous_quorum: 0,
-            catch_up_fence: 0,
             peers: HashMap::new(),
             tombstones: HashSet::new(),
             session: 0,
@@ -2360,7 +2357,7 @@ impl Owner {
         }
         *self.shared.snapshot.lock().unwrap() = EngineSnapshot {
             state: self.state,
-            queue_initialized: self.queue.is_initialized(),
+            queue_initialized: self.queue.history().is_initialized(),
             role: self.state.role(),
             epoch: self.epoch,
             progress,
@@ -2637,7 +2634,7 @@ impl Owner {
                 }
                 let role = role.unwrap_or(self.state.role());
                 if action == Some(RoleTransition::CreateInitialPrimary)
-                    && !self.queue.is_initialized()
+                    && !self.queue.history().is_initialized()
                 {
                     let Some(initial) = self.initial_progress else {
                         let _ = reply.send(Err(Error::InvalidInput(
@@ -2662,16 +2659,11 @@ impl Owner {
                     self.fail(error);
                     return;
                 }
-                if action == Some(RoleTransition::DemotePrimaryToSecondary)
-                    && self.queue.progress().assigned != self.queue.progress().committed
-                {
-                    // Native queue transfer requires no uncommitted tail.
-                    // Refuse without retiring accepted writes or their epoch:
-                    // the caller may drain commitment and retry the transition.
-                    let _ = reply.send(Err(Error::InvalidInput(
-                        "primary demotion requires all assigned operations committed",
-                    )));
-                    return;
+                if action == Some(RoleTransition::DemotePrimaryToSecondary) {
+                    if let Err(error) = self.queue.validate_demotion() {
+                        let _ = reply.send(Err(error));
+                        return;
+                    }
                 }
                 let boundary = if self.state.role() == ReplicaRole::Primary {
                     self.queue.progress().assigned
@@ -3141,11 +3133,6 @@ impl Owner {
                 ));
             }
         }
-        if let Some(previous) = &self.previous {
-            if let Some(progress) = self.progress_for(previous, true) {
-                self.previous_quorum = self.previous_quorum.max(progress.quorum);
-            }
-        }
         for id in retiring {
             self.retire_peer(id, Error::Closed);
         }
@@ -3201,19 +3188,11 @@ impl Owner {
                 peer.build = None;
             }
         }
+        self.queue.snapshot_configuration();
         self.current = Some(current);
         // Updating CC alone terminates the prior joint configuration, just as
         // the native UpdateCurrentReplicaSetConfiguration control does.
         self.previous = previous.filter(|configuration| configuration.write_quorum != 0);
-        // Native UpdateCatchupCompletionLSN snapshots LastSequenceNumber at
-        // every configuration installation, not merely previous apply quorum.
-        self.catch_up_fence = self.catch_up_fence.max(self.queue.progress().assigned);
-        if let Some(previous) = &self.previous {
-            if let Some(progress) = self.progress_for(previous, true) {
-                self.previous_quorum = self.previous_quorum.max(progress.quorum);
-                self.catch_up_fence = self.catch_up_fence.max(progress.quorum);
-            }
-        }
         self.send_replication();
         Ok(())
     }
@@ -3295,19 +3274,9 @@ impl Owner {
         if !self.peers.contains_key(&id) && self.peers.len() >= self.settings.connections {
             return Err(Error::ResourceLimit("peer sessions"));
         }
-        let horizon = if self.capabilities.supports_copy_until_latest_lsn {
-            self.queue.progress().assigned
-        } else {
-            self.queue.progress().committed.max(self.previous_quorum)
-        };
-        if horizon > self.queue.progress().assigned {
-            return Err(Error::Protocol("copy horizon beyond assigned history"));
-        }
-        if horizon + 1 < self.queue.progress().first_retained
-            && horizon < self.queue.progress().assigned
-        {
-            return Err(Error::ResourceLimit("copy replication history unavailable"));
-        }
+        let horizon = self
+            .queue
+            .copy_horizon(self.capabilities.supports_copy_until_latest_lsn)?;
         // The owner and external submits hold the same admission mutex. Queued
         // writes already own their charges, so this probe covers either ordering
         // of a build/submit race, before any peer or transport state is changed.
@@ -3496,6 +3465,7 @@ impl Owner {
             }
             for entry in self
                 .queue
+                .history()
                 .range(from)
                 .take(self.settings.provider_operations)
             {
@@ -3603,7 +3573,7 @@ impl Owner {
             && self.control.is_none()
             && progress.assigned > 0
             && progress.completed == progress.assigned
-            && self.queue.get(progress.assigned).is_none()
+            && self.queue.history().get(progress.assigned).is_none()
             && self.peers.values().any(|peer| {
                 peer.configured
                     && !peer.cleanup_required
@@ -3714,7 +3684,7 @@ impl Owner {
                 if self.transport.register_peer(&from).is_err() {
                     return;
                 }
-                let initialized = if self.queue.is_initialized() {
+                let initialized = if self.queue.history().is_initialized() {
                     self.queue.reset(start - 1)
                 } else {
                     self.queue.initialize(start - 1)
@@ -3805,7 +3775,7 @@ impl Owner {
                 copy.source = Some(source);
                 for operation in operations {
                     if operation.sequence <= self.dispatched {
-                        if let Some(old) = self.queue.get(operation.sequence) {
+                        if let Some(old) = self.queue.history().get(operation.sequence) {
                             if old.epoch != operation_epoch
                                 || old.data.to_segments() != operation.data
                             {
@@ -3825,10 +3795,18 @@ impl Owner {
                         Ok(data) => data,
                         Err(_) => return,
                     };
-                    let exists = self.queue.get(operation.sequence).is_some();
+                    let exists = self.queue.history().get(operation.sequence).is_some();
                     let charge = if exists {
                         None
                     } else {
+                        match self.queue.prepare_receive(operation.sequence, &data) {
+                            Ok(Some(through)) => self.charges.retain(|lsn, _| *lsn > through),
+                            Ok(None) => {}
+                            Err(error) => {
+                                self.fail(error);
+                                return;
+                            }
+                        }
                         match self.shared.budget.acquire_data(
                             data.retained_bytes(),
                             &self.settings,
@@ -4275,6 +4253,7 @@ impl Owner {
             }
             let entry = self
                 .queue
+                .history()
                 .get(next)
                 .ok_or(Error::Protocol("missing received dispatch entry"))?
                 .clone();
@@ -4404,6 +4383,7 @@ impl Owner {
         {
             if let Some(epoch) = self.membership().ok().and_then(|facts| facts.singleton) {
                 if Some(epoch) == self.epoch {
+                    self.queue.snapshot_configuration();
                     self.current = Some(ReplicaSetConfiguration {
                         epoch,
                         replicas: Vec::new(),
@@ -4489,15 +4469,8 @@ impl Owner {
             self.update_commit()?;
             self.advance_builds()?;
         }
-        if self.state.role() != ReplicaRole::Primary {
-            let release = self
-                .announced_completed
-                .min(self.queue.progress().applied)
-                .max(self.queue.progress().completed);
-            if self.copy_done && release > self.queue.progress().completed {
-                self.queue.commit(release)?;
-                self.queue.complete(release)?;
-                self.queue.release_through(release)?;
+        if self.state.has_secondary() && self.copy_done {
+            if let Some(release) = self.queue.release_secondary(self.announced_completed)? {
                 self.charges.retain(|sequence, _| *sequence > release);
             }
         }
@@ -4517,7 +4490,7 @@ impl Owner {
             })
         });
         let ready_quorum = catchup_current.is_some_and(|progress| {
-            progress.quorum >= self.catch_up_fence
+            progress.quorum >= self.queue.catch_up_target()
                 && self
                     .current
                     .as_ref()
@@ -5005,12 +4978,8 @@ impl Owner {
                     return Err(error);
                 }
                 if self.state.role() != ReplicaRole::Primary && role != ReplicaRole::None {
-                    self.queue.truncate_after(boundary)?;
-                    self.charges.retain(|sequence, _| *sequence <= boundary);
                     if role == ReplicaRole::Primary {
-                        self.queue.commit(boundary)?;
-                        self.catch_up_fence = boundary;
-                        self.previous_quorum = boundary;
+                        self.queue.promote(boundary)?;
                         self.current = None;
                         self.previous = None;
                         for peer in self.peers.values_mut() {
@@ -5023,7 +4992,10 @@ impl Owner {
                             peer.configured = false;
                             peer.native_catchup_prefix = 0;
                         }
+                    } else {
+                        self.queue.discard_out_of_order(boundary)?;
                     }
+                    self.charges.retain(|sequence, _| *sequence <= boundary);
                 }
                 if role != self.state.role() || self.epoch != Some(epoch) {
                     self.shared.revision.fetch_add(1, Ordering::AcqRel);
@@ -5036,11 +5008,10 @@ impl Owner {
                     self.current = None;
                     self.previous = None;
                     if role == ReplicaRole::ActiveSecondary {
-                        self.queue.reset(boundary)?;
-                        self.charges.clear();
+                        self.queue.demote()?;
                         self.dispatched = boundary;
                         self.secondary = None;
-                        self.announced_completed = boundary;
+                        self.announced_completed = self.queue.progress().completed;
                         let (replication_tx, replication_rx) =
                             mpsc::channel(self.settings.provider_operations);
                         let (copy_tx, copy_rx) = mpsc::channel(self.settings.provider_operations);
@@ -5106,8 +5077,6 @@ impl Owner {
                     self.queue.reset(authoritative)?;
                     self.charges.clear();
                     self.dispatched = authoritative;
-                    self.previous_quorum = authoritative;
-                    self.catch_up_fence = authoritative;
                     self.current = None;
                     self.previous = None;
                     let ids: Vec<_> = self.peers.keys().copied().collect();
@@ -5148,31 +5117,14 @@ impl Owner {
         };
         let previous = match &self.previous {
             Some(configuration) => match self.progress_for(configuration, true) {
-                Some(progress) => {
-                    self.previous_quorum = self.previous_quorum.max(progress.quorum);
-                    Some(progress)
-                }
+                Some(progress) => Some(progress),
                 None => return Ok(()),
             },
             None => None,
         };
-        let commit = current
-            .quorum
-            .min(previous.map_or(i64::MAX, |p| p.quorum))
-            .max(self.queue.progress().completed);
-        let _ = self.queue.commit(commit)?;
-        let completed: Vec<_> = self
-            .completions
-            .range(..=commit)
-            .map(|(&sequence, _)| sequence)
-            .collect();
-        for sequence in completed {
-            if let Some(completion) = self.completions.remove(&sequence) {
-                complete_replication(&completion, Ok(sequence));
-            }
-        }
-        let mut release = commit
-            .min(current.all_received)
+        let quorum = current.quorum.min(previous.map_or(i64::MAX, |p| p.quorum));
+        let mut release = current
+            .all_received
             .min(previous.map_or(i64::MAX, |p| p.all_received));
         for peer in self.peers.values() {
             if let Some(build) = &peer.build {
@@ -5192,10 +5144,13 @@ impl Owner {
                 }
             }
         }
-        release = release.max(self.queue.progress().completed);
-        if release > self.queue.progress().completed {
-            self.queue.complete(release)?;
-            self.queue.release_through(release)?;
+        let update = self.queue.update(quorum, release)?;
+        for sequence in update.newly_committed {
+            if let Some(completion) = self.completions.remove(&sequence) {
+                complete_replication(&completion, Ok(sequence));
+            }
+        }
+        if let Some(release) = update.released_through {
             self.charges.retain(|sequence, _| *sequence > release);
         }
         Ok(())

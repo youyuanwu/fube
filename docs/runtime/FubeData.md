@@ -5,8 +5,9 @@ while keeping one serialized Rust engine per replica. Refactor the existing
 crate in place, preserving its public API, transport and runtime integration.
 
 This is the **target design**. [ReplicatorState](../../crates/libs/fube-data/src/replicator_state.rs)
-now owns lifecycle transitions and role eligibility. The [engine owner](../../crates/libs/fube-data/src/engine.rs)
-still handles most primary and secondary protocol decisions.
+owns lifecycle transitions and role eligibility. [ReplicationQueueManager](../../crates/libs/fube-data/src/replication_queue_manager.rs)
+owns queue policy. The [engine owner](../../crates/libs/fube-data/src/engine.rs)
+still coordinates receivers and peer sessions.
 
 ## Scope and authority
 
@@ -72,8 +73,9 @@ Commitment, catch-up and release of retained history are separate decisions.
 ### Copy horizon and build completion
 
 The primary queue manager chooses which operations belong in the initial
-snapshot and which follow through replication. Classic copy uses committed
-progress saved at configuration changes and current commitment. Only an
+snapshot and which follow through replication. Classic copy uses the greater
+of current commitment and committed progress saved at configuration changes,
+not live votes from the previous configuration alone. Only an
 explicitly capable provider can copy through the latest assigned operation.
 
 The secondary delivers copy and replication independently. Copy end-of-stream
@@ -85,12 +87,13 @@ to acknowledge the copy and the required replication progress.
 Validate each transition before changing state. Only a live secondary exposes
 operation streams. Idle-to-active retains them; promotion to primary drains
 outstanding replication. Removal cancels work without requiring a finished
-copy. Demotion creates fresh streams and should transfer eligible queue history.
+copy. Demotion creates fresh streams and retains committed queue history
+within the secondary's capacity without applying those operations again.
 Retired streams and late ACKs cannot affect a new role.
 
 ## Migration and verification
 
-Next, extract primary queue policy, secondary receivers and primary sessions.
+Next, extract secondary receivers and primary sessions.
 Keep scheduling and cleanup in the engine. Separate
 structural changes from fixes to observable behavior.
 

@@ -120,6 +120,7 @@ mod owned_lifecycle;
 pub mod provider;
 mod queue;
 mod quorum;
+mod replication_queue_manager;
 mod replicator_state;
 mod supervised;
 /// Low-level bounded peer protocol tooling for source-contract fixtures and

@@ -928,9 +928,9 @@ This is an existing local provider capability, not a new peer negotiation.
 `native.create_replicator_with_capabilities`
 ([construction](../../crates/libs/fube-runtime/src/replication.rs#L205-L272)).
 Its true flag selects assigned+1 replication start and inclusive assigned
-provider horizon. The [classic path](../../crates/libs/fube-data/src/engine.rs#L3243)
-has a separate [configuration snapshot correction](FubeData.md#copy-horizon-and-build-completion)
-planned; it does not change the latest-assigned capability.
+provider horizon. The [queue manager](../../crates/libs/fube-data/src/replication_queue_manager.rs)
+uses [configuration-time committed progress](FubeData.md#copy-horizon-and-build-completion)
+for classic copy without changing the latest-assigned capability.
 The provider factory keeps the exact requested argument, volatile null context,
 supervision/bounds and enumeration-EOS finish-tail snapshot. A staged upper
 provider owns checkpoint horizon extension and its metadata, not a fabricated
