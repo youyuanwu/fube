@@ -423,23 +423,37 @@ async fn t05_interleaved_chains_can_apply_concurrently_without_cross_tx_total_or
         lsns(manager.activity(7).node.constituents().unwrap()),
         vec![2, 4]
     );
-    let b_gate = Completion::new();
+    let first_apply = Completion::new();
     point.inject_apply(ApplyPlan {
-        gate: Some(b_gate.clone()),
+        gate: Some(first_apply.clone()),
         ..ApplyPlan::default()
     });
     manager.flush(Ok(()));
-    assert!(manager.activity(7).apply.wait().await.is_ok());
-    assert!(!manager.activity(6).apply.is_completed());
-    assert_eq!(point.versions(10)[0].commit, 7);
-    assert!(point.versions(20).is_empty());
+    let a_end = manager.activity(7);
+    let b_end = manager.activity(6);
+    // The native dispatcher does not order independent chains by End LSN.
+    let (ready_key, held_key, ready_lsn) = tokio::select! {
+        result = a_end.apply.wait() => {
+            assert!(result.is_ok() && !b_end.apply.is_completed());
+            (10, 20, 7)
+        }
+        result = b_end.apply.wait() => {
+            assert!(result.is_ok() && !a_end.apply.is_completed());
+            (20, 10, 6)
+        }
+        _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("independent chain stalled"),
+    };
+    assert_eq!(point.versions(ready_key)[0].commit, ready_lsn);
+    assert!(point.versions(held_key).is_empty());
+    assert!(!manager.activity(8).apply.is_completed());
+    first_apply.complete(Ok(()));
+    assert!(a_end.apply.wait().await.is_ok());
+    assert!(b_end.apply.wait().await.is_ok());
     let per_tx_a: Vec<_> = applies(&point)
         .into_iter()
         .filter(|(_, _, id)| *id == aid)
         .collect();
     assert_eq!(per_tx_a, vec![(2, 7, aid), (4, 7, aid)]);
-    b_gate.complete(Ok(()));
-    assert!(manager.activity(6).apply.wait().await.is_ok());
     let per_tx_b: Vec<_> = applies(&point)
         .into_iter()
         .filter(|(_, _, id)| *id == bid)
@@ -1284,6 +1298,71 @@ async fn s04_pending_demotion_cleanup_takes_only_operations_latest_backwards_ret
         vec![op2.capture, op1.capture, begin.capture]
     );
     transaction.dispose().unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn dispatch_pause_drains_the_published_barrier_before_provider_role_change() {
+    let (manager, point) = fixture();
+    let writer = manager.new_transaction().unwrap();
+    add(&point, &writer, 10, 100);
+    let gate = Completion::new();
+    point.inject_apply(ApplyPlan {
+        gate: Some(gate.clone()),
+        ..ApplyPlan::default()
+    });
+    let commit = writer.commit();
+    let barrier = manager.barrier(0).unwrap();
+    manager.flush(Ok(()));
+    assert!(!barrier.apply.is_completed());
+
+    let pause = manager.pause_dispatch();
+    tokio::pin!(pause);
+    tokio::select! {
+        biased;
+        _ = &mut pause => panic!("dispatch paused before the active group drained"),
+        _ = tokio::task::yield_now() => {}
+    }
+    gate.complete(Ok(()));
+    let paused = tokio::time::timeout(Duration::from_secs(2), pause)
+        .await
+        .unwrap()
+        .unwrap();
+    let applied = barrier.apply.is_completed();
+    let version = manager.version();
+    assert!(!barrier.replication.is_completed());
+    let next = manager.new_transaction().unwrap();
+    add(&point, &next, 20, 200);
+    let next_commit = next.commit();
+    let next_barrier = manager.barrier(0).unwrap();
+    manager.flush(Ok(()));
+    assert!(point.versions(20).is_empty());
+    assert!(!next_barrier.apply.is_completed());
+    drop(paused);
+    finish(&manager).await;
+    observe(commit).await.unwrap();
+    observe(next_commit).await.unwrap();
+    assert_eq!(point.versions(20)[0].value, 200);
+    next.dispose().unwrap();
+    writer.dispose().unwrap();
+    assert!(
+        applied,
+        "pause split the transaction group from its barrier"
+    );
+    assert_eq!(version, barrier.node.lsn());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn dispatch_pause_does_not_hold_a_barrier_without_a_transaction_group() {
+    let (manager, _) = fixture();
+    let paused = manager.pause_dispatch().await.unwrap();
+    let barrier = manager.barrier(0).unwrap();
+    manager.flush(Ok(()));
+    let applied = tokio::time::timeout(Duration::from_secs(1), barrier.apply.wait()).await;
+    drop(paused);
+    finish(&manager).await;
+    assert!(applied
+        .expect("standalone barrier blocked by a role callback")
+        .is_ok());
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -2676,6 +2755,10 @@ async fn secondary_unlock_failure_is_inside_group_and_suppresses_following_barri
     single.processing.wait().await;
     code(
         barrier.apply.wait().await.as_ref().clone(),
+        Status::InvalidOperation,
+    );
+    code(
+        manager.pause_dispatch().await.map(drop),
         Status::InvalidOperation,
     );
     barrier.processing.wait().await;

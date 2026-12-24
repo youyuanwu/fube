@@ -16,6 +16,7 @@ pub(crate) mod copy_codec;
 pub(crate) mod copy_sender;
 pub(crate) mod identity;
 pub(crate) mod limits;
+mod log_records_dispatcher;
 pub(crate) mod maintenance;
 pub(crate) mod map;
 pub(crate) mod memory_log;

@@ -100,6 +100,8 @@ The volatile secondary drains copy before reading live replication:
    Release each lower capture before polling again. This profile does not
    require commit Apply before a live ACK.
 4. Idle-to-active keeps the stream generation and waits for copy completion.
+   Before the provider role callback, [pause dispatch](FubeTxnA0.md#dispatch-apply-and-unlock)
+   and check the last transaction group's barrier Apply result.
    Promotion drains replication too, then starts [primary reconciliation](FubeDataV2Design.md#primary-establishment).
    The log can advance without a client write. Do not assume that the
    bootstrap LSN is still current when the role callback returns.

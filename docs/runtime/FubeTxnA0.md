@@ -76,12 +76,19 @@ distinguish a real gap from a request naming an LSN that was never assigned.
 
 ## Dispatch, Apply and Unlock
 
-The [processor](../../crates/libs/fube-txn/src/kernel/processor.rs) groups
-flushed records at explicit boundaries. Within a group, independent
-transactions may run concurrently. Operations on one chain stay ordered.
-The [dispatcher][dispatch] publishes the Apply fence for the following
-barrier before launching the group. The visible barrier version advances
-only after the preceding group finishes the required processing.
+The [dispatcher](../../crates/libs/fube-txn/src/kernel/log_records_dispatcher.rs)
+collects flushed records across batches until a Barrier, UpdateEpoch,
+BeginCheckpoint or Information record. Following the [native dispatcher][dispatch],
+it publishes that boundary's Apply fence before starting a nonempty group.
+Each transaction runs in log order; independent chains can overlap. The
+[processor](../../crates/libs/fube-txn/src/kernel/processor.rs) advances the
+visible version only after the group drains. A failed batch releases the
+successful prefix without publishing a new fence.
+
+A [role-change pause][pause] waits for the last published boundary's Apply
+result, including any failure, but not its quorum result. It blocks the next
+transaction group until the provider callback returns. A standalone barrier
+with no preceding group can still complete.
 
 Apply runs for a single-operation Begin or a committed End, not for each
 uncommitted write. Each provider receives the constituent operation's LSN
@@ -151,4 +158,5 @@ cargo fmt --all -- --check
 
 [writer]: https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/logrecordlib/LogRecord.cpp#L845-L873
 [dispatch]: https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/loggingreplicator/ParallelLogRecordsDispatcher.cpp#L111-L320
+[pause]: https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/loggingreplicator/LogRecordsDispatcher.cpp#L185-L285
 [completion]: https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/loggingreplicator/TransactionManager.cpp#L480-L527

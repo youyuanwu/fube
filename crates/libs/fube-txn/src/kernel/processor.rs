@@ -2,14 +2,12 @@
 // Licensed under the MIT License.
 
 //! Admitted-record processing from SF 51a7703 OperationProcessor.cpp:366–1027.
-//! ParallelLogRecordsDispatcher.cpp:111–320 retains successful flush prefixes
-//! until a boundary, publishes its Apply fence before the preceding parallel
-//! transaction group, then identifies the boundary after group processing.
 //! RoleContextDrainState.cpp:54–68 closes lower writes before one-shot reporting.
 //! Lower sequence assignment/completions and an established role are explicit
 //! offline seams, not a transport, persistence or role-authority implementation.
 
 use super::{
+    log_records_dispatcher::LogRecordsDispatcher,
     map::{RecordNode, TransactionMap},
     provider::ProviderDirectory,
     record::{Record, RecordKind},
@@ -27,7 +25,7 @@ use crate::{
     StateProviderId, Transaction, TransactionBase, TransactionId, TryRemoveVersionResult,
 };
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::VecDeque,
     sync::{
         atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
         Arc, Mutex, Weak,
@@ -102,7 +100,7 @@ impl KernelManager {
         self.map.set_covered(metadata.checkpoint);
         self.covered_prefix
             .store(metadata.checkpoint, Ordering::Release);
-        *self.dispatch.lock().unwrap() = DispatchState::default();
+        self.dispatcher.reset();
         self.last_barrier
             .store(metadata.starting, Ordering::Release);
         self.stable.store(metadata.checkpoint, Ordering::Release);
@@ -356,18 +354,6 @@ impl Activity {
     }
 }
 
-#[derive(Default)]
-struct DispatchState {
-    pending: Vec<Arc<Activity>>,
-    flushed: VecDeque<(Arc<Activity>, Result<()>)>,
-    running: bool,
-}
-
-enum DispatchAction {
-    Group(Vec<Arc<Activity>>),
-    Failed(Arc<Activity>, Error),
-}
-
 type CommitCallback = Arc<dyn Fn(Arc<dyn TransactionBase>) + Send + Sync>;
 struct AccessState {
     application: bool,
@@ -414,14 +400,13 @@ pub(crate) struct KernelManager {
     replica_role: Mutex<ReplicaRole>,
     covered_prefix: AtomicI64,
     log: ReplicatedLogManager,
-    dispatch: Mutex<DispatchState>,
+    dispatcher: LogRecordsDispatcher,
     last_barrier: Arc<AtomicI64>,
     stable: AtomicI64,
     notifications: Mutex<Vec<(TransactionId, SequenceNumber)>>,
     commit_callback: Mutex<Option<CommitCallback>>,
     access: Mutex<AccessState>,
     cleanup: Arc<CleanupState>,
-    dispatch_gate: Arc<tokio::sync::RwLock<()>>,
     write_access: Mutex<Option<WriteAccessCheck>>,
     unregister_error: Mutex<Option<Error>>,
 }
@@ -473,7 +458,7 @@ impl KernelManager {
             #[cfg(test)]
             physical_insertion_pause: Mutex::new(None),
             log: ReplicatedLogManager::new(tail),
-            dispatch: Mutex::new(DispatchState::default()),
+            dispatcher: LogRecordsDispatcher::default(),
             last_barrier,
             stable: AtomicI64::new(0),
             notifications: Mutex::new(Vec::new()),
@@ -486,7 +471,6 @@ impl KernelManager {
                 state: Mutex::new((true, 0)),
                 changed: tokio::sync::Notify::new(),
             }),
-            dispatch_gate: Arc::new(tokio::sync::RwLock::new(())),
             write_access: Mutex::new(None),
             commit_callback: Mutex::new(None),
             unregister_error: Mutex::new(None),
@@ -660,10 +644,8 @@ impl KernelManager {
         }
         Ok(())
     }
-    pub(crate) async fn pause_dispatch(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
-        // Native DrainAndPauseDispatch waits the prior group and blocks only
-        // dispatcher/provider-role overlap, not independent transaction groups.
-        self.dispatch_gate.clone().write_owned().await
+    pub(crate) async fn pause_dispatch(&self) -> Result<impl Drop + '_> {
+        self.dispatcher.drain_and_pause().await
     }
     pub(crate) fn epoch(&self) -> Epoch {
         self.log.epoch()
@@ -1016,11 +998,7 @@ impl KernelManager {
                     .recv_timeout(std::time::Duration::from_secs(2))
                     .expect("flush probe released");
             }
-            // Native flushed-batch order is one publication boundary. Do not
-            // release log before enqueue: a later Barrier could otherwise
-            // overtake this extracted prefix. No Apply/provider runs here.
-            let mut dispatch = self.dispatch.lock().expect("dispatch poisoned");
-            dispatch.flushed.extend(batch.into_iter().map(|activity| {
+            for activity in &batch {
                 // Native completes each actual owned record with its failed
                 // writer status, then dispatches it (LoggingReplicatorImpl.cpp:
                 // 1306–1337). First global flush result must not hide local I/O.
@@ -1028,122 +1006,34 @@ impl KernelManager {
                     self.faults.process_log_error(self.role(), error.clone());
                 }
                 activity.flush.complete(flushed.clone());
-                (activity, flushed.clone())
-            }));
-            let launch = !dispatch.running;
-            dispatch.running = true;
-            launch
+            }
+            self.dispatcher.enqueue(batch, flushed)
         });
         if !launch {
             return;
         }
         let manager = self.shared();
         drop(own(Box::pin(async move {
-            manager.run_dispatcher().await;
+            manager.dispatcher.run(&manager).await;
             Ok(())
         })));
     }
 
-    fn next_dispatch(&self) -> Option<DispatchAction> {
-        let mut dispatch = self.dispatch.lock().expect("dispatch poisoned");
-        loop {
-            let Some((activity, flush)) = dispatch.flushed.front().cloned() else {
-                dispatch.running = false;
-                return None;
-            };
-            if let Err(error) = flush {
-                if !dispatch.pending.is_empty() {
-                    // A failed batch releases the successfully flushed prefix,
-                    // but does not publish a fabricated barrier/fence.
-                    return Some(DispatchAction::Group(std::mem::take(&mut dispatch.pending)));
-                }
-                dispatch.flushed.pop_front();
-                return Some(DispatchAction::Failed(activity, error));
-            }
-            if Self::is_boundary(&activity) {
-                if !dispatch.pending.is_empty() {
-                    self.versions
-                        .update_dispatching_barrier(activity.apply.clone());
-                    // Leave the boundary queued until its preceding group has
-                    // finished ProcessLoggedRecord (Apply only on primary).
-                    return Some(DispatchAction::Group(std::mem::take(&mut dispatch.pending)));
-                }
-                dispatch.flushed.pop_front();
-                return Some(DispatchAction::Group(vec![activity]));
-            }
-            dispatch.flushed.pop_front();
-            dispatch.pending.push(activity);
+    pub(super) async fn process_immediately(&self, activity: &Activity, flush: Result<()>) {
+        let failed_flush = flush.is_err();
+        if !failed_flush {
+            self.last_barrier
+                .store(activity.node.lsn(), Ordering::Release);
         }
-    }
-
-    fn is_boundary(activity: &Activity) -> bool {
-        matches!(
-            activity.node.record().kind,
-            RecordKind::Barrier { .. }
-                | RecordKind::UpdateEpoch { .. }
-                | RecordKind::Physical {
-                    native_type: 7 | 12,
-                    ..
-                }
-        )
-    }
-
-    async fn run_dispatcher(&self) {
-        loop {
-            let _dispatch = self.dispatch_gate.read().await;
-            let Some(action) = self.next_dispatch() else {
-                break;
-            };
-            match action {
-                DispatchAction::Failed(activity, error) => {
-                    if activity.checkpoint_prepared.lock().unwrap().is_some() {
-                        activity.checkpoint_entered.complete(Err(error));
-                    } else {
-                        self.process_immediately(&activity, Err(error), true);
-                    }
-                }
-                DispatchAction::Group(group) => {
-                    let mut transactions = BTreeMap::new();
-                    let mut completions = Vec::new();
-                    for activity in group {
-                        if Self::is_boundary(&activity) {
-                            // IdentifyProcessingMode, not fence publication,
-                            // advances GetVersion through a completed group.
-                            self.last_barrier
-                                .store(activity.node.lsn(), Ordering::Release);
-                            let prepared = activity.checkpoint_prepared.lock().unwrap().clone();
-                            if let Some(prepared) = prepared {
-                                activity
-                                    .checkpoint_entered
-                                    .complete(self.faults.service_error().map_or(Ok(()), Err));
-                                let _ = prepared.wait().await;
-                            } else {
-                                self.process_immediately(
-                                    &activity,
-                                    self.faults.service_error().map_or(Ok(()), Err),
-                                    false,
-                                );
-                            }
-                        } else {
-                            let id = activity
-                                .node
-                                .transaction_id()
-                                .expect("ordinary transaction");
-                            let previous = transactions.get(&id).cloned();
-                            let completion = self.dispatch(activity, previous);
-                            transactions.insert(id, completion.clone());
-                            completions.push(completion);
-                        }
-                    }
-                    for completion in completions {
-                        let _ = completion.wait().await;
-                    }
-                }
+        let result = flush.and_then(|_| self.faults.service_error().map_or(Ok(()), Err));
+        let prepared = activity.checkpoint_prepared.lock().unwrap().clone();
+        if let Some(prepared) = prepared {
+            activity.checkpoint_entered.complete(result);
+            if !failed_flush {
+                let _ = prepared.wait().await;
             }
+            return;
         }
-    }
-
-    fn process_immediately(&self, activity: &Activity, result: Result<()>, failed_flush: bool) {
         activity.apply.complete(result.clone());
         if !activity.primary {
             if result.is_ok() {
@@ -1166,38 +1056,22 @@ impl KernelManager {
         }
     }
 
-    fn dispatch(
-        &self,
-        activity: Arc<Activity>,
-        previous: Option<Completion<()>>,
-    ) -> Completion<()> {
-        let completion = Completion::new();
-        let dispatched = completion.clone();
-        let manager = self.shared();
-        drop(own(Box::pin(async move {
-            if let Some(previous) = previous {
-                let _ = previous.wait().await;
-            }
-            let result = if let Some(error) = manager.faults.service_error() {
-                Err(error)
-            } else {
-                match manager.apply(&activity.node).await {
-                    Err(error) => Err(manager.faults.process_service_error(manager.role(), error)),
-                    success => success,
-                }
-            };
-            activity.apply.complete(result.clone());
-            if !activity.primary {
-                let _ = manager.unlock(&activity.node);
-                activity.processing.complete(Ok(()));
-                activity
-                    .result
-                    .complete(result.map(|_| activity.node.lsn()));
-            }
-            dispatched.complete(Ok(()));
-            Ok(())
-        })));
-        completion
+    pub(super) async fn process_logged_record(&self, activity: &Activity) {
+        let result = if let Some(error) = self.faults.service_error() {
+            Err(error)
+        } else {
+            self.apply(&activity.node)
+                .await
+                .map_err(|error| self.faults.process_service_error(self.role(), error))
+        };
+        activity.apply.complete(result.clone());
+        if !activity.primary {
+            let _ = self.unlock(&activity.node);
+            activity.processing.complete(Ok(()));
+            activity
+                .result
+                .complete(result.map(|_| activity.node.lsn()));
+        }
     }
 
     async fn apply(&self, node: &Arc<RecordNode>) -> Result<()> {

@@ -473,7 +473,7 @@ impl VolatileRuntime {
             if let Some(generation) = &generation {
                 generation.copy_done.wait().await.as_ref().clone()?;
             }
-            let _pause = self.owner.manager.pause_dispatch().await;
+            let _pause = self.owner.manager.pause_dispatch().await?;
             if let Err(error) = self.provider_role(role, cancellation).await {
                 self.owner
                     .manager
@@ -505,7 +505,7 @@ impl VolatileRuntime {
                 self.logging().stop().await;
             }
             *self.generation.lock().unwrap() = None;
-            let _pause = self.owner.manager.pause_dispatch().await;
+            let _pause = self.owner.manager.pause_dispatch().await?;
             self.owner.manager.set_role(role);
             self.maintenance().resume();
             if role == ReplicaRole::Primary {

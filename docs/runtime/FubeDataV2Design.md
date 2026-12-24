@@ -49,7 +49,7 @@ make several of these decisions together.
 | LoggingReplicator | Role changes, primary establishment, admission and shutdown | [Primary election](../../crates/libs/fube-txn/src/kernel/primary_election.rs), [runtime](../../crates/libs/fube-txn/src/kernel/runtime.rs), [lower adapter](../../crates/libs/fube-txn/src/kernel/runtime_lower.rs) |
 | ReplicatedLogManager / LogManager | Ordered publication, epochs, log positions and flush | [Replicated log](../../crates/libs/fube-txn/src/kernel/replicated_log_manager.rs), [memory log](../../crates/libs/fube-txn/src/kernel/memory_log.rs) |
 | TransactionManager / TransactionMap | Begin, incremental operations, End, pending chains and completion | [Transaction manager](../../crates/libs/fube-txn/src/kernel/transaction_manager.rs), [map](../../crates/libs/fube-txn/src/kernel/map.rs) |
-| LogRecordsDispatcher | Barrier groups and per-transaction ordering | Processor |
+| LogRecordsDispatcher | Barrier groups, per-transaction ordering and role pauses | [Dispatcher](../../crates/libs/fube-txn/src/kernel/log_records_dispatcher.rs) |
 | OperationProcessor / VersionManager | Apply, Unlock, faults and visibility | Processor, [versions](../../crates/libs/fube-txn/src/kernel/version.rs) |
 | SecondaryDrainManager | Copy and replication ingestion, ACKs and drain completion | Runtime, [copy codec](../../crates/libs/fube-txn/src/kernel/copy_codec.rs) |
 | CheckpointManager | Checkpoint selection, stability, log retention and truncation | [Maintenance](../../crates/libs/fube-txn/src/kernel/maintenance.rs), [copy sender](../../crates/libs/fube-txn/src/kernel/copy_sender.rs) |
@@ -142,7 +142,7 @@ own the right state.
 | 1 | Implemented primary establishment and retirement. | Verify both no-write branches, first-write progress, retries and generation retirement without relying on a specific role-return LSN. |
 | 2 | Extracted ReplicatedLogManager; V1 admission and physical storage remain separate. | Queue-full consumes no LSN. Gaps preserve append order, epoch updates wait only for admitted work, and writer failure retains the assigned record. |
 | 3 | Extracted TransactionManager and guarded primary chain admission. | Invalid chains consume no LSN. Independent transactions interleave; dropping a waiter does not abandon Apply, replication or Unlock. |
-| 4 | Extract LogRecordsDispatcher. | Independent chains overlap; each chain stays ordered; failed batches and barriers release only eligible work. |
+| 4 | Extracted LogRecordsDispatcher and corrected the role-change pause. | Independent chains overlap. A pause drains the active group's barrier Apply, not quorum, and prevents the next group from starting. |
 | 5 | Isolate OperationProcessor and its fault rules. | Hold Apply and quorum independently; verify context replacement, Unlock, failure reporting and version visibility on both roles. |
 | 6 | Extract SecondaryDrainManager. | Verify one-capture progress, interrupted Full copy, copied/live overlap, flush failures, ACK disposal and repeated role cycles. |
 | 7 | Clarify checkpoint selection and truncation ownership. | Exercise reachable thresholds, pending transactions, pinned readers, slow copies and exhausted allocation without losing history. |
