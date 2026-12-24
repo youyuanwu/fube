@@ -416,10 +416,10 @@ impl ReplicaManager {
         Ok(())
     }
 
-    pub(super) fn write_configured(&self, epoch: Option<Epoch>) -> bool {
-        self.current.as_ref().is_some_and(|cc| {
-            cc.local_member && cc.write_quorum > 0 && Some(cc.epoch.primary()) == epoch
-        })
+    pub(super) fn write_configured(&self, epoch: Epoch) -> bool {
+        self.current
+            .as_ref()
+            .is_some_and(|cc| cc.local_member && cc.write_quorum > 0 && cc.epoch.primary() == epoch)
     }
 
     fn progress(

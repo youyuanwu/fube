@@ -12,8 +12,10 @@ track their own delivery and ACK progress. [SecondaryReplicator](../../crates/li
 coordinates both receivers and primary changes. [AckSender](../../crates/libs/fube-data/src/ack_sender.rs)
 schedules replies.
 
-On the primary, [ReplicaManager](../../crates/libs/fube-data/src/replica_manager.rs)
-owns membership, quorum and catch-up. [ReplicationSession](../../crates/libs/fube-data/src/replication_session.rs)
+[PrimaryReplicator](../../crates/libs/fube-data/src/primary_replicator.rs) owns
+write admission, pending completions and the catch-up operation.
+[ReplicaManager](../../crates/libs/fube-data/src/replica_manager.rs) evaluates
+membership, quorum and catch-up progress. [ReplicationSession](../../crates/libs/fube-data/src/replication_session.rs)
 tracks one peer's progress. [CopySender](../../crates/libs/fube-data/src/copy_sender.rs)
 manages its snapshot and build completion. Both use [ReliableOperationSender](../../crates/libs/fube-data/src/reliable_operation_sender.rs)
 for delivery and retries. The [engine owner](../../crates/libs/fube-data/src/engine.rs)
@@ -80,6 +82,8 @@ Current and previous configurations share sessions but vote separately.
 The replica manager admits replacement routes together before retiring voters.
 Even a previous quorum of one can require a remote replica's apply ACK.
 Commitment, catch-up and release of retained history are separate decisions.
+Only one catch-up can be pending on a primary. Cancellation wakes the engine
+without waiting for network traffic, and retirement cancels the pending wait.
 
 StartCopy, copy and replication use independent send windows. Progress expands
 a window; repeated stalls shrink it. Receipt stops payload retries. If only
@@ -119,9 +123,8 @@ Retired streams and late ACKs cannot affect a new role.
 
 ## Migration and verification
 
-Next, extract the primary role and simplify the remaining engine orchestration.
-Keep scheduling and cleanup in the engine. Separate
-structural changes from fixes to observable behavior.
+Next, simplify the remaining engine orchestration and repeat native qualification.
+Keep scheduling and cleanup in the engine.
 
 For each component, compare against the [native V1 source][sf], test its
 decisions without a network, then verify integration through the public API.

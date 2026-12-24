@@ -1379,6 +1379,66 @@ async fn promotion_preserves_an_old_quorum_acknowledged_but_undispatched_write()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn primary_catch_up_has_one_live_owner_and_cancellation_wakes_a_quiet_engine() {
+    let p = engine_with_settings(
+        Uuid::new_v4(),
+        1,
+        Arc::new(Provider::default()),
+        Settings {
+            retry: std::time::Duration::from_secs(2),
+            ..Settings::default()
+        },
+    );
+    initial_primary(&p).await;
+    // No peer, ACK, write or provider job can wake this wait.
+    p.update_current_configuration(configuration(vec![], true, 2), cancel())
+        .await
+        .unwrap();
+    let cancellation = cancel();
+    let first = p.wait_for_catch_up(CatchUpMode::All, cancellation.clone());
+    tokio::pin!(first);
+    assert!(timeout(std::time::Duration::from_millis(30), &mut first)
+        .await
+        .is_err());
+    let overlap = timeout(
+        std::time::Duration::from_millis(500),
+        p.wait_for_catch_up(CatchUpMode::Write, cancel()),
+    )
+    .await
+    .expect("a second catch-up must be rejected, not queued");
+    assert_eq!(
+        overlap.unwrap_err().kind(),
+        fube_core::ErrorKind::InvalidState
+    );
+    cancellation.cancel();
+    let result = timeout(std::time::Duration::from_millis(500), first)
+        .await
+        .expect("cancel must not wait for the retry tick");
+    assert_eq!(result.unwrap_err().kind(), fube_core::ErrorKind::Canceled);
+
+    // A dropped observer must not occupy the next invocation's slot.
+    assert!(timeout(
+        std::time::Duration::from_millis(30),
+        p.wait_for_catch_up(CatchUpMode::All, cancel())
+    )
+    .await
+    .is_err());
+    let next = p.wait_for_catch_up(CatchUpMode::Write, cancel());
+    tokio::pin!(next);
+    assert!(timeout(std::time::Duration::from_millis(30), &mut next)
+        .await
+        .is_err());
+    p.change_role(NEXT_EPOCH, ReplicaRole::ActiveSecondary, cancel())
+        .await
+        .unwrap();
+    assert_eq!(
+        next.await.unwrap_err().kind(),
+        fube_core::ErrorKind::Canceled
+    );
+    abort_owned(&p).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn configuration_captures_preexisting_assigned_fence_but_not_later_writes() {
     for joint in [false, true] {
         let partition = Uuid::new_v4();
