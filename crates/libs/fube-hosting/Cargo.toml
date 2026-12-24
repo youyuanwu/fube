@@ -10,7 +10,7 @@ qualification = []
 
 [dependencies]
 fube-core.workspace = true
-fube-local-host = { path = "../fube-local-host" }
+fube-local-host.workspace = true
 uuid.workspace = true
 furpc.workspace = true
 fubst.workspace = true
@@ -19,8 +19,8 @@ tokio.workspace = true
 tower-service.workspace = true
 
 [dev-dependencies]
-socket2 = { version = "0.6", features = ["all"] }
+socket2.workspace = true
 fube-rap-test-support.workspace = true
-fube-ra = { path = "../fube-ra" }
-fube-ra-store = { path = "../fube-ra-store" }
+fube-ra.workspace = true
+fube-ra-store.workspace = true
 tokio.workspace = true

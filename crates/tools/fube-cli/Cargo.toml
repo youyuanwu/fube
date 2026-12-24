@@ -20,5 +20,5 @@ tokio.workspace = true
 fubst.workspace = true
 fube-rap-test-support.workspace = true
 serde.workspace = true
-libc = "0.2"
+libc.workspace = true
 uuid.workspace = true

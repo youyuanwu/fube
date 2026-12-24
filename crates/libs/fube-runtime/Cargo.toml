@@ -15,18 +15,18 @@ fubst.workspace = true
 serde.workspace = true
 tokio.workspace = true
 uuid.workspace = true
-libc = "0.2"
-roxmltree = "0.21"
-http = "1"
-tower-service = "0.3"
+libc.workspace = true
+roxmltree.workspace = true
+http.workspace = true
+tower-service.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
 fube-rap-test-support.workspace = true
 # Integration tests use the same nominal runtime types as the RAP harness.
-fube-runtime = { path = ".", features = ["test-hooks"] }
-fube-hosting = { path = "../fube-hosting" }
-fube-node = { path = "../fube-node" }
-fube-ra = { path = "../fube-ra" }
-fube-ra-store = { path = "../fube-ra-store" }
+fube-runtime = { workspace = true, features = ["test-hooks"] }
+fube-hosting.workspace = true
+fube-node.workspace = true
+fube-ra.workspace = true
+fube-ra-store.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

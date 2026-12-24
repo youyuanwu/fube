@@ -7,10 +7,10 @@ edition = "2021"
 qualification = ["fube-hosting/qualification"]
 
 [dependencies]
-fube-hosting = { path = "../fube-hosting" }
-fube-ra = { path = "../fube-ra" }
+fube-hosting.workspace = true
+fube-ra.workspace = true
 uuid = { workspace = true }
-fube-ra-store = { path = "../fube-ra-store" }
+fube-ra-store.workspace = true
 furpc.workspace = true
 tower-service.workspace = true
 fubst.workspace = true
@@ -18,5 +18,5 @@ serde = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
-fube-ra = { path = "../fube-ra", features = ["qualification"] }
+fube-ra = { workspace = true, features = ["qualification"] }
 fube-rap-test-support.workspace = true
