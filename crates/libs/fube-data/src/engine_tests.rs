@@ -5,6 +5,8 @@
 
 use super::*;
 use crate as data_contract;
+use crate::wire::WireOperation;
+use crate::Operation;
 #[path = "engine_disposal_tests.rs"]
 mod disposal_tests;
 #[path = "engine_transport_tests.rs"]
@@ -211,9 +213,13 @@ async fn promoted_prefix_without_retained_suffix_accepts_bounded_existing_peer_r
 }
 
 #[tokio::test]
-async fn public_open_endpoint_includes_native_required_empty_transport_suffix() {
+async fn duplicate_open_does_not_replace_the_bound_endpoint() {
     let node = engine(Uuid::new_v4(), 1, Arc::new(Provider::default()));
-    let published = node.open(cancel()).await.unwrap();
+    let published = node.endpoint().to_string();
+    assert_eq!(
+        node.open(cancel()).await.unwrap_err().kind(),
+        fube_core::ErrorKind::InvalidState
+    );
     // Native ReplicaInformation first finds the actor-incarnation ';', then
     // requires another ';' delimiting the transport ID (which may be empty).
     let first = published.find(';').unwrap();
@@ -222,6 +228,71 @@ async fn public_open_endpoint_includes_native_required_empty_transport_suffix() 
     assert_eq!(published.parse::<Endpoint>().unwrap(), node.endpoint());
     assert_eq!(node.endpoint().transport_id.as_deref(), Some(""));
     node.close(cancel()).await.unwrap();
+}
+
+#[tokio::test]
+async fn rejected_role_changes_preserve_primary_state_and_do_not_invoke_the_provider() {
+    let provider = Arc::new(Provider::default());
+    let node = engine(Uuid::new_v4(), 1, provider.clone());
+    node.change_role(EPOCH, ReplicaRole::Primary, cancel())
+        .await
+        .unwrap();
+    node.update_current_configuration(configuration(vec![], true, 1), cancel())
+        .await
+        .unwrap();
+    let before = node.snapshot();
+    for role in [ReplicaRole::IdleSecondary, ReplicaRole::Primary] {
+        let error = node
+            .change_role(NEXT_EPOCH, role, cancel())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), fube_core::ErrorKind::InvalidState);
+        let after = node.snapshot();
+        assert_eq!(after.role, ReplicaRole::Primary);
+        assert_eq!(after.epoch, before.epoch);
+        assert_eq!(after.progress, before.progress);
+        assert!(after.ready);
+    }
+    assert_eq!(*provider.epochs.lock().unwrap(), [(EPOCH, 0)]);
+    node.update_epoch(NEXT_EPOCH, cancel()).await.unwrap();
+    assert_eq!(node.snapshot().epoch, Some(NEXT_EPOCH));
+    node.close(cancel()).await.unwrap();
+}
+
+#[tokio::test]
+async fn removing_secondary_cancels_copy_or_replication_without_acking_or_faulting() {
+    for copying in [true, false] {
+        let provider = Arc::new(Provider::default());
+        let (node, network, primary, _incoming) = if copying {
+            raw_secondary_started(provider, 1).await
+        } else {
+            initialized_raw_secondary(provider).await
+        };
+        let (stream, body) = if copying {
+            (
+                node.copy_stream(),
+                copy_item(EPOCH, 1, vec![vec![1]], false),
+            )
+        } else {
+            (node.replication_stream(), replication(EPOCH, EPOCH, 1, 1))
+        };
+        let held = retry_raw_operation(&node, &network, &primary, body, stream.clone()).await;
+        node.change_role(NEXT_EPOCH, ReplicaRole::None, cancel())
+            .await
+            .unwrap();
+        let retired = node.snapshot();
+        assert_eq!(retired.role, ReplicaRole::None);
+        assert!(retired.fault.is_none());
+        assert_eq!(retired.progress.applied, 0);
+        assert_eq!(retired.dispatched_unacknowledged, 0);
+        assert!(node.secondary_streams().is_err());
+        assert!(stream.next(cancel()).await.unwrap().is_none());
+        assert!(matches!(held.acknowledge(), Err(Error::Closed)));
+        drop(held);
+        assert_eq!(node.snapshot().owned_operations, 0);
+        node.close(cancel()).await.unwrap();
+        network.shutdown_checked().unwrap();
+    }
 }
 
 #[cfg(feature = "qualification")]
@@ -556,11 +627,21 @@ impl IStateProvider for SnapshotProvider {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn nonempty_live_copy_uses_previous_quorum_horizon_and_applied_finish_fence_not_latest() {
+async fn classic_copy_uses_joint_commit_not_live_previous_votes_and_waits_for_finish_ack() {
     let partition = Uuid::new_v4();
     let source = Arc::new(SnapshotProvider::default());
-    let p = engine(partition, 1, source.clone());
-    let slow = engine(partition, 2, Arc::new(Provider::default()));
+    // Completed idle replicas retain replication history, not enumeration slots.
+    let p = engine_with_settings(
+        partition,
+        1,
+        source.clone(),
+        Settings {
+            copies: 1,
+            ..Settings::default()
+        },
+    );
+    let slow_provider = Arc::new(Provider::default());
+    let slow = engine(partition, 2, slow_provider.clone());
     let fast_provider = Arc::new(Provider::default());
     let fast = engine(partition, 3, fast_provider.clone());
     let target_provider = Arc::new(Provider::default());
@@ -612,7 +693,20 @@ async fn nonempty_live_copy_uses_previous_quorum_horizon_and_applied_finish_fenc
             .any(|peer| peer.replica == 3 && peer.applied == 10)
     })
     .await;
-    assert_eq!(p.snapshot().progress.committed, 0);
+    // The previous configuration has applied 10, but only 1..=3 are
+    // committed in both configurations. The rest must travel as replication.
+    for expected in 1..=3 {
+        let op = slow
+            .replication_stream()
+            .next(cancel())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(op.sequence, expected);
+        slow_provider.last.store(expected, Ordering::Release);
+        op.acknowledge().unwrap();
+    }
+    until(|| p.snapshot().progress.committed == 3).await;
     source.snapshots.store(true, Ordering::Release);
     target
         .change_role(EPOCH, ReplicaRole::IdleSecondary, cancel())
@@ -626,9 +720,9 @@ async fn nonempty_live_copy_uses_previous_quorum_horizon_and_applied_finish_fenc
     let snapshot = target.copy_stream().next(cancel()).await.unwrap().unwrap();
     let bytes = snapshot.data.to_segments().remove(0);
     let horizon = i64::from_le_bytes(bytes[..8].try_into().unwrap());
-    assert_eq!(horizon, 10);
-    assert_eq!(bytes.len(), 8 + 10 * 16);
-    assert_eq!(*source.requested.lock().unwrap().last().unwrap(), 10);
+    assert_eq!(horizon, 3);
+    assert_eq!(bytes.len(), 8 + 3 * 16);
+    assert_eq!(*source.requested.lock().unwrap().last().unwrap(), 3);
     let copied: Vec<_> = bytes[8..]
         .as_chunks::<16>()
         .0
@@ -642,7 +736,7 @@ async fn nonempty_live_copy_uses_previous_quorum_horizon_and_applied_finish_fenc
         .collect();
     assert_eq!(
         copied,
-        (1..=10).map(|n| (n, n as u64 * 10)).collect::<Vec<_>>()
+        (1..=3).map(|n| (n, n as u64 * 10)).collect::<Vec<_>>()
     );
     for expected in 11..=110 {
         let write = p
@@ -691,17 +785,35 @@ async fn nonempty_live_copy_uses_previous_quorum_horizon_and_applied_finish_fenc
         .await
         .unwrap();
     target_provider.last.store(horizon, Ordering::Release);
+    // A provider can process the tail before acknowledging the snapshot.
+    // That independent ACK is not a vote for an incomplete replica.
+    let replication = target.replication_stream();
+    let first = timeout(
+        std::time::Duration::from_secs(2),
+        replication.next(cancel()),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    assert_eq!(first.sequence, 4);
+    target_provider.last.store(4, Ordering::Release);
+    first.acknowledge().unwrap();
+    drop(first);
+    until(|| {
+        p.snapshot()
+            .peers
+            .iter()
+            .any(|peer| peer.replica == 4 && peer.applied == 4)
+    })
+    .await;
+    assert_eq!(p.snapshot().progress.committed, 3);
     snapshot.acknowledge().unwrap();
     drop(snapshot);
     until(|| target.snapshot().copy_done).await;
     assert!(target.copy_stream().next(cancel()).await.unwrap().is_none());
-    for expected in 11..=110 {
-        let operation = target
-            .replication_stream()
-            .next(cancel())
-            .await
-            .unwrap()
-            .unwrap();
+    for expected in 5..=110 {
+        let operation = replication.next(cancel()).await.unwrap().unwrap();
         assert_eq!(operation.sequence, expected);
         target_provider.last.store(expected, Ordering::Release);
         operation.acknowledge().unwrap();
@@ -715,7 +827,7 @@ async fn nonempty_live_copy_uses_previous_quorum_horizon_and_applied_finish_fenc
         p.snapshot()
             .peers
             .iter()
-            .any(|peer| peer.replica == 4 && peer.applied == 110)
+            .any(|peer| peer.replica == 4 && peer.applied == 110 && peer.copy_horizon.is_none())
     })
     .await;
     abort_owned(&p).await;
@@ -1150,14 +1262,34 @@ async fn empty_and_nonempty_role_cycles_supply_fresh_streams_on_the_same_engine_
         assert!(s.copy_stream().next(cancel()).await.unwrap().is_none());
         assert!(s.snapshot().copy_done);
         assert_eq!(s.snapshot().progress.received, prefix);
+        // A node update before the first packet from the new primary must
+        // not overwrite the provider epoch established at demotion.
+        let traffic_epoch = if nonempty {
+            let later = Epoch {
+                configuration_number: 3 << 32,
+                ..NEXT_EPOCH
+            };
+            s.update_epoch(later, cancel()).await.unwrap();
+            later
+        } else {
+            NEXT_EPOCH
+        };
         raw_send(
             &network,
             &primary,
             &s,
-            replication(NEXT_EPOCH, NEXT_EPOCH, prefix + 1, 2),
+            replication(traffic_epoch, traffic_epoch, prefix + 1, 2),
         );
-        let operation = fresh.next(cancel()).await.unwrap().unwrap();
+        let operation = timeout(std::time::Duration::from_secs(2), fresh.next(cancel()))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
         assert_eq!(operation.sequence, prefix + 1);
+        assert_eq!(
+            provider.epochs.lock().unwrap().last(),
+            Some(&(traffic_epoch, prefix))
+        );
         if let Some(old) = &held {
             assert!(
                 old.acknowledge().is_err(),
@@ -1248,6 +1380,66 @@ async fn promotion_preserves_an_old_quorum_acknowledged_but_undispatched_write()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn primary_catch_up_has_one_live_owner_and_cancellation_wakes_a_quiet_engine() {
+    let p = engine_with_settings(
+        Uuid::new_v4(),
+        1,
+        Arc::new(Provider::default()),
+        Settings {
+            retry: std::time::Duration::from_secs(2),
+            ..Settings::default()
+        },
+    );
+    initial_primary(&p).await;
+    // No peer, ACK, write or provider job can wake this wait.
+    p.update_current_configuration(configuration(vec![], true, 2), cancel())
+        .await
+        .unwrap();
+    let cancellation = cancel();
+    let first = p.wait_for_catch_up(CatchUpMode::All, cancellation.clone());
+    tokio::pin!(first);
+    assert!(timeout(std::time::Duration::from_millis(30), &mut first)
+        .await
+        .is_err());
+    let overlap = timeout(
+        std::time::Duration::from_millis(500),
+        p.wait_for_catch_up(CatchUpMode::Write, cancel()),
+    )
+    .await
+    .expect("a second catch-up must be rejected, not queued");
+    assert_eq!(
+        overlap.unwrap_err().kind(),
+        fube_core::ErrorKind::InvalidState
+    );
+    cancellation.cancel();
+    let result = timeout(std::time::Duration::from_millis(500), first)
+        .await
+        .expect("cancel must not wait for the retry tick");
+    assert_eq!(result.unwrap_err().kind(), fube_core::ErrorKind::Canceled);
+
+    // A dropped observer must not occupy the next invocation's slot.
+    assert!(timeout(
+        std::time::Duration::from_millis(30),
+        p.wait_for_catch_up(CatchUpMode::All, cancel())
+    )
+    .await
+    .is_err());
+    let next = p.wait_for_catch_up(CatchUpMode::Write, cancel());
+    tokio::pin!(next);
+    assert!(timeout(std::time::Duration::from_millis(30), &mut next)
+        .await
+        .is_err());
+    p.change_role(NEXT_EPOCH, ReplicaRole::ActiveSecondary, cancel())
+        .await
+        .unwrap();
+    assert_eq!(
+        next.await.unwrap_err().kind(),
+        fube_core::ErrorKind::Canceled
+    );
+    abort_owned(&p).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn configuration_captures_preexisting_assigned_fence_but_not_later_writes() {
     for joint in [false, true] {
         let partition = Uuid::new_v4();
@@ -1329,6 +1521,82 @@ async fn configuration_captures_preexisting_assigned_fence_but_not_later_writes(
         abort_owned(&p).await;
         network.shutdown();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejected_route_set_preserves_current_voter_and_its_ack_path() {
+    let partition = Uuid::new_v4();
+    let p = engine_with_settings(
+        partition,
+        1,
+        Arc::new(Provider::default()),
+        Settings {
+            connections: 2,
+            ..Settings::default()
+        },
+    );
+    initial_primary(&p).await;
+    let (network, mut incoming) = PeerTransport::bind("127.0.0.1:0", Settings::default()).unwrap();
+    network.register_peer(&p.endpoint()).unwrap();
+    let voter = endpoint(&network, partition, 2);
+    let member = |endpoint: &Endpoint| ReplicaInformation {
+        replica_id: endpoint.actor.replica,
+        address: endpoint.to_string(),
+        ..descriptor(&p)
+    };
+    p.update_current_configuration(configuration(vec![member(&voter)], true, 2), cancel())
+        .await
+        .unwrap();
+    // A route independent of the current voter still occupies transport capacity.
+    p.transport
+        .register_peer(&endpoint(&network, partition, 3))
+        .unwrap();
+    let replacement = configuration(
+        vec![
+            member(&endpoint(&network, partition, 4)),
+            member(&endpoint(&network, partition, 5)),
+        ],
+        true,
+        2,
+    );
+    assert!(matches!(
+        p.update_current_configuration(replacement, cancel()).await,
+        Err(Error::ResourceLimit("peer routes"))
+    ));
+    let snapshot = p.snapshot();
+    assert!(snapshot.ready);
+    assert_eq!(snapshot.peers.len(), 1);
+    assert_eq!(snapshot.peers[0].replica, 2);
+    let mut write = p
+        .submit(OperationData::new(vec![vec![1]]).unwrap(), cancel())
+        .await
+        .unwrap();
+    let packet = timeout(std::time::Duration::from_secs(2), incoming.recv_data())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(packet.to, voter.actor);
+    raw_send(
+        &network,
+        &voter,
+        &p,
+        Body::Ack {
+            received: 1,
+            applied: 1,
+            copy_received: -1,
+            copy_applied: -1,
+            error: 0,
+        },
+    );
+    assert_eq!(
+        timeout(std::time::Duration::from_secs(2), write.wait(cancel()))
+            .await
+            .unwrap()
+            .unwrap(),
+        1
+    );
+    abort_owned(&p).await;
+    network.shutdown();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2243,7 +2511,7 @@ async fn failed_build_cleanup_allows_retry_but_actual_remove_tombstones_native_i
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn copy_gap_empty_data_duplicate_and_legacy_eos_require_every_explicit_apply() {
+async fn copy_eos_closes_dispatch_before_the_last_service_ack() {
     let partition = Uuid::new_v4();
     let secondary = engine(partition, 2, Arc::new(Provider::default()));
     secondary
@@ -2295,13 +2563,29 @@ async fn copy_gap_empty_data_duplicate_and_legacy_eos_require_every_explicit_app
     assert_eq!((one.sequence, two.sequence), (1, 2));
     assert_eq!(two.data.to_segments(), vec![Vec::<u8>::new()]);
     two.acknowledge().unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    assert!(!secondary.snapshot().copy_done);
     assert!(
-        timeout(std::time::Duration::from_millis(20), stream.next(cancel()))
+        timeout(std::time::Duration::from_secs(2), stream.next(cancel()))
             .await
-            .is_err()
+            .expect("EOS must not wait for a service that flushes after EOS")
+            .unwrap()
+            .is_none()
     );
+    assert!(!secondary.snapshot().copy_done);
+    timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if let Body::Ack {
+                copy_received: -1,
+                copy_applied,
+                ..
+            } = incoming.recv_control().await.unwrap().body
+            {
+                assert_eq!(copy_applied, 0, "out-of-order ACK must not fill the gap");
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
     one.acknowledge().unwrap();
     until(|| secondary.snapshot().copy_done).await;
     assert!(stream.next(cancel()).await.unwrap().is_none());
@@ -2643,10 +2927,6 @@ async fn listener_role_alone_is_not_readiness_and_singleton_admission_is_owned()
     let provider = Arc::new(Provider::default());
     let engine = engine(Uuid::new_v4(), 1, provider);
     assert!(!engine.snapshot().ready);
-    assert_eq!(
-        engine.open(cancel()).await.unwrap(),
-        engine.endpoint().to_string()
-    );
     engine
         .change_role(EPOCH, ReplicaRole::Primary, cancel())
         .await
@@ -3675,6 +3955,16 @@ async fn genuinely_new_idle_copy_control_and_original_epoch_mismatch_keep_real_e
                 &s,
                 replication(NEXT_EPOCH, NEXT_EPOCH, 91, 91),
             );
+            until(|| s.snapshot().progress.received == 91).await;
+            assert_eq!(upper.updates.load(Ordering::Acquire), 0);
+            assert!(timeout(
+                std::time::Duration::from_secs(2),
+                s.replication_stream().next(cancel())
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .is_none());
             until(|| s.snapshot().fault.is_some()).await;
             assert_eq!(upper.updates.load(Ordering::Acquire), 1);
             assert!(s
@@ -4104,7 +4394,7 @@ async fn internal_provider_fault_notifies_once_and_pending_receipt_cannot_block_
             until(|| secondary.snapshot().copy_done).await;
             let previous_disposed = provider.disposed.load(Ordering::Acquire);
             provider.epoch_mode.store(mode, Ordering::Release);
-            // No native control callback is active: peer data triggers the
+            // With no outstanding ACKs the stream reader triggers the
             // internal epoch barrier whose provider completion faults the owner.
             raw_send(
                 &transport,
@@ -4112,6 +4402,8 @@ async fn internal_provider_fault_notifies_once_and_pending_receipt_cannot_block_
                 &secondary,
                 replication(NEXT_EPOCH, NEXT_EPOCH, 1, 7),
             );
+            let stream = secondary.replication_stream();
+            let read = tokio::spawn(async move { stream.next(cancel()).await });
             until(|| view.faults.lock().unwrap().len() == 1).await;
             assert!(secondary.snapshot().fault.is_some());
             assert!(!secondary.snapshot().ready);
@@ -4132,6 +4424,7 @@ async fn internal_provider_fault_notifies_once_and_pending_receipt_cannot_block_
             assert_eq!(disposed.load(Ordering::Acquire), previous_disposed + 1);
             assert!(provider_weak.upgrade().is_none());
             assert!(secondary.snapshot().closed);
+            assert!(read.await.unwrap().unwrap().is_none());
             secondary.close(cancel()).await.unwrap();
             assert_eq!(view.faults.lock().unwrap().len(), 1);
             transport.shutdown();
@@ -4364,6 +4657,132 @@ async fn canceled_epoch_drain_faults_and_changed_data_loss_resets_assignment_fro
         .unwrap();
     assert_eq!(write.sequence, 2);
     abort_owned(&p).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn primary_requests_missing_apply_but_stops_after_full_ack() {
+    let partition = Uuid::new_v4();
+    let retry = std::time::Duration::from_millis(60);
+    let p = engine_with_settings(
+        partition,
+        1,
+        Arc::new(Provider::default()),
+        Settings {
+            retry,
+            ..Settings::default()
+        },
+    );
+    initial_primary(&p).await;
+    let (network, mut incoming) = PeerTransport::bind("127.0.0.1:0", Settings::default()).unwrap();
+    network.register_peer(&p.endpoint()).unwrap();
+    let target = endpoint(&network, partition, 2);
+    let mut remote = descriptor(&p);
+    remote.replica_id = 2;
+    remote.address = target.to_string();
+    p.update_current_configuration(configuration(vec![remote], true, 2), cancel())
+        .await
+        .unwrap();
+    let mut write = p
+        .submit(OperationData::new(vec![vec![1]]).unwrap(), cancel())
+        .await
+        .unwrap();
+    let packet = timeout(std::time::Duration::from_secs(2), incoming.recv_data())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(packet.body, Body::Replication { .. }));
+    let ack = |applied| {
+        raw_send(
+            &network,
+            &target,
+            &p,
+            Body::Ack {
+                received: 1,
+                applied,
+                copy_received: -1,
+                copy_applied: -1,
+                error: 0,
+            },
+        )
+    };
+    ack(0);
+    until(|| p.snapshot().peers[0].received == 1).await;
+    let request = timeout(std::time::Duration::from_secs(2), incoming.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(request.body, Body::RequestAck);
+    assert_eq!(p.snapshot().progress.committed, 0);
+    ack(1);
+    assert_eq!(write.wait(cancel()).await.unwrap(), 1);
+    assert!(
+        timeout(retry * 3, incoming.recv()).await.is_err(),
+        "idle sender kept polling"
+    );
+    abort_owned(&p).await;
+    network.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn duplicate_ack_does_not_resend_copy_before_its_retry_deadline() {
+    let partition = Uuid::new_v4();
+    let p = engine_with_settings(
+        partition,
+        1,
+        Arc::new(Provider::default()),
+        Settings {
+            retry: std::time::Duration::from_secs(1),
+            ..Settings::default()
+        },
+    );
+    initial_primary(&p).await;
+    let (network, mut incoming) = PeerTransport::bind("127.0.0.1:0", Settings::default()).unwrap();
+    network.register_peer(&p.endpoint()).unwrap();
+    let target = endpoint(&network, partition, 2);
+    let mut replica = descriptor(&p);
+    replica.replica_id = 2;
+    replica.address = target.to_string();
+    let owner = p.clone();
+    let build = tokio::spawn(async move { owner.build_replica(replica, cancel()).await });
+    let start = timeout(std::time::Duration::from_secs(2), incoming.recv_control())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(start.body, Body::StartCopy { .. }));
+    let ack = |copy| {
+        raw_send(
+            &network,
+            &target,
+            &p,
+            Body::Ack {
+                received: 0,
+                applied: 0,
+                copy_received: copy,
+                copy_applied: copy,
+                error: 0,
+            },
+        )
+    };
+    ack(0);
+    let eos = timeout(std::time::Duration::from_secs(2), incoming.recv_data())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(eos.body, Body::Copy { last: true, .. }));
+    ack(0);
+    assert!(
+        timeout(std::time::Duration::from_millis(100), incoming.recv_data())
+            .await
+            .is_err()
+    );
+    ack(-1);
+    timeout(std::time::Duration::from_secs(2), build)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    abort_owned(&p).await;
+    network.shutdown();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4650,6 +5069,102 @@ async fn rejected_demotion_then_promotion_drains_the_pending_tail_without_sequen
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn demoted_primary_retains_history_until_needed_for_new_secondary_traffic() {
+    let partition = Uuid::new_v4();
+    let provider = Arc::new(Provider::default());
+    let p = engine_with_settings(
+        partition,
+        1,
+        provider.clone(),
+        Settings {
+            queue_operations: 1,
+            ..Settings::default()
+        },
+    );
+    let (network, mut incoming) = PeerTransport::bind("127.0.0.1:0", Settings::default()).unwrap();
+    let remote = endpoint(&network, partition, 2);
+    network.register_peer(&p.endpoint()).unwrap();
+    let mut peer = descriptor(&p);
+    peer.replica_id = 2;
+    peer.address = remote.to_string();
+    // A missing receive vote pins history without a second sender competing
+    // for the fixture's single outbound slot.
+    let unavailable = ReplicaInformation {
+        replica_id: 3,
+        up: false,
+        ready: false,
+        address: String::new(),
+        ..peer.clone()
+    };
+    p.change_role(EPOCH, ReplicaRole::Primary, cancel())
+        .await
+        .unwrap();
+    p.update_current_configuration(configuration(vec![peer, unavailable], true, 2), cancel())
+        .await
+        .unwrap();
+    let mut write = p
+        .submit(OperationData::new(vec![vec![1]]).unwrap(), cancel())
+        .await
+        .unwrap();
+    provider.last.store(1, Ordering::Release);
+    timeout(std::time::Duration::from_secs(2), incoming.recv_data())
+        .await
+        .unwrap()
+        .unwrap();
+    raw_send(
+        &network,
+        &remote,
+        &p,
+        Body::Ack {
+            received: 1,
+            applied: 1,
+            copy_received: -1,
+            copy_applied: -1,
+            error: 0,
+        },
+    );
+    assert_eq!(
+        timeout(std::time::Duration::from_secs(2), write.wait(cancel()))
+            .await
+            .unwrap()
+            .unwrap(),
+        1
+    );
+    p.change_role(NEXT_EPOCH, ReplicaRole::ActiveSecondary, cancel())
+        .await
+        .unwrap();
+    assert_eq!(
+        p.progress().unwrap(),
+        ReplicationProgress { first: 1, last: 1 }
+    );
+    assert_eq!(p.snapshot().owned_operations, 1);
+
+    let operation = retry_raw_operation(
+        &p,
+        &network,
+        &remote,
+        replication(NEXT_EPOCH, NEXT_EPOCH, 2, 2),
+        p.replication_stream(),
+    )
+    .await;
+    assert_eq!(operation.sequence, 2);
+    until(|| p.snapshot().progress.received == 2).await;
+    assert_eq!(p.snapshot().progress.first_retained, 2);
+    provider.last.store(2, Ordering::Release);
+    operation.acknowledge().unwrap();
+    drop(operation);
+    p.change_role(NEXT_EPOCH, ReplicaRole::Primary, cancel())
+        .await
+        .unwrap();
+    assert_eq!(
+        p.progress().unwrap(),
+        ReplicationProgress { first: 2, last: 2 }
+    );
+    abort_owned(&p).await;
+    network.shutdown_checked().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rejected_demotion_preserves_accepted_completion_for_drain_and_retry() {
     let partition = Uuid::new_v4();
     let ap = MemoryProvider::new();
@@ -4885,6 +5400,74 @@ async fn retry_raw_eos(secondary: &Engine, network: &PeerTransport, primary: &En
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_admitted_secondary_events_schedule_acknowledgments() {
+    let (s, network, primary, mut incoming) = copying_raw_secondary(
+        EPOCH,
+        Arc::new(Provider::default()),
+        Settings {
+            retry: std::time::Duration::from_millis(20),
+            ..Settings::default()
+        },
+    )
+    .await;
+    // The helper consumed the initial StartCopy ACK. Neither an unrelated
+    // actor nor the retry clock should solicit another one.
+    let mut other = primary.clone();
+    other.actor.incarnation = Uuid::new_v4();
+    raw_send(&network, &other, &s, Body::RequestAck);
+    assert!(timeout(
+        std::time::Duration::from_millis(80),
+        incoming.recv_control()
+    )
+    .await
+    .is_err());
+    raw_send(&network, &primary, &s, Body::RequestAck);
+    assert!(matches!(
+        timeout(std::time::Duration::from_secs(2), incoming.recv_control())
+            .await
+            .unwrap()
+            .unwrap()
+            .body,
+        Body::Ack {
+            copy_received: 0,
+            copy_applied: 0,
+            ..
+        }
+    ));
+    raw_send(&network, &primary, &s, copy_item(EPOCH, 1, vec![], true));
+    assert!(matches!(
+        timeout(std::time::Duration::from_secs(2), incoming.recv_control())
+            .await
+            .unwrap()
+            .unwrap()
+            .body,
+        Body::Ack {
+            copy_received: -1,
+            copy_applied: -1,
+            ..
+        }
+    ));
+    abort_owned(&s).await;
+    network.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copy_from_a_newer_epoch_faults_instead_of_continuing_the_old_snapshot() {
+    let (s, network, primary, _incoming) =
+        copying_raw_secondary(EPOCH, Arc::new(Provider::default()), Settings::default()).await;
+    raw_send(
+        &network,
+        &primary,
+        &s,
+        copy_item(NEXT_EPOCH, 1, vec![], true),
+    );
+    until(|| s.snapshot().fault.is_some()).await;
+    assert!(!s.snapshot().copy_done);
+    abort_owned(&s).await;
+    network.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn primary_rebinding_requires_node_accepted_newer_epoch_and_fences_old_actor() {
     let provider = Arc::new(Provider::default());
     let (s, old_network, old_primary, _old_incoming) =
@@ -5099,6 +5682,135 @@ async fn original_operation_epoch_may_precede_start_copy_primary_epoch() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_an_acked_capture_wakes_blocked_delivery_without_network_or_retry() {
+    let (s, network, primary, mut incoming) = copying_raw_secondary(
+        EPOCH,
+        Arc::new(Provider::default()),
+        Settings {
+            provider_operations: 1,
+            retry: std::time::Duration::from_secs(2),
+            ..Settings::default()
+        },
+    )
+    .await;
+    let stream = s.copy_stream();
+    for sequence in 1..=2 {
+        raw_send(
+            &network,
+            &primary,
+            &s,
+            copy_item(EPOCH, sequence, vec![vec![1]], false),
+        );
+    }
+    let held = timeout(std::time::Duration::from_secs(2), stream.next(cancel()))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(held.sequence, 1);
+    held.acknowledge().unwrap();
+    // Wait for the owner to process both packets and the service ACK while
+    // the application still owns the only capture slot.
+    timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if matches!(
+                incoming.recv_control().await.unwrap().body,
+                Body::Ack {
+                    copy_received: 2,
+                    copy_applied: 1,
+                    ..
+                }
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    until(|| s.snapshot().dispatched_unacknowledged == 0).await;
+    assert_eq!(s.snapshot().operation_captures, 1);
+    drop(held);
+    let next = timeout(std::time::Duration::from_millis(500), stream.next(cancel()))
+        .await
+        .expect("dispatch stalled until the retry timer")
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.sequence, 2);
+    next.acknowledge().unwrap();
+    drop(next);
+    abort_owned(&s).await;
+    network.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replication_drains_and_crosses_an_epoch_while_copy_is_still_open() {
+    let provider = Arc::new(Provider::default());
+    let (s, network, primary, mut incoming) =
+        copying_raw_secondary(EPOCH, provider.clone(), Settings::default()).await;
+    let copy = retry_raw_operation(
+        &s,
+        &network,
+        &primary,
+        copy_item(EPOCH, 1, vec![vec![7]], false),
+        s.copy_stream(),
+    )
+    .await;
+    raw_send(
+        &network,
+        &primary,
+        &s,
+        replication(NEXT_EPOCH, NEXT_EPOCH, 2, 2),
+    );
+    raw_send(&network, &primary, &s, replication(NEXT_EPOCH, EPOCH, 1, 1));
+    until(|| s.snapshot().progress.received == 2).await;
+    let stream = s.replication_stream();
+    let first = timeout(std::time::Duration::from_secs(2), stream.next(cancel()))
+        .await
+        .expect("replication cannot depend on copy EOS")
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.sequence, 1);
+    assert!(provider.epochs.lock().unwrap().is_empty());
+    provider.last.store(1, Ordering::Release);
+    first.acknowledge().unwrap();
+    let second = timeout(std::time::Duration::from_secs(2), stream.next(cancel()))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.sequence, 2);
+    assert_eq!(*provider.epochs.lock().unwrap(), [(NEXT_EPOCH, 1)]);
+    provider.last.store(2, Ordering::Release);
+    second.acknowledge().unwrap();
+    timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if let Body::Ack {
+                received: 2,
+                applied: 2,
+                copy_received,
+                copy_applied,
+                ..
+            } = incoming.recv_control().await.unwrap().body
+            {
+                assert_eq!((copy_received, copy_applied), (1, 0));
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(s.snapshot().progress.applied, 2);
+    assert!(!s.snapshot().copy_done);
+    raw_send(&network, &primary, &s, copy_item(EPOCH, 2, vec![], true));
+    assert!(s.copy_stream().next(cancel()).await.unwrap().is_none());
+    assert!(!s.snapshot().copy_done);
+    copy.acknowledge().unwrap();
+    until(|| s.snapshot().copy_done).await;
+    abort_owned(&s).await;
+    network.shutdown_checked().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn staged_replication_cannot_starve_copy_eos_forever() {
     let (s, network, primary, _incoming) = copying_raw_secondary(
         EPOCH,
@@ -5192,14 +5904,26 @@ async fn staged_replication_cannot_starve_copy_items_under_operation_or_byte_exh
         assert!(s.snapshot().owned_operations <= settings.queue_operations);
         assert!(s.snapshot().owned_bytes <= settings.queue_bytes);
         raw_send(&network, &primary, &s, copy_item(EPOCH, 2, vec![], true));
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(timeout(
+            std::time::Duration::from_secs(2),
+            s.copy_stream().next(cancel())
+        )
+        .await
+        .expect("the null marker must not require an extra data slot")
+        .unwrap()
+        .is_none());
         assert!(!s.snapshot().copy_done);
         assert_eq!(s.snapshot().progress.applied, 0);
         copy.acknowledge().unwrap();
-        until(|| s.snapshot().dispatched_unacknowledged == 0).await;
-        assert!(s.snapshot().owned_bytes >= data.retained_bytes());
+        until(|| s.snapshot().copy_done).await;
+        // Staged replication can now dispatch even while the caller holds
+        // the acknowledged copy capture and its byte charge.
+        assert_eq!(s.snapshot().dispatched_unacknowledged, staged as usize);
+        assert_eq!(
+            s.snapshot().owned_bytes,
+            (staged as usize + 1) * data.retained_bytes()
+        );
         drop(copy);
-        retry_raw_eos(&s, &network, &primary, 2).await;
         assert!(s.copy_stream().next(cancel()).await.unwrap().is_none());
         for sequence in 1..=total {
             let op = retry_raw_operation(
@@ -5263,6 +5987,9 @@ async fn aggregate_engine_operation_limit_is_not_doubled_during_copy() {
     let snapshot = aggregate_copy_snapshot(
         Settings {
             queue_operations: 2,
+            // An unpolled replication stream must not take the only capture
+            // away from a service that drains copy first.
+            provider_operations: 1,
             ..Settings::default()
         },
         1,
@@ -6262,7 +6989,8 @@ async fn current_quorum_one_releases_and_all_catches_up_without_remote_acks_or_i
     let (network, _incoming) = PeerTransport::bind("127.0.0.1:0", Settings::default()).unwrap();
     let mut remote = descriptor(&p);
     remote.replica_id = 2;
-    remote.address = endpoint(&network, partition, 2).to_string();
+    let target = endpoint(&network, partition, 2);
+    remote.address = target.to_string();
     p.update_current_configuration(configuration(vec![remote], true, 1), cancel())
         .await
         .unwrap();
@@ -6280,6 +7008,34 @@ async fn current_quorum_one_releases_and_all_catches_up_without_remote_acks_or_i
     assert_eq!(p.snapshot().peers[0].received, 0);
     assert_eq!(p.snapshot().peers[0].applied, 0);
     assert_eq!(p.snapshot().peers[0].copy_horizon, None);
+    // An admitted write can leave a quorum-one queue before its receipt
+    // arrives. That is not yet a failed attempt to retransmit missing history.
+    network.register_peer(&p.endpoint()).unwrap();
+    let ack = |lsn| {
+        raw_send(
+            &network,
+            &target,
+            &p,
+            Body::Ack {
+                received: lsn,
+                applied: lsn,
+                copy_received: -1,
+                copy_applied: -1,
+                error: 0,
+            },
+        )
+    };
+    ack(1);
+    until(|| p.snapshot().peers[0].applied == 1).await;
+    let mut second = p
+        .submit(OperationData::new(vec![vec![2]]).unwrap(), cancel())
+        .await
+        .unwrap();
+    provider.last.store(2, Ordering::Release);
+    assert_eq!(second.wait(cancel()).await.unwrap(), 2);
+    assert!(!p.snapshot().peers[0].cleanup_required);
+    ack(2);
+    until(|| p.snapshot().peers[0].applied == 2).await;
     abort_owned(&p).await;
     network.shutdown();
 }

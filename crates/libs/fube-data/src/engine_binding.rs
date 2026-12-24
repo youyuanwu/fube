@@ -135,11 +135,8 @@ impl IReplicator for Engine {
     fn get_catch_up_capability(&self) -> Result<i64> {
         #[cfg(any(test, feature = "test-hooks"))]
         self.scalar_progress_reads.fetch_add(1, Ordering::SeqCst);
-        if self.host.is_some() && self.snapshot().role == ReplicaRole::Unknown {
+        if self.host.is_some() && self.snapshot().state.is_opened() {
             self.check()?;
-            if !self.shared.opened.load(Ordering::Acquire) {
-                return Err(Error::InvalidInput("replicator is not Opened"));
-            }
             self.validate_host()?;
             return Ok(0);
         }

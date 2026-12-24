@@ -84,9 +84,6 @@ impl OperationQueue {
     pub fn get(&self, sequence: i64) -> Option<&Entry> {
         self.entries.get(&sequence)
     }
-    pub fn range(&self, from: i64) -> impl Iterator<Item = &Entry> {
-        self.entries.range(from..).map(|(_, entry)| entry)
-    }
     /// Release terminal ownership without claiming commitment or rollback.
     pub fn retire(&mut self) {
         self.entries.clear();
@@ -172,6 +169,38 @@ impl OperationQueue {
     fn insert(&mut self, entry: Entry) {
         self.bytes += entry.data.retained_bytes();
         self.entries.insert(entry.sequence, entry);
+    }
+    /// A demoted primary has already applied its committed history locally.
+    /// Keep the retained payloads without dispatching them a second time.
+    pub fn mark_committed_applied(&mut self) {
+        for (_, entry) in self.entries.range_mut(..=self.committed) {
+            entry.acknowledged = true;
+        }
+        self.applied = self.committed;
+    }
+    /// Smallest retained prefix that would have to be released for this
+    /// receive. Never evict history for a gap or payload that cannot fit.
+    pub fn release_needed(&self, sequence: i64, data: &OperationData) -> Option<i64> {
+        let capacity = self.settings.queue_operations as i64;
+        if sequence <= self.received
+            || sequence - self.received > capacity
+            || data.retained_bytes() > self.settings.queue_bytes
+        {
+            return None;
+        }
+        let mut bytes = self.bytes + data.retained_bytes();
+        let mut through = self.released;
+        for entry in self.entries.values() {
+            if sequence - through <= capacity && bytes <= self.settings.queue_bytes {
+                break;
+            }
+            if entry.sequence > self.applied.min(self.committed) {
+                return None;
+            }
+            bytes -= entry.data.retained_bytes();
+            through = entry.sequence;
+        }
+        (through > self.released).then_some(through)
     }
     /// Out-of-order explicit ACKs cannot bridge an unacknowledged gap.
     pub fn acknowledge(&mut self, sequence: i64) -> Result<i64> {

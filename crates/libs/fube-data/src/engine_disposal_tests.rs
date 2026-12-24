@@ -258,6 +258,11 @@ async fn configuration_cancellation_retains_actual_disposal_and_never_becomes_su
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn canceled_removal_waits_for_the_build_capture_to_be_disposed() {
+    delayed_command_disposal(false, true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn borrowed_execution_close_waits_retained_idle_stream_before_terminal_completion() {
     delayed_command_disposal(true, false, true).await;
 }
@@ -577,7 +582,10 @@ impl Drop for ReentryProvider {
     fn drop(&mut self) {
         let engine = self.engine.get_mut().unwrap().upgrade().unwrap();
         let before = engine.shared.revision.load(Ordering::Acquire);
-        assert!(matches!(engine.shutdown(), Err(Error::InvalidInput(_))));
+        assert!(matches!(
+            engine.shutdown(Shutdown::Close),
+            Err(Error::InvalidInput(_))
+        ));
         assert_eq!(engine.shared.revision.load(Ordering::Acquire), before);
         self.dropped
             .get_mut()

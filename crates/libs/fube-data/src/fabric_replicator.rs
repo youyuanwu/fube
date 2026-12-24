@@ -58,12 +58,10 @@ impl FabricReplicator {
         self.engine.execution_runtime()
     }
     pub(crate) fn copy_with_origin(&self) -> Result<Arc<dyn OperationOriginStream>> {
-        self.engine.ensure_open()?;
-        Ok(self.engine.copy_stream())
+        Ok(self.engine.secondary_streams()?.copy)
     }
     pub(crate) fn replication_with_origin(&self) -> Result<Arc<dyn OperationOriginStream>> {
-        self.engine.ensure_open()?;
-        Ok(self.engine.replication_stream())
+        Ok(self.engine.secondary_streams()?.replication)
     }
     #[cfg(feature = "qualification")]
     pub(crate) fn transport_snapshot(&self) -> serde_json::Value {
@@ -97,12 +95,10 @@ impl IStateReplicator for FabricReplicator {
         Box::pin(async move { self.engine.submit(data, cancel).await.map(admission) })
     }
     fn get_copy_stream(&self) -> Result<Arc<dyn IOperationStream>> {
-        self.engine.ensure_open()?;
-        Ok(self.engine.copy_stream())
+        Ok(self.engine.secondary_streams()?.copy)
     }
     fn get_replication_stream(&self) -> Result<Arc<dyn IOperationStream>> {
-        self.engine.ensure_open()?;
-        Ok(self.engine.replication_stream())
+        Ok(self.engine.secondary_streams()?.replication)
     }
 }
 impl EpochCheckedReplication for FabricReplicator {

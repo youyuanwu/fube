@@ -31,8 +31,14 @@
 //! local primary state **before** awaiting [`ReplicationCompletion::wait`]. Admission and
 //! local application must remain owned if the client disconnects. Canceling or
 //! dropping the waiter is ambiguous and cannot undo admission. Secondary pumps
-//! consume copy/replication streams, apply each item, then explicitly call
+//! acquire copy/replication streams after entering the secondary role,
+//! apply each item, then explicitly call
 //! [`IOperation::acknowledge`]; polling, receiving or dropping never ACKs.
+//! Copy EOS ends delivery independently of outstanding application ACKs.
+//! It does not complete the build or end the replication stream.
+//! Replication may be consumed during copy. Providers that install snapshots
+//! in place, including [`MemoryProvider`], must drain copy before reading
+//! replication. A tail ACK alone cannot attest an unfinished snapshot.
 //! Secondary-to-Primary promotion supplies role-generation EOS before ACK drain
 //! completes; reacquire streams on a later secondary role on that same owner.
 //! Idle-to-Active promotion instead retains live streams/captures and completes
@@ -110,6 +116,7 @@
 //! }
 //! ```
 
+mod ack_sender;
 mod api;
 mod engine;
 pub mod extensions;
@@ -119,6 +126,12 @@ mod owned_lifecycle;
 pub mod provider;
 mod queue;
 mod quorum;
+mod reliable_operation_sender;
+mod replication_queue_manager;
+mod replicator_state;
+mod secondary_copy_receiver;
+mod secondary_replication_receiver;
+mod secondary_replicator;
 mod supervised;
 /// Low-level bounded peer protocol tooling for source-contract fixtures and
 /// qualification. This exposes no engine/control/admission authority.

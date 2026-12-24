@@ -163,7 +163,7 @@ proposed contracts unless explicitly identified as existing behavior.
 | The host manifest subset excludes stateful/config/data support: [ManifestTestHost.md:82–125](../runtime/ManifestTestHost.md?plain=1#L82-L125). The runtime already validates digested config/data and settings: [packages.rs:875–940](../../crates/libs/fube-runtime/src/packages.rs#L875-L940). | Extend host-side package validation/materialization deliberately. Do not weaken the runtime reader or pretend config/data bytes alone constitute a valid deployment. |
 | Runtime stateful control validates action-specific shapes and dispatches build/remove/configuration/status: [stateful_reconfiguration.rs:42–122](../../crates/libs/fube-runtime/src/stateful_reconfiguration.rs#L42-L122). [FabricRuntimeHost.md:197–286](../runtime/FabricRuntimeHost.md?plain=1#L197-L286) describes multi-stage RA/RAP semantics. | Build the missing node-side state machine; do not bypass app-side RAP with direct role setters. |
 | `Engine::bind_partition` uses runtime partition authority and provider supervision; standalone `bind` is a different seam: [engine.rs:301–354](../../crates/libs/fube-data/src/engine.rs#L301-L354). Applied quorums are per configuration: [quorum.rs:23–87](../../crates/libs/fube-data/src/quorum.rs#L23-L87). | Reuse `fube-data`, actual copy/catch-up and existing access gates. FM supplies membership/epochs, not data acknowledgments or elections. |
-| Existing data qualification is a bounded volatile V1 profile, not durable storage or universal native parity: [FubeData.md:3–14](../runtime/FubeData.md?plain=1#L3-L14), [237–287](../runtime/FubeData.md?plain=1#L237-L287). | Pure-Rust cluster tests will be new evidence. They cannot inherit native qualification simply by reusing the engine. |
+| Existing data qualification is a [bounded volatile V1 profile](../runtime/FubeData.md#executed-qualification), not durable storage or universal native parity. See [provider obligations](../runtime/FubeData.md#owned-api-and-provider-obligations). | Pure-Rust cluster tests will be new evidence. They cannot inherit native qualification simply by reusing the engine. |
 
 The workspace also contains the [P1 store](RaStore.md) and
 [RA protocol/bounded P2 foundation](RaProtocolFoundation.md) and
@@ -614,8 +614,8 @@ the phase descriptions below do not replace those peer messages.
    granting a competing primary.
 
 These are inherited constraints, not new durability promises. See
-[FubeData.md:108–167](../runtime/FubeData.md?plain=1#L108-L167) for actual progress/copy
-semantics and the previous-quorum-one case.
+[V1 replication behavior](../runtime/FubeData.md#replication-behavior)
+and the [previous-quorum-one case](../runtime/FubeData.md#configuration-quorum-and-retention).
 
 ### Singleton first
 
