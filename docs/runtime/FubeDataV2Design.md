@@ -40,8 +40,8 @@ Native libraries belong in a separate test oracle, not the Rust service.
 These are responsibilities, not a requirement for a task, mutex or crate per
 native class. [KernelManager](../../crates/libs/fube-txn/src/kernel/processor.rs)
 coordinates log publication, transactions and dispatch.
-[VolatileRuntime](../../crates/libs/fube-txn/src/kernel/runtime.rs) still
-combines lifecycle, provider transitions and secondary stream processing.
+[VolatileRuntime](../../crates/libs/fube-txn/src/kernel/runtime.rs) coordinates
+lifecycle, provider transitions and readiness across stream generations.
 
 | Native responsibility | Owns | Current starting point |
 |---|---|---|
@@ -51,7 +51,7 @@ combines lifecycle, provider transitions and secondary stream processing.
 | TransactionManager / TransactionMap | Begin, incremental operations, End, pending chains and completion | [Transaction manager](../../crates/libs/fube-txn/src/kernel/transaction_manager.rs), [map](../../crates/libs/fube-txn/src/kernel/map.rs) |
 | LogRecordsDispatcher | Barrier groups, per-transaction ordering and role pauses | [Dispatcher](../../crates/libs/fube-txn/src/kernel/log_records_dispatcher.rs) |
 | OperationProcessor / VersionManager | Apply, Unlock, faults and visibility | [Operation processor](../../crates/libs/fube-txn/src/kernel/operation_processor.rs), [versions](../../crates/libs/fube-txn/src/kernel/version.rs) |
-| SecondaryDrainManager | Copy and replication ingestion, ACKs and drain completion | Runtime, [copy codec](../../crates/libs/fube-txn/src/kernel/copy_codec.rs) |
+| SecondaryDrainManager | Copy and replication ingestion, ACKs and drain completion | [Secondary drain](../../crates/libs/fube-txn/src/kernel/secondary_drain_manager.rs), [copy codec](../../crates/libs/fube-txn/src/kernel/copy_codec.rs) |
 | CheckpointManager | Checkpoint selection, stability, log retention and truncation | [Maintenance](../../crates/libs/fube-txn/src/kernel/maintenance.rs), [copy sender](../../crates/libs/fube-txn/src/kernel/copy_sender.rs) |
 | StateManager | Provider metadata, name locks, routing, lifecycle and provider checkpoints | [Registry](../../crates/libs/fube-txn/src/kernel/registry.rs), [providers](../../crates/libs/fube-txn/src/kernel/provider.rs), [checkpoint](../../crates/libs/fube-txn/src/kernel/checkpoint.rs) |
 
@@ -119,10 +119,12 @@ source comparison in each phase; neither revision is deployed evidence.
    [Role tests](../../crates/libs/fube-txn/src/kernel/phase2_tests.rs)
    check the barrier and abort records. [Admission tests](../../crates/libs/fube-txn/src/kernel/runtime_tests.rs)
    cover retry, retirement and first-write progress with quorum withheld.
-2. **Secondary drain (scheduling difference).** Rust waits for each replication
-   flush before polling again. The [native drain][drain] can have multiple
-   ACKs outstanding. Both withhold a failed live flush ACK. Compare ordering
-   and bounded progress under delayed flush before changing scheduling.
+2. **Secondary drain.** Log-only copy now skips overlapping records like Full
+   copy and live replication. A gap used to stall the only reader waiting for
+   its own missing LSN. Reject it before batch admission. The [native drain][drain]
+   can overlap flush ACKs; the volatile writer settles contiguous flushes
+   inline. Release each capture before polling again. Revisit scheduling
+   for asynchronous storage.
 3. **Log pressure (known limit).** The default 50 MiB checkpoint interval
    exceeds even the 16 MiB maximum volatile log. Test sustained progress with
    reachable thresholds and exhaustion with defaults. Make any change to
@@ -144,7 +146,7 @@ own the right state.
 | 3 | Extracted TransactionManager and guarded primary chain admission. | Invalid chains consume no LSN. Independent transactions interleave; dropping a waiter does not abandon Apply, replication or Unlock. |
 | 4 | Extracted LogRecordsDispatcher and corrected the role-change pause. | Independent chains overlap. A pause drains the active group's barrier Apply, not quorum, and prevents the next group from starting. |
 | 5 | Extracted OperationProcessor and corrected log fault reporting and stability waits. | Apply and quorum remain independent. Faults wake checkpoint and truncation waiters without advancing stability. |
-| 6 | Extract SecondaryDrainManager. | Verify one-capture progress, interrupted Full copy, copied/live overlap, flush failures, ACK disposal and repeated role cycles. |
+| 6 | Extracted SecondaryDrainManager and unified state and log replay. | One capture reaches the next barrier. Overlap applies once, gaps fail before append, and interrupted copy and failed flushes preserve their distinct ACK and cleanup rules. |
 | 7 | Clarify checkpoint selection and truncation ownership. | Exercise reachable thresholds, pending transactions, pinned readers, slow copies and exhausted allocation without losing history. |
 | 8 | Separate StateManager metadata decisions from provider callbacks. | Verify hierarchy, locks through Dispose, delayed deletion, copied identities and cleanup after partial failure. |
 | 9 (A2) | Deploy Rust V2 replicas under a pinned SF runtime. | Repeat writes, no-write promotions, failover with pending work, copy cancellation, access loss and pressure. Record settings, traces, caller outcomes and provider state. |

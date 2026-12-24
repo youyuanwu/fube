@@ -313,6 +313,7 @@ async fn phase3_round2_real_secondary_selects_checkpoint_before_reader_delayed_t
     until(|| {
         target
             .runtime
+            .secondary
             .operation_events
             .lock()
             .unwrap()
@@ -333,7 +334,7 @@ async fn phase3_round2_real_secondary_selects_checkpoint_before_reader_delayed_t
     .await;
     let next = target.runtime.maintenance().pending_checkpoint().unwrap();
     until(|| target.runtime.owner.manager.tail() > next.lsn).await;
-    assert!(target.runtime.operation_events.lock().unwrap().iter().any(|(stream, lsn, ack)| *stream == "replication" && *ack && *lsn >= next.lsn),
+    assert!(target.runtime.secondary.operation_events.lock().unwrap().iter().any(|(stream, lsn, ack)| *stream == "replication" && *ack && *lsn >= next.lsn),
         "new not-stable checkpoint was selected before the already-stable truncation, allowing its initiating Barrier ACK and next poll");
     memory.lock().unwrap().unpin(reader);
     trunc.done.wait().await.as_ref().clone().unwrap();
@@ -630,17 +631,11 @@ async fn phase3_corrective_full_eof_apply_fence_does_not_reopen_concurrent_nativ
         // boundary. It is NOT upper EOF Information/Apply completion.
         let built_early = tokio::time::timeout(Duration::from_secs(3), &mut building).await;
         let build_completed_early = matches!(built_early, Ok(Ok(Ok(()))));
-        let generation = target
-            .runtime
-            .generation
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .clone();
+        let generation = target.runtime.secondary.generation().unwrap();
         let upper_pending = !generation.copy_done.is_completed();
         let public_eos = target
             .runtime
+            .secondary
             .operation_events
             .lock()
             .unwrap()
@@ -1029,6 +1024,7 @@ async fn phase3_corrective_real_replication_barrier_continues_notstable_then_blo
     assert!(
         target
             .runtime
+            .secondary
             .operation_events
             .lock()
             .unwrap()
@@ -1042,6 +1038,7 @@ async fn phase3_corrective_real_replication_barrier_continues_notstable_then_blo
     assert!(
         !target
             .runtime
+            .secondary
             .operation_events
             .lock()
             .unwrap()
@@ -1053,6 +1050,7 @@ async fn phase3_corrective_real_replication_barrier_continues_notstable_then_blo
     until(|| {
         target
             .runtime
+            .secondary
             .operation_events
             .lock()
             .unwrap()
@@ -1256,6 +1254,7 @@ async fn phase3_corrective_owned_first_checkpoint_errors_ack_transition_without_
         until(|| {
             target
                 .runtime
+                .secondary
                 .operation_events
                 .lock()
                 .unwrap()
@@ -1312,7 +1311,7 @@ async fn phase3_corrective_full_frontier_failed_write_settles_batch_ack_without_
         .clone()
         .unwrap();
     let target = Fixture::start(partition, 2, ReplicaRole::IdleSecondary, false, vec![]).await;
-    *target.runtime.copy_write_failure.lock().unwrap() = Some((
+    *target.runtime.secondary.copy_write_failure.lock().unwrap() = Some((
         checkpoint.lsn,
         Error::InvalidInput("owned copied checkpoint-frontier write failed"),
     ));
@@ -1332,6 +1331,7 @@ async fn phase3_corrective_full_frontier_failed_write_settles_batch_ack_without_
     until(|| {
         target
             .runtime
+            .secondary
             .operation_events
             .lock()
             .unwrap()
@@ -1378,21 +1378,14 @@ async fn phase3_corrective_stream_error_joins_first_copy_perform_before_generati
     let target = Fixture::start(partition, 2, ReplicaRole::IdleSecondary, false, vec![]).await;
     let perform = Completion::new();
     *target.providers.perform_gate.lock().unwrap() = Some(perform.clone());
-    *target.runtime.copy_log_read_error.lock().unwrap() = Some(1);
+    *target.runtime.secondary.copy_log_read_error.lock().unwrap() = Some(1);
     let cancel = Cancellation::default();
     let token = cancel.clone();
     let sender = source.host.clone();
     let member = descriptor(&target);
     let building = tokio::spawn(async move { sender.build(member, token).await });
     until(|| target.runtime.owner.manager.tail() > 2).await;
-    let generation = target
-        .runtime
-        .generation
-        .lock()
-        .unwrap()
-        .as_ref()
-        .unwrap()
-        .clone();
+    let generation = target.runtime.secondary.generation().unwrap();
     tokio::time::sleep(Duration::from_millis(10)).await;
     assert!(!generation.copy_done.is_completed());
     perform.complete(Ok(()));
@@ -2200,14 +2193,7 @@ impl Fixture {
             .unwrap();
     }
     async fn copied(&self) {
-        let generation = self
-            .runtime
-            .generation
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .clone();
+        let generation = self.runtime.secondary.generation().unwrap();
         generation.copy_done.wait().await.as_ref().clone().unwrap();
     }
     fn point(&self, id: i64) -> Arc<PointProvider> {
@@ -2356,16 +2342,15 @@ async fn phase3_actual_null_context_full_build_registry_hierarchy_state_log_and_
         assert!(target_log.lock().unwrap().completed.is_some());
         assert!(target
             .runtime
-            .generation
-            .lock()
-            .unwrap()
-            .as_ref()
+            .secondary
+            .generation()
             .unwrap()
             .copy_done
             .is_completed());
         assert!(
             target
                 .runtime
+                .secondary
                 .operation_events
                 .lock()
                 .unwrap()
@@ -2603,6 +2588,7 @@ async fn phase3_actual_full_post_open_factory_failure_retains_cleanup_and_failed
         until(|| {
             target
                 .runtime
+                .secondary
                 .operation_events
                 .lock()
                 .unwrap()
@@ -2610,11 +2596,13 @@ async fn phase3_actual_full_post_open_factory_failure_retains_cleanup_and_failed
         })
         .await;
         assert!(
-            !target.runtime.operation_events.lock().unwrap().contains(&(
-                "copy",
-                last_good_ack + 1,
-                true
-            )),
+            !target
+                .runtime
+                .secondary
+                .operation_events
+                .lock()
+                .unwrap()
+                .contains(&("copy", last_good_ack + 1, true)),
             "failed state/meta record has no public ACK or completed Full transition"
         );
         let point = target.point(10);

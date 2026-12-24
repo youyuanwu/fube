@@ -11,14 +11,7 @@ async fn phase3_initial_state_eos_before_first_data_keeps_native_success_without
         .build(descriptor(&target), Cancellation::default())
         .await
         .unwrap();
-    let generation = target
-        .runtime
-        .generation
-        .lock()
-        .unwrap()
-        .as_ref()
-        .unwrap()
-        .clone();
+    let generation = target.runtime.secondary.generation().unwrap();
     generation.copy_done.wait().await.as_ref().clone().unwrap();
     assert!(target
         .runtime
@@ -52,25 +45,22 @@ async fn phase3_interrupted_after_begin_state_eos_is_cancelled_without_replicati
     let partition = uuid::Uuid::new_v4();
     let target = Fixture::start(partition, 2, ReplicaRole::IdleSecondary, false, Spy::new()).await;
     let version = OperationData::new(vec![vec![1, 0, 0, 0, 0]]).unwrap();
-    let state = super::copy_codec::CopyMessage::State(
+    let mut state = super::copy_codec::CopyMessage::State(
         super::named::encode_copy(super::provider::REGISTRY_ID, &version).unwrap(),
     )
     .encode()
-    .unwrap();
+    .unwrap()
+    .to_segments();
+    // DrainStateStream reads the stage prefix, unlike the exact log trailer.
+    state.last_mut().unwrap().extend([8, 9]);
+    let state = OperationData::new(state).unwrap();
     let source = Source::start(partition, vec![header(3), state], None).await;
     source
         .host
         .build(descriptor(&target), Cancellation::default())
         .await
         .unwrap();
-    let generation = target
-        .runtime
-        .generation
-        .lock()
-        .unwrap()
-        .as_ref()
-        .unwrap()
-        .clone();
+    let generation = target.runtime.secondary.generation().unwrap();
     let error = generation
         .copy_done
         .wait()
@@ -276,6 +266,7 @@ async fn phase2_corrective_copied_epoch_after_failed_record_retains_failed_flush
         until(|| {
             target
                 .runtime
+                .secondary
                 .operation_events
                 .lock()
                 .unwrap()
@@ -1371,21 +1362,12 @@ async fn typed_copy_stage_admission_preserves_header_and_exact_log_trailer_rejec
         until(|| {
             target
                 .runtime
-                .generation
-                .lock()
-                .unwrap()
-                .as_ref()
+                .secondary
+                .generation()
                 .is_some_and(|generation| generation.copy_done.is_completed())
         })
         .await;
-        let generation = target
-            .runtime
-            .generation
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .clone();
+        let generation = target.runtime.secondary.generation().unwrap();
         let error = generation
             .copy_done
             .wait()
@@ -1393,7 +1375,13 @@ async fn typed_copy_stage_admission_preserves_header_and_exact_log_trailer_rejec
             .as_ref()
             .clone()
             .unwrap_err();
-        let acknowledgments = target.runtime.operation_events.lock().unwrap().clone();
+        let acknowledgments = target
+            .runtime
+            .secondary
+            .operation_events
+            .lock()
+            .unwrap()
+            .clone();
         let began = target
             .runtime
             .owner
@@ -1466,16 +1454,15 @@ async fn phase2_copy_wait_idle_active_keeps_live_replication_and_single_capture_
         until(|| {
             target
                 .runtime
+                .secondary
                 .operation_events
                 .lock()
                 .unwrap()
                 .contains(&("copy", 1, true))
                 && !target
                     .runtime
-                    .generation
-                    .lock()
-                    .unwrap()
-                    .as_ref()
+                    .secondary
+                    .generation()
                     .unwrap()
                     .copy_done
                     .is_completed()
@@ -1494,7 +1481,7 @@ async fn phase2_copy_wait_idle_active_keeps_live_replication_and_single_capture_
         .await;
         let before_eos = target.runtime.control_events.lock().unwrap().clone();
         let provider_before_eos = target.spy.events.lock().unwrap().clone();
-        eprintln!("PUBLIC before source EOS release: entered={entered:?} controls={before_eos:?} provider={provider_before_eos:?} copy={:?}", target.runtime.operation_events.lock().unwrap());
+        eprintln!("PUBLIC before source EOS release: entered={entered:?} controls={before_eos:?} provider={provider_before_eos:?} copy={:?}", target.runtime.secondary.operation_events.lock().unwrap());
         eof.complete(Ok(()));
         let built = building.await.unwrap();
         let changed = active.await.unwrap();
@@ -1523,10 +1510,8 @@ async fn phase2_copy_wait_idle_active_keeps_live_replication_and_single_capture_
         }
         let live_replication = !target
             .runtime
-            .generation
-            .lock()
-            .unwrap()
-            .as_ref()
+            .secondary
+            .generation()
             .unwrap()
             .done
             .is_completed();
@@ -1547,6 +1532,7 @@ async fn phase2_copy_wait_idle_active_keeps_live_replication_and_single_capture_
         until(|| {
             target
                 .runtime
+                .secondary
                 .operation_events
                 .lock()
                 .unwrap()
@@ -1566,11 +1552,13 @@ async fn phase2_copy_wait_idle_active_keeps_live_replication_and_single_capture_
         until(|| target.spy.has("apply-end") && target.runtime.owner.manager.version() >= barrier)
             .await;
         assert!(
-            target.runtime.operation_events.lock().unwrap().contains(&(
-                "replication",
-                barrier,
-                true
-            )),
+            target
+                .runtime
+                .secondary
+                .operation_events
+                .lock()
+                .unwrap()
+                .contains(&("replication", barrier, true)),
             "provider_operations=1 reached the next Barrier after actual ACK/drop retirement"
         );
         drop(source.host);
@@ -1692,11 +1680,13 @@ async fn phase2_promotion_waits_real_replication_eof_information_apply_before_pr
         *target.spy.apply_gate.lock().unwrap() = Some(gate.clone());
         let sequence = source.replicate(single(300, 1)).await;
         until(|| {
-            target.runtime.operation_events.lock().unwrap().contains(&(
-                "replication",
-                sequence,
-                true,
-            ))
+            target
+                .runtime
+                .secondary
+                .operation_events
+                .lock()
+                .unwrap()
+                .contains(&("replication", sequence, true))
         })
         .await;
         assert!(!target.spy.has("apply-start"));
@@ -1787,27 +1777,34 @@ async fn phase2_log_batch_copy_preserves_lsns_and_copy_processing_fence_before_a
         for record in &mut records {
             record.lsn = source.replicate(record.clone()).await;
         }
-        let mut segments = Vec::new();
-        for record in &records {
-            segments.extend(record.encode().unwrap().to_segments());
-        }
-        segments.push(7i32.to_le_bytes().to_vec());
+        // The second batch repeats both an older record and the current tail.
+        let batch = |records: &[Record]| {
+            let mut segments = Vec::new();
+            for record in records {
+                segments.extend(record.encode().unwrap().to_segments());
+            }
+            super::copy_codec::CopyMessage::Log(segments)
+                .encode()
+                .unwrap()
+        };
         *source.provider.records.lock().unwrap() =
-            vec![header(7), OperationData::new(segments).unwrap()];
+            vec![header(7), batch(&records[..2]), batch(&records)];
         let gate = Completion::new();
         *target.spy.apply_gate.lock().unwrap() = Some(gate.clone());
         let node = descriptor(&target);
         let build_host = source.host.clone();
         let building =
             tokio::spawn(async move { build_host.build(node, Cancellation::default()).await });
-        until(|| target.spy.has("apply-start")).await; // CopyFinished Info at embedded LSN4, no replicated Barrier
+        until(|| target.spy.has("apply-start") || target.runtime.fault_done.is_completed()).await;
+        assert!(
+            target.spy.has("apply-start"),
+            "overlapping log copy faulted"
+        );
         assert_eq!(target.runtime.owner.manager.tail(), 4);
         assert!(!target
             .runtime
-            .generation
-            .lock()
-            .unwrap()
-            .as_ref()
+            .secondary
+            .generation()
             .unwrap()
             .copy_done
             .is_completed());
@@ -1834,7 +1831,7 @@ async fn phase2_log_batch_copy_preserves_lsns_and_copy_processing_fence_before_a
         assert_eq!(
             applied,
             vec![(2, 4), (3, 4)],
-            "copy operation ordinal2 must NOT replace embedded record LSNs"
+            "copy overlap must not reapply records or replace embedded LSNs with copy ordinals"
         );
         drop(source.host);
         drop(target.host);
@@ -1904,7 +1901,7 @@ async fn phase2_demotion_information_drains_apply_then_fresh_generation_old_eos_
         apply.complete(Ok(()));
         timer.complete(Ok(()));
         demoted.await.unwrap().unwrap();
-        let old = f.runtime.generation.lock().unwrap().clone().unwrap();
+        let old = f.runtime.secondary.generation().unwrap();
         let old_stream = f
             .runtime
             .state_replicator()
@@ -1926,7 +1923,7 @@ async fn phase2_demotion_information_drains_apply_then_fresh_generation_old_eos_
             .change_role(ReplicaRole::ActiveSecondary)
             .await
             .unwrap();
-        let fresh = f.runtime.generation.lock().unwrap().clone();
+        let fresh = f.runtime.secondary.generation();
         assert!(
             fresh.is_some(),
             "role events {:?}; provider {:?}",
@@ -2340,28 +2337,44 @@ async fn phase2_provider_role_callback_readiness_fence_and_native_transient_writ
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase2_failed_replication_flush_never_acks_and_unsupported_copy_batch_preflights_all() {
+async fn phase2_failed_replication_flush_never_acks_and_invalid_copy_batch_preflights_all() {
+    enum Failure {
+        LiveFlush,
+        UnsupportedCopy,
+        CopyGap,
+    }
     for root in [false, true] {
-        for unsupported in [false, true] {
+        for failure in [
+            Failure::LiveFlush,
+            Failure::UnsupportedCopy,
+            Failure::CopyGap,
+        ] {
             let partition = uuid::Uuid::new_v4();
             let target =
                 Fixture::start(partition, 2, ReplicaRole::IdleSecondary, root, Spy::new()).await;
             let source = Source::start(partition, vec![header(2)], None).await;
-            if unsupported {
+            if !matches!(failure, Failure::LiveFlush) {
                 let mut valid = single(600, 1);
                 valid.lsn = source.replicate(valid.clone()).await;
                 let mut segments = valid.encode().unwrap().to_segments();
-                let mut invalid = Record {
-                    lsn: -1,
-                    kind: RecordKind::Operation {
-                        transaction_id: -601,
-                        redo_only: true,
-                        metadata: Some(super::named::encode(10, None).unwrap()),
-                        redo: Some(payload(2)),
-                        undo: None,
-                    },
+                let mut invalid = if matches!(failure, Failure::CopyGap) {
+                    single(601, 2)
+                } else {
+                    Record {
+                        lsn: -1,
+                        kind: RecordKind::Operation {
+                            transaction_id: -601,
+                            redo_only: true,
+                            metadata: Some(super::named::encode(10, None).unwrap()),
+                            redo: Some(payload(2)),
+                            undo: None,
+                        },
+                    }
                 };
                 invalid.lsn = source.replicate(invalid.clone()).await;
+                if matches!(failure, Failure::CopyGap) {
+                    invalid.lsn += 1;
+                }
                 segments.extend(invalid.encode().unwrap().to_segments());
                 segments.push(7i32.to_le_bytes().to_vec());
                 *source.provider.records.lock().unwrap() =
@@ -2371,18 +2384,20 @@ async fn phase2_failed_replication_flush_never_acks_and_unsupported_copy_batch_p
                 let cancel = Cancellation::default();
                 let token = cancel.clone();
                 let building = tokio::spawn(async move { sender.build(node, token).await });
-                target
-                    .runtime
-                    .fault_done
-                    .wait()
+                tokio::time::timeout(Duration::from_secs(3), target.runtime.fault_done.wait())
                     .await
+                    .expect("an ordered stream cannot fill a missing LSN while waiting for flush")
                     .as_ref()
                     .clone()
                     .unwrap();
                 assert_eq!(
                     target.runtime.owner.manager.tail(),
                     1,
-                    "unsupported later record rejects BEFORE valid earlier batch append"
+                    "invalid later record rejects BEFORE valid earlier batch append"
+                );
+                assert_eq!(
+                    *target.runtime.secondary.operation_events.lock().unwrap(),
+                    [("copy", 1, true)]
                 );
                 assert!(target.runtime.owner.manager.map.latest_records().is_empty());
                 assert!(!target.spy.has("apply-start"));
@@ -2440,11 +2455,13 @@ async fn phase2_failed_replication_flush_never_acks_and_unsupported_copy_batch_p
                     .clone()
                     .unwrap();
                 assert!(
-                    !target.runtime.operation_events.lock().unwrap().contains(&(
-                        "replication",
-                        2,
-                        true
-                    )),
+                    !target
+                        .runtime
+                        .secondary
+                        .operation_events
+                        .lock()
+                        .unwrap()
+                        .contains(&("replication", 2, true)),
                     "failed flush has NO public service ACK"
                 );
                 assert!(!target.spy.has("apply-start"));
@@ -2548,20 +2565,14 @@ async fn phase2_copied_log_flush_failure_settles_then_acks_batch_but_never_ends_
         until(|| {
             target
                 .runtime
+                .secondary
                 .operation_events
                 .lock()
                 .unwrap()
                 .contains(&("copy", 2, true))
         })
         .await;
-        let generation = target
-            .runtime
-            .generation
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .clone();
+        let generation = target.runtime.secondary.generation().unwrap();
         assert!(generation.copy_done.wait().await.is_err());
         assert!(!target.spy.has("apply-start"));
         assert!(!target.spy.point.events().iter().any(|e| matches!(

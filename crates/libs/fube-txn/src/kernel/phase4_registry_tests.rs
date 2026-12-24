@@ -1439,14 +1439,7 @@ async fn phase4_registry_actual_primary_created_hierarchy_full_copies_then_promo
         )
         .await
         .unwrap();
-    let generation = target
-        .runtime
-        .generation
-        .lock()
-        .unwrap()
-        .as_ref()
-        .unwrap()
-        .clone();
+    let generation = target.runtime.secondary.generation().unwrap();
     generation.copy_done.wait().await.as_ref().clone().unwrap();
     let original = source.runtime.registry.rows();
     let copied = target.runtime.registry.rows();

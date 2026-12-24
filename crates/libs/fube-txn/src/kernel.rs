@@ -33,6 +33,7 @@ pub(crate) mod replicated_log_manager;
 pub(crate) mod runtime;
 pub(crate) mod runtime_lower;
 pub(crate) mod runtime_owner;
+mod secondary_drain_manager;
 pub(crate) mod state;
 pub(crate) mod status;
 pub(crate) mod transaction;

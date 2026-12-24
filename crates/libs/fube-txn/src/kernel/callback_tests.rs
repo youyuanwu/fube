@@ -10,7 +10,6 @@ use super::{
         CheckpointCoordinator, CheckpointIo, CheckpointPhase, FlushReason, PhysicalRecord,
         VoidFuture,
     },
-    copy::{drain_state, CopyOperation, CopyStageStream},
     named,
     processor::{ControlledLower, KernelManager, ProcessingRole},
     provider::{
@@ -26,6 +25,7 @@ use crate::{
     internal::IStateProviderManager, ApiFuture, Cancellation, IOperationDataStream,
     IStateProvider2, ITransaction, OperationData, Result, TransactionBase,
 };
+use fube_data::{IOperation, IOperationStream, OperationMetadata, OperationType};
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::{Arc, Mutex},
@@ -955,21 +955,29 @@ struct Operation {
     id: usize,
     journal: Journal,
 }
-impl CopyOperation for Operation {
-    fn data(&self) -> &OperationData {
-        &self.data
+impl IOperation for Operation {
+    fn get_metadata(&self) -> Result<OperationMetadata> {
+        Ok(OperationMetadata {
+            operation_type: OperationType::Normal,
+            sequence_number: self.id as i64,
+            atomic_group_id: -1,
+        })
     }
-    fn acknowledge(&self) {
+    fn get_data(&self) -> Result<OperationData> {
+        Ok(self.data.clone())
+    }
+    fn acknowledge(&self) -> Result<()> {
         event(&self.journal, format!("ACK:{}", self.id));
+        Ok(())
     }
 }
 struct StageStream {
     operations: Mutex<VecDeque<StageResult>>,
     on_transition: Option<Arc<dyn Fn() + Send + Sync>>,
 }
-type StageResult = Result<Option<Arc<dyn CopyOperation>>>;
-impl CopyStageStream for StageStream {
-    fn get_operation(&self) -> ApiFuture<'_, Option<Arc<dyn CopyOperation>>> {
+type StageResult = Result<Option<Arc<dyn IOperation>>>;
+impl IOperationStream for StageStream {
+    fn get_operation(&self, _: Cancellation) -> ApiFuture<'_, Option<Arc<dyn IOperation>>> {
         Box::pin(async {
             let result = self
                 .operations
@@ -979,7 +987,7 @@ impl CopyStageStream for StageStream {
                 .unwrap_or(Ok(None));
             if let Ok(Some(operation)) = &result {
                 if operation
-                    .data()
+                    .get_data()?
                     .segments()
                     .last()
                     .is_some_and(|stage| stage.as_ref() == 4u32.to_le_bytes())
@@ -993,12 +1001,19 @@ impl CopyStageStream for StageStream {
         })
     }
 }
-fn operation(
-    journal: &Journal,
-    id: usize,
-    data: OperationData,
-    stage: u32,
-) -> Arc<dyn CopyOperation> {
+fn drain_state(
+    manager: Arc<dyn IStateProviderManager>,
+    stream: Arc<StageStream>,
+) -> ApiFuture<'static, Option<Arc<dyn IOperation>>> {
+    own(Box::pin(async move {
+        let transition = super::copy::drain_state(manager.as_ref(), stream.as_ref(), |operation| {
+            operation.acknowledge()
+        })
+        .await?;
+        Ok(transition.map(|(operation, _)| operation))
+    }))
+}
+fn operation(journal: &Journal, id: usize, data: OperationData, stage: u32) -> Arc<dyn IOperation> {
     let mut segments = data.to_segments();
     segments.push(stage.to_le_bytes().to_vec());
     Arc::new(Operation {
@@ -1007,7 +1022,7 @@ fn operation(
         journal: journal.clone(),
     })
 }
-fn stages(operations: &[Arc<dyn CopyOperation>]) -> StageStream {
+fn stages(operations: &[Arc<dyn IOperation>]) -> StageStream {
     StageStream {
         operations: Mutex::new(
             operations
@@ -1019,7 +1034,7 @@ fn stages(operations: &[Arc<dyn CopyOperation>]) -> StageStream {
         on_transition: None,
     }
 }
-fn registry_operations(f: &Fixture, providers: &[i64]) -> Vec<Arc<dyn CopyOperation>> {
+fn registry_operations(f: &Fixture, providers: &[i64]) -> Vec<Arc<dyn IOperation>> {
     let packet = f.local.packet(
         providers
             .iter()
@@ -1061,7 +1076,7 @@ async fn copy_stage_prefix_keeps_length_errors_unsupported_status_and_exact_tran
     invalid.push((vec![3i32.to_be_bytes().to_vec()], None));
     for (segments, length_error) in invalid {
         let f = fixture(&["fabric:/point"]);
-        let operation: Arc<dyn CopyOperation> = Arc::new(Operation {
+        let operation: Arc<dyn IOperation> = Arc::new(Operation {
             data: OperationData::new(segments).unwrap(),
             id: 0,
             journal: f.journal.clone(),
@@ -1083,14 +1098,14 @@ async fn copy_stage_prefix_keeps_length_errors_unsupported_status_and_exact_tran
 
     let f = fixture(&["fabric:/point"]);
     let mut operations = registry_operations(&f, &[7]);
-    let mut state_segments = operations[0].data().to_segments();
+    let mut state_segments = operations[0].get_data().unwrap().to_segments();
     state_segments.last_mut().unwrap().extend([8, 9]);
     operations[0] = Arc::new(Operation {
         data: OperationData::new(state_segments).unwrap(),
         id: 0,
         journal: f.journal.clone(),
     });
-    let transition: Arc<dyn CopyOperation> = Arc::new(Operation {
+    let transition: Arc<dyn IOperation> = Arc::new(Operation {
         data: OperationData::new(vec![vec![4, 0, 0, 0, 8, 9]]).unwrap(),
         id: 2,
         journal: f.journal.clone(),
@@ -1367,6 +1382,15 @@ async fn c02_c04_registry_begins_null_stream_provider_global_numbers_and_same_tr
             "Local:End"
         ]
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn full_copy_cannot_finish_state_with_progress_instead_of_registry_version() {
+    let f = fixture(&["fabric:/point"]);
+    let progress = operation(&f.journal, 0, empty(), 4);
+    let result = drain_state(f.directory.clone(), Arc::new(stages(&[progress]))).await;
+    assert!(matches!(result, Err(error) if Status::InvalidOperation.matches(&error)));
+    assert_eq!(events(&f.journal), ["Local:Begin"]);
 }
 
 #[tokio::test(flavor = "current_thread")]

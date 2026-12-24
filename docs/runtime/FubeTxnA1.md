@@ -85,17 +85,22 @@ failure skips the corresponding upper step. Upper Open failure aborts V1;
 upper role failure fences admission without unconditionally aborting V1.
 Close and Abort retain cleanup ownership even if the observer leaves.
 
-The volatile secondary drains copy before reading live replication:
+The [secondary drain](../../crates/libs/fube-txn/src/kernel/secondary_drain_manager.rs)
+finishes copy before reading live replication:
 
 1. The [sender](../../crates/libs/fube-txn/src/kernel/copy_sender.rs) selects
    and pins checkpoint history under the consistency lock, then releases
    that lock before capturing provider streams.
 2. With null context, Full copy sends [state, progress metadata and log
    records](../../crates/libs/fube-txn/src/kernel/copy_codec.rs) in stages
-   3, 4 and 7. Empty data is not end-of-stream. Interruption after state
-   installation starts does not count as a successful End.
+   3, 4 and 7. The [state reader](../../crates/libs/fube-txn/src/kernel/copy.rs)
+   reads the four-byte stage prefix; log batches require an exact trailer.
+   Empty data is not end-of-stream. Interruption after state installation
+   starts does not count as a successful End.
 3. Keep the progress operation until log setup and applicable checkpoint
-   initiation. Copied log batches ACK after all flush results settle, even
+   initiation. Preflight the entire log batch before appending. Skip older
+   records and ordinary duplicates at the tail, but process an UpdateEpoch
+   at the tail. Copied log batches ACK after all flush results settle, even
    on failure. A failed live replication flush does **not** get an ACK.
    Release each lower capture before polling again. This profile does not
    require commit Apply before a live ACK.

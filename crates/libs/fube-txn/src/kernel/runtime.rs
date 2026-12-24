@@ -1,22 +1,21 @@
 //! Private volatile runtime composition. Native TransactionalReplicator.cpp:
-//! 257–459, StateManager.cpp:103–179,4797–4919 and SecondaryDrainManager.cpp:
-//! 200–233,323–376,653–799,906–972. Public lower composition/owned futures are
+//! 257–459 and StateManager.cpp:103–179,4797–4919. Public lower composition/owned futures are
 //! FUBE ADAPTATION; no lifecycle/rebase hook, new admission policy or upper binder.
 //! Host execution, not lower diagnostics, owns callback/admission capture.
 //! Native staged volatile copy and
 //! memory/checkpoint execution back the supported public service/registry facade.
 use super::{
     checkpoint::await_all,
-    copy_codec::{CopyContext, CopyHeader, CopyMessage, CopyMetadata, Stage},
+    copy_codec::CopyContext,
     copy_sender::LazyCopy,
     identity,
     maintenance::{LogSettings, Maintenance},
     processor::KernelManager,
     provider::ProviderDirectory,
-    record::{Record, RecordKind},
     registry::{Registry, RegistrySettings},
     runtime_lower::RuntimeLower,
     runtime_owner::ProviderOwner,
+    secondary_drain_manager::SecondaryDrainManager,
     status::Status,
     transaction::{own, RetryRuntime},
     version::Completion,
@@ -27,7 +26,7 @@ use crate::{
 };
 use fube_data::{
     extensions::{ReplicationEndpointOptions, StateProviderCapabilities},
-    IOperationStream, IStateProvider, IStateReplicator, Settings,
+    IStateProvider, IStateReplicator, Settings,
 };
 use fube_runtime::{
     extensions::{ExecutionRuntime, NativeRuntimeIntegration},
@@ -49,10 +48,6 @@ pub(crate) struct RuntimeConfig {
     pub(crate) memory_bytes: usize,
     pub(crate) data_loss: Arc<dyn IDataLossHandler>,
 }
-pub(crate) struct Generation {
-    pub(crate) copy_done: Completion<()>,
-    pub(crate) done: Completion<()>,
-}
 #[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ControlEvent {
@@ -65,16 +60,10 @@ pub(crate) enum ControlEvent {
 }
 pub(crate) struct VolatileRuntime {
     #[cfg(test)]
-    pub(crate) operation_events: Mutex<Vec<(&'static str, i64, bool)>>,
-    #[cfg(test)]
     pub(crate) control_events: Mutex<Vec<ControlEvent>>,
     #[cfg(test)]
-    pub(crate) copy_log_read_error: Mutex<Option<usize>>,
-    #[cfg(test)]
-    pub(crate) copy_write_failure: Mutex<Option<(i64, Error)>>,
-    #[cfg(test)]
     pub(crate) copy_selection_pause: Mutex<Option<(Completion<()>, Completion<()>)>>,
-    full_copy_unfinished: AtomicBool,
+    pub(super) secondary: SecondaryDrainManager,
     pub(crate) maintenance: Mutex<Option<Arc<Maintenance>>>,
     pub(crate) registry: Arc<Registry>,
     #[cfg(test)]
@@ -89,7 +78,6 @@ pub(crate) struct VolatileRuntime {
     config: RuntimeConfig,
     life: tokio::sync::Mutex<()>,
     opened: Mutex<Vec<Arc<dyn IStateProvider2>>>,
-    pub(crate) generation: Mutex<Option<Arc<Generation>>>,
     terminal_started: AtomicBool,
     pub(crate) terminal: Completion<()>,
     pub(crate) cleanup_done: Completion<()>,
@@ -136,16 +124,10 @@ impl VolatileRuntime {
         });
         let runtime = Arc::new_cyclic(|weak| Self {
             #[cfg(test)]
-            operation_events: Mutex::new(Vec::new()),
-            #[cfg(test)]
             control_events: Mutex::new(Vec::new()),
             #[cfg(test)]
-            copy_log_read_error: Mutex::new(None),
-            #[cfg(test)]
-            copy_write_failure: Mutex::new(None),
-            #[cfg(test)]
             copy_selection_pause: Mutex::new(None),
-            full_copy_unfinished: AtomicBool::new(false),
+            secondary: SecondaryDrainManager::new(owner.clone(), &config),
             maintenance: Mutex::new(None),
             registry: registry.clone(),
             #[cfg(test)]
@@ -160,7 +142,6 @@ impl VolatileRuntime {
             config,
             life: tokio::sync::Mutex::new(()),
             opened: Mutex::new(Vec::new()),
-            generation: Mutex::new(None),
             terminal_started: AtomicBool::new(false),
             terminal: Completion::new(),
             cleanup_done: Completion::new(),
@@ -236,6 +217,9 @@ impl VolatileRuntime {
     }
     fn shared(&self) -> Arc<Self> {
         self.weak.upgrade().expect("owned volatile runtime")
+    }
+    pub(super) fn is_closing(&self) -> bool {
+        self.terminal_started.load(Ordering::Acquire) || self.closing_lower.load(Ordering::Acquire)
     }
     pub(crate) fn maintenance(&self) -> Arc<Maintenance> {
         self.maintenance.lock().unwrap().as_ref().unwrap().clone()
@@ -330,27 +314,6 @@ impl VolatileRuntime {
         } else {
             admitted
         }
-    }
-    fn retire_operation(
-        &self,
-        operation: Arc<dyn fube_data::IOperation>,
-        stream: &'static str,
-        acknowledged: bool,
-    ) {
-        #[cfg(test)]
-        let sequence = operation
-            .get_metadata()
-            .map(|metadata| metadata.sequence_number);
-        drop(operation);
-        #[cfg(test)]
-        if let Ok(sequence) = sequence {
-            self.operation_events
-                .lock()
-                .unwrap()
-                .push((stream, sequence, acknowledged));
-        }
-        #[cfg(not(test))]
-        let _ = (stream, acknowledged);
     }
     fn logging(&self) -> Arc<RuntimeLower> {
         self.logging.lock().unwrap().as_ref().unwrap().clone()
@@ -461,18 +424,15 @@ impl VolatileRuntime {
             .unwrap()
             .push(format!("start:{previous:?}->{role:?}"));
         if previous == role {
-            if self.full_copy_unfinished.load(Ordering::Acquire) {
+            if self.secondary.full_copy_unfinished() {
                 return Ok(());
             }
             self.owner.manager.open_activity_gate()?;
             self.owner.ready.store(true, Ordering::Release);
             return Ok(());
         }
-        let generation = self.generation.lock().unwrap().clone();
         if previous == ReplicaRole::IdleSecondary && role == ReplicaRole::ActiveSecondary {
-            if let Some(generation) = &generation {
-                generation.copy_done.wait().await.as_ref().clone()?;
-            }
+            self.secondary.wait_for_copy().await?;
             let _pause = self.owner.manager.pause_dispatch().await?;
             if let Err(error) = self.provider_role(role, cancellation).await {
                 self.owner
@@ -483,9 +443,7 @@ impl VolatileRuntime {
             }
             self.owner.manager.set_role(role);
         } else {
-            if let Some(generation) = &generation {
-                generation.done.wait().await.as_ref().clone()?;
-            }
+            self.secondary.wait_for_drain().await?;
             self.maintenance().stop().await;
             if previous == ReplicaRole::Primary
                 || matches!(role, ReplicaRole::None | ReplicaRole::Unknown)
@@ -504,7 +462,7 @@ impl VolatileRuntime {
             } else {
                 self.logging().stop().await;
             }
-            *self.generation.lock().unwrap() = None;
+            self.secondary.retire();
             let _pause = self.owner.manager.pause_dispatch().await?;
             self.owner.manager.set_role(role);
             self.maintenance().resume();
@@ -529,14 +487,14 @@ impl VolatileRuntime {
                 role,
                 ReplicaRole::IdleSecondary | ReplicaRole::ActiveSecondary
             ) {
-                self.start_generation()?;
+                SecondaryDrainManager::start(self.shared())?;
             }
         }
         if self.owner.manager.faults.is_closing() {
             return Err(Status::ObjectClosed.error());
         }
         if !matches!(role, ReplicaRole::None | ReplicaRole::Unknown)
-            && !self.full_copy_unfinished.load(Ordering::Acquire)
+            && !self.secondary.full_copy_unfinished()
         {
             self.owner.manager.open_activity_gate()?;
             self.owner.ready.store(true, Ordering::Release);
@@ -544,356 +502,9 @@ impl VolatileRuntime {
         #[cfg(test)]
         self.role_events.lock().unwrap().push(format!(
             "done:{role:?}:generation={}",
-            self.generation.lock().unwrap().is_some()
+            self.secondary.generation().is_some()
         ));
         Ok(())
-    }
-    fn start_generation(&self) -> Result<()> {
-        let copy = self.state_replicator().get_copy_stream()?;
-        let generation = Arc::new(Generation {
-            copy_done: Completion::new(),
-            done: Completion::new(),
-        });
-        *self.generation.lock().unwrap() = Some(generation.clone());
-        let runtime = self.shared();
-        drop(own(Box::pin(async move {
-            let copied = runtime.drain_copy(copy).await;
-            generation.copy_done.complete(copied.clone());
-            let result = match copied {
-                Err(error) => Err(error),
-                Ok(()) => match runtime.state_replicator().get_replication_stream() {
-                    Err(error) => Err(error),
-                    Ok(stream) => runtime.drain_replication(stream).await,
-                },
-            };
-            if let Err(error) = &result {
-                if !runtime.terminal_started.load(Ordering::Acquire)
-                    && !runtime.closing_lower.load(Ordering::Acquire)
-                    && error.kind() != fube_runtime::ErrorKind::ObjectClosed
-                {
-                    runtime
-                        .owner
-                        .manager
-                        .faults
-                        .report_checkpoint_fault(error.clone());
-                }
-            }
-            generation.done.complete(result);
-            Ok(())
-        })));
-        Ok(())
-    }
-    async fn boundary(&self, event: i32) -> Result<()> {
-        let boundary = self.owner.manager.local_boundary(12, event)?;
-        boundary.flush.wait().await.as_ref().clone()?;
-        boundary.apply.wait().await.as_ref().clone()?;
-        boundary.processing.wait().await.as_ref().clone()
-    }
-    async fn drain_copy(&self, stream: Arc<dyn IOperationStream>) -> Result<()> {
-        let Some(header) = stream.get_operation(Cancellation::default()).await? else {
-            return Ok(());
-        };
-        let data = header.get_data()?;
-        let stage = CopyHeader::decode_operation(&data)?.stage;
-        header.acknowledge()?;
-        self.retire_operation(header, "copy", true); // actual public capture BEFORE next poll
-        if stage == Stage::State {
-            return self.drain_full(stream).await;
-        }
-        if stage == Stage::None {
-            if stream
-                .get_operation(Cancellation::default())
-                .await?
-                .is_some()
-            {
-                return Err(Error::InvalidInput("None copy requires EOS"));
-            }
-            return Ok(());
-        }
-        while let Some(operation) = stream.get_operation(Cancellation::default()).await? {
-            let data = operation.get_data()?;
-            let batch = CopyMessage::decode_log(&data)?;
-            let records = Record::decode_batch(&batch)?;
-            for record in &records {
-                KernelManager::preflight_replay(record)?;
-                self.owner.manager.preflight_routing(record)?;
-            }
-            let mut failure = None;
-            for record in records {
-                let epoch = matches!(record.kind, RecordKind::UpdateEpoch { .. });
-                let activity = if matches!(record.kind, RecordKind::UpdateEpoch { .. }) {
-                    self.owner.manager.replay_copied_epoch(record)?
-                } else {
-                    Some(self.owner.manager.replay_decoded(record)?)
-                };
-                self.owner.manager.flush(Ok(()));
-                if let Some(activity) = activity {
-                    if let Err(error) = activity.flush.wait().await.as_ref() {
-                        failure.get_or_insert(error.clone());
-                    } else if !epoch {
-                        let _ = self.maintenance().after_record(activity.node.record())?;
-                    }
-                }
-            }
-            // Native copied-log batch ACK follows settlement of ALL flush waiters,
-            // including failures (SecondaryDrainManager.cpp:715–799). Not state ACK.
-            let ack = operation.acknowledge();
-            self.retire_operation(operation, "copy", ack.is_ok());
-            ack?;
-            if let Some(error) = failure {
-                return Err(error);
-            }
-        }
-        self.boundary(2).await
-    }
-    async fn drain_replication(&self, stream: Arc<dyn IOperationStream>) -> Result<()> {
-        while let Some(operation) = stream.get_operation(Cancellation::default()).await? {
-            let mut record = Record::decode(&operation.get_data()?)?;
-            record.lsn = operation.get_metadata()?.sequence_number;
-            KernelManager::preflight_replay(&record)?;
-            self.owner.manager.preflight_routing(&record)?;
-            if record.lsn <= self.owner.manager.tail()
-                && !matches!(record.kind, RecordKind::UpdateEpoch { .. })
-            {
-                self.owner.manager.wait_flushed(record.lsn).await?;
-                operation.acknowledge()?;
-                self.retire_operation(operation, "replication", true);
-                continue;
-            }
-            let activity = self.owner.manager.replay_decoded(record)?;
-            self.owner.manager.flush(Ok(()));
-            activity.flush.wait().await.as_ref().clone()?; // failed replication flush has NO ACK
-            let _ = self.maintenance().after_record(activity.node.record())?;
-            if matches!(activity.node.record().kind, RecordKind::Barrier { .. }) {
-                self.maintenance().block_secondary(false).await;
-            }
-            operation.acknowledge()?;
-            self.retire_operation(operation, "replication", true); // retires before next poll
-        }
-        self.boundary(3).await
-    }
-    async fn next_copy_log(
-        &self,
-        stream: &Arc<dyn IOperationStream>,
-    ) -> Result<Option<Arc<dyn fube_data::IOperation>>> {
-        #[cfg(test)]
-        {
-            let mut fault = self.copy_log_read_error.lock().unwrap();
-            if let Some(remaining) = fault.as_mut() {
-                if *remaining == 0 {
-                    *fault = None;
-                    return Err(Error::InvalidInput("controlled copy stream read failure"));
-                }
-                *remaining -= 1;
-            }
-        }
-        let result = stream.get_operation(Cancellation::default()).await;
-        #[cfg(test)]
-        if matches!(result, Ok(None)) {
-            self.operation_events
-                .lock()
-                .unwrap()
-                .push(("copy-eos", -1, false));
-        }
-        result
-    }
-    async fn drain_full(&self, stream: Arc<dyn IOperationStream>) -> Result<()> {
-        use crate::internal::IStateProviderManager;
-        self.full_copy_unfinished.store(true, Ordering::Release);
-        self.owner.manager.fence_application();
-        self.owner.ready.store(false, Ordering::Release);
-        self.owner.read_after.store(i64::MAX, Ordering::Release);
-        let Some(mut operation) = stream.get_operation(Cancellation::default()).await? else {
-            return Ok(());
-        };
-        let mut began = false;
-        let mut number = 0i64;
-        let metadata = loop {
-            let data = operation.get_data()?;
-            match CopyMessage::decode(&data)? {
-                CopyMessage::State(payload) => {
-                    if !began {
-                        self.owner
-                            .manager
-                            .directory
-                            .begin_setting_current_state()
-                            .await?;
-                        began = true;
-                    }
-                    self.owner
-                        .manager
-                        .directory
-                        .set_current_state(number, payload)
-                        .await?;
-                    operation.acknowledge()?;
-                    self.retire_operation(operation, "copy", true);
-                    number = number
-                        .checked_add(1)
-                        .ok_or_else(|| Status::InvalidOperation.error())?;
-                    let Some(next) = stream.get_operation(Cancellation::default()).await? else {
-                        return Err(Status::Cancelled.error());
-                    };
-                    operation = next;
-                }
-                CopyMessage::Progress(payload) => {
-                    if !began {
-                        return Err(Status::InvalidOperation.error());
-                    }
-                    let metadata = CopyMetadata::decode_payload(&payload)?;
-                    self.owner
-                        .manager
-                        .directory
-                        .end_setting_current_state()
-                        .await?;
-                    break metadata;
-                }
-                _ => return Err(Status::NotImplemented.error()),
-            }
-        };
-        // Retain EXACT transition operation through actual native log setup,
-        // first checkpoint initiation and only then ACK.
-        let mut checkpoint = false;
-        let mut completed = false;
-        let result: Result<()> = async {
-            self.owner.manager.processing_drained().await;
-            self.maintenance().stop().await;
-            self.maintenance().resume();
-            self.owner
-                .manager
-                .reset_copy_log(&metadata, self.config.memory_bytes)?;
-            self.owner
-                .read_after
-                .store(metadata.highest_provider, Ordering::Release);
-            let mut setup_failure = None;
-            if let Some(last) = metadata
-                .vector
-                .last()
-                .filter(|v| v.lsn == metadata.starting)
-            {
-                let record = Record {
-                    lsn: metadata.starting,
-                    kind: RecordKind::UpdateEpoch {
-                        epoch: last.epoch,
-                        primary_replica_id: last.primary,
-                        timestamp_ticks: last.ticks,
-                    },
-                };
-                let seeded = self.owner.manager.replay_decoded(record)?;
-                self.owner.manager.flush(Ok(()));
-                if let Err(error) = seeded.flush.wait().await.as_ref() {
-                    setup_failure = Some(error.clone());
-                }
-            }
-            if metadata.starting == metadata.checkpoint && setup_failure.is_none() {
-                self.maintenance()
-                    .start_checkpoint(true)?
-                    .ok_or_else(|| Status::InvalidOperation.error())?;
-                checkpoint = true;
-                if metadata.starting == metadata.upto {
-                    match self.maintenance().finish_copy(metadata.upto).await {
-                        Ok(()) => completed = true,
-                        Err(error) => setup_failure = Some(error),
-                    }
-                }
-            }
-            operation.acknowledge()?;
-            self.retire_operation(operation, "copy", true);
-            if let Some(error) = setup_failure {
-                return Err(error);
-            }
-            while let Some(operation) = self.next_copy_log(&stream).await? {
-                let CopyMessage::Log(payload) = CopyMessage::decode(&operation.get_data()?)? else {
-                    return Err(Status::NotImplemented.error());
-                };
-                let records = Record::decode_batch(&payload)?;
-                for record in &records {
-                    KernelManager::preflight_replay(record)?;
-                    self.owner.manager.preflight_routing(record)?;
-                }
-                let mut failure = None;
-                for record in records {
-                    let current = self.owner.manager.tail();
-                    if record.lsn < current
-                        || (record.lsn == current
-                            && !matches!(record.kind, RecordKind::UpdateEpoch { .. }))
-                    {
-                        continue;
-                    }
-                    let epoch = matches!(record.kind, RecordKind::UpdateEpoch { .. });
-                    #[cfg(test)]
-                    {
-                        let fault = self.copy_write_failure.lock().unwrap().clone();
-                        if let Some((lsn, error)) = fault.filter(|(lsn, _)| *lsn == record.lsn) {
-                            self.copy_write_failure.lock().unwrap().take();
-                            self.owner
-                                .manager
-                                .memory()
-                                .unwrap()
-                                .lock()
-                                .unwrap()
-                                .write_error = Some(error);
-                            let _ = lsn;
-                        }
-                    }
-                    let activity = if epoch {
-                        self.owner.manager.replay_copied_epoch(record)?
-                    } else {
-                        Some(self.owner.manager.replay_decoded(record)?)
-                    };
-                    self.owner.manager.flush(Ok(()));
-                    if let Some(activity) = activity {
-                        if let Err(error) = activity.flush.wait().await.as_ref() {
-                            failure.get_or_insert(error.clone());
-                        } else if !epoch {
-                            let tail = self.owner.manager.tail();
-                            if tail < metadata.checkpoint {
-                                self.owner
-                                    .manager
-                                    .index_if_needed(self.config.log_settings.index_interval())?;
-                            } else if tail > metadata.checkpoint {
-                                self.maintenance().after_record(activity.node.record())?;
-                            }
-                        }
-                    }
-                    if !checkpoint
-                        && failure.is_none()
-                        && self.owner.manager.tail() == metadata.checkpoint
-                    {
-                        self.maintenance()
-                            .start_checkpoint(true)?
-                            .ok_or_else(|| Status::InvalidOperation.error())?;
-                        checkpoint = true;
-                    }
-                    if checkpoint && !completed && self.owner.manager.tail() == metadata.upto {
-                        match self.maintenance().finish_copy(metadata.upto).await {
-                            Ok(()) => completed = true,
-                            Err(error) => {
-                                failure.get_or_insert(error);
-                            }
-                        }
-                    }
-                }
-                let ack = operation.acknowledge();
-                self.retire_operation(operation, "copy", ack.is_ok());
-                ack?;
-                if let Some(error) = failure {
-                    return Err(error);
-                }
-            }
-            if !completed {
-                return Err(Status::Cancelled.error());
-            }
-            self.boundary(2).await?;
-            self.full_copy_unfinished.store(false, Ordering::Release);
-            // Only the lifecycle owner may publish readiness after provider roles.
-            // copy_done can release a concurrently fenced Idle->Active callback.
-            Ok(())
-        }
-        .await;
-        if result.is_err() && checkpoint && !completed {
-            self.maintenance().settle_failed_copy(metadata.upto).await;
-        }
-        result
     }
     pub(crate) fn report_fault(&self) {
         if self
@@ -950,12 +561,7 @@ impl VolatileRuntime {
         let _life = self.life.lock().await;
         self.owner.ready.store(false, Ordering::Release);
         self.owner.manager.fence_application();
-        let generation = self.generation.lock().unwrap().clone();
-        let drained = if let Some(generation) = generation {
-            generation.done.wait().await.as_ref().clone()
-        } else {
-            Ok(())
-        };
+        let drained = self.secondary.wait_for_drain().await;
         self.maintenance().stop().await;
         let processed = self
             .logging()
