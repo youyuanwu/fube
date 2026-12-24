@@ -8,14 +8,28 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use fube_core::hosting::DisposalBatch;
+use fube_core::hosting::{
+    CallLane, CallOrigin, CommandCleanup, DisposalBatch, DisposalTracker, ObjectPublication,
+};
 use tokio::time::Instant;
 
-use super::{Charge, Reply};
-use crate::{
-    reliable_operation_sender::ReliableOperationSender, wire::Body, Cancellation, Epoch, Error,
-    IOperationDataStream, OperationData, Result, Settings,
+use super::{
+    maximum_copy_bytes,
+    provider_jobs::{Completion, ProviderJobs},
+    Charge, Reply, Shared,
 };
+use crate::{
+    reliable_operation_sender::ReliableOperationSender,
+    supervised::OwnedProvider,
+    wire::{Actor, Body},
+    Cancellation, Epoch, Error, IOperationDataStream, IStateProvider, OperationData, Result,
+    Settings,
+};
+
+pub(super) enum CopyResult {
+    Open(Result<(Arc<dyn IOperationDataStream>, ObjectPublication)>),
+    Next(Result<(Option<OperationData>, Charge)>),
+}
 
 enum Stage {
     Establishing,
@@ -35,12 +49,11 @@ pub(super) struct CopySender {
     sender: ReliableOperationSender,
     last: i64,
     pending: BTreeMap<i64, PendingCopy>,
-    // Physical provider work and invocation completion stay with the engine.
-    pub(super) stream: Option<Arc<dyn IOperationDataStream>>,
-    pub(super) job: bool,
-    pub(super) disposal: DisposalBatch,
-    pub(super) cancellation: Cancellation,
-    pub(super) reply: Option<Reply<()>>,
+    stream: Option<Arc<dyn IOperationDataStream>>,
+    job: bool,
+    disposal: DisposalBatch,
+    cancellation: Cancellation,
+    reply: Option<Reply<()>>,
 }
 
 pub(super) enum CopyAck {
@@ -86,12 +99,163 @@ impl CopySender {
         self.snapshot_applied() && self.finish().is_some_and(|lsn| replication_applied >= lsn)
     }
 
-    pub(super) fn can_enumerate(&self) -> bool {
+    fn can_enumerate(&self) -> bool {
         matches!(self.stage, Stage::Enumerating) && !self.job
     }
 
     pub(super) fn holds_slot(&self) -> bool {
-        self.reply.is_some() || self.job || !self.disposal.is_complete()
+        self.building() || self.busy()
+    }
+
+    pub(super) fn building(&self) -> bool {
+        self.reply.is_some()
+    }
+
+    pub(super) fn enumerating(&self) -> bool {
+        self.job
+    }
+
+    pub(super) fn busy(&self) -> bool {
+        self.job || !self.disposal.is_complete()
+    }
+
+    pub(super) fn cleanup(&self) -> Option<Arc<CommandCleanup>> {
+        self.reply.as_ref().and_then(|reply| reply.cleanup.clone())
+    }
+
+    pub(super) fn cancel(&self) {
+        self.cancellation.cancel();
+    }
+
+    pub(super) fn cancelled(&self) -> bool {
+        self.cancellation.is_cancelled()
+    }
+
+    pub(super) fn fail(&mut self, error: Error) {
+        if let Some(reply) = self.reply.take() {
+            let _ = reply.send(Err(error));
+        }
+    }
+
+    pub(super) fn publish_success(&mut self) -> bool {
+        if let Some(reply) = self.reply.take() {
+            if reply.send(Ok(())).is_err() {
+                return false;
+            }
+            // The invocation token no longer owns this established session.
+            self.cancellation = Cancellation::default();
+        }
+        true
+    }
+
+    pub(super) fn discard_cancelled(&mut self, disposal: &DisposalTracker) {
+        if !self.job {
+            let capture = disposal.capture();
+            self.discard();
+            self.disposal.append(capture.finish());
+        }
+    }
+
+    pub(super) fn enumerate(
+        &mut self,
+        actor: Actor,
+        session: u64,
+        settings: &Settings,
+        shared: &Shared,
+        provider: &Arc<OwnedProvider>,
+        jobs: &mut ProviderJobs,
+    ) -> Result<()> {
+        if !self.can_enumerate() {
+            return Ok(());
+        }
+        let deadline = settings.callback_timeout;
+        let origin = CallOrigin {
+            engine: shared.engine_id,
+            generation: shared.generation,
+            session,
+        };
+        let permit = match shared
+            .execution
+            .reserve(CallLane::Provider, origin, deadline, false)
+        {
+            Ok(permit) => permit,
+            Err(Error::ResourceLimit(_)) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let cancellation = self.cancellation.clone();
+        if let Some(stream) = &self.stream {
+            // Reserve the largest legal result before invoking GetNext.
+            let charge = match shared.budget.acquire(maximum_copy_bytes(settings)) {
+                Ok(charge) => charge,
+                Err(Error::ResourceLimit(_)) => return Ok(()),
+                Err(error) => return Err(error),
+            };
+            let stream = stream.clone();
+            jobs.spawn(permit, deadline, async move {
+                tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => Err(Error::Closed),
+                    result = stream.get_next(cancellation.clone()) => result.map(|data| (data, charge)),
+                }
+            }, move |result| Completion::Copy {actor, session, result: CopyResult::Next(result)});
+        } else {
+            let provider = provider.clone();
+            let horizon = self.horizon;
+            jobs.spawn(
+                permit,
+                deadline,
+                async move {
+                    if cancellation.is_cancelled() {
+                        return Err(Error::Closed);
+                    }
+                    // Assignment can precede local Apply. Wait for the exact snapshot
+                    // horizon within this callback's deadline, never rebase it.
+                    while provider.get_last_committed_sequence_number()? < horizon {
+                        tokio::select! {
+                            _ = cancellation.cancelled() => return Err(Error::Closed),
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(2)) => {},
+                        }
+                    }
+                    provider.copy_state_constructed(horizon)
+                },
+                move |result| Completion::Copy {
+                    actor,
+                    session,
+                    result: CopyResult::Open(result),
+                },
+            );
+        }
+        self.job = true;
+        Ok(())
+    }
+
+    pub(super) fn finish_enumeration(
+        &mut self,
+        result: CopyResult,
+        cleanup_required: bool,
+        disposal: &DisposalTracker,
+        settings: &Settings,
+        assigned: i64,
+    ) -> Result<()> {
+        self.job = false;
+        if cleanup_required || self.cancelled() {
+            let capture = disposal.capture();
+            drop(result);
+            self.disposal.append(capture.finish());
+            return Ok(());
+        }
+        match result {
+            CopyResult::Open(result) => {
+                let (stream, publication) = result?;
+                publication.accept()?;
+                self.stream = Some(stream);
+                Ok(())
+            }
+            CopyResult::Next(result) => {
+                let (data, charge) = result?;
+                self.enqueue(settings, data, charge, assigned)
+            }
+        }
     }
 
     pub(super) fn enqueue(

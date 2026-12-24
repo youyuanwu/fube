@@ -192,7 +192,7 @@ impl PrimaryReplicator {
         for peer in self.replicas.sessions_mut() {
             peer.retire_completed_copy();
             if let Some(build) = &mut peer.build {
-                build.cancellation.cancel();
+                build.cancel();
                 peer.cleanup_required = true;
             }
         }

@@ -3762,6 +3762,53 @@ async fn raw_secondary_started(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_activation_during_secondary_epoch_drain_does_not_finish_a_second_role_change() {
+    let provider = Arc::new(Provider::default());
+    let (secondary, network, primary, _incoming) = raw_secondary_started(provider.clone(), 1).await;
+    raw_send(
+        &network,
+        &primary,
+        &secondary,
+        copy_item(EPOCH, 1, vec![], true),
+    );
+    until(|| secondary.snapshot().copy_done).await;
+    raw_send(
+        &network,
+        &primary,
+        &secondary,
+        replication(EPOCH, EPOCH, 1, 1),
+    );
+    let operation = secondary
+        .replication_stream()
+        .next(cancel())
+        .await
+        .unwrap()
+        .unwrap();
+    let entries = secondary.shared.epoch_entries.load(Ordering::Acquire);
+    let update = secondary.update_epoch(NEXT_EPOCH, cancel());
+    tokio::pin!(update);
+    tokio::select! {
+        result = &mut update => panic!("epoch drain passed a held ACK: {result:?}"),
+        _ = until(|| secondary.shared.epoch_entries.load(Ordering::Acquire) > entries) => {}
+    }
+    secondary
+        .change_role(NEXT_EPOCH, ReplicaRole::ActiveSecondary, cancel())
+        .await
+        .unwrap();
+    operation.acknowledge().unwrap();
+    drop(operation);
+    let result = update.await;
+    let snapshot = secondary.snapshot();
+    abort_owned(&secondary).await;
+    network.shutdown();
+    result.unwrap();
+    assert_eq!(snapshot.role, ReplicaRole::ActiveSecondary);
+    assert_eq!(snapshot.epoch, Some(NEXT_EPOCH));
+    assert!(snapshot.fault.is_none());
+    assert!(provider.epochs.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn extended_upper100_lower90_duplicate_epoch_never_reconciles_or_gets_tail_and_overlap_drains(
 ) {
     let upper = upper_log::UpperLog::new(EPOCH, 1);

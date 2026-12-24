@@ -3,7 +3,15 @@
 // Source: Reliability/Replication/ReplicatorState.{h,cpp} and Replicator.cpp
 // at 3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d.
 
-use fube_core::{Error, ErrorKind, ReplicaRole, Result};
+use fube_core::{hosting::EpochDomains, Epoch, Error, ErrorKind, ReplicaRole, Result};
+
+pub(crate) enum EpochPlan {
+    Complete(ReplicatorState),
+    Drain {
+        next: ReplicatorState,
+        action: Option<RoleTransition>,
+    },
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RoleTransition {
@@ -74,6 +82,44 @@ impl ReplicatorState {
 
     pub(crate) fn is_transitioning(self) -> bool {
         matches!(self.phase, Phase::ChangingRole(_) | Phase::CheckingDataLoss)
+    }
+
+    /// Stage the transition on a copy. Queue and callback admission can still
+    /// reject it without fencing the serving role.
+    pub(crate) fn plan_epoch(
+        mut self,
+        epoch: Epoch,
+        minimum: Option<Epoch>,
+        target: Option<ReplicaRole>,
+    ) -> Result<EpochPlan> {
+        if epoch.data_loss_number < 0
+            || epoch.configuration_number < 0
+            || minimum.is_some_and(|minimum| epoch.primary() < minimum)
+        {
+            return Err(Error::InvalidInput("stale epoch"));
+        }
+        let action = match target {
+            Some(role) => Some(self.begin_change(role)?),
+            None if !self.has_role() => {
+                return Err(Error::new(
+                    ErrorKind::InvalidState,
+                    "epoch update requires an assigned role",
+                ))
+            }
+            // SecondaryReplicator.UpdateEpochAsyncOperation: equal epochs
+            // neither drain nor reconcile the provider's independent log.
+            None if self.has_secondary() && minimum == Some(epoch.primary()) => {
+                return Ok(EpochPlan::Complete(self));
+            }
+            None => None,
+        };
+        // SecondaryReplicator::PromoteToActiveSecondary with RequireServiceAck
+        // reuses both streams immediately, even during an epoch drain.
+        if action == Some(RoleTransition::PromoteIdleToActive) {
+            self.finish_change()?;
+            return Ok(EpochPlan::Complete(self));
+        }
+        Ok(EpochPlan::Drain { next: self, action })
     }
 
     pub(crate) fn begin_change(&mut self, target: ReplicaRole) -> Result<RoleTransition> {
