@@ -241,7 +241,8 @@ pub trait IStateReplicator: Send + Sync + 'static {
     ) -> ServiceFuture<'_, ReplicationAdmission>;
     /// Requires a live secondary. Destination copy items require service ACK.
     fn get_copy_stream(&self) -> Result<Arc<dyn IOperationStream>>;
-    /// Requires a live secondary. Shares the owner's bounded single consumer.
+    /// Requires a live secondary. A reader can request replication before copy
+    /// ends; providers that require a complete snapshot must consume copy first.
     fn get_replication_stream(&self) -> Result<Arc<dyn IOperationStream>>;
 }
 
@@ -340,8 +341,18 @@ impl IOperation for Operation {
 pub struct OperationStream {
     receiver: std::sync::Mutex<tokio::sync::mpsc::Receiver<Operation>>,
     poller: tokio::sync::Semaphore,
+    reader: tokio::sync::Notify,
+    waiting: AtomicBool,
     stopped: Cancellation,
 }
+
+struct PendingRead<'a>(&'a AtomicBool);
+impl Drop for PendingRead<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 impl IOperationStream for OperationStream {
     fn get_operation(
         &self,
@@ -361,9 +372,21 @@ impl OperationStream {
         Self {
             receiver: std::sync::Mutex::new(receiver),
             poller: tokio::sync::Semaphore::new(1),
+            reader: tokio::sync::Notify::new(),
+            waiting: AtomicBool::new(false),
             stopped: Cancellation::default(),
         }
     }
+
+    pub(crate) fn has_waiting_reader(&self) -> bool {
+        let receiver = self.receiver.lock().unwrap();
+        self.waiting.load(Ordering::Acquire) && receiver.is_empty()
+    }
+
+    pub(crate) async fn reader_requested(&self) {
+        self.reader.notified().await;
+    }
+
     pub async fn next(&self, cancellation: Cancellation) -> Result<Option<Operation>> {
         // mpsc records only one receive waker. Serialize polls without keeping
         // the receiver locked while waiting, including behind another poll.
@@ -373,6 +396,9 @@ impl OperationStream {
             _ = self.stopped.cancelled() => return Ok(None),
             permit = self.poller.acquire() => permit.map_err(|_| Error::Closed)?,
         };
+        // Withdraw demand on cancellation or future drop before another
+        // poller can register. A retained notification is only a wakeup.
+        let mut pending = None;
         tokio::select! {
             biased;
             _ = cancellation.cancelled() => Err(Error::Closed),
@@ -385,7 +411,15 @@ impl OperationStream {
                 // Dequeue/publication and terminal disposal share this lock.
                 // A dequeued capture is application-owned even if shutdown
                 // follows before the caller resumes.
-                receiver.poll_recv(cx)
+                let result = receiver.poll_recv(cx);
+                if result.is_ready() {
+                    pending = None;
+                } else if pending.is_none() {
+                    self.waiting.store(true, Ordering::Release);
+                    pending = Some(PendingRead(&self.waiting));
+                    self.reader.notify_one();
+                }
+                result
             }) => Ok(operation),
         }
     }
@@ -451,6 +485,12 @@ mod tests {
     async fn cancellation_is_not_ack_or_stream_consumption() {
         let (sender, receiver) = tokio::sync::mpsc::channel(1);
         let stream = OperationStream::new(receiver);
+        {
+            let mut read = Box::pin(stream.next(Cancellation::default()));
+            assert!(futures_util::poll!(&mut read).is_pending());
+            assert!(stream.has_waiting_reader());
+        }
+        assert!(!stream.has_waiting_reader());
         let cancelled = Cancellation::default();
         cancelled.cancel();
         assert!(stream.next(cancelled).await.is_err());

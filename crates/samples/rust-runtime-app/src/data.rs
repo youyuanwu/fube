@@ -504,8 +504,8 @@ async fn apply_ack(
 }
 
 async fn pump(mut input: PumpInput, stopped: Cancellation) -> RuntimeResult<()> {
-    // Both streams have independent EOS. In particular copy EOS never stops
-    // the replication consumer. No task/capture is detached from this thread.
+    // MemoryProvider installs the snapshot in place. Other providers may
+    // drain both streams concurrently, but this one must finish copy first.
     let mut streams = input.stream_refresh.borrow_and_update().clone();
     let (mut copy_done, mut replication_done) = (false, false);
     let mut refresh_open = true;
@@ -531,7 +531,7 @@ async fn pump(mut input: PumpInput, stopped: Cancellation) -> RuntimeResult<()> 
                 }
             }
             item = async { streams.as_ref().unwrap().replication.get_operation(stopped.clone()).await },
-                if streams.is_some() && !replication_done => {
+                if streams.is_some() && copy_done && !replication_done => {
                 match item? {
                     Some(operation) => apply_ack(input.native.as_ref(), &input.provider, operation, false, &input.delay, &input.copy_ack_hold, &stopped).await?,
                     None => replication_done = true,

@@ -1274,7 +1274,6 @@ async fn pump_copy_eos_does_not_end_replication_and_ack_observes_actual_provider
         });
         copy.send(operation(sequence, data, ack)).await.unwrap();
     }
-    drop(copy);
     until(|| acknowledgments.load(Ordering::Acquire) == 2).await;
     let observed = provider.clone();
     let acks = acknowledgments.clone();
@@ -1290,6 +1289,16 @@ async fn pump_copy_eos_does_not_end_replication_and_ack_observes_actual_provider
         ))
         .await
         .unwrap();
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(40),
+            until(|| provider.snapshot().last != 0)
+        )
+        .await
+        .is_err(),
+        "the sample must wait for copy EOS before applying replication"
+    );
+    drop(copy);
     until(|| acknowledgments.load(Ordering::Acquire) == 3).await;
     pump.join();
     assert!(fault.lock().unwrap().is_none());
@@ -1358,7 +1367,8 @@ async fn pump_cancel_delay_joins_and_drops_capture_without_ack_and_apply_error_n
         }
     }
     let provider = MemoryProvider::new();
-    let (mut pump, _copy, replication, _, _requests) = pump_fixture(provider.clone(), 2000);
+    let (mut pump, copy, replication, _, _requests) = pump_fixture(provider.clone(), 2000);
+    drop(copy);
     let dropped = Arc::new(AtomicUsize::new(0));
     let capture = Dropped(dropped.clone());
     replication
@@ -1380,7 +1390,8 @@ async fn pump_cancel_delay_joins_and_drops_capture_without_ack_and_apply_error_n
     assert_eq!(Arc::strong_count(&provider), 1);
 
     let provider = MemoryProvider::new();
-    let (mut pump, _copy, replication, fault, _requests) = pump_fixture(provider.clone(), 0);
+    let (mut pump, copy, replication, fault, _requests) = pump_fixture(provider.clone(), 0);
+    drop(copy);
     replication
         .send(operation(
             1,

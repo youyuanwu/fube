@@ -36,6 +36,9 @@
 //! [`IOperation::acknowledge`]; polling, receiving or dropping never ACKs.
 //! Copy EOS ends delivery independently of outstanding application ACKs.
 //! It does not complete the build or end the replication stream.
+//! Replication may be consumed during copy. Providers that install snapshots
+//! in place, including [`MemoryProvider`], must drain copy before reading
+//! replication. A tail ACK alone cannot attest an unfinished snapshot.
 //! Secondary-to-Primary promotion supplies role-generation EOS before ACK drain
 //! completes; reacquire streams on a later secondary role on that same owner.
 //! Idle-to-Active promotion instead retains live streams/captures and completes
@@ -125,6 +128,7 @@ mod quorum;
 mod replication_queue_manager;
 mod replicator_state;
 mod secondary_copy_receiver;
+mod secondary_replication_receiver;
 mod supervised;
 /// Low-level bounded peer protocol tooling for source-contract fixtures and
 /// qualification. This exposes no engine/control/admission authority.

@@ -7,8 +7,9 @@ crate in place, preserving its public API, transport and runtime integration.
 This is the **target design**. [ReplicatorState](../../crates/libs/fube-data/src/replicator_state.rs)
 owns lifecycle transitions and role eligibility. [ReplicationQueueManager](../../crates/libs/fube-data/src/replication_queue_manager.rs)
 owns queue policy. [SecondaryCopyReceiver](../../crates/libs/fube-data/src/secondary_copy_receiver.rs)
-tracks copy delivery and acknowledgments. The [engine owner](../../crates/libs/fube-data/src/engine.rs)
-still coordinates replication delivery and peer sessions.
+and [SecondaryReplicationReceiver](../../crates/libs/fube-data/src/secondary_replication_receiver.rs)
+track their own delivery and ACK progress. The [engine owner](../../crates/libs/fube-data/src/engine.rs)
+coordinates these components and peer sessions.
 
 ## Scope and authority
 
@@ -79,10 +80,14 @@ of current commitment and committed progress saved at configuration changes,
 not live votes from the previous configuration alone. Only an
 explicitly capable provider can copy through the latest assigned operation.
 
-Copy end-of-stream means all copy items have been delivered. The service can
-then flush and acknowledge its final batch. Build success still requires all
-copy ACKs and the required replication progress. The target is independent
-delivery on both streams; today replication dispatch waits for copy ACKs.
+The service can consume replication while copy is still open. Providers that
+install a snapshot in place, such as `MemoryProvider`, read copy first.
+Replication preserves operation order and drains earlier ACKs before crossing
+an original operation epoch.
+
+Copy end-of-stream lets the service flush and acknowledge its final batch.
+Build success requires both copy and replication progress. A replication ACK
+cannot count toward quorum while the replica's snapshot is unacknowledged.
 
 ### Role changes
 
@@ -95,7 +100,7 @@ Retired streams and late ACKs cannot affect a new role.
 
 ## Migration and verification
 
-Next, extract the secondary replication receiver and primary sessions.
+Next, group the secondary receivers and extract ACK scheduling and primary sessions.
 Keep scheduling and cleanup in the engine. Separate
 structural changes from fixes to observable behavior.
 
