@@ -10,6 +10,7 @@ members = [
   "crates/libs/fube-rap-test-support",
   "crates/libs/fube-runtime",
   "crates/libs/fube-data",
+  "crates/libs/fube-log",
   "crates/libs/fube-txn",
   "crates/libs/fube-store",
   "crates/libs/fube-ra-store",

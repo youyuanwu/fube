@@ -420,6 +420,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "fube-log"
+version = "0.1.0"
+dependencies = [
+ "uuid",
+]
+
+[[package]]
 name = "fube-node"
 version = "0.1.0"
 dependencies = [
