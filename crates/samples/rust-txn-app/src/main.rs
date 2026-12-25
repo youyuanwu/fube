@@ -1,5 +1,6 @@
-//! Transactional onebox fixture: a single volatile partition, one replica per ExeHost.
+//! Transactional onebox fixture: a single partition, one replica per ExeHost.
 mod provider;
+mod store;
 
 use fube_data::extensions::ReplicationEndpointOptions;
 use fube_runtime::{
@@ -34,6 +35,7 @@ impl IDataLossHandler for DataLoss {
 
 struct Factory {
     native: NativeIntegrationProvider,
+    persisted: bool,
     rpc: SocketAddr,
     node: String,
     host: String,
@@ -41,6 +43,7 @@ struct Factory {
 }
 struct Replica {
     native: NativeRuntimeIntegration,
+    persisted: bool,
     rpc: SocketAddr,
     node: String,
     host: String,
@@ -58,9 +61,14 @@ struct Route {
     base: String,
     settings: Value,
     replicator: Arc<TransactionalReplicator>,
-    providers: Arc<provider::Factory>,
+    providers: Providers,
     pending: Mutex<Option<Arc<dyn Transaction>>>,
     stopped: Cancellation,
+}
+
+enum Providers {
+    Markers(Arc<provider::Factory>),
+    Store(Arc<store::Factory>),
 }
 
 impl IStatefulServiceFactory for Factory {
@@ -82,6 +90,7 @@ impl IStatefulServiceFactory for Factory {
         }
         Ok(Box::new(Replica {
             native,
+            persisted: self.persisted,
             rpc: self.rpc,
             node: self.node.clone(),
             host: self.host.clone(),
@@ -99,32 +108,40 @@ impl IStatefulServiceReplica for Replica {
         cancel: Cancellation,
     ) -> ApiFuture<'_, Box<dyn IPrimaryReplicator>> {
         Box::pin(async move {
-            mode.validate_volatile()?;
             self.native.validate()?;
             let listener = TcpListener::bind(self.rpc).await?;
             let incarnation = Uuid::new_v4();
-            let providers = Arc::new(provider::Factory::default());
             let lower = fube_data::Settings {
                 provider_operations: 1,
                 callback_timeout: Duration::from_secs(30),
                 ..Default::default()
             };
-            let upper = TransactionalReplicatorSettings {
+            let mut upper = TransactionalReplicatorSettings {
                 work_folder: self.work.clone(),
                 ..Default::default()
             };
-            let RuntimeStorage::Memory(memory_bytes) = upper.storage else {
-                return Err(Error::InvalidInput(
-                    "onebox workload requires volatile storage",
-                ));
-            };
-            let settings = json!({
+            if self.persisted {
+                mode.validate()?;
+                upper.storage = RuntimeStorage::Ktl(mode);
+            } else {
+                mode.validate_volatile()?;
+            }
+            let mut settings = json!({
                 "provider_operations":lower.provider_operations, "queue_operations":lower.queue_operations,
                 "queue_bytes":lower.queue_bytes, "callback_timeout_seconds":lower.callback_timeout.as_secs(),
-                "memory_bytes":memory_bytes, "checkpoint_mb":upper.log.checkpoint_mb,
-                "min_log_mb":upper.log.min_log_mb, "truncate_factor":upper.log.truncate_factor,
-                "throttle_factor":upper.log.throttle_factor,
+                "checkpoint_mb":upper.log.checkpoint_mb, "min_log_mb":upper.log.min_log_mb,
+                "truncate_factor":upper.log.truncate_factor, "throttle_factor":upper.log.throttle_factor,
             });
+            let providers = match upper.storage {
+                RuntimeStorage::Memory(bytes) => {
+                    settings["memory_bytes"] = json!(bytes);
+                    Providers::Markers(Arc::default())
+                }
+                RuntimeStorage::Ktl(mode) => {
+                    settings["storage"] = json!("ktl");
+                    Providers::Store(Arc::new(store::Factory::new(mode)))
+                }
+            };
             let replicator = TransactionalReplicator::create(
                 partition,
                 self.native.clone(),
@@ -134,7 +151,10 @@ impl IStatefulServiceReplica for Replica {
                     actor_incarnation: incarnation,
                 },
                 lower,
-                providers.clone(),
+                match &providers {
+                    Providers::Markers(factory) => factory.clone(),
+                    Providers::Store(factory) => factory.clone(),
+                },
                 Arc::new(DataLoss),
                 upper,
             )?;
@@ -164,6 +184,9 @@ impl IStatefulServiceReplica for Replica {
         Box::pin(async move {
             let server = self.server.lock().unwrap();
             let route = &server.as_ref().ok_or(Error::Closed)?.route;
+            if let Providers::Store(factory) = &route.providers {
+                factory.finish_recovery();
+            }
             if role != ReplicaRole::Primary {
                 route.dispose_pending()?;
             }
@@ -223,10 +246,14 @@ impl Route {
             && root.get_stateful_partition().get_write_status()? == Access::Granted)
     }
 
-    fn diagnostics(&self) -> Result<Value> {
+    async fn diagnostics(&self) -> Result<Value> {
         let root = &self.replicator;
         let id = self.native.identity();
         let epoch = root.get_current_epoch()?;
+        let provider = match &self.providers {
+            Providers::Markers(factory) => factory.current().map(|p| p.diagnostics()),
+            Providers::Store(factory) => Some(factory.diagnostics(root.as_ref()).await?),
+        };
         Ok(json!({
             "profile":"fube-txn-v2", "node":self.node, "host":self.host, "pid":std::process::id(),
             "service":id.service_name, "partition":id.partition_id.to_string(), "replica":id.replica_id,
@@ -236,7 +263,7 @@ impl Route {
             "stable":root.get_last_stable_sequence_number()?,
             "epoch":[epoch.data_loss_number, epoch.configuration_number], "settings":self.settings,
             "pending":self.pending.lock().unwrap().as_ref().map(|t|t.get_transaction_id()),
-            "provider":self.providers.current().map(|p|p.diagnostics()),
+            "provider":provider,
         }))
     }
 
@@ -252,7 +279,10 @@ impl Route {
             return self.commit(tx).await;
         }
         if matches!(path, "hold-copy" | "release-copy") {
-            self.providers
+            let Providers::Markers(factory) = &self.providers else {
+                return Err(Error::InvalidInput("copy gate requires marker provider"));
+            };
+            factory
                 .current()
                 .ok_or(Error::Closed)?
                 .hold_copy(path == "hold-copy")?;
@@ -261,10 +291,14 @@ impl Route {
         let tx = root.create_transaction()?;
         let accepted = async {
             if path == "register" {
+                let (name, schema) = match &self.providers {
+                    Providers::Markers(_) => (provider::NAME, provider::TYPE),
+                    Providers::Store(_) => (store::NAME, store::TYPE),
+                };
                 root.add(
                     tx.clone(),
-                    provider::NAME.into(),
-                    provider::TYPE.into(),
+                    name.into(),
+                    schema.into(),
                     None,
                     Some(TIMEOUT),
                     self.stopped.clone(),
@@ -287,7 +321,14 @@ impl Route {
             if marker == 0 || marker.checked_add(count - 1).is_none() {
                 return Err(Error::InvalidInput("transaction marker range"));
             }
-            let provider = self.providers.current().ok_or(Error::Closed)?;
+            let Providers::Markers(factory) = &self.providers else {
+                if action != "large" {
+                    return Err(Error::InvalidInput("expected large TStore write"));
+                }
+                store::add(root.as_ref(), tx.clone(), marker, self.stopped.clone()).await?;
+                return Ok(false);
+            };
+            let provider = factory.current().ok_or(Error::Closed)?;
             let id = provider.id;
             let registered: Arc<dyn IStateProvider2> = provider;
             if !Arc::ptr_eq(&registered, &root.get(provider::NAME)?) {
@@ -400,8 +441,8 @@ impl Route {
             .and_then(|p| p.strip_prefix(prefix))
             .and_then(|p| p.strip_prefix('/'));
         let (status, body) = match (method, path) {
-            ("GET", Some("diagnostics")) => (200, self.diagnostics()?),
-            ("GET", Some("service")) if self.writable()? => (200, self.diagnostics()?),
+            ("GET", Some("diagnostics")) => (200, self.diagnostics().await?),
+            ("GET", Some("service")) if self.writable()? => (200, self.diagnostics().await?),
             ("POST", Some(action)) if self.writable()? => match self.command(action).await {
                 Ok(body) if self.writable()? => (200, body),
                 Ok(_) => (503, json!({"outcome":"uncertain"})),
@@ -431,6 +472,7 @@ async fn main() -> Result<()> {
         .ok_or(Error::InvalidInput("missing SF Rpc endpoint"))?;
     let factory = Factory {
         native: runtime.native_integration_provider(),
+        persisted: activation.packages()?.has_persisted_state(SERVICE_TYPE),
         rpc: SocketAddr::new(
             activation
                 .node_ip

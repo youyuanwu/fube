@@ -1,4 +1,4 @@
-"""Deploy a volatile Rust transactional service on an owned, ready onebox."""
+"""Deploy a volatile or persisted Rust transactional service on an owned, ready onebox."""
 
 import argparse
 from collections import Counter
@@ -82,7 +82,7 @@ def build(bundle: Path) -> None:
         require(before == source(), "source changed during transaction packaging")
 
 
-def package(bundle, directory, result):
+def package(bundle, directory, result, *, store_restart=False):
     source = directory / "pkg"
     for filename in FILES:
         if filename == OBSERVER:
@@ -97,6 +97,14 @@ def package(bundle, directory, result):
     tree = ET.parse(manifest)
     tree.getroot().set("ApplicationTypeName", result["type_name"])
     tree.write(manifest, encoding="utf-8", xml_declaration=True)
+    if store_restart:
+        manifest = source / "RustRuntimeService/ServiceManifest.xml"
+        tree = ET.parse(manifest)
+        types = tree.findall(f".//{{{bundles.NS}}}StatefulServiceType")
+        require(len(types) == 1 and types[0].get("ServiceTypeName") == "RustTxnType"
+                and types[0].get("HasPersistedState") == "false", "unexpected transaction service template")
+        types[0].set("HasPersistedState", "true")
+        tree.write(manifest, encoding="utf-8", xml_declaration=True)
     return source
 
 
@@ -148,7 +156,7 @@ def validate_held_apply(before, held):
             "primary advanced stability or unlocked a write without quorum")
 
 
-def validate(value, service, commits, previous=None):
+def validate_placement(value, service):
     require(value["observer"] == "fube-client" and value["service"] == service, "service drift")
     partition = value["native_partition"]
     ready((partition["target"], partition["minimum"], partition["status"]) == (3, 2, "Ready"),
@@ -167,17 +175,8 @@ def validate(value, service, commits, previous=None):
     ready(primary["rpc"]["writable"] and (loss, configuration & ~0xFFFFFFFF) == observer.epoch_of(value),
           "no authoritative primary")
     settings = primary["rpc"]["settings"]
-    require(settings["provider_operations"] == 1 and settings["checkpoint_mb"] == settings["min_log_mb"] == 1
-            and settings["memory_bytes"] == 8 * 1024 * 1024, "unexpected transaction storage profile")
-    reference = primary["rpc"]["provider"]
-    if commits is not None:
-        ready(reference is not None, "primary provider not ready")
-        require(reference["id"] > 0, "invalid primary provider ID")
-        validate_markers(reference["markers"], commits)
-        if previous is not None:
-            require(previous["id"] == reference["id"] and all(
-                reference["markers"].get(key) == pair for key, pair in previous["markers"].items()
-            ), "provider identity or previously observed Apply history changed")
+    require(settings["provider_operations"] == 1 and settings["checkpoint_mb"] == settings["min_log_mb"] == 1,
+            "unexpected transaction settings")
     for replica in replicas:
         rpc = replica["rpc"]
         is_primary = replica["role"] == "Primary"
@@ -192,7 +191,23 @@ def validate(value, service, commits, previous=None):
               and replica["service_http_status"] == (200 if is_primary else 503)
               and (replica["address"] == primary["endpoint"]) == is_primary,
               "native and transactional roles or access disagree")
-        if commits is not None:
+    return settings
+
+
+def validate(value, service, commits, previous=None):
+    settings = validate_placement(value, service)
+    require(settings["memory_bytes"] == 8 * 1024 * 1024, "unexpected transaction storage profile")
+    reference = value["primary"]["rpc"]["provider"]
+    if commits is not None:
+        ready(reference is not None, "primary provider not ready")
+        require(reference["id"] > 0, "invalid primary provider ID")
+        validate_markers(reference["markers"], commits)
+        if previous is not None:
+            require(previous["id"] == reference["id"] and all(
+                reference["markers"].get(key) == pair for key, pair in previous["markers"].items()
+            ), "provider identity or previously observed Apply history changed")
+        for replica in value["replicas"]:
+            rpc = replica["rpc"]
             probe = rpc["provider"]
             ready(probe is not None, "replica provider not ready")
             require(probe["id"] == reference["id"] and all(
@@ -204,6 +219,8 @@ def validate(value, service, commits, previous=None):
 
 
 class Workload:
+    validate = staticmethod(validate)
+
     def __init__(self, allocation, bundle, result):
         self.allocation = allocation
         self.observer = bundle / OBSERVER
@@ -221,7 +238,7 @@ class Workload:
 
     def wait(self, label, accept=lambda _: True):
         def check():
-            value = validate(self.snapshot(), self.service, self.commits, self.previous_provider)
+            value = self.validate(self.snapshot(), self.service, self.commits, self.previous_provider)
             return value if accept(value) else False
         value = wait_condition(check, label, 180)
         self.result["observations"][label] = value
@@ -390,17 +407,99 @@ class Workload:
             self.process(replica)
 
 
+class StoreRestart(Workload):
+    @staticmethod
+    def identities(value, exclude=None):
+        return {(r["node"], r["replica"], r["role"], r["rpc"]["incarnation"], r["rpc"]["host"], r["rpc"]["pid"])
+                for r in value["replicas"] if r["replica"] != exclude}
+
+    @staticmethod
+    def validate(value, service, commits, previous=None):
+        settings = validate_placement(value, service)
+        require(settings.get("storage") == "ktl" and "memory_bytes" not in settings,
+                "expected persisted KTL service")
+        primary = value["primary"]["rpc"]["provider"]
+        for replica in value["replicas"]:
+            rpc = replica["rpc"]
+            store = rpc["provider"]
+            if commits is None:
+                require(store["open"] == "New" and store["id"] is None and not store["rows"],
+                        "expected fresh persisted replica")
+                continue
+            ready(store["id"] is not None, "store not registered")
+            require(type(store["id"]) is int and store["id"] > 0 and store["id"] == primary["id"]
+                    and (not previous or previous["id"] is None or previous["id"] == store["id"]),
+                    "TStore identity changed")
+            require(all(commits.get(k) == lsn for k, lsn in store["rows"].items()),
+                    "unexpected TStore row or commit LSN")
+            ready(store["rows"] == commits and rpc["tail"] >= max(commits.values()),
+                  "TStore snapshot has not converged")
+        if commits:
+            ready(primary["rows"] == commits and value["primary"]["rpc"]["stable"] >= max(commits.values()),
+                  "primary has not stabilized TStore commits")
+        return value
+
+    @staticmethod
+    def reopened(before, victim, value, commits):
+        current = next((r for r in value["replicas"] if r["replica"] == victim["replica"]), None)
+        require(current and current["node"] == victim["node"] and current["role"] == "ActiveSecondary",
+                "replacement is not the original persisted secondary")
+        require(value["partition"] == before["partition"]
+                and value["primary"]["endpoint"] == before["primary"]["endpoint"]
+                and StoreRestart.identities(value, victim["replica"]) == StoreRestart.identities(before, victim["replica"]),
+                "partition or surviving replicas changed during secondary restart")
+        rpc, old = current["rpc"], victim["rpc"]
+        ready(rpc["pid"] != old["pid"] and rpc["host"] != old["host"], "waiting for a new ExeHost")
+        store = rpc["provider"]
+        require(rpc["incarnation"] > old["incarnation"] and old["provider"]["open"] == "New"
+                and store["open"] == "Existing"
+                and store["id"] == old["provider"]["id"], "missing Existing reopen of the same store")
+        rebuilt, replayed = store["rebuilt"], store["replayed"]
+        require(type(store["rebuilds"]) is int and store["rebuilds"] == 1 and rebuilt and replayed
+                and rebuilt.keys().isdisjoint(replayed)
+                and max(rebuilt.values()) < min(replayed.values()) and (rebuilt | replayed) == commits,
+                "checkpoint Rebuild and recovery redo do not match caller receipts")
+        return current
+
+    def run(self):
+        initial = self.wait("deployment")
+        for replica in initial["replicas"]:
+            self.process(replica)
+        endpoint = initial["primary"]["endpoint"]
+        require(self.command(endpoint, "register")["commit"] > 0, "TStore registration did not commit")
+        self.commits = {}
+        for marker in range(1, 9):
+            self.command(endpoint, f"large/{marker}", [marker])
+        before = self.wait("before_restart")
+        require(before["partition"] == initial["partition"] and self.identities(before) == self.identities(initial),
+                "initial deployment changed before secondary restart")
+        victim = next(r for r in before["replicas"] if r["role"] == "ActiveSecondary")
+        expected = self.process(victim)
+        killed = process.inspect_process(self.allocation, expected, "kill")
+        require(killed["old_process_exit_confirmed"] is True, "secondary process exit not confirmed")
+        self.result["secondary_exit"] = killed
+        after = self.wait("secondary_reopen")
+        restarted = self.reopened(before, victim, after, self.commits)
+        self.process(restarted)
+        self.command(endpoint, "large/9", [9])
+        final = self.wait("post_restart")
+        require(final["partition"] == after["partition"] and self.identities(final) == self.identities(after),
+                "reopened secondary did not retain the live write")
+
+
 def qualify(args):
     require(re.fullmatch(r"[a-z][a-z0-9-]{0,39}", args.name), "invalid onebox name")
     receipt = load_bundle(args.bundle)
+    if args.store_restart:
+        require("fube-store " in receipt["graph"], "persisted workload needs a TStore bundle")
     owner = args.owner_file.read_text().strip().removeprefix("owner=")
     require(re.fullmatch(r"[a-f0-9]{32}", owner), "invalid allocation capability")
     allocation = runtime.Allocation(args.name, owner)
     with args.report.open("x") as report:
-        execute(allocation, args.bundle, receipt, report=report)
+        execute(allocation, args.bundle, receipt, report=report, store_restart=args.store_restart)
 
 
-def execute(allocation, directory: Path, receipt: dict, *, report=None) -> dict:
+def execute(allocation, directory: Path, receipt: dict, *, report=None, store_restart=False) -> dict:
     token = uuid.uuid4().hex
     result = {"status": "FAIL", "build": receipt, "run_id": token, "sf_version": "11.8.121.4",
               "application": "fabric:/FubeTxn" + token, "type_name": "FubeTxn" + token + "Type",
@@ -409,10 +508,12 @@ def execute(allocation, directory: Path, receipt: dict, *, report=None) -> dict:
               **bundles.script_digests(bundles.SHARED_SCRIPTS),
               "observations": {}, "processes": [], "calls": [], "errors": [], "cleanup": {}}
     installed = deployment.Deployment(result["version"])
+    workload = StoreRestart if store_restart else Workload
+    final = "post_restart" if store_restart else "post_failover"
     with tempfile.TemporaryDirectory() as tmp:
         try:
-            installed.install(allocation, package(directory, Path(tmp), result), result)
-            Workload(allocation, directory, result).run()
+            installed.install(allocation, package(directory, Path(tmp), result, store_restart=store_restart), result)
+            workload(allocation, directory, result).run()
         except (Exception, KeyboardInterrupt) as error:
             result["errors"].append(f"{type(error).__name__}: {error}")
             if getattr(error, "__notes__", None):
@@ -421,7 +522,7 @@ def execute(allocation, directory: Path, receipt: dict, *, report=None) -> dict:
         finally:
             installed.cleanup(allocation, result)
             result["finished"] = time.time()
-            if installed.cleanup_complete and not result["errors"] and "post_failover" in result["observations"]:
+            if installed.cleanup_complete and not result["errors"] and final in result["observations"]:
                 result["status"] = "PASS"
             if report is not None:
                 json.dump(result, report, indent=2)
@@ -439,6 +540,8 @@ def main():
     run.add_argument("--name", required=True)
     run.add_argument("--owner-file", type=Path, required=True)
     run.add_argument("--report", type=Path, required=True)
+    run.add_argument("--store-restart", action="store_true",
+                     help="restart a persisted TStore secondary instead of running the volatile scenarios")
     args = parser.parse_args()
     os.umask(0o077)
     if args.command == "build":

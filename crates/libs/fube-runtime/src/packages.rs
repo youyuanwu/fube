@@ -148,7 +148,8 @@ pub struct PackageSnapshot {
     pub(crate) endpoints: BTreeMap<String, u16>,
 }
 impl PackageSnapshot {
-    pub(crate) fn has_persisted_state(&self, name: &str) -> bool {
+    /// Whether this service type declares persisted state in the validated package.
+    pub fn has_persisted_state(&self, name: &str) -> bool {
         self.persisted_types.contains(&name.to_lowercase())
     }
     /// Read a deployment using a genuine registration's node context.

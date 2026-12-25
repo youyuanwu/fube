@@ -989,7 +989,8 @@ cargo fmt --all -- --check
 ### Onebox workload
 
 The [sample](../../crates/samples/rust-txn-app/src/main.rs) registers `RustTxnType`
-for one volatile singleton partition. Its [marker provider](../../crates/samples/rust-txn-app/src/provider.rs)
+for one singleton partition. By default it uses a volatile log. Its
+[marker provider](../../crates/samples/rust-txn-app/src/provider.rs)
 records each unique byte with its Apply and commit LSNs. The [runner](../../tests/onebox/txn.py)
 compares them with caller receipts and the [independent observer](../../crates/libs/fube-client/examples/runtime_observer.rs)
 checks placement, resolution, deployed processes and HTTP identities.
@@ -1040,7 +1041,41 @@ onebox. After verifying ownership, including on failure:
 python3 scripts/onebox_ctl.py destroy "$name" --confirm "$name"
 ```
 
-### Recorded deployment
+### Persisted secondary restart
+
+Use the same bundle and owned onebox, before destroying it, with a different
+report path. This opt-in run is separate from the volatile CI workload.
+
+```sh
+python3 -m tests.onebox.txn run "$run/bundle" --name "$name" \
+  --owner-file "$run/owner" --report "$run/store.json" --store-restart
+```
+
+The runner sets `HasPersistedState="true"` on the staged service manifest,
+not on the bundle template. The service reads the validated package declaration,
+passes SF's Open mode and application work directory to KTL, and registers a
+[TStore](../../crates/samples/rust-txn-app/src/store.rs) through the public V2 API.
+Each snapshot enumerates the store in a transaction, verifies every byte of
+each 200 KiB value against its key, and returns the commit LSN for each key.
+
+After eight committed inserts converge, the runner terminates one verified
+ActiveSecondary ExeHost by pidfd. It requires a new process and host, the same
+node, partition and replica ID, an advancing incarnation and `Existing` Open.
+The provider must report exactly one nonempty Rebuild and a disjoint, later
+set of Add notifications before the first service role callback. Together they
+must reproduce all eight caller receipts. A fresh replacement is not a pass.
+The other two replicas must keep their original processes, and the reopened
+secondary must participate in the final three-replica observation after a
+ninth write.
+
+On Linux SF 11.8.121.4 with five nodes and a 3/2 replica set, the N0040
+secondary reopened with the same provider ID. It rebuilt keys 1 through 6 at LSNs
+6, 8, 10, 12, 14 and 16 and replayed keys 7 and 8 at 18 and 20. All replicas
+read key 9 at LSN 24. These are observations, not fixed LSN requirements.
+This verifies a Rust secondary restart under native SF, not a persisted
+primary swap, mixed-engine replication or a native KTL mount.
+
+### Recorded volatile deployment
 
 SF 11.8.121.4 on Linux x86-64, five nodes in one container, three Rust
 replicas, minimum two. The run used an 8 MiB log, 1 MiB checkpoint and

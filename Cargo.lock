@@ -1230,6 +1230,7 @@ version = "0.1.0"
 dependencies = [
  "fube-data",
  "fube-runtime",
+ "fube-store",
  "fube-txn",
  "serde_json",
  "tokio",

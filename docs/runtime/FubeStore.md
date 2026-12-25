@@ -611,6 +611,8 @@ copied state and a further replicated update. Run just this check with:
 cargo test --locked -j1 -p fube-store --test public_store three_replicas_reclaim
 ```
 
-This is not evidence of native binary interoperability. `NoLock` and
-`ReadPast` hints, backup and restore are not implemented. No onebox workload
-is added by this crate.
+The separate [persisted onebox workload](FubeTxn.md#persisted-secondary-restart)
+deploys three Rust TStore replicas under native SF. It verifies checkpoint
+Rebuild, recovery redo and a subsequent replicated write after a secondary
+process exits. This does not establish mixed-native provider interoperability.
+`NoLock` and `ReadPast` hints, backup and restore are not implemented.

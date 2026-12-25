@@ -7,6 +7,7 @@ publish = false
 [dependencies]
 fube-data.workspace = true
 fube-runtime.workspace = true
+fube-store.workspace = true
 fube-txn.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

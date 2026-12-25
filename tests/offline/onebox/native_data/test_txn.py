@@ -139,7 +139,7 @@ class TransactionBundleTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.args = SimpleNamespace(name="owned", owner_file=self.root / "owner", report=self.root / "report",
-                                    bundle=self.root / "bundle")
+                                    bundle=self.root / "bundle", store_restart=False)
         self.args.owner_file.write_text("a" * 32)
         self.metadata = make_bundle(self.args.bundle, "b" * 40)
         self.manifest = self.args.bundle / "receipt.json"
@@ -167,6 +167,19 @@ class TransactionBundleTests(unittest.TestCase):
         with patch.object(runtime, "Allocation") as allocation, self.assertRaises(RuntimeError):
             txn.qualify(self.args)
         allocation.assert_not_called()
+
+    def test_store_restart_requires_tstore_and_changes_only_the_deployment_copy(self):
+        self.args.store_restart = True
+        with patch.object(bundle, "run", return_value=DYNAMIC), patch.object(runtime, "Allocation") as allocation:
+            with self.assertRaisesRegex(RuntimeError, "TStore bundle"):
+                txn.qualify(self.args)
+            allocation.assert_not_called()
+        result = {"build": self.metadata, "type_name": "OwnedType"}
+        for persisted in (False, True):
+            folder = txn.package(self.args.bundle, self.root / str(persisted), result, store_restart=persisted)
+            manifest = folder / "RustRuntimeService/ServiceManifest.xml"
+            self.assertIn(f'HasPersistedState="{str(persisted).lower()}"', manifest.read_text())
+        self.assertEqual(self.metadata["sha256"], {name: runtime.digest(self.args.bundle / name) for name in txn.FILES})
 
     def test_consumer_checks_both_native_free_executables_without_rebuilding(self):
         with patch.object(runtime, "run", side_effect=AssertionError("no build fallback")), \
@@ -257,6 +270,38 @@ class TransactionEvidenceTests(unittest.TestCase):
             invalid["replicas"][1]["rpc"].update(change)
             with self.subTest(change=change), self.assertRaises(RuntimeError):
                 txn.validate(invalid, value["service"], commits)
+
+    def test_store_restart_requires_same_replica_new_process_and_exact_recovery_prefix(self):
+        before = self.snapshot()
+        commits = {"1": 7, "2": 10}
+        for replica in before["replicas"]:
+            rpc = replica["rpc"]
+            rpc["settings"].pop("memory_bytes")
+            rpc["settings"]["storage"] = "ktl"
+            rpc["provider"] = {"open": "New", "id": 8, "rows": commits}
+        before["primary"]["rpc"] = copy.deepcopy(before["replicas"][0]["rpc"])
+        victim = before["replicas"][1]
+        after = copy.deepcopy(before)
+        restarted = after["replicas"][1]
+        restarted["rpc"].update(pid=321, host="replacement-host", incarnation=2001)
+        restarted["deployed"]["host_process_id"] = 321
+        restarted["rpc"]["provider"].update(open="Existing", rebuilds=1, rebuilt={"1": 7}, replayed={"2": 10})
+        txn.StoreRestart.validate(after, before["service"], commits)
+        self.assertIs(txn.StoreRestart.reopened(before, victim, after, commits), restarted)
+        for change in ({"open": "New"}, {"rebuilds": 2}, {"rebuilt": {}}, {"replayed": {}},
+                       {"rebuilt": {"1": 7, "2": 10}}, {"replayed": {"2": 11}},
+                       {"rebuilt": {"2": 10}, "replayed": {"1": 7}}):
+            invalid = copy.deepcopy(after)
+            invalid["replicas"][1]["rpc"]["provider"].update(change)
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                txn.StoreRestart.reopened(before, victim, invalid, commits)
+        changed = copy.deepcopy(after)
+        changed["replicas"][2]["rpc"]["pid"] += 1
+        with self.assertRaisesRegex(RuntimeError, "surviving replicas"):
+            txn.StoreRestart.reopened(before, victim, changed, commits)
+        restarted["replica"] += 100
+        with self.assertRaisesRegex(RuntimeError, "original persisted secondary"):
+            txn.StoreRestart.reopened(before, victim, after, commits)
 
     def test_wait_retries_lag_but_does_not_hide_changed_apply_history(self):
         initial = self.snapshot()

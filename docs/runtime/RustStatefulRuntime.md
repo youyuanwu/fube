@@ -37,8 +37,9 @@ wire implementation
 The package reader validates both manifest and native digested type declarations.
 `HasPersistedState` must agree between them and with the RAP service description.
 Changing it is not a configuration-only update. Implicit hosting and service
-groups remain unsupported. The persisted lifecycle below is tested with the
-in-process RAP model, not the deployed volatile sample.
+groups remain unsupported. The in-process RAP model covers persisted lifecycle
+transitions. The separate [TStore onebox workload](FubeTxn.md#persisted-secondary-restart)
+also exercises persisted secondary restart under native SF.
 
 ## Owned programming model
 
