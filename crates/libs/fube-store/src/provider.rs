@@ -8,7 +8,7 @@ use crate::{
     codec::Item,
     copy,
     transaction::{check_cancel, Lease},
-    Store,
+    Store, VersionIndex,
 };
 use fube_runtime::ErrorKind;
 use fube_txn::{
@@ -73,19 +73,9 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
             ApplyContext::SecondaryRedo | ApplyContext::RecoveryRedo => None,
             _ => return Err(Error::new(ErrorKind::Unsupported, "TStore requires redo")),
         };
-        let rows = state.versions.entry(key).or_default();
-        let present = rows.last().is_some_and(|row| row.value.is_some());
-        if let Some(previous) = rows.last() {
-            if previous.version > commit {
-                return Err(Error::InvalidInput("regressing TStore version"));
-            }
-            if previous.version == commit {
-                rows.pop();
-            }
-        }
-        let live = item.value.is_some();
-        rows.push(item);
-        state.count = state.count + usize::from(live) - usize::from(present);
+        state
+            .versions
+            .apply(self.owner()?.as_ref(), self.id, key, item)?;
         Ok(lease)
     }
 }
@@ -151,8 +141,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
             check_cancel(&cancel)?;
             self.stop();
             let mut state = self.state.lock().unwrap();
-            state.versions.clear();
-            state.count = 0;
+            state.versions = VersionIndex::new(Default::default());
             state.prepared = None;
             state.completed = Arc::default();
             Ok(())
@@ -161,19 +150,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
 
     fn prepare_checkpoint(&self, lsn: i64) -> Result<()> {
         let mut state = self.state.lock().unwrap();
-        let rows: Vec<_> = state
-            .versions
-            .values()
-            .filter_map(|versions| {
-                versions
-                    .iter()
-                    .rev()
-                    .find(|item| item.version <= lsn)
-                    .filter(|item| item.value.is_some())
-                    .cloned()
-            })
-            .collect();
-        state.prepared = Some((lsn, rows.into()));
+        state.prepared = Some((lsn, state.versions.prepare(lsn)));
         Ok(())
     }
     fn perform_checkpoint(&self, cancel: Cancellation) -> ApiFuture<'_, ()> {
@@ -186,29 +163,11 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
             let mut state = self.state.lock().unwrap();
             let (lsn, snapshot) = state
                 .prepared
-                .take()
+                .clone()
                 .ok_or(Error::InvalidInput("missing TStore checkpoint"))?;
-            // A snapshot reader pins [commit, next commit). Reconsider pinned
-            // versions at the next checkpoint, including deleted keys.
-            for rows in state.versions.values_mut() {
-                let mut keep = Vec::new();
-                for pair in rows.windows(2) {
-                    if pair[1].version > lsn
-                        || !owner
-                            .try_remove_version(self.id, pair[0].version, pair[1].version)?
-                            .can_be_removed
-                    {
-                        keep.push(pair[0].clone());
-                    }
-                }
-                let Some(latest) = rows.last() else { continue };
-                if latest.version > lsn || latest.value.is_some() || !keep.is_empty() {
-                    keep.push(latest.clone());
-                }
-                *rows = keep;
-            }
-            state.versions.retain(|_, rows| !rows.is_empty());
+            state.versions.consolidate(owner.as_ref(), self.id, lsn)?;
             state.completed = snapshot;
+            state.prepared = None;
             Ok(())
         })
     }
@@ -268,8 +227,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
                 .take()
                 .ok_or(Error::InvalidInput("missing TStore BeginCopy"))?;
             check_cancel(&cancel)?;
-            state.versions = receiver.finish()?;
-            state.count = state.versions.len();
+            state.versions = VersionIndex::new(receiver.finish()?);
             Ok(())
         })
     }

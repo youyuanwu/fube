@@ -650,12 +650,23 @@ async fn snapshot_survives_checkpoint_and_secondary_receives_copy_and_redo() {
     let source = Fixture::primary(partition).await;
     let (tx, writes) = source.begin();
     writes
+        .add(0, vec![0], None, Cancellation::default())
+        .await
+        .unwrap();
+    writes
         .add(1, vec![1], None, Cancellation::default())
         .await
         .unwrap();
     let first = commit(&tx).await;
     let (snapshot, mut reads) = source.begin();
     reads.read_isolation_level = ReadIsolationLevel::Snapshot;
+    let (duplicate, mut second) = source.begin();
+    second.read_isolation_level = ReadIsolationLevel::Snapshot;
+    let mut keys = second.create_key_enumerator(None, None).await.unwrap();
+    assert_eq!(
+        snapshot.get_visibility_sequence_number().await.unwrap(),
+        duplicate.get_visibility_sequence_number().await.unwrap()
+    );
     assert_eq!(
         reads
             .conditional_get(&1, None, Cancellation::default())
@@ -663,6 +674,12 @@ async fn snapshot_survives_checkpoint_and_secondary_receives_copy_and_redo() {
             .unwrap(),
         Some((first, vec![1]))
     );
+    let (delete, writes) = source.begin();
+    assert!(writes
+        .conditional_remove(0, Some(first), None, Cancellation::default())
+        .await
+        .unwrap());
+    commit(&delete).await;
     let mut last = first;
     for i in 2..=16 {
         let (tx, writes) = source.begin();
@@ -685,7 +702,11 @@ async fn snapshot_survives_checkpoint_and_secondary_receives_copy_and_redo() {
             .unwrap(),
         Some((first, vec![1]))
     );
+    duplicate.dispose().unwrap();
+    assert!(keys.move_next().is_err());
     let mut cursor = reads.create_enumerator(None, None).await.unwrap();
+    assert!(cursor.move_next(Cancellation::default()).await.unwrap());
+    assert_eq!(cursor.current().unwrap(), (&0, (first, &vec![0])));
     assert!(cursor.move_next(Cancellation::default()).await.unwrap());
     assert_eq!(cursor.current().unwrap(), (&1, (first, &vec![1])));
     assert!(!cursor.move_next(Cancellation::default()).await.unwrap());
@@ -733,6 +754,11 @@ async fn snapshot_survives_checkpoint_and_secondary_receives_copy_and_redo() {
     member.role = ReplicaRole::ActiveSecondary;
     source.configure(vec![member]).await;
     let (read, view) = peer.begin();
+    assert_eq!(peer.store().count(), 1);
+    assert!(!view
+        .contains_key(&0, None, Cancellation::default())
+        .await
+        .unwrap());
     assert_eq!(
         view.conditional_get(&1, None, Cancellation::default())
             .await

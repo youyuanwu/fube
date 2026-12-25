@@ -104,7 +104,7 @@ impl IOperationDataStream for Stream {
 
 pub(crate) struct Receiver<K> {
     stage: Stage,
-    rows: BTreeMap<K, Vec<Item>>,
+    rows: BTreeMap<K, Item>,
 }
 
 impl<K: Ord + 'static> Receiver<K> {
@@ -155,12 +155,12 @@ impl<K: Ord + 'static> Receiver<K> {
                     values.read(&payload[..length])?;
                     self.rows.insert(
                         key,
-                        vec![Item {
+                        Item {
                             kind,
                             version,
                             key: Arc::from(&rest[..size]),
                             value: Some(Arc::from(&payload[..length])),
-                        }],
+                        },
                     );
                     input = &rest[size..];
                     payload = &payload[length..];
@@ -174,7 +174,7 @@ impl<K: Ord + 'static> Receiver<K> {
         Ok(())
     }
 
-    pub fn finish(self) -> Result<BTreeMap<K, Vec<Item>>> {
+    pub fn finish(self) -> Result<BTreeMap<K, Item>> {
         match self.stage {
             Stage::Complete => Ok(self.rows),
             _ => Err(Error::InvalidInput("incomplete TStore copy")),
@@ -213,7 +213,7 @@ mod tests {
         };
         let rows = install(&frames).unwrap();
         assert_eq!(rows.keys().copied().collect::<Vec<_>>(), [-1, 2]);
-        assert_eq!(rows[&2][0].version, 17);
+        assert_eq!(rows[&2].version, 17);
         assert!(install(&frames[..frames.len() - 1]).is_err());
         frames.swap(2, 3);
         assert!(install(&frames).is_err());

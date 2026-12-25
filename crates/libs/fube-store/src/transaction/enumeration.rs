@@ -92,26 +92,38 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> KeyEnumerator<'_, K, V>
         self.view.store.check_access(false)?;
         let state = self.view.store.state.lock().unwrap();
         let writes = self.view.writes(&state)?;
-        let mut stored = state
+        let bounds = (self.start.as_ref(), self.end.as_ref());
+        let mut stored = state.versions.current.range::<K, _>(bounds).peekable();
+        let mut pinned = state
             .versions
-            .range::<K, _>((self.start.as_ref(), self.end.as_ref()))
+            .snapshot(self.visibility)
+            .into_iter()
+            .flat_map(|rows| rows.range::<K, _>(bounds))
             .peekable();
         loop {
             let committed = stored.peek().map(|(k, _)| *k);
+            let retained = pinned.peek().map(|(k, _)| *k);
             let pending = self.pending.as_slice().first();
-            let Some(key) = committed.into_iter().chain(pending).min().cloned() else {
+            let Some(key) = committed
+                .into_iter()
+                .chain(retained)
+                .chain(pending)
+                .min()
+                .cloned()
+            else {
                 self.done = true;
                 return Ok(false);
             };
-            // Advance both sources on equality. A pending deletion shadows
+            // Advance all sources on equality. A pending deletion shadows
             // the snapshot rather than falling back to its old value.
             if pending == Some(&key) {
                 self.pending.next();
             }
-            let row = stored.next_if(|(k, _)| *k == &key);
-            let item = writes.and_then(|w| w.get(&key)).or_else(|| {
-                row.and_then(|(_, rows)| StoreTransaction::<K, V>::visible(rows, self.visibility))
-            });
+            stored.next_if(|(k, _)| *k == &key);
+            pinned.next_if(|(k, _)| *k == &key);
+            let item = writes
+                .and_then(|w| w.get(&key))
+                .or_else(|| state.versions.read(&key, self.visibility));
             if item.is_some_and(|item| item.value.is_some()) {
                 self.start = Excluded(key);
                 return Ok(true);

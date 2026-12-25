@@ -10,6 +10,7 @@ mod codec;
 mod copy;
 mod provider;
 mod transaction;
+mod versions;
 
 pub use codec::{BufferSerializer, Int32Serializer, StateSerializer};
 pub use transaction::{
@@ -29,6 +30,7 @@ use std::{
 };
 use tokio::sync::Notify;
 use transaction::Session;
+use versions::VersionIndex;
 
 /// Factory for a single application-defined, versioned key/value schema.
 pub struct StoreFactory<K, V> {
@@ -77,8 +79,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2Factory
                 role: ReplicaRole::None,
                 sessions: BTreeMap::new(),
                 next_ticket: 0,
-                versions: BTreeMap::new(),
-                count: 0,
+                versions: VersionIndex::new(BTreeMap::new()),
                 prepared: None,
                 completed: Arc::default(),
                 installing: None,
@@ -105,8 +106,7 @@ struct State<K, V> {
     role: ReplicaRole,
     sessions: BTreeMap<i64, Session<K, V>>,
     next_ticket: u64,
-    versions: BTreeMap<K, Vec<Item>>,
-    count: usize,
+    versions: VersionIndex<K>,
     prepared: Option<(i64, Arc<[Item]>)>,
     completed: Arc<[Item]>,
     installing: Option<copy::Receiver<K>>,
@@ -123,7 +123,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
 
     /// Best effort, not a transactional read.
     pub fn count(&self) -> usize {
-        self.state.lock().unwrap().count
+        self.state.lock().unwrap().versions.count()
     }
 
     fn owner(&self) -> Result<Arc<dyn ITransactionalReplicator>> {

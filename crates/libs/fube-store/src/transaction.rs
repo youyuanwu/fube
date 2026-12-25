@@ -233,10 +233,6 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreTransaction<K, V> 
             .cloned())
     }
 
-    fn visible(rows: &[Item], visibility: i64) -> Option<&Item> {
-        rows.iter().rev().find(|r| r.version <= visibility)
-    }
-
     /// Returns (commit LSN, value). Pending writes have version zero.
     pub async fn conditional_get(
         &self,
@@ -279,11 +275,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreTransaction<K, V> 
             self.store.check_access(false)?;
             let state = self.store.state.lock().unwrap();
             self.writes(&state)?;
-            state
-                .versions
-                .get(key)
-                .and_then(|rows| Self::visible(rows, visibility))
-                .cloned()
+            state.versions.read(key, visibility).cloned()
         };
         match item {
             Some(Item {
@@ -376,8 +368,8 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreTransaction<K, V> 
                     .lock()
                     .unwrap()
                     .versions
-                    .get(&key)?
-                    .last()
+                    .current
+                    .get(&key)
                     .cloned()
             })
             .filter(|item| item.value.is_some());

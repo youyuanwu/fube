@@ -79,10 +79,27 @@ not undo an operation already admitted to V2.
 The primary defaults to repeatable reads. Set `read_isolation_level` on a
 view to `Snapshot` to use the transaction's lazily registered visibility LSN.
 Readable active secondaries use snapshots only. They do not register primary
-lock contexts. Checkpoint completion retains older versions needed by V2
-readers and rechecks them at subsequent checkpoints. The volatile ordered
-version chains replace native disk-backed consolidation and file sweeping.
-Live keys and pinned versions consume memory independently of the V2 log.
+lock contexts.
+
+The [version index](../../crates/libs/fube-store/src/versions.rs) follows
+`DifferentialStoreComponent.h:116-228` and `ConsolidationManager.h:537-625`.
+It keeps current and previous versions per key. Repeated writes at the same
+commit LSN replace the current entry. Before a third distinct version displaces
+the previous one, the store asks V2 which readers still need it. Only readers
+in `[old commit, successor commit)` keep the old value. A reader exactly at
+the successor sees the new value or deletion.
+
+Keys pinned at the same visibility LSN share a snapshot and a V2 completion
+notification. Duplicate readers keep that notification pending until the
+last one unregisters. Rather than spawn a task per notification, the store
+reclaims completed snapshots on the next Apply or checkpoint consolidation.
+An idle store can therefore retain released snapshots until work resumes.
+
+Prepare captures an immutable ordered live set. Completion consolidates only
+versions whose successors are covered by that checkpoint, removing covered
+tombstones from the live index without hiding older keys from pinned readers.
+Later writes cannot enter the prepared copy. Live keys, retained snapshots
+and checkpoint images consume memory independently of the V2 log.
 
 ## Snapshot enumeration
 
@@ -104,7 +121,7 @@ The [cursors](../../crates/libs/fube-store/src/transaction/enumeration.rs)
 follow `Store.h:4708-4855`, `StoreKeysEnumerator.h` and
 `StoreKeyValueEnumerator.h`. Creation registers or reuses the transaction's
 visibility LSN and captures the in-range write-set keys. Each advance merges
-these with the ordered version index, resolving duplicates and deletions in
+these with the current and pinned key indexes, resolving duplicates and deletions in
 favor of local writes. Key-only advancement is synchronous and does not decode
 values. Value advancement reads through the transaction as needed. `current`
 is valid only after a successful advance. Dropping a cursor does not release
@@ -116,8 +133,8 @@ Run `cargo test --locked -j1 -p fube-store -- --test-threads=1`.
 The [public-consumer tests](../../crates/libs/fube-store/tests/public_store.rs)
 use real V2 and classic replication with an in-process RAP host. They cover
 update locks, upgrade ordering, waiter cleanup, abort, conditional writes,
-removal, bounded and unbounded scans,
-snapshots across checkpoints, nonempty provider copy and subsequent secondary
+removal, bounded and unbounded scans, duplicate snapshots and deleted keys
+across checkpoints, nonempty provider copy and subsequent secondary
 replication.
 
 This is not evidence of native binary interoperability. `NoLock` and
