@@ -298,7 +298,7 @@ impl KernelManager {
         self.versions.set_limits(64, 512);
         assert!(self.runtime.set(lower).is_ok(), "runtime already bound");
     }
-    fn runtime(&self) -> Option<Arc<RuntimeLower>> {
+    pub(super) fn runtime(&self) -> Option<Arc<RuntimeLower>> {
         self.runtime.get().cloned()
     }
     pub(crate) fn role(&self) -> ProcessingRole {

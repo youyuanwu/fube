@@ -3,7 +3,11 @@
 mod durable;
 
 use super::*;
-use crate::kernel::{point_provider::PointProvider, runtime::RuntimeConfig, version::Completion};
+use crate::kernel::{
+    point_provider::PointProvider,
+    runtime::{RuntimeConfig, VolatileRuntime},
+    version::Completion,
+};
 use fube_data::extensions::ReplicationEndpointOptions;
 use fube_rap_test_support as rap;
 use fube_runtime::{
@@ -119,6 +123,10 @@ impl IStateProvider2 for Provider {
         children: Option<&[Arc<dyn IStateProvider2>]>,
     ) -> Result<()> {
         if owner.upgrade().unwrap().get_has_persisted_state() {
+            assert!(
+                path.is_dir(),
+                "persisted provider needs a work directory at Initialize"
+            );
             self.work.set(path.to_owned()).unwrap();
         }
         if let Some(children) = children {
@@ -143,7 +151,10 @@ impl IStateProvider2 for Provider {
         Box::pin(async move {
             self.event("recover");
             if let Some(work) = self.work.get() {
-                if std::fs::read(work.join("current"))? != b"checkpoint" {
+                let current = work.join("current");
+                if work.join("next").try_exists()?
+                    || (current.try_exists()? && std::fs::read(current)? != b"checkpoint")
+                {
                     return Err(Error::InvalidInput("unexpected provider checkpoint"));
                 }
             }

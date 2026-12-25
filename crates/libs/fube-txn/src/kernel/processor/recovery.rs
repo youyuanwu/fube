@@ -72,12 +72,7 @@ impl KernelManager {
         manager.operations.advance_stable(info.stable_lsn);
         owner.read_after.store(info.tail_lsn, Ordering::Release);
         owner.opened.store(true, Ordering::Release);
-        let state = Arc::new(StateManager::new(
-            owner.clone(),
-            Some(factory),
-            identity,
-            folder,
-        ));
+        let state = StateManager::new(owner.clone(), Some(factory), identity, folder);
         let providers =
             RecoveredProviders::restore(state, RecoveryLifetime::Kernel(owner.clone()), &plan)
                 .await?;

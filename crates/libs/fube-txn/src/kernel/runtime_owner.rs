@@ -39,6 +39,7 @@ impl ProviderOwner {
             persisted,
         });
         let weak = Arc::downgrade(&owner);
+        owner.registry.bind_owner(&owner);
         manager.set_write_access(Arc::new(move || {
             weak.upgrade()
                 .ok_or_else(|| Status::ObjectClosed.error())?

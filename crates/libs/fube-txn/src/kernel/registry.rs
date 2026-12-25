@@ -9,7 +9,7 @@ use super::{
         CopiedMetadata, LocalStateCallbacks, ProviderMode, RegistryCallbacks, RegistryMetadata,
     },
     registry_codec::{self, ApplyType, InsertRedo, Metadata, RegistryOperation, RegistryPacket},
-    runtime::VolatileRuntime,
+    runtime_owner::ProviderOwner,
     state_manager::StateManager,
     status::Status,
     transaction::own,
@@ -46,8 +46,8 @@ impl IStateProviderEnumerator for Enumerator {
 }
 pub(crate) struct Registry {
     weak: Weak<Self>,
-    runtime: Mutex<Weak<VolatileRuntime>>,
-    pub(super) recovery: OnceLock<Weak<StateManager>>,
+    owner: OnceLock<Weak<ProviderOwner>>,
+    state_manager: OnceLock<Weak<StateManager>>,
     pub(super) metadata: Arc<MetadataManager>,
     pub(super) durable: OnceLock<Arc<DurableRegistry>>,
     #[cfg(test)]
@@ -112,8 +112,8 @@ impl Registry {
         let metadata = MetadataManager::new(metadata, providers)?;
         Ok(Arc::new_cyclic(|weak| Self {
             weak: weak.clone(),
-            runtime: Mutex::new(Weak::new()),
-            recovery: OnceLock::new(),
+            owner: OnceLock::new(),
+            state_manager: OnceLock::new(),
             durable: OnceLock::new(),
             #[cfg(test)]
             remove_discovery_pause: Mutex::new(None),
@@ -122,14 +122,26 @@ impl Registry {
             events: Mutex::new(Vec::new()),
         }))
     }
-    pub(crate) fn bind(&self, runtime: Weak<VolatileRuntime>) {
-        *self.runtime.lock().unwrap() = runtime;
+    pub(super) fn bind_owner(&self, owner: &Arc<ProviderOwner>) {
+        self.owner
+            .set(Arc::downgrade(owner))
+            .expect("new registry owner");
     }
-    fn runtime(&self) -> Result<Arc<VolatileRuntime>> {
-        self.runtime
-            .lock()
-            .unwrap()
-            .upgrade()
+    pub(super) fn bind_state_manager(&self, manager: &Arc<StateManager>) {
+        self.state_manager
+            .set(Arc::downgrade(manager))
+            .expect("new state manager");
+    }
+    fn owner(&self) -> Result<Arc<ProviderOwner>> {
+        self.owner
+            .get()
+            .and_then(Weak::upgrade)
+            .ok_or_else(|| Status::ObjectClosed.error())
+    }
+    fn state_manager(&self) -> Result<Arc<StateManager>> {
+        self.state_manager
+            .get()
+            .and_then(Weak::upgrade)
             .ok_or_else(|| Status::ObjectClosed.error())
     }
     fn shared(&self) -> Arc<Self> {
@@ -161,19 +173,15 @@ impl Registry {
             message: "InvalidNameUri".into(),
         }
     }
-    fn write_entry(
-        &self,
-        transaction: &dyn Transaction,
-        name: &str,
-    ) -> Result<Arc<VolatileRuntime>> {
-        let runtime = self.runtime()?;
-        runtime.owner.api()?;
+    fn write_entry(&self, transaction: &dyn Transaction, name: &str) -> Result<Arc<ProviderOwner>> {
+        let owner = self.owner()?;
+        owner.api()?;
         Self::validate_name(name)?;
-        runtime.owner.writable()?;
+        owner.writable()?;
         if transaction.get_is_atomic_operation() || transaction.get_transaction_id() <= 0 {
             return Err(Status::NotImplemented.error());
         }
-        Ok(runtime)
+        Ok(owner)
     }
     pub(super) fn lookup(&self, name: &str) -> Result<Arc<dyn IStateProvider2>> {
         self.metadata
@@ -220,7 +228,7 @@ impl Registry {
         root: Arc<dyn IStateProvider2>,
         parent: i64,
     ) -> Result<Vec<(Metadata, Arc<dyn IStateProvider2>)>> {
-        let runtime = self.runtime()?;
+        let manager = self.state_manager()?;
         let mut queue = std::collections::VecDeque::from([root]);
         let mut children = BTreeMap::new();
         let mut visited = BTreeSet::new();
@@ -244,7 +252,7 @@ impl Registry {
                     parent,
                 );
                 row.validate()?;
-                let child = runtime.state_manager.create_provider(&row)?;
+                let child = manager.create_provider(&row)?;
                 captured += 1;
                 queue.push_back(child.clone());
                 // Native GetChildren constructs with initialization, but AddSingle
@@ -267,34 +275,30 @@ impl Registry {
         let start = Instant::now();
         let mut backoff = 8u64;
         while !cancellation.is_cancelled() {
-            let result = if fube_runtime::extensions::ExecutionRuntime::check_entry(None).is_ok() {
-                transaction.add_operation(
-                    Some(metadata.clone()),
-                    None,
-                    redo.clone(),
-                    super::provider::REGISTRY_ID,
-                    None,
-                )
-            } else {
+            let submit = {
+                let transaction = transaction.clone();
+                let metadata = metadata.clone();
+                let redo = redo.clone();
+                move || {
+                    transaction.add_operation(
+                        Some(metadata),
+                        None,
+                        redo,
+                        super::provider::REGISTRY_ID,
+                        None,
+                    )
+                }
+            };
+            let result = if let Some(lower) =
+                self.owner()?.manager.runtime().filter(|_| {
+                    fube_runtime::extensions::ExecutionRuntime::check_entry(None).is_err()
+                }) {
                 // An owned async continuation has no caller thread-local entry.
                 // Use the existing ordinary native execution lane for the SAME
                 // synchronous AddOperation; never substitute async single/End.
-                let owner = transaction.clone();
-                let metadata = metadata.clone();
-                let redo = redo.clone();
-                self.runtime()?
-                    .execution()
-                    .try_reserve()?
-                    .run_owned(move || {
-                        owner.add_operation(
-                            Some(metadata),
-                            None,
-                            redo,
-                            super::provider::REGISTRY_ID,
-                            None,
-                        )
-                    })
-                    .await
+                lower.execution().try_reserve()?.run_owned(submit).await
+            } else {
+                submit()
             };
             match result {
                 Ok(()) => return Ok(()),
@@ -373,8 +377,8 @@ impl Registry {
     ) -> ApiFuture<'static, ()> {
         let registry = self.shared();
         own(Box::pin(async move {
-            let runtime = registry.write_entry(transaction.as_ref(), &name)?;
-            let _activity = runtime.owner.manager.cleanup_entry()?;
+            let owner = registry.write_entry(transaction.as_ref(), &name)?;
+            let _activity = owner.manager.cleanup_entry()?;
             let mut row = Self::new_row(
                 registry.metadata.next_id()?,
                 name,
@@ -383,7 +387,7 @@ impl Registry {
                 0,
             );
             row.validate()?;
-            let provider = runtime.state_manager.create_provider(&row)?;
+            let provider = registry.state_manager()?.create_provider(&row)?;
             let mut children = registry.children(provider.clone(), row.id)?;
             let lock = registry
                 .metadata
@@ -425,8 +429,8 @@ impl Registry {
     ) -> ApiFuture<'static, GetOrAddResult> {
         let registry = self.shared();
         own(Box::pin(async move {
-            let runtime = registry.write_entry(transaction.as_ref(), &name)?;
-            let _activity = runtime.owner.manager.cleanup_entry()?;
+            let owner = registry.write_entry(transaction.as_ref(), &name)?;
+            let _activity = owner.manager.cleanup_entry()?;
             let id = registry.metadata.next_id()?;
             let lock = registry
                 .metadata
@@ -438,7 +442,7 @@ impl Registry {
                     timeout,
                 )
                 .await?;
-            match runtime.owner.get(&name) {
+            match owner.get(&name) {
                 Ok(provider) => {
                     MetadataManager::retain_lock(transaction.as_ref(), &lock)?;
                     return Ok(GetOrAddResult {
@@ -464,7 +468,7 @@ impl Registry {
                 )
                 .await?;
             MetadataManager::retain_lock(transaction.as_ref(), &lock)?;
-            match runtime.owner.get(&name) {
+            match owner.get(&name) {
                 Ok(provider) => {
                     return Ok(GetOrAddResult {
                         state_provider: provider,
@@ -476,7 +480,7 @@ impl Registry {
             }
             let row = Self::new_row(lock.id(), name, type_name, initialization, 0);
             row.validate()?;
-            let provider = runtime.state_manager.create_provider(&row)?;
+            let provider = registry.state_manager()?.create_provider(&row)?;
             let children = registry.children(provider.clone(), row.id)?;
             registry
                 .add_tree(
@@ -503,8 +507,8 @@ impl Registry {
     ) -> ApiFuture<'static, ()> {
         let registry = self.shared();
         own(Box::pin(async move {
-            let runtime = registry.write_entry(transaction.as_ref(), &name)?;
-            let _activity = runtime.owner.manager.cleanup_entry()?;
+            let owner = registry.write_entry(transaction.as_ref(), &name)?;
+            let _activity = owner.manager.cleanup_entry()?;
             let (root, provider) = registry.metadata.lookup_metadata(&name)?;
             #[cfg(test)]
             {
@@ -538,7 +542,7 @@ impl Registry {
                 // object under the acquired write lock, including its new ID.
                 let (row, current) = registry.metadata.lookup_metadata(&child_name)?;
                 {
-                    let mut entries = runtime.owner.manager.directory.entries.lock().unwrap();
+                    let mut entries = owner.manager.directory.entries.lock().unwrap();
                     let entry = entries
                         .get_mut(&row.id)
                         .ok_or_else(|| Status::NameDoesNotExist.error())?;
@@ -564,24 +568,13 @@ impl Registry {
     }
     async fn copy_row(&self, row: Metadata, copy: bool) -> Result<Vec<CopiedMetadata>> {
         self.metadata.observe_id(row.id);
-        let runtime = self.runtime()?;
-        let existing = runtime
-            .owner
-            .manager
-            .directory
-            .entries
-            .lock()
-            .unwrap()
-            .get(&row.id)
-            .cloned();
+        let owner = self.owner()?;
+        let directory = &owner.manager.directory;
+        let existing = directory.entries.lock().unwrap().get(&row.id).cloned();
         if let Some(entry) = existing {
             // Native full-copy resurrection reuses the retained object and begins
             // it without another Open/Recover/role; deleted objects remain retained.
-            runtime
-                .owner
-                .manager
-                .directory
-                .set_mode(row.id, row.mode, None);
+            directory.set_mode(row.id, row.mode, None);
             self.metadata.restore_row(&row)?;
             if copy && row.mode == ProviderMode::Active {
                 entry.provider.begin_setting_current_state().await?;
@@ -591,16 +584,17 @@ impl Registry {
                 mode: row.mode,
             }]);
         }
-        let provider = runtime.state_manager.create_provider(&row)?;
-        runtime.state_manager.install(row, provider, copy).await
+        let manager = self.state_manager()?;
+        let provider = manager.create_provider(&row)?;
+        manager.install(row, provider, copy).await
     }
     pub(crate) async fn cleanup_before(&self, safe: i64) -> Result<()> {
-        let runtime = self.runtime()?;
+        let manager = self.state_manager()?;
         // StateManager5301–5425 is sequential, retiring each successful object
         // immediately. A later failure must not leave earlier closed objects in
         // the deleted list, nor remove cleanup ownership before actual Close.
         for row in self.metadata.obsolete(safe) {
-            runtime.state_manager.retire(row.id).await?;
+            manager.retire(row.id).await?;
             self.metadata.retire(row.id);
         }
         Ok(())
@@ -641,12 +635,16 @@ impl LocalStateCallbacks for Registry {
     }
     fn cleanup(&self, _: Cancellation) -> ApiFuture<'_, ()> {
         Box::pin(async move {
-            // No durable head truncation yet: retain all soft deletes.
+            // Durable provider retirement is not yet coordinated with log reclamation.
             if self.durable.get().is_some() {
                 return Ok(());
             }
-            self.cleanup_before(self.runtime()?.checkpoints.safe_lsn())
-                .await
+            let checkpoints = self
+                .owner()?
+                .manager
+                .checkpoints()?
+                .ok_or_else(|| Status::ObjectClosed.error())?;
+            self.cleanup_before(checkpoints.safe_lsn()).await
         })
     }
     fn get_current_state(
@@ -655,7 +653,12 @@ impl LocalStateCallbacks for Registry {
         _: &[RegistryMetadata],
     ) -> Result<Arc<dyn IOperationDataStream>> {
         let rows = self.metadata.snapshot();
-        let (operation_segments, operation_bytes) = self.runtime()?.copy_limits();
+        let (operation_segments, operation_bytes) = self
+            .owner()?
+            .manager
+            .runtime()
+            .ok_or_else(|| Status::NotImplemented.error())?
+            .copy_limits();
         Ok(Arc::new(Frames {
             packets: registry_codec::encode_copy_with_limits(
                 rows,
@@ -716,7 +719,7 @@ impl RegistryCallbacks for Registry {
         let op =
             RegistryOperation::decode(metadata.ok_or_else(|| Status::InvalidParameter.error())?)?;
         if let Change::Insert(insert) = Change::decode(op, data, -1)? {
-            if self.runtime()?.owner.manager.role() == super::processor::ProcessingRole::Primary {
+            if self.owner()?.manager.role() == super::processor::ProcessingRole::Primary {
                 self.metadata.validate_insert(&insert)?;
             }
         }
@@ -749,7 +752,7 @@ impl RegistryCallbacks for Registry {
             let id = transaction.get_transaction_id();
             if context == ApplyContext::PrimaryRedo {
                 // Primary name locks already belong to the SDK transaction until Dispose.
-                self.apply_change(change, Some(id)).await?;
+                self.apply_change(change, context, id).await?;
                 return Ok(None);
             }
             let commit = transaction.get_commit_sequence_number();
@@ -767,7 +770,7 @@ impl RegistryCallbacks for Registry {
             // The name may have changed while acquiring. Only a successful
             // mutation transfers this context to OperationProcessor::Unlock.
             let result = match self.metadata.replayed(&change, commit) {
-                Ok(false) => self.apply_change(change, None).await,
+                Ok(false) => self.apply_change(change, context, id).await,
                 Ok(true) => {
                     self.metadata.release(&lock, true)?;
                     return Ok(None);
@@ -813,42 +816,42 @@ impl Change {
 }
 
 impl Registry {
-    async fn apply_change(&self, change: Change, primary: Option<TransactionId>) -> Result<()> {
+    async fn apply_change(
+        &self,
+        change: Change,
+        context: ApplyContext,
+        id: TransactionId,
+    ) -> Result<()> {
         match change {
             Change::Delete(op, lsn) => self.metadata.soft_delete(&op, lsn),
-            Change::Insert(row) => match primary {
-                Some(transaction) => self.primary_insert(row, transaction).await,
-                None => self.replay_insert(row).await,
+            Change::Insert(row) => match context {
+                ApplyContext::PrimaryRedo => self.primary_insert(row, id).await,
+                ApplyContext::SecondaryRedo => self.secondary_insert(row).await,
+                ApplyContext::RecoveryRedo => self.state_manager()?.recover_insert(row).await,
+                _ => Err(Status::NotImplemented.error()),
             },
         }
     }
     async fn primary_insert(&self, row: Metadata, transaction: i64) -> Result<()> {
-        let runtime = self.runtime()?;
+        let manager = self.state_manager()?;
         let provider = self.metadata.pending_provider(&row, transaction)?;
         let Some(provider) = provider else {
             // Preinitialized source fixtures may replay an existing insertion.
             let _ = self.copy_row(row, false).await?;
             return Ok(());
         };
-        runtime.state_manager.install(row, provider, false).await?;
+        manager.install(row, provider, false).await?;
         Ok(())
     }
-    async fn replay_insert(&self, row: Metadata) -> Result<()> {
-        if let Some(manager) = self.recovery.get() {
-            return manager
-                .upgrade()
-                .ok_or(Error::Closed)?
-                .recover_insert(row)
-                .await;
-        }
-        let runtime = self.runtime()?;
+    async fn secondary_insert(&self, row: Metadata) -> Result<()> {
+        let manager = self.state_manager()?;
         let id = row.id;
         let retained = self.metadata.resurrect(&row)?;
         if let Some(provider) = retained {
-            runtime.state_manager.resurrect(&provider).await?;
+            manager.resurrect(&provider).await?;
         } else {
-            let provider = runtime.state_manager.create_provider(&row)?;
-            runtime.state_manager.install(row, provider, false).await?;
+            let provider = manager.create_provider(&row)?;
+            manager.install(row, provider, false).await?;
         }
         self.metadata.observe_id(id);
         Ok(())

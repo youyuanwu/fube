@@ -164,6 +164,10 @@ async fn restored_owner_continues_pending_chain_and_reopens_without_duplicate_ap
     let f = Fixture::start().await;
     let disk = Disk::interrupted(f.runtime.identity().0);
     let (owner, providers) = disk.recover(&f).await.unwrap();
+    assert_eq!(
+        fs::read(disk.folder.join("7/current")).unwrap(),
+        b"checkpoint"
+    );
     assert!(owner.get_has_persisted_state());
     assert_eq!(owner.get_role(), ReplicaRole::Unknown);
     assert!(owner.create_transaction().is_err());
@@ -289,6 +293,168 @@ async fn restored_owner_continues_pending_chain_and_reopens_without_duplicate_ap
             .count(),
         2
     );
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovered_registry_mutations_survive_reopen() {
+    let f = Fixture::start().await;
+    let disk = Disk::interrupted(f.runtime.identity().0);
+    let (owner, providers) = disk.recover(&f).await.unwrap();
+    let manager = &owner.manager;
+    manager.set_role(ReplicaRole::Primary);
+    providers
+        .manager
+        .change_role(ReplicaRole::Primary, Cancellation::default())
+        .await
+        .unwrap();
+    manager.open_activity_gate().unwrap();
+    owner.ready.store(true, Ordering::Release);
+
+    let commit = |tx: Arc<dyn Transaction>| async move {
+        let result = tx.commit();
+        let barrier = manager.barrier(manager.stable()).unwrap();
+        for activity in manager.records() {
+            if !activity.replication.is_completed() {
+                manager.complete_replication(&activity, Ok(()));
+            }
+        }
+        manager.flush(Ok(()));
+        result.await.unwrap();
+        assert!(barrier.result.wait().await.is_ok());
+        tx.dispose().unwrap();
+    };
+    const KEEP: &str = "fabric:/keep";
+    const REMOVE: &str = "fabric:/remove";
+    let tx = owner.create_transaction().unwrap();
+    owner
+        .add(
+            tx.clone(),
+            REMOVE.into(),
+            "fixture".into(),
+            None,
+            None,
+            Cancellation::default(),
+        )
+        .await
+        .unwrap();
+    let added = owner
+        .get_or_add(
+            tx.clone(),
+            KEEP.into(),
+            "fixture".into(),
+            None,
+            None,
+            Cancellation::default(),
+        )
+        .await
+        .unwrap();
+    assert!(!added.already_exists);
+    assert!(owner.get(KEEP).is_err());
+    commit(tx).await;
+    assert!(Arc::ptr_eq(
+        &owner.get(KEEP).unwrap(),
+        &added.state_provider
+    ));
+    let tx = owner.create_transaction().unwrap();
+    let existing = owner
+        .get_or_add(
+            tx.clone(),
+            KEEP.into(),
+            "ignored".into(),
+            None,
+            None,
+            Cancellation::default(),
+        )
+        .await
+        .unwrap();
+    assert!(existing.already_exists);
+    assert!(Arc::ptr_eq(&existing.state_provider, &added.state_provider));
+    owner
+        .remove(tx.clone(), REMOVE.into(), None, Cancellation::default())
+        .await
+        .unwrap();
+    assert!(owner.get(REMOVE).is_ok());
+    commit(tx).await;
+    assert!(Status::NameDoesNotExist.matches(&owner.get(REMOVE).err().unwrap()));
+    let rows = providers.metadata();
+    let retained = rows.iter().find(|row| row.name == KEEP).unwrap();
+    assert!(disk.folder.join(retained.id.to_string()).is_dir());
+    assert_eq!(
+        rows.iter().find(|row| row.name == REMOVE).unwrap().mode,
+        ProviderMode::DelayDelete
+    );
+    assert!(manager
+        .information(InformationEvent::Closed)
+        .unwrap()
+        .result
+        .wait()
+        .await
+        .is_ok());
+    providers.close().await;
+    drop(owner);
+
+    let (owner, providers) = disk.recover(&f).await.unwrap();
+    assert_eq!(providers.metadata(), rows);
+    assert!(providers.get(KEEP).is_ok());
+    assert!(providers.get(REMOVE).is_err());
+    let manager = &owner.manager;
+    manager.set_role(ReplicaRole::ActiveSecondary);
+    providers
+        .manager
+        .change_role(ReplicaRole::ActiveSecondary, Cancellation::default())
+        .await
+        .unwrap();
+    let secondary = Metadata {
+        name: "fabric:/secondary".into(),
+        id: retained.id + 1,
+        create_lsn: manager.tail() + 1,
+        ..retained.clone()
+    };
+    let op = Operation::insert_provider(&secondary).unwrap();
+    let insert = manager
+        .replay_decoded(Record {
+            lsn: secondary.create_lsn,
+            kind: RecordKind::Begin {
+                transaction_id: 101,
+                single: true,
+                metadata: op.metadata,
+                redo: op.redo,
+                undo: op.undo,
+            },
+        })
+        .unwrap();
+    assert!(owner
+        .manager
+        .information(InformationEvent::Closed)
+        .unwrap()
+        .result
+        .wait()
+        .await
+        .is_ok());
+    assert!(insert.result.wait().await.is_ok());
+    let events: Vec<_> = f
+        .providers
+        .state
+        .lock()
+        .unwrap()
+        .events
+        .iter()
+        .filter(|(name, _)| name == &secondary.name)
+        .map(|(_, event)| event.clone())
+        .collect();
+    assert_eq!(
+        events,
+        [
+            "initialize",
+            "open",
+            "recover",
+            "role:IdleSecondary",
+            "role:ActiveSecondary"
+        ]
+    );
+    providers.close().await;
+    drop(owner);
     f.close().await;
 }
 

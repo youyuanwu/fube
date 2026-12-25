@@ -15,8 +15,6 @@ use crate::{
     ITransactionalReplicator, OperationContext, Result, TransactionBase,
 };
 use std::{
-    fs, io,
-    os::unix::fs::DirBuilderExt,
     path::Path,
     sync::{atomic::Ordering, Arc, Mutex},
 };
@@ -53,15 +51,16 @@ impl RecoveredProviders {
         let registry = Registry::new(Some(checkpoint.metadata().to_vec()), &[])?;
         let directory = ProviderDirectory::preinitialized([], Some(registry.clone()))?;
         registry.metadata.bind(&directory);
-        let manager = Arc::new(StateManager {
+        let manager = StateManager {
             owner,
-            registry: registry.clone(),
+            registry,
             directory,
             factory: Some(factory),
             identity: (partition, replica),
             work_folder,
             opened: Mutex::new(Vec::new()),
-        });
+        }
+        .into_shared();
         Self::restore(
             manager,
             RecoveryLifetime::Standalone {
@@ -77,11 +76,6 @@ impl RecoveredProviders {
         lifetime: RecoveryLifetime,
         plan: &RecoveryPlan<'_>,
     ) -> Result<Self> {
-        manager
-            .registry
-            .recovery
-            .set(Arc::downgrade(&manager))
-            .expect("new registry");
         let recovered = Self { manager, lifetime };
         recovered
             .manager
@@ -151,14 +145,7 @@ impl StateManager {
         if provider.get_name() != row.name {
             return Err(Error::InvalidInput("recovered provider name mismatch"));
         }
-        let folder = self.work_folder.join(row.id.to_string());
-        match fs::DirBuilder::new().mode(0o700).create(&folder) {
-            Ok(()) => fs::File::open(&self.work_folder)?.sync_all()?,
-            Err(e)
-                if e.kind() == io::ErrorKind::AlreadyExists
-                    && folder.symlink_metadata()?.is_dir() => {}
-            Err(e) => return Err(e.into()),
-        }
+        Self::ensure_work_folder(&self.work_folder, row.id)?;
         self.stage(row, provider)
     }
 

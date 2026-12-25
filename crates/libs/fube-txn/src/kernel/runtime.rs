@@ -67,7 +67,7 @@ pub(crate) struct VolatileRuntime {
     pub(crate) copy_selection_pause: Mutex<Option<(Completion<()>, Completion<()>)>>,
     pub(super) secondary: SecondaryDrainManager,
     pub(super) checkpoints: Arc<CheckpointManager>,
-    pub(super) state_manager: StateManager,
+    pub(super) state_manager: Arc<StateManager>,
     #[cfg(test)]
     pub(crate) registry: Arc<Registry>,
     #[cfg(test)]
@@ -180,7 +180,6 @@ impl VolatileRuntime {
         let _ = runtime.lower.set(state);
         let _ = runtime.lower_primary.set(lower);
         *runtime.logging.lock().unwrap() = Some(logging);
-        registry.bind(Arc::downgrade(&runtime));
         manager.bind_checkpoints(&runtime.checkpoints);
         let weak = Arc::downgrade(&runtime);
         manager.faults.set_hook(Arc::new(move |_| {

@@ -19,7 +19,9 @@ use crate::{
 };
 use std::{
     collections::BTreeMap,
-    path::PathBuf,
+    fs, io,
+    os::unix::fs::DirBuilderExt,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
@@ -45,7 +47,7 @@ impl StateManager {
         factory: Option<Arc<dyn IStateProvider2Factory>>,
         identity: (uuid::Uuid, i64),
         work_folder: PathBuf,
-    ) -> Self {
+    ) -> Arc<Self> {
         Self {
             registry: owner.registry.clone(),
             directory: owner.manager.directory.clone(),
@@ -55,6 +57,25 @@ impl StateManager {
             work_folder,
             opened: Mutex::new(Vec::new()),
         }
+        .into_shared()
+    }
+
+    fn into_shared(self) -> Arc<Self> {
+        let manager = Arc::new(self);
+        manager.registry.bind_state_manager(&manager);
+        manager
+    }
+
+    fn ensure_work_folder(root: &Path, id: StateProviderId) -> Result<()> {
+        let folder = root.join(id.to_string());
+        match fs::DirBuilder::new().mode(0o700).create(&folder) {
+            Ok(()) => fs::File::open(root)?.sync_all()?,
+            Err(e)
+                if e.kind() == io::ErrorKind::AlreadyExists
+                    && folder.symlink_metadata()?.is_dir() => {}
+            Err(e) => return Err(e.into()),
+        }
+        Ok(())
     }
 
     pub(super) fn create_provider(&self, row: &Metadata) -> Result<Provider> {
@@ -217,6 +238,13 @@ impl StateManager {
         provider: Provider,
         copy: bool,
     ) -> Result<Vec<CopiedMetadata>> {
+        if self.owner.get_has_persisted_state() {
+            let root = self.work_folder.clone();
+            let id = row.id;
+            tokio::task::spawn_blocking(move || Self::ensure_work_folder(&root, id))
+                .await
+                .map_err(|_| crate::Error::Closed.uncertain())??;
+        }
         let tree = self.stage(row, provider)?;
         let mut installed = Vec::new();
         for (row, provider) in tree {

@@ -206,6 +206,14 @@ its lock context directly on the supplied transaction (`Store.h:378-395`,
 replica that issued it. Neither session binding nor registry write entry
 looks up the issuing transaction manager.
 
+The registry uses the replica's transaction owner for access checks and
+the State Manager for provider creation and lifecycle. These bindings are
+shared by the volatile runtime and the recovered kernel. Apply selects
+primary, secondary or recovery insertion by context, not by how the
+replica opened. Recovery opens without assigning a role; a later secondary
+insert must still receive its normal role callbacks. Persisted providers
+receive an existing per-ID work directory at Initialize.
+
 The registry coordinates transactions, replay and copy packets. The metadata
 manager owns provider identities, pending and deleted rows, child staging,
 checkpoint snapshots and name locks. A newly admitted GetOrAdd is not a commit.
@@ -427,9 +435,9 @@ log available for retry. RemovingState is not reopened for writes.
 The owner starts in Unknown with application access fenced. Recovery does
 not establish a lower replicator, grant a replica role or authorize reads.
 The [restart tests](../../crates/libs/fube-txn/src/kernel/registry_tests/durable.rs)
-use a controlled lower to continue a pending chain on a secondary and issue
-a new primary transaction after a second reopen. This is not public Existing
-Open or cluster rejoin.
+use a controlled lower to continue a pending chain on a secondary, issue a
+new primary transaction, and verify Add, GetOrAdd and Remove across another
+restart. This is not public Existing Open or cluster rejoin.
 
 ### Standalone checkpoint recovery
 
