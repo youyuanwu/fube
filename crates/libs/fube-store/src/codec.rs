@@ -94,6 +94,16 @@ impl Value {
         }))
     }
 
+    pub fn relocate(&mut self, file: Arc<File>, reference: ValueReference) {
+        if let Self::Checkpoint(old) = self {
+            *self = Self::Checkpoint(Arc::new(CheckpointValue {
+                file,
+                reference,
+                cached: old.cached.clone(),
+            }));
+        }
+    }
+
     pub fn resident(&self) -> Option<&Arc<[u8]>> {
         match self {
             Self::Memory(bytes) => Some(bytes),

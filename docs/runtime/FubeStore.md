@@ -153,7 +153,8 @@ third delta, including empty deltas, triggers synchronous in-memory
 consolidation (`Constants.h:47`, `ConsolidationManager.h:130-169`). Fube
 updates only affected keys in its ordered base map. Before discarding older
 versions it retains the newest version required by each reader, including
-file-backed values. Consolidation does not compact checkpoint files.
+file-backed values. For persisted stores this is also when the
+[file merge policy](#checkpoint-file-compaction) runs.
 Volatile Perform builds the ordered live copy image without the new active
 differential. Complete publishes it. Later writes cannot enter that image.
 
@@ -345,7 +346,8 @@ let value = table.read_value(&7, &Int32Serializer)?;
   in an empty directory creates `current_metadata.sfm` at LSN zero.
 - **Perform** takes the prepared LSN and an immutable, ordered differential,
   including deletions. A nonempty differential produces one new GUID-named
-  pair. The new `temp_metadata.sfm` references both old and new pairs. An
+  pair. The new `temp_metadata.sfm` selects the surviving pairs and any
+  merge output. An
   empty differential still stages metadata. The checkpoint LSN is the greater
   of the current and prepared LSNs. Readers still see the published table.
 - **Complete** runs after durable EndCheckpoint. It validates the staged
@@ -376,8 +378,36 @@ priority queue of file enumerators.
 
 Use an exclusive work directory: after validating all current references,
 Recover trims unreferenced GUID-named `.sfk` and `.sfv` files there. It does
-not scan nested directories or delete arbitrary file names. No automatic
-file compaction is implemented. Volatile providers do not open a metadata table.
+not scan nested directories or delete arbitrary file names. Volatile providers
+do not open a metadata table.
+
+### Checkpoint file compaction
+
+On each consolidation round, the [merge helper](../../crates/libs/fube-store/src/checkpoint/metadata/merge.rs)
+checks the pending table, including the new differential. With at least
+three pairs it applies the SF defaults in order (`MergeHelper.cpp:73-285`,
+`FileCountMergeConfiguration.h`):
+
+1. Merge the first 16 pairs in one size class. Combined key and value file
+   sizes have boundaries at 1 MiB, 16 MiB, 256 MiB and 4 GiB.
+2. Otherwise merge all qualifying pairs if at least three qualify. A pair
+   qualifies when its invalid or deleted percentage, truncated to an integer,
+   exceeds 33%.
+3. Otherwise merge the entire table at 6,000 MiB or more if it has any
+   invalid or deleted entries.
+
+Perform resolves winners across the entire pending table but writes only
+selected winners. It verifies and copies serialized values one at a time
+without calling the application value serializer. A tombstone survives if
+an unselected file has an earlier logical timestamp. A merge with no rows
+produces no pair (`ConsolidationManager.h:850-1028`).
+
+Inputs remain intact until Complete durably publishes the replacement
+metadata. Live file-backed values move to the merged file. Snapshots and
+in-flight reads keep their original file references; both files in a pinned
+pair remain on disk. Complete removes unpinned retired pairs and syncs the
+directory. Later checkpoints revisit deferred pairs. After process exit,
+Recover trims files only after validating the authoritative table.
 
 ## Verification and limits
 

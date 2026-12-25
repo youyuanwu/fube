@@ -29,6 +29,24 @@ impl<K: Ord + 'static> CheckpointFile<K> {
         values: &dyn StateSerializer<V>,
         logical_timestamp: u64,
     ) -> Result<Self> {
+        Self::create_with(
+            base,
+            file_id,
+            rows,
+            keys,
+            |value| values.write(value),
+            logical_timestamp,
+        )
+    }
+
+    pub(super) fn create_with<V>(
+        base: &Path,
+        file_id: u32,
+        rows: &BTreeMap<K, VersionedItem<V>>,
+        keys: &dyn StateSerializer<K>,
+        serialize: impl Fn(&V) -> Result<Vec<u8>>,
+        logical_timestamp: u64,
+    ) -> Result<Self> {
         let (key_path, value_path) = paths(base)?;
         let parent = key_path.parent().ok_or_else(invalid)?;
         let directory = File::open(if parent.as_os_str().is_empty() {
@@ -72,7 +90,7 @@ impl<K: Ord + 'static> CheckpointFile<K> {
                 match &item.record {
                     Record::Deleted => record.extend(logical_timestamp.to_le_bytes()),
                     Record::Inserted(value) | Record::Updated(value) => {
-                        let bytes = values.write(value)?;
+                        let bytes = serialize(value)?;
                         if bytes.len() > MAX_FIELD {
                             return Err(Error::ResourceLimit("TStore checkpoint value size"));
                         }

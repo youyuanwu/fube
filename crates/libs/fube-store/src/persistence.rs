@@ -192,12 +192,19 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
                 Ok(())
             }
             (Action::Complete, false, Stage::Performed) => {
-                disk.manager.complete_checkpoint()?;
-                let mut state = self.state.lock().unwrap();
-                if !state.ready() {
-                    return Err(Error::Closed);
+                let output = disk.manager.publish_checkpoint()?;
+                {
+                    let mut state = self.state.lock().unwrap();
+                    if !state.ready() {
+                        return Err(Error::Closed);
+                    }
+                    let table = disk.manager.current()?;
+                    if let Some(id) = output {
+                        state.versions.relocate(table, id)?;
+                    }
+                    state.checkpoint_lsn = Some(table.checkpoint_lsn());
                 }
-                state.checkpoint_lsn = Some(disk.manager.current()?.checkpoint_lsn());
+                disk.manager.reap_retired()?;
                 disk.stage = Stage::Idle;
                 Ok(())
             }

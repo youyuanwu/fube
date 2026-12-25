@@ -8,6 +8,9 @@ use crate::codec::Item;
 use fube_txn::{EnumerationCompletionResult, Error, IVersionManager, Result};
 use std::{collections::BTreeMap, sync::Arc};
 
+// Constants::DefaultNumberOfDeltasTobeConsolidated.
+pub(crate) const CONSOLIDATION_THRESHOLD: usize = 3;
+
 struct Snapshot<K> {
     rows: BTreeMap<K, Item>,
     released: Option<Arc<dyn EnumerationCompletionResult>>,
@@ -264,6 +267,26 @@ impl<K: Ord + Clone> VersionIndex<K> {
             .consolidate(owner, id, &mut self.snapshots)
     }
 
+    // Only the consolidated winners move. Snapshots and outstanding reads
+    // retain their original immutable file until they release it.
+    pub fn relocate(
+        &mut self,
+        table: &crate::checkpoint::MetadataTable<K>,
+        output: u32,
+    ) -> Result<()> {
+        for (key, version, file, reference) in table.merged_values(output) {
+            let value = self
+                .consolidation
+                .consolidated
+                .get_mut(key)
+                .filter(|item| item.version == version)
+                .and_then(|item| item.value.as_mut())
+                .ok_or(Error::InvalidInput("merged TStore version mismatch"))?;
+            value.relocate(file, reference);
+        }
+        Ok(())
+    }
+
     /// Ordered volatile copy or Rebuild image; exclude post-Prepare Apply.
     pub fn checkpoint_image(&self) -> Arc<[Item]> {
         let manager = &self.consolidation;
@@ -296,8 +319,6 @@ impl<K: Ord + Clone> ConsolidationManager<K> {
         id: i64,
         snapshots: &mut SnapshotContainer<K>,
     ) -> Result<()> {
-        // Constants::DefaultNumberOfDeltasTobeConsolidated.
-        const THRESHOLD: usize = 3;
         let frozen = self
             .frozen
             .as_ref()
@@ -305,7 +326,7 @@ impl<K: Ord + Clone> ConsolidationManager<K> {
         for (key, old) in &frozen.previous {
             snapshots.preserve(owner, id, key, old, frozen.current[key].version)?;
         }
-        let merge = self.deltas.len() + 1 >= THRESHOLD;
+        let merge = self.deltas.len() + 1 >= CONSOLIDATION_THRESHOLD;
         if merge {
             for (index, delta) in self.deltas.iter().chain([&frozen.current]).enumerate() {
                 for (key, next) in delta {

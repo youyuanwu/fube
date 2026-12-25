@@ -612,6 +612,91 @@ async fn lazy_restart_reads_only_requested_values() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn merge_relocates_lazy_winners_but_retires_both_files_only_after_snapshot_release() {
+    async fn checkpoint(store: &Map, lsn: i64) {
+        store.prepare_checkpoint(lsn).unwrap();
+        store
+            .perform_checkpoint(Cancellation::default())
+            .await
+            .unwrap();
+        store
+            .complete_checkpoint(Cancellation::default())
+            .await
+            .unwrap();
+    }
+
+    let f = Fixture::primary(Uuid::new_v4()).await;
+    let owner = Owner::new(&f);
+    let store = owner.open(&f).await;
+    store
+        .recover_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    owner.replay(&store, 1, 7, Some(70)).await.unwrap();
+    owner.replay(&store, 1, 8, Some(80)).await.unwrap();
+    checkpoint(&store, 2).await;
+    store.close(Cancellation::default()).await.unwrap();
+    let original = fs::read_dir(&owner.directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|ext| ext == "sfk" || ext == "sfv")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(original.len(), 2);
+
+    let store = owner.open(&f).await;
+    store
+        .recover_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    store
+        .change_role(ReplicaRole::Primary, Cancellation::default())
+        .await
+        .unwrap();
+    let snapshot = owner.create_transaction().unwrap();
+    let view = store.create_or_find_transaction(snapshot.clone()).unwrap();
+    view.set_read_isolation_level(ReadIsolationLevel::Snapshot);
+    let visibility = snapshot.get_visibility_sequence_number().await.unwrap();
+    let base = visibility.max(2);
+    for step in 1..=3 {
+        let lsn = base + 2 * step;
+        owner
+            .replay(&store, lsn, 7, Some(70 + step as u8))
+            .await
+            .unwrap();
+        let reads = f.buffers.0.load(Ordering::Relaxed);
+        checkpoint(&store, lsn + 1).await;
+        assert_eq!(f.buffers.0.load(Ordering::Relaxed), reads);
+    }
+    // Two published pairs plus the pinned original; the other inputs are gone.
+    assert_eq!(fs::read_dir(&owner.directory).unwrap().count(), 7);
+    assert!(original.iter().all(|path| path.exists()));
+    assert_eq!(
+        view.conditional_get(&7, None, Cancellation::default())
+            .await
+            .unwrap(),
+        Some((1, vec![70]))
+    );
+    snapshot.dispose().unwrap();
+    checkpoint(&store, base + 8).await;
+    assert!(original.iter().all(|path| !path.exists()));
+    assert_eq!(fs::read_dir(&owner.directory).unwrap().count(), 5);
+
+    let tx = owner.create_transaction().unwrap();
+    let view = store.create_or_find_transaction(tx.clone()).unwrap();
+    assert_eq!(
+        view.conditional_get(&8, None, Cancellation::default())
+            .await
+            .unwrap(),
+        Some((1, vec![80]))
+    );
+    tx.dispose().unwrap();
+    store.close(Cancellation::default()).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn double_prepare_retries_only_the_frozen_delta_and_restarts_at_its_horizon() {
     let f = Fixture::primary(Uuid::new_v4()).await;
     let owner = Owner::new(&f);
