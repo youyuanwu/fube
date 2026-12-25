@@ -9,9 +9,10 @@ use super::{
 };
 use std::{io, os::fd::AsRawFd};
 
-const DEFAULT_STREAM: Uuid = Uuid::from_u128(0xb81bf9ba_cda3_45ae_adbb_09cac3b11c01);
+pub(super) const DEFAULT_STREAM: Uuid = Uuid::from_u128(0xb81bf9ba_cda3_45ae_adbb_09cac3b11c01);
 const LOGICAL_STREAM: Uuid = Uuid::from_u128(0x99847eb8_b2ca_47c5_8919_62d16f3694a8);
-const VERIFICATION_SIGNATURE: u64 = 0xabbadaba;
+pub(super) const VERIFICATION_SIGNATURE: u64 = 0xabbadaba;
+pub(super) const VERIFICATION_SIZE: usize = 24;
 
 /// Read-only RVD recovery result. Neither position is a logical flush marker.
 #[derive(Debug)]
@@ -69,7 +70,7 @@ impl RvdContainer {
         }))
     }
 
-    fn ring_size(&self) -> u64 {
+    pub(super) fn ring_size(&self) -> u64 {
         self.master.file_size - 2 * BLOCK as u64
     }
 
@@ -208,7 +209,8 @@ impl RvdContainer {
                     "unknown KTL record verifier",
                 ));
             }
-            verification = if user.len() >= 24 && user[..8] == VERIFICATION_SIGNATURE.to_le_bytes()
+            verification = if user.len() >= VERIFICATION_SIZE
+                && user[..8] == VERIFICATION_SIGNATURE.to_le_bytes()
             {
                 Verification::Expected(u64::from_le_bytes(user[8..16].try_into().unwrap()))
             } else {

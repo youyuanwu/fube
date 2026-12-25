@@ -1,0 +1,448 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+//! Serialized RVD writes (KtlLog.AsyncCreateLogStream.cpp and
+//! KtlLogStream.AsyncWriteStream.cpp). No reclamation or existing-file mutation.
+
+use super::{
+    crc64,
+    directory::{checkpoint_size, CHECKPOINT_TYPE, INVALID_ID},
+    record::HEADER,
+    recovery::{DEFAULT_STREAM, VERIFICATION_SIGNATURE, VERIFICATION_SIZE},
+    stream::{ASN_SIZE, LSN_SIZE, PREFIX},
+    ErrorKind, FileExt, Geometry, Path, Result, RvdContainer, Uuid, BLOCK, CHECKPOINT_STREAM_ID,
+    VERSION,
+};
+use std::{collections::BTreeMap, io, ops::Bound};
+
+const RESERVED: usize = HEADER + PREFIX + VERIFICATION_SIZE;
+const NULL: u64 = u64::MAX;
+
+#[derive(Clone, Copy)]
+struct Location {
+    lsn: u64,
+    header: u32,
+    io: u32,
+}
+
+impl Location {
+    fn end(self) -> u64 {
+        self.lsn + u64::from(self.header) + u64::from(self.io)
+    }
+}
+
+struct Stream {
+    id: Uuid,
+    asns: BTreeMap<u64, (u64, Location)>,
+    records: Vec<Location>,
+    checkpoint: Option<u64>,
+}
+
+struct Frame<'a> {
+    location: Location,
+    header: Vec<u8>,
+    io: &'a [u8],
+}
+
+/// A single mutable owner for a newly created physical container.
+/// Each successful operation has completed `sync_all`. A write or sync
+/// failure has an uncertain outcome and permanently fences this writer.
+pub struct RvdWriter {
+    log: RvdContainer,
+    streams: Vec<Stream>,
+    physical: Option<Location>,
+    last: Option<Location>,
+    faulted: bool,
+}
+
+impl RvdWriter {
+    /// Create a sparse file without replacing or resuming an existing container.
+    pub fn create_sparse(
+        path: &Path,
+        id: Uuid,
+        log_type: &str,
+        size: u64,
+        geometry: Geometry,
+    ) -> Result<Self> {
+        if checkpoint_size(geometry.max_streams).next_multiple_of(BLOCK as u64)
+            > u64::from(geometry.max_record_size / 4)
+        {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "RVD stream table exceeds metadata quota",
+            ));
+        }
+        Ok(Self {
+            log: RvdContainer::create_sparse(path, id, log_type, size, geometry)?,
+            streams: Vec::new(),
+            physical: None,
+            last: None,
+            faulted: false,
+        })
+    }
+
+    /// Create a KTL default-type stream, forcing a physical directory checkpoint.
+    pub fn create_stream(&mut self, id: Uuid) -> Result<()> {
+        self.check_writer()?;
+        if id.is_nil() || id == INVALID_ID || id == CHECKPOINT_STREAM_ID {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "reserved RVD stream ID",
+            ));
+        }
+        if self.streams.iter().any(|stream| stream.id == id) {
+            return Err(ErrorKind::AlreadyExists.into());
+        }
+        if self.streams.len() + 1 >= self.log.master.geometry.max_streams as usize {
+            return Err(io::Error::new(
+                ErrorKind::StorageFull,
+                "no free RVD stream slots",
+            ));
+        }
+        let checkpoint = self.physical_checkpoint(id, None)?;
+        let location = checkpoint.location;
+        self.persist(vec![checkpoint])?;
+        self.physical = Some(location);
+        self.streams.push(Stream {
+            id,
+            asns: BTreeMap::new(),
+            records: Vec::new(),
+            checkpoint: None,
+        });
+        Ok(())
+    }
+
+    /// Append a user record and return its physical byte LSN. Supply only
+    /// application metadata and a whole number of 4 KiB I/O blocks. An existing
+    /// ASN can be replaced only by a strictly higher version.
+    pub fn append(
+        &mut self,
+        id: Uuid,
+        asn: u64,
+        version: u64,
+        metadata: &[u8],
+        io: &[u8],
+    ) -> Result<u64> {
+        self.check_writer()?;
+        let slot = self
+            .streams
+            .iter()
+            .position(|s| s.id == id)
+            .ok_or(ErrorKind::NotFound)?;
+        let stream = &self.streams[slot];
+        if matches!(asn, 0 | NULL) || !io.len().is_multiple_of(BLOCK) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "reserved ASN or unaligned RVD I/O",
+            ));
+        }
+        if stream
+            .asns
+            .get(&asn)
+            .is_some_and(|&(current, _)| version <= current)
+        {
+            return Err(io::Error::new(
+                ErrorKind::AlreadyExists,
+                "RVD ASN version is not newer",
+            ));
+        }
+        let geometry = self.log.master.geometry;
+        let max = u64::from(geometry.max_record_size);
+        let actual = RESERVED + metadata.len();
+        let padded = actual.next_multiple_of(BLOCK);
+        let worst = padded as u64
+            + io.len() as u64
+            + max / 4
+            + checkpoint_size(geometry.max_streams).next_multiple_of(BLOCK as u64);
+        if padded as u64 > max / 4 || worst > max {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "RVD record exceeds write quota",
+            ));
+        }
+        let last_cp = self.physical.expect("stream creation forced a checkpoint");
+        let mut user = self.frame(
+            self.last.unwrap().end(),
+            (id, DEFAULT_STREAM),
+            Some(last_cp.lsn),
+            stream.records.last().map(|r| r.lsn),
+            padded - HEADER,
+            io,
+        )?;
+        let data = &mut user.header[HEADER..];
+        data[16..24].copy_from_slice(&NULL.to_le_bytes());
+        data[24..32].copy_from_slice(&asn.to_le_bytes());
+        data[32..40].copy_from_slice(&version.to_le_bytes());
+        data[40..48].copy_from_slice(&VERIFICATION_SIGNATURE.to_le_bytes());
+        data[48..56].copy_from_slice(&crc64(0, io).to_le_bytes());
+        data[56..60].copy_from_slice(&(actual as u32).to_le_bytes());
+        user.header[RESERVED..actual].copy_from_slice(metadata);
+
+        // The physical checkpoint sees the new user record, but not the
+        // stream checkpoint that may follow it in the same write.
+        let location = user.location;
+        let mut frames = vec![user];
+        let mut physical = last_cp;
+        if location.end() - last_cp.end() >= 4 * max {
+            let checkpoint = self.physical_checkpoint(id, Some(location))?;
+            physical = checkpoint.location;
+            frames.push(checkpoint);
+        }
+        let checkpoint = if stream
+            .checkpoint
+            .is_none_or(|lsn| location.lsn - lsn >= 8 * max)
+        {
+            self.stream_checkpoint(stream, asn, version, physical.lsn, &mut frames)?;
+            Some(frames.last().unwrap().location)
+        } else {
+            None
+        };
+        self.persist(frames)?;
+        self.physical = Some(physical);
+        let stream = &mut self.streams[slot];
+        stream.asns.insert(asn, (version, location));
+        stream.records.push(location);
+        if let Some(last_segment) = checkpoint {
+            stream.checkpoint = Some(last_segment.lsn);
+            stream.records.push(last_segment);
+        }
+        Ok(location.lsn)
+    }
+
+    fn check_writer(&self) -> Result<()> {
+        if self.faulted {
+            return Err(io::Error::new(
+                ErrorKind::BrokenPipe,
+                "RVD writer faulted; inspect the file offline",
+            ));
+        }
+        Ok(())
+    }
+
+    fn frame<'a>(
+        &self,
+        lsn: u64,
+        stream: (Uuid, Uuid),
+        checkpoint: Option<u64>,
+        previous: Option<u64>,
+        metadata: usize,
+        io: &'a [u8],
+    ) -> Result<Frame<'a>> {
+        let size = (HEADER + metadata).next_multiple_of(BLOCK);
+        let location = Location {
+            lsn,
+            header: size as u32,
+            io: io.len() as u32,
+        };
+        let reserve = 2 * u64::from(self.log.master.geometry.max_record_size);
+        if location.end() + reserve > self.log.ring_size() {
+            return Err(io::Error::new(ErrorKind::StorageFull, "RVD log full"));
+        }
+        let mut header = Vec::new();
+        header
+            .try_reserve_exact(size)
+            .map_err(|_| ErrorKind::OutOfMemory)?;
+        header.resize(size, 0);
+        header[..8].copy_from_slice(&lsn.to_le_bytes());
+        header[8..16].copy_from_slice(&self.last.map_or(NULL, |r| r.lsn).to_le_bytes());
+        header[16..24].copy_from_slice(&checkpoint.unwrap_or(NULL).to_le_bytes());
+        header[24..32].copy_from_slice(&previous.unwrap_or(NULL).to_le_bytes());
+        header[32..48].copy_from_slice(&self.log.master.id.to_bytes_le());
+        header[48..52].copy_from_slice(&VERSION);
+        header[56..72].copy_from_slice(&self.log.master.signature);
+        header[72..88].copy_from_slice(&stream.0.to_bytes_le());
+        header[88..104].copy_from_slice(&stream.1.to_bytes_le());
+        header[104..108].copy_from_slice(&location.header.to_le_bytes());
+        header[108..112].copy_from_slice(&location.io.to_le_bytes());
+        header[112..116].copy_from_slice(&(metadata as u32).to_le_bytes());
+        Ok(Frame {
+            location,
+            header,
+            io,
+        })
+    }
+
+    fn persist(&mut self, frames: Vec<Frame<'_>>) -> Result<()> {
+        self.faulted = true;
+        let last = frames.last().unwrap().location;
+        for mut frame in frames {
+            let bytes = &mut frame.header;
+            let checked = HEADER + u32::from_le_bytes(bytes[112..116].try_into().unwrap()) as usize;
+            let checksum = crc64(crc64(0, &bytes[32..checked]), &bytes[..32]);
+            bytes[120..128].copy_from_slice(&checksum.to_le_bytes());
+            let offset = BLOCK as u64 + frame.location.lsn;
+            self.log.file.write_all_at(bytes, offset)?;
+            self.log
+                .file
+                .write_all_at(frame.io, offset + bytes.len() as u64)?;
+        }
+        self.log.file.sync_all()?;
+        self.last = Some(last);
+        self.faulted = false;
+        Ok(())
+    }
+
+    fn physical_checkpoint(&self, id: Uuid, pending: Option<Location>) -> Result<Frame<'static>> {
+        let count = self.streams.len() + 1 + usize::from(pending.is_none());
+        let lsn = pending.or(self.last).map_or(0, Location::end);
+        let previous = self.physical.map(|r| r.lsn);
+        let mut frame = self.frame(
+            lsn,
+            (CHECKPOINT_STREAM_ID, CHECKPOINT_TYPE),
+            previous,
+            previous,
+            checkpoint_size(count as u32) as usize - HEADER,
+            &[],
+        )?;
+        frame.header[HEADER..HEADER + 4].copy_from_slice(&(count as u32).to_le_bytes());
+        let mut slots = frame.header[HEADER + 8..]
+            .as_chunks_mut::<56>()
+            .0
+            .iter_mut();
+        let mut row = |id: Uuid, kind: Uuid, low: Option<u64>, last: Option<Location>| {
+            let slot = slots.next().unwrap();
+            slot[..16].copy_from_slice(&id.to_bytes_le());
+            slot[16..32].copy_from_slice(&kind.to_bytes_le());
+            slot[32..40].copy_from_slice(&low.unwrap_or(NULL).to_le_bytes());
+            slot[40..48].copy_from_slice(&last.map_or(NULL, |r| r.lsn).to_le_bytes());
+            slot[48..56].copy_from_slice(&last.map_or(NULL, Location::end).to_le_bytes());
+        };
+        row(
+            CHECKPOINT_STREAM_ID,
+            CHECKPOINT_TYPE,
+            previous.map(|_| 0),
+            self.physical,
+        );
+        for stream in &self.streams {
+            let update = pending.filter(|_| stream.id == id);
+            let first = stream.records.first().copied().or(update);
+            let last = update.or_else(|| stream.records.last().copied());
+            row(stream.id, DEFAULT_STREAM, first.map(|r| r.lsn), last);
+        }
+        if pending.is_none() {
+            row(id, DEFAULT_STREAM, None, None);
+        }
+        Ok(frame)
+    }
+
+    fn stream_checkpoint(
+        &self,
+        stream: &Stream,
+        asn: u64,
+        version: u64,
+        physical: u64,
+        frames: &mut Vec<Frame<'_>>,
+    ) -> Result<()> {
+        let user = frames[0].location;
+        let mut asns = stream
+            .asns
+            .range(..asn)
+            .map(|(&key, &item)| (key, item))
+            .chain(std::iter::once((asn, (version, user))))
+            .chain(
+                stream
+                    .asns
+                    .range((Bound::Excluded(asn), Bound::Unbounded))
+                    .map(|(&key, &item)| (key, item)),
+            );
+        let mut records = stream.records.iter().copied().chain(std::iter::once(user));
+        let mut remaining_asns = stream.asns.len() + usize::from(!stream.asns.contains_key(&asn));
+        let mut remaining_lsns = stream.records.len() + 1;
+        let max = self.log.master.geometry.max_record_size as usize / 4;
+        let prefix = HEADER + PREFIX;
+        let multipart = (prefix + remaining_asns * ASN_SIZE + remaining_lsns * LSN_SIZE)
+            .next_multiple_of(BLOCK)
+            > max;
+        let limit = if multipart { max / 2 } else { max };
+        if multipart && !limit.is_multiple_of(BLOCK) {
+            return Err(io::Error::new(
+                ErrorKind::Unsupported,
+                "unaligned RVD checkpoint geometry",
+            ));
+        }
+
+        let start = frames.len();
+        let mut previous = user.lsn;
+        while remaining_asns + remaining_lsns != 0 {
+            let a = remaining_asns.min((limit - prefix) / ASN_SIZE);
+            let b = if a == remaining_asns {
+                remaining_lsns.min((limit - prefix - a * ASN_SIZE) / LSN_SIZE)
+            } else {
+                0
+            };
+            let mut segment = self.frame(
+                frames.last().unwrap().location.end(),
+                (stream.id, DEFAULT_STREAM),
+                Some(physical),
+                Some(previous),
+                PREFIX + a * ASN_SIZE + b * LSN_SIZE,
+                &[],
+            )?;
+            let data = &mut segment.header[HEADER..];
+            data[0] = 1;
+            data[16..24].copy_from_slice(&NULL.to_le_bytes());
+            data[28..32].copy_from_slice(&((frames.len() - start) as u32).to_le_bytes());
+            data[32..36].copy_from_slice(&(a as u32).to_le_bytes());
+            data[36..40].copy_from_slice(&(b as u32).to_le_bytes());
+            let (mappings, locations) = data[PREFIX..].split_at_mut(a * ASN_SIZE);
+            for (row, (key, (version, loc))) in mappings
+                .as_chunks_mut::<ASN_SIZE>()
+                .0
+                .iter_mut()
+                .zip(&mut asns)
+            {
+                row[..8].copy_from_slice(&key.to_le_bytes());
+                row[8..16].copy_from_slice(&version.to_le_bytes());
+                row[16..24].copy_from_slice(&loc.lsn.to_le_bytes());
+                row[24..28].copy_from_slice(&(loc.header + loc.io).to_le_bytes());
+            }
+            for (row, loc) in locations
+                .as_chunks_mut::<LSN_SIZE>()
+                .0
+                .iter_mut()
+                .zip(records.by_ref().take(b))
+            {
+                row[..8].copy_from_slice(&loc.lsn.to_le_bytes());
+                row[8..12].copy_from_slice(&loc.header.to_le_bytes());
+                row[12..16].copy_from_slice(&loc.io.to_le_bytes());
+            }
+            remaining_asns -= a;
+            remaining_lsns -= b;
+            previous = segment.location.lsn;
+            frames.push(segment);
+        }
+        let total = (frames.len() - start) as u32;
+        for segment in &mut frames[start..] {
+            segment.header[HEADER + 24..HEADER + 28].copy_from_slice(&total.to_le_bytes());
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn io_error_fences_the_writer_without_publishing_a_failed_operation() {
+    let path = crate::tests::TempFile::new();
+    let id = Uuid::new_v4();
+    let stream = Uuid::new_v4();
+    let mut writer =
+        RvdWriter::create_sparse(&path.0, id, "", 256 << 20, Geometry::default()).unwrap();
+    writer.create_stream(stream).unwrap();
+    writer.log.file = std::fs::File::open(&path.0).unwrap();
+    assert_eq!(
+        writer
+            .append(stream, 1, 1, &[], &[])
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::EBADF)
+    );
+    assert_eq!(
+        writer.append(stream, 1, 2, &[], &[]).unwrap_err().kind(),
+        ErrorKind::BrokenPipe
+    );
+    assert_eq!(
+        writer.create_stream(Uuid::new_v4()).unwrap_err().kind(),
+        ErrorKind::BrokenPipe
+    );
+    let recovered = writer.log.recover_physical_log().unwrap().unwrap();
+    assert_eq!(recovered.directory.streams[&stream].highest_lsn, None);
+}

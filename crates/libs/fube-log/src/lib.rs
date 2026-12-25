@@ -3,20 +3,23 @@
 
 //! Native KTL RVD 1.1 physical log containers on Linux.
 //!
-//! This is blocking, low-level file I/O. Opening a container validates its master
-//! blocks, not stream recovery or the durable logical tail. No existing file is modified.
+//! This is blocking, low-level file I/O. [`RvdWriter`] only creates new files.
+//! Opening an existing container is read-only and validates its master blocks,
+//! not stream recovery or the durable logical tail.
 
 mod directory;
 mod master;
 mod record;
 mod recovery;
 mod stream;
+mod writer;
 
 pub use directory::{StreamDirectory, StreamInformation, CHECKPOINT_STREAM_ID};
 pub use master::{Geometry, MasterBlock, MasterBlocks};
 pub use record::RecordHeader;
 pub use recovery::RecoveredLog;
 pub use stream::{AsnEntry, LsnEntry, StreamIndex};
+pub use writer::RvdWriter;
 
 use std::{
     fs::{self, File, OpenOptions},

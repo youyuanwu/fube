@@ -28,6 +28,45 @@ is repaired. File read errors propagate rather than being treated as invalid
 checksums. The creation path and type are native UTF-16 units, not instructions
 to open or remove anything. The type field holds 16 units including its NUL.
 
+## New-file physical writer
+
+`RvdWriter::create_sparse` accepts the same arguments as container creation.
+It **only creates new files**. There is no conversion from an opened container
+to a writer. Use one mutable writer per file, drop it, then reopen read-only
+with `RvdContainer::open` for recovery. The API is synchronous and should
+run off the service reactor.
+
+- `create_stream(id)` creates a KTL default-type stream and forces a physical
+  directory checkpoint. The internal checkpoint stream consumes one slot.
+- `append(id, asn, version, metadata, io)` returns the user record's starting
+  byte LSN. ASNs exclude zero and `u64::MAX`. An overwrite requires a strictly
+  higher version. Metadata is the application portion only; the writer adds
+  the 168-byte RVD header and 24-byte KTL verification header, records the
+  actual length including both, and zero-pads the buffer to a block boundary.
+  The separate I/O buffer must be empty or a whole number of 4 KiB blocks.
+- The first user write and subsequent writes at least eight maximum-record
+  sizes from the previous stream checkpoint generate stream checkpoints.
+  A physical checkpoint is due four maximum-record sizes beyond the prior
+  physical checkpoint's end. If both are due, the user record comes first,
+  then the directory snapshot including it, then the stream index. Each
+  record in the batch names the last completed record **before** that batch.
+- Admission checks the native worst-case write quota and reserves two maximum
+  records of free space. It checks that the entire actual batch fits before
+  writing anything. The maximum directory must fit the metadata quota;
+  multipart stream checkpoints require a block-aligned segment stride.
+
+Validation, version conflicts and `StorageFull` leave the writer usable.
+Each accepted batch is written at explicit file offsets and synced with
+`sync_all` before publishing the new positions and versions to the writer.
+An I/O or sync failure has an **unknown outcome**, not an automatic rollback:
+the first error propagates and subsequent operations return `BrokenPipe`.
+Inspect the file offline rather than retrying the write. A batch is not an
+atomic transaction; interruption can leave a recoverable prefix. Without
+truncation the writer does not wrap or overwrite retained physical records.
+The in-memory location and version indexes grow with the retained records.
+
+## Offline record reads
+
 `read_record_header` takes an exact, block-aligned **physical byte LSN**.
 It maps through the ring, checks the full LSN to reject an older turn of the
 ring, and verifies the log identity, backlinks, lengths and two-part checksum.
@@ -132,7 +171,7 @@ under `src/prod/ktl/src/`:
 | `logger/src/KtlLogRecovery.cpp`, `logger/src/InternalKtlLogger.cpp` | Completed-prefix stream limits and inclusive truncation positions |
 | `logger/src/KtlLogRecovery.cpp`, `logger/src/KtlLog.AsyncMountLog.cpp` | Write-depth window, completed-record anchor and user verification |
 | `logger/src/KtlLogStreamRecovery.cpp`, `logger/src/InternalKtlLogger.cpp` | Backward stream scan, version selection, index truncation and cross-checks |
-| `logger/src/KtlLogStream.AsyncWriteStream.cpp` | Multipart checkpoint spacing and final-segment LSN tracking |
+| `logger/src/KtlLog.AsyncCreateLogStream.cpp`, `logger/src/KtlLogStream.AsyncWriteStream.cpp` | Forced directory snapshots, write quota, checkpoint intervals, multipart spacing and final-segment tracking |
 | `src/kchecksum.cpp` | Incremental `KChecksum::Crc64`, not CRC32 or CRC64-ECMA |
 
 Run `cargo test --locked -p fube-log`. The checksum vectors in the tests
@@ -153,8 +192,14 @@ next header and only half its payload, then exits without running destructors.
 Reopening recovers the prefix, indexes the prior version of the overwritten
 ASN and leaves the torn record untouched. This
 tests process interruption, not device power loss or an application restart.
+The writer subprocess separately exits after successfully syncing writes to
+two streams. A local Clang probe with ABI and I/O buffer adapters ran the native
+`IsBasicallyValid` and `ChecksumIsValid` methods over all seven resulting
+records and `KtlLogVerify::VerifyRecordCallback` over all three user records.
+It also checked the metadata, ASN versions and both types of checkpoint.
 The ordinary tests require neither Clang nor an SF checkout.
 
-This checks the file format, not a mount by a running KTL logger. Application-defined verification callbacks,
-record writes, shared/dedicated overlay metadata, logical flush markers and
+This checks the file format, not a mount by a running KTL logger. Existing-file
+write resumption, logical stream writes, application-defined verification
+callbacks, shared/dedicated overlay metadata, logical flush markers and
 truncation are not implemented.

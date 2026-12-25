@@ -1,10 +1,10 @@
 use super::*;
 use std::path::PathBuf;
 
-struct TempFile(PathBuf);
+pub(super) struct TempFile(pub(super) PathBuf);
 
 impl TempFile {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self(std::env::temp_dir().join(format!("fube-log-{}.log", Uuid::new_v4())))
     }
 }
@@ -204,6 +204,7 @@ fn validates_native_two_pass_record_crc_across_ring_wrap() {
 
 mod recovery;
 mod stream;
+mod writer;
 
 const CP: (Uuid, Uuid) = (
     Uuid::from_u128(0xc9dc46e5_b669_4a25_a9e2_0dff3d95c163),

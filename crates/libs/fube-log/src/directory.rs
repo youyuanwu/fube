@@ -10,8 +10,8 @@ use super::{
 use std::collections::BTreeMap;
 
 pub const CHECKPOINT_STREAM_ID: Uuid = Uuid::from_u128(0xc9dc46e5_b669_4a25_a9e2_0dff3d95c163);
-const CHECKPOINT_TYPE: Uuid = Uuid::from_u128(0x4d92bfd4_169d_4cd7_8229_9e9ba0108d67);
-const INVALID_ID: Uuid = Uuid::from_u128(1);
+pub(super) const CHECKPOINT_TYPE: Uuid = Uuid::from_u128(0x4d92bfd4_169d_4cd7_8229_9e9ba0108d67);
+pub(super) const INVALID_ID: Uuid = Uuid::from_u128(1);
 const DELETING_TYPE: Uuid = Uuid::from_u128(2);
 const ENTRY: usize = 56;
 

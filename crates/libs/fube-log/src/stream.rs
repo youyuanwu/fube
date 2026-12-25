@@ -9,9 +9,9 @@ use super::{
 };
 use std::collections::{btree_map::Entry, BTreeMap};
 
-const PREFIX: usize = 40;
-const ASN_SIZE: usize = 32;
-const LSN_SIZE: usize = 16;
+pub(super) const PREFIX: usize = 40;
+pub(super) const ASN_SIZE: usize = 32;
+pub(super) const LSN_SIZE: usize = 16;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct AsnEntry {
