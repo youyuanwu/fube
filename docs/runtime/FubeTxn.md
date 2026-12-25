@@ -1,8 +1,9 @@
 # Fube Txn: Service Fabric V2 transactional replicator
 
 `fube-txn` ports Service Fabric's ordinary transaction, logging and state
-provider algorithms to Rust. It runs **volatile stateful replicas** and
-[local KTL primaries](#local-ktl-primary) on the [classic V1 replicator](FubeData.md).
+provider algorithms to Rust. It runs **volatile stateful replicas**,
+[KTL primaries](#local-ktl-primary) and [fresh KTL secondaries](#durable-secondary-build)
+on the [classic V1 replicator](FubeData.md).
 The service supplies providers;
 V2 supplies the transaction decision, ordered replay and checkpoint protocol.
 The [deployed workload](#onebox-workload) runs three Rust replicas under
@@ -292,16 +293,15 @@ failure leaves the logical head unchanged. Reclaiming physical history
 requires successful TruncateHead flush, stability covering that record and
 release of all earlier readers.
 
-Volatile V2 opts into copy through the latest assigned LSN. V1 separately
-supports persisted [copy context](FubeData.md#copy-horizon-and-build-completion),
-but KTL-backed V2 still rejects Build and secondary roles until durable
-copy installation and log reconciliation are available. One `CopyStream`
+Volatile V2 opts into copy through the latest assigned LSN. KTL-backed V2
+uses V1's committed horizon and persisted [copy context](FubeData.md#copy-horizon-and-build-completion).
+One `CopyStream`
 negotiates the target context on the first GetNext. Under the checkpoint
 consistency lock, the log manager selects and pins a [log range](../../crates/libs/fube-txn/src/kernel/log_manager/log_records.rs).
 The stream releases the lock before capturing provider streams. A pending
 read retains the cursor even if its observer is dropped. EOS, failure or
 final disposal releases the range. The secondary drains copy before live replication.
-With null context, [Full copy](../../crates/libs/fube-txn/src/kernel/copy_codec.rs)
+[Full copy](../../crates/libs/fube-txn/src/kernel/copy_codec.rs)
 has three stages:
 
 1. **State (3):** send registry metadata before active provider streams.
@@ -467,13 +467,26 @@ the checkpoint before closing. The tests also advance the retained head
 beyond a 6 MiB ring, reopen, replay and continue writing. Durable
 deleted-provider cleanup remains disabled.
 
-### Durable Full-copy source
+### Durable secondary Build
+
+A persisted service can open a new idle secondary with `RuntimeStorage::Ktl(OpenMode::New)`.
+The primary uses ordinary V1 Build. The target drains copy before replication
+and keeps application access fenced until the ActiveSecondary transition
+waits for copy and provider role callbacks. Each live ACK waits for the
+corresponding KTL flush, not for Apply. The secondary uses marked byte
+positions for log pressure and waits only for stable checkpoint work.
 
 The KTL source reports the marked progress vector, logical head epoch and
 LSN, and flushed tail. It requires a real target context; only volatile
 copy synthesizes an empty target. The [copy stream](../../crates/libs/fube-txn/src/kernel/copy_stream.rs)
 uses the shared progress-vector comparison. Equal histories need no copy.
-Durable Partial and false-progress modes are rejected, not converted to Full.
+For a fresh target (initial progress vector and tail LSN 1), ordinary
+Partial copy pins the retained head through the selected marked end and
+sends only log records. This includes epoch changes at the starting LSN.
+If the source has truncated the required history, comparison selects Full.
+Reopened secondary histories, primary demotion to secondary and false-progress
+undo are unsupported. Unsupported Partial or false-progress decisions are
+not converted to Full.
 
 For Full copy, the source pins the last completed checkpoint's replay
 position and captures the marked byte end under the log lock. A transaction
@@ -528,8 +541,8 @@ The previous log stays on disk until another replacement or Role None.
 
 Controlled tests cover nonzero starts, an epoch change, a spanning commit
 and restart. Process-exit tests cover the first index, staged End, both
-alias moves and registry publication. This does not enable hosted persisted
-secondary roles, Build, Partial copy or false-progress undo.
+alias moves and registry publication. The [public TStore tests](FubeStore.md#verification-and-limits)
+exercise both Build modes and live replication through the in-process RAP host.
 
 ### Local KTL primary
 
@@ -605,10 +618,10 @@ use the in-process RAP host and real V1 primary to verify registry writes
 across restarts, interrupted publication, inherited abort and retry after
 failed provider recovery. Controlled kernel tests also continue a pending
 chain on a secondary. The [TStore process-exit test](FubeStore.md#verification-and-limits)
-uses public construction, standby reopen and RAP promotion. Persisted secondary
-roles and Build are rejected rather than using volatile copy. TStore implements
-[persisted checkpoint transfer](FubeStore.md#persisted-checkpoint-transfer);
-end-to-end persisted multi-replica rejoin remains unsupported.
+uses public construction, standby reopen and RAP promotion. A fresh secondary
+can recover as a standby after either log-only copy or [persisted checkpoint
+transfer](FubeStore.md#persisted-checkpoint-transfer), then promote with a
+new epoch. This is not a live primary swap.
 
 ### Persisted Role None and interrupted removal
 
@@ -820,7 +833,7 @@ atomic and redo-only execution, managed formats, backup/restore, public
 transaction and state-manager change handlers, and Reliable Collections.
 [Dictionary notifications](FubeStore.md#dictionary-change-notifications) are
 provider callbacks, not replicator change handlers. Persisted failover still
-requires crash-safe copy publication and progress-vector reconciliation.
+requires reconciliation of existing and potentially divergent histories.
 
 ## Verification
 

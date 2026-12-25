@@ -101,7 +101,7 @@ pub enum RuntimeStorage {
     /// Default: 8 MiB. Logical and physical records share it; there are no
     /// protected End, Barrier, epoch or maintenance pools.
     Memory(usize),
-    /// Dedicated KTL log for a local primary. `New` creates a fresh replica;
+    /// Dedicated KTL log. `New` creates a fresh primary or idle secondary;
     /// `Existing` requires intact state and never falls back to creation.
     /// For persisted services pass the mode supplied to the replica's Open.
     Ktl(OpenMode),
@@ -145,8 +145,8 @@ impl Default for TransactionalReplicatorSettings {
 ///
 /// [`crate::ITransactionalReplicator`] exposes ordinary transactions and primary
 /// Add/GetOrAdd/Get/Remove/enumeration using the supplied provider factory. The
-/// factory constructs providers during registration, KTL recovery or volatile
-/// Full Build. No test-only provider or Host is needed
+/// factory constructs providers during registration, KTL recovery or replica
+/// Build. No test-only provider or Host is needed
 /// by an SDK consumer. Provider payload/rollback semantics remain its obligation.
 ///
 /// Direct synchronous second/later `Transaction::add_operation` requires the
@@ -156,7 +156,8 @@ impl Default for TransactionalReplicatorSettings {
 /// internally. Observer Drop is not rollback; explicit transaction Dispose
 /// releases native retained registry locks, including after read-only commit.
 ///
-/// Persisted secondary roles and Build, cold Drop without a live replica,
+/// Persisted Build supports fresh idle secondaries through Full or ordinary
+/// Partial copy. Rejoining existing secondary histories, persisted failover,
 /// atomic/redo-only execution, managed/false-progress formats, restore,
 /// backup and change-handler products are explicitly unsupported.
 /// This is source-derived offline integration, not executed native-binary,

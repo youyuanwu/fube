@@ -739,12 +739,13 @@ impl CheckpointManager {
     }
     pub(crate) async fn block_secondary(&self) {
         let manager = self.manager();
-        {
-            let memory = manager.memory().unwrap();
+        if let Some(memory) = manager.memory() {
             let memory = memory.lock().unwrap();
             if memory.completed.is_none() || !self.policy.should_throttle(&memory) {
                 return;
             }
+        } else if !manager.log.inner.should_throttle_secondary() {
+            return;
         }
         let (checkpoint, trunc) = {
             let pending = self.pending.lock().unwrap();

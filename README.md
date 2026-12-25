@@ -13,7 +13,7 @@ and standalone test host in Rust.
 | [`fube-runtime`](crates/libs/fube-runtime) | Owned async stateless/stateful application runtime; real SF placement/reconfiguration without native SF libraries in the application. Linux x86-64 only. |
 | [`fube-data`](crates/libs/fube-data) | Owned volatile classic V1 replication, explicit acknowledgments, copy streams and native Fabric TCP peers. |
 | [`fube-log`](crates/libs/fube-log) | [KTL logs](docs/runtime/FubeLog.md): sparse RVD containers, verified physical records, logical truncation, ring reuse and exclusive write resumption at the last flush marker. |
-| [`fube-txn`](crates/libs/fube-txn) | [V2 transactional replicator](docs/runtime/FubeTxn.md) over the public classic replicator, with volatile replicas and [local KTL primary restart](docs/runtime/FubeTxn.md#local-ktl-primary). |
+| [`fube-txn`](crates/libs/fube-txn) | [V2 transactional replicator](docs/runtime/FubeTxn.md) over the public classic replicator, with volatile replicas, [KTL restart](docs/runtime/FubeTxn.md#local-ktl-primary) and [fresh persisted secondary Build](docs/runtime/FubeTxn.md#durable-secondary-build). |
 | [`fube-store`](crates/libs/fube-store) | [TStore](docs/runtime/FubeStore.md) over V2, with [persistent checkpoints and lazy recovery](docs/runtime/FubeStore.md#persisted-provider-callbacks) and [standalone checkpoint files](docs/runtime/FubeStore.md#standalone-checkpoint-files). |
 | [`fube-ra-store`](crates/libs/fube-ra-store) | Bounded typed-record RA store seam with memory and bundled SQLite; no RA runtime/recovery integration. |
 | [`fube-ra`](crates/libs/fube-ra) | Native reliability codecs and bounded entity/node coordination, composed with owned local Hosting/RAP; not native FM/Federation parity or restart recovery. |

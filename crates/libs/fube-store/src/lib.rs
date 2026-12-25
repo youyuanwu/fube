@@ -5,8 +5,8 @@
 //! Register a [`StoreFactory`] with V2, add a provider with its configured
 //! type name, then resolve the committed provider with [`Store::get`].
 //! Transactions are V2-owned: commit or abort and explicitly dispose them.
-//! With [`fube_txn::RuntimeStorage::Ktl`], a local primary uses [`checkpoint`]
-//! for native files and lazy recovery. Memory storage remains the default.
+//! With [`fube_txn::RuntimeStorage::Ktl`], replicas use [`checkpoint`] for
+//! native files, Full copy and lazy recovery. Memory storage remains the default.
 
 pub mod checkpoint;
 mod codec;

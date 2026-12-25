@@ -164,6 +164,139 @@ async fn public_ktl_primary_recovers_checkpoint_and_redo_after_process_exit() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_ktl_new_secondary_build_replicate_and_recover() {
+    const CHILD: &str = "FUBE_STORE_KTL_SECONDARY";
+    if let Ok(count) = std::env::var(CHILD) {
+        let count = count.parse::<u8>().unwrap();
+        let partition = Uuid::parse_str(&std::env::var("FUBE_STORE_PARTITION").unwrap()).unwrap();
+        let folder = PathBuf::from(std::env::var_os("FUBE_STORE_KTL_WORK").unwrap());
+        let (primary, mut receipts) = checkpointed_primary(partition, &folder).await;
+        write_batch(&primary, &mut receipts, 7..=count).await;
+        let changes = Arc::new(Recorder::default());
+        let target = Fixture::start_with_settings(
+            partition,
+            2,
+            ReplicaRole::IdleSecondary,
+            INITIAL,
+            Some(changes.clone()),
+            ReplicaStart::Persisted,
+            Some(folder.clone()),
+        )
+        .await;
+        assert!(target.owner.get_has_persisted_state());
+        assert!(!target.owner.get_is_readable());
+        assert!(target.owner.create_transaction().is_err());
+        tokio::time::timeout(Duration::from_secs(15), primary.build(&target))
+            .await
+            .expect("persisted Build stalled");
+        let full = count > 7;
+        assert_eq!(
+            folder
+                .join(format!("Log_{partition}_2_Backup.SFLog"))
+                .exists(),
+            full
+        );
+        assert!(!folder
+            .join(format!("Log_{partition}_2_Copy.SFLog"))
+            .exists());
+        assert_eq!(
+            changes
+                .rebuilds
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|rows| !rows.is_empty()),
+            full
+        );
+        primary.change_membership(INITIAL, &[], &[&target]).await;
+        verify_replicas([&primary, &target], INITIAL, &receipts).await;
+        write_batch(&primary, &mut receipts, count + 1..=count + 2).await;
+        verify_replicas([&primary, &target], INITIAL, &receipts).await;
+        let last = receipts.commits[&(count + 2)];
+        assert!(changes
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, lsn, primary, _)| *lsn == last && !primary));
+        let versions: Vec<_> = receipts
+            .commits
+            .values()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        fs::write(folder.join("receipts"), versions).unwrap();
+        std::process::exit(73);
+    }
+
+    // Before head truncation a fresh target needs only the log. Once the
+    // bootstrap suffix has been reclaimed it needs protocol-1 state as well.
+    for count in [7_u8, 21] {
+        let partition = Uuid::new_v4();
+        let folder = std::env::temp_dir().join(format!("store-secondary-{partition}"));
+        let deployment = folder.join("child");
+        fs::create_dir_all(&deployment).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "persistence::public_ktl_new_secondary_build_replicate_and_recover",
+                "--nocapture",
+            ])
+            .env(CHILD, count.to_string())
+            .env("FUBE_STORE_PARTITION", partition.to_string())
+            .env("FUBE_STORE_KTL_WORK", &folder)
+            .env("TMPDIR", &deployment)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(73), "count {count}: {output:?}");
+        let versions = fs::read(folder.join("receipts")).unwrap();
+        assert_eq!(versions.len(), usize::from(count + 2) * 8);
+        let mut receipts = Receipts::default();
+        for (marker, version) in (1..=count + 2).zip(versions.as_chunks::<8>().0) {
+            receipts.current.insert(i32::from(marker % KEYS), marker);
+            receipts
+                .commits
+                .insert(marker, i64::from_le_bytes(*version));
+        }
+        let reopened = Fixture::start_with_settings(
+            partition,
+            2,
+            ReplicaRole::Primary,
+            INITIAL,
+            None,
+            ReplicaStart::Reopen,
+            Some(folder.clone()),
+        )
+        .await;
+        assert_eq!(reopened.owner.get_role(), ReplicaRole::Unknown);
+        assert!(!reopened.owner.get_is_readable());
+        let unsupported = reopened
+            .owner
+            .replicator()
+            .change_role(INITIAL, ReplicaRole::IdleSecondary, Cancellation::default())
+            .await
+            .unwrap_err();
+        assert_eq!(unsupported.native_result_code() as u32, 0x80004001);
+        assert_eq!(reopened.owner.get_role(), ReplicaRole::Unknown);
+        assert!(
+            reopened.owner.get_last_committed_sequence_number().unwrap()
+                >= receipts.commits[&(count + 2)]
+        );
+        reopened
+            .host
+            .catch_up(membership(SWAP, &[]), membership(INITIAL, &[]))
+            .await
+            .unwrap();
+        reopened.configure(SWAP, &[]).await;
+        verify_replicas([&reopened], SWAP, &receipts).await;
+        write_batch(&reopened, &mut receipts, count + 3..=count + 3).await;
+        reopened.host.drop_replica().await.unwrap();
+        assert!(!folder.join(format!("Log_{partition}_2.SFLog")).exists());
+        assert!(folder.join(format!("Log_{partition}_1.SFLog")).is_file());
+        fs::remove_dir_all(folder).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn public_ktl_cold_removal_after_process_exit() {
     use fube_log::RvdWriter;
     use fube_txn::storage::{InformationEvent, PhysicalLogWriter, RecordData};

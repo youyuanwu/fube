@@ -266,10 +266,19 @@ impl TransactionalReplicator {
     pub(super) fn is_closing(&self) -> bool {
         self.terminal_started.load(Ordering::Acquire) || self.closing_lower.load(Ordering::Acquire)
     }
-    pub(super) fn require_copy_support(&self) -> Result<()> {
-        match self.storage {
-            RuntimeStorage::Memory(_) => Ok(()),
-            RuntimeStorage::Ktl(_) => Err(Status::NotImplemented.error()),
+    pub(super) fn validate_secondary_role(&self, role: ReplicaRole) -> Result<()> {
+        use ReplicaRole::{ActiveSecondary, IdleSecondary, Unknown};
+        let previous = crate::ITransactionManager::get_role(self.logging.as_ref());
+        match (self.storage, previous, role) {
+            (RuntimeStorage::Memory(_), _, _)
+            | (RuntimeStorage::Ktl(OpenMode::New), Unknown | IdleSecondary, IdleSecondary)
+            | (
+                RuntimeStorage::Ktl(OpenMode::New),
+                IdleSecondary | ActiveSecondary,
+                ActiveSecondary,
+            ) => Ok(()),
+            // A reopened or demoted replica may need false-progress undo.
+            _ => Err(Status::NotImplemented.error()),
         }
     }
     pub(super) fn copy_context(&self) -> Result<CopyContext> {
@@ -443,6 +452,10 @@ impl TransactionalReplicator {
         }
         let previous = crate::ITransactionManager::get_role(self.logging.as_ref());
         let resume_removal = self.logging.log.inner.pending_removal().is_some();
+        // Partial copy replays directly into the bootstrap log. Even without
+        // a Full-copy state stage, do not expose a partially replayed registry.
+        let building =
+            role == ReplicaRole::IdleSecondary && matches!(self.storage, RuntimeStorage::Ktl(_));
         if (resume_removal || previous == ReplicaRole::None) && role != ReplicaRole::None {
             return Err(Status::ObjectClosed.error());
         }
@@ -461,7 +474,7 @@ impl TransactionalReplicator {
             if resume_removal {
                 return Err(Status::ObjectClosed.error());
             }
-            if role == ReplicaRole::None || self.secondary.full_copy_unfinished() {
+            if role == ReplicaRole::None || building || self.secondary.full_copy_unfinished() {
                 return Ok(());
             }
             self.logging.open_activity_gate()?;
@@ -470,6 +483,11 @@ impl TransactionalReplicator {
         }
         if previous == ReplicaRole::IdleSecondary && role == ReplicaRole::ActiveSecondary {
             self.secondary.wait_for_copy().await?;
+            if self.secondary.full_copy_unfinished()
+                && matches!(self.storage, RuntimeStorage::Ktl(_))
+            {
+                return Err(Status::Cancelled.error());
+            }
             self.logging.set_role(role);
             let _pause = self.logging.pause_dispatch().await?;
             if let Err(error) = self.state_manager.change_role(role, cancellation).await {
@@ -538,6 +556,7 @@ impl TransactionalReplicator {
             return Err(Status::ObjectClosed.error());
         }
         if !matches!(role, ReplicaRole::None | ReplicaRole::Unknown)
+            && !building
             && !self.secondary.full_copy_unfinished()
         {
             self.logging.open_activity_gate()?;

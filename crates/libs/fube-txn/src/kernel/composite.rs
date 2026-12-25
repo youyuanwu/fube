@@ -97,8 +97,6 @@ impl IReplicator for Composite {
     ) -> ApiFuture<'_, ()> {
         let runtime = self.0.clone();
         self.owned(Box::pin(async move {
-            runtime.ready.store(false, Ordering::Release);
-            runtime.logging.fence_application();
             if runtime.removing_state() && role != ReplicaRole::None {
                 return Err(crate::Error::Closed);
             }
@@ -106,8 +104,10 @@ impl IReplicator for Composite {
                 role,
                 ReplicaRole::IdleSecondary | ReplicaRole::ActiveSecondary
             ) {
-                runtime.require_copy_support()?;
+                runtime.validate_secondary_role(role)?;
             }
+            runtime.ready.store(false, Ordering::Release);
+            runtime.logging.fence_application();
             #[cfg(test)]
             runtime.control_events.lock().unwrap().push(
                 super::transactional_replicator::ControlEvent::RoleEntry(role),
@@ -213,9 +213,6 @@ impl IPrimaryReplicator for Composite {
         replica: ReplicaInformation,
         cancellation: Cancellation,
     ) -> ApiFuture<'_, ()> {
-        if let Err(error) = self.0.require_copy_support() {
-            return Box::pin(async move { Err(error) });
-        }
         // Eager delegation preserves the actual invocation before future return.
         self.0.lower_control().build_replica(replica, cancellation)
     }

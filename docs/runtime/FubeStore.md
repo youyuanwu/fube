@@ -3,8 +3,8 @@
 [fube-store](../../crates/libs/fube-store) ports point operations and snapshot
 enumeration from Service Fabric's native `data/tstore`. It is a V2 state provider,
 not a Reliable Dictionary facade or a separate replication engine.
-V2 defaults to volatile storage. A [local KTL primary](FubeTxn.md#local-ktl-primary)
-uses [provider checkpoints](#persisted-provider-callbacks) and committed log replay.
+V2 defaults to volatile storage. [KTL-backed replicas](FubeTxn.md#durable-secondary-build)
+use [provider checkpoints](#persisted-provider-callbacks) and committed log replay.
 The [standalone checkpoint API](#standalone-checkpoint-files) also works
 independently of replica lifecycle.
 The reference checkout is `887a7e5bd2de155adab9d4a74c68faa9e691ee0f`,
@@ -296,7 +296,7 @@ The [provider tests](../../crates/libs/fube-store/tests/support/persistence.rs)
 cover both public KTL construction and isolated callbacks. Only the latter
 use a persisted-capability adapter and dispatch the callbacks directly.
 Protocol 1 is tested at this provider boundary, including process exit
-mid-pair and after Perform. Durable V2 Build remains disabled.
+mid-pair and after Perform, and through V2 Full Build of a fresh secondary.
 
 ## Standalone checkpoint files
 
@@ -463,10 +463,17 @@ The service passes the host's `OpenMode` to KTL. The test checks lazy
 checkpoint reads and the exact replayed commit LSN, updates a recovered
 value, closes normally and reopens again before a live RAP Drop.
 
+`public_ktl_new_secondary` builds a fresh persisted secondary both before
+and after primary log truncation. The first case receives only log records;
+the second verifies a nonempty protocol-1 Rebuild and copy-log replacement.
+Both join a write quorum of two and receive live updates. After abrupt
+process exit, the parent reopens the secondary in standby, promotes it,
+checks every value and commit LSN, then commits another update.
+
 `public_ktl_cold_removal` starts a fresh model host with Drop or Abort as
 its first command. It covers process exit with a live primary and simulates
 interrupted deletion by marking the log and removing selected files before
-exit. It checks Rebuild, duplicate cleanup and sibling log preservation. Run both with:
+exit. It checks Rebuild, duplicate cleanup and sibling log preservation. Run all three with:
 
 ```sh
 cargo test --locked -j1 -p fube-store --test public_store public_ktl -- --test-threads=1
@@ -518,5 +525,5 @@ cargo test --locked -j1 -p fube-store --test public_store three_replicas_reclaim
 ```
 
 This is not evidence of native binary interoperability. `NoLock` and
-`ReadPast` hints, false-progress undo, durable V2 secondary Build and failover, backup and
+`ReadPast` hints, false-progress undo, persisted secondary rejoin and live failover, backup and
 restore are not implemented. No onebox workload is added by this crate.

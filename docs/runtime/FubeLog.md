@@ -4,7 +4,7 @@
 1.1 file layout, not an alternative application log format. Its blocking APIs
 operate on single offline physical files. The [standalone V2 physical
 log](FubeTxn.md#standalone-physical-log) stores frames in KTL logical streams.
-The [local V2 primary](FubeTxn.md#local-ktl-primary) uses a dedicated
+Each [persisted V2 replica](FubeTxn.md#durable-secondary-build) uses a dedicated
 container and can recover a [persisted TStore](FubeStore.md#persisted-provider-callbacks).
 
 ## Container boundaries

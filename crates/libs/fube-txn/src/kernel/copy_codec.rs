@@ -76,6 +76,13 @@ pub(crate) struct CopyContext {
     pub(crate) atomic_redo: i64,
 }
 impl CopyContext {
+    pub(super) fn is_brand_new(&self) -> bool {
+        self.vector.len() == 1
+            && self.vector[0].epoch.data_loss_number == 0
+            && self.vector[0].lsn == 0
+            && self.tail == 1
+    }
+
     pub(crate) fn volatile_null(ticks: i64) -> Self {
         let epoch = Epoch {
             data_loss_number: 0,
@@ -408,9 +415,7 @@ pub(crate) fn find_copy_mode(source: &CopyContext, target: &CopyContext) -> Resu
     if equal(s.last().unwrap(), t.last().unwrap()) && source.tail == target.tail {
         return Ok(CopyMode::None);
     }
-    let brand_new =
-        t.len() == 1 && t[0].epoch.data_loss_number == 0 && t[0].lsn == 0 && target.tail == 1;
-    if !brand_new
+    if !target.is_brand_new()
         && (s[i].epoch.data_loss_number != s.last().unwrap().epoch.data_loss_number
             || t[j].epoch.data_loss_number != t.last().unwrap().epoch.data_loss_number
             || source.head_epoch.data_loss_number > t[j].epoch.data_loss_number

@@ -266,7 +266,7 @@ impl LogManager {
                             .readers
                             .iter()
                             .filter_map(|r| r.upgrade())
-                            .all(|r| r.checkpoint.reader_position >= *position)
+                            .all(|r| r.start >= *position)
                     })
                     .map(|(_, position)| position);
                 let boundary = durable

@@ -89,14 +89,16 @@ struct CopyLog {
 }
 
 pub(super) struct DurableReader {
-    pub(super) checkpoint: Checkpoint,
+    pub(super) checkpoint: Option<Checkpoint>,
+    pub(super) start: u64,
+    pub(super) starting_lsn: i64,
     pub(super) end: u64,
     reader: LogReader,
 }
 
 impl DurableReader {
     pub(super) async fn read(&self, position: u64) -> Result<Vec<crate::storage::PhysicalRecord>> {
-        if position < self.checkpoint.reader_position || position > self.end {
+        if position < self.start || position > self.end {
             return Err(crate::Error::InvalidInput("read outside pinned copy range"));
         }
         self.reader.read(position, self.end).await
@@ -189,18 +191,35 @@ impl LogManager {
     ) -> Result<Option<Arc<DurableReader>>> {
         let mut state = self.state.lock().unwrap();
         let mode = find_copy_mode(&state.durable_context(replica)?, target)?;
-        match mode {
-            CopyMode::None => return Ok(None),
-            CopyMode::Full(_) => {}
-            _ => return Err(Status::NotImplemented.error()),
-        }
         let disk = state.durable.as_mut().unwrap();
+        let (start, starting_lsn, checkpoint) = match mode {
+            CopyMode::None => return Ok(None),
+            CopyMode::Full(_) => {
+                let checkpoint = disk.completed.clone().ok_or(Error::Closed)?;
+                (
+                    checkpoint.reader_position,
+                    checkpoint.starting_lsn,
+                    Some(checkpoint),
+                )
+            }
+            CopyMode::Partial {
+                source,
+                target: target_lsn,
+            } if target.is_brand_new() => {
+                // A fresh replica needs the entire retained logical suffix,
+                // including UpdateEpoch records sharing its bootstrap LSN.
+                (disk.head.position, source.min(target_lsn), None)
+            }
+            _ => return Err(Status::NotImplemented.error()),
+        };
         disk.readers.retain(|pin| pin.strong_count() != 0);
         if disk.readers.len() >= MAX_READERS {
             return Err(Status::InsufficientResources.error());
         }
         let reader = Arc::new(DurableReader {
-            checkpoint: disk.completed.clone().ok_or(Error::Closed)?,
+            checkpoint,
+            start,
+            starting_lsn,
             end: disk.marked_end,
             reader: disk.reader.clone(),
         });
@@ -232,6 +251,21 @@ impl LogManager {
         let state = self.state.lock().unwrap();
         let disk = state.durable.as_ref()?;
         disk.copy.as_ref().map(|_| disk.vector.clone())
+    }
+
+    pub(super) fn should_throttle_secondary(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .durable
+            .as_ref()
+            .is_some_and(|disk| {
+                disk.completed.is_some()
+                    && disk
+                        .checkpoints
+                        .policy
+                        .should_throttle_range(disk.head.position, disk.marked_end)
+            })
     }
 
     pub(super) fn install_memory(&self, memory: MemoryLog) {

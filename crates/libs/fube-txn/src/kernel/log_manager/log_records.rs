@@ -72,8 +72,8 @@ impl LogManager {
             return Ok(self
                 .select_durable_copy(replica, target)?
                 .map(|reader| LogRecords {
-                    starting: reader.checkpoint.starting_lsn,
-                    position: reader.checkpoint.reader_position,
+                    starting: reader.starting_lsn,
+                    position: reader.start,
                     source: Source::Durable(reader),
                 }));
         };
@@ -122,7 +122,7 @@ impl LogRecords {
     pub(in crate::kernel) fn checkpoint(&self) -> Option<&Checkpoint> {
         match &self.source {
             Source::Memory { checkpoint, .. } => checkpoint.as_ref(),
-            Source::Durable(reader) => Some(&reader.checkpoint),
+            Source::Durable(reader) => reader.checkpoint.as_ref(),
         }
     }
 

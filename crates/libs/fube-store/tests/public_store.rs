@@ -426,7 +426,11 @@ async fn verify_checkpoint(replica: &Fixture, receipts: &Receipts, after: u8) {
     assert!(expected.next().is_none(), "checkpoint missing live keys");
 }
 
-async fn verify_replicas(replicas: [&Fixture; 3], epoch: Epoch, receipts: &Receipts) -> i64 {
+async fn verify_replicas<const N: usize>(
+    replicas: [&Fixture; N],
+    epoch: Epoch,
+    receipts: &Receipts,
+) -> i64 {
     let last = *receipts.commits.values().next_back().unwrap();
     let primary = replicas[0].root();
     let tail = tokio::time::timeout(Duration::from_secs(10), async {
@@ -454,7 +458,7 @@ async fn verify_replicas(replicas: [&Fixture; 3], epoch: Epoch, receipts: &Recei
         }
     })
     .await
-    .expect("three replicas did not converge");
+    .expect("replicas did not converge");
     for (index, replica) in replicas.iter().enumerate() {
         let root = replica.root();
         assert_eq!(
