@@ -2,13 +2,14 @@
 // Licensed under the MIT License.
 
 //! Store.h: primary write-set publication, secondary redo, Unlock and
-//! volatile checkpoint/copy lifecycle.
+//! checkpoint and copy lifecycle.
 
 use crate::{
     codec::{Item, Kind},
     copy,
+    persistence::Action,
     transaction::{check_cancel, Lease},
-    Phase, Store, VersionIndex,
+    Binding, Phase, Store, VersionIndex,
 };
 use fube_runtime::ErrorKind;
 use fube_txn::{
@@ -23,10 +24,14 @@ use std::{
 };
 
 impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
-    fn stop(&self) {
+    pub(crate) fn stop(&self) {
         let mut state = self.state.lock().unwrap();
         state.phase = Phase::Closed;
         state.sessions.clear();
+        state.disk = None;
+        if self.persisted() {
+            state.versions = VersionIndex::new(Default::default());
+        }
         drop(state);
         self.changed.notify_waiters();
     }
@@ -44,14 +49,35 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
         if id <= 0 || lsn <= 0 || commit < lsn {
             return Err(Error::InvalidInput("invalid TStore apply identity"));
         }
+        if self.persisted() {
+            let state = self.state.lock().unwrap();
+            if !state.ready() {
+                return Err(Error::Closed);
+            }
+            let checkpoint = state.checkpoint_lsn.ok_or(Error::Closed)?;
+            // Store::IsDuplicateApply uses the transaction commit, not the
+            // constituent LSN. The checkpoint boundary itself is not a commit.
+            if commit < checkpoint
+                && matches!(
+                    context,
+                    ApplyContext::RecoveryRedo | ApplyContext::SecondaryRedo
+                )
+            {
+                return Ok(None);
+            }
+            if commit <= checkpoint {
+                return Err(Error::InvalidInput(
+                    "invalid TStore commit at checkpoint boundary",
+                ));
+            }
+        }
         let mut item = Item::decode(id, commit, metadata, data)?;
         let key = self.keys.read(&item.key)?;
         // Primary publication uses the final write-set item, but notifications
         // carry each constituent operation's original kind and value.
         let kind = item.kind;
         let value = item
-            .value
-            .as_deref()
+            .memory_value()?
             .map(|v| self.values.read(v))
             .transpose()?;
         let (lease, notification) = {
@@ -110,20 +136,27 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
     fn initialize(
         &self,
         owner: Weak<dyn ITransactionalReplicator>,
-        _: &Path,
+        folder: &Path,
         children: Option<&[Arc<dyn IStateProvider2>]>,
     ) -> Result<()> {
-        if children.is_some() || owner.upgrade().is_none() {
+        if children.is_some() {
             return Err(Error::InvalidInput("invalid TStore owner or children"));
         }
+        let replicator = owner.upgrade().ok_or(Error::Closed)?;
+        let directory = replicator
+            .get_has_persisted_state()
+            .then(|| folder.to_owned());
         self.owner
-            .set(owner)
+            .set(Binding { owner, directory })
             .map_err(|_| Error::InvalidInput("TStore already initialized"))
     }
     fn open(&self, cancel: Cancellation) -> ApiFuture<'_, ()> {
         Box::pin(async move {
             check_cancel(&cancel)?;
             self.owner()?;
+            if self.persisted() {
+                return self.disk_action(Action::Open, cancel).await;
+            }
             self.state.lock().unwrap().phase = Phase::Ready;
             Ok(())
         })
@@ -180,6 +213,9 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
     fn remove_state(&self, cancel: Cancellation) -> ApiFuture<'_, ()> {
         Box::pin(async move {
             check_cancel(&cancel)?;
+            if self.persisted() {
+                return self.disk_action(Action::Remove, cancel).await;
+            }
             self.stop();
             let mut state = self.state.lock().unwrap();
             state.versions = VersionIndex::new(Default::default());
@@ -194,15 +230,26 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
         if !state.ready() {
             return Err(Error::Closed);
         }
+        if self.persisted() {
+            return state.prepare_disk(lsn);
+        }
         state.prepared = Some((lsn, state.versions.prepare(lsn)));
         Ok(())
     }
     fn perform_checkpoint(&self, cancel: Cancellation) -> ApiFuture<'_, ()> {
-        Box::pin(async move { check_cancel(&cancel) })
+        Box::pin(async move {
+            if self.persisted() {
+                return self.disk_action(Action::Perform, cancel).await;
+            }
+            check_cancel(&cancel)
+        })
     }
     fn complete_checkpoint(&self, cancel: Cancellation) -> ApiFuture<'_, ()> {
         Box::pin(async move {
             check_cancel(&cancel)?;
+            if self.persisted() {
+                return self.disk_action(Action::Complete, cancel).await;
+            }
             let owner = self.owner()?;
             let mut state = self.state.lock().unwrap();
             let (lsn, snapshot) = state
@@ -218,6 +265,15 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
     fn recover_checkpoint(&self, cancel: Cancellation) -> ApiFuture<'_, ()> {
         Box::pin(async move {
             check_cancel(&cancel)?;
+            if self.persisted() {
+                self.disk_action(Action::Recover, cancel).await?;
+                let store = self.this.upgrade().ok_or(Error::Closed)?;
+                return self
+                    .execution
+                    .try_reserve()?
+                    .run_future(async move { store.notify_rebuilt().await })
+                    .await;
+            }
             self.notify_rebuilt().await
         })
     }
@@ -233,6 +289,9 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
         })
     }
     fn get_current_state(&self) -> Result<Option<Arc<dyn IOperationDataStream>>> {
+        if self.persisted() {
+            return Err(Error::new(ErrorKind::Unsupported, "persisted TStore copy"));
+        }
         let state = self.state.lock().unwrap();
         if !state.ready() {
             return Err(Error::Closed);
@@ -241,6 +300,9 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
     }
     fn begin_setting_current_state(&self) -> ApiFuture<'_, ()> {
         Box::pin(async move {
+            if self.persisted() {
+                return Err(Error::new(ErrorKind::Unsupported, "persisted TStore copy"));
+            }
             let mut state = self.state.lock().unwrap();
             if !matches!(state.phase, Phase::Ready | Phase::CopyFailed)
                 || state.role == ReplicaRole::Primary

@@ -10,7 +10,7 @@ pub use enumeration::{KeyEnumerator, StoreEnumerator};
 use locks::{Grant, Mode, Pending};
 
 use crate::{
-    codec::{Item, Kind},
+    codec::{Item, Kind, Value},
     Store,
 };
 use fube_runtime::ErrorKind;
@@ -56,7 +56,6 @@ impl<K, V> Session<K, V> {
 
 pub(crate) struct Lease<K, V> {
     store: Weak<Store<K, V>>,
-    transaction: Weak<dyn TransactionBase>,
     id: i64,
     settings: Mutex<ReadSettings>,
     busy: Arc<tokio::sync::Mutex<()>>,
@@ -139,7 +138,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
     ) -> Result<StoreTransaction<K, V>> {
         active(tx.as_ref())?;
         self.check_access(false)?;
-        let lease = self.session(tx.clone())?;
+        let lease = self.session(tx.as_ref())?;
         Ok(StoreTransaction {
             store: self.clone(),
             tx,
@@ -147,7 +146,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
         })
     }
 
-    fn session(&self, tx: Arc<dyn TransactionBase>) -> Result<Arc<Lease<K, V>>> {
+    fn session(&self, tx: &dyn TransactionBase) -> Result<Arc<Lease<K, V>>> {
         let id = tx.get_transaction_id();
         let mut state = self.state.lock().unwrap();
         if !state.ready()
@@ -166,15 +165,11 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
             ));
         }
         if let Some(session) = state.sessions.get(&id) {
-            if !session.lease.transaction.ptr_eq(&Arc::downgrade(&tx)) {
-                return Err(Error::InvalidInput("TStore transaction identity mismatch"));
-            }
             return Ok(session.lease.clone());
         }
         let lease = Arc::new(Lease {
             store: self.this.clone(),
             id,
-            transaction: Arc::downgrade(&tx),
             settings: Mutex::new(ReadSettings {
                 isolation: if primary {
                     ReadIsolationLevel::ReadRepeatable
@@ -185,11 +180,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
             }),
             busy: Arc::default(),
         });
-        fube_txn::extensions::add_provider_lock_context(
-            self.owner()?.as_ref(),
-            tx.as_ref(),
-            lease.clone(),
-        )?;
+        tx.add_lock_context(lease.clone())?;
         state.sessions.insert(
             id,
             Session {
@@ -209,7 +200,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
         cancel: Cancellation,
     ) -> Result<()> {
         self.check_access(true)?;
-        let lease = self.session(tx)?;
+        let lease = self.session(tx.as_ref())?;
         let until = Instant::now() + Duration::from_secs(1);
         self.acquire(&lease, None, Mode::Exclusive, Some(until), &cancel)
             .await?;
@@ -357,14 +348,32 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreTransaction<K, V> 
     ) -> Result<Option<(i64, V)>> {
         let _guard = self.enter()?;
         match self
-            .read_item(key, timeout, cancel, cursor_visibility)
+            .read_item(key, timeout, cancel.clone(), cursor_visibility)
             .await?
         {
             Some(Item {
                 version,
                 value: Some(value),
                 ..
-            }) => Ok(Some((version, self.store.values.read(&value)?))),
+            }) => {
+                let bytes = match value.resident() {
+                    Some(bytes) => bytes.clone(),
+                    None => {
+                        let bytes = self
+                            .store
+                            .execution
+                            .try_reserve()?
+                            .run_owned(move || value.bytes(cursor_visibility.is_none()))
+                            .await?;
+                        check_cancel(&cancel)?;
+                        active(self.tx.as_ref())?;
+                        self.store.check_access(false)?;
+                        self.writes(&self.store.state.lock().unwrap())?;
+                        bytes
+                    }
+                };
+                Ok(Some((version, self.store.values.read(&bytes)?)))
+            }
             _ => Ok(None),
         }
     }
@@ -437,7 +446,12 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreTransaction<K, V> 
             version: 0,
             key: self.store.keys.write(&key)?.into(),
             value: value
-                .map(|v| self.store.values.write(&v).map(Arc::from))
+                .map(|v| {
+                    self.store
+                        .values
+                        .write(&v)
+                        .map(|bytes| Value::Memory(bytes.into()))
+                })
                 .transpose()?,
         };
         let (metadata, redo) = item.encode(lease.id)?;

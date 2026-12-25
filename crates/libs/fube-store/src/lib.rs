@@ -1,14 +1,18 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-//! Volatile point operations and snapshot enumeration from Service Fabric `data/tstore/IStore.h`.
+//! Point operations and snapshot enumeration from Service Fabric `data/tstore/IStore.h`.
 //! Register a [`StoreFactory`] with V2, add a provider with its configured
 //! type name, then resolve the committed provider with [`Store::get`].
 //! Transactions are V2-owned: commit or abort and explicitly dispose them.
+//! Persisted owners use [`checkpoint`] for native files and lazy recovery.
+//! The built-in volatile replicator does not enable persistence.
 
+pub mod checkpoint;
 mod codec;
 mod copy;
 mod notifications;
+mod persistence;
 mod provider;
 mod transaction;
 mod versions;
@@ -28,6 +32,7 @@ use fube_txn::{
 use std::{
     any::Any,
     collections::BTreeMap,
+    path::PathBuf,
     sync::{Arc, Mutex, OnceLock, Weak},
 };
 use tokio::sync::Notify;
@@ -85,7 +90,7 @@ impl<K: Ord + Clone, V> StoreFactory<K, V> {
             owner: OnceLock::new(),
             changed: Notify::new(),
             state: Mutex::new(State {
-                phase: Phase::Closed,
+                phase: Phase::New,
                 role: ReplicaRole::None,
                 handler: None,
                 mask: DictionaryChangeEventMask::ALL,
@@ -94,12 +99,14 @@ impl<K: Ord + Clone, V> StoreFactory<K, V> {
                 versions: VersionIndex::new(BTreeMap::new()),
                 prepared: None,
                 completed: Arc::default(),
+                disk: None,
+                checkpoint_lsn: None,
             }),
         }))
     }
 }
 
-/// An ordered, volatile TStore state provider. `Ord` supplies key comparison.
+/// An ordered TStore state provider. `Ord` supplies key comparison.
 pub struct Store<K, V> {
     this: Weak<Self>,
     id: i64,
@@ -107,12 +114,20 @@ pub struct Store<K, V> {
     execution: ExecutionRuntime,
     keys: Arc<dyn StateSerializer<K>>,
     values: Arc<dyn StateSerializer<V>>,
-    owner: OnceLock<Weak<dyn ITransactionalReplicator>>,
+    owner: OnceLock<Binding>,
     changed: Notify,
     state: Mutex<State<K, V>>,
 }
 
+struct Binding {
+    owner: Weak<dyn ITransactionalReplicator>,
+    directory: Option<PathBuf>,
+}
+
 enum Phase<K> {
+    New,
+    Opening,
+    Recovering,
     Closed,
     Ready,
     Receiving(copy::Receiver<K>),
@@ -130,6 +145,8 @@ struct State<K, V> {
     versions: VersionIndex<K>,
     prepared: Option<(i64, Arc<[Item]>)>,
     completed: Arc<[Item]>,
+    disk: Option<persistence::Disk<K>>,
+    checkpoint_lsn: Option<i64>,
 }
 
 impl<K, V> State<K, V> {
@@ -165,8 +182,14 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
     fn owner(&self) -> Result<Arc<dyn ITransactionalReplicator>> {
         self.owner
             .get()
-            .and_then(Weak::upgrade)
+            .and_then(|binding| binding.owner.upgrade())
             .ok_or(Error::Closed)
+    }
+
+    fn persisted(&self) -> bool {
+        self.owner
+            .get()
+            .is_some_and(|binding| binding.directory.is_some())
     }
 
     fn check_access(&self, write: bool) -> Result<ReplicaRole> {

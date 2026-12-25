@@ -240,7 +240,7 @@ mod tests {
         Item {
             kind: Kind::Update,
             key: Arc::from([key]),
-            value: Some(Arc::from([version as u8])),
+            value: Some(crate::codec::Value::Memory(Arc::from([version as u8]))),
             version,
         }
     }
@@ -252,10 +252,10 @@ mod tests {
         let mut pinned = Vec::new();
         for key in [1, 2] {
             let first = item(key, 3);
-            pinned.push(Arc::downgrade(first.value.as_ref().unwrap()));
+            pinned.push(Arc::downgrade(first.memory_value().unwrap().unwrap()));
             index.apply(&reader, 7, key, first).unwrap();
             let second = item(key, 6);
-            let unpinned = Arc::downgrade(second.value.as_ref().unwrap());
+            let unpinned = Arc::downgrade(second.memory_value().unwrap().unwrap());
             index.apply(&reader, 7, key, second).unwrap();
             index.apply(&reader, 7, key, item(key, 8)).unwrap();
             index.apply(&reader, 7, key, item(key, 8)).unwrap();

@@ -1,8 +1,12 @@
-# Volatile TStore
+# TStore
 
 [fube-store](../../crates/libs/fube-store) ports point operations and snapshot
 enumeration from Service Fabric's native `data/tstore`. It is a V2 state provider,
 not a Reliable Dictionary facade or a separate replication engine.
+The built-in V2 service runtime is volatile. A caller that supplies a persisted
+transactional replicator can use [provider checkpoints](#persisted-provider-callbacks).
+The [standalone checkpoint API](#standalone-checkpoint-files) also works
+independently of replica lifecycle.
 The reference checkout is `887a7e5bd2de155adab9d4a74c68faa9e691ee0f`,
 TStore tree `62adf2537bd9e918a30fec344b4154b6ab4e88e1`.
 
@@ -32,8 +36,8 @@ result?;
 disposal?;
 ```
 
-Use a transaction created by the same replica. Binding checks the actual V2
-transaction object, not just its ID or role. Use it serially and explicitly
+Use a transaction created by the same replica. As in SF, the caller is
+responsible for this pairing. Use the transaction serially and explicitly
 dispose it, including on failure. Dropping a pending call does not prove
 rollback. `None` is an infinite timeout; zero allows an immediate lock attempt.
 Use finite timeouts for competing upgrades or transactions taking keys in
@@ -59,8 +63,9 @@ does not deserialize the value.
 
 ## Store transaction lifetime
 
-Repeated `create_or_find_transaction` calls for the same live transaction
-share `read_isolation_level()` and `locking_hints()` properties. Their setters
+`create_or_find_transaction` looks up the store session by transaction ID.
+On first use it registers the lock context directly on the supplied transaction.
+Repeated calls share `read_isolation_level()` and `locking_hints()` properties. Their setters
 affect subsequent operations through every binding. Closing a store transaction
 with `view.close()` releases its read locks and invalidates its aliases, not
 the underlying V2 transaction. A later binding gets fresh defaults. Repeated
@@ -201,6 +206,147 @@ this is empty. Native `Store.h:2015-2070,2586-2625,4654-4697` only runs copy
 recovery for persisted stores. Volatile copy installs the snapshot without
 another Rebuild or per-row Adds. Subsequent log replay delivers item changes.
 
+## Persisted provider callbacks
+
+As in SF `Store.h:1557`, Initialize samples the owner's
+`get_has_persisted_state()` capability. A work folder alone does not opt in.
+For a persisted owner, Open locks the existing provider directory. The
+[checkpoint callbacks](../../crates/libs/fube-store/src/persistence.rs) run
+disk work on owned execution outside the store state lock. The caller must
+complete any interrupted publication before Recover, as described below.
+
+Prepare captures changed keys and tombstones at the checkpoint horizon.
+Perform stages those serialized values without re-encoding the application
+values. Complete publishes the metadata and consolidates only covered
+versions. Recovery and secondary redo below the provider checkpoint are
+skipped by **commit** LSN, not operation LSN. An equal commit LSN violates
+the native checkpoint boundary invariant (`Store.h:4031`).
+
+Recover builds a key index with file-backed value references. Count, key
+enumeration and `contains_key` do not fetch values. A point read verifies
+and caches serialized bytes; value cursors and the callback-scoped Rebuild
+iterator load only the rows they advance over without filling that cache.
+Retained versions keep the corresponding file alive. Close and Abort release
+the provider's directory ownership without publishing a pending checkpoint.
+RemoveState removes owned checkpoint files, not unrelated directory contents.
+
+This is provider persistence, not a durable V2 transaction submission path.
+Persisted copy is unsupported rather than falling back to volatile protocol 2.
+The [public provider tests](../../crates/libs/fube-store/tests/support/persistence.rs)
+use a persisted-capability adapter over real V2 transaction ownership and
+dispatch the checkpoint and recovery callbacks directly.
+
+## Standalone checkpoint files
+
+[`CheckpointFile`](../../crates/libs/fube-store/src/checkpoint.rs) follows
+native `CheckpointFile.h`, `KeyCheckpointFile.h` and `ValueCheckpointFile.h`.
+It takes a base path in a trusted directory and appends `.sfk` and `.sfv`.
+Use the same typed serializers and ordering when reopening:
+
+```rust
+use fube_store::{
+    checkpoint::{CheckpointFile, Record, VersionedItem},
+    BufferSerializer, Int32Serializer,
+};
+use std::collections::BTreeMap;
+
+let rows = BTreeMap::from([
+    (7, VersionedItem { version: 42, record: Record::Inserted(vec![1, 2]) }),
+    (9, VersionedItem { version: 43, record: Record::Deleted }),
+]);
+let file = CheckpointFile::create(base, 10, &rows, &Int32Serializer, &BufferSerializer, 99)?;
+drop(file);
+let file = CheckpointFile::open(base, 10, &Int32Serializer)?;
+assert_eq!(file.read_value(&7, &BufferSerializer)?, Some(vec![1, 2]));
+assert_eq!(file.keys()[&9].logical_timestamp, 99);
+```
+
+The [writer](../../crates/libs/fube-store/src/checkpoint/writer.rs) places each
+serialized value before encoding its key. Values share a 4 KiB page when they
+fit; larger values start on a page boundary and can share their last partial
+page. A live key records the value offset, CRC64 and serialized length. A
+deleted key records the checkpoint logical timestamp instead. Both preserve
+the transaction commit LSN. The key count includes tombstones; the value
+count excludes them.
+
+Key records are eight-byte aligned and packed into page-aligned chunks.
+The chunk length includes the header and checksum but not the trailing page
+padding. Padding uses native `0b ad f0 0d`. Each file ends with aligned numeric
+properties and a version-1 footer using the same [SF Utilities file blocks](../../crates/libs/fube-txn/src/storage/file_block.rs)
+as State Manager, not the KTL log CRC.
+
+Open verifies both file IDs, extents, counts, key chunks, typed ordering
+and value references. It retains the ordered key index, not value payloads.
+`read_value` verifies the referenced bytes before deserialization. A missing
+or deleted key returns `None`; use `keys()` to distinguish those cases.
+This profile requires positive versions, nonempty serialized keys, keys and
+values of at most 1 MiB each, and property sections of at most 4 KiB.
+
+File access is blocking. Use a fresh base name per pair. Creation never
+replaces existing files and syncs both files and their directory. A crash
+can leave an incomplete or unreferenced pair. The files alone do not select
+an authoritative checkpoint.
+
+## Metadata publication and recovery
+
+[`MetadataManager`](../../crates/libs/fube-store/src/checkpoint/metadata.rs)
+owns a dedicated provider directory under an exclusive advisory lock.
+Like SF `Store.h:1799-2077,3046-3198`, it does not open the V2 log or decide
+whether an interrupted checkpoint should be completed. **Complete publishes;
+Recover reads current.** The logging layer makes that decision and the State
+Manager dispatches the corresponding provider callbacks.
+
+```rust
+use fube_store::{checkpoint::MetadataManager, Int32Serializer};
+use std::sync::Arc;
+
+let mut manager = MetadataManager::open(provider_directory, Arc::new(Int32Serializer))?;
+if complete_interrupted_checkpoint {
+    manager.complete_checkpoint()?;
+}
+manager.recover_checkpoint()?;
+let table = manager.current()?;
+let value = table.read_value(&7, &Int32Serializer)?;
+```
+
+- **Open** locks the directory without publishing anything. The first Recover
+  in an empty directory creates `current_metadata.sfm` at LSN zero.
+- **Perform** takes the prepared LSN and an immutable, ordered differential,
+  including deletions. A nonempty differential produces one new GUID-named
+  pair. The new `temp_metadata.sfm` references both old and new pairs. An
+  empty differential still stages metadata. The checkpoint LSN is the greater
+  of the current and prepared LSNs. Readers still see the published table.
+- **Complete** runs after durable EndCheckpoint. It validates the staged
+  table and referenced key indexes, moves current to `backup_metadata.sfm`,
+  then moves temporary to current before deleting the backup. Each move
+  is directory-synced. Normal completion swaps the in-memory table too.
+- **Restart** after EndCheckpoint without CompleteCheckpoint requires
+  Complete before Recover. Completion can resume between moves or find
+  the new current already installed. Without that instruction, Recover
+  uses current and discards a later prepare. It never promotes a temporary
+  table on its own or silently substitutes a backup for missing current.
+
+The [metadata codec](../../crates/libs/fube-store/src/checkpoint/metadata_file.rs)
+follows `FileMetadata.cpp`, `MetadataManager.cpp` and
+`MetadataManagerFileProperties.cpp`. Each entry contains total, valid and
+deleted counts, a logical timestamp, file ID and relative base name. Entries
+are eight-byte aligned. Unlike key chunks, a metadata chunk's length excludes
+the CRC; unlike key/value file properties, metadata properties are **not**
+aligned. This profile requires the checkpoint LSN property.
+
+As in `RecoveryStoreComponent.h:85-264`, recovery chooses the highest commit
+LSN per typed key, not the highest file ID. Equal winning versions must both
+be tombstones; the greater logical timestamp wins. Tombstones hide older
+values before live enumeration. File IDs and timestamps resume from the
+respective maxima. A corrupt winning value fails on read, without fallback.
+The Rust implementation merges into an ordered map instead of keeping a
+priority queue of file enumerators.
+
+Use an exclusive work directory: after validating all current references,
+Recover trims unreferenced GUID-named `.sfk` and `.sfv` files there. It does
+not scan nested directories or delete arbitrary file names. No automatic
+file compaction is implemented. Volatile providers do not open a metadata table.
+
 ## Verification and limits
 
 Run `cargo test --locked -j1 -p fube-store -- --test-threads=1`.
@@ -212,6 +358,21 @@ across checkpoints, nonempty provider copy, secondary replication, callback
 ordering, masks and failure propagation.
 An isolated provider callback test also feeds a real checkpoint through
 successful, interrupted and retried copy installations on the same object.
+
+The [file tests](../../crates/libs/fube-store/tests/checkpoint.rs) cover
+page boundaries, large keys and values, tombstones, lazy corruption detection,
+invalid checksummed references, property extensions and no-replace creation.
+A local C++ probe with native `WriteKey`, `WriteValue`, alignment, properties,
+footer and checksum routines and local ABI/serializer adapters produced the
+same 4,188 bytes in each respective file for a three-row Int32/KBuffer
+fixture. The tests retain the checksum vectors, not the temporary probe.
+
+The [metadata tests](../../crates/libs/fube-store/tests/checkpoint/metadata.rs)
+cover empty and incremental checkpoints, restart across both renames, process
+exit after Perform, missing references and damaged metadata or values. A
+local C++ probe using native metadata, alignment, properties, footer and CRC
+routines with ABI adapters matched all 175 bytes of a one-file table. The
+codec tests retain its checksums and cover tables spanning multiple chunks.
 
 The three-replica pressure test commits two batches of 42 writes of 200 KiB
 across six keys. Each batch exceeds the default 8 MiB log. All three stores'
@@ -228,5 +389,5 @@ cargo test --locked -j1 -p fube-store --test public_store three_replicas_reclaim
 ```
 
 This is not evidence of native binary interoperability. `NoLock` and
-`ReadPast` hints, false-progress undo, durable storage, restart, backup and
+`ReadPast` hints, false-progress undo, persisted replica restart, backup and
 restore are not implemented. No onebox workload is added by this crate.

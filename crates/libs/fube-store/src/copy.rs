@@ -5,7 +5,7 @@
 //! buffers, with the copy operation byte at the end of the first buffer.
 
 use crate::{
-    codec::{Item, Kind},
+    codec::{Item, Kind, Value},
     transaction::check_cancel,
     StateSerializer,
 };
@@ -70,8 +70,7 @@ impl IOperationDataStream for Stream {
                     let mut values = Vec::new();
                     while let Some(item) = c.rows.get(c.next) {
                         let value = item
-                            .value
-                            .as_ref()
+                            .memory_value()?
                             .ok_or(Error::InvalidInput("tombstone in TStore snapshot"))?;
                         if !keys.is_empty()
                             && keys.len() + values.len() + 18 + item.key.len() + value.len() > CHUNK
@@ -159,7 +158,7 @@ impl<K: Ord + 'static> Receiver<K> {
                             kind,
                             version,
                             key: Arc::from(&rest[..size]),
-                            value: Some(Arc::from(&payload[..length])),
+                            value: Some(Value::Memory(Arc::from(&payload[..length]))),
                         },
                     );
                     input = &rest[size..];
@@ -195,7 +194,9 @@ mod tests {
                 kind: Kind::Update,
                 version: 17,
                 key: Arc::from(key.to_le_bytes()),
-                value: Some(BufferSerializer.write(&vec![8; 300 * 1024]).unwrap().into()),
+                value: Some(Value::Memory(
+                    BufferSerializer.write(&vec![8; 300 * 1024]).unwrap().into(),
+                )),
             })
             .collect();
         let stream = Stream::new(rows.into());

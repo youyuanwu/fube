@@ -274,7 +274,10 @@ use serial offline gates (no cluster, native build or nextest archive):
 CARGO_BUILD_JOBS=1 cargo test --locked -p fube-core -p fube-runtime -- --test-threads=1
 CARGO_BUILD_JOBS=1 cargo test --locked -p fube-data -p fube-txn -p fube-rap-test-support -p rust-runtime-app -- --test-threads=1
 CARGO_BUILD_JOBS=1 cargo test --locked -p fube-txn --test public_runtime -- --test-threads=1
+CARGO_BUILD_JOBS=1 cargo test --locked -p fube-log -- --test-threads=1
+CARGO_BUILD_JOBS=1 cargo test --locked -p fube-txn --test storage -- --test-threads=1
 CARGO_BUILD_JOBS=1 cargo test --locked -p fube-store -- --test-threads=1
+CARGO_BUILD_JOBS=1 cargo test --locked -p fube-store --test checkpoint -- --test-threads=1
 python3 -m unittest tests.offline.test_runtime_replication_boundary -v
 ```
 
@@ -285,7 +288,9 @@ and `replication_sdk` integration targets; pure lower algorithms remain in data.
 Optional implementation `test-hooks` is not a supported application construction
 path and is absent from default txn dependencies.
 The [TStore](runtime/FubeStore.md) tests exercise a real volatile V2 primary
-and secondary through the same public service and replica contracts.
+and secondary through the same public service and replica contracts. The
+separate `checkpoint` target checks native-format file pairs, metadata
+publication and restart without a replica.
 
 The [Hosting H1 core](cluster/RustHosting.md#implemented-h1-model) adds ordinary
 native-free registration, lookup, event/bound and RA-bridge tests to the

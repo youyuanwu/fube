@@ -35,12 +35,18 @@ pub(crate) enum PhysicalRecordType {
 /// InformationEvent.h; the volatile profile does not restore backups.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i32)]
-pub(crate) enum InformationEvent {
+pub enum InformationEvent {
+    /// Recovery finished.
     Recovered = 1,
+    /// Copy drain finished.
     CopyFinished = 2,
+    /// Replication drain finished.
     ReplicationFinished = 3,
+    /// Graceful log close.
     Closed = 4,
+    /// Primary swap boundary.
     PrimarySwap = 5,
+    /// Final record before state removal.
     RemovingState = 7,
 }
 
@@ -335,7 +341,7 @@ impl Record {
 }
 
 /// Apply the existing OperationData budgets, including native framing segments.
-pub(super) fn check_size(segments: usize, bytes: usize) -> Result<()> {
+pub(crate) fn check_size(segments: usize, bytes: usize) -> Result<()> {
     let limits = Settings::default();
     if segments > limits.operation_segments || bytes > limits.operation_bytes {
         return Err(too_large());

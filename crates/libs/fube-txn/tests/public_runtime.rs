@@ -23,6 +23,8 @@ use std::{
 use tokio::sync::oneshot;
 #[path = "support/partition_access.rs"]
 mod partition_access;
+#[path = "support/provider_recovery.rs"]
+mod provider_recovery;
 use partition_access::{AccessPartition, WriteAccess};
 
 type Events = Arc<Mutex<Vec<String>>>;
@@ -30,6 +32,7 @@ type Events = Arc<Mutex<Vec<String>>>;
 struct Providers {
     events: Events,
     objects: Mutex<BTreeMap<String, Arc<Provider>>>,
+    recovery: Option<Arc<provider_recovery::Host>>,
 }
 struct Provider {
     id: i64,
@@ -39,6 +42,7 @@ struct Provider {
     prepared: Mutex<Vec<u8>>,
     completed: Mutex<Vec<u8>>,
     apply_gate: Mutex<Option<Arc<ApplyGate>>>,
+    recovery: Option<Arc<provider_recovery::Host>>,
 }
 #[derive(Default)]
 struct ApplyGate {
@@ -71,6 +75,9 @@ impl IStateProvider2Factory for Providers {
     fn create(&self, args: &FactoryArguments) -> Result<Arc<dyn IStateProvider2>> {
         assert!(args.state_provider_id > 0);
         assert_eq!(args.type_name, "byte-fixture");
+        if let Some(host) = &self.recovery {
+            host.check_factory(args);
+        }
         self.events
             .lock()
             .unwrap()
@@ -83,6 +90,7 @@ impl IStateProvider2Factory for Providers {
             prepared: Mutex::new(vec![]),
             completed: Mutex::new(vec![]),
             apply_gate: Mutex::new(None),
+            recovery: self.recovery.clone(),
         });
         self.objects
             .lock()
@@ -148,10 +156,13 @@ impl IStateProvider2 for Provider {
     fn initialize(
         &self,
         owner: Weak<dyn ITransactionalReplicator>,
-        _: &Path,
+        folder: &Path,
         children: Option<&[Arc<dyn IStateProvider2>]>,
     ) -> Result<()> {
         assert!(owner.upgrade().is_some());
+        if let Some(host) = &self.recovery {
+            host.check_initialize(self.id, &owner, folder);
+        }
         if self.name == "fabric:/public" {
             let children = children.unwrap();
             assert_eq!(children.len(), 1);
@@ -181,12 +192,23 @@ impl IStateProvider2 for Provider {
     callback!(perform_checkpoint, "perform");
     fn complete_checkpoint(&self, _: Cancellation) -> ApiFuture<'_, ()> {
         Box::pin(async move {
+            if let Some(host) = &self.recovery {
+                host.complete(self.id)?;
+            }
             *self.completed.lock().unwrap() = self.prepared.lock().unwrap().clone();
             self.event("complete");
             Ok(())
         })
     }
-    callback!(recover_checkpoint, "recover");
+    fn recover_checkpoint(&self, _: Cancellation) -> ApiFuture<'_, ()> {
+        Box::pin(async move {
+            self.event("recover");
+            if let Some(host) = &self.recovery {
+                *self.state.lock().unwrap() = host.recover(self.id)?;
+            }
+            Ok(())
+        })
+    }
     fn backup_checkpoint(&self, _: PathBuf, _: Cancellation) -> ApiFuture<'_, ()> {
         Box::pin(async { Err(Error::InvalidInput("fixture backup unsupported")) })
     }
@@ -245,13 +267,24 @@ impl IStateProvider2 for Provider {
         &self,
         lsn: i64,
         tx: Arc<dyn TransactionBase>,
-        _: ApplyContext,
-        _: Option<OperationData>,
+        context: ApplyContext,
+        metadata: Option<OperationData>,
         data: Option<OperationData>,
     ) -> ApiFuture<'_, Option<Arc<dyn OperationContext>>> {
         Box::pin(async move {
             assert!(lsn > 0);
             assert!(tx.get_commit_sequence_number() >= lsn);
+            if self.recovery.is_some() {
+                assert_eq!(context, ApplyContext::RecoveryRedo);
+                assert!(!tx.get_is_primary_transaction());
+                assert_eq!(tx.get_state(), TransactionState::Active);
+                assert_eq!(metadata.unwrap().to_segments(), [vec![], vec![7]]);
+                self.event(format!(
+                    "redo-{}-{lsn}-{}",
+                    tx.get_transaction_id(),
+                    tx.get_commit_sequence_number()
+                ));
+            }
             let data = data.ok_or(Error::InvalidInput("fixture redo required"))?;
             let gate = self.apply_gate.lock().unwrap().take();
             if let Some(gate) = gate {
@@ -276,6 +309,9 @@ impl IStateProvider2 for Provider {
             .downcast_ref::<Capture>()
             .unwrap();
         self.event(format!("unlock-{}", context.0));
+        if let Some(host) = &self.recovery {
+            host.unlock(self.id)?;
+        }
         Ok(())
     }
 }

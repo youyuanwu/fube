@@ -7,14 +7,15 @@
 
 use super::{
     checkpoint::await_all,
-    provider::{CopiedMetadata, ProviderEntry, ProviderMode},
+    provider::{CopiedMetadata, ProviderDirectory, ProviderEntry, ProviderMode},
+    registry::Registry,
     registry_codec::Metadata,
     runtime_owner::ProviderOwner,
     status::Status,
 };
 use crate::{
     ApiFuture, Cancellation, FactoryArguments, IStateProvider2, IStateProvider2Factory,
-    ITransactionManager, ITransactionalReplicator, ReplicaRole, Result, StateProviderId,
+    ITransactionalReplicator, ReplicaRole, Result, StateProviderId,
 };
 use std::{
     collections::BTreeMap,
@@ -24,8 +25,13 @@ use std::{
 
 type Provider = Arc<dyn IStateProvider2>;
 
+mod recovery;
+pub use recovery::RecoveredProviders;
+
 pub(super) struct StateManager {
-    owner: Arc<ProviderOwner>,
+    owner: Arc<dyn ITransactionalReplicator>,
+    registry: Arc<Registry>,
+    directory: Arc<ProviderDirectory>,
     factory: Option<Arc<dyn IStateProvider2Factory>>,
     identity: (uuid::Uuid, i64),
     work_folder: PathBuf,
@@ -40,6 +46,8 @@ impl StateManager {
         work_folder: PathBuf,
     ) -> Self {
         Self {
+            registry: owner.registry.clone(),
+            directory: owner.manager.directory.clone(),
             owner,
             factory,
             identity,
@@ -68,9 +76,8 @@ impl StateManager {
         provider: &Provider,
         children: &[Provider],
     ) -> Result<()> {
-        let owner: Arc<dyn ITransactionalReplicator> = self.owner.clone();
         provider.initialize(
-            Arc::downgrade(&owner),
+            Arc::downgrade(&self.owner),
             &self.work_folder.join(id.to_string()),
             (!children.is_empty()).then_some(children),
         )
@@ -82,30 +89,13 @@ impl StateManager {
         cancellation: Cancellation,
     ) -> Result<()> {
         let mut objects = supplied.iter().cloned().collect::<BTreeMap<_, _>>();
-        let rows = self.owner.registry.rows();
+        let rows = self.registry.rows();
         for row in &rows {
             if let std::collections::btree_map::Entry::Vacant(entry) = objects.entry(row.id) {
                 entry.insert(self.create_provider(row)?);
             }
         }
-        // Initial metadata has already been checked for missing parents and cycles.
-        let mut ordered = rows
-            .iter()
-            .map(|row| {
-                let mut depth = 0;
-                let mut parent = row.parent;
-                while parent != 0 {
-                    parent = rows
-                        .iter()
-                        .find(|r| r.id == parent)
-                        .expect("validated parent")
-                        .parent;
-                    depth += 1;
-                }
-                (depth, row)
-            })
-            .collect::<Vec<_>>();
-        ordered.sort_by_key(|(depth, _)| std::cmp::Reverse(*depth));
+        let mut ordered = Self::initialization_order(&rows);
         for (_, row) in &ordered {
             let children = rows
                 .iter()
@@ -134,6 +124,28 @@ impl StateManager {
         Ok(())
     }
 
+    fn initialization_order(rows: &[Metadata]) -> Vec<(usize, &Metadata)> {
+        // Initial metadata has already been checked for missing parents and cycles.
+        let mut ordered = rows
+            .iter()
+            .map(|row| {
+                let mut depth = 0;
+                let mut parent = row.parent;
+                while parent != 0 {
+                    parent = rows
+                        .iter()
+                        .find(|r| r.id == parent)
+                        .expect("validated parent")
+                        .parent;
+                    depth += 1;
+                }
+                (depth, row)
+            })
+            .collect::<Vec<_>>();
+        ordered.sort_by_key(|(depth, _)| std::cmp::Reverse(*depth));
+        ordered
+    }
+
     fn adopt(&self, row: &Metadata, provider: &Provider) -> Result<()> {
         let mut opened = self.opened.lock().unwrap();
         if opened.len() >= 128 {
@@ -143,7 +155,7 @@ impl StateManager {
             return Err(Status::InvalidOperation.error());
         }
         opened.push((row.id, provider.clone()));
-        self.owner.manager.directory.entries.lock().unwrap().insert(
+        self.directory.entries.lock().unwrap().insert(
             row.id,
             ProviderEntry {
                 provider: provider.clone(),
@@ -178,7 +190,7 @@ impl StateManager {
         provider.open(Cancellation::default()).await?;
         let ready = async {
             provider.recover_checkpoint(Cancellation::default()).await?;
-            let role = self.owner.manager.get_role();
+            let role = self.owner.get_role();
             match role {
                 ReplicaRole::ActiveSecondary => {
                     provider
@@ -204,9 +216,7 @@ impl StateManager {
         provider: Provider,
         copy: bool,
     ) -> Result<Vec<CopiedMetadata>> {
-        let manager = &self.owner.registry.metadata;
-        self.initialize(row.id, &provider, &manager.staged_children(row.id))?;
-        let tree = manager.stage(row, provider)?;
+        let tree = self.stage(row, provider)?;
         let mut installed = Vec::new();
         for (row, provider) in tree {
             // Full copy adopts immediately after Open. Redo must instead
@@ -221,7 +231,7 @@ impl StateManager {
                 id: row.id,
                 mode: row.mode,
             };
-            manager.publish_provider(row);
+            self.registry.metadata.publish_provider(row);
             if copy && metadata.mode == ProviderMode::Active {
                 provider.recover_checkpoint(Cancellation::default()).await?;
                 provider
@@ -234,12 +244,18 @@ impl StateManager {
         Ok(installed)
     }
 
+    fn stage(&self, row: Metadata, provider: Provider) -> Result<Vec<(Metadata, Provider)>> {
+        let manager = &self.registry.metadata;
+        self.initialize(row.id, &provider, &manager.staged_children(row.id))?;
+        manager.stage(row, provider)
+    }
+
     pub(super) async fn resurrect(&self, provider: &Provider) -> Result<()> {
         provider.begin_setting_current_state().await?;
         provider
             .end_setting_current_state(Cancellation::default())
             .await?;
-        if self.owner.manager.get_role() == ReplicaRole::ActiveSecondary {
+        if self.owner.get_role() == ReplicaRole::ActiveSecondary {
             provider
                 .change_role(ReplicaRole::ActiveSecondary, Cancellation::default())
                 .await?;
@@ -273,15 +289,7 @@ impl StateManager {
     ) -> Result<()> {
         let mut active = Vec::new();
         let mut deleted = Vec::new();
-        for entry in self
-            .owner
-            .manager
-            .directory
-            .entries
-            .lock()
-            .unwrap()
-            .values()
-        {
+        for entry in self.directory.entries.lock().unwrap().values() {
             if entry.mode == ProviderMode::Active {
                 active.push(entry.provider.clone());
             } else if role == ReplicaRole::None {
@@ -308,7 +316,7 @@ impl StateManager {
     }
 
     pub(super) async fn retire(&self, id: StateProviderId) -> Result<()> {
-        let directory = &self.owner.manager.directory;
+        let directory = &self.directory;
         let provider = directory.entry(id)?.provider;
         provider
             .change_role(ReplicaRole::None, Cancellation::default())

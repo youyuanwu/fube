@@ -6,6 +6,9 @@ the [classic V1 replicator](FubeData.md). The service supplies providers;
 V2 supplies the transaction decision, ordered replay and checkpoint protocol.
 The [deployed workload](#onebox-workload) runs three Rust replicas under
 native Service Fabric (SF), not a mix of Rust and native V2 engines.
+The [standalone physical log](#standalone-physical-log) and [State Manager
+checkpoint files](#standalone-state-manager-checkpoints) are separate blocking
+storage APIs, not a persisted replica profile.
 
 ## Ownership
 
@@ -197,11 +200,11 @@ map. SF's source retries failed End calls while eligible.
 ## Provider ownership
 
 `TransactionBase::AddLockContext` is independent of write admission: primary
-and secondary transactions can both register disposal work. For the volatile
-runtime, the Rust-only `extensions::add_provider_lock_context` helper checks
-the replica's transaction object before delegating to that operation. The
-registry uses the same check before accepting transactional mutations.
-No transaction-manager lookup is exposed on the native interfaces.
+and secondary transactions can both register disposal work. TStore registers
+its lock context directly on the supplied transaction (`Store.h:378-395`,
+`TransactionBase.cpp:243-247`). The caller must use the transaction with the
+replica that issued it. Neither session binding nor registry write entry
+looks up the issuing transaction manager.
 
 The registry coordinates transactions, replay and copy packets. The metadata
 manager owns provider identities, pending and deleted rows, child staging,
@@ -259,6 +262,210 @@ require transaction commit or Apply. The volatile writer settles contiguous
 flushes inline and releases each V1 capture before polling again. Native
 asynchronous storage can overlap outstanding acknowledgments.
 
+## Standalone physical log
+
+[`fube_txn::storage`](../../crates/libs/fube-txn/src/storage.rs) writes and
+reads V2 frames over [KTL logical streams](FubeLog.md). It is independent of
+the service runtime. Run it off the service reactor. Use the container and
+stream UUIDs consistently across opens.
+
+```rust
+use fube_log::{Geometry, RvdContainer, RvdWriter};
+use fube_txn::{storage::{PhysicalLogReader, PhysicalLogWriter, RecordData}, Result};
+use std::path::Path;
+use uuid::Uuid;
+
+fn example(path: &Path, log_id: Uuid, stream_id: Uuid) -> Result<()> {
+    let mut file = RvdWriter::create_sparse(path, log_id, "V2", 256 << 20, Geometry::default())?;
+    let mut writer = PhysicalLogWriter::create(&mut file, stream_id)?;
+    let barrier = writer.append(RecordData::Barrier(1))?;
+    let end = writer.flush()?;
+    drop(file);
+
+    let log = RvdContainer::open(path, log_id)?;
+    let recovered = log.recover_physical_log()?.expect("marked bootstrap");
+    let reader = PhysicalLogReader::new(log.open_logical_stream(&recovered.directory, stream_id)?);
+    reader.validate()?;
+    assert_eq!(reader.read_previous(end)?, Some(barrier));
+    Ok(())
+}
+```
+
+`create` writes Indexing, UpdateEpoch, BeginCheckpoint, Barrier, EndCheckpoint
+and CompleteCheckpoint at the first marker, then marks Recovered separately.
+The resulting seven frames occupy 700 bytes. The memory log and standalone
+writer share the [physical frame codec](../../crates/libs/fube-txn/src/storage/codec.rs).
+V2 byte positions are offsets in the logical stream, **not** RVD physical
+addresses or ASNs. Every frame advances its PSN. Ordinary transaction records
+and barriers advance the LSN; UpdateEpoch and physical records reuse it.
+`append` returns the assigned record, not a commit receipt. `flush` returns
+the exclusive **byte** boundary of the marked batch. Dropping does not flush.
+An admitted I/O failure is uncertain and fences that writer.
+
+`read_at` and `read_previous` check the leading and trailing little-endian
+length words, bounded inherited sections, nullable segmented operation data
+and backward offsets. The reader returns absolute positions. `records()`
+scans forward with bounded read-ahead. `validate()` additionally checks the
+sequence and link history, including transaction parents, the earliest
+pending Begin and the checkpoint and truncation anchors. Inspecting a log
+does not advance the process transaction-ID generator.
+
+For continuation, use `RvdWriter::resume` followed by
+`PhysicalLogWriter::resume(&mut file, stream_id)`. V2 validates the marked
+history while holding the KTL writer lock. It reconstructs physical links,
+open transaction positions and checkpoint stages, not service transactions
+or provider objects. An EndCheckpoint without CompleteCheckpoint remains
+pending; the writer never claims to have published provider state. A
+RemovingState history cannot resume. A TruncateHead record advances the V2
+head identity, not the KTL storage boundary. After KTL head truncation the
+first retained frame must be an index at or before the current V2 head.
+Superseded checkpoints and intermediate heads can refer to retired bytes;
+the current index and the entire replay range must still be present.
+
+### Standalone checkpoint recovery
+
+[`PhysicalLogReader::recover`](../../crates/libs/fube-txn/src/storage/recovery.rs)
+follows the marked tail's physical links back through truncations and any
+CompleteCheckpoint to the latest EndCheckpoint. A terminal RemovingState
+returns `Recovery::RemovingState` rather than a replay plan. Otherwise
+`Recovery::Replay(plan)` borrows the reader and exposes `plan.info()`:
+
+- An unfinished BeginCheckpoint does not replace the prior checkpoint.
+  An explicit Recovered event abandons that unfinished prepare.
+- A durable EndCheckpoint selects its BeginCheckpoint, whose LSN must be
+  stable. If `complete_checkpoint` is absent, finish publishing the provider
+  files before replay. The storage API neither publishes files nor appends a
+  completion record on the caller's behalf.
+- The forward scan checks the retained index, physical links and transaction
+  parents, reconstructs open chains and extends the checkpoint progress vector.
+  The tail LSN, PSN and last stable LSN are separate frontiers.
+
+`plan.replay(callback)` starts at the earliest pending Begin recorded by
+the checkpoint, or the checkpoint itself. It visits committed transactions
+in commit order. A commit **after** the checkpoint replays the entire chain
+in original operation order, even if individual operations predate the
+checkpoint. Each callback receives the original operation LSN and the shared
+commit LSN. The scan keeps positions rather than pending payloads and skips
+covered commits, aborts and unfinished transactions. Callback failure stops
+replay without rolling back earlier callbacks. These are standalone redo
+inputs, not State Manager Apply/Unlock calls or proof of replication.
+
+The layout follows SF `logrecordlib/LogRecord.cpp` and its derived record
+classes, and `loggingreplicator/LogManager.cpp` and `PhysicalLogWriter.cpp`.
+Recovery follows `RecoveryManager.cpp`, `LogRecordsMap.cpp` and the ordinary
+transaction branches of `OperationProcessor.cpp`.
+The [storage tests](../../crates/libs/fube-txn/tests/storage.rs) exercise
+forward and reverse reads, interleaved commits across checkpoints, interrupted
+publication, continuation after KTL truncation, damaged links inside valid KTL
+data, log exhaustion and abrupt process exit during prepare or an unmarked
+frame. These are Rust storage checks, not a native V2 mount or crash recovery
+of a running replica.
+
+### Standalone State Manager checkpoints
+
+[`StateManagerCheckpoint`](../../crates/libs/fube-txn/src/storage/checkpoint.rs)
+stores the registry separately from KTL and from provider-owned data. Use one
+trusted, existing directory per replica and the authoritative V2 log for that
+replica. The log does not encode the registry's partition and replica IDs.
+The handle takes an exclusive advisory directory lock, not a lock shared with
+native SF. Run these blocking calls outside the service reactor.
+
+1. Open the marked log and call `reader.recover()`. Only for `Recovery::Replay`
+   call `StateManagerCheckpoint::recover(directory, partition, replica, &plan)`.
+   The first zero-LSN checkpoint can initialize an empty registry. A missing
+   noninitial checkpoint is not treated as empty.
+2. `metadata()` exposes the published provider IDs, parents, names, types,
+   initialization buffers and creation/deletion LSNs. Registry-only recovery
+   does not instantiate providers or write to the V2 log. Use the provider
+   recovery path below to finish provider publication and recover their data
+   **before** replay.
+3. For a new checkpoint, capture these rows at BeginCheckpoint and call
+   `perform_checkpoint(&begin, &rows)`. It syncs `StateManager.tmp` without
+   changing the published snapshot. Mark EndCheckpoint only after both
+   registry and provider file preparation succeed.
+4. In normal operation complete providers first. Obtain a fresh reader and
+   plan under the same KTL writer lock, then call `complete_checkpoint(&plan)`.
+   The staged Begin position and LSN must match the marked EndCheckpoint.
+   Move `StateManager.cpt` to `StateManager.bkp`, move the temporary file to
+   current and remove the backup, syncing the directory after each change.
+   Only then may the caller append and mark CompleteCheckpoint.
+
+On restart, a completed checkpoint selects current and discards a later
+uncommitted prepare. An EndCheckpoint without CompleteCheckpoint instead
+authorizes finishing the registry moves **before** provider recovery.
+If temporary is gone, current must already match the selected LSN. A damaged
+staged file is not a reason to fall back to an older snapshot. After an
+uncertain write or publication failure, drop the handle and recover again.
+
+[TStore metadata publication](FubeStore.md#metadata-publication-and-recovery)
+uses the same [file replacement helper](../../crates/libs/fube-txn/src/storage/checkpoint_files.rs)
+in the provider's own directory. The helper owns file operations and sync
+ordering, not the decision to complete an interrupted checkpoint.
+
+The [file codec](../../crates/libs/fube-txn/src/storage/checkpoint/file.rs)
+follows SF `statemanager/CheckpointFile.cpp`, `CheckpointFileProperties.cpp`
+and `utilities/FileBlock.h`. It shares native copy row encoding, groups
+whole checksummed rows at 32 KiB and writes a block-size table, named
+properties and version-1 footer. SF Utilities CRC64 is MSB-first, **not** the
+KTL checksum. This profile accepts up to 64 active and delay-deleted rows in
+total, requires `checkpointlsn`, and excludes stale and managed-format rows.
+
+The [checkpoint tests](../../crates/libs/fube-txn/tests/storage/checkpoint.rs)
+cover multiple blocks, hierarchy, soft deletes, identity checks, corruption
+and reopen at each move boundary. A local C++ probe using native metadata,
+properties, footer and CRC routines with ABI and memory-writer adapters
+matched all 277 bytes of the single-provider file. The tests retain its four
+checksum vectors. This is not a native State Manager mount or power-loss test.
+
+### Standalone provider recovery
+
+For a `Recovery::Replay(plan)`, use
+[`RecoveredProviders::recover`](../../crates/libs/fube-txn/src/kernel/state_manager/recovery.rs)
+**instead of** holding a separate registry checkpoint handle:
+
+```rust
+let providers = RecoveredProviders::recover(
+    directory, partition_id, replica_id, &plan, owner, factory,
+).await?;
+let provider = providers.get("fabric:/example")?;
+// Inspect the provider through its own API.
+providers.close().await;
+```
+
+Supply a live `Arc<dyn ITransactionalReplicator>` for this replica and an
+`Arc<dyn IStateProvider2Factory>`. The session retains the owner and passes
+its weak reference to Initialize. Recovery builds a separate provider map;
+it does not register those providers on the owner, grant a role or change
+the owner's persistence settings. Use a dedicated work directory and run off
+the service reactor: the provider callbacks are asynchronous but file access
+is blocking.
+
+As in SF `StateManager::OnServiceOpenAsync`, recover the registry first.
+Initialize children before parents using the recorded IDs and per-ID work
+directories. Open active and soft-deleted objects before completing any
+interrupted checkpoint on **active** objects, then recover their checkpoints.
+The Rust path runs callbacks sequentially within these stages. It does not
+delete unreferenced provider directories.
+
+`Operation::named` wraps provider metadata for log writes. Registry insert
+and remove operations use `Operation::insert_provider` and `remove_provider`.
+Replay uses the same named routing, registry locks and idempotency checks as
+live replication. A committed insert initializes its child tree and runs
+Open and RecoverCheckpoint without ChangeRole. Soft deletes stop subsequent
+Apply by ID. `metadata()` includes retained deletes; `get()` does not.
+
+For each committed transaction, dispatch `RecoveryRedo` with the original
+operation LSN and the transaction's commit LSN. Unlock returned contexts in
+operation order after the chain, including earlier contexts when Apply fails.
+Recovery errors abort opened providers rather than exposing partial state.
+Explicit Close falls back to Abort on failure; dropping the session aborts
+remaining opened objects. The caller remains responsible for writing any
+missing CompleteCheckpoint and the Recovered event after successful recovery.
+
+The [public recovery tests](../../crates/libs/fube-txn/tests/support/provider_recovery.rs)
+use a normally constructed volatile caller, a file-backed test provider and
+real KTL logs. This is not persisted replica Open or persistent TStore.
+
 ## Failures and limits
 
 Ordinary transaction retries cover no write quorum, reconfiguration pending,
@@ -287,7 +494,7 @@ sentinel (`TRConfigMacros.h`, `TransactionalReplicatorSettings::GetMinLogSizeInM
 Rust does not rescale explicit settings or guarantee progress at exhaustion:
 pending transactions and pinned readers can still prevent reclamation.
 
-Unsupported: persisted Open and restart recovery, false-progress undo,
+Unsupported in the runtime: persisted Open and replica restart recovery, false-progress undo,
 atomic and redo-only execution, managed formats, backup/restore, public
 transaction and state-manager change handlers, and Reliable Collections.
 [Dictionary notifications](FubeStore.md#dictionary-change-notifications) are

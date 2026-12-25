@@ -38,6 +38,7 @@ pub(crate) mod runtime_owner;
 mod secondary_drain_manager;
 pub(crate) mod state;
 mod state_manager;
+pub use state_manager::RecoveredProviders;
 pub(crate) mod status;
 pub(crate) mod transaction;
 mod transaction_manager;

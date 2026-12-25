@@ -4,10 +4,16 @@
 use super::{
     identity,
     map::RecordNode,
-    record::{InformationEvent, PhysicalRecordType, Record, RecordKind},
+    record::{InformationEvent, Record, RecordKind},
     status::Status,
 };
-use crate::{Epoch, Error, Result};
+use crate::{
+    storage::{
+        codec::{frame, Layout},
+        LogHead, RecordData,
+    },
+    Epoch, Error, Result,
+};
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::Arc,
@@ -16,12 +22,17 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub(crate) const CHUNK: usize = 64 * 1024;
 
+/// One checkpoint progress-vector entry, in epoch order.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ProgressEntry {
-    pub(crate) epoch: Epoch,
-    pub(crate) lsn: i64,
-    pub(crate) primary: i64,
-    pub(crate) ticks: i64,
+pub struct ProgressEntry {
+    /// Replication epoch.
+    pub epoch: Epoch,
+    /// Last logical sequence number before this epoch.
+    pub lsn: i64,
+    /// Primary replica identity, or the native sentinel.
+    pub primary: i64,
+    /// Native timestamp in 100-nanosecond ticks.
+    pub ticks: i64,
 }
 pub(crate) fn zero_vector() -> Vec<ProgressEntry> {
     vec![ProgressEntry {
@@ -196,35 +207,14 @@ impl MemoryLog {
     }
     fn logical_sections(&self, node: &Arc<RecordNode>) -> Result<Vec<Vec<u8>>> {
         let record = node.record();
-        let wire = record.encode()?;
-        let mut sections = wire.to_segments();
-        sections.insert(1, self.common_physical()?);
-        if record.transaction_id().is_some() {
-            let parent = node
-                .parent()
-                .map(|parent| {
-                    self.entries
-                        .iter()
-                        .find(|entry| {
-                            entry
-                                .logical
-                                .as_ref()
-                                .is_some_and(|old| Arc::ptr_eq(old, &parent))
-                        })
-                        .map(|entry| entry.position)
-                        .ok_or(Error::InvalidInput("physical parent is not retained"))
-                })
-                .transpose()?;
-            sections.insert(
-                4,
-                section(
-                    &parent
-                        .map_or(0, |position| self.tail_position - position)
-                        .to_le_bytes(),
-                ),
-            );
-        }
-        Ok(sections)
+        let parent = node
+            .parent()
+            .map(|parent| {
+                self.position_of(&parent)
+                    .ok_or(Error::InvalidInput("physical parent is not retained"))
+            })
+            .transpose()?;
+        self.layout()?.logical(record, parent)
     }
     pub(crate) fn preflight_logical(&self, node: &Arc<RecordNode>) -> Result<()> {
         if let Some(error) = &self.logging_error {
@@ -254,44 +244,19 @@ impl MemoryLog {
         debug_assert_eq!(self.entries.back().unwrap().position, position);
         Ok(())
     }
-    fn common_physical(&self) -> Result<Vec<u8>> {
-        let next_psn = self
-            .psn
-            .checked_add(1)
-            .ok_or(Error::ResourceLimit("physical sequence exhausted"))?;
-        Ok(section(
-            &[
-                next_psn.to_le_bytes().to_vec(),
-                (self.physical.map_or(0, |p| self.tail_position - p))
-                    .to_le_bytes()
-                    .to_vec(),
-            ]
-            .concat(),
-        ))
+    fn layout(&self) -> Result<Layout> {
+        Ok(Layout {
+            position: self.tail_position,
+            psn: self
+                .psn
+                .checked_add(1)
+                .ok_or(Error::ResourceLimit("physical sequence exhausted"))?,
+            previous: self.physical,
+            linked: self.linked,
+        })
     }
-    fn physical_record(
-        &mut self,
-        kind: PhysicalRecordType,
-        lsn: i64,
-        fields: Vec<Vec<u8>>,
-    ) -> Result<u64> {
-        let mut sections = vec![
-            section(
-                &[
-                    (kind as i32).to_le_bytes().to_vec(),
-                    lsn.to_le_bytes().to_vec(),
-                ]
-                .concat(),
-            ),
-            self.common_physical()?,
-            section(
-                &self
-                    .linked
-                    .map_or(0, |p| self.tail_position - p)
-                    .to_le_bytes(),
-            ),
-        ];
-        sections.extend(fields);
+    fn physical_record(&mut self, lsn: i64, data: RecordData) -> Result<u64> {
+        let sections = self.layout()?.sections(lsn, &data, None)?;
         self.write(lsn, sections, true)
     }
     fn write(&mut self, lsn: i64, sections: Vec<Vec<u8>>, physical: bool) -> Result<u64> {
@@ -307,15 +272,7 @@ impl MemoryLog {
         }
         #[cfg(test)]
         let native_type = i32::from_le_bytes(sections[0][4..8].try_into().unwrap());
-        let body: Vec<_> = sections.into_iter().flatten().collect();
-        let size = u32::try_from(body.len())
-            .map_err(|_| Error::ResourceLimit("physical frame too large"))?;
-        let frame = [
-            size.to_le_bytes().as_slice(),
-            body.as_slice(),
-            size.to_le_bytes().as_slice(),
-        ]
-        .concat();
+        let frame = frame(sections)?;
         self.check_frame(frame.len())?;
         let storage = if physical {
             Some(Retention {
@@ -365,17 +322,7 @@ impl MemoryLog {
         Ok(position)
     }
     pub(crate) fn indexing(&mut self, lsn: i64, epoch: Epoch) -> Result<u64> {
-        let position = self.physical_record(
-            PhysicalRecordType::Indexing,
-            lsn,
-            vec![section(
-                &[
-                    epoch.data_loss_number.to_le_bytes(),
-                    epoch.configuration_number.to_le_bytes(),
-                ]
-                .concat(),
-            )],
-        )?;
+        let position = self.physical_record(lsn, RecordData::Indexing(epoch))?;
         self.indices.insert(position, (self.psn, lsn, epoch));
         if position == 0 {
             self.head_record = (position, self.psn, lsn, epoch);
@@ -423,19 +370,14 @@ impl MemoryLog {
             position
         };
         let epoch = earliest.map_or_else(|| self.vector.last().unwrap().epoch, |n| n.epoch());
-        let mut fields = vector_bytes(&self.vector);
-        fields.extend((position - reader_position).to_le_bytes());
-        fields.extend(epoch.data_loss_number.to_le_bytes());
-        fields.extend(epoch.configuration_number.to_le_bytes());
-        fields.extend([0; 16]); // required no-backup GUID scalar, not backup support
-        fields.extend([0; 24]); // zero backup epoch and LSN
-        fields.extend([0; 8]); // u32 count and u32 size
-        fields.extend(self.periodic_times.0.to_le_bytes());
-        fields.extend(self.periodic_times.1.to_le_bytes());
         self.physical_record(
-            PhysicalRecordType::BeginCheckpoint,
             lsn,
-            vec![section(&fields)],
+            RecordData::BeginCheckpoint {
+                vector: self.vector.clone(),
+                earliest_pending: earliest.map(|_| reader_position),
+                epoch,
+                periodic_times: self.periodic_times,
+            },
         )?;
         let cp = Checkpoint {
             lsn,
@@ -450,18 +392,14 @@ impl MemoryLog {
         self.pending_ended = false;
         Ok(cp)
     }
-    fn head_fields(&self) -> Vec<u8> {
+    fn head_fields(&self) -> LogHead {
         let (position, psn, lsn, epoch) = self.head_record;
-        section(
-            &[
-                epoch.data_loss_number.to_le_bytes().to_vec(),
-                epoch.configuration_number.to_le_bytes().to_vec(),
-                lsn.to_le_bytes().to_vec(),
-                psn.to_le_bytes().to_vec(),
-                (self.tail_position - position).to_le_bytes().to_vec(),
-            ]
-            .concat(),
-        )
+        LogHead {
+            position,
+            psn,
+            lsn,
+            epoch,
+        }
     }
     pub(crate) fn end_checkpoint(&mut self) -> Result<()> {
         if self.pending_ended {
@@ -471,19 +409,13 @@ impl MemoryLog {
             .pending
             .clone()
             .ok_or(Error::InvalidInput("end lacks begin checkpoint"))?;
-        let fields = section(
-            &[
-                cp.stable.to_le_bytes().to_vec(),
-                (self.tail_position - cp.begin_position)
-                    .to_le_bytes()
-                    .to_vec(),
-            ]
-            .concat(),
-        );
         let position = self.physical_record(
-            PhysicalRecordType::EndCheckpoint,
             self.tail_lsn,
-            vec![self.head_fields(), fields],
+            RecordData::EndCheckpoint {
+                head: self.head_fields(),
+                stable: cp.stable,
+                begin: cp.begin_position,
+            },
         )?;
         self.linked = Some(position);
         self.pending_ended = true;
@@ -499,9 +431,8 @@ impl MemoryLog {
             return Err(Error::InvalidInput("complete lacks ended checkpoint"));
         }
         let position = self.physical_record(
-            PhysicalRecordType::CompleteCheckpoint,
             self.tail_lsn,
-            vec![self.head_fields(), section(&[])],
+            RecordData::CompleteCheckpoint(self.head_fields()),
         )?;
         // ReplicatedLogManager.cpp:263–275 advances the linked physical identity
         // to CompleteCheckpoint; following Information/Indexing must use it.
@@ -515,11 +446,7 @@ impl MemoryLog {
         self.pending_ended = false;
     }
     pub(crate) fn information(&mut self, event: InformationEvent) -> Result<()> {
-        self.physical_record(
-            PhysicalRecordType::Information,
-            self.tail_lsn,
-            vec![section(&(event as i32).to_le_bytes())],
-        )?;
+        self.physical_record(self.tail_lsn, RecordData::Information(event))?;
         Ok(())
     }
     pub(crate) fn flush(&mut self) {
@@ -623,11 +550,13 @@ impl MemoryLog {
         }
         let old = self.head_record;
         self.head_record = (position, psn, lsn, epoch);
-        let fields = section(&[vec![0], self.periodic_times.1.to_le_bytes().to_vec()].concat());
         match self.physical_record(
-            PhysicalRecordType::TruncateHead,
             self.tail_lsn,
-            vec![self.head_fields(), fields],
+            RecordData::TruncateHead {
+                head: self.head_fields(),
+                stable: false,
+                ticks: self.periodic_times.1,
+            },
         ) {
             Ok(linked) => {
                 self.linked = Some(linked);
@@ -675,19 +604,16 @@ impl MemoryLog {
         if position > pinned || position >= anchor || position <= self.head {
             return Ok(false);
         }
-        let fields = section(
-            &[
-                vec![1],
-                identity::native_system_time()?.to_le_bytes().to_vec(),
-            ]
-            .concat(),
-        );
+        let ticks = identity::native_system_time()?;
         let old_head = self.head_record;
         self.head_record = (position, psn, lsn, epoch);
         let linked = match self.physical_record(
-            PhysicalRecordType::TruncateHead,
             self.tail_lsn,
-            vec![self.head_fields(), fields],
+            RecordData::TruncateHead {
+                head: self.head_fields(),
+                stable: true,
+                ticks,
+            },
         ) {
             Ok(linked) => linked,
             Err(error) => {
@@ -739,13 +665,37 @@ impl MemoryLog {
         Ok(vec![epoch, barrier])
     }
 }
-fn section(fields: &[u8]) -> Vec<u8> {
-    [(fields.len() as u32 + 4).to_le_bytes().as_slice(), fields].concat()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn durable_and_volatile_bootstrap_bytes_match() {
+        use crate::storage::{PhysicalLogReader, PhysicalLogWriter};
+        use fube_log::{Geometry, RvdWriter};
+        let id = uuid::Uuid::new_v4();
+        let stream_id = uuid::Uuid::new_v4();
+        let path = std::env::temp_dir().join(format!("v2-bootstrap-{id}.log"));
+        let mut container =
+            RvdWriter::create_sparse(&path, id, "V2", 256 << 20, Geometry::default()).unwrap();
+        std::fs::remove_file(path).unwrap();
+        PhysicalLogWriter::create(&mut container, stream_id).unwrap();
+        let reader = PhysicalLogReader::new(container.recovered_logical_stream(stream_id).unwrap());
+        let RecordData::BeginCheckpoint { periodic_times, .. } =
+            reader.records().nth(2).unwrap().unwrap().data
+        else {
+            panic!("expected bootstrap BeginCheckpoint");
+        };
+        let mut clock = [periodic_times.0, periodic_times.1].into_iter();
+        let mut memory = MemoryLog::new(512 * 1024).unwrap();
+        memory
+            .bootstrap_with_clock(|| Ok(clock.next().unwrap()))
+            .unwrap();
+        let mut bytes = vec![0; reader.end() as usize];
+        let stream = container.recovered_logical_stream(stream_id).unwrap();
+        assert_eq!(stream.read_at(0, &mut bytes).unwrap(), bytes.len());
+        assert_eq!(bytes, memory.read(0, memory.tail_position as usize));
+    }
+
     #[test]
     fn native_bootstrap_physical_bytes_psn_offsets_and_frontiers() {
         let mut log = MemoryLog::new(1024 * 1024).unwrap();
