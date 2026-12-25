@@ -61,12 +61,12 @@ pub(super) struct ReplicatorOperations {
 }
 
 impl ReplicatorOperations {
-    pub(super) fn reopen(&mut self) {
+    pub(super) fn next_generation(&self) -> Self {
         // Even delayed cleanup from a previous generation must not match a new remote.
-        *self = Self {
+        Self {
             sequence: self.sequence,
             ..Self::default()
-        };
+        }
     }
 
     pub(super) fn next_sequence(&mut self) -> Result<u64> {

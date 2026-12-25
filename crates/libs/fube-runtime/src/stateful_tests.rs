@@ -340,6 +340,9 @@ impl IReplicator for ReplicatorFixture {
     fn close(&self, _: Cancellation) -> ServiceFuture<'_, ()> {
         Box::pin(async move {
             self.0.record("replicatorClose");
+            if self.1 == 3 {
+                return Err(Error::Protocol("controlled replicator close failure"));
+            }
             Ok(())
         })
     }
@@ -1014,6 +1017,12 @@ async fn stateful_failed_open_fences_handle_and_abort_preserves_stateless_siblin
         ]
     );
     assert_eq!(h.engine.metrics().snapshot().abort_callbacks, 2);
+    h.engine.shared.stateful.wait_idle([2; 16]).await;
+    h.send("ReplicaClose", &next).await;
+    let duplicate: ProxyReply = from_slice(&h.receive("ReplicaCloseReply").await.body).unwrap();
+    assert_eq!(duplicate.error.error, 0);
+    assert_eq!(h.engine.metrics().snapshot().abort_callbacks, 2);
+    assert_eq!(calls.events.lock().unwrap().len(), 12);
 }
 
 #[tokio::test]
@@ -1108,18 +1117,29 @@ async fn stateful_close_error_is_normalized_only_after_abort_and_panic_never_ack
     h.send("ReplicaOpen", &request).await;
     h.receive("ReplicaOpenReply").await;
     h.send("ReplicaClose", &request).await;
-    h.receive("ReplicaCloseReply").await;
+    let closed: ProxyReply = from_slice(&h.receive("ReplicaCloseReply").await.body).unwrap();
+    assert_eq!(closed.error.error, 0);
     assert_eq!(
         &calls.events.lock().unwrap()[5..],
-        [
-            "replicatorClose",
-            "serviceClose",
-            "replicatorAbort",
-            "serviceAbort"
-        ]
+        ["replicatorClose", "serviceClose", "serviceAbort"]
     );
+    h.engine.shared.stateful.wait_idle([2; 16]).await;
     let mut request = request;
     request.local.instance = 2;
+    request.service.initialization.0 = vec![3];
+    h.send("ReplicaOpen", &request).await;
+    h.receive("ReplicaOpenReply").await;
+    h.engine.shared.stateful.wait_idle([2; 16]).await;
+    let before = calls.events.lock().unwrap().len();
+    h.send("ReplicaClose", &request).await;
+    let closed: ProxyReply = from_slice(&h.receive("ReplicaCloseReply").await.body).unwrap();
+    assert_eq!(closed.error.error, 0);
+    assert_eq!(
+        &calls.events.lock().unwrap()[before..],
+        ["replicatorClose", "replicatorAbort", "serviceAbort"]
+    );
+    h.engine.shared.stateful.wait_idle([2; 16]).await;
+    request.local.instance = 3;
     request.service.initialization.0 = vec![11];
     h.send("ReplicaOpen", &request).await;
     h.receive("ReplicaOpenReply").await;

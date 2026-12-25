@@ -207,6 +207,21 @@ This is empty-state readiness, **not an acknowledgment of replicated writes**.
 
 ## RAP, access and endpoint semantics
 
+The [replica lifecycle](../../crates/libs/fube-runtime/src/replica_lifecycle.rs)
+installs a fresh volatile generation, partition, reporting handle and native
+binding under one lock. Close revokes that generation before waiting for gates
+and records the highest closed incarnation. A retryable Open failure permits
+another attempt at the same native incarnation, never reuse of the old local
+handles. A successful `OnDataLoss` reporting changed state keeps the replica
+open and returns progress rather than entering failed-Open cleanup.
+
+Graceful Close calls the replicator before the service. If replicator Close
+fails, RAP aborts both. If only service Close fails, RAP aborts the service
+without calling the already closed replicator again. A duplicate Close or
+Abort with no participants acknowledges the tombstone without callbacks.
+If cancellation races service Open and it returns a control, Fube still
+supervises its Abort before service Abort, even if replicator Open never ran.
+
 The adapter implements ordered Open/ChangeRole/Close/Abort, UpdateConfiguration,
 build/remove, quorum/ALL catch-up/cancel, progress/update-epoch/data-loss,
 endpoint notification/retry and stateful RAP query observations. Applied
