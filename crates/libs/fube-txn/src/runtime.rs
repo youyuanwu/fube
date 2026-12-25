@@ -16,7 +16,10 @@ use std::{future::Future, path::PathBuf, sync::Arc, time::Duration};
 /// Worker supplied by the State Manager for blocking provider work, including
 /// synchronous transaction admission. Standalone storage has no service runtime.
 #[derive(Clone, Default)]
-pub struct ProviderWorker(pub(crate) Option<ExecutionRuntime>);
+pub struct ProviderWorker {
+    pub(crate) execution: Option<ExecutionRuntime>,
+    pub(crate) removing_state: bool,
+}
 
 impl std::fmt::Debug for ProviderWorker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -25,13 +28,19 @@ impl std::fmt::Debug for ProviderWorker {
 }
 
 impl ProviderWorker {
+    /// True only for providers opened from a durable RemovingState marker.
+    /// Their checkpoint files may already be partially removed.
+    pub fn is_removing_state(&self) -> bool {
+        self.removing_state
+    }
+
     /// Run owned work off the caller's reactor. Hosted work remains subject
     /// to the service's admission, callback deadline and disposal supervision.
     pub async fn run<T: Send + 'static>(
         &self,
         work: impl Future<Output = Result<T>> + Send + 'static,
     ) -> Result<T> {
-        let Some(execution) = &self.0 else {
+        let Some(execution) = &self.execution else {
             let runtime = tokio::runtime::Handle::current();
             return tokio::task::spawn_blocking(move || runtime.block_on(work))
                 .await

@@ -132,6 +132,14 @@ impl StateManager {
     }
 
     pub(super) fn create_provider(&self, row: &Metadata) -> Result<Provider> {
+        self.create_provider_with_worker(row, &self.worker)
+    }
+
+    fn create_provider_with_worker(
+        &self,
+        row: &Metadata,
+        worker: &ProviderWorker,
+    ) -> Result<Provider> {
         self.factory
             .as_ref()
             .ok_or_else(|| Status::NotImplemented.error())?
@@ -142,7 +150,7 @@ impl StateManager {
                 partition_id: self.identity.0,
                 replica_id: self.identity.1,
                 initialization_parameters: row.initialization.clone(),
-                worker: self.worker.clone(),
+                worker: worker.clone(),
             })
     }
 

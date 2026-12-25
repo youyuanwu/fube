@@ -10,7 +10,8 @@ use crate::{
     kernel::transaction::KernelTransaction,
     storage::{CheckpointFiles, RecoveryOperation, RecoveryPlan, StateManagerCheckpoint},
     ApplyContext, Cancellation, Error, IStateProvider2, IStateProvider2Factory,
-    ITransactionalReplicator, OperationContext, Result, TransactionBase, TransactionalReplicator,
+    ITransactionalReplicator, OperationContext, ProviderWorker, Result, TransactionBase,
+    TransactionalReplicator,
 };
 use std::{
     path::Path,
@@ -54,7 +55,9 @@ impl RecoveredProviders {
             state.identity.1,
         )?;
         state.registry.metadata.restore(rows)?;
-        state.restore_checkpoint(false).await?;
+        let mut worker = state.worker.clone();
+        worker.removing_state = true;
+        state.restore_checkpoint(false, &worker).await?;
         Ok((recovered, Some(files)))
     }
 
@@ -104,7 +107,10 @@ impl RecoveredProviders {
         let recovered = Self { manager, lifetime };
         recovered
             .manager
-            .restore_checkpoint(plan.info().complete_checkpoint.is_none())
+            .restore_checkpoint(
+                plan.info().complete_checkpoint.is_none(),
+                &recovered.manager.worker,
+            )
             .await?;
         for batch in plan.commits() {
             let mut contexts = ApplyContexts {
@@ -184,8 +190,12 @@ impl StateManager {
         Ok(files)
     }
 
-    fn stage_recovered(&self, row: Metadata) -> Result<Vec<(Metadata, Provider)>> {
-        let provider = self.create_provider(&row)?;
+    fn stage_recovered(
+        &self,
+        row: Metadata,
+        worker: &ProviderWorker,
+    ) -> Result<Vec<(Metadata, Provider)>> {
+        let provider = self.create_provider_with_worker(&row, worker)?;
         if provider.get_name() != row.name {
             return Err(Error::InvalidInput("recovered provider name mismatch"));
         }
@@ -193,12 +203,12 @@ impl StateManager {
         self.stage(row, provider)
     }
 
-    async fn restore_checkpoint(&self, complete: bool) -> Result<()> {
+    async fn restore_checkpoint(&self, complete: bool, worker: &ProviderWorker) -> Result<()> {
         let mut rows = self.registry.rows();
         rows.sort_by(|a, b| b.name.encode_utf16().cmp(a.name.encode_utf16()));
         let mut tree = Vec::new();
         for (_, row) in Self::initialization_order(&rows) {
-            tree.extend(self.stage_recovered(row.clone())?);
+            tree.extend(self.stage_recovered(row.clone(), worker)?);
         }
         if tree.len() != rows.len() {
             return Err(Error::InvalidInput(
@@ -227,7 +237,7 @@ impl StateManager {
         Registry::validate_name(&row.name)?;
         let metadata = &self.registry.metadata;
         metadata.check_recovery_insert(&row)?;
-        for (row, provider) in self.stage_recovered(row)? {
+        for (row, provider) in self.stage_recovered(row, &self.worker)? {
             self.open_tracked(&row, &provider, Cancellation::default())
                 .await?;
             metadata.observe_id(row.id);

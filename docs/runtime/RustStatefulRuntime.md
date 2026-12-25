@@ -274,11 +274,20 @@ even if the request describes the old primary. `ReplicatorGetStatus` can
 sample recovered progress. A later `UpdateConfiguration` performs promotion,
 catch-up and endpoint publication; current configuration completes the transition.
 
-Normal Close preserves state. A live Drop requests Role None before disposal.
-A persisted Drop or Abort without a live owner or a confirmed removal returns
-Unsupported: the native cold removal action list is not implemented. The
-[TStore restart test](FubeStore.md#verification-and-limits) covers host-issued
-New, standby reopen, promotion, normal Close and live Drop.
+Normal Close preserves state. For a persisted Drop or Abort without a live
+owner, RAP opens the service with `Existing`, then opens the replicator
+(`ReconfigurationAgentProxy.cpp:451-568`, `ProxyActionsList.cpp:63-95`).
+The temporary partition stays in Closing with neither read nor write access.
+There is no promotion, data-loss callback, Open reply or endpoint publication.
+As for a live replica, RAP requests Role None on the replicator and service,
+then closes both for Drop or aborts both for Abort.
+
+A duplicate cannot cancel an in-flight cleanup. A confirmed removal for the
+same replica needs no further Open. Failed Open or Role None is reported on
+`ReplicaCloseReply` and can be retried. Unlike native best-effort Abort,
+Fube does not treat disposal alone as proof of persisted removal. The
+[TStore restart tests](FubeStore.md#verification-and-limits) exercise these
+commands through the model RAP host.
 
 ### Selecting and executing reconfiguration
 
@@ -396,7 +405,7 @@ built the deployed SF binaries.
 
 | Native reference | Scope of the Rust implementation |
 | --- | --- |
-| `ReconfigurationAgentProxy.cpp`, `ProxyActionsList.cpp` | Volatile and persisted New, persisted standby reopen and primary promotion. No cold Drop or persisted access-revocation notification. |
+| `ReconfigurationAgentProxy.cpp`, `ProxyActionsList.cpp` | Volatile and persisted New, persisted standby reopen, primary promotion and cold Drop/Abort. No persisted access-revocation notification. |
 | `ProxyActionsList.ConcurrentExecutionCompatibilityLookupTable.cpp`, `ReplicatorOperationManager.cpp` | Per-unit gates and directional callback checks, not the full native action-list scheduler. In particular the Rust planner does not admit a membership refresh while demotion still has mismatched roles. |
 | `FailoverUnitProxy.ReplicatorCatchupReplicaSetAsyncOperation.cpp` | Write quorum for promotion, All for both demotion waits. No negotiation of the native catch-up-specific-quorum extension. |
 | `FailoverUnitProxy.ReplicatorOnDataLossAsyncOperation.cpp` | Changed-state progress and transient faults are covered by [controlled callbacks](../../crates/libs/fube-runtime/src/stateful_control_tests.rs), not by the empty-state deployment. |

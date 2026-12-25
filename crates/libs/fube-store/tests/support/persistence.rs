@@ -65,26 +65,31 @@ async fn persisted_primary(
     fixture
 }
 
+async fn checkpointed_primary(partition: Uuid, folder: &std::path::Path) -> (Fixture, Receipts) {
+    let primary = persisted_primary(partition, folder, None, INITIAL).await;
+    primary.add_store().await;
+    let registry = folder.join(format!("{}_1/StateManager.cpt", partition.simple()));
+    let empty = fs::metadata(&registry).unwrap().len();
+    let mut receipts = Receipts::default();
+    write_batch(&primary, &mut receipts, 1..=6).await;
+    // Provider Complete precedes publication of the nonempty registry.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !fs::metadata(&registry).is_ok_and(|m| m.len() > empty) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("automatic TStore checkpoint did not publish");
+    (primary, receipts)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn public_ktl_primary_recovers_checkpoint_and_redo_after_process_exit() {
     const CHILD: &str = "FUBE_STORE_KTL_PRIMARY";
     if let Ok(id) = std::env::var(CHILD) {
         let partition = Uuid::parse_str(&id).unwrap();
         let folder = PathBuf::from(std::env::var_os("FUBE_STORE_KTL_WORK").unwrap());
-        let primary = persisted_primary(partition, &folder, None, INITIAL).await;
-        primary.add_store().await;
-        let registry = folder.join(format!("{}_1/StateManager.cpt", partition.simple()));
-        let empty = fs::metadata(&registry).unwrap().len();
-        let mut receipts = Receipts::default();
-        write_batch(&primary, &mut receipts, 1..=6).await;
-        // Provider Complete precedes publication of the nonempty registry.
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while !fs::metadata(&registry).is_ok_and(|m| m.len() > empty) {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("automatic TStore checkpoint did not publish");
+        let (primary, mut receipts) = checkpointed_primary(partition, &folder).await;
         write_batch(&primary, &mut receipts, 7..=7).await;
         fs::write(folder.join("receipt"), receipts.commits[&7].to_le_bytes()).unwrap();
         std::process::exit(73);
@@ -156,6 +161,116 @@ async fn public_ktl_primary_recovers_checkpoint_and_redo_after_process_exit() {
     drop(primary);
     fs::remove_file(receipt).unwrap();
     fs::remove_dir(folder).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_ktl_cold_removal_after_process_exit() {
+    use fube_log::RvdWriter;
+    use fube_txn::storage::{InformationEvent, PhysicalLogWriter, RecordData};
+
+    const CHILD: &str = "FUBE_STORE_REMOVE_CHILD";
+    if let Ok(window) = std::env::var(CHILD) {
+        let partition = Uuid::parse_str(&std::env::var("FUBE_STORE_PARTITION").unwrap()).unwrap();
+        let folder = PathBuf::from(std::env::var_os("FUBE_STORE_KTL_WORK").unwrap());
+        let (primary, _) = checkpointed_primary(partition, &folder).await;
+        if window == "live" {
+            std::process::exit(73);
+        }
+        drop(primary);
+        let path = folder.join(format!("Log_{partition}_1.SFLog"));
+        let mut log = RvdWriter::resume(&path, partition).unwrap();
+        let stream = log.dedicated_stream(&path).unwrap();
+        let mut writer = PhysicalLogWriter::resume(&mut log, stream).unwrap();
+        writer
+            .append(RecordData::Information(InformationEvent::RemovingState))
+            .unwrap();
+        writer.flush().unwrap();
+        let state = folder.join(format!("{}_1", partition.simple()));
+        let provider = fs::read_dir(state)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.is_dir())
+            .unwrap();
+        let metadata = provider.join("current_metadata.sfm");
+        let pair = fs::read_dir(&provider)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|ext| ext == "sfk"))
+            .unwrap();
+        if matches!(window.as_str(), "metadata" | "pair") {
+            fs::remove_file(metadata).unwrap();
+        }
+        if matches!(window.as_str(), "legacy" | "pair") {
+            fs::remove_file(pair).unwrap();
+        }
+        fs::File::open(provider).unwrap().sync_all().unwrap();
+        std::process::exit(73);
+    }
+
+    for (window, start) in [
+        ("live", ReplicaStart::ColdDrop),
+        ("marker", ReplicaStart::ColdAbort),
+        ("metadata", ReplicaStart::ColdDrop),
+        ("pair", ReplicaStart::ColdAbort),
+        ("legacy", ReplicaStart::ColdDrop),
+    ] {
+        let partition = Uuid::new_v4();
+        let folder = std::env::temp_dir().join(format!("store-remove-{partition}"));
+        let deployment = folder.join("child");
+        fs::create_dir_all(&deployment).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "persistence::public_ktl_cold_removal_after_process_exit",
+            ])
+            .env(CHILD, window)
+            .env("FUBE_STORE_PARTITION", partition.to_string())
+            .env("FUBE_STORE_KTL_WORK", &folder)
+            .env("TMPDIR", &deployment)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(73), "{window}: {output:?}");
+        fs::remove_dir_all(deployment).unwrap();
+        let state = folder.join(format!("{}_1", partition.simple()));
+        let log = folder.join(format!("Log_{partition}_1.SFLog"));
+        assert!(state.is_dir() && log.is_file());
+        if !matches!(window, "live" | "marker") {
+            let provider = fs::read_dir(&state)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| p.is_dir())
+                .unwrap();
+            let mut ordinary = MetadataManager::open(&provider, Arc::new(Int32Serializer)).unwrap();
+            assert!(ordinary.recover_checkpoint().is_err());
+        }
+        let sibling = folder.join(format!("Log_{partition}_2.SFLog"));
+        fs::write(&sibling, b"sibling").unwrap();
+        let changes = Arc::new(Recorder::default());
+        let removed = Fixture::start_with_settings(
+            partition,
+            1,
+            ReplicaRole::None,
+            INITIAL,
+            Some(changes.clone()),
+            start,
+            Some(folder.clone()),
+        )
+        .await;
+        assert!(removed.native.validate().is_err());
+        assert!(removed.owner.create_transaction().is_err());
+        assert!(!state.exists() && !log.exists(), "{window}");
+        if window != "live" {
+            let rebuilds = changes.rebuilds.lock().unwrap();
+            assert_eq!(rebuilds.len(), 1);
+            assert_eq!(rebuilds[0].is_empty(), window != "marker");
+            assert!(changes.events.lock().unwrap().is_empty());
+        }
+        removed.host.drop_replica().await.unwrap();
+        drop(removed);
+        assert_eq!(fs::read(&sibling).unwrap(), b"sibling");
+        fs::remove_file(sibling).unwrap();
+        fs::remove_dir(folder).unwrap();
+    }
 }
 
 // Only the provider under test has a persistent work folder.

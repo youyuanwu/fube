@@ -293,6 +293,12 @@ impl IReplicator for ReplicatorFixture {
                 ReplicaRole::None => "replicatorNone",
                 ReplicaRole::Unknown => return Err(Error::Protocol("unexpected unknown role")),
             });
+            if self.1 == 74
+                && role == ReplicaRole::None
+                && self.0.open_modes.lock().unwrap().len() == 1
+            {
+                return Err(Error::Protocol("first removal fails"));
+            }
             Ok(())
         })
     }

@@ -155,7 +155,11 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
         match (action, cold, &disk.stage) {
             (Action::Complete, true, Stage::Idle) => disk.manager.complete_checkpoint(),
             (Action::Recover, true, Stage::Idle) => {
-                disk.manager.recover_checkpoint()?;
+                if self.worker.is_removing_state() {
+                    disk.manager.recover_for_removal()?;
+                } else {
+                    disk.manager.recover_checkpoint()?;
+                }
                 let table = disk.manager.current()?;
                 let versions = VersionIndex::new(table.recovered_items(self.keys.as_ref())?);
                 let mut state = self.state.lock().unwrap();

@@ -60,14 +60,31 @@ impl<K: Ord + 'static> MetadataTable<K> {
         }
     }
 
-    fn load(directory: &Path, manifest: Manifest, keys: &dyn StateSerializer<K>) -> Result<Self> {
+    fn load(
+        directory: &Path,
+        manifest: Manifest,
+        keys: &dyn StateSerializer<K>,
+        removing: bool,
+    ) -> Result<Self> {
         let mut index = BTreeMap::<K, (u32, KeyData)>::new();
         let mut values = BTreeMap::new();
         for row in manifest.files.values() {
             let base = directory.join(&row.file_name);
             let (key_path, value_path) = paths(&base)?;
             for path in [key_path, value_path] {
-                let stat = path.symlink_metadata()?;
+                let stat = match path.symlink_metadata() {
+                    Ok(stat) => stat,
+                    // Earlier writers unlinked pairs first. Never rebuild a
+                    // partial index or substitute an older version.
+                    Err(e) if removing && e.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(Self {
+                            manifest: Manifest::default(),
+                            index: BTreeMap::new(),
+                            values: BTreeMap::new(),
+                        });
+                    }
+                    Err(e) => return Err(e.into()),
+                };
                 if !stat.is_file() || stat.nlink() != 1 {
                     return Err(Error::InvalidInput(
                         "expected private TStore checkpoint pair",
@@ -206,10 +223,26 @@ impl<K: Ord + 'static> MetadataManager<K> {
             self.files.publish()?;
             empty
         };
-        let table = MetadataTable::load(self.files.path(), manifest, self.keys.as_ref())?;
+        let table = MetadataTable::load(self.files.path(), manifest, self.keys.as_ref(), false)?;
         self.files.cleanup()?;
         self.trim_files(&table)?;
         self.current = Some(table);
+        Ok(())
+    }
+
+    // Store.h:2037 treats absent current metadata as an empty checkpoint.
+    // During marked removal, leave surviving files untouched until Role None.
+    pub(crate) fn recover_for_removal(&mut self) -> Result<()> {
+        let manifest = match self.files.current()? {
+            Some(path) => Manifest::read(path)?,
+            None => Manifest::default(),
+        };
+        self.current = Some(MetadataTable::load(
+            self.files.path(),
+            manifest,
+            self.keys.as_ref(),
+            true,
+        )?);
         Ok(())
     }
 
@@ -311,7 +344,7 @@ impl<K: Ord + 'static> MetadataManager<K> {
                 return Err(Error::InvalidInput("regressing TStore checkpoint LSN"));
             }
         }
-        let table = MetadataTable::load(self.files.path(), next, self.keys.as_ref())?;
+        let table = MetadataTable::load(self.files.path(), next, self.keys.as_ref(), false)?;
         self.files.publish()?;
         if self.current.is_some() {
             self.current = Some(table);
@@ -321,14 +354,16 @@ impl<K: Ord + 'static> MetadataManager<K> {
     }
 
     // Only native GUID-named files in this directory are owned by this store.
-    pub(crate) fn remove_state(self) -> Result<()> {
-        let mut paths = self.pair_paths()?;
+    pub(crate) fn remove_state(mut self) -> Result<()> {
+        let paths = self.pair_paths()?;
         for path in &paths {
             let stat = path.symlink_metadata()?;
             if !stat.is_file() || stat.nlink() != 1 {
                 return Err(Error::InvalidInput("unexpected TStore checkpoint path"));
             }
         }
+        self.current = None;
+        let directory = File::open(self.files.path())?;
         for path in [
             self.files.current()?,
             self.files.temporary()?,
@@ -337,12 +372,13 @@ impl<K: Ord + 'static> MetadataManager<K> {
         .into_iter()
         .flatten()
         {
-            paths.push(path.to_owned());
+            fs::remove_file(path)?;
         }
+        directory.sync_all()?;
         for path in paths {
             fs::remove_file(path)?;
         }
-        File::open(self.files.path())?.sync_all()?;
+        directory.sync_all()?;
         Ok(())
     }
 

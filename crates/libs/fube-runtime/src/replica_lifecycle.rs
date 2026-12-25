@@ -111,7 +111,14 @@ impl State {
     }
 
     pub(super) fn begin_close(&mut self, request: &w::ProxyRequest) -> bool {
-        if stale(&self.request, request) {
+        if stale(&self.request, request) || self.close_through > request.local.instance {
+            return false;
+        }
+        // A cold Drop/Abort owns a temporary valid partition while opening
+        // Existing. Retransmission must not cancel its own cleanup.
+        if self.valid.load(Ordering::Acquire)
+            && self.status.lock().unwrap().lifecycle == ReplicaLifecycle::Closing
+        {
             return false;
         }
         self.close_through = self.close_through.max(request.local.instance);
@@ -198,7 +205,10 @@ impl Registry {
         // Close can revoke while Open owns the dispatch gate. Install the whole
         // generation, including its native and reporting handles, under its lock.
         let mut state = unit.state.lock().unwrap();
-        if state.close_through >= request.local.instance {
+        let removing = reply == ProxyReplyKind::ReplicaClose;
+        if state.close_through > request.local.instance
+            || (!removing && state.close_through == request.local.instance)
+        {
             return Ok(None);
         }
         let generation = state
@@ -211,7 +221,7 @@ impl Registry {
             .try_acquire_owned()
             .map_err(|_| Error::ResourceLimit("live service units"))?;
         let mut next = State::closed(request, state.operations.next_generation());
-        if reply == ProxyReplyKind::StatefulServiceReopen {
+        if removing || reply == ProxyReplyKind::StatefulServiceReopen {
             next.open_mode = OpenMode::Existing;
         } else if request.service.persisted && state.request.local.id == request.local.id {
             next.open_mode = state.open_mode;
@@ -225,7 +235,11 @@ impl Registry {
         next.operation_start = crate::lifecycle::filetime();
         {
             let mut status = next.status.lock().unwrap();
-            status.lifecycle = ReplicaLifecycle::Opening;
+            status.lifecycle = if removing {
+                ReplicaLifecycle::Closing
+            } else {
+                ReplicaLifecycle::Opening
+            };
             status.current_role = role;
         }
         next.reporting = Some(crate::reporting::Reporting::new(
@@ -348,8 +362,9 @@ impl Registry {
             status.replicator_open = true;
             status.replication_address = address;
         }
-        // ProxyActionsList::StatefulServiceReopen ends at OpenReplicator.
-        if opening.reply == ProxyReplyKind::StatefulServiceReopen {
+        // Reopen ends at OpenReplicator. Cold Drop/Abort proceeds directly
+        // to the same Role None and disposal actions as a live replica.
+        if opening.reply != ProxyReplyKind::ReplicaOpen {
             return Ok(OpenOutcome::Opened);
         }
         self.change_role(
@@ -460,15 +475,59 @@ impl Registry {
     }
 
     pub(super) async fn close(&self, unit: &Unit, request: w::ProxyRequest) -> Result<()> {
-        let (reporting, has_participants, removed) = {
+        let cold = {
             let state = unit.state.lock().unwrap();
             let status = state.status.lock().unwrap();
+            let removed = state.request.local.id == request.local.id
+                && status.service_role == ReplicaRole::None
+                && status.replicator_role == ReplicaRole::None;
+            request.service.persisted
+                && request
+                    .flags
+                    .intersects(NativeProxyFlags::DROP | NativeProxyFlags::ABORT)
+                && !removed
+                && state.service.is_none()
+                && state.replicator.is_none()
+        };
+        if cold {
+            let opening = match self.install_generation(
+                unit,
+                &request,
+                ReplicaRole::None,
+                ProxyReplyKind::ReplicaClose,
+            ) {
+                Ok(Some(opening)) => opening,
+                Ok(None) => return Ok(()),
+                Err(error) => {
+                    let api = NativeApi::new(
+                        NativeInterfaceName::StatefulServiceReplica,
+                        NativeApiName::Open,
+                    );
+                    return self
+                        .reply(
+                            unit,
+                            ProxyReplyKind::ReplicaClose,
+                            request,
+                            Some(error),
+                            Some(api),
+                        )
+                        .await;
+                }
+            };
+            self.execution.set_current_generation(opening.generation);
+            if let Err(error) = self
+                .open_participants(unit, &request, ReplicaRole::None, &opening)
+                .await
+            {
+                return self.finish_open(unit, request, opening, Err(error)).await;
+            }
+            unit.state.lock().unwrap().revoke();
+        }
+        let (reporting, has_participants) = {
+            let state = unit.state.lock().unwrap();
             (
                 state.reporting.clone(),
                 state.service.is_some() || state.replicator.is_some(),
-                state.request.local.id == request.local.id
-                    && status.service_role == ReplicaRole::None
-                    && status.replicator_role == ReplicaRole::None,
             )
         };
         if let Some(reporting) = reporting {
@@ -476,17 +535,6 @@ impl Registry {
         }
         let error = if has_participants {
             self.close_live_replica(unit, &request).await?
-        } else if request.service.persisted
-            && !removed
-            && request
-                .flags
-                .intersects(NativeProxyFlags::DROP | NativeProxyFlags::ABORT)
-        {
-            // A missing owner is not proof that persisted state was removed.
-            Some(Error::new(
-                crate::ErrorKind::Unsupported,
-                "persisted removal requires an open replica",
-            ))
         } else {
             None
         };
@@ -547,13 +595,25 @@ impl Registry {
         };
         let cleanup = Cancellation::default();
         let role_result = if drop_role {
-            self.change_role(
-                unit,
-                ReplicaRole::None,
-                api_epoch(&request.unit.current).primary(),
-                cleanup.clone(),
-            )
-            .await
+            let epoch = api_epoch(&request.unit.current).primary();
+            if abort && request.service.persisted {
+                // SF Abort continues the action list on failure. Preserve the
+                // first error: disposal alone does not prove state was removed.
+                let replicator = self
+                    .change_replicator_role(unit, ReplicaRole::None, epoch, &cleanup)
+                    .await;
+                let service = self
+                    .change_service_role(unit, ReplicaRole::None, cleanup.clone())
+                    .await;
+                if replicator.is_err() {
+                    unit.state.lock().unwrap().error_api =
+                        NativeApi::new(NativeInterfaceName::Replicator, NativeApiName::ChangeRole);
+                }
+                replicator.and(service)
+            } else {
+                self.change_role(unit, ReplicaRole::None, epoch, cleanup.clone())
+                    .await
+            }
         } else {
             Ok(())
         };

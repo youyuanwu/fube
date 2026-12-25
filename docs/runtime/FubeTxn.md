@@ -99,7 +99,8 @@ The factory must recognize the provider type. `FactoryArguments::worker`
 is a Rust scheduling aid, not serialized metadata or an additional
 replicator interface. V2 binds it to the service at construction and
 preserves callback supervision for blocking provider work, including
-removal during Role None. Standalone recovery uses a Tokio blocking worker
+removal during Role None. Only a verified `RemovingState` log marks this
+binding for interrupted removal. Standalone recovery uses a Tokio blocking worker
 without granting service admission. Providers own payloads,
 isolation and rollback. [TStore](FubeStore.md) implements this
 contract for transactional point operations and snapshot enumeration.
@@ -530,8 +531,8 @@ across restarts, interrupted publication, inherited abort and retry after
 failed provider recovery. Controlled kernel tests also continue a pending
 chain on a secondary. The [TStore process-exit test](FubeStore.md#verification-and-limits)
 uses public construction, standby reopen and RAP promotion. Persisted secondary
-roles and Build are rejected rather than using volatile copy. Persisted copy,
-multi-replica rejoin and cold Drop are unsupported.
+roles and Build are rejected rather than using volatile copy. Persisted copy
+and multi-replica rejoin are unsupported.
 
 ### Persisted Role None and interrupted removal
 
@@ -550,9 +551,11 @@ a shared container.
    does not remove data.
 
 If Open finds the marker, it opens the remaining current registry and its
-providers, but skips transaction replay, checkpoint publication and writer
-resumption. It cannot become primary. Only another explicit Role None
-continues removal; Close leaves the marker intact. An already removed
+providers. Active providers still receive `RecoverCheckpoint`, as in SF.
+V2 skips transaction replay, checkpoint publication and writer resumption.
+It cannot become primary. Only another explicit Role None continues removal;
+Close leaves the marker intact. A [cold RAP Drop or Abort](RustStatefulRuntime.md#persisted-open-and-standby)
+opens Existing and requests None without promoting. An already removed
 registry or replica folder is not recreated. The restart tests exercise
 process exit after the marker, provider removal, registry cleanup and
 directory deletion, and verify that sibling replicas survive.

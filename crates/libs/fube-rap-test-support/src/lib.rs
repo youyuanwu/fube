@@ -194,7 +194,7 @@ record!(ReplicaMessage {
 enum Action {
     Open,
     Close,
-    DropReplica,
+    RemoveReplica(NativeProxyFlags),
     Configure(NativeReplicaSetConfiguration),
     CatchUp {
         current: NativeReplicaSetConfiguration,
@@ -248,6 +248,8 @@ pub enum ReplicaStart {
     Volatile,
     Persisted,
     Reopen,
+    ColdDrop,
+    ColdAbort,
 }
 impl Host {
     pub async fn start(
@@ -417,8 +419,18 @@ impl Host {
             opened_address,
         });
         readiness.await.expect("RAP model bootstrap");
-        let mut opened = host.request(Action::Open).await;
-        if opened.is_ok() && start != ReplicaStart::Reopen && role == ReplicaRole::ActiveSecondary {
+        let mut opened = match start {
+            ReplicaStart::ColdDrop => host.drop_replica().await,
+            ReplicaStart::ColdAbort => {
+                host.request(Action::RemoveReplica(NativeProxyFlags::ABORT))
+                    .await
+            }
+            _ => host.request(Action::Open).await,
+        };
+        if opened.is_ok()
+            && matches!(start, ReplicaStart::Volatile | ReplicaStart::Persisted)
+            && role == ReplicaRole::ActiveSecondary
+        {
             opened = host.change_role(role).await;
         }
         (host, opened)
@@ -517,7 +529,8 @@ impl Host {
     }
     /// Request Role None and disposal via the node's ReplicaClose DROP flag.
     pub async fn drop_replica(&self) -> Result<()> {
-        self.request(Action::DropReplica).await
+        self.request(Action::RemoveReplica(NativeProxyFlags::DROP))
+            .await
     }
     pub async fn build(
         &self,
@@ -820,7 +833,7 @@ async fn serve(
                 }
                 assert!(pending.len() < 32, "model native command bound");
                 let closing = matches!(command.action, Action::Close);
-                let mut request = match command.action { Action::Open | Action::Close | Action::DropReplica => local.as_ref().unwrap().clone(), _ => control(local.as_ref().unwrap()) };
+                let mut request = match command.action { Action::Open | Action::Close | Action::RemoveReplica(_) => local.as_ref().unwrap().clone(), _ => control(local.as_ref().unwrap()) };
                 let action = match command.action {
                     Action::Open => {
                         // Model startup is one final native Open attempt, even if its frame is retried.
@@ -828,8 +841,8 @@ async fn serve(
                         if start == ReplicaStart::Reopen { "StatefulServiceReopen" } else { "ReplicaOpen" }
                     },
                     Action::Close => "ReplicaClose",
-                    Action::DropReplica => {
-                        request.flags = NativeProxyFlags::DROP;
+                    Action::RemoveReplica(flags) => {
+                        request.flags = flags;
                         "ReplicaClose"
                     },
                     Action::Configure(configuration) => {

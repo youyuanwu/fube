@@ -239,7 +239,16 @@ and caches serialized bytes; value cursors and the callback-scoped Rebuild
 iterator load only the rows they advance over without filling that cache.
 Retained versions keep the corresponding file alive. Close and Abort release
 the provider's directory ownership without publishing a pending checkpoint.
-RemoveState removes owned checkpoint files, not unrelated directory contents.
+RemoveState validates owned files, releases the current table, unlinks metadata
+and syncs the directory before deleting checkpoint pairs (`Store.h:2121-2224`).
+It does not delete unrelated directory contents.
+
+After V2 verifies a `RemovingState` marker, active stores still recover and
+send Rebuild. Missing metadata yields an empty store, as in `Store.h:2037`.
+This removal-only path also handles a missing pair left by the previous
+pair-first deletion order: it never rebuilds a partial index. It leaves files
+in place until explicit Role None. Ordinary recovery still rejects orphaned
+pairs or missing referenced files.
 
 Persisted copy is unsupported rather than falling back to volatile protocol 2.
 The [provider tests](../../crates/libs/fube-store/tests/support/persistence.rs)
@@ -376,10 +385,15 @@ issues `StatefulServiceReopen` through the model RAP host, checks recovered
 progress and denied access in standby, then promotes with a new epoch.
 The service passes the host's `OpenMode` to KTL. The test checks lazy
 checkpoint reads and the exact replayed commit LSN, updates a recovered
-value, closes normally and reopens again before a live RAP Drop. Run with:
+value, closes normally and reopens again before a live RAP Drop.
+
+`public_ktl_cold_removal` starts a fresh model host with Drop or Abort as
+its first command. It covers process exit with a live primary and simulates
+interrupted deletion by marking the log and removing selected files before
+exit. It checks Rebuild, duplicate cleanup and sibling log preservation. Run both with:
 
 ```sh
-cargo test --locked -j1 -p fube-store --test public_store public_ktl_primary
+cargo test --locked -j1 -p fube-store --test public_store public_ktl -- --test-threads=1
 ```
 
 The [cold-restart tests](../../crates/libs/fube-store/tests/support/cold_recovery.rs)
