@@ -1,0 +1,172 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+//! SF utilities/LockManager.cpp:239-339,384-417,695-753,1127-1260.
+//! V2 bounds the owner set, so each serial transaction needs at most one
+//! waiter. Ordering matching waiters avoids a queue allocation per stored key.
+
+use super::{check_cancel, Lease};
+use crate::{State, Store};
+use fube_txn::{Cancellation, Error, Result};
+use tokio::time::Instant;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Mode {
+    Shared,
+    Update,
+    Exclusive,
+}
+
+pub(super) struct Grant {
+    // LocateLockClient finds the first grant for duplicate requests.
+    // Compatibility, however, uses the maximum of all retained modes.
+    first: Mode,
+    strongest: Mode,
+}
+
+pub(super) struct Pending<K> {
+    key: K,
+    upgrade: bool,
+    ticket: u64,
+}
+
+impl<K> Pending<K> {
+    fn priority(&self) -> (bool, u64) {
+        (!self.upgrade, self.ticket)
+    }
+}
+
+impl<K: Ord + Clone, V> State<K, V> {
+    fn try_lock(
+        &mut self,
+        lease: &Lease<K, V>,
+        key: Option<&K>,
+        mode: Mode,
+        until: Option<Instant>,
+    ) -> Result<bool> {
+        let id = lease.id;
+        let current = self.sessions.get(&id).ok_or(Error::Closed)?;
+        if !std::ptr::eq(current.lease.as_ref(), lease) || current.prime == Some(Mode::Exclusive) {
+            return Err(Error::Closed);
+        }
+        let prime = if key.is_some() { Mode::Shared } else { mode };
+        if self.sessions.iter().any(|(&other, session)| {
+            other != id
+                && session
+                    .prime
+                    .is_some_and(|held| held == Mode::Exclusive || prime == Mode::Exclusive)
+        }) {
+            return Ok(false);
+        }
+        self.sessions.get_mut(&id).unwrap().prime = Some(prime);
+        let Some(key) = key else { return Ok(true) };
+
+        let current = &self.sessions[&id];
+        let own = current.locks.get(key);
+        let other = self
+            .sessions
+            .iter()
+            .filter(|(owner, _)| **owner != id)
+            .filter_map(|(_, session)| session.locks.get(key).map(|g| g.strongest))
+            .max();
+        let granted = other.max(own.map(|g| g.strongest));
+        // Directional: Update can join existing Shared owners, but blocks
+        // subsequent readers as well as competing updaters.
+        let compatible =
+            granted.is_none() || (granted == Some(Mode::Shared) && mode != Mode::Exclusive);
+        let owner_grant = own.is_some_and(|g| g.first == mode || other.is_none() || compatible);
+        let first = self
+            .sessions
+            .values()
+            .filter_map(|s| s.pending.as_ref())
+            .filter(|p| &p.key == key)
+            .map(Pending::priority)
+            .min();
+        let turn = first.is_none() || current.pending.as_ref().map(Pending::priority) == first;
+        if (current.pending.is_none() && owner_grant) || (turn && (compatible || other.is_none())) {
+            let locks = &mut self.sessions.get_mut(&id).unwrap().locks;
+            locks
+                .entry(key.clone())
+                .and_modify(|g| g.strongest = g.strongest.max(mode))
+                .or_insert(Grant {
+                    first: mode,
+                    strongest: mode,
+                });
+            return Ok(true);
+        }
+        if current.pending.is_none() {
+            if until.is_some_and(|end| Instant::now() >= end) {
+                return Err(Error::Timeout);
+            }
+            let upgrade = own.is_some();
+            self.next_ticket = self
+                .next_ticket
+                .checked_add(1)
+                .ok_or(Error::ResourceLimit("TStore lock tickets"))?;
+            self.sessions.get_mut(&id).unwrap().pending = Some(Pending {
+                key: key.clone(),
+                upgrade,
+                ticket: self.next_ticket,
+            });
+        }
+        Ok(false)
+    }
+}
+
+// A canceled or dropped future must not leave a queue head behind. The
+// original grant survives a failed upgrade until transaction Unlock.
+struct Waiter<'a, K, V> {
+    store: &'a Store<K, V>,
+    lease: &'a Lease<K, V>,
+}
+
+impl<K, V> Drop for Waiter<'_, K, V> {
+    fn drop(&mut self) {
+        let mut state = self.store.state.lock().unwrap();
+        if let Some(session) = state.sessions.get_mut(&self.lease.id) {
+            if std::ptr::eq(session.lease.as_ref(), self.lease) && session.pending.take().is_some()
+            {
+                drop(state);
+                self.store.changed.notify_waiters();
+            }
+        }
+    }
+}
+
+impl<K: Ord + Clone, V> Store<K, V> {
+    pub(super) async fn acquire(
+        &self,
+        lease: &Lease<K, V>,
+        key: Option<&K>,
+        mode: Mode,
+        until: Option<Instant>,
+        cancel: &Cancellation,
+    ) -> Result<()> {
+        let mut waiter = None;
+        loop {
+            let changed = self.changed.notified();
+            check_cancel(cancel)?;
+            if waiter.is_some() && until.is_some_and(|end| Instant::now() >= end) {
+                return Err(Error::Timeout);
+            }
+            if self
+                .state
+                .lock()
+                .unwrap()
+                .try_lock(lease, key, mode, until)?
+            {
+                return Ok(());
+            }
+            waiter.get_or_insert_with(|| Waiter { store: self, lease });
+            tokio::select! {
+                _ = cancel.cancelled() => return check_cancel(cancel),
+                result = async {
+                    match until {
+                        Some(end) => tokio::time::timeout_at(end, changed).await.map_err(|_| Error::Timeout),
+                        None => { changed.await; Ok(()) },
+                    }
+                } => result?,
+            }
+        }
+    }
+}

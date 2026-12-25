@@ -36,7 +36,7 @@ Always use a transaction from the same replica. Use it serially and explicitly
 dispose it, including on failure. Dropping a pending call does not prove
 rollback. `None` is an infinite timeout; zero allows an immediate lock attempt.
 Use finite timeouts for competing upgrades or transactions taking keys in
-different orders. There is no deadlock detector or lock fairness guarantee.
+different orders. There is no deadlock detector.
 
 ## Native semantics and ownership
 
@@ -52,6 +52,29 @@ different orders. There is no deadlock detector or lock fairness guarantee.
 Pending writes have version zero. Duplicate Add reports write conflict.
 Conditional update and remove return false for a missing key or a mismatched
 nonnegative version; `None` skips the version check. `count` is best effort.
+
+## Key locking and upgrades
+
+Set `view.locking_hints = LockingHints::UpdateLock` before a repeatable
+read when the transaction intends to modify that key. As in
+`Store.h:4159-4187`, this selects an update lock instead of a shared one.
+Snapshot reads do not request key locks. Writes always request exclusive
+access, independent of the hint.
+
+The [key lock manager](../../crates/libs/fube-store/src/transaction/locks.rs)
+follows `utilities/LockManager.cpp:239-339,384-417,695-753,1127-1260`.
+Compatibility is directional: an updater can join existing shared readers,
+but once granted it blocks later readers, other updaters and writers.
+It must wait for the original readers to leave before upgrading to exclusive.
+Reacquisition does not weaken the strongest mode already held.
+
+New owners queue in arrival order per key. Existing owners can reacquire
+immediately when compatible; blocked conversions go ahead of new owners,
+in order among conversions. Timeout, cancellation and dropping a waiting
+future remove its queue entry without releasing earlier grants. This does
+not undo an operation already admitted to V2.
+
+## Visibility and retention
 
 The primary defaults to repeatable reads. Set `read_isolation_level` on a
 view to `Snapshot` to use the transaction's lazily registered visibility LSN.
@@ -92,10 +115,11 @@ the transaction's snapshot; dispose the transaction when finished.
 Run `cargo test --locked -j1 -p fube-store -- --test-threads=1`.
 The [public-consumer tests](../../crates/libs/fube-store/tests/public_store.rs)
 use real V2 and classic replication with an in-process RAP host. They cover
-contention, abort, conditional writes, removal, bounded and unbounded scans,
+update locks, upgrade ordering, waiter cleanup, abort, conditional writes,
+removal, bounded and unbounded scans,
 snapshots across checkpoints, nonempty provider copy and subsequent secondary
 replication.
 
-This is not evidence of native binary interoperability. Update-lock
-hints, notifications, false-progress undo, durable storage, restart, backup and
+This is not evidence of native binary interoperability. `NoLock` and
+`ReadPast` hints, notifications, false-progress undo, durable storage, restart, backup and
 restore are not implemented. No onebox workload is added by this crate.

@@ -12,7 +12,9 @@ mod provider;
 mod transaction;
 
 pub use codec::{BufferSerializer, Int32Serializer, StateSerializer};
-pub use transaction::{KeyEnumerator, ReadIsolationLevel, StoreEnumerator, StoreTransaction};
+pub use transaction::{
+    KeyEnumerator, LockingHints, ReadIsolationLevel, StoreEnumerator, StoreTransaction,
+};
 
 use codec::Item;
 use fube_runtime::extensions::ExecutionRuntime;
@@ -74,6 +76,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2Factory
                 open: false,
                 role: ReplicaRole::None,
                 sessions: BTreeMap::new(),
+                next_ticket: 0,
                 versions: BTreeMap::new(),
                 count: 0,
                 prepared: None,
@@ -101,6 +104,7 @@ struct State<K, V> {
     open: bool,
     role: ReplicaRole,
     sessions: BTreeMap<i64, Session<K, V>>,
+    next_ticket: u64,
     versions: BTreeMap<K, Vec<Item>>,
     count: usize,
     prepared: Option<(i64, Arc<[Item]>)>,

@@ -8,7 +8,8 @@ use fube_runtime::{
     ErrorKind, IPrimaryReplicator, IStatefulServiceFactory, IStatefulServiceReplica, OpenMode,
 };
 use fube_store::{
-    BufferSerializer, Int32Serializer, ReadIsolationLevel, Store, StoreFactory, StoreTransaction,
+    BufferSerializer, Int32Serializer, LockingHints, ReadIsolationLevel, Store, StoreFactory,
+    StoreTransaction,
 };
 use fube_txn::*;
 use std::{
@@ -252,6 +253,215 @@ async fn write_set_versions_abort_and_repeated_unlock() {
         Some((version, vec![]))
     );
     tx.dispose().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn update_lock_joins_readers_but_blocks_later_readers_and_writers() {
+    let f = Fixture::primary(Uuid::new_v4()).await;
+    let (seed, writes) = f.begin();
+    writes
+        .add(7, vec![1], None, Cancellation::default())
+        .await
+        .unwrap();
+    let version = commit(&seed).await;
+    let instant = Some(Duration::ZERO);
+    let (reader, reads) = f.begin();
+    assert!(reads
+        .contains_key(&7, instant, Cancellation::default())
+        .await
+        .unwrap());
+    let (updater, mut view) = f.begin();
+    view.locking_hints = LockingHints::UpdateLock;
+    for _ in 0..2 {
+        assert_eq!(
+            view.conditional_get(&7, instant, Cancellation::default())
+                .await
+                .unwrap(),
+            Some((version, vec![1]))
+        );
+    }
+    assert_eq!(
+        view.conditional_update(7, vec![2], Some(version), instant, Cancellation::default())
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Timeout
+    );
+    let (late, mut other) = f.begin();
+    for hint in [LockingHints::None, LockingHints::UpdateLock] {
+        other.locking_hints = hint;
+        assert_eq!(
+            other
+                .contains_key(&7, instant, Cancellation::default())
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Timeout
+        );
+    }
+    assert_eq!(
+        other
+            .conditional_remove(7, None, instant, Cancellation::default())
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Timeout
+    );
+    other.read_isolation_level = ReadIsolationLevel::Snapshot;
+    assert!(other
+        .contains_key(&7, instant, Cancellation::default())
+        .await
+        .unwrap());
+    late.dispose().unwrap();
+    assert!(reads
+        .contains_key(&7, instant, Cancellation::default())
+        .await
+        .unwrap());
+    reader.dispose().unwrap();
+    assert!(view
+        .conditional_update(7, vec![2], Some(version), instant, Cancellation::default())
+        .await
+        .unwrap());
+    let updated = commit(&updater).await;
+    let (tx, check) = f.begin();
+    assert_eq!(
+        check
+            .conditional_get(&7, instant, Cancellation::default())
+            .await
+            .unwrap(),
+        Some((updated, vec![2]))
+    );
+    tx.dispose().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_upgrade_precedes_new_writer_without_allowing_new_readers_to_barge() {
+    let f = Fixture::primary(Uuid::new_v4()).await;
+    let (reader, reads) = f.begin();
+    let (updater, mut view) = f.begin();
+    for owner in [&reads, &view] {
+        assert!(!owner
+            .contains_key(&7, None, Cancellation::default())
+            .await
+            .unwrap());
+    }
+    let (writer, writes) = f.begin();
+    let mut queued = std::pin::pin!(writes.add(7, vec![2], None, Cancellation::default()));
+    tokio::select! {
+        biased;
+        result = &mut queued => panic!("writer granted before readers drained: {result:?}"),
+        _ = std::future::ready(()) => {}
+    }
+    let (late, other) = f.begin();
+    assert_eq!(
+        other
+            .contains_key(&7, Some(Duration::ZERO), Cancellation::default())
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Timeout
+    );
+    assert!(!other
+        .contains_key(&8, Some(Duration::ZERO), Cancellation::default())
+        .await
+        .unwrap());
+    late.dispose().unwrap();
+    view.locking_hints = LockingHints::UpdateLock;
+    assert!(!view
+        .contains_key(&7, Some(Duration::ZERO), Cancellation::default())
+        .await
+        .unwrap());
+    let mut upgrade = std::pin::pin!(view.add(7, vec![1], None, Cancellation::default()));
+    tokio::select! {
+        biased;
+        result = &mut upgrade => panic!("upgrade granted before reader drained: {result:?}"),
+        _ = std::future::ready(()) => {}
+    }
+    reader.dispose().unwrap();
+    tokio::time::timeout(Duration::from_secs(2), upgrade)
+        .await
+        .unwrap()
+        .unwrap();
+    commit(&updater).await;
+    let conflict = tokio::time::timeout(Duration::from_secs(2), queued)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(conflict.native_code(), Some(0x80071bd6u32 as i32 as i64));
+    writer.dispose().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expired_upgrade_releases_queue_position_but_not_original_grant() {
+    let f = Fixture::primary(Uuid::new_v4()).await;
+    let (first, reads) = f.begin();
+    let (second, view) = f.begin();
+    for owner in [&reads, &view] {
+        assert!(!owner
+            .contains_key(&7, None, Cancellation::default())
+            .await
+            .unwrap());
+    }
+    let error = view
+        .add(
+            7,
+            vec![1],
+            Some(Duration::from_millis(10)),
+            Cancellation::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Timeout);
+    first.dispose().unwrap();
+
+    let (late, other) = f.begin();
+    let instant = Some(Duration::ZERO);
+    assert!(!other
+        .contains_key(&7, instant, Cancellation::default())
+        .await
+        .unwrap());
+    assert_eq!(
+        other
+            .add(7, vec![2], instant, Cancellation::default())
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Timeout
+    );
+    second.dispose().unwrap();
+    other
+        .add(7, vec![2], instant, Cancellation::default())
+        .await
+        .unwrap();
+    commit(&late).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn abandoning_a_queued_writer_unblocks_compatible_readers() {
+    let f = Fixture::primary(Uuid::new_v4()).await;
+    let (reader, reads) = f.begin();
+    assert!(!reads
+        .contains_key(&7, None, Cancellation::default())
+        .await
+        .unwrap());
+    let (writer, writes) = f.begin();
+    let (late, other) = f.begin();
+    let mut queued = Box::pin(writes.add(7, vec![1], None, Cancellation::default()));
+    let mut blocked = std::pin::pin!(other.contains_key(&7, None, Cancellation::default()));
+    tokio::select! {
+        biased;
+        result = &mut queued => panic!("unexpected writer: {result:?}"),
+        result = &mut blocked => panic!("reader bypassed queued writer: {result:?}"),
+        _ = std::future::ready(()) => {}
+    }
+    drop(queued);
+    assert!(!tokio::time::timeout(Duration::from_secs(2), blocked)
+        .await
+        .unwrap()
+        .unwrap());
+    writer.dispose().unwrap();
+    late.dispose().unwrap();
+    reader.dispose().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -5,7 +5,9 @@
 //! ReplicateOperationAsync. StoreTransaction.h owns locks through Unlock.
 
 mod enumeration;
+mod locks;
 pub use enumeration::{KeyEnumerator, StoreEnumerator};
+use locks::{Grant, Mode, Pending};
 
 use crate::{
     codec::{Item, Kind},
@@ -29,15 +31,19 @@ pub enum ReadIsolationLevel {
     Snapshot,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode {
-    Shared,
-    Exclusive,
+/// Native StoreModificationType.h locking hints supported for repeatable reads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum LockingHints {
+    #[default]
+    None = 0,
+    UpdateLock = 4,
 }
 
 pub(crate) struct Session<K, V> {
     pub lease: Arc<Lease<K, V>>,
-    locks: BTreeMap<K, Mode>,
+    locks: BTreeMap<K, Grant>,
+    pending: Option<Pending<K>>,
     pub writes: BTreeMap<K, Item>,
     prime: Option<Mode>,
 }
@@ -85,6 +91,7 @@ pub struct StoreTransaction<K, V> {
     tx: Arc<dyn Transaction>,
     lease: Option<Arc<Lease<K, V>>>,
     pub read_isolation_level: ReadIsolationLevel,
+    pub locking_hints: LockingHints,
 }
 
 fn active(tx: &dyn TransactionBase) -> Result<()> {
@@ -136,6 +143,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
             store: self.clone(),
             tx,
             lease,
+            locking_hints: LockingHints::None,
             read_isolation_level: if primary {
                 ReadIsolationLevel::ReadRepeatable
             } else {
@@ -168,68 +176,12 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
             Session {
                 lease: lease.clone(),
                 locks: BTreeMap::new(),
+                pending: None,
                 writes: BTreeMap::new(),
                 prime: None,
             },
         );
         Ok(lease)
-    }
-
-    // V2 bounds concurrent transaction owners. Scan those owners rather than
-    // allocating a separate lock object and wait queue for every stored key.
-    async fn acquire(
-        &self,
-        lease: &Lease<K, V>,
-        key: Option<&K>,
-        mode: Mode,
-        until: Option<Instant>,
-        cancel: &Cancellation,
-    ) -> Result<()> {
-        loop {
-            let changed = self.changed.notified();
-            check_cancel(cancel)?;
-            {
-                let mut state = self.state.lock().unwrap();
-                let current = state.sessions.get(&lease.id).ok_or(Error::Closed)?;
-                if !std::ptr::eq(current.lease.as_ref(), lease)
-                    || current.prime == Some(Mode::Exclusive)
-                {
-                    return Err(Error::Closed);
-                }
-                let blocked = state.sessions.iter().any(|(&id, other)| {
-                    id != lease.id
-                        && (other.prime == Some(Mode::Exclusive)
-                            || match key {
-                                None => mode == Mode::Exclusive && other.prime.is_some(),
-                                Some(k) => other.locks.get(k).is_some_and(|held| {
-                                    *held == Mode::Exclusive || mode == Mode::Exclusive
-                                }),
-                            })
-                });
-                if !blocked {
-                    let session = state.sessions.get_mut(&lease.id).unwrap();
-                    if let Some(k) = key {
-                        session.prime = Some(Mode::Shared);
-                        let held = session.locks.entry(k.clone()).or_insert(mode);
-                        if mode == Mode::Exclusive {
-                            *held = mode;
-                        }
-                    } else {
-                        session.prime = Some(mode);
-                    }
-                    return Ok(());
-                }
-            }
-            tokio::select! {
-                _ = cancel.cancelled() => return check_cancel(cancel),
-                result = async {
-                    match until {
-                        Some(end) => tokio::time::timeout_at(end, changed).await.map_err(|_| Error::Timeout),
-                        None => { changed.await; Ok(()) },
-                    }
-                } => result?,
-            }
-        }
     }
 
     pub(crate) async fn lock_for_remove(
@@ -312,8 +264,12 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreTransaction<K, V> 
                         .lease
                         .as_ref()
                         .ok_or(Error::InvalidInput("secondary requires snapshot reads"))?;
+                    let mode = match self.locking_hints {
+                        LockingHints::None => Mode::Shared,
+                        LockingHints::UpdateLock => Mode::Update,
+                    };
                     self.store
-                        .acquire(lease, Some(key), Mode::Shared, deadline(timeout)?, &cancel)
+                        .acquire(lease, Some(key), mode, deadline(timeout)?, &cancel)
                         .await?;
                     i64::MAX
                 }
