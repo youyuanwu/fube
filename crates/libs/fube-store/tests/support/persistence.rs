@@ -558,14 +558,13 @@ async fn lazy_restart_reads_only_requested_values() {
         .await
         .unwrap();
     assert_eq!(store.count(), 2);
-    assert!(store.get_current_state().is_err());
-    assert!(store.begin_setting_current_state().await.is_err());
     owner.replay(&store, 2, 7, Some(99)).await.unwrap();
     assert!(owner.replay(&store, 3, 7, Some(99)).await.is_err());
     store
         .change_role(ReplicaRole::Primary, Cancellation::default())
         .await
         .unwrap();
+    assert!(store.begin_setting_current_state().await.is_err());
     let tx = owner.create_transaction().unwrap();
     let view = store.create_or_find_transaction(tx.clone()).unwrap();
     assert!(view
@@ -611,20 +610,328 @@ async fn lazy_restart_reads_only_requested_values() {
     store.abort();
 }
 
+async fn checkpoint(store: &Map, lsn: i64) {
+    store.prepare_checkpoint(lsn).unwrap();
+    store
+        .perform_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    store
+        .complete_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+}
+
+async fn copy_frames(store: &Map) -> Vec<OperationData> {
+    let stream = store.get_current_state().unwrap().unwrap();
+    let mut frames = Vec::new();
+    while let Some(frame) = stream.get_next(Cancellation::default()).await.unwrap() {
+        frames.push(frame);
+    }
+    stream.dispose().unwrap();
+    frames
+}
+
+async fn receive(store: &Map, frames: &[OperationData]) -> Result<()> {
+    store.begin_setting_current_state().await?;
+    for (n, frame) in frames.iter().enumerate() {
+        store
+            .set_current_state(2 * n as i64 + 1, frame.clone(), Cancellation::default())
+            .await?;
+    }
+    store
+        .end_setting_current_state(Cancellation::default())
+        .await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn merge_relocates_lazy_winners_but_retires_both_files_only_after_snapshot_release() {
-    async fn checkpoint(store: &Map, lsn: i64) {
-        store.prepare_checkpoint(lsn).unwrap();
+async fn persisted_copy_pins_first_read_across_merge_and_streams_native_file_chunks() {
+    let f = Fixture::primary(Uuid::new_v4()).await;
+    let owner = Owner::new(&f);
+    let source = owner.open(&f).await;
+    source
+        .recover_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    let stream = source.get_current_state().unwrap().unwrap();
+    let tx = owner.create_transaction().unwrap();
+    let value = vec![42; 540 * 1024];
+    let op = operation(tx.get_transaction_id(), Change::Add(7, value.clone())).unwrap();
+    Owner::apply(&source, tx, 1, op).await.unwrap();
+    checkpoint(&source, 2).await;
+    let file = |extension: &str| {
+        fs::read_dir(&owner.directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == extension))
+            .unwrap()
+    };
+    let keys = file("sfk");
+    let values = file("sfv");
+    let mut metadata = fs::read(file("sfm")).unwrap();
+    metadata.push(1);
+    let first = stream
+        .get_next(Cancellation::default())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.to_segments(), [vec![1, 0, 0, 0, 0]]);
+    for lsn in [3, 5, 7, 9, 11] {
+        owner
+            .replay(&source, lsn, 7, Some(lsn as u8))
+            .await
+            .unwrap();
+        checkpoint(&source, lsn + 1).await;
+    }
+    assert!(keys.is_file() && values.is_file());
+    let mut frames = vec![first];
+    let reads = f.buffers.0.load(Ordering::Relaxed);
+    while let Some(frame) = stream.get_next(Cancellation::default()).await.unwrap() {
+        frames.push(frame);
+    }
+    stream.dispose().unwrap();
+    let mut key_start = fs::read(&keys).unwrap();
+    key_start.extend([1, 0, 0, 0, 2]);
+    let mut value_start = fs::read(&values).unwrap();
+    let mut value_tail = value_start.split_off(500 * 1024);
+    value_start.extend([1, 0, 0, 0, 5]);
+    value_tail.push(6);
+    assert_eq!(frames.len(), 8);
+    for (frame, expected) in frames[1..].iter().zip([
+        metadata,
+        key_start,
+        vec![4],
+        value_start,
+        value_tail,
+        vec![7],
+        vec![8],
+    ]) {
+        assert_eq!(frame.to_segments(), [expected]);
+    }
+    checkpoint(&source, 13).await;
+    assert!(!keys.exists() && !values.exists());
+
+    let target = Owner::new(&f);
+    let store = target.open(&f).await;
+    store
+        .recover_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    store
+        .change_role(ReplicaRole::IdleSecondary, Cancellation::default())
+        .await
+        .unwrap();
+    receive(&store, &frames).await.unwrap();
+    assert_eq!(store.count(), 1);
+    assert_eq!(f.buffers.0.load(Ordering::Relaxed), reads);
+    assert!(!target.directory.join(keys.file_name().unwrap()).exists());
+    checkpoint(&store, 0).await;
+    store.close(Cancellation::default()).await.unwrap();
+    let mut manager = MetadataManager::open(&target.directory, Arc::new(Int32Serializer)).unwrap();
+    manager.recover_checkpoint().unwrap();
+    let table = manager.current().unwrap();
+    assert_eq!(table.checkpoint_lsn(), 2);
+    assert_eq!(
+        table.read_value(&7, &BufferSerializer).unwrap(),
+        Some(value)
+    );
+    source.close(Cancellation::default()).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn persisted_copy_retries_bad_frames_and_publishes_only_at_checkpoint() {
+    let f = Fixture::primary(Uuid::new_v4()).await;
+    let owner = Owner::new(&f);
+    let source = owner.open(&f).await;
+    source
+        .recover_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    let empty = copy_frames(&source).await;
+    owner.replay(&source, 1, 1, Some(10)).await.unwrap();
+    owner.replay(&source, 2, 2, Some(20)).await.unwrap();
+    checkpoint(&source, 3).await;
+    owner.replay(&source, 4, 1, None).await.unwrap();
+    checkpoint(&source, 5).await;
+    let frames = copy_frames(&source).await;
+    source.close(Cancellation::default()).await.unwrap();
+    let target = Owner::new(&f);
+    let store = target.open(&f).await;
+    store
+        .recover_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    target.replay(&store, 1, 9, Some(90)).await.unwrap();
+    checkpoint(&store, 2).await;
+    let path = target.directory.join("current_metadata.sfm");
+    let old = fs::read(&path).unwrap();
+    let changes = Arc::new(Recorder::default());
+    store.set_dictionary_change_handler(Some(changes.clone()));
+    store.begin_setting_current_state().await.unwrap();
+    let first = OperationData::new(
+        frames[..3]
+            .iter()
+            .flat_map(OperationData::to_segments)
+            .collect(),
+    )
+    .unwrap();
+    store
+        .set_current_state(1, first, Cancellation::default())
+        .await
+        .unwrap();
+    let cancelled = Cancellation::default();
+    cancelled.cancel();
+    assert!(store
+        .set_current_state(3, frames[3].clone(), cancelled)
+        .await
+        .is_err());
+    assert!(store
+        .end_setting_current_state(Cancellation::default())
+        .await
+        .is_err());
+    assert_eq!(fs::read_dir(&target.directory).unwrap().count(), 3);
+    for index in [0, 1, 2, 4] {
+        let mut bad = frames.clone();
+        let mut segment = bad[index].to_segments().remove(0);
+        let offset = if index == 4 { segment.len() - 5 } else { 0 };
+        segment[offset] ^= 1;
+        bad[index] = OperationData::new(vec![segment]).unwrap();
+        assert!(receive(&store, &bad).await.is_err());
+        assert!(store.get_current_state().is_err());
+        assert!(store.prepare_checkpoint(6).is_err());
+        assert_eq!(fs::read(&path).unwrap(), old);
+        assert_eq!(fs::read_dir(&target.directory).unwrap().count(), 3);
+    }
+    assert!(receive(&store, &frames[..frames.len() - 1]).await.is_err());
+    assert!(changes.rebuilds.lock().unwrap().is_empty());
+    receive(&store, &frames).await.unwrap();
+    assert_eq!(
+        *changes.rebuilds.lock().unwrap(),
+        [vec![(2, (2, vec![20]))]]
+    );
+    assert_eq!(fs::read(&path).unwrap(), old);
+    store.abort();
+
+    // No completed checkpoint: an ordinary restart selects the original table.
+    let store = target.open(&f).await;
+    let changes = Arc::new(Recorder::default());
+    store.set_dictionary_change_handler(Some(changes.clone()));
+    store
+        .recover_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        *changes.rebuilds.lock().unwrap(),
+        [vec![(9, (1, vec![90]))]]
+    );
+    assert_eq!(fs::read_dir(&target.directory).unwrap().count(), 3);
+    receive(&store, &empty).await.unwrap();
+    assert_eq!(store.count(), 0);
+    receive(&store, &frames).await.unwrap();
+    target.replay(&store, 4, 2, Some(99)).await.unwrap();
+    assert!(changes.events.lock().unwrap().is_empty());
+    target.replay(&store, 6, 3, Some(30)).await.unwrap();
+    checkpoint(&store, 7).await;
+    store.close(Cancellation::default()).await.unwrap();
+
+    let store = target.open(&f).await;
+    let changes = Arc::new(Recorder::default());
+    store.set_dictionary_change_handler(Some(changes.clone()));
+    store
+        .recover_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        *changes.rebuilds.lock().unwrap(),
+        [vec![(2, (2, vec![20])), (3, (6, vec![30]))]]
+    );
+    receive(&store, &[]).await.unwrap();
+    assert_eq!(
+        store.count(),
+        0,
+        "Begin/End alone resets a retained provider"
+    );
+    store.close(Cancellation::default()).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn persisted_copy_process_exit_before_and_after_first_perform() {
+    const CHILD: &str = "FUBE_STORE_FILE_COPY";
+    if let Ok(window) = std::env::var(CHILD) {
+        let f = Fixture::primary(Uuid::new_v4()).await;
+        let owner = Owner::new(&f);
+        let source = owner.open(&f).await;
+        source
+            .recover_checkpoint(Cancellation::default())
+            .await
+            .unwrap();
+        owner.replay(&source, 4, 7, Some(70)).await.unwrap();
+        checkpoint(&source, 5).await;
+        let frames = copy_frames(&source).await;
+        let target = Owner::new_in(&f, std::env::temp_dir().join("target"));
+        let store = target.open(&f).await;
+        store
+            .recover_checkpoint(Cancellation::default())
+            .await
+            .unwrap();
+        target.replay(&store, 1, 9, Some(90)).await.unwrap();
+        checkpoint(&store, 2).await;
+        if window == "key" {
+            store.begin_setting_current_state().await.unwrap();
+            for (n, data) in frames.into_iter().take(3).enumerate() {
+                store
+                    .set_current_state(n as i64, data, Cancellation::default())
+                    .await
+                    .unwrap();
+            }
+            std::process::exit(73);
+        }
+        receive(&store, &frames).await.unwrap();
+        store.prepare_checkpoint(6).unwrap();
         store
             .perform_checkpoint(Cancellation::default())
             .await
             .unwrap();
-        store
-            .complete_checkpoint(Cancellation::default())
-            .await
-            .unwrap();
+        std::process::exit(73);
     }
+    for window in ["key", "discard", "complete"] {
+        let root = std::env::temp_dir().join(format!("store-copy-{}", Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "persistence::persisted_copy_process_exit_before_and_after_first_perform",
+            ])
+            .env(CHILD, window)
+            .env("TMPDIR", &root)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(73), "{window}: {output:?}");
+        let target = root.join("target");
+        let mut manager = MetadataManager::open(&target, Arc::new(Int32Serializer)).unwrap();
+        if window == "complete" {
+            manager.complete_checkpoint().unwrap();
+        }
+        manager.recover_checkpoint().unwrap();
+        let table = manager.current().unwrap();
+        let copied = window == "complete";
+        assert_eq!(table.checkpoint_lsn(), if copied { 6 } else { 2 });
+        assert_eq!(
+            table.read_value(&7, &BufferSerializer).unwrap(),
+            copied.then_some(vec![70])
+        );
+        assert_eq!(
+            table.read_value(&9, &BufferSerializer).unwrap(),
+            (!copied).then_some(vec![90])
+        );
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 3);
+        drop(manager);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn merge_relocates_lazy_winners_but_retires_both_files_only_after_snapshot_release() {
     let f = Fixture::primary(Uuid::new_v4()).await;
     let owner = Owner::new(&f);
     let store = owner.open(&f).await;

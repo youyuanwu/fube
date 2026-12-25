@@ -12,7 +12,7 @@ use std::{
     collections::{btree_map::Entry, BTreeMap, BTreeSet},
     fs::{self, File},
     os::unix::fs::MetadataExt,
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 use uuid::Uuid;
@@ -22,6 +22,12 @@ use merge::{Merge, RetiredPair};
 
 fn owned_name(name: &str) -> bool {
     name.starts_with('{') && name.ends_with('}') && Uuid::parse_str(name).is_ok()
+}
+
+pub(crate) struct CopySnapshot {
+    pub directory: PathBuf,
+    pub manifest: Manifest,
+    pub values: BTreeMap<u32, Arc<File>>,
 }
 
 /// The current checkpoint and its recovered key index. Values stay on disk.
@@ -214,6 +220,50 @@ impl<K: Ord + 'static> MetadataManager<K> {
             .ok_or(Error::InvalidInput("TStore checkpoint not recovered"))
     }
 
+    pub(crate) fn copy_snapshot(&self) -> Result<Arc<CopySnapshot>> {
+        let table = self.current()?;
+        Ok(Arc::new(CopySnapshot {
+            directory: self.files.path().to_owned(),
+            manifest: table.manifest.clone(),
+            values: table.values.clone(),
+        }))
+    }
+
+    pub(crate) fn copy_directory(&self) -> Result<&Path> {
+        self.files.check()?;
+        if self.staged.is_some() {
+            return Err(Error::InvalidInput("TStore copy during checkpoint"));
+        }
+        Ok(self.files.path())
+    }
+
+    // Store.h:4654-4705: EndCopy installs a table, not a durable checkpoint.
+    pub(crate) fn install_copy(&mut self, manifest: Manifest) -> Result<BTreeMap<K, crate::Item>>
+    where
+        K: Clone,
+    {
+        let table =
+            MetadataTable::load(self.copy_directory()?, manifest, self.keys.as_ref(), false)?;
+        let items = table.recovered_items(self.keys.as_ref())?;
+        let old = self.current()?;
+        let retired = old
+            .files()
+            .iter()
+            .map(|(id, row)| {
+                if !owned_name(&row.file_name) {
+                    return Err(Error::InvalidInput("unexpected TStore copy replacement"));
+                }
+                Ok(RetiredPair {
+                    name: row.file_name.clone(),
+                    readers: Arc::downgrade(&old.values[id]),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.retired.extend(retired);
+        self.install_table(table);
+        Ok(items)
+    }
+
     /// Recover current, or create an initial empty table at LSN zero. A
     /// temporary file alone never establishes a new checkpoint.
     pub fn recover_checkpoint(&mut self) -> Result<()> {
@@ -241,6 +291,12 @@ impl<K: Ord + 'static> MetadataManager<K> {
         let table = MetadataTable::load(self.files.path(), manifest, self.keys.as_ref(), false)?;
         self.files.cleanup()?;
         self.trim_files(&table)?;
+        self.install_table(table);
+        Ok(())
+    }
+
+    fn install_table(&mut self, table: MetadataTable<K>) {
+        self.deltas = 0;
         self.file_id = table.files().keys().next_back().copied().unwrap_or(0);
         self.file_stamp = table
             .files()
@@ -249,7 +305,6 @@ impl<K: Ord + 'static> MetadataManager<K> {
             .max()
             .unwrap_or(0);
         self.current = Some(table);
-        Ok(())
     }
 
     // Store.h:2037 treats absent current metadata as an empty checkpoint.

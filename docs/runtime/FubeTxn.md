@@ -534,8 +534,9 @@ across restarts, interrupted publication, inherited abort and retry after
 failed provider recovery. Controlled kernel tests also continue a pending
 chain on a secondary. The [TStore process-exit test](FubeStore.md#verification-and-limits)
 uses public construction, standby reopen and RAP promotion. Persisted secondary
-roles and Build are rejected rather than using volatile copy. Persisted copy
-and multi-replica rejoin are unsupported.
+roles and Build are rejected rather than using volatile copy. TStore implements
+[persisted checkpoint transfer](FubeStore.md#persisted-checkpoint-transfer),
+but durable V2 log replacement and multi-replica rejoin remain unsupported.
 
 ### Persisted Role None and interrupted removal
 

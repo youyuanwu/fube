@@ -20,8 +20,8 @@ pub(super) struct Merge {
 }
 
 pub(super) struct RetiredPair {
-    name: String,
-    readers: Weak<File>,
+    pub(super) name: String,
+    pub(super) readers: Weak<File>,
 }
 
 fn select(

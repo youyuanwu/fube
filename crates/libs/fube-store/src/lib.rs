@@ -98,6 +98,7 @@ impl<K: Ord + Clone, V> StoreFactory<K, V> {
                 completed: Arc::default(),
                 disk: None,
                 checkpoint_lsn: None,
+                copy_snapshot: None,
             }),
         }))
     }
@@ -128,6 +129,7 @@ enum Phase<K> {
     Closed,
     Ready,
     Receiving(copy::Receiver<K>),
+    ReceivingFiles(Box<copy::CopyManager>),
     Decoding,
     CopyFailed,
 }
@@ -144,6 +146,7 @@ struct State<K, V> {
     completed: Arc<[Item]>,
     disk: Option<persistence::Disk<K>>,
     checkpoint_lsn: Option<i64>,
+    copy_snapshot: Option<Arc<checkpoint::CopySnapshot>>,
 }
 
 impl<K, V> State<K, V> {

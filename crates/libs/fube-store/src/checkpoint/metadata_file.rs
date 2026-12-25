@@ -4,7 +4,7 @@
 //! TStore FileMetadata, PropertyChunkMetadata and MetadataManagerFileProperties.
 
 use super::{
-    check_padding, invalid, pad, property_fields, read_property_block, skip_padding, take,
+    check_padding, invalid, pad, property_fields, read_property_block_at, skip_padding, take,
     ALIGNMENT,
 };
 use fube_txn::{
@@ -14,6 +14,7 @@ use fube_txn::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
+    io::Read,
     os::unix::fs::FileExt,
     path::Path,
 };
@@ -36,7 +37,7 @@ pub struct FileMetadata {
 }
 
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
-pub(super) struct Manifest {
+pub(crate) struct Manifest {
     pub lsn: i64,
     pub files: BTreeMap<u32, FileMetadata>,
 }
@@ -134,7 +135,23 @@ impl Manifest {
 
     pub fn read(path: &Path) -> Result<Self> {
         let file = File::open(path)?;
-        let (end, properties) = read_property_block(&file)?;
+        let stat = file.metadata()?;
+        if !stat.is_file() {
+            return Err(invalid());
+        }
+        Self::decode(stat.len(), |bytes, offset| {
+            file.read_exact_at(bytes, offset)
+        })
+    }
+
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        Self::decode(bytes.len() as u64, |buffer, offset| {
+            (&bytes[offset as usize..]).read_exact(buffer)
+        })
+    }
+
+    fn decode(length: u64, read: impl Fn(&mut [u8], u64) -> std::io::Result<()>) -> Result<Self> {
+        let (end, properties) = read_property_block_at(length, &read)?;
         let [data, count, lsn] = property_fields(&properties, false)?;
         let data = BlockHandle::decode(data)?;
         let count = u32::from_le_bytes(count.try_into().map_err(|_| invalid())?) as usize;
@@ -148,7 +165,7 @@ impl Manifest {
         let mut chunk = Vec::new();
         while offset < end {
             let mut header = [0; 8];
-            file.read_exact_at(&mut header, offset)?;
+            read(&mut header, offset)?;
             let size = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
             if !(56..=READ_SIZE - 12).contains(&size)
                 || !size.is_multiple_of(ALIGNMENT)
@@ -159,7 +176,7 @@ impl Manifest {
             check_padding(&header[4..])?;
             chunk.resize(size + 8, 0);
             chunk[..8].copy_from_slice(&header);
-            file.read_exact_at(&mut chunk[8..], offset + 8)?;
+            read(&mut chunk[8..], offset + 8)?;
             let mut body = &verified(&chunk)?[8..];
             while !body.is_empty() {
                 let row = FileMetadata::read(&mut body)?;

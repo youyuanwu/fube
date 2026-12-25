@@ -11,7 +11,7 @@ use crate::{
     versions::DifferentialStoreComponent,
     Phase, State, StateSerializer, Store, VersionIndex,
 };
-use fube_txn::{Cancellation, Error, IVersionManager, ReplicaRole, Result};
+use fube_txn::{Cancellation, Error, IVersionManager, OperationData, ReplicaRole, Result};
 use std::{collections::BTreeMap, sync::Arc};
 
 type Delta<K> = BTreeMap<K, VersionedItem<Arc<[u8]>>>;
@@ -25,6 +25,15 @@ enum Stage {
 pub(crate) struct Disk<K> {
     manager: MetadataManager<K>,
     stage: Stage,
+}
+
+impl<K> Disk<K> {
+    pub(crate) fn check_copy_ready(&self) -> Result<()> {
+        if !matches!(self.stage, Stage::Idle) {
+            return Err(Error::InvalidInput("TStore copy during checkpoint"));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -88,6 +97,78 @@ impl<K: Ord + Clone> DifferentialStoreComponent<K> {
 }
 
 impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
+    pub(crate) async fn receive_file_copy(
+        &self,
+        data: Option<OperationData>,
+        cancel: Cancellation,
+    ) -> Result<()> {
+        let store = self.this.upgrade().ok_or(Error::Closed)?;
+        self.worker
+            .run(async move {
+                let (mut receiver, mut disk) = {
+                    let mut state = store.state.lock().unwrap();
+                    if !matches!(state.phase, Phase::ReceivingFiles(_)) {
+                        return Err(Error::InvalidInput("missing persisted TStore BeginCopy"));
+                    }
+                    let disk = state.disk.take().ok_or(Error::Closed)?;
+                    let Phase::ReceivingFiles(receiver) =
+                        std::mem::replace(&mut state.phase, Phase::Decoding)
+                    else {
+                        unreachable!()
+                    };
+                    (receiver, disk)
+                };
+                let result = (|| {
+                    check_cancel(&cancel)?;
+                    let directory = disk.manager.copy_directory()?;
+                    if let Some(data) = data {
+                        receiver.push(directory, data)?;
+                        return Ok(None);
+                    }
+                    let manifest = receiver.finish(directory)?;
+                    let items = disk.manager.install_copy(manifest)?;
+                    Ok(Some(VersionIndex::new(items)))
+                })();
+                {
+                    let mut state = store.state.lock().unwrap();
+                    if !matches!(state.phase, Phase::Decoding) {
+                        return Err(Error::Closed);
+                    }
+                    state.disk = Some(disk);
+                    match result {
+                        Ok(None) => {
+                            state.phase = Phase::ReceivingFiles(receiver);
+                            return Ok(());
+                        }
+                        Err(error) => {
+                            state.phase = Phase::CopyFailed;
+                            drop(state);
+                            receiver.abort()?;
+                            return Err(error);
+                        }
+                        Ok(Some(versions)) => state.versions = versions,
+                    }
+                }
+                let rebuilt = store.notify_rebuilt().await;
+                let mut state = store.state.lock().unwrap();
+                if !matches!(state.phase, Phase::Decoding) {
+                    return Err(Error::Closed);
+                }
+                state.phase = Phase::CopyFailed;
+                if let Err(error) = rebuilt {
+                    state.versions = VersionIndex::new(Default::default());
+                    return Err(error);
+                }
+                let manager = &state.disk.as_ref().ok_or(Error::Closed)?.manager;
+                let snapshot = manager.copy_snapshot()?;
+                state.checkpoint_lsn = Some(snapshot.manifest.lsn);
+                state.copy_snapshot = Some(snapshot);
+                state.phase = Phase::Ready;
+                Ok(())
+            })
+            .await
+    }
+
     pub(crate) async fn disk_action(&self, action: Action, cancel: Cancellation) -> Result<()> {
         check_cancel(&cancel)?;
         let store = self.this.upgrade().ok_or(Error::Closed)?;
@@ -132,7 +213,9 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
         let (mut disk, cold) = {
             let mut state = self.state.lock().unwrap();
             let cold = matches!(state.phase, Phase::Recovering);
-            if !cold && !state.ready() {
+            let removing = matches!(action, Action::Remove)
+                && matches!(state.phase, Phase::ReceivingFiles(_) | Phase::CopyFailed);
+            if !cold && !state.ready() && !removing {
                 return Err(Error::Closed);
             }
             if matches!(action, Action::Remove) && state.role != ReplicaRole::None {
@@ -173,6 +256,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
                 }
                 state.versions = versions;
                 state.checkpoint_lsn = Some(table.checkpoint_lsn());
+                state.copy_snapshot = Some(disk.manager.copy_snapshot()?);
                 state.phase = Phase::Ready;
                 Ok(())
             }
@@ -203,6 +287,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
                         state.versions.relocate(table, id)?;
                     }
                     state.checkpoint_lsn = Some(table.checkpoint_lsn());
+                    state.copy_snapshot = Some(disk.manager.copy_snapshot()?);
                 }
                 disk.manager.reap_retired()?;
                 disk.stage = Stage::Idle;

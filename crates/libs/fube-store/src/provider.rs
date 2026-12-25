@@ -28,6 +28,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
         state.phase = Phase::Closed;
         state.sessions.clear();
         state.disk = None;
+        state.copy_snapshot = None;
         if self.persisted() {
             state.versions = VersionIndex::new(Default::default());
         }
@@ -285,19 +286,26 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
         Box::pin(async { Err(Error::new(ErrorKind::Unsupported, "TStore restore")) })
     }
     fn get_current_state(&self) -> Result<Option<Arc<dyn IOperationDataStream>>> {
-        if self.persisted() {
-            return Err(Error::new(ErrorKind::Unsupported, "persisted TStore copy"));
-        }
         let state = self.state.lock().unwrap();
-        if !state.ready() {
+        if !state.ready() || self.worker.is_removing_state() {
             return Err(Error::Closed);
+        }
+        if self.persisted() {
+            return Ok(Some(Arc::new(copy::StoreCopyStream::new(
+                self.this.upgrade().ok_or(Error::Closed)?,
+            ))));
         }
         Ok(Some(Arc::new(copy::Stream::new(state.completed.clone()))))
     }
     fn begin_setting_current_state(&self) -> ApiFuture<'_, ()> {
         Box::pin(async move {
-            if self.persisted() {
-                return Err(Error::new(ErrorKind::Unsupported, "persisted TStore copy"));
+            if self.worker.is_removing_state() {
+                return Err(Error::Closed);
+            }
+            if matches!(self.state.lock().unwrap().phase, Phase::Recovering) {
+                // A retained deleted provider may have been opened without Recover.
+                self.disk_action(Action::Recover, Cancellation::default())
+                    .await?;
             }
             let mut state = self.state.lock().unwrap();
             if !matches!(state.phase, Phase::Ready | Phase::CopyFailed)
@@ -307,7 +315,18 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
             }
             // Store.h:2435-2490 also resets a retained provider, without
             // requiring a second Open or RecoverCheckpoint.
-            state.phase = Phase::Receiving(copy::Receiver::new());
+            state.phase = if self.persisted() {
+                state
+                    .disk
+                    .as_ref()
+                    .ok_or(Error::Closed)?
+                    .check_copy_ready()?;
+                state.copy_snapshot = None;
+                state.checkpoint_lsn = None;
+                Phase::ReceivingFiles(Box::new(copy::CopyManager::new()))
+            } else {
+                Phase::Receiving(copy::Receiver::new())
+            };
             state.sessions.clear();
             state.versions = VersionIndex::new(Default::default());
             state.prepared = None;
@@ -324,6 +343,9 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
         cancel: Cancellation,
     ) -> ApiFuture<'_, ()> {
         Box::pin(async move {
+            if self.persisted() {
+                return self.receive_file_copy(Some(data), cancel).await;
+            }
             let mut receiver = self.state.lock().unwrap().take_receiver(Phase::Decoding)?;
             // Invoke user serializers without the state lock. A concurrent
             // Close or Abort must not be undone by the returning callback.
@@ -343,6 +365,9 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
     }
     fn end_setting_current_state(&self, cancel: Cancellation) -> ApiFuture<'_, ()> {
         Box::pin(async move {
+            if self.persisted() {
+                return self.receive_file_copy(None, cancel).await;
+            }
             let mut state = self.state.lock().unwrap();
             let receiver = state.take_receiver(Phase::CopyFailed)?;
             check_cancel(&cancel)?;

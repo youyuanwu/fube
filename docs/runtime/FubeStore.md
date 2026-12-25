@@ -162,18 +162,46 @@ differential. Complete publishes it. Later writes cannot enter that image.
 
 V2 may reuse a retained provider without another Open or RecoverCheckpoint.
 Following `Store.h:2435-2490`, BeginSettingCurrentState discards the old
-versions, transaction bindings and checkpoint images. The receiver stages
-ordered rows privately. Only End after a protocol-2 Complete frame publishes
-the new rows and makes the installed image available for subsequent copy.
+in-memory versions, transaction bindings and copy image. The volatile
+receiver stages ordered rows privately. Only End after a protocol-2 Complete
+frame publishes the new rows and makes them available for subsequent copy.
 No old or partial image can be exported during transfer. A malformed frame,
 cancellation or incomplete End requires a fresh Begin before the store can
 accept Apply or checkpoint work again.
 
-This is stricter than native aborted-copy handling. In particular, the
-state-manager optimization that sends only Begin and End to reset a stale
-provider during insert replay (`StateManager.cpp:2178-2212`) is not a
-completed TStore transfer. The Rust provider rejects that sequence rather
-than treating an omitted stream as a valid empty dictionary.
+The volatile receiver still rejects Begin/End without any frames. The
+persisted receiver supports this State Manager reset for a retained provider
+(`Store.h:4671-4685`). Once a Version arrives, missing Complete is an
+explicit error rather than a successful empty reset.
+
+### Persisted checkpoint transfer
+
+The [protocol-1 stream](../../crates/libs/fube-store/src/copy/persisted.rs)
+pins the current metadata table on the first GetNext, not at construction.
+That reference protects both files in each pair across checkpoint replacement
+and compaction until EOS or disposal. Each buffer ends in a one-byte tag
+(`StoreApi.h:38-69`, `StoreCopyStream.cpp:189-403,500-606`):
+
+| Tag | Payload before the tag |
+| --- | --- |
+| 0 | Little-endian u32 version 1 |
+| 1 | Complete serialized metadata table |
+| 2 / 5 | First key / value file chunk, then little-endian u32 file ID |
+| 3 / 6 | Further key / value file bytes |
+| 4 / 7 | End of key / value file, no payload |
+| 8 | Complete, no payload |
+
+The sender reads up to 500 KiB at a time. The receiver assigns a fresh local
+GUID to each incoming pair and never opens a sender-supplied path. It checks
+the file sequence and IDs, syncs completed files, and requires every pair
+listed by the table. End validates the key indexes and value extents, installs
+lazy values and issues Rebuild, not per-row Adds.
+
+End does **not** publish `current_metadata.sfm`. The next checkpoint stages
+the copied table plus any subsequent changes and retires the previous pairs
+only after Complete. After interruption, ordinary recovery selects the old
+table unless V2 requests completion of a staged checkpoint. Either way,
+recovery trims unselected files after validating the chosen table.
 
 ## Snapshot enumeration
 
@@ -264,10 +292,11 @@ pair-first deletion order: it never rebuilds a partial index. It leaves files
 in place until explicit Role None. Ordinary recovery still rejects orphaned
 pairs or missing referenced files.
 
-Persisted copy is unsupported rather than falling back to volatile protocol 2.
 The [provider tests](../../crates/libs/fube-store/tests/support/persistence.rs)
 cover both public KTL construction and isolated callbacks. Only the latter
 use a persisted-capability adapter and dispatch the callbacks directly.
+Protocol 1 is tested at this provider boundary, including process exit
+mid-pair and after Perform. Durable V2 Build remains disabled.
 
 ## Standalone checkpoint files
 
@@ -489,5 +518,5 @@ cargo test --locked -j1 -p fube-store --test public_store three_replicas_reclaim
 ```
 
 This is not evidence of native binary interoperability. `NoLock` and
-`ReadPast` hints, false-progress undo, persisted secondary copy and failover, backup and
+`ReadPast` hints, false-progress undo, durable V2 secondary Build and failover, backup and
 restore are not implemented. No onebox workload is added by this crate.
