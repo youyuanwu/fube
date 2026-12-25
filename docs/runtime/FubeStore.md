@@ -359,6 +359,22 @@ ordering, masks and failure propagation.
 An isolated provider callback test also feeds a real checkpoint through
 successful, interrupted and retried copy installations on the same object.
 
+The [cold-restart tests](../../crates/libs/fube-store/tests/support/cold_recovery.rs)
+exit a child process after Perform, after a marked V2 EndCheckpoint, or
+between the two renames of either TStore or State Manager metadata. The
+parent reopens the KTL container, ignores an unmarked suffix and uses
+`RecoveredProviders` with `StoreFactory`. It checks Rebuild rows separately
+from redo notifications, including a transaction spanning the checkpoint,
+then resumes the writer, commits a pending transaction and reopens again.
+A missing pair blocks completion; with no Rebuild reader, a corrupt value
+fails on point read, not during recovery. The fixture writes V2 records
+directly and supplies the persisted-capability adapter, not a durable
+replica submission path. Run with:
+
+```sh
+cargo test --locked -j1 -p fube-store --test public_store cold_recovery -- --test-threads=1
+```
+
 The [file tests](../../crates/libs/fube-store/tests/checkpoint.rs) cover
 page boundaries, large keys and values, tombstones, lazy corruption detection,
 invalid checksummed references, property extensions and no-replace creation.

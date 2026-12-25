@@ -14,4 +14,5 @@ uuid.workspace = true
 
 [dev-dependencies]
 fube-data.workspace = true
+fube-log.workspace = true
 fube-rap-test-support.workspace = true

@@ -526,6 +526,7 @@ version = "0.1.0"
 dependencies = [
  "bitflags",
  "fube-data",
+ "fube-log",
  "fube-rap-test-support",
  "fube-runtime",
  "fube-txn",

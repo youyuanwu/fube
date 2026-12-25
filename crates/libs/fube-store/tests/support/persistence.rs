@@ -1,11 +1,15 @@
 use super::*;
 use fube_store::checkpoint::MetadataManager;
+use fube_txn::storage::Operation;
 use std::{fs, path::PathBuf, sync::Weak};
+
+#[path = "cold_recovery.rs"]
+mod cold_recovery;
 
 // Only the provider under test has a persistent work folder.
 struct Owner {
     inner: Arc<dyn ITransactionalReplicator>,
-    provider: Mutex<Weak<Map>>,
+    provider: Mutex<Option<Weak<dyn IStateProvider2>>>,
     directory: PathBuf,
 }
 
@@ -57,7 +61,8 @@ impl IStateProviderMap for Owner {
             .provider
             .lock()
             .unwrap()
-            .upgrade()
+            .as_ref()
+            .and_then(Weak::upgrade)
             .ok_or(Error::Closed)?;
         assert_eq!(name, store.get_name());
         Ok(store)
@@ -93,6 +98,10 @@ impl ITransactionalReplicator for Owner {
 impl Owner {
     fn new(f: &Fixture) -> Arc<Self> {
         let directory = std::env::temp_dir().join(format!("store-provider-{}", Uuid::new_v4()));
+        Self::new_in(f, directory)
+    }
+
+    fn new_in(f: &Fixture, directory: PathBuf) -> Arc<Self> {
         fs::create_dir(&directory).unwrap();
         Arc::new(Self {
             inner: f.root(),
@@ -101,14 +110,17 @@ impl Owner {
         })
     }
 
-    async fn open(self: &Arc<Self>, f: &Fixture) -> Arc<Map> {
-        let factory = StoreFactory::new(
+    fn factory(f: &Fixture) -> StoreFactory<i32, Vec<u8>> {
+        StoreFactory::new(
             TYPE.into(),
             f.native.execution(),
             Arc::new(Int32Serializer),
             f.buffers.clone(),
-        );
-        let store = factory
+        )
+    }
+
+    async fn open(self: &Arc<Self>, f: &Fixture) -> Arc<Map> {
+        let store = Self::factory(f)
             .create_store(&FactoryArguments {
                 name: NAME.into(),
                 type_name: TYPE.into(),
@@ -123,28 +135,33 @@ impl Owner {
             .initialize(Arc::downgrade(&owner), &self.directory, None)
             .unwrap();
         store.open(Cancellation::default()).await.unwrap();
-        *self.provider.lock().unwrap() = Arc::downgrade(&store);
+        self.bind(store.clone());
         store
+    }
+
+    fn bind(&self, provider: Arc<dyn IStateProvider2>) {
+        *self.provider.lock().unwrap() = Some(Arc::downgrade(&provider));
     }
 
     async fn replay(&self, store: &Map, commit: i64, key: i32, value: Option<u8>) -> Result<()> {
         let tx = self.create_transaction()?;
+        let change = match value {
+            Some(byte) => Change::Add(key, vec![byte]),
+            None => Change::Remove(key),
+        };
+        let op = operation(tx.get_transaction_id(), change)?;
+        Self::apply(store, tx, commit, op).await
+    }
+
+    async fn apply(store: &Map, tx: Tx, commit: i64, op: Operation) -> Result<()> {
         tx.set_commit_sequence_number(commit)?;
-        let mut header = 1_u32.to_le_bytes().to_vec();
-        header.extend(tx.get_transaction_id().to_le_bytes());
-        header.extend([u8::from(value.is_none()), 1]);
-        let metadata = OperationData::new(vec![header, key.to_le_bytes().to_vec()])?;
-        let mut redo = vec![u64::from(value.is_some()).to_le_bytes().to_vec()];
-        if let Some(byte) = value {
-            redo.push(BufferSerializer.write(&vec![byte])?);
-        }
         let result = store
             .apply(
-                1,
+                commit,
                 tx.clone(),
                 ApplyContext::RecoveryRedo,
-                Some(metadata),
-                Some(OperationData::new(redo)?),
+                op.metadata,
+                op.redo,
             )
             .await;
         tx.dispose()?;
@@ -153,6 +170,29 @@ impl Owner {
         }
         Ok(())
     }
+}
+
+fn operation(id: i64, change: Change) -> Result<Operation> {
+    let (key, kind, value) = match change {
+        Change::Add(key, value) => (key, 0, Some(value)),
+        Change::Remove(key) => (key, 1, None),
+        Change::Update(key, value) => (key, 2, Some(value)),
+    };
+    let mut header = 1_u32.to_le_bytes().to_vec();
+    header.extend(id.to_le_bytes());
+    header.extend([kind, 1]);
+    let mut redo = vec![u64::from(value.is_some()).to_le_bytes().to_vec()];
+    if let Some(value) = value {
+        redo.push(BufferSerializer.write(&value)?);
+    }
+    Ok(Operation {
+        metadata: Some(OperationData::new(vec![
+            header,
+            key.to_le_bytes().to_vec(),
+        ])?),
+        redo: Some(OperationData::new(redo)?),
+        undo: None,
+    })
 }
 
 impl Drop for Owner {

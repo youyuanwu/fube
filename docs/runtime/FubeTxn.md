@@ -464,7 +464,9 @@ missing CompleteCheckpoint and the Recovered event after successful recovery.
 
 The [public recovery tests](../../crates/libs/fube-txn/tests/support/provider_recovery.rs)
 use a normally constructed volatile caller, a file-backed test provider and
-real KTL logs. This is not persisted replica Open or persistent TStore.
+real KTL logs. The [TStore restart tests](FubeStore.md#verification-and-limits)
+exercise the same recovery path with persisted providers. Neither test
+implements persisted replica Open.
 
 ## Failures and limits
 
