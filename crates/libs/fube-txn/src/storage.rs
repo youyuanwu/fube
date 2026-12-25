@@ -10,10 +10,12 @@
 
 pub(crate) mod codec;
 mod reader;
+mod recovery;
 mod writer;
 
 pub use crate::kernel::{memory_log::ProgressEntry, record::InformationEvent};
 pub use reader::PhysicalLogReader;
+pub use recovery::{Recovery, RecoveryInfo, RecoveryOperation, RecoveryPlan};
 pub use writer::PhysicalLogWriter;
 
 use crate::{Epoch, OperationData, TransactionId};

@@ -315,18 +315,50 @@ history while holding the KTL writer lock. It reconstructs physical links,
 open transaction positions and checkpoint stages, not service transactions
 or provider objects. An EndCheckpoint without CompleteCheckpoint remains
 pending; the writer never claims to have published provider state. A
-RemovingState history cannot resume. The standalone writer requires the
-untrimmed prefix. A TruncateHead record advances the V2 head identity, not
-the KTL storage boundary. Atomic operations, backup history, false-progress
-undo and persisted service Open are outside this API.
+RemovingState history cannot resume. A TruncateHead record advances the V2
+head identity, not the KTL storage boundary. After KTL head truncation the
+first retained frame must be an index at or before the current V2 head.
+Superseded checkpoints and intermediate heads can refer to retired bytes;
+the current index and the entire replay range must still be present.
+
+### Standalone checkpoint recovery
+
+[`PhysicalLogReader::recover`](../../crates/libs/fube-txn/src/storage/recovery.rs)
+follows the marked tail's physical links back through truncations and any
+CompleteCheckpoint to the latest EndCheckpoint. A terminal RemovingState
+returns `Recovery::RemovingState` rather than a replay plan. Otherwise
+`Recovery::Replay(plan)` borrows the reader and exposes `plan.info()`:
+
+- An unfinished BeginCheckpoint does not replace the prior checkpoint.
+  An explicit Recovered event abandons that unfinished prepare.
+- A durable EndCheckpoint selects its BeginCheckpoint, whose LSN must be
+  stable. If `complete_checkpoint` is absent, finish publishing the provider
+  files before replay. The storage API neither publishes files nor appends a
+  completion record on the caller's behalf.
+- The forward scan checks the retained index, physical links and transaction
+  parents, reconstructs open chains and extends the checkpoint progress vector.
+  The tail LSN, PSN and last stable LSN are separate frontiers.
+
+`plan.replay(callback)` starts at the earliest pending Begin recorded by
+the checkpoint, or the checkpoint itself. It visits committed transactions
+in commit order. A commit **after** the checkpoint replays the entire chain
+in original operation order, even if individual operations predate the
+checkpoint. Each callback receives the original operation LSN and the shared
+commit LSN. The scan keeps positions rather than pending payloads and skips
+covered commits, aborts and unfinished transactions. Callback failure stops
+replay without rolling back earlier callbacks. These are standalone redo
+inputs, not State Manager Apply/Unlock calls or proof of replication.
 
 The layout follows SF `logrecordlib/LogRecord.cpp` and its derived record
 classes, and `loggingreplicator/LogManager.cpp` and `PhysicalLogWriter.cpp`.
+Recovery follows `RecoveryManager.cpp`, `LogRecordsMap.cpp` and the ordinary
+transaction branches of `OperationProcessor.cpp`.
 The [storage tests](../../crates/libs/fube-txn/tests/storage.rs) exercise
-forward and reverse reads, restarts with pending transactions and checkpoint
-publication, damaged frames inside valid KTL data, log exhaustion and abrupt
-process exit partway through an unmarked frame. These are Rust storage
-checks, not a native V2 mount or crash recovery of a running replica.
+forward and reverse reads, interleaved commits across checkpoints, interrupted
+publication, continuation after KTL truncation, damaged links inside valid KTL
+data, log exhaustion and abrupt process exit during prepare or an unmarked
+frame. These are Rust storage checks, not a native V2 mount or crash recovery
+of a running replica.
 
 ## Failures and limits
 
@@ -356,7 +388,7 @@ sentinel (`TRConfigMacros.h`, `TransactionalReplicatorSettings::GetMinLogSizeInM
 Rust does not rescale explicit settings or guarantee progress at exhaustion:
 pending transactions and pinned readers can still prevent reclamation.
 
-Unsupported: persisted Open and restart recovery, false-progress undo,
+Unsupported in the runtime: persisted Open and replica restart recovery, false-progress undo,
 atomic and redo-only execution, managed formats, backup/restore, public
 transaction and state-manager change handlers, and Reliable Collections.
 [Dictionary notifications](FubeStore.md#dictionary-change-notifications) are

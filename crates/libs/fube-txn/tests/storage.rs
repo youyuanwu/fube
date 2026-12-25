@@ -2,7 +2,7 @@ use fube_log::{Geometry, RvdContainer, RvdWriter};
 use fube_txn::{
     storage::{
         InformationEvent, LogHead, Operation, PhysicalLogReader, PhysicalLogWriter, ProgressEntry,
-        RecordData,
+        RecordData, Recovery, RecoveryPlan,
     },
     Epoch, Error, OperationData,
 };
@@ -69,6 +69,318 @@ fn begin(id: i64, single: bool) -> RecordData {
             undo: Some(OperationData::new(Vec::new()).unwrap()),
         },
     }
+}
+
+fn replay_plan<'a>(reader: &'a PhysicalLogReader<'_>) -> RecoveryPlan<'a> {
+    let Recovery::Replay(plan) = reader.recover().unwrap() else {
+        panic!("unexpected state removal");
+    };
+    plan
+}
+
+fn checkpoint(earliest_pending: Option<u64>) -> RecordData {
+    RecordData::BeginCheckpoint {
+        vector: vec![ProgressEntry {
+            epoch: ZERO,
+            lsn: 0,
+            primary: -1,
+            ticks: 0,
+        }],
+        earliest_pending,
+        epoch: ZERO,
+        periodic_times: (0, 0),
+    }
+}
+
+fn end(transaction_id: i64, committed: bool) -> RecordData {
+    RecordData::End {
+        transaction_id,
+        committed,
+    }
+}
+
+#[test]
+fn recovery_replays_whole_chains_by_commit_and_restores_checkpoint_frontiers() {
+    let (file, mut container) = File::new();
+    let mut writer = PhysicalLogWriter::create(&mut container, STREAM).unwrap();
+    let head = writer.head();
+    writer.append(begin(1, false)).unwrap();
+    let first = writer.append(begin(2, false)).unwrap();
+    writer.append(end(1, true)).unwrap();
+    writer.append(begin(3, false)).unwrap();
+    let op = writer
+        .append(RecordData::Operation {
+            transaction_id: 2,
+            operation: Operation::default(),
+        })
+        .unwrap();
+    let epoch = Epoch {
+        data_loss_number: 0,
+        configuration_number: 4,
+    };
+    writer
+        .append(RecordData::UpdateEpoch {
+            epoch,
+            primary_replica_id: 7,
+            timestamp_ticks: 17,
+        })
+        .unwrap();
+    let covered = writer.append(begin(4, true)).unwrap();
+    let mut snapshot = checkpoint(Some(first.position));
+    let RecordData::BeginCheckpoint { vector, .. } = &mut snapshot else {
+        unreachable!()
+    };
+    vector.push(ProgressEntry {
+        epoch,
+        lsn: op.lsn,
+        primary: 7,
+        ticks: 17,
+    });
+    let cp = writer.append(snapshot).unwrap();
+    let single = writer.append(begin(5, true)).unwrap();
+    let end_cp = writer
+        .append(RecordData::EndCheckpoint {
+            head,
+            begin: cp.position,
+            stable: cp.lsn,
+        })
+        .unwrap();
+    writer.append(end(3, false)).unwrap();
+    let commit = writer.append(end(2, true)).unwrap();
+    let pending = writer.append(begin(6, false)).unwrap();
+    let next = Epoch {
+        configuration_number: 8,
+        ..epoch
+    };
+    writer
+        .append(RecordData::UpdateEpoch {
+            epoch: next,
+            primary_replica_id: 8,
+            timestamp_ticks: 21,
+        })
+        .unwrap();
+    let barrier = writer.append(RecordData::Barrier(commit.lsn)).unwrap();
+    writer.flush().unwrap();
+    drop(container);
+
+    {
+        let log = RvdContainer::open(&file.0, LOG).unwrap();
+        let scan = reader(&log);
+        let plan = replay_plan(&scan);
+        let info = plan.info();
+        assert_eq!(info.head, head);
+        assert_eq!(info.begin_checkpoint, cp.position);
+        assert_eq!(info.end_checkpoint, end_cp.position);
+        assert_eq!(info.complete_checkpoint, None);
+        assert_eq!(info.checkpoint_lsn, covered.lsn);
+        assert_eq!(info.replay_start, first.position);
+        assert_eq!((info.tail_lsn, info.tail_psn), (barrier.lsn, barrier.psn));
+        assert_eq!(info.stable_lsn, commit.lsn);
+        assert_eq!(
+            info.pending,
+            [(6, (pending.position, pending.position))].into()
+        );
+        assert_eq!(info.vector.len(), 3);
+        assert_eq!(
+            info.vector[2],
+            ProgressEntry {
+                epoch: next,
+                lsn: pending.lsn,
+                primary: 8,
+                ticks: 21,
+            }
+        );
+        let mut redo = Vec::new();
+        plan.replay(|item| {
+            redo.push((
+                item.transaction_id,
+                item.lsn,
+                item.commit_lsn,
+                item.operation.redo,
+            ));
+            Ok(())
+        })
+        .unwrap();
+        let value = Some(OperationData::new(vec![vec![], vec![1, 2, 3], vec![]]).unwrap());
+        assert_eq!(
+            redo,
+            [
+                (5, single.lsn, single.lsn, value.clone()),
+                (2, first.lsn, commit.lsn, value),
+                (2, op.lsn, commit.lsn, None),
+            ]
+        );
+        let mut calls = 0;
+        let error = plan.replay(|_| {
+            calls += 1;
+            Err(Error::Closed)
+        });
+        assert!(matches!(error, Err(Error::Closed)));
+        assert_eq!(calls, 1);
+    }
+    let mut container = RvdWriter::resume(&file.0, LOG).unwrap();
+    let mut writer = PhysicalLogWriter::resume(&mut container, STREAM).unwrap();
+    let complete = writer.append(RecordData::CompleteCheckpoint(head)).unwrap();
+    writer.append(checkpoint(Some(pending.position))).unwrap();
+    writer.flush().unwrap();
+    drop(container);
+    let log = RvdContainer::open(&file.0, LOG).unwrap();
+    let scan = reader(&log);
+    let plan = replay_plan(&scan);
+    assert_eq!(plan.info().begin_checkpoint, cp.position);
+    assert_eq!(plan.info().complete_checkpoint, Some(complete.position));
+}
+
+#[test]
+fn process_exit_during_prepare_keeps_the_prior_checkpoint_and_pending_begin() {
+    const CHILD: &str = "FUBE_TXN_CHECKPOINT_CHILD";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let mut container = File::create(Path::new(&path));
+        let mut writer = PhysicalLogWriter::create(&mut container, STREAM).unwrap();
+        writer.append(begin(8, true)).unwrap();
+        let pending = writer.append(begin(9, false)).unwrap();
+        writer.append(checkpoint(Some(pending.position))).unwrap();
+        writer.flush().unwrap();
+        std::process::exit(73);
+    }
+    let file = File(File::path());
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "process_exit_during_prepare_keeps_the_prior_checkpoint_and_pending_begin",
+        ])
+        .env(CHILD, &file.0)
+        .stdout(Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(73));
+    let mut container = RvdWriter::resume(&file.0, LOG).unwrap();
+    let scan = PhysicalLogReader::new(container.recovered_logical_stream(STREAM).unwrap());
+    let plan = replay_plan(&scan);
+    assert_eq!(plan.info().checkpoint_lsn, 0);
+    assert!(plan.info().complete_checkpoint.is_some());
+    let pending = plan.info().pending[&9].0;
+    let mut ids = Vec::new();
+    plan.replay(|item| {
+        ids.push(item.transaction_id);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(ids, [8]);
+
+    let mut writer = PhysicalLogWriter::resume(&mut container, STREAM).unwrap();
+    writer
+        .append(RecordData::Information(InformationEvent::Recovered))
+        .unwrap();
+    let commit = writer.append(end(9, true)).unwrap();
+    assert_eq!(commit.parent, Some(pending));
+    let cp = writer.append(checkpoint(None)).unwrap();
+    let head = writer.head();
+    writer
+        .append(RecordData::EndCheckpoint {
+            head,
+            begin: cp.position,
+            stable: commit.lsn,
+        })
+        .unwrap();
+    writer.flush().unwrap();
+    drop(container);
+    let log = RvdContainer::open(&file.0, LOG).unwrap();
+    let scan = reader(&log);
+    let plan = replay_plan(&scan);
+    assert_eq!(plan.info().checkpoint_lsn, commit.lsn);
+    assert_eq!(plan.info().replay_start, cp.position);
+    assert_eq!(plan.info().complete_checkpoint, None);
+    assert!(plan.info().pending.is_empty());
+    plan.replay(|_| panic!("checkpoint already covers both commits"))
+        .unwrap();
+}
+
+#[test]
+fn retained_index_recovers_after_ktl_trim_and_continues_pending_transaction() {
+    let (file, mut container) = File::new();
+    let mut writer = PhysicalLogWriter::create(&mut container, STREAM).unwrap();
+    let old_head = writer.head();
+    writer.append(begin(1, false)).unwrap();
+    writer.flush().unwrap();
+    let earlier = writer.append(RecordData::Indexing(ZERO)).unwrap();
+    let index = writer.append(RecordData::Indexing(ZERO)).unwrap();
+    let head = LogHead {
+        position: index.position,
+        lsn: index.lsn,
+        psn: index.psn,
+        epoch: ZERO,
+    };
+    let first = writer.append(begin(2, false)).unwrap();
+    writer.append(end(1, true)).unwrap();
+    let cp = writer.append(checkpoint(Some(first.position))).unwrap();
+    writer
+        .append(RecordData::EndCheckpoint {
+            head: old_head,
+            begin: cp.position,
+            stable: cp.lsn,
+        })
+        .unwrap();
+    writer
+        .append(RecordData::CompleteCheckpoint(old_head))
+        .unwrap();
+    writer
+        .append(RecordData::TruncateHead {
+            head: LogHead {
+                position: earlier.position,
+                lsn: earlier.lsn,
+                psn: earlier.psn,
+                epoch: ZERO,
+            },
+            stable: true,
+            ticks: 89,
+        })
+        .unwrap();
+    let trim = writer
+        .append(RecordData::TruncateHead {
+            head,
+            stable: true,
+            ticks: 90,
+        })
+        .unwrap();
+    writer.append(RecordData::Barrier(cp.lsn)).unwrap();
+    writer.flush().unwrap();
+    let mut stream = container.resume_logical_stream(STREAM).unwrap();
+    stream.truncate_head(head.position).unwrap();
+    stream.truncate_tail(trim.next_position).unwrap();
+    drop(container);
+
+    {
+        let log = RvdContainer::open(&file.0, LOG).unwrap();
+        let scan = reader(&log);
+        assert_eq!(scan.start(), head.position);
+        assert!(scan.read_at(0).is_err());
+        scan.validate().unwrap();
+        let plan = replay_plan(&scan);
+        assert_eq!(plan.info().head, head);
+        assert_eq!(plan.info().replay_start, first.position);
+        plan.replay(|_| panic!("uncommitted or covered operation"))
+            .unwrap();
+    }
+    let mut container = RvdWriter::resume(&file.0, LOG).unwrap();
+    let mut writer = PhysicalLogWriter::resume(&mut container, STREAM).unwrap();
+    assert_eq!(writer.head(), head);
+    let commit = writer.append(end(2, true)).unwrap();
+    assert_eq!(commit.parent, Some(first.position));
+    assert_eq!(commit.previous_physical, Some(trim.position));
+    assert_eq!(commit.psn, trim.psn + 1);
+    writer.flush().unwrap();
+    drop(container);
+    let log = RvdContainer::open(&file.0, LOG).unwrap();
+    let scan = reader(&log);
+    let plan = replay_plan(&scan);
+    let mut redo = Vec::new();
+    plan.replay(|item| {
+        redo.push((item.transaction_id, item.lsn, item.commit_lsn));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(redo, [(2, first.lsn, commit.lsn)]);
 }
 
 #[test]
@@ -214,6 +526,7 @@ fn checkpoint_and_truncation_links_use_positions_not_repeated_lsns() {
         let log = RvdContainer::open(&file.0, LOG).unwrap();
         let scan = reader(&log);
         scan.validate().unwrap();
+        assert!(matches!(scan.recover(), Ok(Recovery::RemovingState)));
         for record in [
             update,
             index,
@@ -327,6 +640,8 @@ fn malformed_v2_history_is_rejected_even_when_ktl_integrity_is_valid() {
         })
         .unwrap();
     writer.flush().unwrap();
+    let scan = PhysicalLogReader::new(container.recovered_logical_stream(STREAM).unwrap());
+    let complete = replay_plan(&scan).info().complete_checkpoint.unwrap() as usize;
     let mut bytes = vec![0; end.next_position as usize];
     assert_eq!(
         container
@@ -340,6 +655,8 @@ fn malformed_v2_history_is_rejected_even_when_ktl_integrity_is_valid() {
     drop(file);
     for offset in [
         0,
+        complete + 44, // linked EndCheckpoint
+        complete + 88, // indexing record named by the head section
         begin.position as usize + 24,
         end.position as usize + 60,
         bytes.len() - 1,
@@ -354,6 +671,7 @@ fn malformed_v2_history_is_rejected_even_when_ktl_integrity_is_valid() {
         let log = RvdContainer::open(&file.0, LOG).unwrap();
         let scan = reader(&log);
         assert!(scan.validate().is_err(), "offset {offset}");
+        assert!(scan.recover().is_err(), "offset {offset}");
         drop(log);
         let mut container = RvdWriter::resume(&file.0, LOG).unwrap();
         assert!(PhysicalLogWriter::resume(&mut container, STREAM).is_err());

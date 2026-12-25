@@ -58,7 +58,13 @@ impl<'a> PhysicalLogReader<'a> {
 
     /// Scan in physical order with bounded read-ahead. The first error ends the scan.
     pub fn records(&self) -> impl Iterator<Item = Result<PhysicalRecord>> + '_ {
-        let mut position = self.start();
+        self.records_from(self.start())
+    }
+
+    pub(super) fn records_from(
+        &self,
+        mut position: u64,
+    ) -> impl Iterator<Item = Result<PhysicalRecord>> + '_ {
         let mut source = BufReader::with_capacity(
             CHUNK,
             Cursor {
@@ -123,7 +129,7 @@ impl<'a> PhysicalLogReader<'a> {
         Ok(Some(record))
     }
 
-    /// Check the entire untrimmed history, including sequence numbers, physical
+    /// Check the retained history, including sequence numbers, physical
     /// links, transaction parents and checkpoint references. No provider replay.
     pub fn validate(&self) -> Result<()> {
         State::recover(self).map(|_| ())

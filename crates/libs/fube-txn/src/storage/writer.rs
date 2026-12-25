@@ -5,15 +5,10 @@
 
 use super::{
     codec::{self, Layout},
-    InformationEvent, LogHead, PhysicalLogReader, PhysicalRecord, RecordData,
+    InformationEvent, LogHead, PhysicalLogReader, PhysicalRecord, RecordData, RecoveryInfo,
 };
 use crate::{
-    kernel::{
-        copy_codec::valid_vector,
-        identity,
-        memory_log::zero_vector,
-        native_bytes::{invalid, unsupported},
-    },
+    kernel::{copy_codec::valid_vector, identity, memory_log::zero_vector, native_bytes::invalid},
     Epoch, Error, Result,
 };
 use fube_log::{LogicalLogWriter, RvdWriter};
@@ -25,7 +20,7 @@ pub(super) struct State {
     layout: Layout,
     lsn: i64,
     // Begin and latest positions, not live runtime transaction objects.
-    pending: BTreeMap<i64, (u64, u64)>,
+    pub(super) pending: BTreeMap<i64, (u64, u64)>,
     indices: BTreeMap<u64, LogHead>,
     head: Option<LogHead>,
     preparing: Option<(u64, u64)>,
@@ -37,24 +32,13 @@ pub(super) struct State {
 impl State {
     pub(super) fn recover(reader: &PhysicalLogReader<'_>) -> Result<Self> {
         if reader.start() != 0 {
-            return Err(unsupported(
-                "standalone V2 recovery requires untrimmed history",
-            ));
+            let tail = reader.read_previous(reader.end())?.ok_or_else(invalid)?;
+            let mut info = reader.discover(tail)?;
+            return Self::restore(reader, reader.start(), &mut info);
         }
         let mut state = Self::default();
         for record in reader.records() {
-            let record = record?;
-            let (layout, lsn, parent) = state.plan(&record.data)?;
-            if record.position != layout.position
-                || record.psn != layout.psn
-                || record.lsn != lsn
-                || record.previous_physical != layout.previous
-                || record.linked_physical != layout.linked
-                || record.parent != parent
-            {
-                return Err(invalid());
-            }
-            state.advance(&record);
+            state.accept(&record?)?;
         }
         if state.head.is_none() || state.completed.is_none() {
             return Err(Error::InvalidInput("missing V2 bootstrap checkpoint"));
@@ -62,7 +46,134 @@ impl State {
         Ok(state)
     }
 
-    fn plan(&self, data: &RecordData) -> Result<(Layout, i64, Option<u64>)> {
+    pub(super) fn restore(
+        reader: &PhysicalLogReader<'_>,
+        start: u64,
+        info: &mut RecoveryInfo,
+    ) -> Result<Self> {
+        use RecordData::*;
+        let mut state = Self::default();
+        let mut records = reader.records_from(start);
+        let index = records.next().ok_or_else(invalid)??;
+        if !matches!(index.data, Indexing(_)) {
+            return Err(Error::InvalidInput("missing V2 indexing record at head"));
+        }
+        if start == 0 {
+            state.accept(&index)?;
+        } else {
+            // Both backward links may precede the retained head.
+            if index.psn <= 1 || index.previous_physical.is_none() {
+                return Err(invalid());
+            }
+            state.layout.linked = index.linked_physical;
+            state.advance(&index);
+        }
+        let mut epoch = info.replay_epoch;
+        let mut found_end = false;
+        let mut complete = None;
+        for record in records {
+            let record = record?;
+            if start != 0 && state.accept_historical(&record, start, info)? {
+                continue;
+            }
+            if let EndCheckpoint { head, begin, .. } = record.data {
+                if record.position == info.end_checkpoint {
+                    if begin != info.begin_checkpoint
+                        || head.position > info.head.position
+                        || (head.position >= start
+                            && state.indices.get(&head.position) != Some(&head))
+                    {
+                        return Err(invalid());
+                    }
+                    if start != 0 {
+                        state.head = Some(head);
+                    }
+                    found_end = true;
+                } else if record.position > info.begin_checkpoint {
+                    return Err(invalid());
+                }
+            }
+            if matches!(record.data, CompleteCheckpoint(_)) && found_end {
+                complete = Some(record.position);
+            }
+            state.accept(&record)?;
+            info.observe(&record, &mut epoch)?;
+        }
+        if !found_end
+            || complete != info.complete_checkpoint
+            || state.head != Some(info.head)
+            || state.indices.get(&info.head.position) != Some(&info.head)
+            || state.lsn != info.tail_lsn
+            || state.layout.psn != info.tail_psn
+        {
+            return Err(invalid());
+        }
+        Ok(state)
+    }
+
+    // Superseded checkpoints, intermediate heads and covered transaction
+    // parents can refer to records no longer present in the retained range.
+    fn accept_historical(
+        &mut self,
+        record: &PhysicalRecord,
+        start: u64,
+        info: &RecoveryInfo,
+    ) -> Result<bool> {
+        use RecordData::*;
+        let before_checkpoint = record.position < info.begin_checkpoint;
+        match record.data {
+            BeginCheckpoint { .. } | EndCheckpoint { .. } | CompleteCheckpoint(_)
+                if before_checkpoint => {}
+            TruncateHead { head, .. } => {
+                if head.position > info.head.position
+                    || (head.position >= start && self.indices.get(&head.position) != Some(&head))
+                    || (record.position > info.end_checkpoint
+                        && self.head.is_none_or(|old| head.position <= old.position))
+                {
+                    return Err(invalid());
+                }
+                self.head = Some(head);
+                self.indices.retain(|&p, _| p >= head.position);
+            }
+            Operation { transaction_id, .. } | End { transaction_id, .. }
+                if before_checkpoint
+                    && record.parent.is_some_and(|p| p < start)
+                    && !self.pending.contains_key(&transaction_id) =>
+            {
+                let parent = record.parent.ok_or_else(invalid)?;
+                // A covered chain must end before the authoritative snapshot.
+                self.pending.insert(transaction_id, (parent, parent));
+                return Ok(false);
+            }
+            _ => return Ok(false),
+        }
+        let (layout, lsn) = self.sequence(&record.data)?;
+        Self::check(record, layout, lsn, None)?;
+        self.advance_layout(record);
+        Ok(true)
+    }
+
+    fn accept(&mut self, record: &PhysicalRecord) -> Result<()> {
+        let (layout, lsn, parent) = self.plan(&record.data)?;
+        Self::check(record, layout, lsn, parent)?;
+        self.advance(record);
+        Ok(())
+    }
+
+    fn check(record: &PhysicalRecord, layout: Layout, lsn: i64, parent: Option<u64>) -> Result<()> {
+        if record.position != layout.position
+            || record.psn != layout.psn
+            || record.lsn != lsn
+            || record.previous_physical != layout.previous
+            || record.linked_physical != layout.linked
+            || record.parent != parent
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    fn sequence(&self, data: &RecordData) -> Result<(Layout, i64)> {
         use RecordData::*;
         if self.removing || (self.head.is_none() && !matches!(data, Indexing(_))) {
             return Err(Error::InvalidInput("invalid V2 log boundary"));
@@ -76,6 +187,12 @@ impl State {
                 lsn = lsn.checked_add(1).ok_or_else(invalid)?;
             }
         }
+        Ok((layout, lsn))
+    }
+
+    fn plan(&self, data: &RecordData) -> Result<(Layout, i64, Option<u64>)> {
+        use RecordData::*;
+        let (layout, lsn) = self.sequence(data)?;
         let mut parent = None;
         match data {
             Begin { transaction_id, .. } => {
@@ -134,15 +251,26 @@ impl State {
         Ok((layout, lsn, parent))
     }
 
-    fn advance(&mut self, record: &PhysicalRecord) {
+    fn advance_layout(&mut self, record: &PhysicalRecord) {
         use RecordData::*;
-        let position = record.position;
         self.lsn = record.lsn;
         self.layout.position = record.next_position;
         self.layout.psn = record.psn;
         if !record.data.is_logical() {
-            self.layout.previous = Some(position);
+            self.layout.previous = Some(record.position);
         }
+        if matches!(
+            record.data,
+            EndCheckpoint { .. } | CompleteCheckpoint(_) | TruncateHead { .. }
+        ) {
+            self.layout.linked = Some(record.position);
+        }
+    }
+
+    fn advance(&mut self, record: &PhysicalRecord) {
+        use RecordData::*;
+        let position = record.position;
+        self.advance_layout(record);
         match &record.data {
             Begin {
                 transaction_id,
@@ -173,18 +301,16 @@ impl State {
                 self.preparing = Some((position, earliest_pending.unwrap_or(position)));
             }
             EndCheckpoint { .. } => {
-                self.layout.linked = Some(position);
                 self.ended = self.preparing.take().map(|p| p.1);
             }
             CompleteCheckpoint(_) => {
-                self.layout.linked = Some(position);
                 self.completed = self.ended.take();
             }
             TruncateHead { head, .. } => {
-                self.layout.linked = Some(position);
                 self.head = Some(*head);
                 self.indices.retain(|&p, _| p >= head.position);
             }
+            Information(InformationEvent::Recovered) => self.preparing = None,
             Information(InformationEvent::RemovingState) => self.removing = true,
             _ => {}
         }
@@ -192,7 +318,7 @@ impl State {
 }
 
 impl RecordData {
-    fn is_logical(&self) -> bool {
+    pub(super) fn is_logical(&self) -> bool {
         matches!(
             self,
             Self::Begin { .. }
