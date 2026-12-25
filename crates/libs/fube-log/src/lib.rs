@@ -3,9 +3,8 @@
 
 //! Native KTL RVD 1.1 physical log containers on Linux.
 //!
-//! This is blocking, low-level file I/O. [`RvdWriter`] only creates new files.
-//! Opening an existing container is read-only and validates its master blocks,
-//! not stream recovery or the durable logical tail.
+//! This is blocking, low-level file I/O. [`RvdContainer::open`] is read-only.
+//! [`RvdWriter::resume`] requires exclusive ownership and an intact physical log.
 
 mod directory;
 mod logical;
@@ -88,6 +87,17 @@ impl RvdContainer {
         size: u64,
         geometry: Geometry,
     ) -> Result<Self> {
+        Self::create(path, id, log_type, size, geometry, false)
+    }
+
+    fn create(
+        path: &Path,
+        id: Uuid,
+        log_type: &str,
+        size: u64,
+        geometry: Geometry,
+        exclusive: bool,
+    ) -> Result<Self> {
         let path = std::path::absolute(path)?;
         let parent = path.parent().ok_or(ErrorKind::InvalidInput)?;
         let master = MasterBlock::new(&path, id, log_type, size, geometry)?;
@@ -100,6 +110,11 @@ impl RvdContainer {
             .mode(0o600)
             .open(&staging)?;
         let publish = || -> Result<()> {
+            if exclusive {
+                file.try_lock()?;
+            } else {
+                file.try_lock_shared()?;
+            }
             file.set_len(master.file_size)?;
             for offset in [0, master.file_size - BLOCK as u64] {
                 file.write_all_at(&master.encode(offset), offset)?;
@@ -121,6 +136,7 @@ impl RvdContainer {
     /// Inspect an offline container with a known log ID. Neither master is repaired.
     pub fn open(path: &Path, id: Uuid) -> Result<Self> {
         let file = File::open(path)?;
+        file.try_lock_shared()?;
         let (master, valid) = MasterBlock::read(&file, id)?;
         Ok(Self {
             file,

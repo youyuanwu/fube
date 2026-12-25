@@ -28,13 +28,12 @@ is repaired. File read errors propagate rather than being treated as invalid
 checksums. The creation path and type are native UTF-16 units, not instructions
 to open or remove anything. The type field holds 16 units including its NUL.
 
-## New-file physical writer
+## Physical writer
 
 `RvdWriter::create_sparse` accepts the same arguments as container creation.
-It **only creates new files**. There is no conversion from an opened container
-to a writer. Use one mutable writer per file, drop it, then reopen read-only
-with `RvdContainer::open` for recovery. The API is synchronous and should
-run off the service reactor.
+It **only creates new files**. Use `RvdWriter::resume` explicitly to continue
+an existing file. There is no conversion from a read-only handle to a writer.
+The API is synchronous and should run off the service reactor.
 
 - `create_stream(id)` creates a KTL default-type stream and forces a physical
   directory checkpoint. The internal checkpoint stream consumes one slot.
@@ -65,11 +64,52 @@ atomic transaction; interruption can leave a recoverable prefix. The writer
 can wrap only into space freed by a published logical head change. The
 in-memory location and version indexes grow with the retained records.
 
+### Exclusive write resumption
+
+Use `RvdWriter::resume(path, expected_id)` on an offline sparse RVD file in a
+trusted directory. It opens the existing file without creating, replacing,
+repairing or truncating it. Both new and resumed writers hold an exclusive
+advisory file lock for their lifetime. Creation takes the lock before publishing
+the final name. Container readers hold shared locks. A conflict returns
+`WouldBlock` rather than waiting. These locks coordinate cooperating Fube
+handles only: do not open a file in use by another logger.
+
+Resumption rejects a final symlink, a nonregular or multiply linked file,
+degraded or disagreeing masters, unsupported stream types, a physical gap
+or a torn write. Unlike offline inspection, it checks the retained physical
+span and rebuilds every stream index before allowing appends. It restores
+the physical completion and checkpoint positions, not just the last user
+LSN. Only contiguous zeroed space outside the retained range and protected
+recovery window is credited for reuse. A previously synced checkpoint alone
+does not prove that a hole punch finished. Successful open syncs the verified
+file before naming the recovered records as completed in a subsequent write.
+
+For default streams, `append` continues with the recovered ASN versions.
+For an existing logical stream, call `writer.resume_logical_stream(id)`.
+The starting position is the last marker (zero without a marker), and the
+next operation ID is one greater than the highest recovered operation,
+including intact unmarked writes. Opening alone does not erase the suffix.
+New appends supersede it with higher versions. A zero-byte tail marker is
+preserved even when the first replacement is unmarked.
+
+```rust
+use fube_log::RvdWriter;
+use std::{io, path::Path};
+use uuid::Uuid;
+
+fn continue_log(path: &Path, log_id: Uuid, stream_id: Uuid) -> io::Result<()> {
+    let mut writer = RvdWriter::resume(path, log_id)?;
+    let mut stream = writer.resume_logical_stream(stream_id)?;
+    stream.append(b"next record")?;
+    stream.flush_with_marker()
+}
+```
+
 ## Logical byte streams
 
 `RvdWriter::create_logical_stream(id)` creates a logical-type stream and
-returns a buffered writer borrowing the new container exclusively. Default
-stream appends cannot bypass its framing. No file is reopened for writing.
+returns a buffered writer borrowing the container exclusively. Default
+stream appends cannot bypass its framing.
 Use a geometry with a block-aligned logical block size of at least 4 KiB
 (`max_record_size / 4 - 4096`); the default geometry qualifies.
 
@@ -137,7 +177,7 @@ support hole punching. A trim or sync failure fences the writer; the
 marker may already be durable. Writes split at the ring boundary without
 touching either master. This synchronous, marker-gated policy differs
 from native background truncation and does not support default-stream
-truncation or existing-file write resumption.
+truncation.
 
 ## Offline record reads
 
@@ -287,6 +327,7 @@ under `src/prod/ktl/src/`:
 | `logger/src/KtlLogStream.AsyncReadStream.cpp`, `logger/src/InternalKtlLogger.cpp` | Six ASN read modes, range and user identity checks |
 | `logger/src/KtlLog.AsyncCreateLogStream.cpp`, `logger/src/KtlLogStream.AsyncWriteStream.cpp` | Forced directory snapshots, write quota, checkpoint intervals, multipart spacing and final-segment tracking |
 | `logger/src/KtlLog.cpp`, `logger/src/KtlLogStream.AsyncWriteStream.cpp` | Minimum retained LSN, protected recovery window and split trim ranges |
+| `logger/src/KtlLog.cpp`, `logger/src/KtlLog.AsyncOpenLogStream.cpp` | Restore physical cursors, stream limits and recovered indexes for continued writes |
 | `src/kchecksum.cpp` | Incremental `KChecksum::Crc64`, not CRC32 or CRC64-ECMA |
 
 Logical layout and recovery use `src/prod/src/data/logicallog/LogicalLog.cpp`,
@@ -328,9 +369,12 @@ verified all three Rust-generated frames, including their exact data bytes.
 Truncation tests cover a rejected marker-plus-checkpoint batch, a pinned
 second stream, a split payload at the end of the ring, and process exit
 after more than three passes through a fixed 1 MiB ring. Recovery checks
-the exact retained bytes and excludes the unmarked suffix.
+the exact retained bytes and excludes the unmarked suffix. The resumed
+writer then appends 80 more marked blocks, reusing the ring again. Separate
+tests resume a multipart checkpoint, replace an entirely unmarked stream,
+exercise competing file locks and reject damaged records without repair.
 The ordinary tests require neither Clang nor an SF checkout.
 
-This checks the file format, not a mount by a running KTL logger. Existing-file
-write resumption, application-defined verification callbacks, shared/dedicated
+This checks the file format, not a mount by a running KTL logger. Physical
+tail repair, application-defined verification callbacks, shared/dedicated
 overlay metadata and default-stream truncation are not implemented.

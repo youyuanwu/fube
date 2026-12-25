@@ -101,7 +101,7 @@ impl RvdContainer {
         Ok(highest)
     }
 
-    fn next_data(&self, offset: u64) -> Result<u64> {
+    pub(super) fn next_data(&self, offset: u64) -> Result<u64> {
         // SAFETY: the file owns this descriptor throughout the call. All reads
         // are positioned and never depend on the descriptor's shared cursor.
         let next = unsafe {
@@ -173,7 +173,7 @@ impl RvdContainer {
         Ok(high)
     }
 
-    fn verify_head_record(&self, lsn: u64) -> Result<Option<RecordHeader>> {
+    pub(super) fn verify_head_record(&self, lsn: u64) -> Result<Option<RecordHeader>> {
         // KtlLogVerify::VerifyRecordCallback (ktlshim/LLRecord.cpp:668).
         enum Verification {
             Checkpoint,

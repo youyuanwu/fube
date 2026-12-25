@@ -241,6 +241,31 @@ fn older_marker_cannot_cover_an_unmarked_tail_overwrite() {
 }
 
 #[test]
+fn physical_completion_cannot_authorize_resuming_across_a_logical_gap() {
+    let (path, file, _) = fixture_file();
+    initial(&file);
+    write(&file, 4096, LOGICAL, [0, NULL], 0, &frame(1, 1, b"abc", 4));
+    write(
+        &file,
+        8192,
+        LOGICAL,
+        [0, 4096],
+        0,
+        &frame(5, 2, b"unmarked", 0),
+    );
+    let log = RvdContainer::open(&path.0, ID).unwrap();
+    assert_eq!(
+        log.recover_physical_log()
+            .unwrap()
+            .unwrap()
+            .highest_completed_lsn,
+        8192
+    );
+    drop(log);
+    assert!(matches!(RvdWriter::resume(&path.0, ID), Err(e) if e.kind() == ErrorKind::InvalidData));
+}
+
+#[test]
 fn outer_checksums_do_not_authorize_bad_logical_headers() {
     let (path, file, _) = fixture_file();
     initial(&file);
@@ -524,4 +549,26 @@ fn process_exit_after_repeated_ring_reuse_recovers_the_marked_window() {
     assert_eq!(reader.read_at(head, &mut output).unwrap(), 2 * CHUNK - 17);
     assert_eq!(output[..CHUNK - 17], [198; CHUNK - 17]);
     assert_eq!(output[CHUNK - 17..2 * CHUNK - 17], [199; CHUNK]);
+    drop(log);
+    {
+        let mut writer = RvdWriter::resume(&path.0, ID).unwrap();
+        let mut stream = writer.resume_logical_stream(STREAM).unwrap();
+        assert_eq!(stream.head_truncation_position(), Some(head));
+        assert_eq!(stream.write_position(), (WRITES * CHUNK) as u64);
+        for i in WRITES..WRITES + 80 {
+            stream.truncate_head(((i - 1) * CHUNK + 17) as u64).unwrap();
+            stream.append(&[i as u8; CHUNK]).unwrap();
+            stream.flush_with_marker().unwrap();
+        }
+    }
+    let log = RvdContainer::open(&path.0, ID).unwrap();
+    let directory = log.recover_physical_log().unwrap().unwrap().directory;
+    let reader = log.open_logical_stream(&directory, STREAM).unwrap();
+    assert_eq!(reader.highest_operation_id(), 281);
+    assert_eq!(reader.write_position(), 280 * CHUNK as u64);
+    assert_eq!(
+        reader.read_at(279 * CHUNK as u64, &mut output).unwrap(),
+        CHUNK
+    );
+    assert_eq!(output[..CHUNK], [23; CHUNK]);
 }

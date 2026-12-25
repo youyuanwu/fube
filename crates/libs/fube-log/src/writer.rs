@@ -2,7 +2,9 @@
 // Licensed under the MIT License.
 
 //! Serialized RVD writes (KtlLog.AsyncCreateLogStream.cpp and
-//! KtlLogStream.AsyncWriteStream.cpp). Only newly created containers are writable.
+//! KtlLogStream.AsyncWriteStream.cpp).
+
+mod resume;
 
 use super::{
     crc64,
@@ -78,7 +80,7 @@ struct Frame<'a> {
     io: &'a [u8],
 }
 
-/// A single mutable owner for a newly created physical container.
+/// A single mutable owner for an exclusively locked physical container.
 /// Each successful operation has completed `sync_all`. A write or sync
 /// failure has an uncertain outcome and permanently fences this writer.
 pub struct RvdWriter {
@@ -100,6 +102,13 @@ impl RvdWriter {
         size: u64,
         geometry: Geometry,
     ) -> Result<Self> {
+        Self::check_geometry(geometry)?;
+        Ok(Self::empty(RvdContainer::create(
+            path, id, log_type, size, geometry, true,
+        )?))
+    }
+
+    fn check_geometry(geometry: Geometry) -> Result<()> {
         if checkpoint_size(geometry.max_streams).next_multiple_of(BLOCK as u64)
             > u64::from(geometry.max_record_size / 4)
         {
@@ -108,15 +117,19 @@ impl RvdWriter {
                 "RVD stream table exceeds metadata quota",
             ));
         }
-        Ok(Self {
-            log: RvdContainer::create_sparse(path, id, log_type, size, geometry)?,
+        Ok(())
+    }
+
+    fn empty(log: RvdContainer) -> Self {
+        Self {
+            log,
             streams: Vec::new(),
             physical: None,
             physical_low: 0,
             reclaimed: 0,
             last: None,
             faulted: false,
-        })
+        }
     }
 
     /// Create a KTL default-type stream, forcing a physical directory checkpoint.

@@ -6,8 +6,8 @@
 use super::{
     crc64, invalid,
     record::{LOGICAL_STREAM, RESERVED},
-    ErrorKind, ReadType, Result, RvdContainer, RvdStream, RvdWriter, StreamDirectory, UserRecord,
-    Uuid, BLOCK,
+    ErrorKind, ReadType, Result, RvdContainer, RvdStream, RvdWriter, StreamDirectory, StreamIndex,
+    UserRecord, Uuid, BLOCK,
 };
 use std::ops::Bound::{Excluded, Unbounded};
 
@@ -17,7 +17,7 @@ const PREFIX: usize = METADATA_HEADER + STREAM_HEADER;
 const INLINE: usize = BLOCK - RESERVED;
 const SIGNATURE: u64 = 0xabcd_ef00_00fe_dcba;
 
-/// Buffered logical stream in a new RVD file. Drop does not flush.
+/// Buffered logical stream. Drop does not flush.
 pub struct LogicalLogWriter<'a> {
     writer: &'a mut RvdWriter,
     id: Uuid,
@@ -36,6 +36,51 @@ impl RvdWriter {
     /// Create a KTL logical stream. The returned handle exclusively borrows
     /// the writer; a raw default-stream append cannot write to this stream.
     pub fn create_logical_stream(&mut self, id: Uuid) -> Result<LogicalLogWriter<'_>> {
+        let (buffer, capacity) = self.logical_buffer()?;
+        self.create_typed_stream(id, LOGICAL_STREAM)?;
+        Ok(LogicalLogWriter {
+            writer: self,
+            id,
+            buffer,
+            capacity,
+            flushed: 0,
+            marked: 0,
+            head: None,
+            published_head: None,
+            carry_marker: false,
+            operation: 1,
+            failed: false,
+        })
+    }
+
+    /// Continue at the last marker, using an operation ID above all physical
+    /// writes, including unmarked records in the discarded suffix.
+    pub fn resume_logical_stream(&mut self, id: Uuid) -> Result<LogicalLogWriter<'_>> {
+        let reader = self.recovered_logical_stream(id)?;
+        let position = reader.tail;
+        let head = reader.head;
+        let carry_marker = reader.carry_marker;
+        let operation = reader
+            .highest_operation
+            .checked_add(1)
+            .ok_or(ErrorKind::FileTooLarge)?;
+        let (buffer, capacity) = self.logical_buffer()?;
+        Ok(LogicalLogWriter {
+            writer: self,
+            id,
+            buffer,
+            capacity,
+            flushed: position,
+            marked: position,
+            head,
+            published_head: head,
+            carry_marker,
+            operation,
+            failed: false,
+        })
+    }
+
+    fn logical_buffer(&self) -> Result<(Vec<u8>, usize)> {
         // RvdLogOnDiskConfig::GetMaxUserMetadataSize is the maximum block
         // size reported by QueryLogicalLogTailAsnAndHighestOperation.
         let block_size = self.geometry().max_record_size as usize / 4 - BLOCK;
@@ -51,20 +96,7 @@ impl RvdWriter {
             .try_reserve_exact(capacity)
             .map_err(|_| ErrorKind::OutOfMemory)?;
         buffer.resize(PREFIX, 0);
-        self.create_typed_stream(id, LOGICAL_STREAM)?;
-        Ok(LogicalLogWriter {
-            writer: self,
-            id,
-            buffer,
-            capacity,
-            flushed: 0,
-            marked: 0,
-            head: None,
-            published_head: None,
-            carry_marker: false,
-            operation: 1,
-            failed: false,
-        })
+        Ok((buffer, capacity))
     }
 }
 
@@ -147,6 +179,10 @@ impl LogicalLogWriter<'_> {
         if size == 0 && truncate_at.is_none() {
             return Ok(());
         }
+        let next_operation = self
+            .operation
+            .checked_add(1)
+            .ok_or(ErrorKind::FileTooLarge)?;
         let start = truncate_at.unwrap_or(self.flushed);
         let asn = start + 1;
         // An unmarked replacement of the zero-byte record at the same ASN
@@ -196,7 +232,7 @@ impl LogicalLogWriter<'_> {
         }
         self.flushed = start + size as u64;
         self.carry_marker = truncate_at.is_some();
-        self.operation += 1;
+        self.operation = next_operation;
         self.buffer.truncate(PREFIX);
         if mark {
             self.marked = self.flushed;
@@ -212,6 +248,7 @@ pub struct LogicalLogReader<'a> {
     tail: u64,
     highest_operation: u64,
     head: Option<u64>,
+    carry_marker: bool,
 }
 
 impl RvdContainer {
@@ -238,6 +275,7 @@ impl RvdContainer {
         });
         let mut tail = 0;
         let mut head = None;
+        let mut carry_marker = false;
         let mut unmarked_start = None;
         for &asn in stream.index.asns.keys().rev() {
             let record = stream.read_inner(asn, ReadType::Exact, true)?;
@@ -252,6 +290,7 @@ impl RvdContainer {
                     return Err(invalid("inconsistent KTL logical recovery boundary"));
                 }
                 head = block.head;
+                carry_marker = marker == 0;
                 break;
             }
             unmarked_start = Some(block.start);
@@ -261,11 +300,28 @@ impl RvdContainer {
             tail,
             highest_operation,
             head,
+            carry_marker,
         })
     }
 }
 
 impl LogicalLogReader<'_> {
+    pub(super) fn into_verified_index(self) -> Result<StreamIndex> {
+        let mut end = self.head.unwrap_or(0);
+        for &asn in self.stream.index.asns.keys() {
+            let record = self.stream.read_inner(asn, ReadType::Exact, true)?;
+            let block = LogicalBlock::decode(record, self.stream.id)?;
+            if block.start > end {
+                return Err(invalid("gap in KTL logical stream"));
+            }
+            end = block.start + block.data.len() as u64;
+        }
+        if end < self.tail {
+            return Err(invalid("KTL logical tail exceeds verified data"));
+        }
+        Ok(self.stream.index)
+    }
+
     /// Exclusive end of recoverable data, in zero-based stream bytes.
     pub fn write_position(&self) -> u64 {
         self.tail

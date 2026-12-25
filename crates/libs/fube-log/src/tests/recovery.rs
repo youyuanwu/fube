@@ -49,6 +49,10 @@ fn later_parallel_write_cannot_bridge_a_hole() {
     assert_eq!(before.highest_record_lsn, 12288);
     assert_eq!(before.highest_completed_lsn, 4096);
     assert_eq!(before.directory.next_lsn, 8192);
+    drop(log);
+    assert!(matches!(RvdWriter::resume(&path.0, ID), Err(e) if e.kind() == ErrorKind::InvalidData));
+    let log = RvdContainer::open(&path.0, ID).unwrap();
+    let recover = || log.recover_physical_log().unwrap().unwrap();
 
     // The later writer already observed completion at 4096. A damaged
     // payload there is corruption, not an excuse to return the earlier CP.
@@ -111,6 +115,10 @@ fn process_exit_with_incomplete_payload_recovers_only_verified_prefix() {
     let record = stream.read(1, ReadType::Exact).unwrap();
     assert_eq!((record.version, record.lsn), (5, 4096));
     assert!(record.metadata.is_empty() && record.io_buffer.is_empty());
+    assert!(log.read_record_header(8192).is_ok());
+    drop(log);
+    assert!(matches!(RvdWriter::resume(&path.0, ID), Err(e) if e.kind() == ErrorKind::InvalidData));
+    let log = RvdContainer::open(&path.0, ID).unwrap();
     assert!(log.read_record_header(8192).is_ok());
 }
 

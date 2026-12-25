@@ -69,6 +69,28 @@ fn process_exit_after_durable_appends_recovers_both_streams() {
         matches!(RvdWriter::create_sparse(&path.0, ID, "", SIZE, SMALL),
         Err(e) if e.kind() == ErrorKind::AlreadyExists)
     );
+    drop(log);
+    let mut resumed = RvdWriter::resume(&path.0, ID).unwrap();
+    assert_eq!(
+        resumed.append(FIRST, 15, 4, &[], &[]).unwrap_err().kind(),
+        ErrorKind::AlreadyExists
+    );
+    assert_eq!(
+        resumed.append(SECOND, 15, 2, b"updated", &[]).unwrap(),
+        directory.next_lsn
+    );
+    drop(resumed);
+    let log = RvdContainer::open(&path.0, ID).unwrap();
+    let directory = log.recover_physical_log().unwrap().unwrap().directory;
+    let record = log
+        .open_stream(&directory, SECOND)
+        .unwrap()
+        .read(15, ReadType::Exact)
+        .unwrap();
+    assert_eq!(record.metadata, b"updated");
+    let header = log.read_record_header(record.lsn).unwrap();
+    assert_eq!(header.previous_stream_lsn, Some(24576));
+    assert_eq!(header.highest_completed_lsn, Some(28672));
 }
 
 #[test]
@@ -218,4 +240,16 @@ fn large_stream_checkpoint_round_trips_all_versions_and_segments() {
     let start = index.checkpoint_lsn.unwrap();
     assert!(!index.lsns.contains_key(&start));
     assert!(index.lsns.contains_key(&(start + 8192)));
+    drop(log);
+    let mut writer = RvdWriter::resume(&path.0, ID).unwrap();
+    for asn in 213..=300 {
+        writer.append(FIRST, asn, 1, &[], &[]).unwrap();
+    }
+    drop(writer);
+    let log = RvdContainer::open(&path.0, ID).unwrap();
+    let directory = log.recover_physical_log().unwrap().unwrap().directory;
+    let stream = log.open_stream(&directory, FIRST).unwrap();
+    assert!(stream.index().checkpoint_lsn.unwrap() > start);
+    assert_eq!(stream.read(211, ReadType::Exact).unwrap().version, 2);
+    assert_eq!(stream.index().asns.len(), 300);
 }
