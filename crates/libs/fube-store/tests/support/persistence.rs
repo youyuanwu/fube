@@ -84,6 +84,99 @@ async fn checkpointed_primary(partition: Uuid, folder: &std::path::Path) -> (Fix
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_ktl_retirement_preserves_the_replacement_store_across_restart() {
+    use fube_log::RvdWriter;
+    use fube_txn::storage::{PhysicalLogReader, ProviderMode, Recovery, StateManagerCheckpoint};
+
+    let partition = Uuid::new_v4();
+    let folder = std::env::temp_dir().join(format!("store-retire-{partition}"));
+    fs::create_dir(&folder).unwrap();
+    let (primary, _) = checkpointed_primary(partition, &folder).await;
+    let state = folder.join(format!("{}_1", partition.simple()));
+    let old = fs::read_dir(&state)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.is_dir())
+        .unwrap();
+    let metadata = old.join("current_metadata.sfm");
+    let old_id: i64 = old.file_name().unwrap().to_str().unwrap().parse().unwrap();
+    let removed = primary.store();
+    let tx = primary.owner.create_transaction().unwrap();
+    primary
+        .owner
+        .remove(tx.clone(), NAME.into(), None, Cancellation::default())
+        .await
+        .unwrap();
+    let deleted = commit(&tx).await;
+    assert!(primary.owner.get(NAME).is_err());
+    assert!(metadata.is_file(), "soft delete must retain the checkpoint");
+    primary.add_store().await;
+    assert!(!Arc::ptr_eq(&removed, &primary.store()));
+    let mut receipts = Receipts::default();
+    let wait_for_removal = async || {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while old.try_exists().unwrap() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("deleted TStore was not retired");
+    };
+    write_batch(&primary, &mut receipts, 11..=16).await;
+    wait_for_removal().await;
+    assert!(removed.get_current_state().is_err());
+    verify_replicas([&primary], INITIAL, &receipts).await;
+    drop(primary);
+
+    let rows = || {
+        let path = folder.join(format!("Log_{partition}_1.SFLog"));
+        let log = RvdWriter::resume(&path, partition).unwrap();
+        let stream = log.dedicated_stream(&path).unwrap();
+        let reader = PhysicalLogReader::new(log.recovered_logical_stream(stream).unwrap());
+        let Recovery::Replay(plan) = reader.recover().unwrap() else {
+            panic!()
+        };
+        assert!(plan.info().complete_checkpoint.is_some());
+        StateManagerCheckpoint::recover(&state, partition, 1, &plan)
+            .unwrap()
+            .metadata()
+            .to_vec()
+    };
+    // The just-published file still contains the tombstone. Reopen tracks
+    // the deleted object without recovering or recreating its TStore files.
+    let published = rows();
+    assert_eq!(published.len(), 2);
+    let retired = published.iter().find(|row| row.id == old_id).unwrap();
+    assert_eq!(
+        (retired.mode, retired.delete_lsn),
+        (ProviderMode::DelayDelete, deleted)
+    );
+    let live = published
+        .iter()
+        .find(|row| row.mode == ProviderMode::Active)
+        .unwrap();
+    let primary = persisted_primary(partition, &folder, Some(INITIAL), SWAP).await;
+    assert!(old.is_dir() && !metadata.exists());
+    verify_replicas([&primary], SWAP, &receipts).await;
+    write_batch(&primary, &mut receipts, 17..=22).await;
+    wait_for_removal().await;
+    let registry = state.join("StateManager.cpt");
+    let with_tombstone = fs::read(&registry).unwrap();
+    write_batch(&primary, &mut receipts, 23..=28).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !fs::read(&registry).is_ok_and(|bytes| bytes != with_tombstone) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("next checkpoint did not replace the tombstone");
+    verify_replicas([&primary], SWAP, &receipts).await;
+    drop(primary);
+    assert_eq!(rows(), std::slice::from_ref(live));
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn public_ktl_primary_recovers_checkpoint_and_redo_after_process_exit() {
     const CHILD: &str = "FUBE_STORE_KTL_PRIMARY";
     if let Ok(id) = std::env::var(CHILD) {

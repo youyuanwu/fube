@@ -64,6 +64,29 @@ impl StateManager {
         Ok(())
     }
 
+    fn provider_folder_id(name: &std::ffi::OsStr) -> Option<StateProviderId> {
+        let id = name.to_str()?.parse::<i64>().ok()?;
+        (id != 0 && id != super::provider::REGISTRY_ID && name == id.to_string().as_str())
+            .then_some(id)
+    }
+
+    fn delete_provider_folder(root: &Path, id: StateProviderId) -> Result<()> {
+        let path = root.join(id.to_string());
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+            Ok(meta) if !meta.is_dir() => {
+                return Err(crate::Error::InvalidInput(
+                    "invalid provider work directory",
+                ))
+            }
+            Ok(_) => {}
+        }
+        fs::remove_dir_all(path)?;
+        fs::File::open(root)?.sync_all()?;
+        Ok(())
+    }
+
     pub(super) fn delete_work_folder(
         &self,
         files: Option<&crate::storage::CheckpointFiles>,
@@ -82,12 +105,8 @@ impl StateManager {
         // provider-ID subdirectories belong to this replica.
         for entry in fs::read_dir(&self.work_folder)? {
             let entry = entry?;
-            let name = entry.file_name();
-            let id = name.to_str().and_then(|s| s.parse::<i64>().ok());
             if !entry.file_type()?.is_dir()
-                || !id.is_some_and(|id| {
-                    id != 0 && id != super::provider::REGISTRY_ID && name == id.to_string().as_str()
-                })
+                || Self::provider_folder_id(&entry.file_name()).is_none()
             {
                 return Err(crate::Error::InvalidInput("unexpected replica work entry"));
             }
@@ -407,7 +426,11 @@ impl StateManager {
 
     pub(super) async fn retire(&self, id: StateProviderId) -> Result<()> {
         let directory = &self.directory;
-        let provider = directory.entry(id)?.provider;
+        let entry = directory.entry(id)?;
+        if entry.mode == ProviderMode::Active {
+            return Err(Status::InvalidOperation.error());
+        }
+        let provider = entry.provider;
         provider
             .change_role(ReplicaRole::None, Cancellation::default())
             .await?;
@@ -419,6 +442,24 @@ impl StateManager {
             .unwrap()
             .retain(|(opened, _)| *opened != id);
         directory.retire_checkpoint_metadata(id);
+        self.registry.metadata.retire(id);
+        if let Some(disk) = self.registry.durable.get() {
+            let disk = disk.clone();
+            let root = self.work_folder.clone();
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                let files = disk.files.lock().unwrap();
+                let files = files.as_ref().ok_or(crate::Error::Closed)?;
+                files.check_directory(&root)?;
+                // Native TryDeleteStateProviderWorkDirectory is best-effort
+                // after Close. Recovery retries unreferenced folders.
+                if let Err(error) = Self::delete_provider_folder(&root, id) {
+                    eprintln!("State Manager: failed to delete retired provider {id}: {error}");
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|_| crate::Error::Closed.uncertain())??;
+        }
         Ok(())
     }
 

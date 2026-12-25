@@ -90,6 +90,7 @@ struct CopyLog {
 
 pub(super) struct DurableReader {
     pub(super) checkpoint: Option<Checkpoint>,
+    full_copy_lsn: Option<i64>,
     pub(super) start: u64,
     pub(super) starting_lsn: i64,
     false_progress: bool,
@@ -192,6 +193,7 @@ impl LogManager {
     ) -> Result<Option<Arc<DurableReader>>> {
         let mut state = self.state.lock().unwrap();
         let mode = find_copy_mode(&state.durable_context(replica)?, target)?;
+        let tail = state.flushed_lsn;
         let disk = state.durable.as_mut().unwrap();
         let (start, starting_lsn, checkpoint) = match mode {
             CopyMode::None => return Ok(None),
@@ -233,8 +235,19 @@ impl LogManager {
         if disk.readers.len() >= MAX_READERS {
             return Err(Status::InsufficientResources.error());
         }
+        // CheckpointManager.cpp:695 and LogManager.cpp:738 use the tail at
+        // first pin of a Full range, not the LSN where replay starts.
+        let full_copy_lsn = checkpoint.as_ref().map(|_| {
+            disk.readers
+                .iter()
+                .filter_map(Weak::upgrade)
+                .find(|reader| reader.start == start)
+                .and_then(|reader| reader.full_copy_lsn)
+                .unwrap_or(tail)
+        });
         let reader = Arc::new(DurableReader {
             checkpoint,
+            full_copy_lsn,
             start,
             starting_lsn,
             false_progress: matches!(mode, CopyMode::FalseProgress { .. }),
@@ -243,6 +256,29 @@ impl LogManager {
         });
         disk.readers.push(Arc::downgrade(&reader));
         Ok(Some(reader))
+    }
+
+    // Called under checkpoint consistency after State Manager publication,
+    // before CompleteCheckpoint promotes the new descriptor to a copy source.
+    pub(super) fn provider_cleanup_lsn(&self) -> Result<i64> {
+        if let Some(memory) = self.memory() {
+            return Ok(memory.lock().unwrap().safe_provider_lsn());
+        }
+        let log = self.state.lock().unwrap();
+        let disk = log.durable.as_ref().ok_or(Error::Closed)?;
+        let checkpoint = disk.preparing.as_ref().ok_or(Error::Closed)?;
+        let files = disk.registry.files.lock().unwrap();
+        if files.as_ref().ok_or(Error::Closed)?.begin_position() != checkpoint.begin_position {
+            return Err(Error::InvalidInput(
+                "unpublished provider cleanup checkpoint",
+            ));
+        }
+        Ok(disk
+            .readers
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter_map(|reader| reader.full_copy_lsn)
+            .fold(checkpoint.earliest_record_lsn(), i64::min))
     }
 
     pub(super) fn resume_removal(&self, pending: PendingRemoval) {

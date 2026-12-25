@@ -111,6 +111,25 @@ impl StateManager {
         Ok(files)
     }
 
+    // StateManager.cpp:3572,5443. Only the hosted replica owns this directory.
+    // A provider inserted after the checkpoint must start clean on redo.
+    pub(in crate::kernel) fn remove_unreferenced(
+        &self,
+        files: &StateManagerCheckpoint,
+    ) -> Result<()> {
+        files.check_directory(&self.work_folder)?;
+        for entry in std::fs::read_dir(&self.work_folder)? {
+            let entry = entry?;
+            let Some(id) = Self::provider_folder_id(&entry.file_name()) else {
+                continue;
+            };
+            if entry.file_type()?.is_dir() && !files.metadata().iter().any(|row| row.id == id) {
+                Self::delete_provider_folder(&self.work_folder, id)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(in crate::kernel) async fn recover_providers(&self, plan: &RecoveryPlan<'_>) -> Result<()> {
         let mut worker = self.worker.clone();
         worker.completing_copy = plan.completing_first_checkpoint()?;

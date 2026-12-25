@@ -312,6 +312,11 @@ RemoveState validates owned files, releases the current table, unlinks metadata
 and syncs the directory before deleting checkpoint pairs (`Store.h:2121-2224`).
 It does not delete unrelated directory contents.
 
+Removing a store from the registry hides it immediately at commit, but
+does not discard its checkpoint files. V2 waits for [provider retirement](FubeTxn.md#provider-retirement)
+before calling RemoveState and deleting that provider's work directory.
+Reusing a URI creates a different provider ID and does not reuse those files.
+
 After V2 verifies a `RemovingState` marker, active stores still recover and
 send Rebuild. Missing metadata yields an empty store, as in `Store.h:2037`.
 This removal-only path also handles a missing pair left by the previous
@@ -497,6 +502,11 @@ progress and denied access in standby, then promotes with a new epoch.
 The service passes the host's `OpenMode` to KTL. The test checks lazy
 checkpoint reads and the exact replayed commit LSN, updates a recovered
 value, closes normally and reopens again before a live RAP Drop.
+
+`public_ktl_retirement` removes a checkpointed store and creates another
+at the same URI. It checks physical directory removal, reopens from a
+registry still containing the tombstone, verifies the replacement's exact
+values and commit LSNs, and checks that a later checkpoint drops the old ID.
 
 `public_ktl_new_secondary` builds a fresh persisted secondary both before
 and after primary log truncation. The first case receives only log records;

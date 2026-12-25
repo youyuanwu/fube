@@ -128,7 +128,7 @@ impl Registry {
             .expect("new state manager");
     }
     fn logging(&self) -> Result<Arc<LoggingReplicator>> {
-        self.state_manager()?.directory.manager()
+        self.metadata.directory()?.manager()
     }
     fn state_manager(&self) -> Result<Arc<StateManager>> {
         self.state_manager
@@ -583,13 +583,11 @@ impl Registry {
         manager.install(row, provider, copy).await
     }
     pub(crate) async fn cleanup_before(&self, safe: i64) -> Result<()> {
-        let manager = self.state_manager()?;
         // StateManager5301–5425 is sequential, retiring each successful object
         // immediately. A later failure must not leave earlier closed objects in
         // the deleted list, nor remove cleanup ownership before actual Close.
-        for row in self.metadata.obsolete(safe) {
-            manager.retire(row.id).await?;
-            self.metadata.retire(row.id);
+        for id in self.metadata.obsolete(safe) {
+            self.state_manager()?.retire(id).await?;
         }
         Ok(())
     }
@@ -629,15 +627,8 @@ impl LocalStateCallbacks for Registry {
     }
     fn cleanup(&self, _: Cancellation) -> ApiFuture<'_, ()> {
         Box::pin(async move {
-            // Durable provider retirement is not yet coordinated with log reclamation.
-            if self.durable.get().is_some() {
-                return Ok(());
-            }
-            let logging = self.logging()?;
-            let checkpoints = logging
-                .checkpoints()
-                .ok_or_else(|| Status::ObjectClosed.error())?;
-            self.cleanup_before(checkpoints.safe_lsn()).await
+            let safe = self.logging()?.log.inner.provider_cleanup_lsn()?;
+            self.cleanup_before(safe).await
         })
     }
     fn get_current_state(

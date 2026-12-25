@@ -37,6 +37,10 @@ impl StateManagerCheckpoint {
         self.files
     }
 
+    pub(crate) fn check_directory(&self, directory: &Path) -> Result<()> {
+        self.files.check_directory(directory)
+    }
+
     // RemovingState skips log replay and never publishes or recreates a
     // checkpoint. The current file may already have been removed by Clean.
     pub(crate) fn open_for_removal(

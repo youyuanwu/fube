@@ -398,6 +398,7 @@ impl TransactionalReplicator {
         let files = state.recover_registry(&plan)?;
         let pending_head = self.logging.restore_log(&reader, info)?;
         let completed = Checkpoint::recovered(&reader, info)?;
+        state.remove_unreferenced(&files)?;
         self.open_for_callbacks();
         // Abort failed callbacks before releasing either exclusive lock.
         state

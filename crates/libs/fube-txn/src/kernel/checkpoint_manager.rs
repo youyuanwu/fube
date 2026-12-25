@@ -731,12 +731,6 @@ impl CheckpointManager {
         // TransactionManager requests group commit for an inserted TruncateHead.
         Ok(true)
     }
-    pub(crate) fn safe_lsn(&self) -> i64 {
-        let manager = self.manager();
-        let memory = manager.memory().unwrap();
-        let memory = memory.lock().unwrap();
-        memory.safe_provider_lsn()
-    }
     pub(crate) async fn block_secondary(&self) {
         let manager = self.manager();
         if let Some(memory) = manager.memory() {

@@ -815,10 +815,18 @@ async fn durable_full_copy_restores_the_deleted_object_not_the_newer_uri_binding
         .unwrap();
     replica.checkpoints().start_copy_checkpoint().await.unwrap();
     replica.checkpoints().finish_copy(4).await.unwrap();
+    // The old object was created at LSN 9, above the replacement history.
+    // It cannot be retired in the live checkpoint, but is not in its registry.
+    let stale = disk.state().join("8");
+    assert!(stale.is_dir());
     close_recovered(&replica).await;
     drop(replica);
+    let unrelated = disk.state().join("008");
+    fs::create_dir(&unrelated).unwrap();
     let recovered = disk.recover(&f).await.unwrap();
     assert_eq!(recovered.state_manager.registry.rows(), [row]);
+    assert!(!stale.exists());
+    assert!(unrelated.is_dir());
     close_recovered(&recovered).await;
     f.close().await;
 }
@@ -1230,11 +1238,17 @@ async fn write_padded_point(
 ) -> i64 {
     let tx = owner.create_transaction().unwrap();
     let context = point.stage(tx.as_ref(), key, key * 10).unwrap();
+    let (row, _) = owner
+        .state_manager
+        .registry
+        .metadata
+        .lookup_metadata(point.get_name())
+        .unwrap();
     tx.add_operation(
         None,
         Some(OperationData::new(vec![vec![key as u8; bytes]]).unwrap()),
         Some(PointProvider::payload(key, key * 10)),
-        7,
+        row.id,
         Some(context),
     )
     .unwrap();
@@ -1242,6 +1256,195 @@ async fn write_padded_point(
     let commit = tx.get_commit_sequence_number();
     tx.dispose().unwrap();
     commit
+}
+
+async fn wait_for_checkpoint(owner: &TransactionalReplicator, after: i64) {
+    until(|| {
+        owner.logging.records().iter().any(|activity| {
+            activity.node.lsn() >= after
+                && matches!(activity.node.record().kind, RecordKind::BeginCheckpoint)
+                && activity.processing.is_completed()
+        })
+    })
+    .await;
+    assert_eq!(owner.fault_reports.load(Ordering::Acquire), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn durable_retirement_waits_for_spanning_begins_and_full_but_not_partial_readers() {
+    const VICTIM: &str = "fabric:/retire";
+    for spanning in [false, true] {
+        let disk = Disk::interrupted(Uuid::new_v4());
+        let f = disk.primary(OpenMode::Existing, 2).await;
+        let owner = &f.runtime;
+        until(|| owner.logging.stable() >= 7).await;
+        let registry = &owner.state_manager.registry;
+        let point = f.providers.state.lock().unwrap().objects[NAME]
+            .point
+            .clone();
+        let tx = owner.create_transaction().unwrap();
+        owner
+            .add(
+                tx.clone(),
+                VICTIM.into(),
+                "fixture".into(),
+                None,
+                None,
+                Cancellation::default(),
+            )
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        tx.dispose().unwrap();
+        let id = registry.metadata.lookup_metadata(VICTIM).unwrap().0.id;
+        let folder = disk.state().join(id.to_string());
+        fs::write(folder.join("owned"), b"provider state").unwrap();
+        write_padded_point(owner, &point, 20, 530_000).await;
+        let end = write_padded_point(owner, &point, 21, 530_000).await;
+        wait_for_checkpoint(owner, end).await;
+        let mut shared = owner.copy_context().unwrap();
+        shared.replica = 2;
+        let mut old = shared.clone();
+        old.vector.truncate(1);
+        old.tail = 2;
+        let pin = |target| {
+            owner
+                .logging
+                .log
+                .inner
+                .pin_copy(1, owner.logging.tail(), target)
+                .unwrap()
+                .unwrap()
+        };
+        let full = (!spanning).then(|| pin(&old));
+        write_padded_point(owner, &point, 22, 550_000).await;
+        let pending = if spanning {
+            let tx = owner.create_transaction().unwrap();
+            point.write(tx.as_ref(), 7, 30, 300).unwrap();
+            let writing = tx.clone();
+            let provider = point.clone();
+            owner
+                .native
+                .execution()
+                .try_reserve()
+                .unwrap()
+                .run_owned(move || provider.write(writing.as_ref(), 7, 31, 310))
+                .await
+                .unwrap();
+            Some(tx)
+        } else {
+            None
+        };
+        let tx = owner.create_transaction().unwrap();
+        owner
+            .remove(tx.clone(), VICTIM.into(), None, Cancellation::default())
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let deleted = tx.get_commit_sequence_number();
+        tx.dispose().unwrap();
+        until(|| owner.logging.stable() >= deleted).await;
+        let partial = pin(&shared);
+        assert!(partial.checkpoint().is_none());
+        let same_range = full.map(|first| {
+            let later = pin(&old);
+            assert_eq!(
+                first.checkpoint().unwrap().begin_position,
+                later.checkpoint().unwrap().begin_position
+            );
+            drop(first);
+            later
+        });
+        let end = write_padded_point(owner, &point, 23, 510_000).await;
+        wait_for_checkpoint(owner, end).await;
+        assert!(folder.join("owned").is_file());
+        assert!(registry
+            .metadata
+            .snapshot()
+            .iter()
+            .any(|row| row.id == id && row.mode == ProviderMode::DelayDelete));
+        drop(same_range);
+        if let Some(tx) = pending {
+            tx.commit().await.unwrap();
+            tx.dispose().unwrap();
+        }
+        // This range starts replay before the deletion in the spanning case,
+        // but its selection tail is newer and must not block retirement.
+        let recent = pin(&old);
+        if spanning {
+            assert!(recent.checkpoint().unwrap().starting_lsn < deleted);
+        }
+        f.providers.state.lock().unwrap().events.clear();
+        write_padded_point(owner, &point, 24, 530_000).await;
+        let end = write_padded_point(owner, &point, 25, 530_000).await;
+        wait_for_checkpoint(owner, end).await;
+        assert!(!folder.exists());
+        assert!(!registry.rows().iter().any(|row| row.id == id));
+        assert!(!registry.metadata.snapshot().iter().any(|row| row.id == id));
+        assert!(owner.logging.directory.entry(id).is_err());
+        drop(recent);
+        drop(partial);
+        let factory = f.providers.clone();
+        f.close().await;
+        let events: Vec<_> = factory
+            .state
+            .lock()
+            .unwrap()
+            .events
+            .iter()
+            .filter(|(name, _)| name == VICTIM)
+            .map(|(_, event)| event.clone())
+            .collect();
+        assert_eq!(events, ["role:None", "remove-state", "close"]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn durable_retirement_failure_leaves_the_published_tombstone_for_retry() {
+    const KEEP: &str = "fabric:/replacement";
+    let disk = Disk::interrupted(Uuid::new_v4());
+    disk.replace_provider(&Registry::new_row(
+        8,
+        KEEP.into(),
+        "fixture".into(),
+        None,
+        0,
+    ));
+    let old = disk.state().join("7");
+    let f = disk.primary(OpenMode::Existing, 2).await;
+    let point = {
+        let mut state = f.providers.state.lock().unwrap();
+        state.fail_remove_state = true;
+        state.objects[KEEP].point.clone()
+    };
+    write_padded_point(&f.runtime, &point, 20, 530_000).await;
+    write_padded_point(&f.runtime, &point, 21, 530_000).await;
+    until(|| f.runtime.fault_reports.load(Ordering::Acquire) == 1).await;
+    assert!(f.runtime.create_transaction().is_err());
+    assert!(old.join("current").is_file());
+    assert!(f.runtime.logging.directory.entry(7).is_ok());
+    f.close().await;
+    {
+        let log = disk.log();
+        let reader = disk.reader(&log);
+        let Recovery::Replay(plan) = reader.recover().unwrap() else {
+            panic!()
+        };
+        assert!(plan.info().complete_checkpoint.is_none());
+        assert!(!disk.state().join("StateManager.tmp").exists());
+    }
+    let f = disk.primary(OpenMode::Existing, 3).await;
+    assert!(f.runtime.get(NAME).is_err());
+    assert!(old.join("current").is_file());
+    let point = f.providers.state.lock().unwrap().objects[KEEP]
+        .point
+        .clone();
+    write_padded_point(&f.runtime, &point, 22, 530_000).await;
+    let end = write_padded_point(&f.runtime, &point, 23, 530_000).await;
+    wait_for_checkpoint(&f.runtime, end).await;
+    assert!(!old.exists());
+    assert!(f.runtime.get(KEEP).is_ok());
+    f.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

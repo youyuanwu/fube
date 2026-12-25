@@ -71,6 +71,15 @@ pub(crate) struct Checkpoint {
     pub(crate) reader_position: u64,
     pub(crate) stable: i64,
 }
+impl Checkpoint {
+    pub(super) fn earliest_record_lsn(&self) -> i64 {
+        if self.reader_position < self.begin_position {
+            self.starting_lsn + 1
+        } else {
+            self.lsn
+        }
+    }
+}
 pub(crate) struct Retention {
     _bytes: OwnedSemaphorePermit,
 }
@@ -499,13 +508,10 @@ impl MemoryLog {
         Ok(id)
     }
     pub(crate) fn safe_provider_lsn(&self) -> i64 {
-        let earliest = self.completed.as_ref().map_or(0, |cp| {
-            if cp.reader_position < cp.begin_position {
-                cp.starting_lsn + 1
-            } else {
-                cp.lsn
-            }
-        });
+        let earliest = self
+            .completed
+            .as_ref()
+            .map_or(0, Checkpoint::earliest_record_lsn);
         self.reader_ranges
             .values()
             .filter(|(_, full)| *full)

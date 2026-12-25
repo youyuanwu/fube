@@ -194,7 +194,7 @@ impl MetadataManager {
         );
     }
 
-    fn directory(&self) -> Result<Arc<ProviderDirectory>> {
+    pub(super) fn directory(&self) -> Result<Arc<ProviderDirectory>> {
         self.directory
             .get()
             .and_then(Weak::upgrade)
@@ -602,9 +602,12 @@ impl MetadataManager {
         retained.delete_lsn = row.delete_lsn;
         Ok(())
     }
-    pub(super) fn obsolete(&self, safe: i64) -> Vec<Metadata> {
-        self.rows()
-            .into_iter()
+    pub(super) fn obsolete(&self, safe: i64) -> Vec<i64> {
+        self.state
+            .lock()
+            .unwrap()
+            .rows
+            .values()
             .filter(|row| match row.mode {
                 ProviderMode::DelayDelete => row.delete_lsn < safe,
                 ProviderMode::Stale => {
@@ -616,6 +619,7 @@ impl MetadataManager {
                 }
                 ProviderMode::Active => false,
             })
+            .map(|row| row.id)
             .collect()
     }
     pub(super) fn retire(&self, id: i64) {

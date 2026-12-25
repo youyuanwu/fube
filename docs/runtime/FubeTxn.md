@@ -283,7 +283,7 @@ Initialize children before parents and open parents before children.
 Ordinary insert replay publishes only after Recover and ChangeRole succeed;
 failure after Open closes the provider immediately, with Abort as fallback.
 Full copy instead tracks each Open before recovery for terminal cleanup.
-Physical deletion waits for the checkpoint and copy-reader safety frontier.
+Physical deletion waits for the [provider retirement frontier](#provider-retirement).
 Role None demotes active and then retained deleted providers before removing
 state from both sets. RemovingState is the final log record: subsequent
 Close or Abort still cleans up providers but must not append Closed.
@@ -526,8 +526,36 @@ file and a real registry checkpoint. They verify that a terminal boundary
 can abort an unstable prepare and that provider completion failure leaves
 the marked End for restart. Once Perform starts, the caller must drain
 the checkpoint before closing. The tests also advance the retained head
-beyond a 6 MiB ring, reopen, replay and continue writing. Durable
-deleted-provider cleanup remains disabled.
+beyond a 6 MiB ring, reopen, replay and continue writing.
+
+### Provider retirement
+
+After provider Complete and registry publication, but before logging
+CompleteCheckpoint, State Manager checks deleted and stale providers.
+The safe LSN is the minimum of two bounds
+(`LoggingReplicatorImpl.cpp:1662`, `ReplicatedLogManager.cpp:714`):
+
+- The marked checkpoint's earliest pending transaction Begin, or its
+  BeginCheckpoint if there is no pending transaction.
+- The lowest tail LSN recorded when a still-pinned Full-copy range was
+  first acquired. This is **not** the LSN where replay starts. Readers at
+  the same position retain the original bound until the last one releases
+  it. Partial readers pin log bytes, not provider state.
+
+Only a deletion LSN **strictly below** that minimum is eligible. For a
+stale provider with no deletion LSN, use its creation LSN instead. Cleanup
+is sequential: Role None, RemoveState, Close (Abort on failure), then release
+the object and its copy metadata and try to delete its ID directory.
+A failed Role None or RemoveState faults the checkpoint and leaves the
+object tracked (`StateManager.cpp:5301-5425`).
+
+Cleanup does not rewrite the published registry. A restart can therefore
+open a deleted provider again without recovering its checkpoint. A later
+checkpoint omits retired rows. Hosted recovery removes unreferenced
+provider-ID directories from the locked replica folder before redo,
+including leftovers from interrupted copies. It skips noncanonical names
+and does not follow directory symlinks. [Durable registry tests](../../crates/libs/fube-txn/src/kernel/registry_tests/durable.rs)
+exercise both bounds, callback failure and restart.
 
 ### Durable secondary Build
 
@@ -864,8 +892,8 @@ As in SF `StateManager::OnServiceOpenAsync`, recover the registry first.
 Initialize children before parents using the recorded IDs and per-ID work
 directories. Open active and soft-deleted objects before completing any
 interrupted checkpoint on **active** objects, then recover their checkpoints.
-The Rust path runs callbacks sequentially within these stages. It does not
-delete unreferenced provider directories.
+The Rust path runs callbacks sequentially within these stages. Unlike hosted
+recovery, this standalone API does not delete unreferenced provider directories.
 
 `Operation::named` wraps provider metadata for log writes. Registry insert
 and remove operations use `Operation::insert_provider` and `remove_provider`.
