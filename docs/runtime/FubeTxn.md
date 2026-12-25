@@ -406,6 +406,31 @@ beyond a 6 MiB ring, reopen, replay and continue writing. Durable copy
 readers and deleted-provider cleanup are not enabled. The public runtime still selects the memory log;
 persisted replica construction, copy and rejoin remain unsupported.
 
+### Reopening a durable kernel
+
+The [internal recovery path](../../crates/libs/fube-txn/src/kernel/processor/recovery.rs)
+starts with an exclusively resumed KTL container. Like SF
+`RecoveryManager.cpp:524-649`, it restores the selected checkpoint, epoch,
+progress vector, tail and stable frontier before continuing the log. It
+rebuilds transaction links from the replay range without dispatching old
+records as new writes. The resumed writer retains pending Begin positions
+for the next checkpoint. A selected but not yet reclaimed head still waits
+for stability and a marker.
+
+Providers initialize against the recovered kernel's own persisted owner.
+They share its registry, transaction manager and version manager. Recovery
+uses the same Complete, Recover, redo and Unlock sequence as standalone
+provider recovery. Only after success does it mark a missing CompleteCheckpoint
+and append Recovered. A provider failure aborts opened objects and leaves the
+log available for retry. RemovingState is not reopened for writes.
+
+The owner starts in Unknown with application access fenced. Recovery does
+not establish a lower replicator, grant a replica role or authorize reads.
+The [restart tests](../../crates/libs/fube-txn/src/kernel/registry_tests/durable.rs)
+use a controlled lower to continue a pending chain on a secondary and issue
+a new primary transaction after a second reopen. This is not public Existing
+Open or cluster rejoin.
+
 ### Standalone checkpoint recovery
 
 [`PhysicalLogReader::recover`](../../crates/libs/fube-txn/src/storage/recovery.rs)

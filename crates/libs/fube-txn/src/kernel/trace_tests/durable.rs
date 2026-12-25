@@ -57,6 +57,7 @@ async fn durable_with_size(
         panic!()
     };
     let files = StateManagerCheckpoint::recover(&file.0, id, 1, &plan).unwrap();
+    let vector = plan.info().vector.clone();
     let writer = AsyncPhysicalLogWriter::resume(container, file.2)
         .await
         .unwrap();
@@ -84,6 +85,8 @@ async fn durable_with_size(
             registry,
             files,
             policy,
+            vector,
+            pending_head: None,
         }),
     );
     (manager, point, file)

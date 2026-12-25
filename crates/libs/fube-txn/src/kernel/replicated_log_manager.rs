@@ -12,7 +12,7 @@ use super::{
     copy_codec::{epoch_key, CopyMetadata},
     log_truncation_manager::LogTruncationManager,
     map::{RecordNode, TransactionMap},
-    memory_log::{zero_vector, MemoryLog, ProgressEntry},
+    memory_log::{MemoryLog, ProgressEntry},
     operation_processor::FaultState,
     processor::{Activity, KernelManager, ProcessingRole},
     record::{InformationEvent, Record, RecordKind},
@@ -41,6 +41,8 @@ pub(super) struct DurableLog {
     pub(super) registry: Arc<Registry>,
     pub(super) files: StateManagerCheckpoint,
     pub(super) policy: LogTruncationManager,
+    pub(super) vector: Vec<ProgressEntry>,
+    pub(super) pending_head: Option<(i64, u64)>,
 }
 
 struct Frame {
@@ -126,42 +128,46 @@ pub(super) struct ReplicatedLogManager {
 }
 
 impl ReplicatedLogManager {
-    pub(super) fn new(tail: SequenceNumber, storage: Option<DurableLog>) -> Self {
+    pub(super) fn new(tail: SequenceNumber) -> Self {
         let epoch = Epoch {
             data_loss_number: 0,
             configuration_number: 0,
         };
-        let mut state = LogState::new(tail, epoch, 0);
-        state.durable = storage.map(|storage| {
-            let last_begin = storage.files.begin_position();
-            let registry = Arc::new(DurableRegistry {
-                files: Mutex::new(storage.files),
-                marked: Mutex::new(None),
-            });
-            assert!(
-                storage.registry.durable.set(registry.clone()).is_ok(),
-                "registry already bound"
-            );
-            Box::new(Durable {
-                writer: Some(storage.writer),
-                running: false,
-                requested: 0,
-                flushed_lsn: tail,
-                registry,
-                policy: storage.policy,
-                last_begin,
-                vector: zero_vector(),
-                pending_head: None,
-                checkpoint: None,
-                cancel: Cancellation::default(),
-                frame: None,
-            })
-        });
         Self {
-            state: Mutex::new(state),
+            state: Mutex::new(LogState::new(tail, epoch, 0)),
             memory: Mutex::new(None),
             changed: Notify::new(),
         }
+    }
+
+    pub(super) fn install_durable(&self, storage: DurableLog) {
+        let mut state = self.state.lock().unwrap();
+        let last = storage.vector.last().expect("validated V2 progress vector");
+        state.epoch = last.epoch;
+        state.epoch_lsn = last.lsn;
+        let last_begin = storage.files.begin_position();
+        let registry = Arc::new(DurableRegistry {
+            files: Mutex::new(storage.files),
+            marked: Mutex::new(None),
+        });
+        assert!(
+            storage.registry.durable.set(registry.clone()).is_ok(),
+            "registry already bound"
+        );
+        state.durable = Some(Box::new(Durable {
+            writer: Some(storage.writer),
+            running: false,
+            requested: state.flushed,
+            flushed_lsn: state.tail,
+            registry,
+            policy: storage.policy,
+            last_begin,
+            vector: storage.vector,
+            pending_head: storage.pending_head,
+            checkpoint: None,
+            cancel: Cancellation::default(),
+            frame: None,
+        }));
     }
 
     pub(super) fn tail(&self) -> SequenceNumber {

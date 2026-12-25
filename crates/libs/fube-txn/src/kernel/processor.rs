@@ -5,6 +5,8 @@
 //! Lower sequence assignment/completions and an established role are explicit
 //! offline seams, not a transport, persistence or role-authority implementation.
 
+mod recovery;
+
 use super::{
     checkpoint_manager::CheckpointManager,
     log_records_dispatcher::LogRecordsDispatcher,
@@ -241,8 +243,10 @@ impl KernelManager {
             tail,
         ));
         let faults = directory.faults.clone();
-        if let Some(storage) = &storage {
+        let log = ReplicatedLogManager::new(tail);
+        if let Some(storage) = storage {
             directory.set_local_callbacks(storage.registry.clone());
+            log.install_durable(storage);
         }
         let manager = Arc::new_cyclic(|self_weak| Self {
             #[cfg(test)]
@@ -265,7 +269,7 @@ impl KernelManager {
             }),
             #[cfg(test)]
             physical_insertion_pause: Mutex::new(None),
-            log: ReplicatedLogManager::new(tail, storage),
+            log,
             dispatcher: LogRecordsDispatcher::default(),
             access: Mutex::new(AccessState {
                 application: true,

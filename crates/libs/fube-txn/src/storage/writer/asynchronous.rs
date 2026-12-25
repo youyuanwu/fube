@@ -88,6 +88,10 @@ impl AsyncPhysicalLogWriter {
         self.state.completed
     }
 
+    pub(crate) fn pending_begin(&self, id: i64) -> Option<u64> {
+        self.state.pending.get(&id).map(|&(begin, _)| begin)
+    }
+
     pub(crate) fn indices(&self) -> &std::collections::BTreeMap<u64, LogHead> {
         &self.state.indices
     }

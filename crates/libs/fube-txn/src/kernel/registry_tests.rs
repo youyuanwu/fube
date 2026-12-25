@@ -1,4 +1,7 @@
 //! Transactional registration, name locks and provider lifecycle during replay.
+#[path = "registry_tests/durable.rs"]
+mod durable;
+
 use super::*;
 use crate::kernel::{point_provider::PointProvider, runtime::RuntimeConfig, version::Completion};
 use fube_data::extensions::ReplicationEndpointOptions;
@@ -43,6 +46,7 @@ impl IStateProvider2Factory for Factory {
             name: arguments.name.clone(),
             factory: self.weak.clone(),
             point: PointProvider::preinitialized(&arguments.name),
+            work: OnceLock::new(),
         });
         let mut state = self.state.lock().unwrap();
         state.arguments.push(arguments.clone());
@@ -56,6 +60,7 @@ struct Provider {
     name: String,
     factory: Weak<Factory>,
     point: Arc<PointProvider>,
+    work: OnceLock<PathBuf>,
 }
 impl Provider {
     fn event(&self, event: &str) {
@@ -110,10 +115,12 @@ impl IStateProvider2 for Provider {
     fn initialize(
         &self,
         owner: Weak<dyn ITransactionalReplicator>,
-        _: &Path,
+        path: &Path,
         children: Option<&[Arc<dyn IStateProvider2>]>,
     ) -> Result<()> {
-        let _owner = owner.upgrade().unwrap();
+        if owner.upgrade().unwrap().get_has_persisted_state() {
+            self.work.set(path.to_owned()).unwrap();
+        }
         if let Some(children) = children {
             let factory = self.factory.upgrade().unwrap();
             let state = factory.state.lock().unwrap();
@@ -135,6 +142,11 @@ impl IStateProvider2 for Provider {
     fn recover_checkpoint(&self, _: Cancellation) -> ApiFuture<'_, ()> {
         Box::pin(async move {
             self.event("recover");
+            if let Some(work) = self.work.get() {
+                if std::fs::read(work.join("current"))? != b"checkpoint" {
+                    return Err(Error::InvalidInput("unexpected provider checkpoint"));
+                }
+            }
             if self
                 .factory
                 .upgrade()
@@ -179,7 +191,18 @@ impl IStateProvider2 for Provider {
     }
     delegate!(prepare_checkpoint(lsn: i64) -> Result<()>);
     delegate!(perform_checkpoint(cancel: Cancellation) -> ApiFuture<'_, ()>);
-    delegate!(complete_checkpoint(cancel: Cancellation) -> ApiFuture<'_, ()>);
+    fn complete_checkpoint(&self, cancel: Cancellation) -> ApiFuture<'_, ()> {
+        let Some(work) = self.work.get() else {
+            return self.point.complete_checkpoint(cancel);
+        };
+        Box::pin(async move {
+            self.event("complete");
+            if work.join("next").try_exists()? {
+                std::fs::rename(work.join("next"), work.join("current"))?;
+            }
+            Ok(())
+        })
+    }
     delegate!(backup_checkpoint(path: PathBuf, cancel: Cancellation) -> ApiFuture<'_, ()>);
     delegate!(restore_checkpoint(path: PathBuf, cancel: Cancellation) -> ApiFuture<'_, ()>);
     delegate!(remove_state(cancel: Cancellation) -> ApiFuture<'_, ()>);

@@ -175,37 +175,21 @@ impl Registry {
         }
         Ok(runtime)
     }
-    pub(crate) fn get(&self, name: &str) -> Result<Arc<dyn IStateProvider2>> {
-        let runtime = self.runtime()?;
-        let _activity = runtime.owner.manager.cleanup_entry()?;
-        runtime.owner.api()?;
-        Self::validate_name(name)?;
-        runtime.owner.readable()?;
-        self.lookup(name)
-    }
-    fn lookup(&self, name: &str) -> Result<Arc<dyn IStateProvider2>> {
+    pub(super) fn lookup(&self, name: &str) -> Result<Arc<dyn IStateProvider2>> {
         self.metadata
             .lookup_metadata(name)
             .map(|(_, provider)| provider)
     }
     pub(crate) fn enumerator(
         &self,
+        directory: &super::provider::ProviderDirectory,
         parents_only: bool,
     ) -> Result<Arc<dyn IStateProviderEnumerator>> {
-        let runtime = self.runtime()?;
-        let _activity = runtime.owner.manager.cleanup_entry()?;
-        runtime.owner.api()?;
-        runtime.owner.readable()?;
         let rows = self.rows();
         let mut entries = rows
             .into_iter()
             .filter(|row| row.mode == ProviderMode::Active && (!parents_only || row.parent == 0))
-            .map(|row| {
-                Ok((
-                    row.name,
-                    runtime.owner.manager.directory.entry(row.id)?.provider,
-                ))
-            })
+            .map(|row| Ok((row.name, directory.entry(row.id)?.provider)))
             .collect::<Result<Vec<_>>>()?;
         entries.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
         Ok(Arc::new(Enumerator {
@@ -454,7 +438,7 @@ impl Registry {
                     timeout,
                 )
                 .await?;
-            match registry.get(&name) {
+            match runtime.owner.get(&name) {
                 Ok(provider) => {
                     MetadataManager::retain_lock(transaction.as_ref(), &lock)?;
                     return Ok(GetOrAddResult {
@@ -480,7 +464,7 @@ impl Registry {
                 )
                 .await?;
             MetadataManager::retain_lock(transaction.as_ref(), &lock)?;
-            match registry.get(&name) {
+            match runtime.owner.get(&name) {
                 Ok(provider) => {
                     return Ok(GetOrAddResult {
                         state_provider: provider,

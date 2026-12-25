@@ -27,6 +27,7 @@ type Provider = Arc<dyn IStateProvider2>;
 
 mod recovery;
 pub use recovery::RecoveredProviders;
+pub(super) use recovery::RecoveryLifetime;
 
 pub(super) struct StateManager {
     owner: Arc<dyn ITransactionalReplicator>,

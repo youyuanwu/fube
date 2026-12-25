@@ -142,10 +142,8 @@ impl ReplicatedLogManager {
                 .record
                 .as_ref()
                 .map(|node| {
-                    log.ordered[..index]
-                        .iter()
-                        .find(|activity| Arc::ptr_eq(node, &activity.node))
-                        .map(|activity| activity.physical_position.load(Ordering::Acquire))
+                    node.transaction_id()
+                        .and_then(|id| writer.pending_begin(id))
                         .ok_or(Error::InvalidInput("missing durable pending Begin"))
                 })
                 .transpose()?;

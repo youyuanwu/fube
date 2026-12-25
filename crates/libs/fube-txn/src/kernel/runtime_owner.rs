@@ -1,6 +1,5 @@
 //! Callback-ready weak provider owner. This private adapter forwards supported
-//! transaction/version kernels and native primary state-provider map. It does
-//! not implement collection products, persistence, or native qualification.
+//! transaction/version kernels and state-provider map.
 use super::{processor::KernelManager, registry::Registry, status::Status};
 use crate::*;
 use fube_runtime::ServicePartitionAccessStatus as Access;
@@ -20,8 +19,34 @@ pub(crate) struct ProviderOwner {
     pub(crate) opened: AtomicBool,
     pub(crate) ready: AtomicBool,
     pub(crate) read_after: AtomicI64,
+    persisted: bool,
 }
 impl ProviderOwner {
+    pub(super) fn new(
+        manager: Arc<KernelManager>,
+        registry: Arc<Registry>,
+        partition: Arc<dyn IStatefulServicePartition>,
+        persisted: bool,
+    ) -> Arc<Self> {
+        manager.fence_application();
+        let owner = Arc::new(Self {
+            manager: manager.clone(),
+            registry,
+            partition,
+            opened: AtomicBool::new(false),
+            ready: AtomicBool::new(false),
+            read_after: AtomicI64::new(i64::MAX),
+            persisted,
+        });
+        let weak = Arc::downgrade(&owner);
+        manager.set_write_access(Arc::new(move || {
+            weak.upgrade()
+                .ok_or_else(|| Status::ObjectClosed.error())?
+                .writable()
+        }));
+        owner
+    }
+
     pub(crate) fn writable(&self) -> Result<()> {
         self.manager.gate()?;
         if self.manager.faults.is_closing() {
@@ -158,7 +183,11 @@ impl ITransactionManager for ProviderOwner {
 }
 impl IStateProviderMap for ProviderOwner {
     fn get(&self, name: &str) -> Result<Arc<dyn IStateProvider2>> {
-        self.registry.get(name)
+        let _activity = self.manager.cleanup_entry()?;
+        self.api()?;
+        Registry::validate_name(name)?;
+        self.readable()?;
+        self.registry.lookup(name)
     }
     fn add(
         &self,
@@ -189,7 +218,11 @@ impl IStateProviderMap for ProviderOwner {
             .remove(transaction, name, timeout, cancellation)
     }
     fn create_enumerator(&self, parents_only: bool) -> Result<Arc<dyn IStateProviderEnumerator>> {
-        self.registry.enumerator(parents_only)
+        let _activity = self.manager.cleanup_entry()?;
+        self.api()?;
+        self.readable()?;
+        self.registry
+            .enumerator(&self.manager.directory, parents_only)
     }
     fn get_or_add(
         &self,
@@ -232,7 +265,7 @@ impl ITransactionalReplicator for ProviderOwner {
         self.partition.clone()
     }
     fn get_has_persisted_state(&self) -> bool {
-        false
+        self.persisted
     }
     fn get_last_stable_sequence_number(&self) -> Result<i64> {
         self.api()?;

@@ -124,15 +124,7 @@ impl VolatileRuntime {
         registry.metadata.bind(&directory);
         directory.set_local_callbacks(registry.clone());
         let manager = KernelManager::fresh(directory, Arc::new(RetryRuntime::default()));
-        manager.fence_application();
-        let owner = Arc::new(ProviderOwner {
-            manager: manager.clone(),
-            registry: registry.clone(),
-            partition: partition.clone(),
-            opened: AtomicBool::new(false),
-            ready: AtomicBool::new(false),
-            read_after: AtomicI64::new(i64::MAX),
-        });
+        let owner = ProviderOwner::new(manager.clone(), registry.clone(), partition.clone(), false);
         let identity = native.identity();
         let runtime = Arc::new_cyclic(|weak| Self {
             #[cfg(test)]
@@ -188,12 +180,6 @@ impl VolatileRuntime {
         let _ = runtime.lower.set(state);
         let _ = runtime.lower_primary.set(lower);
         *runtime.logging.lock().unwrap() = Some(logging);
-        let weak = Arc::downgrade(&owner);
-        manager.set_write_access(Arc::new(move || {
-            weak.upgrade()
-                .ok_or_else(|| Status::ObjectClosed.error())?
-                .writable()
-        }));
         registry.bind(Arc::downgrade(&runtime));
         manager.bind_checkpoints(&runtime.checkpoints);
         let weak = Arc::downgrade(&runtime);
