@@ -62,6 +62,13 @@ self.replicator.lock().unwrap().replace(replicator);
 Ok(control)
 ```
 
+Pass the service's `IStatefulServicePartition` to `create`. V1 uses that
+partition directly. As in SF `Data::Utilities::Partition`, V2 exposes only
+`Arc<dyn IStatefulPartition>` through `get_stateful_partition()`. Its four
+methods are `get_partition_info`, `get_read_status`, `get_write_status` and
+`report_fault`. They delegate to the live service partition. Keep the original
+service partition for load, move-cost or health reports.
+
 Pass the application's assigned work directory, not a precomputed replica
 folder. As in `StateManager.cpp:2941-2980,5148-5160`, V2 derives
 `<partition without hyphens>_<replica ID>/<provider ID>` for Initialize.

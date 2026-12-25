@@ -80,7 +80,7 @@ impl ITransactionalReplicator for Owner {
     }
     forward! {
         get_is_readable() -> bool;
-        get_stateful_partition() -> Arc<dyn IStatefulServicePartition>;
+        get_stateful_partition() -> Arc<dyn IStatefulPartition>;
         get_last_stable_sequence_number() -> Result<i64>;
         get_last_committed_sequence_number() -> Result<i64>;
         get_current_epoch() -> Result<Epoch>;

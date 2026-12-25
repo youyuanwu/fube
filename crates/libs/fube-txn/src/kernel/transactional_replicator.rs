@@ -21,8 +21,9 @@ use super::{
     version::Completion,
 };
 use crate::{
-    ApiFuture, Cancellation, Epoch, Error, IDataLossHandler, IStateProvider2, OperationData,
-    ReplicaRole, Result, VolatileLogSettings,
+    ApiFuture, Cancellation, Epoch, Error, FaultType, IDataLossHandler, IStateProvider2,
+    IStatefulPartition, OperationData, ReplicaRole, Result, ServicePartitionAccessStatus,
+    ServicePartitionInformation, VolatileLogSettings,
 };
 use fube_data::{
     extensions::{ReplicationEndpointOptions, StateProviderCapabilities},
@@ -114,7 +115,7 @@ pub struct TransactionalReplicator {
     pub(super) secondary: SecondaryDrainManager,
     pub(super) state_manager: Arc<StateManager>,
     pub(super) logging: Arc<LoggingReplicator>,
-    pub(super) partition: Arc<dyn IStatefulServicePartition>,
+    pub(super) partition: Arc<dyn IStatefulPartition>,
     pub(super) opened: AtomicBool,
     pub(super) ready: AtomicBool,
     pub(super) read_after: AtomicI64,
@@ -137,6 +138,24 @@ pub struct TransactionalReplicator {
     pub(crate) provider_fault_reports: AtomicI64,
     pub(crate) fault_reports: AtomicI64,
 }
+// Data::Utilities::Partition retains the service partition, not the replicator.
+struct Partition(Arc<dyn IStatefulServicePartition>);
+
+impl IStatefulPartition for Partition {
+    fn get_partition_info(&self) -> Result<ServicePartitionInformation> {
+        self.0.get_partition_information()
+    }
+    fn get_read_status(&self) -> Result<ServicePartitionAccessStatus> {
+        self.0.get_read_status()
+    }
+    fn get_write_status(&self) -> Result<ServicePartitionAccessStatus> {
+        self.0.get_write_status()
+    }
+    fn report_fault(&self, fault: FaultType) -> Result<()> {
+        self.0.report_fault(fault)
+    }
+}
+
 struct Adapter(Weak<TransactionalReplicator>);
 impl Adapter {
     fn runtime(&self) -> Result<Arc<TransactionalReplicator>> {
@@ -145,7 +164,7 @@ impl Adapter {
 }
 impl TransactionalReplicator {
     pub(super) fn new(
-        partition: Arc<dyn IStatefulServicePartition>,
+        partition: Arc<dyn IStatefulPartition>,
         native: NativeRuntimeIntegration,
         config: RuntimeConfig,
     ) -> Result<Arc<Self>> {
@@ -236,7 +255,11 @@ impl TransactionalReplicator {
         settings: Settings,
         config: RuntimeConfig,
     ) -> Result<Arc<Self>> {
-        let runtime = Self::new(partition.clone(), native.clone(), config)?;
+        let runtime = Self::new(
+            Arc::new(Partition(partition.clone())),
+            native.clone(),
+            config,
+        )?;
         let manager = &runtime.logging;
         let adapter = Arc::new(Adapter(Arc::downgrade(&runtime)));
         let lower = native.create_replicator_with_capabilities(

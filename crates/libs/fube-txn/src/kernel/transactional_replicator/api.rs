@@ -241,7 +241,7 @@ impl ITransactionalReplicator for TransactionalReplicator {
             self.logging.version() >= self.read_after.load(Ordering::Acquire)
         }
     }
-    fn get_stateful_partition(&self) -> Arc<dyn IStatefulServicePartition> {
+    fn get_stateful_partition(&self) -> Arc<dyn IStatefulPartition> {
         self.partition.clone()
     }
     fn get_has_persisted_state(&self) -> bool {
