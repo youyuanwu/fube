@@ -76,7 +76,8 @@ disposal?;
 ```
 
 The factory must recognize the provider type. Providers own payloads,
-isolation and rollback. For synchronous second and later `add_operation`
+isolation and rollback. [Volatile TStore](FubeStore.md) implements this
+contract for transactional point operations. For synchronous second and later `add_operation`
 calls outside service execution, enter the host execution lane with
 `native.execution().try_reserve()?.run_owned(...)`. Async registry methods
 do this internally. See the [complete service](../../crates/samples/rust-txn-app/src/main.rs).

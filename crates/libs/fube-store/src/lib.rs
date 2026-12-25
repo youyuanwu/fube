@@ -1,0 +1,158 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+//! Volatile point operations from Service Fabric `data/tstore/IStore.h`.
+//! Register a [`StoreFactory`] with V2, add a provider with its configured
+//! type name, then resolve the committed provider with [`Store::get`].
+//! Transactions are V2-owned: commit or abort and explicitly dispose them.
+
+mod codec;
+mod copy;
+mod provider;
+mod transaction;
+
+pub use codec::{BufferSerializer, Int32Serializer, StateSerializer};
+pub use transaction::{ReadIsolationLevel, StoreTransaction};
+
+use codec::Item;
+use fube_runtime::extensions::ExecutionRuntime;
+use fube_txn::{
+    Error, FactoryArguments, IStateProvider2, IStateProvider2Factory, ITransactionalReplicator,
+    ReplicaRole, Result,
+};
+use std::{
+    any::Any,
+    collections::BTreeMap,
+    sync::{Arc, Mutex, OnceLock, Weak},
+};
+use tokio::sync::Notify;
+use transaction::Session;
+
+/// Factory for a single application-defined, versioned key/value schema.
+pub struct StoreFactory<K, V> {
+    type_name: String,
+    execution: ExecutionRuntime,
+    keys: Arc<dyn StateSerializer<K>>,
+    values: Arc<dyn StateSerializer<V>>,
+}
+
+impl<K, V> StoreFactory<K, V> {
+    pub fn new(
+        type_name: String,
+        execution: ExecutionRuntime,
+        keys: Arc<dyn StateSerializer<K>>,
+        values: Arc<dyn StateSerializer<V>>,
+    ) -> Self {
+        Self {
+            type_name,
+            execution,
+            keys,
+            values,
+        }
+    }
+}
+
+impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2Factory
+    for StoreFactory<K, V>
+{
+    fn create(&self, args: &FactoryArguments) -> Result<Arc<dyn IStateProvider2>> {
+        if args.type_name != self.type_name || args.initialization_parameters.is_some() {
+            return Err(Error::InvalidInput(
+                "unexpected TStore schema or parameters",
+            ));
+        }
+        Ok(Arc::new_cyclic(|weak| Store {
+            this: weak.clone(),
+            id: args.state_provider_id,
+            name: args.name.clone(),
+            execution: self.execution.clone(),
+            keys: self.keys.clone(),
+            values: self.values.clone(),
+            owner: OnceLock::new(),
+            changed: Notify::new(),
+            state: Mutex::new(State {
+                open: false,
+                role: ReplicaRole::None,
+                sessions: BTreeMap::new(),
+                versions: BTreeMap::new(),
+                count: 0,
+                prepared: None,
+                completed: Arc::default(),
+                installing: None,
+            }),
+        }))
+    }
+}
+
+/// An ordered, volatile TStore state provider. `Ord` supplies key comparison.
+pub struct Store<K, V> {
+    this: Weak<Self>,
+    id: i64,
+    name: String,
+    execution: ExecutionRuntime,
+    keys: Arc<dyn StateSerializer<K>>,
+    values: Arc<dyn StateSerializer<V>>,
+    owner: OnceLock<Weak<dyn ITransactionalReplicator>>,
+    changed: Notify,
+    state: Mutex<State<K, V>>,
+}
+
+struct State<K, V> {
+    open: bool,
+    role: ReplicaRole,
+    sessions: BTreeMap<i64, Session<K, V>>,
+    versions: BTreeMap<K, Vec<Item>>,
+    count: usize,
+    prepared: Option<(i64, Arc<[Item]>)>,
+    completed: Arc<[Item]>,
+    installing: Option<copy::Receiver<K>>,
+}
+
+impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
+    /// Resolve through the active registry, not a factory's uncommitted objects.
+    pub fn get(owner: &dyn ITransactionalReplicator, name: &str) -> Result<Arc<Self>> {
+        let provider: Arc<dyn Any + Send + Sync> = owner.get(name)?;
+        provider
+            .downcast()
+            .map_err(|_| Error::InvalidInput("TStore type mismatch"))
+    }
+
+    /// Best effort, not a transactional read.
+    pub fn count(&self) -> usize {
+        self.state.lock().unwrap().count
+    }
+
+    fn owner(&self) -> Result<Arc<dyn ITransactionalReplicator>> {
+        self.owner
+            .get()
+            .and_then(Weak::upgrade)
+            .ok_or(Error::Closed)
+    }
+
+    fn check_access(&self, write: bool) -> Result<ReplicaRole> {
+        let owner = self.owner()?;
+        let role = owner.get_role();
+        if write
+            && (role != ReplicaRole::Primary
+                || owner.get_stateful_partition().get_write_status()?
+                    == fube_runtime::ServicePartitionAccessStatus::NotPrimary)
+        {
+            return Err(Error::new(
+                fube_runtime::ErrorKind::NotPrimary,
+                "TStore not primary",
+            ));
+        }
+        let current = Self::get(owner.as_ref(), &self.name)?;
+        if !std::ptr::eq(self, current.as_ref()) {
+            return Err(Error::Closed);
+        }
+        let state = self.state.lock().unwrap();
+        if !state.open
+            || role != state.role
+            || !matches!(role, ReplicaRole::Primary | ReplicaRole::ActiveSecondary)
+        {
+            return Err(Error::Closed);
+        }
+        Ok(role)
+    }
+}

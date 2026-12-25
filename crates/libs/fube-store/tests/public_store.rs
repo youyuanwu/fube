@@ -1,0 +1,461 @@
+use fube_data::{extensions::ReplicationEndpointOptions, Settings};
+use fube_rap_test_support::Host;
+use fube_runtime::{
+    extensions::{
+        NativeIntegrationProvider, NativeReplicaDescriptor, NativeReplicaSetConfiguration,
+        NativeRuntimeIntegration, ReplicationProgress,
+    },
+    ErrorKind, IPrimaryReplicator, IStatefulServiceFactory, IStatefulServiceReplica, OpenMode,
+};
+use fube_store::{
+    BufferSerializer, Int32Serializer, ReadIsolationLevel, Store, StoreFactory, StoreTransaction,
+};
+use fube_txn::*;
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::sync::oneshot;
+use uuid::Uuid;
+
+const NAME: &str = "fabric:/store";
+const TYPE: &str = "IntBufferStore";
+type Map = Store<i32, Vec<u8>>;
+type Created =
+    Mutex<Option<oneshot::Sender<(VolatileTransactionalReplicator, NativeRuntimeIntegration)>>>;
+
+struct Factory(NativeIntegrationProvider, Arc<Created>);
+struct Replica(NativeRuntimeIntegration, Arc<Created>);
+struct DataLoss;
+impl IDataLossHandler for DataLoss {
+    fn data_loss(&self, _: Cancellation) -> ApiFuture<'_, bool> {
+        Box::pin(async { Ok(false) })
+    }
+}
+impl IStatefulServiceFactory for Factory {
+    fn create_replica(
+        &self,
+        _: String,
+        _: String,
+        _: &[u8],
+        partition: Uuid,
+        id: i64,
+    ) -> Result<Box<dyn IStatefulServiceReplica>> {
+        Ok(Box::new(Replica(
+            self.0.capture(partition, id)?,
+            self.1.clone(),
+        )))
+    }
+}
+impl IStatefulServiceReplica for Replica {
+    fn open(
+        &self,
+        mode: OpenMode,
+        partition: Arc<dyn IStatefulServicePartition>,
+        _: Cancellation,
+    ) -> ApiFuture<'_, Box<dyn IPrimaryReplicator>> {
+        Box::pin(async move {
+            mode.validate()?;
+            let factory = StoreFactory::new(
+                TYPE.into(),
+                self.0.execution(),
+                Arc::new(Int32Serializer),
+                Arc::new(BufferSerializer),
+            );
+            let owner = VolatileTransactionalReplicator::create(
+                partition,
+                self.0.clone(),
+                ReplicationEndpointOptions {
+                    listen_address: "127.0.0.1:0".into(),
+                    advertised_ip: None,
+                    actor_incarnation: Uuid::new_v4(),
+                },
+                Settings {
+                    provider_operations: 1,
+                    ..Settings::default()
+                },
+                Arc::new(factory),
+                Arc::new(DataLoss),
+                VolatileRuntimeSettings {
+                    work_folder: "store-fixture".into(),
+                    ..Default::default()
+                },
+            )?;
+            let control = owner.into_service_replicator();
+            self.1
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .send((owner, self.0.clone()))
+                .map_err(|_| Error::Closed)?;
+            Ok(control)
+        })
+    }
+    fn change_role(&self, _: ReplicaRole, _: Cancellation) -> ApiFuture<'_, String> {
+        Box::pin(async { Ok("model://store".into()) })
+    }
+    fn close(&self, _: Cancellation) -> ApiFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn abort(&self) {}
+}
+
+struct Fixture {
+    host: Arc<Host>,
+    owner: VolatileTransactionalReplicator,
+    native: NativeRuntimeIntegration,
+}
+
+impl Fixture {
+    async fn start(partition: Uuid, id: i64, role: ReplicaRole) -> Self {
+        let (send, recv) = oneshot::channel();
+        let host = Host::start(partition, id, role, move |native| {
+            Box::new(Factory(native, Arc::new(Mutex::new(Some(send)))))
+        })
+        .await;
+        let (owner, native) = recv.await.unwrap();
+        Self {
+            host,
+            owner,
+            native,
+        }
+    }
+    fn root(&self) -> Arc<dyn ITransactionalReplicator> {
+        self.owner.transactional_replicator()
+    }
+    async fn configure(&self, replicas: Vec<NativeReplicaDescriptor>) {
+        self.host
+            .configure(NativeReplicaSetConfiguration {
+                epoch: Epoch {
+                    data_loss_number: 1,
+                    configuration_number: 1 << 32,
+                },
+                write_quorum: 1 + replicas.len().div_ceil(2),
+                replicas,
+                local_member: true,
+            })
+            .await
+            .unwrap();
+    }
+    async fn primary(partition: Uuid) -> Self {
+        let fixture = Self::start(partition, 1, ReplicaRole::Primary).await;
+        fixture.configure(vec![]).await;
+        let root = fixture.root();
+        let tx = root.create_transaction().unwrap();
+        root.add(
+            tx.clone(),
+            NAME.into(),
+            TYPE.into(),
+            None,
+            None,
+            Cancellation::default(),
+        )
+        .await
+        .unwrap();
+        assert!(root.get(NAME).is_err());
+        commit(&tx).await;
+        fixture
+    }
+    fn store(&self) -> Arc<Map> {
+        Map::get(self.root().as_ref(), NAME).unwrap()
+    }
+    fn begin(&self) -> (Arc<dyn Transaction>, StoreTransaction<i32, Vec<u8>>) {
+        let tx = self.root().create_transaction().unwrap();
+        let bound = self.store().create_or_find_transaction(tx.clone()).unwrap();
+        (tx, bound)
+    }
+}
+
+async fn commit(tx: &Arc<dyn Transaction>) -> i64 {
+    tx.commit().await.unwrap();
+    tx.dispose().unwrap();
+    tx.get_commit_sequence_number()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn write_set_versions_abort_and_repeated_unlock() {
+    let f = Fixture::primary(Uuid::new_v4()).await;
+    let (tx, writes) = f.begin();
+    writes
+        .add(1, vec![10], None, Cancellation::default())
+        .await
+        .unwrap();
+    let same = f.store().create_or_find_transaction(tx.clone()).unwrap();
+    assert_eq!(
+        same.conditional_get(&1, None, Cancellation::default())
+            .await
+            .unwrap(),
+        Some((0, vec![10]))
+    );
+    assert_eq!(
+        same.add(1, vec![], None, Cancellation::default())
+            .await
+            .unwrap_err()
+            .native_code(),
+        Some(0x80071bd6u32 as i32 as i64)
+    );
+    assert!(!same
+        .conditional_update(1, vec![20], Some(1), None, Cancellation::default())
+        .await
+        .unwrap());
+    assert!(same
+        .conditional_update(1, vec![20], Some(0), None, Cancellation::default())
+        .await
+        .unwrap());
+    writes
+        .add(2, vec![], None, Cancellation::default())
+        .await
+        .unwrap();
+    assert_eq!(f.store().count(), 0);
+    let version = commit(&tx).await;
+    assert_eq!(f.store().count(), 2);
+    let (tx, writes) = f.begin();
+    assert_eq!(
+        writes
+            .conditional_get(&1, None, Cancellation::default())
+            .await
+            .unwrap(),
+        Some((version, vec![20]))
+    );
+    assert!(!writes
+        .conditional_remove(1, Some(version - 1), None, Cancellation::default())
+        .await
+        .unwrap());
+    assert!(writes
+        .conditional_remove(1, Some(version), None, Cancellation::default())
+        .await
+        .unwrap());
+    assert!(!writes
+        .contains_key(&1, None, Cancellation::default())
+        .await
+        .unwrap());
+    writes
+        .add(1, vec![30], None, Cancellation::default())
+        .await
+        .unwrap();
+    tx.abort().unwrap();
+    tx.dispose().unwrap();
+    let (tx, reads) = f.begin();
+    assert_eq!(
+        reads
+            .conditional_get(&1, None, Cancellation::default())
+            .await
+            .unwrap(),
+        Some((version, vec![20]))
+    );
+    assert_eq!(
+        reads
+            .conditional_get(&2, None, Cancellation::default())
+            .await
+            .unwrap(),
+        Some((version, vec![]))
+    );
+    tx.dispose().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeatable_reads_lock_absent_keys_until_disposal() {
+    let f = Fixture::primary(Uuid::new_v4()).await;
+    let (reader, view) = f.begin();
+    assert!(!view
+        .contains_key(&7, None, Cancellation::default())
+        .await
+        .unwrap());
+    let (writer, writes) = f.begin();
+    assert_eq!(
+        writes
+            .add(7, vec![1], Some(Duration::ZERO), Cancellation::default())
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Timeout
+    );
+    let cancel = Cancellation::default();
+    let call = writes.add(7, vec![1], None, cancel.clone());
+    tokio::pin!(call);
+    tokio::select! {
+        biased;
+        result = &mut call => panic!("unexpected lock admission: {result:?}"),
+        _ = tokio::task::yield_now() => cancel.cancel(),
+    }
+    assert_eq!(call.await.unwrap_err().kind(), ErrorKind::Canceled);
+    writes
+        .add(8, vec![2], Some(Duration::ZERO), Cancellation::default())
+        .await
+        .unwrap();
+    reader.dispose().unwrap();
+    writes
+        .add(7, vec![1], Some(Duration::ZERO), Cancellation::default())
+        .await
+        .unwrap();
+    commit(&writer).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removal_waits_for_store_reader_then_rejects_stale_handles() {
+    let f = Fixture::primary(Uuid::new_v4()).await;
+    let old = f.store();
+    let (reader, mut view) = f.begin();
+    view.read_isolation_level = ReadIsolationLevel::Snapshot;
+    assert!(!view
+        .contains_key(&9, None, Cancellation::default())
+        .await
+        .unwrap());
+    let root = f.root();
+    let tx = root.create_transaction().unwrap();
+    let mut remove = root.remove(tx.clone(), NAME.into(), None, Cancellation::default());
+    assert!(tokio::time::timeout(Duration::from_millis(20), &mut remove)
+        .await
+        .is_err());
+    reader.dispose().unwrap();
+    tokio::time::timeout(Duration::from_secs(2), remove)
+        .await
+        .unwrap()
+        .unwrap();
+    commit(&tx).await;
+    let tx = root.create_transaction().unwrap();
+    assert!(old.create_or_find_transaction(tx.clone()).is_err());
+    tx.dispose().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn snapshot_survives_checkpoint_and_secondary_receives_copy_and_redo() {
+    let partition = Uuid::new_v4();
+    let source = Fixture::primary(partition).await;
+    let (tx, writes) = source.begin();
+    writes
+        .add(1, vec![1], None, Cancellation::default())
+        .await
+        .unwrap();
+    let first = commit(&tx).await;
+    let (snapshot, mut reads) = source.begin();
+    reads.read_isolation_level = ReadIsolationLevel::Snapshot;
+    assert_eq!(
+        reads
+            .conditional_get(&1, None, Cancellation::default())
+            .await
+            .unwrap(),
+        Some((first, vec![1]))
+    );
+    let mut last = first;
+    for i in 2..=16 {
+        let (tx, writes) = source.begin();
+        assert!(writes
+            .conditional_update(
+                1,
+                vec![i; 200 * 1024],
+                Some(last),
+                None,
+                Cancellation::default()
+            )
+            .await
+            .unwrap());
+        last = commit(&tx).await;
+    }
+    assert_eq!(
+        reads
+            .conditional_get(&1, None, Cancellation::default())
+            .await
+            .unwrap(),
+        Some((first, vec![1]))
+    );
+    snapshot.dispose().unwrap();
+
+    // A successful build alone could have replayed the entire log. Check
+    // that an actual prior, nonempty provider checkpoint is available.
+    let stream = source.store().get_current_state().unwrap().unwrap();
+    let mut checkpoint = None;
+    while let Some(data) = stream.get_next(Cancellation::default()).await.unwrap() {
+        if let [keys, values] = data.segments() {
+            assert_eq!(keys.last(), Some(&2));
+            assert_eq!(&keys[18..22], &1i32.to_le_bytes());
+            assert_eq!(values.len(), 4 + 200 * 1024);
+            checkpoint = Some(i64::from_le_bytes(keys[5..13].try_into().unwrap()));
+        }
+    }
+    stream.dispose().unwrap();
+    assert!(checkpoint.is_some_and(|lsn| first < lsn && lsn < last));
+
+    let peer = Fixture::start(partition, 2, ReplicaRole::IdleSecondary).await;
+    let identity = peer.native.identity();
+    let mut member = NativeReplicaDescriptor {
+        node_id: identity.node_id,
+        node_instance: identity.node_instance,
+        replica_id: identity.replica_id,
+        incarnation: identity.incarnation,
+        role: ReplicaRole::IdleSecondary,
+        previous_role: ReplicaRole::None,
+        up: true,
+        ready: true,
+        must_catch_up: false,
+        address: peer.host.replication_address().unwrap(),
+        progress: ReplicationProgress { first: 1, last: 1 },
+    };
+    source
+        .host
+        .build(member.clone(), Cancellation::default())
+        .await
+        .unwrap();
+    peer.host
+        .change_role(ReplicaRole::ActiveSecondary)
+        .await
+        .unwrap();
+    member.role = ReplicaRole::ActiveSecondary;
+    source.configure(vec![member]).await;
+    let (read, view) = peer.begin();
+    assert_eq!(
+        view.conditional_get(&1, None, Cancellation::default())
+            .await
+            .unwrap(),
+        Some((last, vec![16; 200 * 1024]))
+    );
+    assert_eq!(
+        view.add(2, vec![], None, Cancellation::default())
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotPrimary
+    );
+    let (tx, writes) = source.begin();
+    assert!(writes
+        .conditional_remove(1, Some(last), None, Cancellation::default())
+        .await
+        .unwrap());
+    writes
+        .add(2, vec![22], None, Cancellation::default())
+        .await
+        .unwrap();
+    assert!(writes
+        .conditional_update(2, vec![23], Some(0), None, Cancellation::default())
+        .await
+        .unwrap());
+    let end = commit(&tx).await;
+    assert!(view
+        .contains_key(&1, None, Cancellation::default())
+        .await
+        .unwrap());
+    read.dispose().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (read, view) = peer.begin();
+            let current = view
+                .conditional_get(&2, None, Cancellation::default())
+                .await
+                .unwrap();
+            if current.is_some() {
+                assert_eq!(current, Some((end, vec![23])));
+                assert!(!view
+                    .contains_key(&1, None, Cancellation::default())
+                    .await
+                    .unwrap());
+                read.dispose().unwrap();
+                break;
+            }
+            read.dispose().unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+}

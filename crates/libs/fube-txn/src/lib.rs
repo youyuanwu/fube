@@ -69,3 +69,9 @@ pub use types::{
     RestorePolicy, SequenceNumber, StateProviderEntry, StateProviderId, StateProviderInfo,
     TransactionId, TransactionState, TryRemoveVersionResult,
 };
+
+/// Native TransactionBase::IsRetriableException for synchronous operation
+/// admission. Never replay an operation whose acceptance is uncertain.
+pub fn is_retriable_admission_error(error: &Error) -> bool {
+    !error.is_uncertain() && kernel::status::retryable(error)
+}

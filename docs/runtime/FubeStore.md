@@ -1,0 +1,74 @@
+# Volatile TStore
+
+[fube-store](../../crates/libs/fube-store) is a Rust port of the point-operation
+subset of Service Fabric's native `data/tstore`. It is a V2 state provider,
+not a Reliable Dictionary facade or a separate replication engine.
+The reference checkout is `887a7e5bd2de155adab9d4a74c68faa9e691ee0f`,
+TStore tree `62adf2537bd9e918a30fec344b4154b6ab4e88e1`.
+
+## Service use
+
+Pass a `StoreFactory` to `VolatileTransactionalReplicator::create`. Give the
+factory the service's execution runtime and a type name identifying the
+schema. The same type name must select the same serializers and key ordering
+on every replica. Keys use Rust `Ord` instead of a separate comparer. The
+included serializers support signed 32-bit integers and non-null KBuffers.
+
+Register the store with `root.add` and commit the registration before lookup.
+`Store::get` resolves the active provider through the [V2 registry](FubeTxn.md),
+then downcasts the returned provider. It does not cache an object merely
+because the factory created it. For a registered `i32` to `Vec<u8>` store:
+
+```rust
+let store = Store::<i32, Vec<u8>>::get(root.as_ref(), "fabric:/store")?;
+let tx = root.create_transaction()?;
+let result = async {
+    let view = store.create_or_find_transaction(tx.clone())?;
+    view.add(7, vec![1, 2], None, Cancellation::default()).await?;
+    tx.commit().await
+}.await;
+let disposal = tx.dispose();
+result?;
+disposal?;
+```
+
+Always use a transaction from the same replica. Use it serially and explicitly
+dispose it, including on failure. Dropping a pending call does not prove
+rollback. `None` is an infinite timeout; zero allows an immediate lock attempt.
+Use finite timeouts for competing upgrades or transactions taking keys in
+different orders. There is no deadlock detector or lock fairness guarantee.
+
+## Native semantics and ownership
+
+| Native source | Rust behavior |
+|---|---|
+| `IStore.h`, `Store.h:378-445`, `StoreTransaction.h:310-330` | [Transaction binding](../../crates/libs/fube-store/src/transaction.rs) shares a primary write set and lock context per store and transaction. V2 Unlock and disposal release the same context idempotently. |
+| `Store.h:447-959,4081-4194` | Exclusive writes, shared repeatable reads (including absent keys), read-your-writes before committed lookup, and an exclusive store lock for removal. Conflicts are checked against the bounded set of transaction owners using ordered keys rather than CRC lock resources. |
+| `Store.h:4427-4516` | A synchronous V2 admission runs on the service execution lane. Only accepted operations enter the write set. Retry uses V2's four transient admission statuses, not generic exhaustion or uncertain results. |
+| `MetadataOperationData.cpp`, `RedoUndoOperationData.cpp` | [Operation data](../../crates/libs/fube-store/src/codec.rs) uses version 1, transaction ID, modification byte, key-presence flag and a separate serialized key. Redo carries two segment counts and, except for removal, one value segment. |
+| `Store.h:2251-2393,3428-3477,3553-3625` | [Provider Apply](../../crates/libs/fube-store/src/provider.rs) publishes the primary's final write-set item or replays secondary redo in order. The version is the transaction commit LSN, not an individual operation position. Apply can precede quorum. |
+| `VolatileStoreCopyStream.h`, `StoreApi.h` | [Volatile copy](../../crates/libs/fube-store/src/copy.rs) streams the completed checkpoint in protocol-2 version, metadata, ordered key/value data and completion stages. Installation is private until successful End. V2 owns subsequent log replay. |
+
+Pending writes have version zero. Duplicate Add reports write conflict.
+Conditional update and remove return false for a missing key or a mismatched
+nonnegative version; `None` skips the version check. `count` is best effort.
+
+The primary defaults to repeatable reads. Set `read_isolation_level` on a
+view to `Snapshot` to use the transaction's lazily registered visibility LSN.
+Readable active secondaries use snapshots only. They do not register primary
+lock contexts. Checkpoint completion retains older versions needed by V2
+readers and rechecks them at subsequent checkpoints. The volatile ordered
+version chains replace native disk-backed consolidation and file sweeping.
+Live keys and pinned versions consume memory independently of the V2 log.
+
+## Verification and limits
+
+Run `cargo test --locked -j1 -p fube-store -- --test-threads=1`.
+The [public-consumer tests](../../crates/libs/fube-store/tests/public_store.rs)
+use real V2 and classic replication with an in-process RAP host. They cover
+contention, abort, conditional writes, removal, a snapshot across checkpoints,
+nonempty provider copy and subsequent secondary replication.
+
+This is not evidence of native binary interoperability. Enumeration, update-lock
+hints, notifications, false-progress undo, durable storage, restart, backup and
+restore are not implemented. No onebox workload is added by this crate.
