@@ -132,7 +132,7 @@ impl VolatileRuntime {
             #[cfg(test)]
             copy_selection_pause: Mutex::new(None),
             secondary: SecondaryDrainManager::new(owner.clone(), config.memory_bytes),
-            checkpoints: CheckpointManager::new(weak.clone(), policy),
+            checkpoints: CheckpointManager::new(&manager, policy),
             state_manager: StateManager::new(
                 owner.clone(),
                 factory,
@@ -180,7 +180,6 @@ impl VolatileRuntime {
         let _ = runtime.lower.set(state);
         let _ = runtime.lower_primary.set(lower);
         *runtime.logging.lock().unwrap() = Some(logging);
-        manager.bind_checkpoints(&runtime.checkpoints);
         let weak = Arc::downgrade(&runtime);
         manager.faults.set_hook(Arc::new(move |_| {
             if let Some(runtime) = weak.upgrade() {
@@ -200,9 +199,6 @@ impl VolatileRuntime {
     }
     pub(super) fn is_closing(&self) -> bool {
         self.terminal_started.load(Ordering::Acquire) || self.closing_lower.load(Ordering::Acquire)
-    }
-    pub(crate) fn request_group_commit(&self) {
-        self.logging().request_group(self.owner.manager.clone());
     }
     pub(crate) fn identity(&self) -> (uuid::Uuid, i64) {
         let identity = self.native.identity();

@@ -6,23 +6,15 @@
 //! reach dispatch, regardless of the order of lower completions.
 
 use super::{
-    Activity, Completion, Durable, Flush, Frame, InformationEvent, LogState, PhysicalRecord,
-    ProgressEntry, RecordKind, ReplicatedLogManager, Status,
+    Activity, Completion, Flush, Frame, InformationEvent, LogState, PhysicalRecord, ProgressEntry,
+    RecordKind, ReplicatedLogManager, Status,
 };
 use crate::{
-    kernel::{checkpoint_manager::start_coordinator, processor::KernelManager},
+    kernel::processor::KernelManager,
     storage::{AsyncPhysicalLogWriter, Operation, RecordData},
     Error, Result,
 };
 use std::sync::{atomic::Ordering, Arc};
-
-impl Durable {
-    pub(super) fn checkpoint_active(&self) -> bool {
-        self.checkpoint
-            .as_ref()
-            .is_some_and(|cp| !cp.finished.is_completed())
-    }
-}
 
 impl LogState {
     fn release_durable_prefix(&mut self, position: u64) {
@@ -72,7 +64,7 @@ impl ReplicatedLogManager {
             .durable
             .as_mut()
             .ok_or_else(|| Status::InvalidOperation.error())?;
-        if disk.frame.is_some() || !disk.checkpoint_active() {
+        if disk.frame.is_some() || !disk.checkpoints.checkpoint_active() {
             return Err(Status::InvalidOperation.error());
         }
         let completion = Completion::new();
@@ -129,47 +121,22 @@ impl ReplicatedLogManager {
         let (begin, data, registry) = {
             let mut log = self.state.lock().unwrap();
             let index = log.flushed;
-            if manager.faults.is_closing() || log.ordered[index..].iter().any(|a| terminal(a)) {
-                return Ok(());
-            }
             let lsn = log.ordered[index - 1].node.lsn();
-            let earliest = manager.map.earliest_pending(lsn);
-            if earliest.failed_barrier_check {
-                return Ok(());
-            }
-            let vector = log.durable.as_ref().unwrap().vector.clone();
-            let earliest_pending = earliest
-                .record
-                .as_ref()
-                .map(|node| {
-                    node.transaction_id()
-                        .and_then(|id| writer.pending_begin(id))
-                        .ok_or(Error::InvalidInput("missing durable pending Begin"))
-                })
-                .transpose()?;
-            let epoch = earliest
-                .record
-                .map_or_else(|| vector.last().unwrap().epoch, |node| node.epoch());
-            let data = RecordData::BeginCheckpoint {
-                vector,
-                earliest_pending,
-                epoch,
-                periodic_times: (0, 0),
-            };
-            let (begin, _, checkpoint) = start_coordinator(
-                manager.clone(),
+            let disk = log.durable.as_ref().unwrap();
+            let Some((begin, data)) = disk.checkpoints.durable_checkpoint_on_barrier(
                 lsn,
-                position,
-                log.durable.as_ref().unwrap().cancel.clone(),
-                Arc::default(),
-                false,
-            )?;
+                writer,
+                disk.last_begin,
+                &disk.vector,
+            )?
+            else {
+                return Ok(());
+            };
             manager.map.admit(begin.node.clone())?;
             begin.replication.complete(Ok(()));
             log.ordered.insert(index, begin.clone());
             let disk = log.durable.as_mut().unwrap();
             disk.requested += 1;
-            disk.checkpoint = Some(checkpoint);
             (begin, data, disk.registry.clone())
         };
         let result = async {
@@ -192,7 +159,7 @@ impl ReplicatedLogManager {
             let log = self.state.lock().unwrap();
             let disk = log.durable.as_ref().unwrap();
             let latest = writer.indices().last_key_value().unwrap().0;
-            (writer.tail_position() - latest >= disk.policy.index_interval())
+            (writer.tail_position() - latest >= disk.checkpoints.policy.index_interval())
                 .then(|| disk.vector.last().unwrap().epoch)
         };
         if let Some(epoch) = epoch {
@@ -210,7 +177,7 @@ impl ReplicatedLogManager {
             if disk.pending_head.is_some() {
                 return Ok(());
             }
-            disk.policy.select_head(
+            disk.checkpoints.policy.select_head(
                 writer.head().position,
                 writer.tail_position(),
                 anchor,
@@ -315,10 +282,10 @@ impl ReplicatedLogManager {
                         if matches!(record.data, RecordData::Barrier(_)) {
                             let log = self.state.lock().unwrap();
                             let disk = log.durable.as_ref().unwrap();
-                            if !disk.checkpoint_active()
-                                && disk
-                                    .policy
-                                    .checkpoint_due(record.next_position, disk.last_begin)
+                            if disk
+                                .checkpoints
+                                .policy
+                                .checkpoint_due(record.next_position, disk.last_begin)
                             {
                                 checkpoint = Some(record.next_position);
                                 break;

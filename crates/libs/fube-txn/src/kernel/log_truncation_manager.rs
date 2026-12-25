@@ -3,8 +3,13 @@
 
 //! SF LogTruncationManager.cpp:106-462. Use byte positions, not logical LSNs.
 
-use super::{map::TransactionMap, memory_log::MemoryLog, status::Status};
+use super::{
+    map::{RecordNode, TransactionMap},
+    memory_log::MemoryLog,
+    status::Status,
+};
 use crate::{Result, TransactionId, VolatileLogSettings};
+use std::sync::Arc;
 
 pub(super) struct LogTruncationManager {
     checkpoint: u64,
@@ -43,27 +48,22 @@ impl LogTruncationManager {
         self.checkpoint / 50
     }
 
-    pub(super) fn should_checkpoint(&self, log: &MemoryLog) -> bool {
-        log.completed
-            .as_ref()
-            .is_some_and(|cp| self.checkpoint_due(log.tail_position, cp.begin_position))
-    }
-
     pub(super) fn checkpoint_due(&self, tail: u64, begin: u64) -> bool {
         tail.saturating_sub(begin) > self.checkpoint
     }
 
     pub(super) fn old_transactions(
         &self,
-        log: &MemoryLog,
+        tail: u64,
         map: &TransactionMap,
+        position: impl Fn(&Arc<RecordNode>) -> Option<u64>,
     ) -> Vec<TransactionId> {
-        let Some(cutoff) = log.tail_position.checked_sub(self.checkpoint / 2) else {
+        let Some(cutoff) = tail.checked_sub(self.checkpoint / 2) else {
             return Vec::new();
         };
         map.pending()
             .into_iter()
-            .take_while(|node| log.position_of(node).is_some_and(|pos| pos < cutoff))
+            .take_while(|node| position(node).is_some_and(|pos| pos < cutoff))
             .filter_map(|node| node.transaction_id())
             .collect()
     }

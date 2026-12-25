@@ -8,7 +8,8 @@
 mod durable;
 
 use super::{
-    checkpoint::{CheckpointActivity, PhysicalRecord},
+    checkpoint::PhysicalRecord,
+    checkpoint_manager::CheckpointManager,
     copy_codec::{epoch_key, CopyMetadata},
     log_truncation_manager::LogTruncationManager,
     map::{RecordNode, TransactionMap},
@@ -22,7 +23,7 @@ use super::{
 };
 use crate::{
     storage::{AsyncPhysicalLogWriter, StateManagerCheckpoint},
-    Cancellation, Epoch, Error, Result, SequenceNumber,
+    Epoch, Error, Result, SequenceNumber,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -58,13 +59,11 @@ struct Durable {
     running: bool,
     requested: usize,
     flushed_lsn: i64,
-    policy: LogTruncationManager,
+    checkpoints: Arc<CheckpointManager>,
     registry: Arc<DurableRegistry>,
     last_begin: u64,
     vector: Vec<ProgressEntry>,
     pending_head: Option<(i64, u64)>,
-    checkpoint: Option<Arc<CheckpointActivity>>,
-    cancel: Cancellation,
     frame: Option<Frame>,
 }
 
@@ -140,7 +139,7 @@ impl ReplicatedLogManager {
         }
     }
 
-    pub(super) fn install_durable(&self, storage: DurableLog) {
+    pub(super) fn install_durable(&self, manager: &Arc<KernelManager>, storage: DurableLog) {
         let mut state = self.state.lock().unwrap();
         let last = storage.vector.last().expect("validated V2 progress vector");
         state.epoch = last.epoch;
@@ -160,12 +159,10 @@ impl ReplicatedLogManager {
             requested: state.flushed,
             flushed_lsn: state.tail,
             registry,
-            policy: storage.policy,
+            checkpoints: CheckpointManager::new(manager, storage.policy),
             last_begin,
             vector: storage.vector,
             pending_head: storage.pending_head,
-            checkpoint: None,
-            cancel: Cancellation::default(),
             frame: None,
         }));
     }
@@ -299,15 +296,7 @@ impl ReplicatedLogManager {
             InformationEvent::Closed | InformationEvent::RemovingState
         ) {
             if let Some(disk) = log.durable.as_ref() {
-                if let Some(checkpoint) = &disk.checkpoint {
-                    // A final boundary can retire an unstable prepare. Once
-                    // Perform owns the snapshot, publication must finish first.
-                    if checkpoint.abort_if_ready() {
-                        disk.cancel.cancel();
-                    } else if !checkpoint.finished.is_completed() {
-                        return Err(Status::InvalidOperation.error());
-                    }
-                }
+                disk.checkpoints.fence_terminal()?;
             }
         }
         let node = RecordNode::new(
@@ -361,8 +350,11 @@ impl ReplicatedLogManager {
             if let Some(memory) = &memory {
                 Self::write_logical(&mut memory.lock().unwrap(), &record);
             }
-            let checkpoint =
-                barrier && record.io_error.lock().unwrap().is_none() && !faults.is_closing();
+            // Durable barriers are evaluated by the drain at their exact byte tail.
+            let checkpoint = barrier
+                && log.durable.is_none()
+                && record.io_error.lock().unwrap().is_none()
+                && !faults.is_closing();
             log.ordered.push(record);
             if checkpoint {
                 if let Err(error) = Self::buffer_checkpoint(&mut log, map, &checkpoint_on_barrier) {

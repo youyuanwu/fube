@@ -243,11 +243,6 @@ impl KernelManager {
             tail,
         ));
         let faults = directory.faults.clone();
-        let log = ReplicatedLogManager::new(tail);
-        if let Some(storage) = storage {
-            directory.set_local_callbacks(storage.registry.clone());
-            log.install_durable(storage);
-        }
         let manager = Arc::new_cyclic(|self_weak| Self {
             #[cfg(test)]
             flush_extracted: Mutex::new(None),
@@ -269,7 +264,7 @@ impl KernelManager {
             }),
             #[cfg(test)]
             physical_insertion_pause: Mutex::new(None),
-            log,
+            log: ReplicatedLogManager::new(tail),
             dispatcher: LogRecordsDispatcher::default(),
             access: Mutex::new(AccessState {
                 application: true,
@@ -285,6 +280,10 @@ impl KernelManager {
             unregister_error: Mutex::new(None),
         });
         directory.bind(Arc::downgrade(&manager), role);
+        if let Some(storage) = storage {
+            directory.set_local_callbacks(storage.registry.clone());
+            manager.log.install_durable(&manager, storage);
+        }
         manager
     }
 

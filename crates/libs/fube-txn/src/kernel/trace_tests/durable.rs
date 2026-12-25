@@ -93,11 +93,21 @@ async fn durable_with_size(
 }
 
 async fn pressure(manager: &KernelManager, point: &PointProvider, key: i64, stabilize: bool) {
+    pressure_bytes(manager, point, key, stabilize, 530_000).await;
+}
+
+async fn pressure_bytes(
+    manager: &KernelManager,
+    point: &PointProvider,
+    key: i64,
+    stabilize: bool,
+    bytes: usize,
+) {
     let tx = manager.new_transaction().unwrap();
     let context = point.stage(tx.as_ref(), key, key * 10).unwrap();
     tx.add_operation(
         None,
-        Some(OperationData::new(vec![vec![0; 530_000]]).unwrap()),
+        Some(OperationData::new(vec![vec![0; bytes]]).unwrap()),
         Some(PointProvider::payload(key, key * 10)),
         7,
         Some(context),
@@ -168,20 +178,133 @@ async fn unstable_truncate_head_keeps_the_old_ktl_prefix() {
 }
 
 #[tokio::test]
-async fn head_stays_before_the_completed_checkpoints_pending_begin_even_after_commit() {
-    let (manager, point, file) = durable_with_size(ProcessingRole::Primary, 8 << 20).await;
+async fn old_primary_chain_defers_checkpoint_until_its_logged_abort() {
+    let (manager, point, _file) = durable_with_size(ProcessingRole::Primary, 8 << 20).await;
     pressure(&manager, &point, 1, true).await;
     let tx = manager.new_transaction().unwrap();
     add(&point, &tx, 10, 100);
     add(&point, &tx, 11, 110);
     manager.replication(4, Ok(()));
     manager.replication(5, Ok(()));
-    for key in 2..=4 {
-        pressure(&manager, &point, key, true).await;
-        if key % 2 == 0 {
-            checkpoint(&manager).await.processing.wait().await;
+    pressure(&manager, &point, 2, true).await;
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while manager.tail() < 8 {
+            tokio::task::yield_now().await;
         }
+    })
+    .await
+    .expect("old primary transaction did not submit its abort");
+    let abort = manager.activity(8);
+    assert!(matches!(abort.node.record().kind,
+        RecordKind::End { transaction_id, committed: false } if transaction_id == tx.get_transaction_id()
+    ));
+    assert!(manager
+        .records()
+        .iter()
+        .all(|a| !matches!(a.node.record().kind, RecordKind::BeginCheckpoint)));
+    assert!(point.is_locked(10));
+    manager.replication(8, Ok(()));
+    let barrier = manager.barrier(7).unwrap();
+    manager.replication(9, Ok(()));
+    manager.flush(Ok(()));
+    assert!(barrier.result.wait().await.is_ok());
+    let begin = checkpoint(&manager).await;
+    assert_eq!(begin.node.lsn(), 9);
+    begin.processing.wait().await;
+    assert!(abort.result.wait().await.is_ok());
+    assert!(!point.is_locked(10));
+    assert!(point.versions(10).is_empty());
+    tx.dispose().unwrap();
+    assert!(manager
+        .information(InformationEvent::Closed)
+        .unwrap()
+        .result
+        .wait()
+        .await
+        .is_ok());
+}
+
+#[tokio::test]
+async fn old_secondary_chain_waits_for_the_replicated_end_then_checkpoints() {
+    let (manager, point, _file) = durable_with_size(ProcessingRole::Secondary, 8 << 20).await;
+    manager
+        .replay_decoded(Record {
+            lsn: 2,
+            kind: begin_kind(88, false, 10, 100),
+        })
+        .unwrap();
+    for lsn in 3..=4 {
+        let mut kind = begin_kind(lsn, true, lsn, lsn * 10);
+        let RecordKind::Begin { undo, .. } = &mut kind else {
+            unreachable!()
+        };
+        *undo = Some(OperationData::new(vec![vec![0; 530_000]]).unwrap());
+        manager.replay_decoded(Record { lsn, kind }).unwrap();
     }
+    group_tick(&manager);
+    // A later boundary proves the drain evaluated the first barrier.
+    group_tick(&manager);
+    manager.flush(Ok(()));
+    assert!(manager.activity(6).result.wait().await.is_ok());
+    assert!(manager
+        .records()
+        .iter()
+        .all(|a| !matches!(a.node.record().kind, RecordKind::BeginCheckpoint)));
+    assert_eq!(manager.map.pending()[0].transaction_id(), Some(88));
+    assert!(manager.lower.attempts().is_empty());
+
+    manager
+        .replay_decoded(Record {
+            lsn: 7,
+            kind: RecordKind::End {
+                transaction_id: 88,
+                committed: true,
+            },
+        })
+        .unwrap();
+    group_tick(&manager);
+    manager.flush(Ok(()));
+    let begin = checkpoint(&manager).await;
+    assert!(manager
+        .checkpoints()
+        .unwrap()
+        .unwrap()
+        .pending_checkpoint()
+        .is_some());
+    manager
+        .replay_decoded(Record {
+            lsn: 9,
+            kind: RecordKind::Barrier { last_stable_lsn: 8 },
+        })
+        .unwrap();
+    manager.flush(Ok(()));
+    begin.processing.wait().await;
+    assert_eq!(point.completed_checkpoint().unwrap()[&10], 100);
+    assert!(manager
+        .information(InformationEvent::Closed)
+        .unwrap()
+        .result
+        .wait()
+        .await
+        .is_ok());
+}
+
+#[tokio::test]
+async fn head_stays_before_the_completed_checkpoints_pending_begin_even_after_commit() {
+    let (manager, point, file) = durable_with_size(ProcessingRole::Primary, 8 << 20).await;
+    pressure(&manager, &point, 1, true).await;
+    pressure(&manager, &point, 2, true).await;
+    checkpoint(&manager).await.processing.wait().await;
+    pressure(&manager, &point, 3, true).await;
+    let tx = manager.new_transaction().unwrap();
+    add(&point, &tx, 10, 100);
+    add(&point, &tx, 11, 110);
+    manager.replication(8, Ok(()));
+    manager.replication(9, Ok(()));
+    // Cross the checkpoint interval without aging the pending Begin past half of it.
+    pressure_bytes(&manager, &point, 4, true, 520_000).await;
+    checkpoint(&manager).await.processing.wait().await;
     let commit = tx.commit();
     manager.replication(12, Ok(()));
     let barrier = manager.barrier(0).unwrap();
@@ -214,7 +337,7 @@ async fn head_stays_before_the_completed_checkpoints_pending_begin_even_after_co
         Ok(())
     })
     .unwrap();
-    assert_eq!(redo, [(4, 12), (5, 12), (14, 14)]);
+    assert_eq!(redo, [(8, 12), (9, 12), (14, 14)]);
 }
 
 #[tokio::test]
@@ -336,7 +459,7 @@ async fn size_checkpoint_freezes_pending_chain_and_publishes_after_provider_comp
             ..Default::default()
         },
     );
-    pressure(&manager, &point, 2, true).await;
+    pressure_bytes(&manager, &point, 2, true, 520_000).await;
     let begin = checkpoint(&manager).await;
     assert_eq!(begin.node.lsn(), 7);
     tokio::time::timeout(Duration::from_secs(3), entered.wait())

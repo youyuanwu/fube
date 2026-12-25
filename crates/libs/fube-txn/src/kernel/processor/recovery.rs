@@ -85,14 +85,17 @@ impl KernelManager {
                 return Err(Error::InvalidInput("invalid recovery completion marker").uncertain());
             }
         }
-        manager.log.install_durable(DurableLog {
-            writer,
-            registry,
-            files,
-            policy,
-            vector,
-            pending_head,
-        });
+        manager.log.install_durable(
+            &manager,
+            DurableLog {
+                writer,
+                registry,
+                files,
+                policy,
+                vector,
+                pending_head,
+            },
+        );
         let recovered = manager.information(InformationEvent::Recovered)?;
         recovered.flush.wait().await.as_ref().clone()?;
         recovered.processing.wait().await.as_ref().clone()?;

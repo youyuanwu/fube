@@ -233,9 +233,14 @@ Close or Abort still cleans up providers but must not append Closed.
 
 ## Checkpoints, truncation and copy
 
-Checkpoint selection measures bytes since the last completed BeginCheckpoint.
+The [checkpoint manager](../../crates/libs/fube-txn/src/kernel/checkpoint_manager.rs)
+owns barrier selection, the in-progress checkpoint, cancellation and retirement
+for both log types. It measures bytes since the last completed BeginCheckpoint.
 Past the interval, pending transactions older than half an interval defer
-the checkpoint. Only the primary requests their aborts. [Prepare](../../crates/libs/fube-txn/src/kernel/checkpoint.rs)
+the checkpoint. Only the primary requests their aborts through ordinary
+transaction processing. A secondary waits for the replicated End. Neither
+path removes the pending chain just to make room for a checkpoint.
+[Prepare](../../crates/libs/fube-txn/src/kernel/checkpoint.rs)
 runs in order. After stability permits Apply, Perform and Complete each
 start all eligible provider callbacks and wait for all, preserving the first
 error in provider order. EndCheckpoint precedes provider Complete;
@@ -379,9 +384,11 @@ marked groups keep their success. Primary transactions still require Apply
 and quorum before Unlock and caller completion. Secondary flush progress
 can precede Apply. Closed and RemovingState drain and release the writer.
 
-The drain checks the same byte threshold as the volatile log at each
-barrier. If the distance from the last completed BeginCheckpoint exceeds
-the threshold, it inserts a BeginCheckpoint before submitting later writes.
+The memory log has byte positions at append. The durable drain instead
+stops at a threshold-crossing barrier and invokes the same checkpoint
+manager after the barrier is marked, before submitting later writes.
+If a later End has already changed the transaction map, the drain defers
+selection rather than recording a stale replay boundary.
 The snapshot records the progress vector and earliest pending transaction.
 The shared checkpoint coordinator fences dispatch through Prepare and waits
 for stability before Perform. Provider files and the frozen registry rows
