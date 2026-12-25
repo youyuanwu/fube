@@ -10,7 +10,7 @@ use fube_runtime::extensions::{
 };
 use fube_runtime::{
     extensions::{
-        attach_runtime, NativeIntegrationProvider, NativeReplicaDescriptor,
+        attach_runtime, EpochDomains, NativeIntegrationProvider, NativeReplicaDescriptor,
         NativeReplicaSetConfiguration,
     },
     ActivationContext, Cancellation, Error, ErrorKind, IStatefulServiceFactory, ReplicaRole,
@@ -195,7 +195,11 @@ enum Action {
     Open,
     Close,
     Configure(NativeReplicaSetConfiguration),
-    CatchUp(NativeReplicaSetConfiguration, NativeReplicaSetConfiguration),
+    CatchUp {
+        current: NativeReplicaSetConfiguration,
+        previous: NativeReplicaSetConfiguration,
+        new_role: Option<ReplicaRole>,
+    },
     Build(NativeReplicaDescriptor),
     Remove(NativeReplicaDescriptor),
     Role(ReplicaRole),
@@ -441,7 +445,36 @@ impl Host {
         current: NativeReplicaSetConfiguration,
         previous: NativeReplicaSetConfiguration,
     ) -> Result<()> {
-        self.request(Action::CatchUp(current, previous)).await
+        self.request(Action::CatchUp {
+            current,
+            previous,
+            new_role: None,
+        })
+        .await
+    }
+    /// Issue the catch-up UpdateConfiguration for one side of a primary
+    /// swap. The caller supplies both memberships and sends Current separately.
+    pub async fn swap_primary(
+        &self,
+        new_role: ReplicaRole,
+        current: NativeReplicaSetConfiguration,
+        previous: NativeReplicaSetConfiguration,
+    ) -> Result<()> {
+        if !matches!(
+            new_role,
+            ReplicaRole::Primary | ReplicaRole::ActiveSecondary
+        ) || !current.local_member
+            || !previous.local_member
+            || current.epoch.primary() <= previous.epoch.primary()
+        {
+            return Err(Error::InvalidInput("invalid model primary swap"));
+        }
+        self.request(Action::CatchUp {
+            current,
+            previous,
+            new_role: Some(new_role),
+        })
+        .await
     }
     pub async fn change_role(&self, role: ReplicaRole) -> Result<()> {
         self.request(Action::Role(role)).await
@@ -764,13 +797,19 @@ async fn serve(
                         request.unit.target = request.remote.0.len() as i32;
                         "UpdateConfiguration"
                     },
-                    Action::CatchUp(current, previous) => {
+                    Action::CatchUp { current, previous, new_role } => {
                         request.flags = NativeProxyFlags::CATCH_UP;
                         request.unit.current = Epoch { data_loss: current.epoch.data_loss_number, configuration: current.epoch.configuration_number };
                         request.unit.previous = if previous.epoch == fube_runtime::Epoch::INVALID { Epoch { data_loss: 0, configuration: 0 } } else { Epoch { data_loss: previous.epoch.data_loss_number, configuration: previous.epoch.configuration_number } };
+                        if let Some(role) = new_role {
+                            request.local.previous_role = request.local.current_role;
+                            request.local.current_role = native_role(role);
+                        }
                         let mut me = request.local.clone();
                         me.state = NativeReplicaState::Ready;
-                        me.previous_role = if previous.local_member { NativeReplicaRole::Primary } else { NativeReplicaRole::Unknown };
+                        if new_role.is_none() {
+                            me.previous_role = if previous.local_member { NativeReplicaRole::Primary } else { NativeReplicaRole::Unknown };
+                        }
                         if current.local_member || previous.local_member {
                             if !current.local_member { me.current_role = NativeReplicaRole::None; }
                             request.remote.0.push(me);

@@ -163,6 +163,20 @@ removal, bounded and unbounded scans, duplicate snapshots and deleted keys
 across checkpoints, nonempty provider copy, secondary replication, callback
 ordering, masks and failure propagation.
 
+The three-replica pressure test commits two batches of 42 writes of 200 KiB
+across six keys. Each batch exceeds the default 8 MiB log. All three stores'
+ordered snapshot reads and completed checkpoint rows are checked against
+caller commit LSNs and payloads. Between batches, the RAP model sends
+full-membership demotion and promotion requests, then Current. The new
+primary must establish stable progress without an application write, and
+the demoted replica must reject writes. After the second batch, the model
+removes one secondary from membership, builds a fresh one and verifies
+copied state and a further replicated update. Run just this check with:
+
+```sh
+cargo test --locked -j1 -p fube-store --test public_store three_replicas_reclaim
+```
+
 This is not evidence of native binary interoperability. `NoLock` and
 `ReadPast` hints, false-progress undo, durable storage, restart, backup and
 restore are not implemented. No onebox workload is added by this crate.

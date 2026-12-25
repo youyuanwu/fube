@@ -1,5 +1,5 @@
 use fube_data::{extensions::ReplicationEndpointOptions, Settings};
-use fube_rap_test_support::Host;
+use fube_rap_test_support::{Host, ReplicaSource};
 use fube_runtime::{
     extensions::{
         NativeIntegrationProvider, NativeReplicaDescriptor, NativeReplicaSetConfiguration,
@@ -9,10 +9,12 @@ use fube_runtime::{
 };
 use fube_store::{
     BufferSerializer, DictionaryChangeEventMask as Mask, IDictionaryChangeHandler, Int32Serializer,
-    LockingHints, ReadIsolationLevel, RebuiltState, Store, StoreFactory, StoreTransaction,
+    LockingHints, ReadIsolationLevel, RebuiltState, StateSerializer, Store, StoreFactory,
+    StoreTransaction,
 };
 use fube_txn::*;
 use std::{
+    collections::BTreeMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -21,6 +23,14 @@ use uuid::Uuid;
 
 const NAME: &str = "fabric:/store";
 const TYPE: &str = "IntBufferStore";
+const INITIAL: Epoch = Epoch {
+    data_loss_number: 1,
+    configuration_number: 1 << 32,
+};
+const SWAP: Epoch = Epoch {
+    data_loss_number: 1,
+    configuration_number: 2 << 32,
+};
 type Map = Store<i32, Vec<u8>>;
 type Created =
     Mutex<Option<oneshot::Sender<(VolatileTransactionalReplicator, NativeRuntimeIntegration)>>>;
@@ -124,16 +134,23 @@ struct Fixture {
 
 impl Fixture {
     async fn start(partition: Uuid, id: i64, role: ReplicaRole) -> Self {
-        Self::start_with_handler(partition, id, role, None).await
+        Self::start_at_epoch(partition, id, role, INITIAL, None).await
     }
-    async fn start_with_handler(
+    async fn start_at_epoch(
         partition: Uuid,
         id: i64,
         role: ReplicaRole,
+        epoch: Epoch,
         handler: Option<Handler>,
     ) -> Self {
         let (send, recv) = oneshot::channel();
-        let host = Host::start(partition, id, role, move |native| {
+        let source = ReplicaSource {
+            replica_id: id,
+            native_incarnation: id + 10,
+            node_id: [id as u8; 16],
+            node_instance: 1,
+        };
+        let host = Host::start_source_at_epoch(partition, source, role, epoch, move |native| {
             Box::new(Factory(native, Arc::new(Mutex::new(Some(send))), handler))
         })
         .await;
@@ -147,23 +164,63 @@ impl Fixture {
     fn root(&self) -> Arc<dyn ITransactionalReplicator> {
         self.owner.transactional_replicator()
     }
-    async fn configure(&self, replicas: Vec<NativeReplicaDescriptor>) {
+    fn descriptor(&self, role: ReplicaRole) -> NativeReplicaDescriptor {
+        let identity = self.native.identity();
+        let progress = if role == ReplicaRole::IdleSecondary {
+            ReplicationProgress::EMPTY
+        } else {
+            let control = self.owner.replicator();
+            ReplicationProgress {
+                first: control.get_catch_up_capability().unwrap(),
+                last: control.get_current_progress().unwrap(),
+            }
+        };
+        NativeReplicaDescriptor {
+            node_id: identity.node_id,
+            node_instance: identity.node_instance,
+            replica_id: identity.replica_id,
+            incarnation: identity.incarnation,
+            role,
+            previous_role: ReplicaRole::None,
+            up: true,
+            ready: true,
+            must_catch_up: role == ReplicaRole::Primary,
+            address: self.host.replication_address().unwrap(),
+            progress,
+        }
+    }
+    async fn build(&self, peer: &Self) {
         self.host
-            .configure(NativeReplicaSetConfiguration {
-                epoch: Epoch {
-                    data_loss_number: 1,
-                    configuration_number: 1 << 32,
-                },
-                write_quorum: 1 + replicas.len().div_ceil(2),
-                replicas,
-                local_member: true,
-            })
+            .build(
+                peer.descriptor(ReplicaRole::IdleSecondary),
+                Cancellation::default(),
+            )
+            .await
+            .unwrap();
+        peer.host
+            .change_role(ReplicaRole::ActiveSecondary)
             .await
             .unwrap();
     }
+    async fn configure(&self, epoch: Epoch, peers: &[&Self]) {
+        self.host.configure(membership(epoch, peers)).await.unwrap();
+    }
+    async fn change_membership(&self, epoch: Epoch, before: &[&Self], after: &[&Self]) -> Epoch {
+        let next = Epoch {
+            configuration_number: epoch.configuration_number + 1,
+            ..epoch
+        };
+        let current = membership(next, after);
+        self.host
+            .catch_up(current.clone(), membership(epoch, before))
+            .await
+            .unwrap();
+        self.host.configure(current).await.unwrap();
+        next
+    }
     async fn primary(partition: Uuid) -> Self {
         let fixture = Self::start(partition, 1, ReplicaRole::Primary).await;
-        fixture.configure(vec![]).await;
+        fixture.configure(INITIAL, &[]).await;
         let root = fixture.root();
         let tx = root.create_transaction().unwrap();
         root.add(
@@ -190,10 +247,257 @@ impl Fixture {
     }
 }
 
+fn membership(epoch: Epoch, peers: &[&Fixture]) -> NativeReplicaSetConfiguration {
+    configuration(
+        epoch,
+        peers
+            .iter()
+            .map(|p| p.descriptor(ReplicaRole::ActiveSecondary))
+            .collect(),
+    )
+}
+
+fn configuration(
+    epoch: Epoch,
+    replicas: Vec<NativeReplicaDescriptor>,
+) -> NativeReplicaSetConfiguration {
+    NativeReplicaSetConfiguration {
+        epoch,
+        write_quorum: 1 + replicas.len().div_ceil(2),
+        replicas,
+        local_member: true,
+    }
+}
+
 async fn commit(tx: &Arc<dyn Transaction>) -> i64 {
     tx.commit().await.unwrap();
     tx.dispose().unwrap();
     tx.get_commit_sequence_number()
+}
+
+#[derive(Default)]
+struct Receipts {
+    current: BTreeMap<i32, u8>,
+    commits: BTreeMap<u8, i64>,
+}
+const PAYLOAD: usize = 200 * 1024;
+const KEYS: u8 = 6;
+
+async fn write_batch(
+    primary: &Fixture,
+    receipts: &mut Receipts,
+    markers: std::ops::RangeInclusive<u8>,
+) {
+    for marker in markers {
+        let key = i32::from(marker % KEYS);
+        let (tx, view) = primary.begin();
+        let value = vec![marker; PAYLOAD];
+        if let Some(previous) = receipts.current.get(&key) {
+            let version = receipts.commits[previous];
+            assert!(view
+                .conditional_update(key, value, Some(version), None, Cancellation::default())
+                .await
+                .unwrap());
+        } else {
+            view.add(key, value, None, Cancellation::default())
+                .await
+                .unwrap();
+        }
+        let end = tokio::time::timeout(Duration::from_secs(10), commit(&tx))
+            .await
+            .expect("TStore pressure commit stalled");
+        assert!(receipts
+            .commits
+            .last_key_value()
+            .is_none_or(|(&m, &lsn)| marker > m && end > lsn));
+        receipts.commits.insert(marker, end);
+        receipts.current.insert(key, marker);
+    }
+}
+
+async fn verify_checkpoint(replica: &Fixture, receipts: &Receipts, after: u8) {
+    let stream = replica.store().get_current_state().unwrap().unwrap();
+    let mut expected = receipts.current.keys();
+    while let Some(data) = stream.get_next(Cancellation::default()).await.unwrap() {
+        let [keys, values] = data.segments() else {
+            continue;
+        };
+        // Protocol 2: 18 bytes of metadata per Int32 key, plus one
+        // trailing Data tag. BufferSerializer includes a four-byte length.
+        let keys = keys.strip_suffix(&[2]).expect("checkpoint data tag");
+        let (values, extra_values) = values.as_chunks::<{ PAYLOAD + 4 }>();
+        let (keys, extra_keys) = keys.as_chunks::<{ 18 + 4 }>();
+        assert!(extra_keys.is_empty() && extra_values.is_empty());
+        assert_eq!(keys.len(), values.len());
+        for (record, bytes) in keys.iter().zip(values) {
+            let &key = expected.next().expect("extra checkpoint key");
+            assert_eq!(Int32Serializer.read(&record[18..]).unwrap(), key);
+            let version = i64::from_le_bytes(record[5..13].try_into().unwrap());
+            let value = BufferSerializer.read(bytes).unwrap();
+            assert!(value[0] > after);
+            assert_eq!(version, receipts.commits[&value[0]]);
+            assert_eq!(i32::from(value[0] % KEYS), key);
+            assert!(value.iter().all(|&b| b == value[0]));
+        }
+    }
+    stream.dispose().unwrap();
+    assert!(expected.next().is_none(), "checkpoint missing live keys");
+}
+
+async fn verify_replicas(replicas: [&Fixture; 3], epoch: Epoch, receipts: &Receipts) -> i64 {
+    let last = *receipts.commits.values().next_back().unwrap();
+    let primary = replicas[0].root();
+    let tail = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let tail = primary.get_last_committed_sequence_number().unwrap();
+            let mut visible = primary.get_last_stable_sequence_number().unwrap() >= last;
+            for replica in replicas {
+                let root = replica.root();
+                if !visible
+                    || !root.get_is_readable()
+                    || root.get_last_committed_sequence_number().unwrap() != tail
+                {
+                    visible = false;
+                    break;
+                }
+                // A replicated tail alone does not establish provider visibility.
+                let version = root.register().await.unwrap();
+                root.unregister(version).unwrap();
+                visible = version >= last;
+            }
+            if visible {
+                break tail;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("three replicas did not converge");
+    for (index, replica) in replicas.iter().enumerate() {
+        let root = replica.root();
+        assert_eq!(
+            root.get_role(),
+            if index == 0 {
+                ReplicaRole::Primary
+            } else {
+                ReplicaRole::ActiveSecondary
+            }
+        );
+        assert_eq!(root.get_current_epoch().unwrap(), epoch);
+        assert_eq!(replica.store().count(), receipts.current.len());
+        let (tx, mut view) = replica.begin();
+        view.read_isolation_level = ReadIsolationLevel::Snapshot;
+        let mut cursor = view.create_enumerator(None, None).await.unwrap();
+        for (key, &marker) in &receipts.current {
+            assert!(cursor.move_next(Cancellation::default()).await.unwrap());
+            let (observed_key, (lsn, bytes)) = cursor.current().unwrap();
+            assert_eq!((observed_key, lsn), (key, receipts.commits[&marker]));
+            assert_eq!(bytes.len(), PAYLOAD);
+            assert!(bytes.iter().all(|&b| b == marker));
+        }
+        assert!(!cursor.move_next(Cancellation::default()).await.unwrap());
+        tx.dispose().unwrap();
+    }
+    tail
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn three_replicas_reclaim_across_primary_swap_and_replacement_copy() {
+    use ReplicaRole::{ActiveSecondary, IdleSecondary, Primary};
+    let partition = Uuid::new_v4();
+    let original = Fixture::primary(partition).await;
+    let target = Fixture::start(partition, 2, IdleSecondary).await;
+    let third = Fixture::start(partition, 3, IdleSecondary).await;
+    original.build(&target).await;
+    original.build(&third).await;
+    let initial = original
+        .change_membership(INITIAL, &[], &[&target, &third])
+        .await;
+
+    // Each batch alone exceeds the default 8 MiB log on all three replicas.
+    let mut receipts = Receipts::default();
+    write_batch(&original, &mut receipts, 1..=42).await;
+    let before = verify_replicas([&original, &target, &third], INITIAL, &receipts).await;
+    for replica in [&original, &target, &third] {
+        verify_checkpoint(replica, &receipts, 0).await;
+    }
+    let peer = third.descriptor(ActiveSecondary);
+    let old = original.descriptor(Primary);
+    original
+        .host
+        .swap_primary(
+            ActiveSecondary,
+            configuration(SWAP, vec![target.descriptor(Primary), peer.clone()]),
+            membership(initial, &[&target, &third]),
+        )
+        .await
+        .expect("demote original primary");
+    third
+        .host
+        .change_epoch(SWAP)
+        .await
+        .expect("advance remaining secondary");
+    target
+        .host
+        .swap_primary(
+            Primary,
+            membership(SWAP, &[&original, &third]),
+            configuration(initial, vec![old, peer]),
+        )
+        .await
+        .expect("promote caught-up secondary");
+    target.configure(SWAP, &[&original, &third]).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while target.root().get_last_stable_sequence_number().unwrap() <= before {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("promotion did not establish without application writes");
+    verify_replicas([&target, &original, &third], SWAP, &receipts).await;
+    let (tx, view) = original.begin();
+    assert_eq!(
+        view.add(99, vec![99], None, Cancellation::default())
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotPrimary
+    );
+    tx.dispose().unwrap();
+
+    write_batch(&target, &mut receipts, 43..=84).await;
+    verify_replicas([&target, &original, &third], SWAP, &receipts).await;
+    for replica in [&target, &original, &third] {
+        verify_checkpoint(replica, &receipts, 42).await;
+    }
+    let reduced = target
+        .change_membership(SWAP, &[&original, &third], &[&original])
+        .await;
+    drop(third);
+    let changes = Arc::new(Recorder::default());
+    let replacement =
+        Fixture::start_at_epoch(partition, 4, IdleSecondary, reduced, Some(changes.clone())).await;
+    target.build(&replacement).await;
+    target
+        .change_membership(reduced, &[&original], &[&original, &replacement])
+        .await;
+    verify_replicas([&target, &original, &replacement], SWAP, &receipts).await;
+    assert_eq!(*changes.rebuilds.lock().unwrap(), [Vec::new()]);
+    assert!(changes
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|(_, _, primary, change)| !primary && matches!(change, Change::Update(..))));
+    write_batch(&target, &mut receipts, 85..=85).await;
+    verify_replicas([&target, &original, &replacement], SWAP, &receipts).await;
+    let events = changes.events.lock().unwrap();
+    let (_, lsn, primary, change) = events.last().expect("replacement missed live replication");
+    assert!(!primary);
+    assert_eq!(*lsn, receipts.commits[&85]);
+    assert!(
+        matches!(change, Change::Update(1, value) if value.len() == PAYLOAD && value.iter().all(|&b| b == 85))
+    );
 }
 
 #[derive(Debug, PartialEq)]
@@ -915,38 +1219,16 @@ async fn snapshot_survives_checkpoint_and_secondary_receives_copy_and_redo() {
     assert!(checkpoint.is_some_and(|lsn| first < lsn && lsn < last));
 
     let changes = Arc::new(Recorder::default());
-    let peer = Fixture::start_with_handler(
+    let peer = Fixture::start_at_epoch(
         partition,
         2,
         ReplicaRole::IdleSecondary,
+        INITIAL,
         Some(changes.clone()),
     )
     .await;
-    let identity = peer.native.identity();
-    let mut member = NativeReplicaDescriptor {
-        node_id: identity.node_id,
-        node_instance: identity.node_instance,
-        replica_id: identity.replica_id,
-        incarnation: identity.incarnation,
-        role: ReplicaRole::IdleSecondary,
-        previous_role: ReplicaRole::None,
-        up: true,
-        ready: true,
-        must_catch_up: false,
-        address: peer.host.replication_address().unwrap(),
-        progress: ReplicationProgress { first: 1, last: 1 },
-    };
-    source
-        .host
-        .build(member.clone(), Cancellation::default())
-        .await
-        .unwrap();
-    peer.host
-        .change_role(ReplicaRole::ActiveSecondary)
-        .await
-        .unwrap();
-    member.role = ReplicaRole::ActiveSecondary;
-    source.configure(vec![member]).await;
+    source.build(&peer).await;
+    source.configure(INITIAL, &[&peer]).await;
     // Volatile recovery reports empty state. Copy itself is not a second
     // rebuild, and only log records after the copied checkpoint notify.
     assert_eq!(*changes.rebuilds.lock().unwrap(), [Vec::new()]);
