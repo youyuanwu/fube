@@ -78,6 +78,16 @@ impl ReplicatedLogManager {
         self.state.lock().unwrap().epoch
     }
 
+    pub(super) fn validate_recovered_primary(&self) -> Result<()> {
+        // BecomePrimaryAsync does not support retaining Primary across a restart
+        // when progress after the last epoch still needs an UpdateEpoch barrier.
+        let log = self.state.lock().unwrap();
+        if log.tail > log.epoch_lsn {
+            return Err(Status::InvalidOperation.error());
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(super) fn queued_lsns(&self) -> Vec<SequenceNumber> {
         self.state.lock().unwrap().queue.keys().copied().collect()

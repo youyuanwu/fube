@@ -8,7 +8,6 @@ use super::{
     checkpoint_manager::CheckpointManager,
     copy_codec::CopyContext,
     copy_sender::LazyCopy,
-    identity,
     log_truncation_manager::LogTruncationManager,
     logging_replicator::LoggingReplicator,
     provider::ProviderDirectory,
@@ -415,6 +414,12 @@ impl TransactionalReplicator {
         if (resume_removal || previous == ReplicaRole::None) && role != ReplicaRole::None {
             return Err(Status::ObjectClosed.error());
         }
+        if previous == ReplicaRole::Unknown
+            && role == ReplicaRole::Primary
+            && matches!(self.storage, RuntimeStorage::Ktl { .. })
+        {
+            self.logging.log.validate_recovered_primary()?;
+        }
         #[cfg(test)]
         self.role_events
             .lock()
@@ -631,20 +636,10 @@ impl IStateProvider for Adapter {
             if runtime.removing_state() {
                 return Err(Status::ObjectClosed.error());
             }
-            if runtime.logging.role() == super::logging_replicator::ProcessingRole::Primary {
-                runtime.logging.wait_lsn_ordering().await;
-            }
-            if let Some(activity) = runtime.logging.update_epoch_provider(
-                epoch,
-                previous,
-                runtime.native.identity().replica_id,
-                identity::native_system_time()?,
-            )? {
-                runtime.logging.flush(Ok(()));
-                activity.processing.wait().await.as_ref().clone()?;
-                activity.flush.wait().await.as_ref().clone()?;
-            }
-            Ok(())
+            runtime
+                .logging
+                .update_epoch_async(epoch, previous, runtime.native.identity().replica_id)
+                .await
         })
     }
     fn on_data_loss(&self, cancellation: Cancellation) -> ApiFuture<'_, bool> {

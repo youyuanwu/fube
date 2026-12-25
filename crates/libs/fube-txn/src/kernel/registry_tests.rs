@@ -387,6 +387,20 @@ struct Fixture {
     runtime: Arc<TransactionalReplicator>,
     providers: Arc<Factory>,
 }
+const fn epoch(generation: i64) -> Epoch {
+    Epoch {
+        data_loss_number: 1,
+        configuration_number: generation << 32,
+    }
+}
+fn source(id: i64) -> rap::ReplicaSource {
+    rap::ReplicaSource {
+        replica_id: id,
+        native_incarnation: id + 10,
+        node_id: [id as u8; 16],
+        node_instance: 1,
+    }
+}
 impl Fixture {
     async fn start() -> Self {
         Self::replica(uuid::Uuid::new_v4(), 1, ReplicaRole::Primary).await
@@ -396,6 +410,7 @@ impl Fixture {
             partition,
             id,
             role,
+            epoch(1),
             RuntimeStorage::Memory(8 * 1024 * 1024),
             PathBuf::from("target/txn-registry"),
         )
@@ -405,29 +420,28 @@ impl Fixture {
         partition: uuid::Uuid,
         id: i64,
         role: ReplicaRole,
+        epoch: Epoch,
         storage: RuntimeStorage,
         work_folder: PathBuf,
     ) -> Self {
         let providers = Factory::new();
         let input = providers.clone();
         let (send, receive) = oneshot::channel();
-        let host = rap::Host::start(partition, id, role, move |native| {
-            Box::new(ServiceFactory {
-                native,
-                providers: input,
-                created: Arc::new(Mutex::new(Some(send))),
-                storage,
-                work_folder,
+        let host =
+            rap::Host::start_source_at_epoch(partition, source(id), role, epoch, move |native| {
+                Box::new(ServiceFactory {
+                    native,
+                    providers: input,
+                    created: Arc::new(Mutex::new(Some(send))),
+                    storage,
+                    work_folder,
+                })
             })
-        })
-        .await;
+            .await;
         let runtime = receive.await.unwrap();
         if role == ReplicaRole::Primary {
             host.configure(NativeReplicaSetConfiguration {
-                epoch: Epoch {
-                    data_loss_number: 1,
-                    configuration_number: 1 << 32,
-                },
+                epoch,
                 write_quorum: 1,
                 replicas: vec![],
                 local_member: true,

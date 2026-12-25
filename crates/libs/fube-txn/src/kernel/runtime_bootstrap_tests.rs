@@ -171,17 +171,10 @@ impl IStateProvider for Bridge {
     }
     fn update_epoch(&self, epoch: Epoch, previous: i64, _: Cancellation) -> ApiFuture<'_, ()> {
         Box::pin(async move {
-            let core = self.core()?;
-            if let Some(marker) = core.manager.update_epoch(
-                epoch,
-                previous,
-                1,
-                super::identity::native_system_time()?,
-            )? {
-                core.manager.flush(Ok(()));
-                marker.processing.wait().await.as_ref().clone()?;
-            }
-            Ok(())
+            self.core()?
+                .manager
+                .update_epoch_async(epoch, previous, 1)
+                .await
         })
     }
     fn on_data_loss(&self, _: Cancellation) -> ApiFuture<'_, bool> {

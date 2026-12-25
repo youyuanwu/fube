@@ -86,7 +86,18 @@ impl ITransactionManager for TransactionalReplicator {
             context: &dyn OperationContext,
         ) -> Result<()>
     );
-    forward!(error_if_state_provider_is_not_registered(id: i64, transaction: i64) -> Result<()>);
+    fn error_if_state_provider_is_not_registered(&self, id: i64, transaction: i64) -> Result<()> {
+        self.api()?;
+        // A suspended PrepareForRemove may resume after lower Close has started.
+        if self.is_closing()
+            || self.logging.faults.is_closing()
+            || self.get_role() == ReplicaRole::None
+        {
+            return Err(Status::ObjectClosed.error());
+        }
+        self.logging
+            .error_if_state_provider_is_not_registered(id, transaction)
+    }
     forward!(
         begin_transaction(
             transaction: &dyn Transaction,

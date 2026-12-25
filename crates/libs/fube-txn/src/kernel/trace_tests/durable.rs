@@ -674,7 +674,22 @@ async fn disk_failure_after_admission_skips_apply_and_waits_for_quorum_before_un
     let commit = tx.commit();
     manager.flush(Ok(()));
     let barrier = manager.barrier(0).unwrap();
-    manager.flush(Ok(()));
+    // The epoch joins the failing drain. Its callback waits for processing
+    // but the failed receipt goes to the fault path, not back to V1.
+    let epoch = crate::Epoch {
+        data_loss_number: 1,
+        configuration_number: 1,
+    };
+    manager.update_epoch_async(epoch, 3, 9).await.unwrap();
+    let marker = manager.records().pop().unwrap();
+    assert!(matches!(
+        marker.node.record().kind,
+        RecordKind::UpdateEpoch { .. }
+    ));
+    assert!(marker.processing.is_completed());
+    assert!(marker.flush.wait().await.is_err());
+    assert!(manager.faults.log_error().unwrap().is_uncertain());
+    assert!(manager.faults.is_closing());
     let activity = manager.activity(2);
     assert!(activity
         .flush

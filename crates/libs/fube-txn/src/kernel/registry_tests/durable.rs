@@ -16,10 +16,7 @@ use std::{fs, sync::atomic::Ordering};
 use uuid::Uuid;
 
 const NAME: &str = "fabric:/recovered";
-const EPOCH: Epoch = Epoch {
-    data_loss_number: 1,
-    configuration_number: 2,
-};
+const EPOCH: Epoch = epoch(1);
 
 struct Disk {
     folder: PathBuf,
@@ -197,11 +194,12 @@ impl Disk {
         Ok((replicator, providers))
     }
 
-    async fn primary(&self, mode: OpenMode) -> Fixture {
+    async fn primary(&self, mode: OpenMode, generation: i64) -> Fixture {
         Fixture::with_storage(
             self.partition,
             1,
             ReplicaRole::Primary,
+            epoch(generation),
             RuntimeStorage::Ktl {
                 mode,
                 container: self.partition,
@@ -231,7 +229,7 @@ async fn role_none_removes_only_this_replica_and_allows_fresh_creation() {
     fs::create_dir(&sibling).unwrap();
     fs::write(sibling.join("StateManager.cpt"), b"other replica").unwrap();
     fs::write(disk.folder.join("app"), b"untouched").unwrap();
-    let f = disk.primary(OpenMode::Existing).await;
+    let f = disk.primary(OpenMode::Existing, 2).await;
     until(|| f.runtime.logging.stable() >= 7).await;
     f.providers.state.lock().unwrap().events.clear();
     remove(&f).await.unwrap();
@@ -251,7 +249,7 @@ async fn role_none_removes_only_this_replica_and_allows_fresh_creation() {
         b"other replica"
     );
     assert_eq!(fs::read(disk.folder.join("app")).unwrap(), b"untouched");
-    let fresh = disk.primary(OpenMode::New).await;
+    let fresh = disk.primary(OpenMode::New, 3).await;
     assert!(fresh.runtime.state_manager.registry.rows().is_empty());
     fresh.close().await;
 }
@@ -259,7 +257,7 @@ async fn role_none_removes_only_this_replica_and_allows_fresh_creation() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_remove_keeps_the_marker_until_an_explicit_none_retry() {
     let disk = Disk::interrupted(Uuid::new_v4());
-    let f = disk.primary(OpenMode::Existing).await;
+    let f = disk.primary(OpenMode::Existing, 2).await;
     until(|| f.runtime.logging.stable() >= 7).await;
     f.providers.state.lock().unwrap().fail_remove_state = true;
     assert!(matches!(
@@ -277,7 +275,7 @@ async fn failed_remove_keeps_the_marker_until_an_explicit_none_retry() {
     };
     // The volatile host requests Primary after Open. Refuse it before V1 can
     // query progress and issue an epoch callback against the removal-only log.
-    let rejected = rejected_primary(&disk, Factory::new()).await;
+    let rejected = rejected_primary(&disk, Factory::new(), 3).await;
     assert!(rejected.get_last_committed_sequence_number().is_err());
     let host = Fixture::replica(disk.partition, 1, ReplicaRole::Primary).await;
     let (replica, providers) = disk.recover(&host).await.unwrap();
@@ -311,7 +309,7 @@ async fn failed_remove_keeps_the_marker_until_an_explicit_none_retry() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn removal_restart_does_not_follow_a_replaced_replica_directory() {
     let disk = Disk::empty(Uuid::new_v4());
-    let f = disk.primary(OpenMode::New).await;
+    let f = disk.primary(OpenMode::New, 1).await;
     let saved = disk.folder.join("saved");
     fs::rename(disk.state(), &saved).unwrap();
     std::os::unix::fs::symlink(&saved, disk.state()).unwrap();
@@ -361,7 +359,7 @@ async fn process_exit_during_replica_removal() {
     }
     for window in ["marker", "provider", "registry", "folder"] {
         let disk = Disk::interrupted(Uuid::new_v4());
-        let f = disk.primary(OpenMode::Existing).await;
+        let f = disk.primary(OpenMode::Existing, 2).await;
         until(|| f.runtime.logging.stable() >= 7).await;
         f.close().await;
         let status = std::process::Command::new(std::env::current_exe().unwrap())
@@ -414,7 +412,7 @@ async fn process_exit_during_replica_removal() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn runtime_opens_new_log_and_restarts_with_retained_closed_handles() {
     let disk = Disk::empty(Uuid::new_v4());
-    let f = disk.primary(OpenMode::New).await;
+    let f = disk.primary(OpenMode::New, 1).await;
     let owner = f.runtime.clone();
     assert!(owner.get_has_persisted_state());
     assert!(owner.logging.memory().is_none());
@@ -460,8 +458,9 @@ async fn runtime_opens_new_log_and_restarts_with_retained_closed_handles() {
         );
         last.lsn
     };
-    let f = disk.primary(OpenMode::Existing).await;
+    let f = disk.primary(OpenMode::Existing, 2).await;
     let owner = &f.runtime;
+    assert_eq!(owner.get_current_epoch().unwrap(), epoch(2));
     assert_eq!(owner.get(NAME).unwrap().get_name(), NAME);
     assert_eq!(f.providers.state.lock().unwrap().arguments.len(), 1);
     let tx = owner.create_transaction().unwrap();
@@ -473,15 +472,36 @@ async fn runtime_opens_new_log_and_restarts_with_retained_closed_handles() {
     assert!(tx.get_commit_sequence_number() > tail);
     tx.dispose().unwrap();
     f.close().await;
-    let f = disk.primary(OpenMode::Existing).await;
+    let f = disk.primary(OpenMode::Existing, 3).await;
+    assert_eq!(f.runtime.get_current_epoch().unwrap(), epoch(3));
     assert!(Status::NameDoesNotExist.matches(&f.runtime.get(NAME).err().unwrap()));
+    f.close().await;
+    let log = disk.log();
+    let reader = PhysicalLogReader::new(log.recovered_logical_stream(disk.stream).unwrap());
+    let Recovery::Replay(plan) = reader.recover().unwrap() else {
+        panic!()
+    };
+    let vector = &plan.info().vector;
+    assert_eq!(vector.len(), 4);
+    assert_eq!((vector[2].epoch, vector[2].lsn), (epoch(2), tail));
+    assert_eq!(vector[3].epoch, epoch(3));
+    assert!(vector[3].lsn > tail);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_rejects_retained_primary_with_progress_after_the_last_epoch() {
+    let disk = Disk::interrupted(Uuid::new_v4());
+    let rejected = rejected_primary(&disk, Factory::new(), 1).await;
+    assert_ne!(rejected.get_role(), ReplicaRole::Primary);
+    let f = disk.primary(OpenMode::Existing, 2).await;
+    assert_eq!(f.runtime.get_current_epoch().unwrap(), epoch(2));
     f.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn runtime_recovers_interrupted_checkpoint_and_reconciles_at_v1_tail() {
     let disk = Disk::interrupted(Uuid::new_v4());
-    let f = disk.primary(OpenMode::Existing).await;
+    let f = disk.primary(OpenMode::Existing, 2).await;
     let owner = &f.runtime;
     let point = f.providers.state.lock().unwrap().objects[NAME]
         .point
@@ -503,6 +523,11 @@ async fn runtime_recovers_interrupted_checkpoint_and_reconciles_at_v1_tail() {
     {
         let log = disk.log();
         let reader = PhysicalLogReader::new(log.recovered_logical_stream(disk.stream).unwrap());
+        let Recovery::Replay(plan) = reader.recover().unwrap() else {
+            panic!()
+        };
+        let last = plan.info().vector.last().unwrap();
+        assert_eq!((last.epoch, last.lsn), (epoch(2), 6));
         let first = reader
             .records()
             .map(Result::unwrap)
@@ -517,7 +542,7 @@ async fn runtime_recovers_interrupted_checkpoint_and_reconciles_at_v1_tail() {
             }
         ));
     }
-    let f = disk.primary(OpenMode::Existing).await;
+    let f = disk.primary(OpenMode::Existing, 3).await;
     let point = f.providers.state.lock().unwrap().objects[NAME]
         .point
         .clone();
@@ -826,7 +851,11 @@ async fn recovered_registry_mutations_survive_reopen() {
     f.close().await;
 }
 
-async fn rejected_primary(disk: &Disk, providers: Arc<Factory>) -> Arc<TransactionalReplicator> {
+async fn rejected_primary(
+    disk: &Disk,
+    providers: Arc<Factory>,
+    generation: i64,
+) -> Arc<TransactionalReplicator> {
     let work_folder = disk.folder.clone();
     let storage = RuntimeStorage::Ktl {
         mode: OpenMode::Existing,
@@ -834,15 +863,11 @@ async fn rejected_primary(disk: &Disk, providers: Arc<Factory>) -> Arc<Transacti
         stream: disk.stream,
     };
     let (send, receive) = oneshot::channel();
-    let (host, result) = rap::Host::start_source_outcome(
+    let (host, result) = rap::Host::start_source_outcome_at_epoch(
         disk.partition,
-        rap::ReplicaSource {
-            replica_id: 1,
-            native_incarnation: 11,
-            node_id: [1; 16],
-            node_instance: 1,
-        },
+        source(1),
         ReplicaRole::Primary,
+        epoch(generation),
         move |native| {
             Box::new(ServiceFactory {
                 native,
@@ -866,7 +891,7 @@ async fn provider_failure_aborts_opened_objects_without_marking_completion() {
     let disk = Disk::interrupted(Uuid::new_v4());
     let providers = Factory::new();
     providers.state.lock().unwrap().fail_recover = true;
-    let runtime = rejected_primary(&disk, providers.clone()).await;
+    let runtime = rejected_primary(&disk, providers.clone(), 2).await;
     assert!(runtime.get_last_committed_sequence_number().is_err());
     assert!(providers
         .state
@@ -888,7 +913,7 @@ async fn provider_failure_aborts_opened_objects_without_marking_completion() {
         }
     ));
     drop(log);
-    let retry = disk.primary(OpenMode::Existing).await;
+    let retry = disk.primary(OpenMode::Existing, 2).await;
     assert!(retry.runtime.get(NAME).is_ok());
     retry.close().await;
 }

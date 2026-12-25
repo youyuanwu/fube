@@ -139,7 +139,8 @@ pub trait ITransactionManager: ITransactionVersionManager {
     /// Validate registered ID before caching, including own transient-delete rejection.
     ///
     /// Reserved registry ID succeeds; missing ID is invalid-parameter and own
-    /// transient deletion is object-closed. Not name/visibility/read-access validation.
+    /// transient deletion is object-closed. This does not check name, visibility
+    /// or partition access. Caching is not write admission.
     /// [Check](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/statemanager/StateManager.cpp#L4566-L4620).
     fn error_if_state_provider_is_not_registered(
         &self,

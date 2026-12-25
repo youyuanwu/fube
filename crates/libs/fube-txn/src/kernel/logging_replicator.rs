@@ -40,6 +40,7 @@ pub(crate) enum ProcessingRole {
     Primary,
     Secondary,
     Recovery,
+    Inactive,
 }
 impl LoggingReplicator {
     pub(crate) async fn stable_permission(&self, lsn: i64) -> Result<()> {
@@ -246,10 +247,10 @@ impl LoggingReplicator {
             versions: operations.versions.clone(),
             faults,
             operations,
-            replica_role: Mutex::new(if role == ProcessingRole::Primary {
-                ReplicaRole::Primary
-            } else {
-                ReplicaRole::IdleSecondary
+            replica_role: Mutex::new(match role {
+                ProcessingRole::Primary => ReplicaRole::Primary,
+                ProcessingRole::Secondary => ReplicaRole::IdleSecondary,
+                ProcessingRole::Recovery | ProcessingRole::Inactive => ReplicaRole::Unknown,
             }),
             #[cfg(test)]
             physical_insertion_pause: Mutex::new(None),
@@ -297,7 +298,7 @@ impl LoggingReplicator {
         ) {
             ProcessingRole::Secondary
         } else {
-            ProcessingRole::Recovery
+            ProcessingRole::Inactive
         };
         self.operations.set_role(processing);
         *self.replica_role.lock().unwrap() = role;
@@ -333,7 +334,6 @@ impl LoggingReplicator {
             0,
             replicator,
         );
-        manager.set_role(ReplicaRole::Unknown);
         manager.transactions.enable_limits();
         manager.versions.set_limits(64, 512);
         manager
@@ -363,6 +363,7 @@ impl LoggingReplicator {
         }
         self.flush(Ok(()));
         self.log.inner.install_memory(memory);
+        self.set_role(ReplicaRole::Unknown);
         Ok(())
     }
     pub(crate) fn gate(&self) -> Result<()> {
@@ -634,9 +635,7 @@ impl LoggingReplicator {
         self.gate()?;
         self.update_epoch_provider(epoch, previous_lsn, replica_id, ticks)
     }
-    /// Internal lower callback/copy admission while application access is fenced.
-    /// This grants no control authority; only the bound runtime's provider uses it.
-    pub(crate) fn update_epoch_provider(
+    fn update_epoch_provider(
         &self,
         epoch: Epoch,
         previous_lsn: i64,
@@ -659,27 +658,27 @@ impl LoggingReplicator {
         Ok(Some(activity))
     }
 
-    /// Native control entry waits already-admitted primary ordering before its
-    /// no-suspension epoch prefix. Flush remains an independent lower completion
-    /// seam; AwaitProcessing does not invent a new returned flush-status branch.
-    #[cfg(test)]
-    pub(crate) fn update_epoch_async(
+    /// LoggingReplicatorImpl::PerformUpdateEpochAsync runs before role publication.
+    pub(super) async fn update_epoch_async(
         &self,
         epoch: Epoch,
         previous_lsn: SequenceNumber,
         replica_id: i64,
-        ticks: i64,
-    ) -> ApiFuture<'static, ()> {
-        let manager = self.shared();
-        own(Box::pin(async move {
-            if manager.role() == ProcessingRole::Primary {
-                manager.wait_lsn_ordering().await;
-            }
-            if let Some(activity) = manager.update_epoch(epoch, previous_lsn, replica_id, ticks)? {
-                let _ = activity.processing.wait().await;
-            }
-            Ok(())
-        }))
+    ) -> Result<()> {
+        if self.role() == ProcessingRole::Primary {
+            self.wait_lsn_ordering().await;
+        }
+        if let Some(activity) = self.update_epoch_provider(
+            epoch,
+            previous_lsn,
+            replica_id,
+            super::identity::native_system_time()?,
+        )? {
+            self.flush(Ok(()));
+            // Processing follows flush. The processor reports I/O faults separately to SF.
+            activity.processing.wait().await.as_ref().clone()?;
+        }
+        Ok(())
     }
 
     /// Secondary metadata overwrites embedded LSN; copy leaves embedded LSN.
@@ -953,7 +952,7 @@ impl ITransactionManager for LoggingReplicator {
         provider: StateProviderId,
         id: TransactionId,
     ) -> Result<()> {
-        self.writable()?;
+        let _activity = self.cleanup_entry()?;
         self.directory
             .error_if_state_provider_is_not_registered(provider, id)
     }

@@ -51,7 +51,7 @@ impl IStatefulServicePartition for AccessPartition {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn public_transaction_keeps_transient_first_cache_but_lower_denies_actual_admission() {
+async fn public_transaction_checks_write_access_at_submission_not_first_cache() {
     for delegating in [false, true] {
         let access = Arc::new(WriteAccess(Mutex::new(Access::Granted)));
         let fixture = Fixture::start_using_access(
@@ -68,6 +68,7 @@ async fn public_transaction_keeps_transient_first_cache_but_lower_denies_actual_
         let root = fixture.owner.clone();
         let provider = fixture.provider("fabric:/access");
         for (status, expected) in [
+            (Access::NotPrimary, fube_runtime::ErrorKind::NotPrimary),
             (
                 Access::ReconfigurationPending,
                 fube_runtime::ErrorKind::ReconfigurationPending,
@@ -82,7 +83,7 @@ async fn public_transaction_keeps_transient_first_cache_but_lower_denies_actual_
             let access = access.clone();
             let control = fixture.control.clone();
             let id = provider.id;
-            fixture
+            let error = fixture
                 .native
                 .execution()
                 .try_reserve()
@@ -90,8 +91,7 @@ async fn public_transaction_keeps_transient_first_cache_but_lower_denies_actual_
                 .run_owned(move || {
                     *access.0.lock().unwrap() = status;
                     let before = control.get_current_progress()?;
-                    // StateManager permits transient preflight for the cached first
-                    // operation; the ordinary lower denies the second's real write.
+                    // Registration does not grant permission to submit Begin.
                     input.add_operation(
                         None,
                         None,
@@ -109,13 +109,18 @@ async fn public_transaction_keeps_transient_first_cache_but_lower_denies_actual_
                             None,
                         )
                         .unwrap_err();
-                    assert_eq!(error.kind(), expected);
                     assert_eq!(control.get_current_progress()?, before);
                     *access.0.lock().unwrap() = Access::Granted;
-                    Ok(())
+                    Ok(error)
                 })
                 .await
                 .unwrap();
+            if status == Access::NotPrimary {
+                // State Manager rejects Begin with FABRIC_E_NOT_PRIMARY before V1.
+                assert_eq!(error.native_result_code() as u32, 0x80071bc6);
+            } else {
+                assert_eq!(error.kind(), expected);
+            }
             tx.commit().await.unwrap();
             tx.dispose().unwrap();
         }

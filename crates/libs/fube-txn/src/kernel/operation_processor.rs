@@ -278,13 +278,14 @@ impl OperationProcessor {
         if !node.record().is_commit() || node.lsn() <= self.map.covered_prefix() {
             return Ok(());
         }
-        let transaction = node.transaction().expect("operation has transaction");
-        transaction.set_commit_sequence_number(node.lsn())?;
         let context = match role {
             ProcessingRole::Primary => ApplyContext::PrimaryRedo,
             ProcessingRole::Secondary => ApplyContext::SecondaryRedo,
             ProcessingRole::Recovery => ApplyContext::RecoveryRedo,
+            ProcessingRole::Inactive => return Err(Status::InvalidOperation.error()),
         };
+        let transaction = node.transaction().expect("operation has transaction");
+        transaction.set_commit_sequence_number(node.lsn())?;
         let single = matches!(node.record().kind, RecordKind::Begin { single: true, .. });
         for constituent in node.constituents()? {
             let transaction = constituent

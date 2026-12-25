@@ -111,7 +111,11 @@ quorum, provider Apply, snapshot visibility and stable progress are distinct.
 | Further writes | Log individual Operations. Independent transactions may interleave. |
 | Commit or abort a logged chain | Log End with the decision. Only a committed chain reaches provider Apply. |
 
-Failure to admit Begin retains the cache. Once Begin succeeds, failure of
+The first write requires a primary transaction and checks the provider ID
+and the transaction's own pending deletion, not partition write status.
+Registration remains queryable during role changes while the service is
+open. Begin and later submissions still check write access, as do registry
+mutations. Failure to admit Begin retains the cache. Once Begin succeeds, failure of
 the next Operation does not undo it. A per-transaction guard rejects an
 overlap, duplicate pending Begin or orphan Operation/End before V1 assigns
 an LSN. It releases on rejection or publication, not quorum. Throttling
@@ -143,7 +147,11 @@ to 5 seconds while primary and not closing.
 Primary UpdateEpoch waits for actual publications and ordering gaps, not
 for an unassigned LSN named in a request. Check monotonicity, accept a
 duplicate epoch, then require tail equality for a new epoch. The local
-marker reuses the tail LSN.
+marker reuses the tail LSN. Like `PerformUpdateEpochAsync`, the callback
+requests a flush and waits for that record's processing. Validation errors
+go back to V1; a failed flush after admission is latched and reported by
+the processor, not returned as a second V1 callback error. Recovery ends
+before the initial epoch callback, even though the role is still Unknown.
 
 ### Record format
 
@@ -471,6 +479,10 @@ log available for retry. RemovingState is not reopened for writes.
 The replicator starts in Unknown with application access fenced. Provider callbacks
 can use version APIs during recovery. V1 reads the recovered tail through
 its normal state-provider callback and assigns the next LSN on promotion.
+If the recovered tail exceeds the last progress-vector entry's LSN, a new
+epoch must first record that tail. As in `BecomePrimaryAsync`, retaining
+Primary without this reconfiguration is unsupported; Fube rejects promotion
+rather than asserting.
 The runtime retains the recovery session through provider Close. Terminal
 cleanup releases the writer and registry directory lock even if a caller
 retains the closed replicator.

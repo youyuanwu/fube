@@ -76,6 +76,8 @@ impl LoggingReplicator {
         recovered.flush.wait().await.as_ref().clone()?;
         recovered.processing.wait().await.as_ref().clone()?;
         recovered.result.wait().await.as_ref().clone()?;
+        // Recovery has ended even though the initial UpdateEpoch precedes ChangeRole.
+        manager.set_role(ReplicaRole::Unknown);
         Ok(providers)
     }
 

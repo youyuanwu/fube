@@ -2145,6 +2145,30 @@ async fn supported_version_traits_retain_and_signal_real_reader_release() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn initial_epoch_flush_fault_is_reported_after_recovery_before_role_publication() {
+    let manager = LoggingReplicator::fresh(
+        ProviderDirectory::preinitialized([], None).unwrap(),
+        Arc::new(RetryRuntime::default()),
+        None,
+    );
+    manager.open_memory(512 * 1024).unwrap();
+    assert_eq!(manager.get_role(), crate::ReplicaRole::Unknown);
+    let epoch = crate::Epoch {
+        data_loss_number: 1,
+        configuration_number: 1,
+    };
+    let marker = manager.update_epoch(epoch, 1, 42, 123).unwrap().unwrap();
+    manager.flush(Err(Status::InvalidOperation.error()));
+    marker.processing.wait().await.as_ref().clone().unwrap();
+    code(
+        marker.flush.wait().await.as_ref().clone(),
+        Status::InvalidOperation,
+    );
+    assert!(manager.faults.is_closing());
+    assert_eq!(manager.faults.reported().len(), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn update_epoch_does_not_wait_for_an_unassigned_lsn() {
     let (manager, _) = fixture();
     let current = manager.epoch();
@@ -2155,7 +2179,7 @@ async fn update_epoch_does_not_wait_for_an_unassigned_lsn() {
     for epoch in [current, next] {
         let result = tokio::time::timeout(
             Duration::from_secs(1),
-            manager.update_epoch_async(epoch, 2, 42, 123),
+            manager.update_epoch_async(epoch, 2, 42),
         )
         .await
         .expect("no accepted publication or LSN gap to drain");
@@ -2195,7 +2219,13 @@ async fn update_epoch_owned_prefix_waits_primary_gap_then_appends_at_tail_withou
         data_loss_number: 0,
         configuration_number: 1,
     };
-    let observer = manager.update_epoch_async(epoch, 3, 42, 123);
+    let observer = manager.update_epoch_async(epoch, 3, 42);
+    tokio::pin!(observer);
+    tokio::select! {
+        biased;
+        result = &mut observer => panic!("epoch crossed an ordering gap: {result:?}"),
+        _ = tokio::task::yield_now() => {}
+    }
     assert_eq!(manager.tail(), 1);
     assert!(log(&manager).is_empty());
     let cb = point.stage(b.as_ref(), 20, 200).unwrap();
@@ -2209,7 +2239,7 @@ async fn update_epoch_owned_prefix_waits_primary_gap_then_appends_at_tail_withou
         Some(cb),
     )
     .unwrap();
-    settle().await;
+    observe(Box::pin(observer)).await.unwrap();
     assert_eq!(manager.tail(), 3);
     assert_eq!(
         log(&manager)
@@ -2219,8 +2249,7 @@ async fn update_epoch_owned_prefix_waits_primary_gap_then_appends_at_tail_withou
         vec!['B', 'B', 'E']
     );
     assert_eq!(manager.lower.attempts().len(), 2);
-    manager.flush(Ok(()));
-    observe(observer).await.unwrap();
+    assert!(manager.records().last().unwrap().processing.is_completed());
     let enda = manager.abort_transaction(a.clone());
     let endb = manager.abort_transaction(b.clone());
     group_tick(&manager);

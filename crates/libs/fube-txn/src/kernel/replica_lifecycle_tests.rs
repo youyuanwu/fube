@@ -321,6 +321,9 @@ async fn cached_abort_and_reader_disposal_use_service_cleanup_while_role_is_fenc
             tokio::spawn(async move { changing.change_role(ReplicaRole::ActiveSecondary).await });
         until(|| f.spy.has("role-start")).await;
         assert!(f.runtime.create_transaction().is_err());
+        f.runtime
+            .error_if_state_provider_is_not_registered(10, transaction.get_transaction_id())
+            .unwrap();
         let before = f.runtime.logging.tail();
         transaction.abort().unwrap();
         assert_eq!(transaction.get_state(), TransactionState::Aborted);
@@ -336,6 +339,11 @@ async fn cached_abort_and_reader_disposal_use_service_cleanup_while_role_is_fenc
         role.await.unwrap().unwrap();
         drop(f.host);
         f.runtime.terminal.wait().await.as_ref().clone().unwrap();
+        assert!(super::status::Status::ObjectClosed.matches(
+            &f.runtime
+                .error_if_state_provider_is_not_registered(10, transaction.get_transaction_id())
+                .unwrap_err()
+        ));
         let callback = f.spy.owner.lock().unwrap().clone().unwrap();
         drop(f.runtime);
         until(|| callback.upgrade().is_none()).await;
