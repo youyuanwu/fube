@@ -12,7 +12,7 @@ mod checkpoint_manager;
 pub(crate) mod composite;
 pub(crate) mod copy;
 pub(crate) mod copy_codec;
-pub(crate) mod copy_sender;
+mod copy_stream;
 mod group_commit_manager;
 pub(crate) mod identity;
 pub(crate) mod limits;

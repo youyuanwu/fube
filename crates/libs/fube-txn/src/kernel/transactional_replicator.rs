@@ -7,7 +7,7 @@ mod api;
 use super::{
     checkpoint_manager::CheckpointManager,
     copy_codec::CopyContext,
-    copy_sender::LazyCopy,
+    copy_stream::CopyStream,
     log_truncation_manager::LogTruncationManager,
     logging_replicator::LoggingReplicator,
     provider::ProviderDirectory,
@@ -22,7 +22,7 @@ use super::{
 };
 use crate::{
     ApiFuture, Cancellation, Epoch, Error, FaultType, IDataLossHandler, IStateProvider2,
-    IStatefulPartition, LogSettings, OperationData, ReplicaRole, Result, RuntimeStorage,
+    IStatefulPartition, LogSettings, ReplicaRole, Result, RuntimeStorage,
     ServicePartitionAccessStatus, ServicePartitionInformation,
 };
 use fube_data::{
@@ -312,21 +312,10 @@ impl TransactionalReplicator {
         if self.removing_state() {
             return Err(Status::ObjectClosed.error());
         }
-        let replica = self.identity().1;
-        let Some(memory) = self.logging.memory() else {
-            return self.logging.log.inner.durable_context(replica);
-        };
-        let tail = self.logging.tail();
-        let memory = memory.lock().unwrap();
-        let (_, _, head, head_epoch) = memory.head_identity();
-        Ok(CopyContext {
-            replica,
-            vector: memory.vector.clone(),
-            head_epoch,
-            head,
-            tail,
-            atomic_redo: 0,
-        })
+        self.logging
+            .log
+            .inner
+            .copy_context(self.identity().1, self.logging.tail())
     }
     pub(crate) fn identity(&self) -> (uuid::Uuid, i64) {
         let identity = self.native.identity();
@@ -685,8 +674,7 @@ impl IStateProvider for Adapter {
     }
     fn get_copy_context(&self) -> Result<Arc<dyn fube_data::IOperationDataStream>> {
         let runtime = self.runtime()?;
-        let data = runtime.copy_context()?.encode()?;
-        Ok(Arc::new(ContextStream(Mutex::new(Some(data)))))
+        runtime.copy_context()?.into_stream()
     }
     fn get_copy_state(
         &self,
@@ -697,12 +685,6 @@ impl IStateProvider for Adapter {
         if runtime.removing_state() {
             return Err(Status::ObjectClosed.error());
         }
-        Ok(LazyCopy::new(Arc::downgrade(&runtime), upto, context))
-    }
-}
-struct ContextStream(Mutex<Option<OperationData>>);
-impl fube_data::IOperationDataStream for ContextStream {
-    fn get_next(&self, _: Cancellation) -> ApiFuture<'_, Option<OperationData>> {
-        Box::pin(async move { Ok(self.0.lock().unwrap().take()) })
+        Ok(CopyStream::new(&runtime, upto, context))
     }
 }

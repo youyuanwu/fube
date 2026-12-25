@@ -9,6 +9,8 @@ use super::{
         CheckpointActivity, CheckpointCoordinator, CheckpointIo, FlushReason, PhysicalRecord,
         VoidFuture,
     },
+    copy_codec::CopyContext,
+    log_manager::LogRecords,
     log_truncation_manager::LogTruncationManager,
     logging_replicator::{Activity, LoggingReplicator, ProcessingRole},
     map::RecordNode,
@@ -579,6 +581,18 @@ impl CheckpointManager {
         })?;
         Ok(started.map(|cp| (cp.begin, cp.frame)))
     }
+    pub(super) async fn get_log_records_to_copy(
+        &self,
+        replica: i64,
+        target: &CopyContext,
+    ) -> Result<Option<LogRecords>> {
+        #[cfg(test)]
+        self.copy_selection_entered.complete(Ok(()));
+        let _held = self.consistency.lock().await;
+        let logging = self.manager();
+        logging.log.inner.pin_copy(replica, logging.tail(), target)
+    }
+
     pub(crate) fn check_truncation(&self) -> Result<bool> {
         let mut pending = self.pending.lock().unwrap();
         if pending.truncate.is_some() || pending.cancel.is_cancelled() {

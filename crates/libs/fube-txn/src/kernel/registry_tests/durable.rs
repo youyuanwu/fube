@@ -519,13 +519,12 @@ async fn restart_rejects_retained_primary_with_progress_after_the_last_epoch() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn durable_full_copy_after_restart_includes_checkpoint_providers_and_spanning_log() {
     use crate::kernel::{
-        copy_codec::{CopyContext, CopyHeader, CopyMessage, CopyMetadata, CopyMode, Stage},
-        copy_sender::CopySender,
+        copy_codec::{CopyContext, CopyHeader, CopyMessage, CopyMetadata, Stage},
+        copy_stream::CopyStream,
         named,
         provider::REGISTRY_ID,
         registry_codec,
     };
-    use fube_data::IOperationDataStream as _;
     let disk = Disk::interrupted(Uuid::new_v4());
     let f = disk.primary(OpenMode::Existing, 2).await;
     let owner = &f.runtime;
@@ -537,11 +536,22 @@ async fn durable_full_copy_after_restart_includes_checkpoint_providers_and_spann
         (1, 0, owner.logging.tail())
     );
     assert_eq!(context.vector.last().unwrap().epoch, epoch(2));
-    let same = CopySender::create(owner, context.tail, Some(context.clone()))
+    let same = CopyStream::new(
+        owner,
+        context.tail,
+        Some(context.clone().into_stream().unwrap()),
+    );
+    let header = same
+        .get_next(Cancellation::default())
         .await
+        .unwrap()
         .unwrap();
-    assert_eq!(same.mode(), CopyMode::None);
-    same.dispose().unwrap();
+    assert_eq!(CopyHeader::decode(&header).unwrap().stage, Stage::None);
+    assert!(same
+        .get_next(Cancellation::default())
+        .await
+        .unwrap()
+        .is_none());
 
     let point = f.providers.state.lock().unwrap().objects[NAME]
         .point
@@ -552,8 +562,7 @@ async fn durable_full_copy_after_restart_includes_checkpoint_providers_and_spann
     target.replica = 2;
     target.vector.truncate(1);
     target.tail = 2;
-    let copy = CopySender::create(owner, 6, Some(target)).await.unwrap();
-    assert!(matches!(copy.mode(), CopyMode::Full(_)));
+    let copy = CopyStream::new(owner, 6, Some(target.into_stream().unwrap()));
     let header = copy
         .get_next(Cancellation::default())
         .await
@@ -625,8 +634,7 @@ async fn durable_full_copy_after_restart_includes_checkpoint_providers_and_spann
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn durable_copy_stops_at_selected_tail_and_releases_bounded_readers() {
-    use crate::kernel::{copy_codec::CopyMessage, copy_sender::CopySender};
-    use fube_data::IOperationDataStream as _;
+    use crate::kernel::{copy_codec::CopyMessage, copy_stream::CopyStream};
     let disk = Disk::interrupted(Uuid::new_v4());
     let f = disk.primary(OpenMode::Existing, 2).await;
     let owner = &f.runtime;
@@ -655,8 +663,13 @@ async fn durable_copy_stops_at_selected_tail_and_releases_bounded_readers() {
     target.replica = 2;
     target.vector.truncate(1);
     target.tail = 2;
-    assert!(CopySender::create(owner, upto, None).await.is_err());
-    let select = || CopySender::create(owner, upto, Some(target.clone()));
+    let missing = CopyStream::new(owner, upto, None);
+    assert!(missing.get_next(Cancellation::default()).await.is_err());
+    let select = async || -> Result<_> {
+        let copy = CopyStream::new(owner, upto, Some(target.clone().into_stream()?));
+        copy.get_next(Cancellation::default()).await?.unwrap();
+        Ok(copy)
+    };
     let copy = select().await.unwrap();
     let mut holders = Vec::new();
     for _ in 1..16 {
@@ -666,10 +679,6 @@ async fn durable_copy_stops_at_selected_tail_and_releases_bounded_readers() {
     holders[0].dispose().unwrap();
     let extra = select().await.unwrap();
     assert!(write(22).await > upto);
-    copy.get_next(Cancellation::default())
-        .await
-        .unwrap()
-        .unwrap();
     let mut commits = Vec::new();
     while let Some(frame) = copy.get_next(Cancellation::default()).await.unwrap() {
         if let CopyMessage::Log(data) = CopyMessage::decode(&frame).unwrap() {
@@ -690,7 +699,7 @@ async fn durable_copy_stops_at_selected_tail_and_releases_bounded_readers() {
     }
     assert_eq!(commits, [first, upto]);
     // EOS releases the range even while the stream object is retained.
-    select().await.unwrap().dispose().unwrap();
+    drop(select().await.unwrap());
     drop(extra);
     drop(holders);
     f.close().await;

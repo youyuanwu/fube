@@ -40,7 +40,7 @@ and normal construction, never private engine hooks or queue resets.
 | Primary establishment and barrier scheduling | [Primary election](../../crates/libs/fube-txn/src/kernel/primary_election.rs), [group commit](../../crates/libs/fube-txn/src/kernel/group_commit_manager.rs) |
 | Dispatch, Apply, Unlock and visibility | [Dispatcher](../../crates/libs/fube-txn/src/kernel/log_records_dispatcher.rs), [operation processor](../../crates/libs/fube-txn/src/kernel/operation_processor.rs), [version manager](../../crates/libs/fube-txn/src/kernel/version.rs) |
 | Provider lifetime, name locks and routing | [State manager](../../crates/libs/fube-txn/src/kernel/state_manager.rs), [registry](../../crates/libs/fube-txn/src/kernel/registry.rs), [metadata manager](../../crates/libs/fube-txn/src/kernel/metadata_manager.rs), [provider directory](../../crates/libs/fube-txn/src/kernel/provider.rs) |
-| Maintenance and replica build | [Checkpoint manager](../../crates/libs/fube-txn/src/kernel/checkpoint_manager.rs), [size policy](../../crates/libs/fube-txn/src/kernel/log_truncation_manager.rs), [copy sender](../../crates/libs/fube-txn/src/kernel/copy_sender.rs), [secondary drain](../../crates/libs/fube-txn/src/kernel/secondary_drain_manager.rs) |
+| Maintenance and replica build | [Checkpoint manager](../../crates/libs/fube-txn/src/kernel/checkpoint_manager.rs), [size policy](../../crates/libs/fube-txn/src/kernel/log_truncation_manager.rs), [copy stream](../../crates/libs/fube-txn/src/kernel/copy_stream.rs), [secondary drain](../../crates/libs/fube-txn/src/kernel/secondary_drain_manager.rs) |
 
 ## Service integration
 
@@ -295,9 +295,12 @@ release of all earlier readers.
 Volatile V2 opts into copy through the latest assigned LSN. V1 separately
 supports persisted [copy context](FubeData.md#copy-horizon-and-build-completion),
 but KTL-backed V2 still rejects Build and secondary roles until durable
-copy installation and log reconciliation are available. The sender selects and
-pins history under the checkpoint consistency lock, releasing it before
-capturing provider streams. The secondary drains copy before live replication.
+copy installation and log reconciliation are available. One `CopyStream`
+negotiates the target context on the first GetNext. Under the checkpoint
+consistency lock, the log manager selects and pins a [log range](../../crates/libs/fube-txn/src/kernel/log_manager/log_records.rs).
+The stream releases the lock before capturing provider streams. A pending
+read retains the cursor even if its observer is dropped. EOS, failure or
+final disposal releases the range. The secondary drains copy before live replication.
 With null context, [Full copy](../../crates/libs/fube-txn/src/kernel/copy_codec.rs)
 has three stages:
 
@@ -468,7 +471,7 @@ deleted-provider cleanup remains disabled.
 
 The KTL source reports the marked progress vector, logical head epoch and
 LSN, and flushed tail. It requires a real target context; only volatile
-copy synthesizes an empty target. The [sender](../../crates/libs/fube-txn/src/kernel/copy_sender.rs)
+copy synthesizes an empty target. The [copy stream](../../crates/libs/fube-txn/src/kernel/copy_stream.rs)
 uses the shared progress-vector comparison. Equal histories need no copy.
 Durable Partial and false-progress modes are rejected, not converted to Full.
 
@@ -696,7 +699,7 @@ For a `Recovery::Replay(plan)`, use
 
 ```rust
 let providers = RecoveredProviders::recover(
-    directory, partition_id, replica_id, &plan, owner, factory,
+    directory, partition_id, replica_id, &plan, replicator, factory,
 ).await?;
 let provider = providers.get("fabric:/example")?;
 // Inspect the provider through its own API.
@@ -704,10 +707,10 @@ providers.close().await;
 ```
 
 Supply a live `Arc<dyn ITransactionalReplicator>` for this replica and an
-`Arc<dyn IStateProvider2Factory>`. The session retains the owner and passes
+`Arc<dyn IStateProvider2Factory>`. The session retains the replicator and passes
 its weak reference to Initialize. Recovery builds a separate provider map;
-it does not register those providers on the owner, grant a role or change
-the owner's persistence settings. Use a dedicated work directory and run off
+it does not register those providers on the supplied replicator, grant a role
+or change its persistence settings. Use a dedicated work directory and run off
 the service reactor: the provider callbacks are asynchronous but file access
 is blocking.
 

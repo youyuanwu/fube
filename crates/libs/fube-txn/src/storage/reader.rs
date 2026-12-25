@@ -11,16 +11,25 @@ use crate::{
 use fube_log::{LogicalLogReader, LogicalLogWriter};
 use std::io::{self, BufReader, Read};
 
-fn cursor(position: u64, read_at: impl Fn(u64, &mut [u8]) -> io::Result<usize>) -> impl Read {
-    struct Cursor<F>(u64, F);
-    impl<F: Fn(u64, &mut [u8]) -> io::Result<usize>> Read for Cursor<F> {
-        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-            let count = (self.1)(self.0, bytes)?;
-            self.0 += count as u64;
-            Ok(count)
-        }
+enum LogicalStream<'a> {
+    Recovered(&'a LogicalLogReader<'a>),
+    Live(&'a LogicalLogWriter<'a>),
+}
+
+struct Cursor<'a> {
+    stream: LogicalStream<'a>,
+    position: u64,
+}
+
+impl Read for Cursor<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let count = match self.stream {
+            LogicalStream::Recovered(stream) => stream.read_at(self.position, bytes)?,
+            LogicalStream::Live(stream) => stream.read_at(self.position, bytes)?,
+        };
+        self.position += count as u64;
+        Ok(count)
     }
-    Cursor(position, read_at)
 }
 
 pub(super) fn read_marked_batch(
@@ -32,7 +41,10 @@ pub(super) fn read_marked_batch(
         return Err(invalid());
     }
     let limit = position.saturating_add(CHUNK as u64).min(end);
-    let reader = cursor(position, |offset, bytes| stream.read_at(offset, bytes));
+    let reader = Cursor {
+        stream: LogicalStream::Live(stream),
+        position,
+    };
     let mut source = BufReader::with_capacity(CHUNK, reader.take(end - position));
     let mut records = Vec::new();
     while position < limit {
@@ -76,7 +88,7 @@ pub struct PhysicalLogReader<'a> {
 }
 
 impl<'a> PhysicalLogReader<'a> {
-    /// Use a recovered logical stream, without touching any transaction owners.
+    /// Borrow recovered KTL history without reconstructing live transactions.
     pub fn new(stream: LogicalLogReader<'a>) -> Self {
         Self { stream }
     }
@@ -113,8 +125,11 @@ impl<'a> PhysicalLogReader<'a> {
         self.next(&mut self.cursor(position), position)
     }
 
-    fn cursor(&self, position: u64) -> impl Read + '_ {
-        cursor(position, |offset, bytes| self.stream.read_at(offset, bytes))
+    fn cursor(&self, position: u64) -> Cursor<'_> {
+        Cursor {
+            stream: LogicalStream::Recovered(&self.stream),
+            position,
+        }
     }
 
     fn next(&self, source: &mut impl Read, position: u64) -> Result<Option<PhysicalRecord>> {

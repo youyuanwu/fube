@@ -1709,13 +1709,13 @@ async fn registry_delete_delay_copy_and_strict_cleanup_frontier() {
     source.configure(vec![]).await;
     source.write(10, 1, 10).await;
     source.checkpoint().await;
-    let holder = super::copy_sender::CopySender::create(
-        &source.runtime,
-        source.runtime.logging.tail(),
-        None,
-    )
-    .await
-    .unwrap();
+    let holder =
+        super::copy_stream::CopyStream::new(&source.runtime, source.runtime.logging.tail(), None);
+    holder
+        .get_next(Cancellation::default())
+        .await
+        .unwrap()
+        .unwrap();
     let transaction = source.runtime.create_transaction().unwrap();
     let operation = |id, name: &str| {
         RegistryOperation {
@@ -2560,11 +2560,14 @@ async fn full_pending_begin_pv_overlap_extended_provider_horizon() {
     // Pause actual sender state ownership; a later committed group extends
     // HighestStateProviderCopiedLsn, not the captured requested copy horizon.
     let gate = Completion::new();
-    let state_stream =
-        super::copy_sender::CopySender::create(&source.runtime, checkpoint.lsn, None)
-            .await
-            .unwrap();
-    assert!(matches!(state_stream.mode(), CopyMode::Full(_)));
+    use super::copy_codec::{CopyHeader, Stage};
+    let state_stream = super::copy_stream::CopyStream::new(&source.runtime, checkpoint.lsn, None);
+    let header = state_stream
+        .get_next(Cancellation::default())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(CopyHeader::decode(&header).unwrap().stage, Stage::State);
     state_stream.dispose().unwrap();
     // The actual target factory's first callback can gate real Set after open.
     // Source's GetCurrentState hook installs the receiver callback before state.
@@ -3297,9 +3300,47 @@ async fn full_resurrects_retained_objects_and_checkpoint_cleans_stale_in_native_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_copy_read_releases_the_pin_even_when_the_observer_was_dropped() {
+    let source = Fixture::start(uuid::Uuid::new_v4(), 1, ReplicaRole::Primary, false, rows()).await;
+    source.configure(vec![]).await;
+    source.write(10, 1, 10).await;
+    source.checkpoint().await;
+    let entered = Completion::new();
+    let release = Completion::new();
+    *source.providers.state_pause.lock().unwrap() = Some((entered.clone(), release.clone()));
+    let memory = source.runtime.logging.memory().unwrap();
+    let copy =
+        super::copy_stream::CopyStream::new(&source.runtime, source.runtime.logging.tail(), None);
+    assert_eq!(memory.lock().unwrap().reader_count(), 0);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            tokio::select! {
+                _ = entered.wait() => break,
+                item = copy.get_next(Cancellation::default()) => assert!(item.unwrap().is_some()),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(memory.lock().unwrap().reader_count(), 1);
+    release.complete(Err(Error::InvalidInput("failed provider copy read")));
+    until(|| memory.lock().unwrap().reader_count() == 0).await;
+    let error = copy.get_next(Cancellation::default()).await.unwrap_err();
+    assert!(super::status::Status::ObjectClosed.matches(&error));
+    drop(source.host);
+    source
+        .runtime
+        .terminal
+        .wait()
+        .await
+        .as_ref()
+        .clone()
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_explicit_context_sender_none_partial_preserves_lsn_and_disposes_reader() {
     use super::copy_codec::{CopyHeader, CopyMessage, Stage};
-    use fube_data::IOperationDataStream as _;
     let source = Fixture::start(uuid::Uuid::new_v4(), 1, ReplicaRole::Primary, false, rows()).await;
     source.configure(vec![]).await;
     source.write(10, 1, 10).await;
@@ -3307,22 +3348,13 @@ async fn native_explicit_context_sender_none_partial_preserves_lsn_and_disposes_
     logging.group_idle().await;
     let memory = source.runtime.logging.memory().unwrap();
     let tail = source.runtime.logging.tail();
-    let context = {
-        let memory = memory.lock().unwrap();
-        let (_, _, head, head_epoch) = memory.head_identity();
-        CopyContext {
-            replica: 2,
-            vector: memory.vector.clone(),
-            head_epoch,
-            head,
-            tail,
-            atomic_redo: 0,
-        }
-    };
-    let none = super::copy_sender::CopySender::create(&source.runtime, tail, Some(context.clone()))
-        .await
-        .unwrap();
-    assert_eq!(none.mode(), CopyMode::None);
+    let mut context = source.runtime.copy_context().unwrap();
+    context.replica = 2;
+    let none = super::copy_stream::CopyStream::new(
+        &source.runtime,
+        tail,
+        Some(context.clone().into_stream().unwrap()),
+    );
     assert_eq!(
         CopyHeader::decode(
             &none
@@ -3341,13 +3373,12 @@ async fn native_explicit_context_sender_none_partial_preserves_lsn_and_disposes_
         .unwrap()
         .is_none());
     assert_eq!(memory.lock().unwrap().reader_count(), 0);
-    let mut context = context;
     context.tail = 1;
-    let partial = super::copy_sender::CopySender::create(&source.runtime, tail, Some(context))
-        .await
-        .unwrap();
-    assert!(matches!(partial.mode(), CopyMode::Partial { .. }));
-    assert_eq!(memory.lock().unwrap().reader_count(), 1);
+    let partial = super::copy_stream::CopyStream::new(
+        &source.runtime,
+        tail,
+        Some(context.into_stream().unwrap()),
+    );
     assert_eq!(
         CopyHeader::decode(
             &partial
@@ -3360,6 +3391,7 @@ async fn native_explicit_context_sender_none_partial_preserves_lsn_and_disposes_
         .stage,
         Stage::Log
     );
+    assert_eq!(memory.lock().unwrap().reader_count(), 1);
     let mut records = vec![];
     while let Some(packet) = partial.get_next(Cancellation::default()).await.unwrap() {
         let CopyMessage::Log(data) = CopyMessage::decode(&packet).unwrap() else {
@@ -3374,8 +3406,8 @@ async fn native_explicit_context_sender_none_partial_preserves_lsn_and_disposes_
         r.kind,
         super::record::RecordKind::Begin { single: true, .. }
     ) && r.lsn == 3)); // native first-primary establishing Barrier owns LSN2
-    partial.dispose().unwrap();
     assert_eq!(memory.lock().unwrap().reader_count(), 0);
+    partial.dispose().unwrap();
     assert!(partial.get_next(Cancellation::default()).await.is_err());
     drop(source.host);
     source

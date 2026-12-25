@@ -7,6 +7,8 @@
 //! is requested while the writer is outside the lock performing I/O.
 
 mod durable;
+mod log_records;
+pub(super) use log_records::LogRecords;
 
 use super::{
     checkpoint::PhysicalRecord,
@@ -167,19 +169,15 @@ pub(super) struct LogManager {
 }
 
 impl LogManager {
-    pub(super) fn durable_context(&self, replica: i64) -> Result<CopyContext> {
-        self.state.lock().unwrap().durable_context(replica)
-    }
-
     pub(super) fn select_durable_copy(
         &self,
         replica: i64,
         target: &CopyContext,
-    ) -> Result<(CopyMode, Option<Arc<DurableReader>>)> {
+    ) -> Result<Option<Arc<DurableReader>>> {
         let mut state = self.state.lock().unwrap();
         let mode = find_copy_mode(&state.durable_context(replica)?, target)?;
         match mode {
-            CopyMode::None => return Ok((mode, None)),
+            CopyMode::None => return Ok(None),
             CopyMode::Full(_) => {}
             _ => return Err(Status::NotImplemented.error()),
         }
@@ -194,7 +192,7 @@ impl LogManager {
             reader: disk.reader.clone(),
         });
         disk.readers.push(Arc::downgrade(&reader));
-        Ok((mode, Some(reader)))
+        Ok(Some(reader))
     }
 
     pub(super) fn resume_removal(&self, pending: PendingRemoval) {

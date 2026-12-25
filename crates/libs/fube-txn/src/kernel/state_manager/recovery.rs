@@ -2,7 +2,7 @@
 // Licensed under the MIT License.
 
 //! StateManager.cpp:2421-2750,2982-3060,3160-3210,3462-3482,3524-3584.
-//! The caller supplies the owner used by Initialize, not a role or a live map.
+//! The caller supplies the replicator used by Initialize, not a role or a live map.
 
 use super::{Metadata, Provider, ProviderDirectory, ProviderMode, Registry, StateManager};
 use crate::{
@@ -62,7 +62,7 @@ impl RecoveredProviders {
     }
 
     /// Restore registry files, open providers and replay committed operations.
-    /// Supply a live owner for the same replica. It is held strongly here and
+    /// Supply a live replicator for the same replica. It is held strongly here and
     /// passed weakly to Initialize; its own role and registry are not changed.
     /// File access is blocking, so run off the service reactor. This call does
     /// not mark CompleteCheckpoint or Recovered in the log.
@@ -71,7 +71,7 @@ impl RecoveredProviders {
         partition: Uuid,
         replica: i64,
         plan: &RecoveryPlan<'_>,
-        owner: Arc<dyn ITransactionalReplicator>,
+        replicator: Arc<dyn ITransactionalReplicator>,
         factory: Arc<dyn IStateProvider2Factory>,
     ) -> Result<Self> {
         let work_folder = directory.canonicalize()?;
@@ -80,7 +80,7 @@ impl RecoveredProviders {
         let directory = ProviderDirectory::preinitialized([], Some(registry.clone()))?;
         registry.metadata.bind(&directory);
         let manager = StateManager::new(
-            Arc::downgrade(&owner),
+            Arc::downgrade(&replicator),
             registry,
             directory,
             Some(factory),
@@ -92,7 +92,7 @@ impl RecoveredProviders {
             manager,
             RecoveryLifetime::Standalone {
                 _checkpoint: checkpoint,
-                _replicator: owner,
+                _replicator: replicator,
             },
             plan,
         )

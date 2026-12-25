@@ -383,13 +383,11 @@ async fn head_stays_before_the_completed_checkpoints_pending_begin_even_after_co
 
 #[tokio::test]
 async fn durable_reader_pins_marked_history_until_release_without_stopping_writes() {
-    use crate::kernel::copy_codec::{CopyContext, CopyMode};
+    use crate::kernel::copy_codec::CopyContext;
     let (manager, point, file) = durable_with_size(ProcessingRole::Primary, 8 << 20).await;
     let log = &manager.log.inner;
     let target = CopyContext::volatile_null(1);
-    let (mode, pin) = log.select_durable_copy(1, &target).unwrap();
-    assert!(matches!(mode, CopyMode::Full(_)));
-    let pin = pin.unwrap();
+    let pin = log.select_durable_copy(1, &target).unwrap().unwrap();
     let position = pin.checkpoint.reader_position;
     for key in 1..=6 {
         pressure(&manager, &point, key, true).await;
@@ -397,13 +395,12 @@ async fn durable_reader_pins_marked_history_until_release_without_stopping_write
             checkpoint(&manager).await.processing.wait().await;
         }
     }
-    assert!(log.durable_context(1).unwrap().head > 0);
+    assert!(log.copy_context(1, manager.tail()).unwrap().head > 0);
     let records = pin.read(position).await.unwrap();
     assert_eq!(records[0].position, position);
     assert_eq!(records.last().unwrap().next_position, pin.end);
     assert!(records.iter().all(|r| r.lsn <= 1));
-    let (_, latest) = log.select_durable_copy(1, &target).unwrap();
-    let latest = latest.unwrap();
+    let latest = log.select_durable_copy(1, &target).unwrap().unwrap();
     assert_eq!(latest.checkpoint.lsn, manager.tail());
     assert!(latest.checkpoint.reader_position > position);
     drop(pin);
