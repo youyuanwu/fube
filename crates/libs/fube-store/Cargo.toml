@@ -1,0 +1,17 @@
+[package]
+name = "fube-store"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Volatile Service Fabric TStore state provider over the V2 transactional replicator"
+
+[dependencies]
+bitflags.workspace = true
+fube-txn.workspace = true
+fube-runtime.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+fube-data.workspace = true
+fube-rap-test-support.workspace = true
+uuid.workspace = true

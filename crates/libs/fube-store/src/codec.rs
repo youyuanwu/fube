@@ -1,0 +1,157 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+//! data/tstore/{MetadataOperationData,RedoUndoOperationData}.cpp.
+
+use fube_txn::{Error, OperationData, Result};
+use std::sync::Arc;
+
+/// SF IStateSerializer for one key or value. All replicas must agree on the
+/// encoding. Reject malformed inputs, including trailing bytes.
+pub trait StateSerializer<T>: Send + Sync + 'static {
+    fn write(&self, value: &T) -> Result<Vec<u8>>;
+    fn read(&self, bytes: &[u8]) -> Result<T>;
+}
+
+pub struct Int32Serializer;
+impl StateSerializer<i32> for Int32Serializer {
+    fn write(&self, value: &i32) -> Result<Vec<u8>> {
+        Ok(value.to_le_bytes().to_vec())
+    }
+    fn read(&self, bytes: &[u8]) -> Result<i32> {
+        Ok(i32::from_le_bytes(
+            bytes
+                .try_into()
+                .map_err(|_| Error::InvalidInput("invalid Int32"))?,
+        ))
+    }
+}
+
+/// Non-null KBuffer: ULONG32 length followed by the exact payload.
+pub struct BufferSerializer;
+impl StateSerializer<Vec<u8>> for BufferSerializer {
+    fn write(&self, value: &Vec<u8>) -> Result<Vec<u8>> {
+        let length =
+            u32::try_from(value.len()).map_err(|_| Error::ResourceLimit("KBuffer length"))?;
+        let mut bytes = length.to_le_bytes().to_vec();
+        bytes.extend_from_slice(value);
+        Ok(bytes)
+    }
+    fn read(&self, bytes: &[u8]) -> Result<Vec<u8>> {
+        let (length, value) = bytes
+            .split_first_chunk::<4>()
+            .ok_or(Error::InvalidInput("missing KBuffer length"))?;
+        if u32::from_le_bytes(*length) as usize != value.len() {
+            return Err(Error::InvalidInput("invalid KBuffer length"));
+        }
+        Ok(value.to_vec())
+    }
+}
+
+// The three point operations share their codes with the corresponding RecordKind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Kind {
+    Add = 0,
+    Remove = 1,
+    Update = 2,
+}
+
+impl TryFrom<u8> for Kind {
+    type Error = Error;
+    fn try_from(code: u8) -> Result<Self> {
+        match code {
+            0 => Ok(Self::Add),
+            1 => Ok(Self::Remove),
+            2 => Ok(Self::Update),
+            _ => Err(Error::InvalidInput("unsupported TStore modification")),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Item {
+    pub kind: Kind,
+    pub version: i64,
+    pub key: Arc<[u8]>,
+    pub value: Option<Arc<[u8]>>,
+}
+
+impl Item {
+    pub fn encode(&self, transaction: i64) -> Result<(OperationData, OperationData)> {
+        let mut header = 1u32.to_le_bytes().to_vec();
+        header.extend(transaction.to_le_bytes());
+        header.extend([self.kind as u8, 1]);
+        let metadata = OperationData::new(vec![header, self.key.to_vec()])?;
+        let mut counts = [0u8; 8];
+        counts[0] = u8::from(self.value.is_some());
+        let mut redo = vec![counts.to_vec()];
+        if let Some(value) = &self.value {
+            redo.push(value.to_vec());
+        }
+
+        Ok((metadata, OperationData::new(redo)?))
+    }
+
+    pub fn decode(
+        transaction: i64,
+        version: i64,
+        metadata: OperationData,
+        redo: OperationData,
+    ) -> Result<Self> {
+        let [header, key] = metadata.segments() else {
+            return Err(Error::InvalidInput("TStore metadata segments"));
+        };
+        if header.len() != 14
+            || header[..4] != 1u32.to_le_bytes()
+            || header[4..12] != transaction.to_le_bytes()
+            || header[13] != 1
+        {
+            return Err(Error::InvalidInput("TStore metadata header"));
+        }
+        let kind = Kind::try_from(header[12])?;
+        let value = match redo.segments() {
+            [counts] if kind == Kind::Remove && **counts == [0; 8] => None,
+            [counts, value] if kind != Kind::Remove && **counts == [1, 0, 0, 0, 0, 0, 0, 0] => {
+                Some(value.clone())
+            }
+            _ => return Err(Error::InvalidInput("TStore redo segments")),
+        };
+        Ok(Self {
+            kind,
+            version,
+            key: key.clone(),
+            value,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn absent_remove_payload_is_distinct_from_an_empty_value() {
+        let mut item = Item {
+            kind: Kind::Add,
+            version: 0,
+            key: Arc::from([7]),
+            value: Some(Arc::from([])),
+        };
+        let (add, empty) = item.encode(19).unwrap();
+        item.kind = Kind::Remove;
+        item.value = None;
+        let (remove, absent) = item.encode(19).unwrap();
+        assert!(Item::decode(19, 42, add.clone(), absent.clone()).is_err());
+        assert!(Item::decode(19, 42, remove.clone(), empty.clone()).is_err());
+        assert!(Item::decode(20, 42, add.clone(), empty.clone()).is_err());
+        assert_eq!(
+            Item::decode(19, 42, add, empty).unwrap().value.as_deref(),
+            Some([].as_slice())
+        );
+        assert!(Item::decode(19, 42, remove, absent)
+            .unwrap()
+            .value
+            .is_none());
+    }
+}

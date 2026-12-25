@@ -6,6 +6,7 @@
 
 use super::{
     identity,
+    map::RecordNode,
     state::{CommitFailure, RetryDelay, StateMachine},
     status::{retryable, Status},
     version::Completion,
@@ -95,6 +96,7 @@ pub(crate) struct KernelTransaction {
     writes: Mutex<Writes>,
     locks: Mutex<Vec<Arc<dyn LockContext>>>,
     disposed: AtomicBool,
+    processed: Mutex<Weak<RecordNode>>,
     delay: RetryDelay,
     retry: Arc<RetryRuntime>,
 }
@@ -144,6 +146,7 @@ impl KernelTransaction {
             writes: Mutex::new(Writes::default()),
             locks: Mutex::new(Vec::new()),
             disposed: AtomicBool::new(false),
+            processed: Mutex::default(),
             delay: RetryDelay::new(),
             retry,
         })
@@ -178,6 +181,18 @@ impl KernelTransaction {
 
     pub(crate) fn is_disposed(&self) -> bool {
         self.disposed.load(Ordering::Acquire)
+    }
+
+    // Commit can finish before Dispose; a disposal-triggered abort does the
+    // reverse. Keep the application owner until both obligations have ended.
+    pub(super) fn processed(&self, terminal: &Arc<RecordNode>) {
+        let mut slot = self.processed.lock().unwrap();
+        if self.is_disposed() {
+            drop(slot);
+            terminal.release_primary_chain();
+        } else {
+            *slot = Arc::downgrade(terminal);
+        }
     }
 
     pub(crate) fn system_abort(&self) -> Result<()> {
@@ -325,9 +340,8 @@ impl TransactionBase for KernelTransaction {
             .map_err(|_| Error::InvalidInput("native commit LSN already assigned"))
     }
     fn add_lock_context(&self, context: Arc<dyn LockContext>) -> Result<()> {
-        if !self.primary {
-            return Err(Status::TransactionNotActive.error());
-        }
+        // TransactionBase.cpp:243-257 gates writes, not lock registration.
+        // Secondary readers also retire provider contexts on Dispose.
         let mut locks = self.locks.lock().expect("locks poisoned");
         let limits = self.limits.lock().unwrap().clone();
         if limits.is_some() && locks.len() >= 64 {
@@ -372,6 +386,10 @@ impl TransactionBase for KernelTransaction {
                 slot.take();
             });
         self.disposed.store(true, Ordering::Release);
+        let terminal = self.processed.lock().unwrap().upgrade();
+        if let Some(terminal) = terminal {
+            terminal.release_primary_chain();
+        }
         Ok(())
     }
 }

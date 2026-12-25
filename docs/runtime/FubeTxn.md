@@ -76,7 +76,9 @@ disposal?;
 ```
 
 The factory must recognize the provider type. Providers own payloads,
-isolation and rollback. For synchronous second and later `add_operation`
+isolation and rollback. [Volatile TStore](FubeStore.md) implements this
+contract for transactional point operations and snapshot enumeration.
+For synchronous second and later `add_operation`
 calls outside service execution, enter the host execution lane with
 `native.execution().try_reserve()?.run_owned(...)`. Async registry methods
 do this internally. See the [complete service](../../crates/samples/rust-txn-app/src/main.rs).
@@ -161,6 +163,14 @@ transaction result. **Commit does not dispose the transaction.** Dispose
 releases retained name locks and reader registrations. Dropping an observer
 or timing out does not cancel accepted work or establish rollback.
 
+Primary history retains the transaction through terminal processing and
+successful Dispose, in either order. A disposed transaction may still have
+an asynchronous abort in flight. Once both obligations finish, the single
+Begin or the entire Begin/Operation/End chain releases its application
+owner. The immutable record, transaction ID, creation role and chain links
+remain available for stable bookkeeping and copy. Thus retained log history
+alone cannot exhaust the 16 live owners before the first checkpoint.
+
 ## Replica lifecycle and promotion
 
 Open, ChangeRole, Close and Abort enter V1 first. A lower failure skips the
@@ -185,6 +195,13 @@ worker rather than resubmitting an End for a chain already removed from the
 map. SF's source retries failed End calls while eligible.
 
 ## Provider ownership
+
+`TransactionBase::AddLockContext` is independent of write admission: primary
+and secondary transactions can both register disposal work. For the volatile
+runtime, the Rust-only `extensions::add_provider_lock_context` helper checks
+the replica's transaction object before delegating to that operation. The
+registry uses the same check before accepting transactional mutations.
+No transaction-manager lookup is exposed on the native interfaces.
 
 The registry coordinates transactions, replay and copy packets. The metadata
 manager owns provider identities, pending and deleted rows, child staging,
@@ -272,7 +289,9 @@ pending transactions and pinned readers can still prevent reclamation.
 
 Unsupported: persisted Open and restart recovery, false-progress undo,
 atomic and redo-only execution, managed formats, backup/restore, public
-change handlers and Reliable Collections. Persistence requires durable
+transaction and state-manager change handlers, and Reliable Collections.
+[Dictionary notifications](FubeStore.md#dictionary-change-notifications) are
+provider callbacks, not replicator change handlers. Persistence requires durable
 flushes, crash-safe checkpoint and copy publication, recovered chains and
 progress-vector reconciliation, not just a file-backed log.
 

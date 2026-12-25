@@ -22,6 +22,10 @@ pub(crate) struct ProviderOwner {
     pub(crate) read_after: AtomicI64,
 }
 impl ProviderOwner {
+    pub(crate) fn validate_transaction(&self, transaction: &dyn TransactionBase) -> Result<()> {
+        self.manager.transactions.validate_owner(transaction)
+    }
+
     pub(crate) fn writable(&self) -> Result<()> {
         self.manager.gate()?;
         if self.manager.faults.is_closing() {

@@ -65,7 +65,7 @@ pub trait IStateProviderEnumerator: Send + Sync + 'static {
 /// obligations, not algorithms supplied by this trait.
 /// [Interface](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/common/IStateProvider2.h#L10-L155);
 /// [dispatch](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/statemanager/StateManager.cpp#L2796-L2860).
-pub trait IStateProvider2: Send + Sync + 'static {
+pub trait IStateProvider2: std::any::Any + Send + Sync {
     /// Borrow provider's identity name, used as root for recursive child discovery.
     ///
     /// UTF-8 str projects native URI; getter neither changes name nor looks up

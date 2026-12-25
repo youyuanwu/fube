@@ -1301,9 +1301,16 @@ async fn dispose_unregisters_before_terminal_state_validation_and_unlocks_only_n
     assert!(unlocks(&point).is_empty());
     assert!(!point.is_locked(10)); // base lock disposal independently released.
     assert!(!manager.activity(4).result.is_completed());
+    assert!(manager.activity(2).node.transaction().is_some());
     group_tick(&manager);
     finish(&manager).await;
     assert_eq!(transaction.get_state(), TransactionState::Aborted);
+    let weak = Arc::downgrade(&transaction);
+    drop(transaction);
+    assert!(
+        weak.upgrade().is_none(),
+        "processed abort retained a disposed owner"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]

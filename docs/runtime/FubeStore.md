@@ -1,0 +1,232 @@
+# Volatile TStore
+
+[fube-store](../../crates/libs/fube-store) ports point operations and snapshot
+enumeration from Service Fabric's native `data/tstore`. It is a V2 state provider,
+not a Reliable Dictionary facade or a separate replication engine.
+The reference checkout is `887a7e5bd2de155adab9d4a74c68faa9e691ee0f`,
+TStore tree `62adf2537bd9e918a30fec344b4154b6ab4e88e1`.
+
+## Service use
+
+Pass a `StoreFactory` to `VolatileTransactionalReplicator::create`. Give the
+factory the service's execution runtime and a type name identifying the
+schema. The same type name must select the same serializers and key ordering
+on every replica. Keys use Rust `Ord` instead of a separate comparer. The
+included serializers support signed 32-bit integers and non-null KBuffers.
+
+Register the store with `root.add` and commit the registration before lookup.
+`Store::get` resolves the active provider through the [V2 registry](FubeTxn.md),
+then downcasts the returned provider. It does not cache an object merely
+because the factory created it. For a registered `i32` to `Vec<u8>` store:
+
+```rust
+let store = Store::<i32, Vec<u8>>::get(root.as_ref(), "fabric:/store")?;
+let tx = root.create_transaction()?;
+let result = async {
+    let view = store.create_or_find_transaction(tx.clone())?;
+    view.add(7, vec![1, 2], None, Cancellation::default()).await?;
+    tx.commit().await
+}.await;
+let disposal = tx.dispose();
+result?;
+disposal?;
+```
+
+Use a transaction created by the same replica. Binding checks the actual V2
+transaction object, not just its ID or role. Use it serially and explicitly
+dispose it, including on failure. Dropping a pending call does not prove
+rollback. `None` is an infinite timeout; zero allows an immediate lock attempt.
+Use finite timeouts for competing upgrades or transactions taking keys in
+different orders. There is no deadlock detector.
+
+## Native semantics and ownership
+
+| Native source | Rust behavior |
+|---|---|
+| `IStoreTransaction.h`, `Store.h:378-445`, `StoreTransaction.h:310-330` | [Transaction binding](../../crates/libs/fube-store/src/transaction.rs) shares properties, locks and the write set per store and transaction. V2 Unlock and disposal release the same context idempotently. |
+| `Store.h:447-959,4081-4194` | Exclusive writes, shared repeatable reads (including absent keys), read-your-writes before committed lookup, and an exclusive store lock for removal. Conflicts are checked against the bounded set of transaction owners using ordered keys rather than CRC lock resources. |
+| `Store.h:4427-4516` | A synchronous V2 admission runs on the service execution lane. Only accepted operations enter the write set. Retry uses V2's four transient admission statuses, not generic exhaustion or uncertain results. |
+| `MetadataOperationData.cpp`, `RedoUndoOperationData.cpp` | [Operation data](../../crates/libs/fube-store/src/codec.rs) uses version 1, transaction ID, modification byte, key-presence flag and a separate serialized key. Redo carries two segment counts and, except for removal, one value segment. |
+| `Store.h:2251-2393,3428-3477,3553-3625` | [Provider Apply](../../crates/libs/fube-store/src/provider.rs) publishes the primary's final write-set item or replays secondary redo in order. The version is the transaction commit LSN, not an individual operation position. Apply can precede quorum. |
+| `VolatileStoreCopyStream.h`, `StoreApi.h` | [Volatile copy](../../crates/libs/fube-store/src/copy.rs) streams the completed checkpoint in protocol-2 version, metadata, ordered key/value data and completion stages. Installation is private until successful End. V2 owns subsequent log replay. |
+
+Pending writes have version zero. Duplicate Add reports write conflict.
+Conditional update and remove return false for a missing key or a mismatched
+nonnegative version; `None` skips the version check. `count` is best effort.
+`contains_key` follows `Store.h:810-819,2864` (`ReadMode::Off`). It uses the
+same locks, pending writes and snapshot visibility as `conditional_get` but
+does not deserialize the value.
+
+## Store transaction lifetime
+
+Repeated `create_or_find_transaction` calls for the same live transaction
+share `read_isolation_level()` and `locking_hints()` properties. Their setters
+affect subsequent operations through every binding. Closing a store transaction
+with `view.close()` releases its read locks and invalidates its aliases, not
+the underlying V2 transaction. A later binding gets fresh defaults. Repeated
+Close on an old binding cannot release a new binding's locks.
+
+Rust rejects early Close with an operation, admitted write or removal still
+outstanding. This protects the state needed by Apply and Unlock. Finish the
+V2 transaction and dispose it instead. A role change invalidates old bindings.
+Provider Close fences new work, wakes blocked requests and waits up to ten
+seconds for store-wide lock holders, as in `Store.h:1735-1778`. Abort does
+not wait for that drain.
+
+## Key locking and upgrades
+
+Call `view.set_locking_hints(LockingHints::UpdateLock)` before a repeatable
+read when the transaction intends to modify that key. As in
+`Store.h:4159-4187`, this selects an update lock instead of a shared one.
+Snapshot reads do not request key locks. Writes always request exclusive
+access, independent of the hint.
+
+The [key lock manager](../../crates/libs/fube-store/src/transaction/locks.rs)
+follows `utilities/LockManager.cpp:239-339,384-417,695-753,1127-1260`.
+Compatibility is directional: an updater can join existing shared readers,
+but once granted it blocks later readers, other updaters and writers.
+It must wait for the original readers to leave before upgrading to exclusive.
+Reacquisition does not weaken the strongest mode already held.
+
+New owners queue in arrival order per key. Existing owners can reacquire
+immediately when compatible; blocked conversions go ahead of new owners,
+in order among conversions. Timeout, cancellation and dropping a waiting
+future remove its queue entry without releasing earlier grants. This does
+not undo an operation already admitted to V2.
+
+Removal uses a separate store-wide reader/writer lock, not a key conversion.
+As in `Store.h:2080-2115` and `utilities/ReaderWriterAsyncLock.cpp:256-365`,
+`PrepareForRemove` has a one-second exclusive-lock budget. Existing readers
+may continue, but a queued removal blocks new readers. An earlier point read
+or write in the removing transaction itself also prevents exclusive access.
+Dispose that transaction and retry removal in a fresh transaction.
+
+## Visibility and retention
+
+The primary defaults to repeatable reads. Call
+`view.set_read_isolation_level(ReadIsolationLevel::Snapshot)` to use the
+transaction's lazily registered visibility LSN. Readable active secondaries
+use snapshots only. They register a cleanup context on the transaction but
+cannot write or acquire repeatable-read key locks.
+
+The [version index](../../crates/libs/fube-store/src/versions.rs) follows
+`DifferentialStoreComponent.h:116-228` and `ConsolidationManager.h:537-625`.
+It keeps current and previous versions per key. Repeated writes at the same
+commit LSN replace the current entry. Before a third distinct version displaces
+the previous one, the store asks V2 which readers still need it. Only readers
+in `[old commit, successor commit)` keep the old value. A reader exactly at
+the successor sees the new value or deletion.
+
+Keys pinned at the same visibility LSN share a snapshot and a V2 completion
+notification. Duplicate readers keep that notification pending until the
+last one unregisters. Rather than spawn a task per notification, the store
+reclaims completed snapshots on the next Apply or checkpoint consolidation.
+An idle store can therefore retain released snapshots until work resumes.
+
+Prepare captures an immutable ordered live set. Completion consolidates only
+versions whose successors are covered by that checkpoint, removing covered
+tombstones from the live index without hiding older keys from pinned readers.
+Later writes cannot enter the prepared copy. Live keys, retained snapshots
+and checkpoint images consume memory independently of the V2 log.
+
+## Replacement copy
+
+V2 may reuse a retained provider without another Open or RecoverCheckpoint.
+Following `Store.h:2435-2490`, BeginSettingCurrentState discards the old
+versions, transaction bindings and checkpoint images. The receiver stages
+ordered rows privately. Only End after a protocol-2 Complete frame publishes
+the new rows and makes the installed image available for subsequent copy.
+No old or partial image can be exported during transfer. A malformed frame,
+cancellation or incomplete End requires a fresh Begin before the store can
+accept Apply or checkpoint work again.
+
+This is stricter than native aborted-copy handling. In particular, the
+state-manager optimization that sends only Begin and End to reset a stale
+provider during insert replay (`StateManager.cpp:2178-2212`) is not a
+completed TStore transfer. The Rust provider rejects that sequence rather
+than treating an omitted stream as a valid empty dictionary.
+
+## Snapshot enumeration
+
+Call `view.set_read_isolation_level(ReadIsolationLevel::Snapshot)` before creating
+a cursor. Both `create_key_enumerator(first, last)` and
+`create_enumerator(first, last)` use inclusive bounds in key comparison order.
+`None` leaves that end unbounded. Reversed bounds and repeatable-read views
+are rejected, matching the default in `Store.h:1252-1354`.
+
+```rust
+let mut cursor = view.create_enumerator(Some(7), Some(12)).await?;
+while cursor.move_next(Cancellation::default()).await? {
+    let (key, (version, value)) = cursor.current()?;
+    // Use the borrowed key and value before advancing again.
+}
+```
+
+The [cursors](../../crates/libs/fube-store/src/transaction/enumeration.rs)
+follow `Store.h:4708-4855`, `StoreKeysEnumerator.h` and
+`StoreKeyValueEnumerator.h`. Creation registers or reuses the transaction's
+visibility LSN and captures the in-range write-set keys. Each advance merges
+these with the current and pinned key indexes, resolving duplicates and deletions in
+favor of local writes. Key-only advancement is synchronous and does not decode
+values. Both key selection and value lookup use the visibility LSN captured
+at cursor creation. A later point read through another binding can switch
+the transaction back to repeatable reads without changing that cursor or
+having its settings overwritten by the scan. `current` is valid only after
+a successful advance. Dropping a cursor does not release the transaction's
+snapshot; dispose the transaction when finished.
+
+## Dictionary change notifications
+
+Each replica can register one [IDictionaryChangeHandler](../../crates/libs/fube-store/src/notifications.rs)
+per store. Use `set_dictionary_change_handler(Some(handler))` to register
+or replace it and `None` to detach it. `set_dictionary_change_handler_mask`
+selects events using the native `DictionaryChangeEventMask` bits. The default
+is `ALL`; `CLEAR` is reserved and does not enable a Clear operation.
+
+Add, Update and Remove run **during Apply**, before Unlock. Each operation
+reports its own key and value, the transaction, the commit LSN and whether
+Apply ran on the primary. Even when several operations on a key share one
+End LSN and the primary publishes only the final value, callbacks see the
+original operations in order. Independent transactions can run concurrently.
+The handler is captured without holding a mutex across user code. V2 awaits
+it and treats errors as provider failures. A notification is not a caller
+commit receipt or a guarantee of quorum. Do not wait for the notifying
+transaction to complete inside its own callback.
+
+To receive recovery notifications, wrap `StoreFactory::create_store` in an
+`IStateProvider2Factory` and attach the handler before returning the provider.
+RecoverCheckpoint calls `on_rebuilt` with a callback-scoped iterator over
+ordered live `(key, (commit LSN, value))` rows. For a new volatile replica
+this is empty. Native `Store.h:2015-2070,2586-2625,4654-4697` only runs copy
+recovery for persisted stores. Volatile copy installs the snapshot without
+another Rebuild or per-row Adds. Subsequent log replay delivers item changes.
+
+## Verification and limits
+
+Run `cargo test --locked -j1 -p fube-store -- --test-threads=1`.
+The [public-consumer tests](../../crates/libs/fube-store/tests/public_store.rs)
+use real V2 and classic replication with an in-process RAP host. They cover
+update locks, upgrade ordering, waiter cleanup, abort, conditional writes,
+removal, bounded and unbounded scans, duplicate snapshots and deleted keys
+across checkpoints, nonempty provider copy, secondary replication, callback
+ordering, masks and failure propagation.
+An isolated provider callback test also feeds a real checkpoint through
+successful, interrupted and retried copy installations on the same object.
+
+The three-replica pressure test commits two batches of 42 writes of 200 KiB
+across six keys. Each batch exceeds the default 8 MiB log. All three stores'
+ordered snapshot reads and completed checkpoint rows are checked against
+caller commit LSNs and payloads. Between batches, the RAP model sends
+full-membership demotion and promotion requests, then Current. The new
+primary must establish stable progress without an application write, and
+the demoted replica must reject writes. After the second batch, the model
+removes one secondary from membership, builds a fresh one and verifies
+copied state and a further replicated update. Run just this check with:
+
+```sh
+cargo test --locked -j1 -p fube-store --test public_store three_replicas_reclaim
+```
+
+This is not evidence of native binary interoperability. `NoLock` and
+`ReadPast` hints, false-progress undo, durable storage, restart, backup and
+restore are not implemented. No onebox workload is added by this crate.

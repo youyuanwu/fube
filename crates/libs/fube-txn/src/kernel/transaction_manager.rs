@@ -130,6 +130,20 @@ impl TransactionManager {
             .and_then(Weak::upgrade)
     }
 
+    pub(super) fn validate_owner(&self, transaction: &dyn TransactionBase) -> Result<()> {
+        if !self
+            .owner(transaction.get_transaction_id())
+            .is_some_and(|owned| {
+                std::ptr::addr_eq(Arc::as_ptr(&owned), transaction) && !owned.is_disposed()
+            })
+        {
+            return Err(Error::InvalidInput(
+                "transaction does not belong to this replica",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn admit_borrowed(
         &self,
         transaction: &dyn Transaction,
@@ -258,6 +272,17 @@ impl TransactionManager {
             // TransactionManager.cpp:498-518: Unlock also runs on failure.
             // Its own service fault does not replace the accepted result.
             kernel.operations.unlock(&activity.node);
+            if let RecordKind::Begin {
+                transaction_id,
+                single: true,
+                ..
+            }
+            | RecordKind::End { transaction_id, .. } = activity.node.record().kind
+            {
+                if let Some(owner) = kernel.transactions.owner(transaction_id) {
+                    owner.processed(&activity.node);
+                }
+            }
             activity.processing.complete(Ok(()));
             activity
                 .result

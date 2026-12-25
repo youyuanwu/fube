@@ -54,12 +54,15 @@ class RuntimeReplicationBoundary(unittest.TestCase):
         self.assertNotIn(
             self.ids["fube-data"], self.normal_dependencies(self.ids["fube-rap-test-support"])
         )
-        for package in ("fube-core", "fube-data", "fube-runtime", "fube-txn", "rust-runtime-app"):
+        for package in ("fube-core", "fube-data", "fube-runtime", "fube-txn", "fube-store", "rust-runtime-app"):
             self.assertNotIn(self.ids["fube-rap-test-support"], self.production_closure(package))
         for source in (ROOT / "crates/libs/fube-rap-test-support/src").glob("*.rs"):
             self.assertNotRegex(source.read_text(), r"\bfube_data\b", str(source))
 
     def test_transaction_consumers_have_no_lower_implementation_hooks(self):
+        store = self.normal_dependencies(self.ids["fube-store"])
+        self.assertIn(self.ids["fube-txn"], store)
+        self.assertNotIn(self.ids["fube-data"], store)
         package = next(p for p in self.metadata["packages"] if p["name"] == "fube-txn")
         for dependency in package["dependencies"]:
             self.assertNotIn("qualification", dependency["features"])

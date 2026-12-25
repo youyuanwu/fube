@@ -513,6 +513,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "fube-store"
+version = "0.1.0"
+dependencies = [
+ "bitflags",
+ "fube-data",
+ "fube-rap-test-support",
+ "fube-runtime",
+ "fube-txn",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "fube-test-host"
 version = "0.1.0"
 dependencies = [
