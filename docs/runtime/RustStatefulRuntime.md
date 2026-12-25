@@ -212,8 +212,12 @@ installs a fresh volatile generation, partition, reporting handle and native
 binding under one lock. Close revokes that generation before waiting for gates
 and records the highest closed incarnation. A retryable Open failure permits
 another attempt at the same native incarnation, never reuse of the old local
-handles. A successful `OnDataLoss` reporting changed state keeps the replica
-open and returns progress rather than entering failed-Open cleanup.
+handles. On both Open and promotion, `OnDataLoss` returning true requires
+`GetStatus` to supply valid progress before RAP records `DataLossReported`.
+Success returns the changed-state control result with progress rather than
+entering failed-Open cleanup. If either callback fails, RAP reports a transient
+fault. Failed progress cannot grant post-catch-up reads or supply a cached
+changed-state reply.
 
 Graceful Close calls the replicator before the service. If replicator Close
 fails, RAP aborts both. If only service Close fails, RAP aborts the service

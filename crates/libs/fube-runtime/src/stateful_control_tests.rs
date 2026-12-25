@@ -1244,9 +1244,14 @@ async fn progress_error_is_not_initialized_success_and_uses_replicator_api_metad
 
 #[tokio::test]
 async fn data_loss_callback_failure_reports_transient_fault_before_failed_open_cleanup() {
+    check_data_loss_failure(29, -995, NativeApiName::OnDataLoss).await;
+    check_data_loss_failure(24, -999, NativeApiName::GetStatus).await;
+}
+
+async fn check_data_loss_failure(mode: u8, error: i64, api: NativeApiName) {
     let mut h = Harness::new().await;
     let calls = register(&h);
-    let mut open = request(&h, 2, 1, 29);
+    let mut open = request(&h, 2, 1, mode);
     open.unit.previous = Epoch {
         data_loss: 0,
         configuration: 1 << 32,
@@ -1258,12 +1263,69 @@ async fn data_loss_callback_failure_reports_transient_fault_before_failed_open_c
         (NativeFaultType::Transient, 100, 1)
     );
     let failed: ProxyReply = from_slice(&h.receive("ReplicaOpenReply").await.body).unwrap();
-    assert_eq!(failed.error.error, -995);
+    assert_eq!(failed.error.error, error);
     assert_eq!(
         (failed.error.api.api, failed.error.api.interface),
-        (NativeApiName::OnDataLoss, NativeInterfaceName::Replicator)
+        (api, NativeInterfaceName::Replicator)
     );
     assert!(calls.partitions.lock().unwrap()[0].validate().is_err());
     assert!(calls.events.lock().unwrap().contains(&"replicatorAbort"));
     assert!(calls.events.lock().unwrap().contains(&"serviceAbort"));
+}
+
+#[tokio::test]
+async fn failed_progress_after_data_loss_does_not_publish_a_changed_state_on_promotion() {
+    let mut h = Harness::new().await;
+    let calls = register(&h);
+    let mut open = request(&h, 2, 1, 24);
+    open.local.current_role = NativeReplicaRole::Idle;
+    h.send("ReplicaOpen", &open).await;
+    h.receive("ReplicaOpenReply").await;
+    h.engine.shared.stateful.wait_idle([2; 16]).await;
+    let mut promote = control(&open, "UpdateConfiguration", vec![open.local.clone()]);
+    promote.local.current_role = NativeReplicaRole::Primary;
+    promote.remote.0[0].current_role = NativeReplicaRole::Primary;
+    promote.unit.previous = open.unit.current.clone();
+    promote.unit.current.data_loss += 1;
+    promote.unit.current.configuration += 1 << 32;
+    promote.flags = NativeProxyFlags::CATCH_UP;
+    h.engine
+        .shared
+        .stateful
+        .dispatch(RapAction::UpdateConfiguration, promote)
+        .await
+        .unwrap();
+    let partition = calls.partitions.lock().unwrap()[0].clone();
+    assert_eq!(
+        partition.status().unwrap().catch_up,
+        crate::CatchUpResult::NotStarted
+    );
+    assert_eq!(partition.access_status().unwrap(), (T, T));
+    assert!(calls.configurations.lock().unwrap().is_empty());
+    let mut fault = false;
+    let mut reply = false;
+    for _ in 0..3 {
+        let frame = tokio::time::timeout(Duration::from_secs(2), h.peer.receive())
+            .await
+            .unwrap()
+            .unwrap();
+        match frame.metadata().unwrap().action.as_str() {
+            "RAReportFault" => {
+                let body: FaultBody = from_slice(&frame.body).unwrap();
+                assert_eq!(body.fault, NativeFaultType::Transient);
+                fault = true;
+            }
+            "UpdateConfigurationReply" => {
+                let body: ProxyReply = from_slice(&frame.body).unwrap();
+                assert_eq!(
+                    (body.error.error, body.error.api.api),
+                    (-999, NativeApiName::GetStatus)
+                );
+                reply = true;
+            }
+            "ProxyReplicaEndpointUpdated" => {}
+            action => panic!("unexpected {action}"),
+        }
+    }
+    assert!(fault && reply);
 }

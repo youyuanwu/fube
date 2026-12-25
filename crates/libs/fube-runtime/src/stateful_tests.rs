@@ -360,7 +360,7 @@ impl IPrimaryReplicator for ReplicatorFixture {
                     message: "controlled data-loss failure".into(),
                 });
             }
-            Ok(self.1 == 25)
+            Ok(matches!(self.1, 24 | 25))
         })
     }
     fn update_catch_up_replica_set_configuration(

@@ -227,7 +227,7 @@ impl Registry {
         result
     }
 
-    pub(super) async fn progress(
+    async fn progress(
         &self,
         unit: &Unit,
         replicator: Arc<dyn IPrimaryReplicator>,
@@ -449,11 +449,10 @@ impl Registry {
             *failed_api =
                 NativeApi::new(NativeInterfaceName::Replicator, NativeApiName::OnDataLoss);
             if self.data_loss(unit, replicator, cancel).await? {
-                {
-                    let state = unit.state.lock().unwrap();
-                    state.status.lock().unwrap().catch_up = CatchUpResult::DataLossReported;
-                }
-                self.progress(unit, replicator.clone()).await?;
+                *failed_api =
+                    NativeApi::new(NativeInterfaceName::Replicator, NativeApiName::GetStatus);
+                self.record_changed_state(unit, replicator.clone(), cancel)
+                    .await?;
                 return Err(Error::Remote {
                     code: STATE_CHANGED,
                     message: "state changed on data loss".into(),
@@ -464,7 +463,29 @@ impl Registry {
         Ok(())
     }
 
-    pub(super) async fn report_data_loss_fault(&self, unit: &Unit) -> Result<()> {
+    // SF's HandleStateChangeOnDataLoss requires a valid last LSN before
+    // caching the outcome for retries or granting post-catch-up read access.
+    pub(super) async fn record_changed_state(
+        &self,
+        unit: &Unit,
+        replicator: Arc<dyn IPrimaryReplicator>,
+        cancel: &Cancellation,
+    ) -> Result<()> {
+        if let Err(error) = self.progress(unit, replicator).await {
+            if !cancel.is_cancelled() {
+                self.report_data_loss_fault(unit).await?;
+            }
+            return Err(error);
+        }
+        let state = unit.state.lock().unwrap();
+        if cancel.is_cancelled() || !state.valid.load(Ordering::Acquire) {
+            return Err(Error::Closed);
+        }
+        state.status.lock().unwrap().catch_up = CatchUpResult::DataLossReported;
+        Ok(())
+    }
+
+    async fn report_data_loss_fault(&self, unit: &Unit) -> Result<()> {
         let reporting = unit
             .state
             .lock()

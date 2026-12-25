@@ -351,16 +351,14 @@ impl Registry {
                 && previous.data_loss_number != request.unit.current.data_loss
                 && self.data_loss(unit, &replicator, &opening.cancel).await?;
             if changed {
-                self.progress(unit, replicator).await?;
+                self.record_changed_state(unit, replicator, &opening.cancel)
+                    .await?;
                 outcome = OpenOutcome::StateChanged;
-            }
-            let mut state = unit.state.lock().unwrap();
-            state.ready = true;
-            state.status.lock().unwrap().catch_up = if changed {
-                CatchUpResult::DataLossReported
             } else {
-                CatchUpResult::Completed
-            };
+                let mut state = unit.state.lock().unwrap();
+                state.ready = true;
+                state.status.lock().unwrap().catch_up = CatchUpResult::Completed;
+            }
         }
         opening.ensure_active()?;
         Ok(outcome)
