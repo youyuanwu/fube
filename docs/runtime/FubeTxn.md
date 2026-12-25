@@ -30,7 +30,7 @@ and normal construction, never private engine hooks or queue resets.
 
 | Responsibility | Rust implementation |
 |---|---|
-| Service lifetime, access and role changes | [Volatile runtime](../../crates/libs/fube-txn/src/kernel/runtime.rs), [provider owner](../../crates/libs/fube-txn/src/kernel/runtime_owner.rs) |
+| Service lifetime, access and role changes | [Replica runtime](../../crates/libs/fube-txn/src/kernel/runtime.rs), [provider owner](../../crates/libs/fube-txn/src/kernel/runtime_owner.rs) |
 | Transaction decisions and pending chains | [Transaction](../../crates/libs/fube-txn/src/kernel/transaction.rs), [transaction manager](../../crates/libs/fube-txn/src/kernel/transaction_manager.rs), [transaction map](../../crates/libs/fube-txn/src/kernel/map.rs) |
 | V1 admission and ordered publication | [Lower adapter](../../crates/libs/fube-txn/src/kernel/runtime_lower.rs), [publication gate](../../crates/libs/fube-txn/src/kernel/publication_gate.rs), [replicated log](../../crates/libs/fube-txn/src/kernel/replicated_log_manager.rs) |
 | Physical buffering and flush completion | [Log manager](../../crates/libs/fube-txn/src/kernel/log_manager.rs), [memory log](../../crates/libs/fube-txn/src/kernel/memory_log.rs), [KTL drain](../../crates/libs/fube-txn/src/kernel/log_manager/durable.rs) |
@@ -424,13 +424,22 @@ can abort an unstable prepare and that provider completion failure leaves
 the marked End for restart. Once Perform starts, the caller must drain
 the checkpoint before closing. The tests also advance the retained head
 beyond a 6 MiB ring, reopen, replay and continue writing. Durable copy
-readers and deleted-provider cleanup are not enabled. The public runtime still selects the memory log;
-persisted replica construction, copy and rejoin remain unsupported.
+readers and deleted-provider cleanup are not enabled.
 
-### Reopening a durable kernel
+### Internal durable replica Open
+
+The [replica runtime](../../crates/libs/fube-txn/src/kernel/runtime.rs) constructs
+one provider owner, State Manager, checkpoint scheduler and V1 adapter before
+Open. The **public** service API still selects memory. Internally, a primary
+can instead use a dedicated KTL container in its replica work folder. New
+requires an empty directory and marks the initial six frames. Existing
+resumes an intact container and never falls back to New. Both run discovery
+and replay on a blocking worker during composite Open, after lower Open but
+before the initial V1 progress query. Neither replaces the owner returned at
+construction nor opens recovered providers a second time.
 
 The [internal recovery path](../../crates/libs/fube-txn/src/kernel/processor/recovery.rs)
-starts with an exclusively resumed KTL container. Like SF
+starts with an exclusively owned KTL container. Like SF
 `RecoveryManager.cpp:524-649`, it restores the selected checkpoint, epoch,
 progress vector, tail and stable frontier before continuing the log. It
 rebuilds transaction links from the replay range without dispatching old
@@ -445,12 +454,21 @@ provider recovery. Only after success does it mark a missing CompleteCheckpoint
 and append Recovered. A provider failure aborts opened objects and leaves the
 log available for retry. RemovingState is not reopened for writes.
 
-The owner starts in Unknown with application access fenced. Recovery does
-not establish a lower replicator, grant a replica role or authorize reads.
+The owner starts in Unknown with application access fenced. Provider callbacks
+can use version APIs during recovery. V1 reads the recovered tail through
+its normal state-provider callback and assigns the next LSN on promotion.
+The runtime retains the recovery session through provider Close. Terminal
+cleanup releases the writer and registry directory lock even if a caller
+retains the closed transaction facade.
+
 The [restart tests](../../crates/libs/fube-txn/src/kernel/registry_tests/durable.rs)
-use a controlled lower to continue a pending chain on a secondary, issue a
-new primary transaction, and verify Add, GetOrAdd and Remove across another
-restart. This is not public Existing Open or cluster rejoin.
+use the in-process RAP host and real V1 primary to verify registry writes
+across restarts, interrupted publication, inherited abort and retry after
+failed provider recovery. Controlled kernel tests also continue a pending
+chain on a secondary. The host still issues volatile service Open; the
+fixture selects the internal storage mode independently. Persisted secondary
+roles and Build are rejected rather than using volatile copy. Public Existing
+Open, persisted copy and cluster rejoin remain unsupported.
 
 ### Standalone checkpoint recovery
 

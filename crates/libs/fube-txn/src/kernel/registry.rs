@@ -62,7 +62,7 @@ pub(crate) struct Registry {
 }
 
 pub(super) struct DurableRegistry {
-    pub(super) files: Mutex<storage::StateManagerCheckpoint>,
+    pub(super) files: Mutex<Option<storage::StateManagerCheckpoint>>,
     pub(super) marked: Mutex<Option<storage::PhysicalRecord>>,
 }
 
@@ -77,6 +77,7 @@ impl DurableRegistry {
         let disk = self.clone();
         tokio::task::spawn_blocking(move || {
             let mut files = disk.files.lock().unwrap();
+            let files = files.as_mut().ok_or(Error::Closed)?;
             match rows {
                 Some(rows) => files.perform_checkpoint(&record, &rows),
                 None => files.complete_marked(&record),

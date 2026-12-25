@@ -7,7 +7,7 @@ use super::{
         find_copy_mode, CopyContext, CopyHeader, CopyMessage, CopyMetadata, CopyMode, Stage,
     },
     memory_log::{Checkpoint, MemoryLog},
-    runtime::VolatileRuntime,
+    runtime::ReplicaRuntime,
     status::Status,
     transaction::own,
 };
@@ -29,7 +29,7 @@ struct Cursor {
 pub(crate) struct CopySender {
     target_replica: i64,
     weak: Weak<Self>,
-    runtime: Weak<VolatileRuntime>,
+    runtime: Weak<ReplicaRuntime>,
     memory: Arc<Mutex<MemoryLog>>,
     reader: Mutex<Option<u64>>,
     state: Mutex<Option<Arc<dyn IOperationDataStream>>>,
@@ -41,7 +41,7 @@ pub(crate) struct CopySender {
 }
 impl CopySender {
     pub(crate) async fn create(
-        runtime: &Arc<VolatileRuntime>,
+        runtime: &Arc<ReplicaRuntime>,
         upto: i64,
         target: Option<CopyContext>,
     ) -> Result<Arc<Self>> {
@@ -68,7 +68,7 @@ impl CopySender {
         Ok(selected)
     }
     fn select(
-        runtime: &Arc<VolatileRuntime>,
+        runtime: &Arc<ReplicaRuntime>,
         upto: i64,
         target: Option<CopyContext>,
     ) -> Result<Arc<Self>> {
@@ -286,14 +286,14 @@ impl Drop for CopySender {
 
 pub(crate) struct LazyCopy {
     weak: Weak<Self>,
-    runtime: Weak<VolatileRuntime>,
+    runtime: Weak<ReplicaRuntime>,
     upto: i64,
     context: Mutex<Option<Arc<dyn fube_data::IOperationDataStream>>>,
     sender: tokio::sync::Mutex<Option<Arc<CopySender>>>,
 }
 impl LazyCopy {
     pub(crate) fn new(
-        runtime: Weak<VolatileRuntime>,
+        runtime: Weak<ReplicaRuntime>,
         upto: i64,
         context: Option<Arc<dyn fube_data::IOperationDataStream>>,
     ) -> Arc<Self> {

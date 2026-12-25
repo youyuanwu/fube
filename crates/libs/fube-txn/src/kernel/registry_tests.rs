@@ -5,7 +5,7 @@ mod durable;
 use super::*;
 use crate::kernel::{
     point_provider::PointProvider,
-    runtime::{RuntimeConfig, VolatileRuntime},
+    runtime::{ReplicaRuntime, RuntimeConfig, RuntimeStorage},
     version::Completion,
 };
 use fube_data::extensions::ReplicationEndpointOptions;
@@ -271,16 +271,20 @@ impl IDataLossHandler for DataLoss {
         Box::pin(async { Ok(false) })
     }
 }
-type Created = Arc<Mutex<Option<oneshot::Sender<Arc<VolatileRuntime>>>>>;
+type Created = Arc<Mutex<Option<oneshot::Sender<Arc<ReplicaRuntime>>>>>;
 struct ServiceFactory {
     native: NativeIntegrationProvider,
     providers: Arc<Factory>,
     created: Created,
+    storage: RuntimeStorage,
+    work_folder: PathBuf,
 }
 struct Service {
     native: NativeRuntimeIntegration,
     providers: Arc<Factory>,
     created: Created,
+    storage: RuntimeStorage,
+    work_folder: PathBuf,
 }
 impl IStatefulServiceFactory for ServiceFactory {
     fn create_replica(
@@ -295,6 +299,8 @@ impl IStatefulServiceFactory for ServiceFactory {
             native: self.native.capture(partition, id)?,
             providers: self.providers.clone(),
             created: self.created.clone(),
+            storage: self.storage,
+            work_folder: self.work_folder.clone(),
         }))
     }
 }
@@ -306,7 +312,7 @@ impl IStatefulServiceReplica for Service {
         _: Cancellation,
     ) -> ApiFuture<'_, Box<dyn IPrimaryReplicator>> {
         Box::pin(async move {
-            let runtime = VolatileRuntime::create(
+            let runtime = ReplicaRuntime::create(
                 partition,
                 self.native.clone(),
                 ReplicationEndpointOptions {
@@ -327,8 +333,8 @@ impl IStatefulServiceReplica for Service {
                         metadata: vec![],
                     }),
                     providers: vec![],
-                    work_folder: PathBuf::from("target/txn-registry"),
-                    memory_bytes: 8 * 1024 * 1024,
+                    work_folder: self.work_folder.clone(),
+                    storage: self.storage,
                     data_loss: Arc::new(DataLoss),
                 },
             )?;
@@ -354,7 +360,7 @@ impl IStatefulServiceReplica for Service {
 }
 struct Fixture {
     host: Arc<rap::Host>,
-    runtime: Arc<VolatileRuntime>,
+    runtime: Arc<ReplicaRuntime>,
     providers: Arc<Factory>,
 }
 impl Fixture {
@@ -362,6 +368,22 @@ impl Fixture {
         Self::replica(uuid::Uuid::new_v4(), 1, ReplicaRole::Primary).await
     }
     async fn replica(partition: uuid::Uuid, id: i64, role: ReplicaRole) -> Self {
+        Self::with_storage(
+            partition,
+            id,
+            role,
+            RuntimeStorage::Memory(8 * 1024 * 1024),
+            PathBuf::from("target/txn-registry"),
+        )
+        .await
+    }
+    async fn with_storage(
+        partition: uuid::Uuid,
+        id: i64,
+        role: ReplicaRole,
+        storage: RuntimeStorage,
+        work_folder: PathBuf,
+    ) -> Self {
         let providers = Factory::new();
         let input = providers.clone();
         let (send, receive) = oneshot::channel();
@@ -370,6 +392,8 @@ impl Fixture {
                 native,
                 providers: input,
                 created: Arc::new(Mutex::new(Some(send))),
+                storage,
+                work_folder,
             })
         })
         .await;

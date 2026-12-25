@@ -691,7 +691,7 @@ async fn native_transient_write_revocation_allows_cache_then_original_lower_retr
 use super::{
     point_provider::PointProvider,
     record::{InformationEvent, Record, RecordKind},
-    runtime::{RuntimeConfig, VolatileRuntime},
+    runtime::{ReplicaRuntime, RuntimeConfig, RuntimeStorage},
     version::Completion,
 };
 use crate::*;
@@ -728,7 +728,7 @@ impl IDataLossHandler for DataLoss {
 struct Spy {
     point: Arc<PointProvider>,
     owner: Mutex<Option<Weak<dyn ITransactionalReplicator>>>,
-    runtime: Mutex<Weak<VolatileRuntime>>,
+    runtime: Mutex<Weak<ReplicaRuntime>>,
     events: Mutex<Vec<String>>,
     fail: Mutex<Option<String>>,
     apply_gate: Mutex<Option<Completion<()>>>,
@@ -913,8 +913,7 @@ impl IStateProvider2 for Spy {
         ) -> ApiFuture<'_, ()>
     );
 }
-type Created =
-    Arc<Mutex<Option<oneshot::Sender<(Arc<VolatileRuntime>, NativeRuntimeIntegration)>>>>;
+type Created = Arc<Mutex<Option<oneshot::Sender<(Arc<ReplicaRuntime>, NativeRuntimeIntegration)>>>>;
 struct Factory {
     native: NativeIntegrationProvider,
     created: Created,
@@ -930,7 +929,7 @@ struct Replica {
     extra: Option<Arc<Spy>>,
     root: bool,
     settings: fube_data::Settings,
-    runtime: Mutex<Option<Arc<VolatileRuntime>>>,
+    runtime: Mutex<Option<Arc<ReplicaRuntime>>>,
 }
 impl IStatefulServiceFactory for Factory {
     fn create_replica(
@@ -965,7 +964,7 @@ impl IStatefulServiceReplica for Replica {
             if let Some(extra) = &self.extra {
                 providers.push((11, extra.clone()));
             }
-            let runtime = VolatileRuntime::create(
+            let runtime = ReplicaRuntime::create(
                 partition,
                 self.native.clone(),
                 ReplicationEndpointOptions {
@@ -979,7 +978,7 @@ impl IStatefulServiceReplica for Replica {
                     registry: None,
                     providers,
                     work_folder: PathBuf::from("/tmp/fube-lifecycle"),
-                    memory_bytes: 1024 * 1024,
+                    storage: RuntimeStorage::Memory(1024 * 1024),
                     data_loss: Arc::new(DataLoss),
                 },
             )?;
@@ -1017,7 +1016,7 @@ impl IStatefulServiceReplica for Replica {
 }
 struct Fixture {
     host: Arc<rap::Host>,
-    runtime: Arc<VolatileRuntime>,
+    runtime: Arc<ReplicaRuntime>,
     native: NativeRuntimeIntegration,
     spy: Arc<Spy>,
 }

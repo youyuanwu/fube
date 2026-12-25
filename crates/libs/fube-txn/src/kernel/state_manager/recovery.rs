@@ -136,10 +136,27 @@ impl Drop for RecoveredProviders {
         for (_, provider) in opened.into_iter().rev() {
             provider.abort();
         }
+        if let Some(disk) = self.manager.registry.durable.get() {
+            disk.files.lock().unwrap().take();
+        }
     }
 }
 
 impl StateManager {
+    pub(in crate::kernel) fn recover_registry(
+        &self,
+        plan: &RecoveryPlan<'_>,
+    ) -> Result<StateManagerCheckpoint> {
+        let files = StateManagerCheckpoint::recover(
+            &self.work_folder,
+            self.identity.0,
+            self.identity.1,
+            plan,
+        )?;
+        self.registry.metadata.restore(files.metadata().to_vec())?;
+        Ok(files)
+    }
+
     fn stage_recovered(&self, row: Metadata) -> Result<Vec<(Metadata, Provider)>> {
         let provider = self.create_provider(&row)?;
         if provider.get_name() != row.name {

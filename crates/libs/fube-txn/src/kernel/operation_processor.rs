@@ -186,9 +186,9 @@ impl OperationProcessor {
         *self.role.lock().unwrap() = role;
     }
 
-    pub(super) fn reset_copy(&self, starting: i64, checkpoint: i64) {
+    pub(super) fn reset_progress(&self, starting: i64, stable: i64) {
         self.last_barrier.store(starting, Ordering::Release);
-        self.stable.store(checkpoint, Ordering::Release);
+        self.stable.store(stable, Ordering::Release);
     }
 
     pub(super) fn version(&self) -> SequenceNumber {

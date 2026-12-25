@@ -365,6 +365,13 @@ impl<'a> PhysicalLogWriter<'a> {
     /// Create a fresh logical stream and mark the initial checkpoint and
     /// Recovered event using the native LogManager bootstrap sequence.
     pub fn create(container: &'a mut RvdWriter, id: Uuid) -> Result<Self> {
+        let mut writer = Self::bootstrap(container, id)?;
+        writer.append(RecordData::Information(InformationEvent::Recovered))?;
+        writer.flush()?;
+        Ok(writer)
+    }
+
+    pub(crate) fn bootstrap(container: &'a mut RvdWriter, id: Uuid) -> Result<Self> {
         let mut writer = Self {
             stream: container.create_logical_stream(id)?,
             state: State::default(),
@@ -399,8 +406,6 @@ impl<'a> PhysicalLogWriter<'a> {
             stable: 0,
         })?;
         writer.append(RecordData::CompleteCheckpoint(head))?;
-        writer.flush()?;
-        writer.append(RecordData::Information(InformationEvent::Recovered))?;
         writer.flush()?;
         Ok(writer)
     }

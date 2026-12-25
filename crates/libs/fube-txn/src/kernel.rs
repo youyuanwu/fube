@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-//! Private implementation of the volatile transactional replicator.
+//! Private implementation of the transactional replicator.
 //!
 //! Native authority: Service Fabric 51a7703a1f83749a9234d3ceb4296d8622e42cca.
 //! Controlled lower/callback seams exercise algorithms without claiming native

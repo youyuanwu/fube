@@ -1,6 +1,9 @@
 //! Callback-ready weak provider owner. This private adapter forwards supported
 //! transaction/version kernels and state-provider map.
-use super::{processor::KernelManager, registry::Registry, status::Status};
+use super::{
+    processor::KernelManager, provider::ProviderDirectory, registry::Registry,
+    registry_codec::Metadata, status::Status, transaction::RetryRuntime,
+};
 use crate::*;
 use fube_runtime::ServicePartitionAccessStatus as Access;
 use std::{
@@ -23,11 +26,17 @@ pub(crate) struct ProviderOwner {
 }
 impl ProviderOwner {
     pub(super) fn new(
-        manager: Arc<KernelManager>,
-        registry: Arc<Registry>,
         partition: Arc<dyn IStatefulServicePartition>,
+        metadata: Option<Vec<Metadata>>,
+        providers: &[(i64, Arc<dyn IStateProvider2>)],
         persisted: bool,
-    ) -> Arc<Self> {
+    ) -> Result<Arc<Self>> {
+        let registry = Registry::new(metadata, providers)?;
+        let directory =
+            ProviderDirectory::preinitialized(providers.iter().cloned(), Some(registry.clone()))?;
+        registry.metadata.bind(&directory);
+        directory.set_local_callbacks(registry.clone());
+        let manager = KernelManager::fresh(directory, Arc::new(RetryRuntime::default()));
         manager.fence_application();
         let owner = Arc::new(Self {
             manager: manager.clone(),
@@ -45,7 +54,14 @@ impl ProviderOwner {
                 .ok_or_else(|| Status::ObjectClosed.error())?
                 .writable()
         }));
-        owner
+        Ok(owner)
+    }
+
+    pub(super) fn open_for_callbacks(&self) {
+        self.manager.open_cleanup_gate();
+        self.read_after
+            .store(self.manager.tail(), Ordering::Release);
+        self.opened.store(true, Ordering::Release);
     }
 
     pub(crate) fn writable(&self) -> Result<()> {

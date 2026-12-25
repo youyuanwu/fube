@@ -8,71 +8,44 @@ use super::*;
 use crate::{
     kernel::{
         identity,
-        log_truncation_manager::LogTruncationManager,
-        registry::Registry,
         runtime_owner::ProviderOwner,
         state_manager::{RecoveryLifetime, StateManager},
         RecoveredProviders,
     },
     storage::{
         codec::logical_kind, AsyncPhysicalLogWriter, PhysicalLogReader, RecordData, Recovery,
-        RecoveryInfo, StateManagerCheckpoint,
+        RecoveryInfo,
     },
-    IStateProvider2Factory, IStatefulServicePartition,
 };
 use fube_log::RvdWriter;
-use std::path::Path;
 use uuid::Uuid;
 
 impl KernelManager {
-    // Blocking scans run on the recovery caller, never on the service reactor.
-    // The caller owns the recovered providers until Close and must establish
-    // the role and lower binding separately before opening application access.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "persisted replica Open is not enabled")
-    )]
+    // The plan borrows the locked stream throughout redo. Run on a blocking
+    // caller and keep the provider session through the replica's Close.
     pub(in crate::kernel) async fn recover_durable(
         container: RvdWriter,
         stream: Uuid,
-        folder: &Path,
-        identity: (Uuid, i64),
-        partition: Arc<dyn IStatefulServicePartition>,
-        factory: Arc<dyn IStateProvider2Factory>,
-        policy: LogTruncationManager,
-    ) -> Result<(Arc<ProviderOwner>, RecoveredProviders)> {
+        owner: Arc<ProviderOwner>,
+        state: Arc<StateManager>,
+        checkpoints: Arc<CheckpointManager>,
+    ) -> Result<RecoveredProviders> {
+        let manager = &owner.manager;
+        if manager.tail() != 0 {
+            return Err(Error::InvalidInput("durable open repeated"));
+        }
         let reader = PhysicalLogReader::new(container.recovered_logical_stream(stream)?);
         let Recovery::Replay(plan) = reader.recover()? else {
             return Err(Error::Closed);
         };
         let info = plan.info();
-        let folder = folder.canonicalize()?;
-        let files = StateManagerCheckpoint::recover(&folder, identity.0, identity.1, &plan)?;
-        let registry = Registry::new(Some(files.metadata().to_vec()), &[])?;
-        let directory = ProviderDirectory::preinitialized([], Some(registry.clone()))?;
-        registry.metadata.bind(&directory);
-        directory.set_local_callbacks(registry.clone());
-        let manager = Self::with_tail(
-            directory,
-            #[cfg(test)]
-            Arc::new(ControlledLower::new(
-                info.tail_lsn
-                    .checked_add(1)
-                    .ok_or(Error::ResourceLimit("lower LSN exhausted"))?,
-            )),
-            ProcessingRole::Recovery,
-            info.checkpoint_lsn,
-            Arc::new(RetryRuntime::default()),
-            info.tail_lsn,
-            None,
-        );
-        manager.set_role(ReplicaRole::Unknown);
-        let owner = ProviderOwner::new(manager.clone(), registry.clone(), partition, true);
+        let files = state.recover_registry(&plan)?;
+        manager.map.set_covered(info.checkpoint_lsn);
         let pending_head = manager.restore_chains(&reader, info)?;
+        manager.log.restore_progress(info.tail_lsn, &info.vector);
+        manager.operations.reset_progress(info.tail_lsn, 0);
         manager.operations.advance_stable(info.stable_lsn);
-        owner.read_after.store(info.tail_lsn, Ordering::Release);
-        owner.opened.store(true, Ordering::Release);
-        let state = StateManager::new(owner.clone(), Some(factory), identity, folder);
+        owner.open_for_callbacks();
         let providers =
             RecoveredProviders::restore(state, RecoveryLifetime::Kernel(owner.clone()), &plan)
                 .await?;
@@ -85,22 +58,19 @@ impl KernelManager {
                 return Err(Error::InvalidInput("invalid recovery completion marker").uncertain());
             }
         }
-        manager.log.install_durable(
-            &manager,
-            DurableLog {
-                writer,
-                registry,
-                files,
-                policy,
-                vector,
-                pending_head,
-            },
-        );
+        manager.log.install_durable(DurableLog {
+            writer,
+            registry: owner.registry.clone(),
+            files,
+            checkpoints,
+            vector,
+            pending_head,
+        });
         let recovered = manager.information(InformationEvent::Recovered)?;
         recovered.flush.wait().await.as_ref().clone()?;
         recovered.processing.wait().await.as_ref().clone()?;
         recovered.result.wait().await.as_ref().clone()?;
-        Ok((owner, providers))
+        Ok(providers)
     }
 
     fn restore_chains(

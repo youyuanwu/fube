@@ -59,12 +59,15 @@ impl ReplicatedLogManager {
         }
     }
 
-    pub(super) fn install_durable(&self, manager: &Arc<KernelManager>, storage: DurableLog) {
+    pub(super) fn restore_progress(&self, tail: i64, vector: &[ProgressEntry]) {
         let mut state = self.state.lock().unwrap();
-        let last = storage.vector.last().expect("validated V2 progress vector");
-        state.epoch = last.epoch;
-        state.epoch_lsn = last.lsn;
-        self.inner.install_durable(manager, storage, state.tail);
+        let last = vector.last().expect("validated V2 progress vector");
+        *state = LogState::new(tail, last.epoch, last.lsn);
+    }
+
+    pub(super) fn install_durable(&self, storage: DurableLog) {
+        let state = self.state.lock().unwrap();
+        self.inner.install_durable(storage, state.tail);
     }
 
     pub(super) fn tail(&self) -> SequenceNumber {
@@ -109,15 +112,14 @@ impl ReplicatedLogManager {
         }
     }
 
-    pub(super) fn reset_copy(&self, metadata: &CopyMetadata, capacity: usize) -> Result<()> {
-        let mut memory = MemoryLog::new(capacity)?;
-        memory.periodic_times = self
+    pub(super) fn reset_copy(&self, metadata: &CopyMetadata) -> Result<()> {
+        let mut memory = self
             .inner
             .memory()
             .ok_or_else(|| Status::ObjectClosed.error())?
             .lock()
             .unwrap()
-            .periodic_times;
+            .new_copy_log()?;
         memory.indexing(metadata.starting, metadata.starting_epoch)?;
         memory.tail_lsn = metadata.starting;
         memory.vector = metadata.vector.clone();

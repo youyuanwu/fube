@@ -37,7 +37,7 @@ pub(super) struct StateManager {
     directory: Arc<ProviderDirectory>,
     factory: Option<Arc<dyn IStateProvider2Factory>>,
     identity: (uuid::Uuid, i64),
-    work_folder: PathBuf,
+    pub(super) work_folder: PathBuf,
     opened: Mutex<Vec<(StateProviderId, Provider)>>,
 }
 

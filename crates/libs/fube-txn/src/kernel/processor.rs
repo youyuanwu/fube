@@ -91,20 +91,16 @@ impl KernelManager {
                 .unwrap();
         }
     }
-    pub(crate) fn reset_copy_log(
-        &self,
-        metadata: &super::copy_codec::CopyMetadata,
-        capacity: usize,
-    ) -> Result<()> {
+    pub(crate) fn reset_copy_log(&self, metadata: &super::copy_codec::CopyMetadata) -> Result<()> {
         if self.role() != ProcessingRole::Secondary {
             return Err(Status::InvalidOperation.error());
         }
-        self.log.reset_copy(metadata, capacity)?;
+        self.log.reset_copy(metadata)?;
         self.map.reuse();
         self.map.set_covered(metadata.checkpoint);
         self.dispatcher.reset();
         self.operations
-            .reset_copy(metadata.starting, metadata.checkpoint);
+            .reset_progress(metadata.starting, metadata.checkpoint);
         Ok(())
     }
 }
@@ -215,7 +211,7 @@ impl KernelManager {
         covered_prefix: SequenceNumber,
         retry: Arc<RetryRuntime>,
     ) -> Arc<Self> {
-        Self::with_tail(directory, lower, role, covered_prefix, retry, 1, None)
+        Self::with_tail(directory, lower, role, covered_prefix, retry, 1)
     }
 
     pub(super) fn with_tail(
@@ -225,7 +221,6 @@ impl KernelManager {
         covered_prefix: SequenceNumber,
         retry: Arc<RetryRuntime>,
         tail: SequenceNumber,
-        storage: Option<DurableLog>,
     ) -> Arc<Self> {
         let map = Arc::new(TransactionMap::new(covered_prefix));
         let operations = Arc::new(OperationProcessor::new(
@@ -272,10 +267,6 @@ impl KernelManager {
             unregister_error: Mutex::new(None),
         });
         directory.bind(Arc::downgrade(&manager), role);
-        if let Some(storage) = storage {
-            directory.set_local_callbacks(storage.registry.clone());
-            manager.log.install_durable(&manager, storage);
-        }
         manager
     }
 
@@ -334,7 +325,6 @@ impl KernelManager {
             0,
             retry,
             0,
-            None,
         );
         manager.set_role(ReplicaRole::Unknown);
         manager.transactions.enable_limits();

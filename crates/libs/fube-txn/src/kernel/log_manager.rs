@@ -11,7 +11,6 @@ mod durable;
 use super::{
     checkpoint::PhysicalRecord,
     checkpoint_manager::CheckpointManager,
-    log_truncation_manager::LogTruncationManager,
     memory_log::{MemoryLog, ProgressEntry},
     operation_processor::FaultState,
     processor::{Activity, KernelManager},
@@ -37,7 +36,7 @@ pub(super) struct DurableLog {
     pub(super) writer: AsyncPhysicalLogWriter,
     pub(super) registry: Arc<Registry>,
     pub(super) files: StateManagerCheckpoint,
-    pub(super) policy: LogTruncationManager,
+    pub(super) checkpoints: Arc<CheckpointManager>,
     pub(super) vector: Vec<ProgressEntry>,
     pub(super) pending_head: Option<(i64, u64)>,
 }
@@ -135,17 +134,12 @@ impl LogManager {
         self.changed.notify_waiters();
     }
 
-    pub(super) fn install_durable(
-        &self,
-        manager: &Arc<KernelManager>,
-        storage: DurableLog,
-        tail: i64,
-    ) {
+    pub(super) fn install_durable(&self, storage: DurableLog, tail: i64) {
         let mut state = self.state.lock().unwrap();
         assert!(state.durable.is_none() && self.memory().is_none());
         let last_begin = storage.files.begin_position();
         let registry = Arc::new(DurableRegistry {
-            files: Mutex::new(storage.files),
+            files: Mutex::new(Some(storage.files)),
             marked: Mutex::new(None),
         });
         assert!(
@@ -157,7 +151,7 @@ impl LogManager {
             writer: Some(storage.writer),
             running: false,
             registry,
-            checkpoints: CheckpointManager::new(manager, storage.policy),
+            checkpoints: storage.checkpoints,
             last_begin,
             vector: storage.vector,
             pending_head: storage.pending_head,

@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
     kernel::{
+        checkpoint_manager::CheckpointManager,
         log_manager::DurableLog,
         log_truncation_manager::LogTruncationManager,
         point_provider::{CallbackKind, CallbackPlan},
@@ -73,22 +74,22 @@ async fn durable_with_size(
         ..Default::default()
     })
     .unwrap();
-    let manager = KernelManager::with_tail(
+    directory.set_local_callbacks(registry.clone());
+    let manager = KernelManager::established(
         directory,
         Arc::new(ControlledLower::new(2)),
         role,
         0,
         Arc::new(RetryRuntime::default()),
-        1,
-        Some(DurableLog {
-            writer,
-            registry,
-            files,
-            policy,
-            vector,
-            pending_head: None,
-        }),
     );
+    manager.log.install_durable(DurableLog {
+        writer,
+        registry,
+        files,
+        checkpoints: CheckpointManager::new(&manager, policy),
+        vector,
+        pending_head: None,
+    });
     (manager, point, file)
 }
 
