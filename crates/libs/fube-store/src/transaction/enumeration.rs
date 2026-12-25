@@ -152,10 +152,11 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreEnumerator<'_, K, 
             self.current = self
                 .keys
                 .view
-                .conditional_get(
+                .read_value(
                     self.keys.current()?,
                     Some(Duration::from_secs(4)),
                     cancel.clone(),
+                    Some(self.keys.visibility),
                 )
                 .await?;
             if self.current.is_some() {

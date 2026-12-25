@@ -129,6 +129,23 @@ tombstones from the live index without hiding older keys from pinned readers.
 Later writes cannot enter the prepared copy. Live keys, retained snapshots
 and checkpoint images consume memory independently of the V2 log.
 
+## Replacement copy
+
+V2 may reuse a retained provider without another Open or RecoverCheckpoint.
+Following `Store.h:2435-2490`, BeginSettingCurrentState discards the old
+versions, transaction bindings and checkpoint images. The receiver stages
+ordered rows privately. Only End after a protocol-2 Complete frame publishes
+the new rows and makes the installed image available for subsequent copy.
+No old or partial image can be exported during transfer. A malformed frame,
+cancellation or incomplete End requires a fresh Begin before the store can
+accept Apply or checkpoint work again.
+
+This is stricter than native aborted-copy handling. In particular, the
+state-manager optimization that sends only Begin and End to reset a stale
+provider during insert replay (`StateManager.cpp:2178-2212`) is not a
+completed TStore transfer. The Rust provider rejects that sequence rather
+than treating an omitted stream as a valid empty dictionary.
+
 ## Snapshot enumeration
 
 Call `view.set_read_isolation_level(ReadIsolationLevel::Snapshot)` before creating
@@ -151,9 +168,12 @@ follow `Store.h:4708-4855`, `StoreKeysEnumerator.h` and
 visibility LSN and captures the in-range write-set keys. Each advance merges
 these with the current and pinned key indexes, resolving duplicates and deletions in
 favor of local writes. Key-only advancement is synchronous and does not decode
-values. Value advancement reads through the transaction as needed. `current`
-is valid only after a successful advance. Dropping a cursor does not release
-the transaction's snapshot; dispose the transaction when finished.
+values. Both key selection and value lookup use the visibility LSN captured
+at cursor creation. A later point read through another binding can switch
+the transaction back to repeatable reads without changing that cursor or
+having its settings overwritten by the scan. `current` is valid only after
+a successful advance. Dropping a cursor does not release the transaction's
+snapshot; dispose the transaction when finished.
 
 ## Dictionary change notifications
 
@@ -190,6 +210,8 @@ update locks, upgrade ordering, waiter cleanup, abort, conditional writes,
 removal, bounded and unbounded scans, duplicate snapshots and deleted keys
 across checkpoints, nonempty provider copy, secondary replication, callback
 ordering, masks and failure propagation.
+An isolated provider callback test also feeds a real checkpoint through
+successful, interrupted and retried copy installations on the same object.
 
 The three-replica pressure test commits two batches of 42 writes of 200 KiB
 across six keys. Each batch exceeds the default 8 MiB log. All three stores'

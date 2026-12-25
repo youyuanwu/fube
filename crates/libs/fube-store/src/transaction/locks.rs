@@ -47,7 +47,7 @@ impl<K: Ord + Clone, V> State<K, V> {
     ) -> Result<bool> {
         let id = lease.id;
         let current = self.sessions.get(&id).ok_or(Error::Closed)?;
-        if !self.open
+        if !self.ready()
             || !std::ptr::eq(current.lease.as_ref(), lease)
             || current.prime == Some(Mode::Exclusive)
         {

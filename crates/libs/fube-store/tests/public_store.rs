@@ -1345,6 +1345,10 @@ async fn enumeration_pins_visibility_at_creation_and_rejects_disposed_transactio
         .add(1, vec![1], None, Cancellation::default())
         .await
         .unwrap();
+    writes
+        .add(3, vec![3], None, Cancellation::default())
+        .await
+        .unwrap();
     let version = commit(&seed).await;
     let (reader, view) = f.begin();
     view.set_read_isolation_level(ReadIsolationLevel::Snapshot);
@@ -1358,13 +1362,141 @@ async fn enumeration_pins_visibility_at_creation_and_rejects_disposed_transactio
         .add(2, vec![2], None, Cancellation::default())
         .await
         .unwrap();
+    assert!(writes
+        .conditional_update(3, vec![33], Some(version), None, Cancellation::default())
+        .await
+        .unwrap());
     commit(&tx).await;
+    // A dictionary point lookup may change the shared read settings
+    // between creating the snapshot cursor and advancing it.
+    let alias = f
+        .store()
+        .create_or_find_transaction(reader.clone())
+        .unwrap();
+    alias.set_read_isolation_level(ReadIsolationLevel::ReadRepeatable);
+    assert_eq!(
+        alias
+            .conditional_get(&3, None, Cancellation::default())
+            .await
+            .unwrap(),
+        Some((tx.get_commit_sequence_number(), vec![33]))
+    );
     assert!(cursor.move_next(Cancellation::default()).await.unwrap());
     assert_eq!(cursor.current().unwrap(), (&1, (version, &vec![1])));
+    assert!(cursor.move_next(Cancellation::default()).await.unwrap());
+    assert_eq!(cursor.current().unwrap(), (&3, (version, &vec![3])));
     assert!(!cursor.move_next(Cancellation::default()).await.unwrap());
+    assert_eq!(
+        view.read_isolation_level(),
+        ReadIsolationLevel::ReadRepeatable
+    );
+    view.set_read_isolation_level(ReadIsolationLevel::Snapshot);
     let mut keys = view.create_key_enumerator(None, None).await.unwrap();
     reader.dispose().unwrap();
     assert!(keys.move_next().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retained_provider_replaces_its_copy_image_and_fences_an_aborted_transfer() {
+    let partition = Uuid::new_v4();
+    let source = Fixture::primary(partition).await;
+    let mut receipts = Receipts::default();
+    write_batch(&source, &mut receipts, 1..=16).await;
+    let stream = source.store().get_current_state().unwrap().unwrap();
+    let mut frames = Vec::new();
+    while let Some(frame) = stream.get_next(Cancellation::default()).await.unwrap() {
+        frames.push(frame);
+    }
+    stream.dispose().unwrap();
+    assert!(frames.len() > 3, "expected a nonempty source checkpoint");
+
+    // Exercise the provider callbacks in isolation, without resetting the
+    // live replica or asking V2 to publish an incomplete transfer.
+    let factory = StoreFactory::new(
+        TYPE.into(),
+        source.native.execution(),
+        Arc::new(Int32Serializer),
+        Arc::new(BufferSerializer),
+    );
+    let retained = factory
+        .create_store(&FactoryArguments {
+            name: NAME.into(),
+            type_name: TYPE.into(),
+            partition_id: partition,
+            replica_id: 2,
+            state_provider_id: 42,
+            initialization_parameters: None,
+        })
+        .unwrap();
+    retained
+        .initialize(
+            Arc::downgrade(&source.root()),
+            std::path::Path::new("retained"),
+            None,
+        )
+        .unwrap();
+    retained.open(Cancellation::default()).await.unwrap();
+    retained
+        .change_role(ReplicaRole::IdleSecondary, Cancellation::default())
+        .await
+        .unwrap();
+    retained.begin_setting_current_state().await.unwrap();
+    assert!(retained
+        .set_current_state(0, frames[1].clone(), Cancellation::default())
+        .await
+        .is_err());
+    assert!(retained.get_current_state().is_err());
+    assert!(retained
+        .end_setting_current_state(Cancellation::default())
+        .await
+        .is_err());
+    for complete in [true, false, true] {
+        retained.begin_setting_current_state().await.unwrap();
+        assert_eq!(retained.count(), 0);
+        assert!(retained.get_current_state().is_err());
+        let length = frames.len() - usize::from(!complete);
+        for (index, frame) in frames.iter().take(length).enumerate() {
+            retained
+                .set_current_state(index as i64, frame.clone(), Cancellation::default())
+                .await
+                .unwrap();
+        }
+        let end = retained
+            .end_setting_current_state(Cancellation::default())
+            .await;
+        if !complete {
+            assert!(end.is_err());
+            assert_eq!(retained.count(), 0);
+            assert!(retained.get_current_state().is_err());
+            assert!(retained.prepare_checkpoint(99).is_err());
+            continue;
+        }
+        end.unwrap();
+        assert!(retained
+            .complete_checkpoint(Cancellation::default())
+            .await
+            .is_err());
+        assert_eq!(retained.count(), receipts.current.len());
+        let installed = retained.get_current_state().unwrap().unwrap();
+        for frame in &frames {
+            assert_eq!(
+                installed
+                    .get_next(Cancellation::default())
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                Some(frame)
+            );
+        }
+        assert!(installed
+            .get_next(Cancellation::default())
+            .await
+            .unwrap()
+            .is_none());
+        installed.dispose().unwrap();
+        retained.prepare_checkpoint(99).unwrap();
+    }
+    retained.close(Cancellation::default()).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

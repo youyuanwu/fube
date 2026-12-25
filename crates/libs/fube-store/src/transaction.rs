@@ -150,7 +150,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
     fn session(&self, tx: Arc<dyn TransactionBase>) -> Result<Arc<Lease<K, V>>> {
         let id = tx.get_transaction_id();
         let mut state = self.state.lock().unwrap();
-        if !state.open
+        if !state.ready()
             || !matches!(
                 state.role,
                 ReplicaRole::Primary | ReplicaRole::ActiveSecondary
@@ -276,7 +276,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreTransaction<K, V> 
     }
 
     fn writes<'a>(&self, state: &'a crate::State<K, V>) -> Result<&'a BTreeMap<K, Item>> {
-        if !state.open {
+        if !state.ready() {
             return Err(Error::Closed);
         }
         let session = state.sessions.get(&self.lease.id).ok_or(Error::Closed)?;
@@ -296,6 +296,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreTransaction<K, V> 
         key: &K,
         timeout: Option<Duration>,
         cancel: Cancellation,
+        cursor_visibility: Option<i64>,
     ) -> Result<Option<Item>> {
         check_cancel(&cancel)?;
         self.store.check_access(false)?;
@@ -303,14 +304,17 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreTransaction<K, V> 
             Some(item)
         } else {
             let settings = *self.lease.settings.lock().unwrap();
-            let visibility = match settings.isolation {
-                ReadIsolationLevel::Snapshot => {
+            let visibility = match (cursor_visibility, settings.isolation) {
+                (Some(_), _) | (None, ReadIsolationLevel::Snapshot) => {
                     self.store
                         .acquire(&self.lease, None, Mode::Shared, deadline(timeout)?, &cancel)
                         .await?;
-                    self.tx.get_visibility_sequence_number().await?
+                    match cursor_visibility {
+                        Some(version) => version,
+                        None => self.tx.get_visibility_sequence_number().await?,
+                    }
                 }
-                ReadIsolationLevel::ReadRepeatable => {
+                (None, ReadIsolationLevel::ReadRepeatable) => {
                     if !self.tx.get_is_primary_transaction() {
                         return Err(Error::InvalidInput("secondary requires snapshot reads"));
                     }
@@ -341,8 +345,21 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreTransaction<K, V> 
         timeout: Option<Duration>,
         cancel: Cancellation,
     ) -> Result<Option<(i64, V)>> {
+        self.read_value(key, timeout, cancel, None).await
+    }
+
+    async fn read_value(
+        &self,
+        key: &K,
+        timeout: Option<Duration>,
+        cancel: Cancellation,
+        cursor_visibility: Option<i64>,
+    ) -> Result<Option<(i64, V)>> {
         let _guard = self.enter()?;
-        match self.read_item(key, timeout, cancel).await? {
+        match self
+            .read_item(key, timeout, cancel, cursor_visibility)
+            .await?
+        {
             Some(Item {
                 version,
                 value: Some(value),
@@ -361,7 +378,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreTransaction<K, V> 
     ) -> Result<bool> {
         let _guard = self.enter()?;
         Ok(self
-            .read_item(key, timeout, cancel)
+            .read_item(key, timeout, cancel, None)
             .await?
             .is_some_and(|row| row.value.is_some()))
     }

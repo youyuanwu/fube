@@ -85,7 +85,7 @@ impl<K: Ord + Clone, V> StoreFactory<K, V> {
             owner: OnceLock::new(),
             changed: Notify::new(),
             state: Mutex::new(State {
-                open: false,
+                phase: Phase::Closed,
                 role: ReplicaRole::None,
                 handler: None,
                 mask: DictionaryChangeEventMask::ALL,
@@ -94,7 +94,6 @@ impl<K: Ord + Clone, V> StoreFactory<K, V> {
                 versions: VersionIndex::new(BTreeMap::new()),
                 prepared: None,
                 completed: Arc::default(),
-                installing: None,
             }),
         }))
     }
@@ -113,8 +112,16 @@ pub struct Store<K, V> {
     state: Mutex<State<K, V>>,
 }
 
+enum Phase<K> {
+    Closed,
+    Ready,
+    Receiving(copy::Receiver<K>),
+    Decoding,
+    CopyFailed,
+}
+
 struct State<K, V> {
-    open: bool,
+    phase: Phase<K>,
     role: ReplicaRole,
     handler: Option<Arc<dyn IDictionaryChangeHandler<K, V>>>,
     mask: DictionaryChangeEventMask,
@@ -123,7 +130,22 @@ struct State<K, V> {
     versions: VersionIndex<K>,
     prepared: Option<(i64, Arc<[Item]>)>,
     completed: Arc<[Item]>,
-    installing: Option<copy::Receiver<K>>,
+}
+
+impl<K, V> State<K, V> {
+    fn ready(&self) -> bool {
+        matches!(self.phase, Phase::Ready)
+    }
+
+    fn take_receiver(&mut self, next: Phase<K>) -> Result<copy::Receiver<K>> {
+        match std::mem::replace(&mut self.phase, next) {
+            Phase::Receiving(receiver) => Ok(receiver),
+            other => {
+                self.phase = other;
+                Err(Error::InvalidInput("missing TStore BeginCopy"))
+            }
+        }
+    }
 }
 
 impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
@@ -165,7 +187,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
             return Err(Error::Closed);
         }
         let state = self.state.lock().unwrap();
-        if !state.open
+        if !state.ready()
             || role != state.role
             || !matches!(role, ReplicaRole::Primary | ReplicaRole::ActiveSecondary)
         {

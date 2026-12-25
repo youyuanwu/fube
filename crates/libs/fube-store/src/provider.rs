@@ -8,7 +8,7 @@ use crate::{
     codec::{Item, Kind},
     copy,
     transaction::{check_cancel, Lease},
-    Store, VersionIndex,
+    Phase, Store, VersionIndex,
 };
 use fube_runtime::ErrorKind;
 use fube_txn::{
@@ -25,9 +25,8 @@ use std::{
 impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
     fn stop(&self) {
         let mut state = self.state.lock().unwrap();
-        state.open = false;
+        state.phase = Phase::Closed;
         state.sessions.clear();
-        state.installing = None;
         drop(state);
         self.changed.notify_waiters();
     }
@@ -57,7 +56,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
             .transpose()?;
         let (lease, notification) = {
             let mut state = self.state.lock().unwrap();
-            if !state.open || state.installing.is_some() {
+            if !state.ready() {
                 return Err(Error::Closed);
             }
             let lease = match context {
@@ -125,7 +124,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
         Box::pin(async move {
             check_cancel(&cancel)?;
             self.owner()?;
-            self.state.lock().unwrap().open = true;
+            self.state.lock().unwrap().phase = Phase::Ready;
             Ok(())
         })
     }
@@ -145,7 +144,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
         Box::pin(async move {
             // Store.h:1737-1778 fences entry before draining prime holders.
             // Native Close proceeds even when the ten-second drain expires.
-            self.state.lock().unwrap().open = false;
+            self.state.lock().unwrap().phase = Phase::Closed;
             self.changed.notify_waiters();
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
             loop {
@@ -192,6 +191,9 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
 
     fn prepare_checkpoint(&self, lsn: i64) -> Result<()> {
         let mut state = self.state.lock().unwrap();
+        if !state.ready() {
+            return Err(Error::Closed);
+        }
         state.prepared = Some((lsn, state.versions.prepare(lsn)));
         Ok(())
     }
@@ -231,16 +233,29 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
         })
     }
     fn get_current_state(&self) -> Result<Option<Arc<dyn IOperationDataStream>>> {
-        let snapshot = self.state.lock().unwrap().completed.clone();
-        Ok(Some(Arc::new(copy::Stream::new(snapshot))))
+        let state = self.state.lock().unwrap();
+        if !state.ready() {
+            return Err(Error::Closed);
+        }
+        Ok(Some(Arc::new(copy::Stream::new(state.completed.clone()))))
     }
     fn begin_setting_current_state(&self) -> ApiFuture<'_, ()> {
         Box::pin(async move {
             let mut state = self.state.lock().unwrap();
-            if !state.open || state.installing.is_some() {
+            if !matches!(state.phase, Phase::Ready | Phase::CopyFailed)
+                || state.role == ReplicaRole::Primary
+            {
                 return Err(Error::InvalidInput("invalid TStore BeginCopy"));
             }
-            state.installing = Some(copy::Receiver::new());
+            // Store.h:2435-2490 also resets a retained provider, without
+            // requiring a second Open or RecoverCheckpoint.
+            state.phase = Phase::Receiving(copy::Receiver::new());
+            state.sessions.clear();
+            state.versions = VersionIndex::new(Default::default());
+            state.prepared = None;
+            state.completed = Arc::default();
+            drop(state);
+            self.changed.notify_waiters();
             Ok(())
         })
     }
@@ -251,28 +266,31 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
         cancel: Cancellation,
     ) -> ApiFuture<'_, ()> {
         Box::pin(async move {
-            let mut receiver = self
-                .state
-                .lock()
-                .unwrap()
-                .installing
-                .take()
-                .ok_or(Error::InvalidInput("missing TStore BeginCopy"))?;
-            check_cancel(&cancel)?;
-            receiver.push(data, self.keys.as_ref(), self.values.as_ref())?;
-            self.state.lock().unwrap().installing = Some(receiver);
-            Ok(())
+            let mut receiver = self.state.lock().unwrap().take_receiver(Phase::Decoding)?;
+            // Invoke user serializers without the state lock. A concurrent
+            // Close or Abort must not be undone by the returning callback.
+            let result = check_cancel(&cancel)
+                .and_then(|()| receiver.push(data, self.keys.as_ref(), self.values.as_ref()));
+            let mut state = self.state.lock().unwrap();
+            if !matches!(state.phase, Phase::Decoding) {
+                return Err(Error::Closed);
+            }
+            state.phase = if result.is_ok() {
+                Phase::Receiving(receiver)
+            } else {
+                Phase::CopyFailed
+            };
+            result
         })
     }
     fn end_setting_current_state(&self, cancel: Cancellation) -> ApiFuture<'_, ()> {
         Box::pin(async move {
             let mut state = self.state.lock().unwrap();
-            let receiver = state
-                .installing
-                .take()
-                .ok_or(Error::InvalidInput("missing TStore BeginCopy"))?;
+            let receiver = state.take_receiver(Phase::CopyFailed)?;
             check_cancel(&cancel)?;
             state.versions = VersionIndex::new(receiver.finish()?);
+            state.completed = state.versions.prepare(i64::MAX);
+            state.phase = Phase::Ready;
             Ok(())
         })
     }
