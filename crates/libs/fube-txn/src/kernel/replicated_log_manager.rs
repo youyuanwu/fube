@@ -8,15 +8,22 @@
 mod durable;
 
 use super::{
+    checkpoint::{CheckpointActivity, PhysicalRecord},
     copy_codec::{epoch_key, CopyMetadata},
+    log_truncation_manager::LogTruncationManager,
     map::{RecordNode, TransactionMap},
     memory_log::{MemoryLog, ProgressEntry},
     operation_processor::FaultState,
     processor::{Activity, KernelManager, ProcessingRole},
     record::{InformationEvent, Record, RecordKind},
+    registry::{DurableRegistry, Registry},
     status::Status,
+    version::Completion,
 };
-use crate::{storage::AsyncPhysicalLogWriter, Epoch, Error, Result, SequenceNumber};
+use crate::{
+    storage::{AsyncPhysicalLogWriter, StateManagerCheckpoint},
+    Cancellation, Epoch, Error, Result, SequenceNumber,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{atomic::Ordering, Arc, Mutex},
@@ -29,11 +36,32 @@ pub(super) enum Flush {
     Drain,
 }
 
+pub(super) struct DurableLog {
+    pub(super) writer: AsyncPhysicalLogWriter,
+    pub(super) registry: Arc<Registry>,
+    pub(super) files: StateManagerCheckpoint,
+    pub(super) policy: LogTruncationManager,
+}
+
+struct Frame {
+    after: usize,
+    kind: PhysicalRecord,
+    begin: u64,
+    stable: i64,
+    completion: Completion<()>,
+}
+
 struct Durable {
     writer: Option<AsyncPhysicalLogWriter>,
     running: bool,
     requested: usize,
     flushed_lsn: i64,
+    policy: LogTruncationManager,
+    registry: Arc<DurableRegistry>,
+    last_begin: u64,
+    checkpoint: Option<Arc<CheckpointActivity>>,
+    cancel: Cancellation,
+    frame: Option<Frame>,
 }
 
 struct LogState {
@@ -96,18 +124,33 @@ pub(super) struct ReplicatedLogManager {
 }
 
 impl ReplicatedLogManager {
-    pub(super) fn new(tail: SequenceNumber, writer: Option<AsyncPhysicalLogWriter>) -> Self {
+    pub(super) fn new(tail: SequenceNumber, storage: Option<DurableLog>) -> Self {
         let epoch = Epoch {
             data_loss_number: 0,
             configuration_number: 0,
         };
         let mut state = LogState::new(tail, epoch, 0);
-        state.durable = writer.map(|writer| {
+        state.durable = storage.map(|storage| {
+            let last_begin = storage.files.begin_position();
+            let registry = Arc::new(DurableRegistry {
+                files: Mutex::new(storage.files),
+                marked: Mutex::new(None),
+            });
+            assert!(
+                storage.registry.durable.set(registry.clone()).is_ok(),
+                "registry already bound"
+            );
             Box::new(Durable {
-                writer: Some(writer),
+                writer: Some(storage.writer),
                 running: false,
                 requested: 0,
                 flushed_lsn: tail,
+                registry,
+                policy: storage.policy,
+                last_begin,
+                checkpoint: None,
+                cancel: Cancellation::default(),
+                frame: None,
             })
         });
         Self {
@@ -241,6 +284,22 @@ impl ReplicatedLogManager {
         event: InformationEvent,
     ) -> Result<Arc<Activity>> {
         let mut log = self.state.lock().unwrap();
+        if matches!(
+            event,
+            InformationEvent::Closed | InformationEvent::RemovingState
+        ) {
+            if let Some(disk) = log.durable.as_ref() {
+                if let Some(checkpoint) = &disk.checkpoint {
+                    // A final boundary can retire an unstable prepare. Once
+                    // Perform owns the snapshot, publication must finish first.
+                    if checkpoint.abort_if_ready() {
+                        disk.cancel.cancel();
+                    } else if !checkpoint.finished.is_completed() {
+                        return Err(Status::InvalidOperation.error());
+                    }
+                }
+            }
+        }
         let node = RecordNode::new(
             Record {
                 lsn: log.tail,

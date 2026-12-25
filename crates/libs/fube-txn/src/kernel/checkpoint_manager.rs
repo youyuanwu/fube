@@ -83,15 +83,13 @@ pub(super) struct CheckpointManager {
 }
 struct Io {
     lifecycle_applied: std::sync::atomic::AtomicBool,
-    runtime: Weak<VolatileRuntime>,
+    manager: Arc<KernelManager>,
     begin: Arc<Activity>,
     cancel: Cancellation,
     error: Mutex<Option<Error>>,
+    physical: Mutex<Option<Completion<()>>>,
 }
 impl Io {
-    fn runtime(&self) -> Arc<VolatileRuntime> {
-        self.runtime.upgrade().unwrap()
-    }
     fn status_value(&self) -> Result<()> {
         if self.cancel.is_cancelled() && !self.lifecycle_applied.load(Ordering::Acquire) {
             return Err(Status::ObjectClosed.error());
@@ -100,18 +98,9 @@ impl Io {
             .lock()
             .unwrap()
             .clone()
-            .or_else(|| self.runtime().owner.manager.faults.log_error())
-            .or_else(|| self.runtime().owner.manager.faults.service_error())
-            .or_else(|| {
-                self.runtime()
-                    .owner
-                    .manager
-                    .memory()
-                    .unwrap()
-                    .lock()
-                    .unwrap()
-                    .writer_error()
-            })
+            .or_else(|| self.manager.faults.log_error())
+            .or_else(|| self.manager.faults.service_error())
+            .or_else(|| self.manager.memory()?.lock().unwrap().writer_error())
             .map_or(Ok(()), Err)
     }
 }
@@ -143,8 +132,7 @@ impl CheckpointIo for Io {
     }
     fn stability_permission(&self, lsn: i64) -> VoidFuture<'_> {
         Box::pin(async move {
-            let runtime = self.runtime();
-            let manager = &runtime.owner.manager;
+            let manager = &self.manager;
             tokio::select! {
                 result = manager.stable_permission(lsn) => {
                     if let Err(error) = result {
@@ -155,22 +143,27 @@ impl CheckpointIo for Io {
                 _ = self.cancel.cancelled() => {},
             }
             if !self.cancel.is_cancelled() && manager.stable() >= lsn {
-                if let Some(checkpoint) = manager.memory().unwrap().lock().unwrap().pending.as_mut()
-                {
-                    checkpoint.stable = manager.stable();
+                if let Some(memory) = manager.memory() {
+                    if let Some(checkpoint) = memory.lock().unwrap().pending.as_mut() {
+                        checkpoint.stable = manager.stable();
+                    }
                 }
             }
         })
     }
     fn role(&self) -> ProcessingRole {
-        self.runtime().owner.manager.role()
+        self.manager.role()
     }
     fn tail(&self) -> i64 {
-        self.runtime().owner.manager.tail()
+        self.manager.tail()
     }
     fn append(&self, record: PhysicalRecord) -> Result<()> {
-        let runtime = self.runtime();
-        let memory = runtime.owner.manager.memory().unwrap();
+        let Some(memory) = self.manager.memory() else {
+            let position = self.begin.physical_position.load(Ordering::Acquire);
+            let completion = self.manager.checkpoint_frame(record, position)?;
+            *self.physical.lock().unwrap() = Some(completion);
+            return Ok(());
+        };
         let mut memory = memory.lock().unwrap();
         let result = match record {
             PhysicalRecord::EndCheckpoint => memory.end_checkpoint(),
@@ -186,9 +179,15 @@ impl CheckpointIo for Io {
     }
     fn flush(&self, reason: FlushReason) -> VoidFuture<'_> {
         Box::pin(async move {
-            let runtime = self.runtime();
+            let physical = self.physical.lock().unwrap().take();
+            if let Some(completion) = physical {
+                if let Err(error) = completion.wait().await.as_ref() {
+                    self.error.lock().unwrap().get_or_insert(error.clone());
+                }
+                return;
+            }
             let status = self.status_value();
-            if let Some(memory) = runtime.owner.manager.memory() {
+            if let Some(memory) = self.manager.memory() {
                 let mut memory = memory.lock().unwrap();
                 memory.flush();
                 if reason == FlushReason::EndCheckpoint
@@ -204,6 +203,47 @@ impl CheckpointIo for Io {
         Box::pin(async move { self.status_value() })
     }
 }
+
+pub(super) fn start_coordinator(
+    manager: Arc<KernelManager>,
+    lsn: i64,
+    position: u64,
+    cancel: Cancellation,
+    consistency: Arc<tokio::sync::Mutex<()>>,
+    first_copy: bool,
+) -> Result<(
+    Arc<Activity>,
+    Arc<CheckpointCoordinator>,
+    Arc<CheckpointActivity>,
+)> {
+    let node = RecordNode::new(
+        Record {
+            lsn,
+            kind: RecordKind::BeginCheckpoint,
+        },
+        None,
+        None,
+    )?;
+    let begin = Activity::new(node, manager.role() == ProcessingRole::Primary);
+    begin.physical_position.store(position, Ordering::Release);
+    *begin.checkpoint_prepared.lock().unwrap() = Some(Completion::new());
+    let coordinator = CheckpointCoordinator::with_consistency(
+        manager.directory.clone(),
+        Arc::new(Io {
+            lifecycle_applied: std::sync::atomic::AtomicBool::new(false),
+            manager: manager.clone(),
+            begin: begin.clone(),
+            cancel,
+            error: Mutex::new(None),
+            physical: Mutex::new(None),
+        }),
+        manager.faults.clone(),
+        consistency,
+    );
+    let activity = coordinator.start(lsn, first_copy)?;
+    Ok((begin, coordinator, activity))
+}
+
 impl CheckpointManager {
     pub(super) fn new(runtime: Weak<VolatileRuntime>, policy: LogTruncationManager) -> Arc<Self> {
         Arc::new_cyclic(|weak| Self {
@@ -332,32 +372,14 @@ impl CheckpointManager {
             .lock()
             .unwrap()
             .begin_checkpoint(lsn, earliest.record.as_ref())?;
-        let node = RecordNode::new(
-            Record {
-                lsn,
-                kind: RecordKind::BeginCheckpoint,
-            },
-            None,
-            None,
-        )?;
-        let begin = Activity::new(node, manager.role() == ProcessingRole::Primary);
-        begin
-            .physical_position
-            .store(descriptor.begin_position, Ordering::Release);
-        *begin.checkpoint_prepared.lock().unwrap() = Some(Completion::new());
-        let coordinator = CheckpointCoordinator::with_consistency(
-            manager.directory.clone(),
-            Arc::new(Io {
-                lifecycle_applied: std::sync::atomic::AtomicBool::new(false),
-                runtime: self.runtime.clone(),
-                begin: begin.clone(),
-                cancel: pending.cancel.clone(),
-                error: Mutex::new(None),
-            }),
-            manager.faults.clone(),
+        let (begin, coordinator, activity) = start_coordinator(
+            manager,
+            lsn,
+            descriptor.begin_position,
+            pending.cancel.clone(),
             self.consistency.clone(),
-        );
-        let activity = coordinator.start(lsn, first_copy)?;
+            first_copy,
+        )?;
         let guard = (!first_copy).then(|| self.work());
         pending.checkpoint = Some((coordinator, activity.clone()));
         drop(pending);

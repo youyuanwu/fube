@@ -12,7 +12,7 @@ use super::{
     operation_processor::{FaultState, OperationProcessor},
     provider::ProviderDirectory,
     record::{InformationEvent, Record, RecordKind},
-    replicated_log_manager::{Flush, ReplicatedLogManager},
+    replicated_log_manager::{DurableLog, Flush, ReplicatedLogManager},
     runtime_lower::RuntimeLower,
     status::{self, Status},
     transaction::{own, KernelTransaction, RetryRuntime},
@@ -39,6 +39,15 @@ pub(crate) enum ProcessingRole {
     Recovery,
 }
 impl KernelManager {
+    pub(super) fn checkpoint_frame(
+        &self,
+        kind: super::checkpoint::PhysicalRecord,
+        begin: u64,
+    ) -> Result<Completion<()>> {
+        let completion = self.log.checkpoint_frame(kind, begin, self.stable())?;
+        self.flush(Ok(()));
+        Ok(completion)
+    }
     pub(crate) async fn stable_permission(&self, lsn: i64) -> Result<()> {
         self.operations.stable_permission(lsn).await
     }
@@ -222,7 +231,7 @@ impl KernelManager {
         covered_prefix: SequenceNumber,
         retry: Arc<RetryRuntime>,
         tail: SequenceNumber,
-        writer: Option<crate::storage::AsyncPhysicalLogWriter>,
+        storage: Option<DurableLog>,
     ) -> Arc<Self> {
         let map = Arc::new(TransactionMap::new(covered_prefix));
         let operations = Arc::new(OperationProcessor::new(
@@ -232,6 +241,9 @@ impl KernelManager {
             tail,
         ));
         let faults = directory.faults.clone();
+        if let Some(storage) = &storage {
+            directory.set_local_callbacks(storage.registry.clone());
+        }
         let manager = Arc::new_cyclic(|self_weak| Self {
             #[cfg(test)]
             flush_extracted: Mutex::new(None),
@@ -253,7 +265,7 @@ impl KernelManager {
             }),
             #[cfg(test)]
             physical_insertion_pause: Mutex::new(None),
-            log: ReplicatedLogManager::new(tail, writer),
+            log: ReplicatedLogManager::new(tail, storage),
             dispatcher: LogRecordsDispatcher::default(),
             access: Mutex::new(AccessState {
                 application: true,

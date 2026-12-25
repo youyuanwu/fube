@@ -371,10 +371,24 @@ marked groups keep their success. Primary transactions still require Apply
 and quorum before Unlock and caller completion. Secondary flush progress
 can precede Apply. Closed and RemovingState drain and release the writer.
 
+The drain checks the same byte threshold as the volatile log at each
+barrier. If the distance from the last completed BeginCheckpoint exceeds
+the threshold, it inserts a BeginCheckpoint before submitting later writes.
+The snapshot records the progress vector and earliest pending transaction.
+The shared checkpoint coordinator fences dispatch through Prepare and waits
+for stability before Perform. Provider files and the frozen registry rows
+are staged before the writer marks EndCheckpoint. Only then may providers
+complete and the registry replace `StateManager.cpt`. The writer marks
+CompleteCheckpoint last. Later writes can flush during provider callbacks.
+
 The [kernel tests](../../crates/libs/fube-txn/src/kernel/trace_tests/durable.rs)
-start at the marked bootstrap with controlled lower admission and a real
-KTL file. This does not enable persisted replica construction, checkpoint
-scheduling, copy or rejoin. The public runtime still selects the memory log.
+start at the marked bootstrap with controlled lower admission, a real KTL
+file and a real registry checkpoint. They verify that a terminal boundary
+can abort an unstable prepare and that provider completion failure leaves
+the marked End for restart. Once Perform starts, the caller must drain
+the checkpoint before closing. Durable log truncation and deleted-provider
+cleanup are not enabled. The public runtime still selects the memory log;
+persisted replica construction, copy and rejoin remain unsupported.
 
 ### Standalone checkpoint recovery
 

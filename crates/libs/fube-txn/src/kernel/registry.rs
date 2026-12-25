@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-//! Transactional registration, registry replay and volatile checkpoint/copy.
+//! Transactional registration, registry replay, checkpoints and volatile copy.
 //! StateManager.cpp:217-960,2092-2420,4074-4530,5264-5425.
 use super::{
     metadata_manager::{Change, LockKind, MetadataManager, RegistryLock},
@@ -49,6 +49,7 @@ pub(crate) struct Registry {
     runtime: Mutex<Weak<VolatileRuntime>>,
     pub(super) recovery: OnceLock<Weak<StateManager>>,
     pub(super) metadata: Arc<MetadataManager>,
+    pub(super) durable: OnceLock<Arc<DurableRegistry>>,
     #[cfg(test)]
     events: Mutex<Vec<&'static str>>,
     #[cfg(test)]
@@ -58,6 +59,32 @@ pub(crate) struct Registry {
             super::version::Completion<()>,
         )>,
     >,
+}
+
+pub(super) struct DurableRegistry {
+    pub(super) files: Mutex<storage::StateManagerCheckpoint>,
+    pub(super) marked: Mutex<Option<storage::PhysicalRecord>>,
+}
+
+impl DurableRegistry {
+    async fn checkpoint(self: &Arc<Self>, rows: Option<Vec<Metadata>>) -> Result<()> {
+        let record = self
+            .marked
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or(Error::InvalidInput("missing marked registry boundary"))?;
+        let disk = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut files = disk.files.lock().unwrap();
+            match rows {
+                Some(rows) => files.perform_checkpoint(&record, &rows),
+                None => files.complete_marked(&record),
+            }
+        })
+        .await
+        .map_err(|_| Error::Closed.uncertain())?
+    }
 }
 struct Frames {
     packets: Vec<OperationData>,
@@ -87,6 +114,7 @@ impl Registry {
             weak: weak.clone(),
             runtime: Mutex::new(Weak::new()),
             recovery: OnceLock::new(),
+            durable: OnceLock::new(),
             #[cfg(test)]
             remove_discovery_pause: Mutex::new(None),
             metadata,
@@ -603,6 +631,9 @@ impl LocalStateCallbacks for Registry {
     }
     fn perform(&self, _: Cancellation) -> ApiFuture<'_, ()> {
         Box::pin(async move {
+            if let Some(disk) = self.durable.get() {
+                disk.checkpoint(Some(self.metadata.prepared())).await?;
+            }
             #[cfg(test)]
             self.events.lock().unwrap().push("registry-perform-ready");
             Ok(())
@@ -616,6 +647,9 @@ impl LocalStateCallbacks for Registry {
     }
     fn complete(&self, _: Cancellation) -> ApiFuture<'_, ()> {
         Box::pin(async move {
+            if let Some(disk) = self.durable.get() {
+                disk.checkpoint(None).await?;
+            }
             #[cfg(test)]
             self.events.lock().unwrap().push("registry-complete");
             Ok(())
@@ -623,6 +657,10 @@ impl LocalStateCallbacks for Registry {
     }
     fn cleanup(&self, _: Cancellation) -> ApiFuture<'_, ()> {
         Box::pin(async move {
+            // No durable head truncation yet: retain all soft deletes.
+            if self.durable.get().is_some() {
+                return Ok(());
+            }
             self.cleanup_before(self.runtime()?.checkpoints.safe_lsn())
                 .await
         })

@@ -624,6 +624,9 @@ impl MetadataManager {
         let mut state = self.state.lock().unwrap();
         state.published = state.prepared.clone();
     }
+    pub(super) fn prepared(&self) -> Vec<Metadata> {
+        self.state.lock().unwrap().prepared.clone()
+    }
     pub(super) fn snapshot(&self) -> Vec<Metadata> {
         self.state.lock().unwrap().published.clone()
     }

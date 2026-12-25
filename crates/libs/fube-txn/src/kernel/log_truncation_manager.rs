@@ -47,7 +47,11 @@ impl LogTruncationManager {
     pub(super) fn should_checkpoint(&self, log: &MemoryLog) -> bool {
         log.completed
             .as_ref()
-            .is_some_and(|cp| log.tail_position - cp.begin_position > self.checkpoint)
+            .is_some_and(|cp| self.checkpoint_due(log.tail_position, cp.begin_position))
+    }
+
+    pub(super) fn checkpoint_due(&self, tail: u64, begin: u64) -> bool {
+        tail.saturating_sub(begin) > self.checkpoint
     }
 
     pub(super) fn old_transactions(
