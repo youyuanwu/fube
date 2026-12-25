@@ -5,21 +5,36 @@
 //! outside the ordering lock. The transaction map sees admitted records, but
 //! the physical writer and dispatcher see only the contiguous prefix.
 
+mod durable;
+
 use super::{
     copy_codec::{epoch_key, CopyMetadata},
     map::{RecordNode, TransactionMap},
     memory_log::{MemoryLog, ProgressEntry},
     operation_processor::FaultState,
-    processor::{Activity, ProcessingRole},
+    processor::{Activity, KernelManager, ProcessingRole},
     record::{InformationEvent, Record, RecordKind},
     status::Status,
 };
-use crate::{Epoch, Error, Result, SequenceNumber};
+use crate::{storage::AsyncPhysicalLogWriter, Epoch, Error, Result, SequenceNumber};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{atomic::Ordering, Arc, Mutex},
 };
 use tokio::sync::Notify;
+
+pub(super) enum Flush {
+    Idle,
+    Dispatch,
+    Drain,
+}
+
+struct Durable {
+    writer: Option<AsyncPhysicalLogWriter>,
+    running: bool,
+    requested: usize,
+    flushed_lsn: i64,
+}
 
 struct LogState {
     tail: SequenceNumber,
@@ -28,6 +43,7 @@ struct LogState {
     ordered: Vec<Arc<Activity>>,
     queue: BTreeMap<SequenceNumber, Arc<Activity>>,
     flushed: usize,
+    durable: Option<Box<Durable>>,
 }
 
 impl LogState {
@@ -39,6 +55,7 @@ impl LogState {
             ordered: Vec::new(),
             queue: BTreeMap::new(),
             flushed: 0,
+            durable: None,
         }
     }
 
@@ -79,13 +96,22 @@ pub(super) struct ReplicatedLogManager {
 }
 
 impl ReplicatedLogManager {
-    pub(super) fn new(tail: SequenceNumber) -> Self {
+    pub(super) fn new(tail: SequenceNumber, writer: Option<AsyncPhysicalLogWriter>) -> Self {
         let epoch = Epoch {
             data_loss_number: 0,
             configuration_number: 0,
         };
+        let mut state = LogState::new(tail, epoch, 0);
+        state.durable = writer.map(|writer| {
+            Box::new(Durable {
+                writer: Some(writer),
+                running: false,
+                requested: 0,
+                flushed_lsn: tail,
+            })
+        });
         Self {
-            state: Mutex::new(LogState::new(tail, epoch, 0)),
+            state: Mutex::new(state),
             memory: Mutex::new(None),
             changed: Notify::new(),
         }
@@ -477,10 +503,13 @@ impl ReplicatedLogManager {
             if let Some(error) = faults.log_error() {
                 return Err(error);
             }
-            if self
-                .memory()
-                .is_some_and(|memory| memory.lock().unwrap().flushed_lsn >= upto)
-            {
+            let flushed = if let Some(memory) = self.memory() {
+                memory.lock().unwrap().flushed_lsn >= upto
+            } else {
+                let log = self.state.lock().unwrap();
+                log.durable.as_ref().is_some_and(|d| d.flushed_lsn >= upto)
+            };
+            if flushed {
                 return Ok(());
             }
             changed.await;
@@ -489,19 +518,21 @@ impl ReplicatedLogManager {
 
     // Keep extraction and enqueue under the same ordering lock: a racing
     // barrier must not reach dispatch before the prefix it releases.
-    pub(super) fn flush(
-        &self,
-        result: Result<()>,
-        faults: &FaultState,
-        publish: impl FnOnce(Vec<Arc<Activity>>, Result<()>) -> bool,
-    ) -> bool {
+    pub(super) fn flush(&self, manager: &KernelManager, result: Result<()>) -> Flush {
         let mut log = self.state.lock().unwrap();
+        if log.durable.is_some() {
+            return log.request_durable_flush(result);
+        }
         let batch = log.ordered[log.flushed..].to_vec();
-        let failed = faults.log_error().or_else(|| result.err()).or_else(|| {
-            batch
-                .iter()
-                .find_map(|a| a.io_error.lock().unwrap().clone())
-        });
+        let failed = manager
+            .faults
+            .log_error()
+            .or_else(|| result.err())
+            .or_else(|| {
+                batch
+                    .iter()
+                    .find_map(|a| a.io_error.lock().unwrap().clone())
+            });
         if let Some(memory) = self.memory() {
             let mut memory = memory.lock().unwrap();
             if let Some(error) = &failed {
@@ -511,9 +542,13 @@ impl ReplicatedLogManager {
             }
         }
         log.flushed = log.ordered.len();
-        let launch = publish(batch, failed.map_or(Ok(()), Err));
+        let launch = manager.enqueue_flushed(batch, failed.map_or(Ok(()), Err));
         drop(log);
         self.changed.notify_waiters();
-        launch
+        if launch {
+            Flush::Dispatch
+        } else {
+            Flush::Idle
+        }
     }
 }

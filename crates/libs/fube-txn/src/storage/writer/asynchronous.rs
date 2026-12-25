@@ -28,6 +28,8 @@ pub struct AsyncPhysicalLogWriter {
 }
 
 impl AsyncPhysicalLogWriter {
+    pub(crate) const MAX_BATCH: usize = QUEUE_DEPTH;
+
     /// Bootstrap and mark a new V2 stream on the writer thread.
     pub async fn create(container: RvdWriter, id: Uuid) -> Result<Self> {
         Self::start(container, id, true).await
@@ -85,11 +87,24 @@ impl AsyncPhysicalLogWriter {
         &mut self,
         data: RecordData,
     ) -> Result<(PhysicalRecord, ApiFuture<'static, u64>)> {
+        self.submit_ordered(data, None)
+    }
+
+    pub(crate) fn submit_ordered(
+        &mut self,
+        data: RecordData,
+        assigned: Option<i64>,
+    ) -> Result<(PhysicalRecord, ApiFuture<'static, u64>)> {
         let slot = self.sender.try_reserve().map_err(|error| match error {
             mpsc::error::TrySendError::Full(_) => Error::ResourceLimit("V2 flush queue full"),
             mpsc::error::TrySendError::Closed(_) => Error::Closed,
         })?;
         let (record, bytes) = self.state.encode(data)?;
+        if assigned.is_some_and(|lsn| lsn != record.lsn) {
+            return Err(Error::InvalidInput(
+                "V2 writer and replication tails differ",
+            ));
+        }
         let (receipt, result) = oneshot::channel();
         slot.send(Request { bytes, receipt });
         self.state.advance(&record);

@@ -111,7 +111,7 @@ applies to Begin and Operation; End and Barrier still use the ordinary queue.
 The map links records at admission. The writer takes only the contiguous
 prefix, inserting a selected checkpoint at its barrier before draining later
 records. A record beyond a gap may finish replication before it can flush.
-Flush and dispatcher enqueue share the ordering lock; Apply runs outside it.
+Flush publication and dispatcher enqueue share the ordering lock; Apply runs outside it.
 An accepted writer failure remains owned work, not a rejected submission.
 
 Role retirement fences new submissions and waits for outstanding publication
@@ -353,6 +353,28 @@ individual frame. Dropping a receipt cannot cancel an accepted write.
 the writer also drains but does not wait. An I/O failure fences admission,
 fails the group and queued receipts with the first uncertain error, and
 fails `close`. Reopen the log to establish the recoverable prefix.
+
+### Durable kernel dispatch
+
+The [internal durable drain](../../crates/libs/fube-txn/src/kernel/replicated_log_manager/durable.rs)
+connects this writer to the ordinary V2 transaction map, dispatcher and
+operation processor. One task takes bounded batches from the ordered log.
+It checks each assigned LSN before submitting the frame, waits for disk
+outside the ordering lock, then publishes each marked group in order.
+Later flush requests extend the requested prefix without starting another
+drain. An epoch or Information record can share an LSN with a transaction;
+its own byte receipt still gates dispatch.
+
+As in `LoggingReplicatorImpl.cpp:1279-1339`, a failed group reports the
+log error before settling flush waiters and dispatching failures. Earlier
+marked groups keep their success. Primary transactions still require Apply
+and quorum before Unlock and caller completion. Secondary flush progress
+can precede Apply. Closed and RemovingState drain and release the writer.
+
+The [kernel tests](../../crates/libs/fube-txn/src/kernel/trace_tests/durable.rs)
+start at the marked bootstrap with controlled lower admission and a real
+KTL file. This does not enable persisted replica construction, checkpoint
+scheduling, copy or rejoin. The public runtime still selects the memory log.
 
 ### Standalone checkpoint recovery
 

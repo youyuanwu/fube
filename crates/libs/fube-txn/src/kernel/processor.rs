@@ -12,7 +12,7 @@ use super::{
     operation_processor::{FaultState, OperationProcessor},
     provider::ProviderDirectory,
     record::{InformationEvent, Record, RecordKind},
-    replicated_log_manager::ReplicatedLogManager,
+    replicated_log_manager::{Flush, ReplicatedLogManager},
     runtime_lower::RuntimeLower,
     status::{self, Status},
     transaction::{own, KernelTransaction, RetryRuntime},
@@ -212,16 +212,17 @@ impl KernelManager {
         covered_prefix: SequenceNumber,
         retry: Arc<RetryRuntime>,
     ) -> Arc<Self> {
-        Self::with_tail(directory, lower, role, covered_prefix, retry, 1)
+        Self::with_tail(directory, lower, role, covered_prefix, retry, 1, None)
     }
 
-    fn with_tail(
+    pub(super) fn with_tail(
         directory: Arc<ProviderDirectory>,
         #[cfg(test)] lower: Arc<ControlledLower>,
         role: ProcessingRole,
         covered_prefix: SequenceNumber,
         retry: Arc<RetryRuntime>,
         tail: SequenceNumber,
+        writer: Option<crate::storage::AsyncPhysicalLogWriter>,
     ) -> Arc<Self> {
         let map = Arc::new(TransactionMap::new(covered_prefix));
         let operations = Arc::new(OperationProcessor::new(
@@ -252,7 +253,7 @@ impl KernelManager {
             }),
             #[cfg(test)]
             physical_insertion_pause: Mutex::new(None),
-            log: ReplicatedLogManager::new(tail),
+            log: ReplicatedLogManager::new(tail, writer),
             dispatcher: LogRecordsDispatcher::default(),
             access: Mutex::new(AccessState {
                 application: true,
@@ -326,6 +327,7 @@ impl KernelManager {
             0,
             retry,
             0,
+            None,
         );
         manager.set_role(ReplicaRole::Unknown);
         manager.transactions.enable_limits();
@@ -789,28 +791,39 @@ impl KernelManager {
     /// A successful flush buffers records until an explicit native boundary.
     /// Flush neither admits group-commit barriers nor completes quorum.
     pub(crate) fn flush(&self, result: Result<()>) {
-        let launch = self.log.flush(result, &self.faults, |batch, flushed| {
-            #[cfg(test)]
-            if let Some((entered, release)) = self.flush_extracted.lock().unwrap().take() {
-                let _ = entered.send(());
-                release
-                    .recv_timeout(std::time::Duration::from_secs(2))
-                    .expect("flush probe released");
+        match self.log.flush(self, result) {
+            Flush::Idle => {}
+            Flush::Dispatch => self.start_dispatch(),
+            Flush::Drain => {
+                let manager = self.shared();
+                drop(tokio::spawn(async move {
+                    manager.log.drain_durable(&manager).await;
+                }));
             }
-            for activity in &batch {
-                // Native completes each actual owned record with its failed
-                // writer status, then dispatches it (LoggingReplicatorImpl.cpp:
-                // 1306–1337). First global flush result must not hide local I/O.
-                if let Err(error) = &flushed {
-                    self.faults.process_log_error(self.role(), error.clone());
-                }
-                activity.flush.complete(flushed.clone());
-            }
-            self.dispatcher.enqueue(batch, flushed)
-        });
-        if !launch {
-            return;
         }
+    }
+
+    pub(super) fn enqueue_flushed(&self, batch: Vec<Arc<Activity>>, flushed: Result<()>) -> bool {
+        #[cfg(test)]
+        if let Some((entered, release)) = self.flush_extracted.lock().unwrap().take() {
+            let _ = entered.send(());
+            release
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("flush probe released");
+        }
+        for activity in &batch {
+            // Native completes each actual owned record with its failed
+            // writer status, then dispatches it (LoggingReplicatorImpl.cpp:
+            // 1306–1337). First global flush result must not hide local I/O.
+            if let Err(error) = &flushed {
+                self.faults.process_log_error(self.role(), error.clone());
+            }
+            activity.flush.complete(flushed.clone());
+        }
+        self.dispatcher.enqueue(batch, flushed)
+    }
+
+    pub(super) fn start_dispatch(&self) {
         let manager = self.shared();
         drop(own(Box::pin(async move {
             manager.dispatcher.run(&manager.operations).await;
