@@ -3,7 +3,6 @@
 import argparse
 from collections import Counter
 import concurrent.futures
-from contextlib import ExitStack
 import hashlib
 import http.client
 import json
@@ -17,8 +16,9 @@ from urllib.parse import urlsplit
 import uuid
 import xml.etree.ElementTree as ET
 
-from tests.onebox.shared import data, runtime
-from tests.onebox.shared.data import require
+from tests.onebox.shared import bundle as bundles, deployment, observer, process, runtime
+from tests.onebox.shared.commands import require, strict_json
+from tests.onebox.shared.polling import ready, wait_condition
 
 
 APP = "rust-txn-app"
@@ -39,12 +39,30 @@ def source():
             "source_sha256": tree.hexdigest()}
 
 
-def build(bundle):
-    before = source()
-    graph = runtime.run("cargo", "tree", "--locked", "-p", APP, "-e", "normal,features")
-    data.native_free_graph(graph)
+def validate_graph(graph: str) -> None:
+    bundles.native_free_graph(graph)
     require("fube-txn " in graph and 'fube-data feature "qualification"' not in graph,
             "expected public transactional service without qualification hooks")
+
+
+def load_bundle(directory: Path) -> dict:
+    receipt = bundles.read_manifest(directory, set(FILES), filename="receipt.json")
+    require(set(receipt) == {"head", "dirty", "source_sha256", "graph", "sha256"}
+            and isinstance(receipt["head"], str) and re.fullmatch(r"[a-f0-9]{40}", receipt["head"])
+            and type(receipt["dirty"]) is bool and isinstance(receipt["source_sha256"], str)
+            and re.fullmatch(r"[a-f0-9]{64}", receipt["source_sha256"]), "invalid transaction build receipt")
+    validate_graph(receipt["graph"])
+    bundles.verify_hashes(directory, receipt["sha256"], set(FILES), {APP, OBSERVER})
+    bundles.check_template(directory / "pkg/ApplicationManifest.xml")
+    for name in (APP, OBSERVER):
+        bundles.elf_identity(directory / name, "native-free")
+    return receipt
+
+
+def build(bundle: Path) -> None:
+    before = source()
+    graph = runtime.run("cargo", "tree", "--locked", "-p", APP, "-e", "normal,features")
+    validate_graph(graph)
     built = runtime.run("cargo", "build", "--locked", "--message-format=json", "-j", "1",
                         "-p", APP, "-p", "fube-client", "--bin", APP, "--example", OBSERVER, timeout=900)
     binaries = [Path(record["executable"]) for record in map(json.loads, built.splitlines())
@@ -52,47 +70,34 @@ def build(bundle):
     require(len(binaries) == 2 and {path.name for path in binaries} == {APP, OBSERVER}, "missing transaction build output")
     require(before == source(), "source changed during build")
     bundle.mkdir(parents=True, exist_ok=False)
-    shutil.copytree(PKG, bundle / "pkg")
-    shutil.copy2(PKG.parent / "launch.py", bundle / "launch.py")
-    for binary in binaries:
-        data.elf_identity(binary, "native-free")
-        shutil.copy2(binary, bundle / binary.name)
+    bundles.copy_files(bundle, {
+        **{binary.name: binary for binary in binaries},
+        **{name: PKG.parent / name for name in FILES if name not in (APP, OBSERVER)},
+    })
+    for name in FILES:
+        (bundle / name).chmod(0o755 if name in (APP, OBSERVER) else 0o644)
     receipt = dict(before, graph=graph, sha256={name: runtime.digest(bundle / name) for name in FILES})
-    (bundle / "receipt.json").write_text(json.dumps(receipt, indent=2))
+    with bundles.publish(bundle / "receipt.json", receipt):
+        load_bundle(bundle)
+        require(before == source(), "source changed during transaction packaging")
 
 
-def deploy(allocation, bundle, result, attempts):
-    run_id, app, name = result["run_id"], result["application"], result["type_name"]
-    remote = "/var/lib/sf-node/fube-rust-runtime-" + run_id
-    allocation.sf("cluster", "select", "--endpoint", "http://127.0.0.1:19080")
-    for kind, expected in (("list", app), ("type-list", name)):
-        require(not any(v["name"] == expected for v in runtime.items(allocation.sf("application", kind))),
-                "minted transaction identity collision")
-    with tempfile.TemporaryDirectory() as tmp:
-        package = Path(tmp) / "pkg"
-        for filename in FILES:
-            if filename == OBSERVER:
-                continue
-            executable = filename in {APP, "launch.py"}
-            target = (package / "RustRuntimeService/Code" / filename if executable else Path(tmp) / filename)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(bundle / filename, target)
-            target.chmod(0o755 if executable else 0o644)
-            require(runtime.digest(target) == result["build"]["sha256"][filename], "transaction package drift")
-        manifest = package / "ApplicationManifest.xml"
-        tree = ET.parse(manifest)
-        tree.getroot().set("ApplicationTypeName", name)
-        tree.write(manifest, encoding="utf-8", xml_declaration=True)
-        result["upload_paths"] = [remote]
-        runtime.run("docker", "cp", str(package), f"{allocation.verify()}:{remote}")
-    allocation.sf("application", "upload", "--path", remote)
-    attempts["provision"] = True
-    allocation.sf("application", "provision", "--application-type-build-path", remote.rsplit("/", 1)[1])
-    attempts["provision_completed"] = True
-    attempts["create"] = True
-    allocation.sf("application", "create", "--app-name", app, "--app-type", name,
-                  "--app-version", result["version"])
-    attempts["create_completed"] = True
+def package(bundle, directory, result):
+    source = directory / "pkg"
+    for filename in FILES:
+        if filename == OBSERVER:
+            continue
+        executable = filename in {APP, "launch.py"}
+        target = source / "RustRuntimeService/Code" / filename if executable else directory / filename
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(bundle / filename, target)
+        target.chmod(0o755 if executable else 0o644)
+        require(runtime.digest(target) == result["build"]["sha256"][filename], "transaction package drift")
+    manifest = source / "ApplicationManifest.xml"
+    tree = ET.parse(manifest)
+    tree.getroot().set("ApplicationTypeName", result["type_name"])
+    tree.write(manifest, encoding="utf-8", xml_declaration=True)
+    return source
 
 
 def post(endpoint, action, expected=200):
@@ -106,8 +111,10 @@ def post(endpoint, action, expected=200):
         response = connection.getresponse()
         body = response.read(16385)
         require(len(body) <= 16384, "oversized transaction reply")
-        reply = data.strict_json(body.decode())
+        reply = strict_json(body.decode())
         require(response.status == expected, f"{action}: HTTP {response.status}: {reply}")
+        if expected != 200:
+            reply["http_status"] = response.status
         return reply
     finally:
         connection.close()
@@ -144,27 +151,28 @@ def validate_held_apply(before, held):
 def validate(value, service, commits, previous=None):
     require(value["observer"] == "fube-client" and value["service"] == service, "service drift")
     partition = value["native_partition"]
-    require((partition["target"], partition["minimum"], partition["status"]) == (3, 2, "Ready"),
-            "native 3/2 partition not ready")
+    ready((partition["target"], partition["minimum"], partition["status"]) == (3, 2, "Ready"),
+          "native 3/2 partition not ready")
     replicas = value["replicas"]
-    require(sorted(r["role"] for r in replicas) == ["ActiveSecondary", "ActiveSecondary", "Primary"]
-            and all(r["status"] == "Ready" for r in replicas)
-            and len({r["node"] for r in replicas}) == 3
+    ready(sorted(r["role"] for r in replicas) == ["ActiveSecondary", "ActiveSecondary", "Primary"]
+          and all(r["status"] == "Ready" and r.get("rpc") for r in replicas), "incomplete native replica set")
+    require(len({r["node"] for r in replicas}) == 3
             and len({r["replica"] for r in replicas}) == 3
-            and all(r.get("rpc") for r in replicas)
-            and len({r["rpc"]["pid"] for r in replicas}) == 3, "incomplete native replica set")
+            and len({r["rpc"]["pid"] for r in replicas}) == 3, "duplicate native placement or process")
     primary = value["primary"]
     # FM reports the primary epoch, not the full configuration epoch.
     loss, configuration = primary["rpc"]["epoch"]
-    require(primary["resolver"] == "fube-client" and primary["rpc"]["writable"]
-            and (loss, configuration & ~0xFFFFFFFF) == runtime.epoch_of(value)
-            and primary["native_pid"] == primary["rpc"]["pid"], "no authoritative primary")
+    require(primary["resolver"] == "fube-client" and primary["native_pid"] == primary["rpc"]["pid"],
+            "primary resolver or process mismatch")
+    ready(primary["rpc"]["writable"] and (loss, configuration & ~0xFFFFFFFF) == observer.epoch_of(value),
+          "no authoritative primary")
     settings = primary["rpc"]["settings"]
     require(settings["provider_operations"] == 1 and settings["checkpoint_mb"] == settings["min_log_mb"] == 1
             and settings["memory_bytes"] == 8 * 1024 * 1024, "unexpected transaction storage profile")
     reference = primary["rpc"]["provider"]
     if commits is not None:
-        require(reference is not None and reference["id"] > 0, "primary provider not ready")
+        ready(reference is not None, "primary provider not ready")
+        require(reference["id"] > 0, "invalid primary provider ID")
         validate_markers(reference["markers"], commits)
         if previous is not None:
             require(previous["id"] == reference["id"] and all(
@@ -178,19 +186,20 @@ def validate(value, service, commits, previous=None):
                 and rpc["service_address"] == replica["address"]
                 and replica["deployed"]["service_type_name"] == "RustTxnType"
                 and replica["deployed"]["host_process_id"] == rpc["pid"]
-                and rpc["replica"] == replica["replica"] and rpc["role"] == replica["role"]
-                and 0 <= rpc["stable"] <= rpc["tail"]
-                and rpc["node"] == replica["node"] and rpc["readable"]
-                and rpc["writable"] is is_primary
-                and replica["service_http_status"] == (200 if is_primary else 503)
-                and (replica["address"] == primary["endpoint"]) == is_primary,
-                "native and transactional roles or access disagree")
+                and rpc["replica"] == replica["replica"] and rpc["node"] == replica["node"]
+                and 0 <= rpc["stable"] <= rpc["tail"], "transaction replica identity or progress mismatch")
+        ready(rpc["role"] == replica["role"] and rpc["readable"] and rpc["writable"] is is_primary
+              and replica["service_http_status"] == (200 if is_primary else 503)
+              and (replica["address"] == primary["endpoint"]) == is_primary,
+              "native and transactional roles or access disagree")
         if commits is not None:
             probe = rpc["provider"]
-            require(probe is not None and probe["id"] == reference["id"]
-                    and probe["markers"] == reference["markers"],
-                    "provider identities or Apply traces differ")
-            require(rpc["tail"] >= max(commits.values(), default=0), "commit beyond replica tail")
+            ready(probe is not None, "replica provider not ready")
+            require(probe["id"] == reference["id"] and all(
+                reference["markers"].get(key) == pair for key, pair in probe["markers"].items()
+            ), "provider identities or Apply traces differ")
+            ready(probe["markers"] == reference["markers"] and rpc["tail"] >= max(commits.values(), default=0),
+                  "replica has not applied all committed markers")
     return value
 
 
@@ -206,7 +215,7 @@ class Workload:
     def snapshot(self):
         self.allocation.verify()
         require(runtime.digest(self.observer) == self.result["build"]["sha256"][OBSERVER], "observer drift")
-        value = runtime.stateful_observe(self.service, observer=self.observer)
+        value = observer.snapshot(self.observer, self.service)
         self.result["last_observation"] = value
         return value
 
@@ -214,7 +223,7 @@ class Workload:
         def check():
             value = validate(self.snapshot(), self.service, self.commits, self.previous_provider)
             return value if accept(value) else False
-        value = runtime.wait_condition(check, label, 180)
+        value = wait_condition(check, label, 180)
         self.result["observations"][label] = value
         self.previous_provider = value["primary"]["rpc"]["provider"]
         print(label, value["primary"]["rpc"]["node"], value["primary"]["rpc"]["tail"], flush=True)
@@ -235,38 +244,31 @@ class Workload:
         return reply
 
     def process(self, replica):
-        package = data.deployed_code_package(self.allocation, self.service, replica)
-        digest = self.result["build"]["sha256"][APP]
-        expected = {"native_pid": replica["rpc"]["pid"],
-                    "native_entry_point": package["MainEntryPoint"]["EntryPointLocation"],
-                    "host": replica["rpc"]["host"], "node": replica["node"],
-                    "application": self.result["application"], "kind": "rust",
-                    "engine_name": APP, "engine_sha256": digest, "launcher_name": "launch.py",
-                    "launcher_sha256": self.result["build"]["sha256"]["launch.py"]}
-        expected["captured"] = data.inspect_process(self.allocation, expected)
+        package = process.deployed_code_package(self.allocation, self.service, replica)
+        hashes = self.result["build"]["sha256"]
+        expected = process.expected(self.service, replica, package, kind="rust", engine=APP,
+                                    engine_sha256=hashes[APP], launcher="launch.py",
+                                    launcher_sha256=hashes["launch.py"])
+        expected["captured"] = process.inspect_process(self.allocation, expected)
         self.result["processes"].append(expected)
         return expected
 
     def remove(self, value, replica):
-        require(replica in value["replicas"] and replica["replica"] > 0 and value["service"] == self.service,
-                "unbound replica removal")
-        self.allocation.sf("replica", "remove", "--node-name", replica["node"],
-                           "--partition-id", value["partition"], "--replica-id", str(replica["replica"]))
-        runtime.wait_native_replica_absent(self.observer, self.service, replica["node"], replica["replica"])
+        observer.remove_replica(self.allocation, self.service, value, replica)
+        observer.wait_absent(self.observer, self.service, replica["node"], replica["replica"])
 
     def move(self, before):
         target = next(r["node"] for r in before["replicas"] if r["role"] == "ActiveSecondary")
         old = before["primary"]["endpoint"]
-        self.result["move"] = data.strict_json(runtime.run(
-            str(self.observer), "127.0.0.1:19000", self.service, "--move-primary", target, timeout=75))
+        self.result["move"] = observer.move_primary(self.observer, self.service, before, target)
         after = self.wait("no_write_promotion", lambda v:
-                          v["primary"]["rpc"]["node"] == target and runtime.epoch_of(v) > runtime.epoch_of(before)
+                          v["primary"]["rpc"]["node"] == target and observer.epoch_of(v) > observer.epoch_of(before)
                           and v["primary"]["rpc"]["stable"] > before["primary"]["rpc"]["tail"])
         require(any(r["address"] == old and r["role"] == "ActiveSecondary" for r in after["replicas"]),
                 "former primary was replaced rather than demoted")
         rejected = post(old, "write/250", expected=503)
         require(rejected["outcome"] == "not-writable", "former primary did not fence writes")
-        self.result["access_loss"] = rejected
+        self.result["access_loss"] = {**rejected, "endpoint": old}
         return after
 
     def interrupted_copy(self, before):
@@ -286,14 +288,12 @@ class Workload:
                         continue
                     # FM can leave the address empty throughout InBuild. Require
                     # the independent RA deployment and the actual idle route.
-                    inventory = data.strict_json(runtime.run(
-                        str(self.observer), "127.0.0.1:19000", self.service,
-                        "--deployed-replicas", replica["node"], timeout=10))
+                    inventory = observer.deployed(self.observer, self.service, replica["node"], timeout=10)
                     for deployed in inventory["deployed"]:
                         if (deployed["replica_id"] != replica["replica"]
                                 or deployed["partition_id"] != value["partition"] or not deployed["address"]):
                             continue
-                        status, rpc = data.request(deployed["address"], "diagnostics")
+                        status, rpc = observer.request(deployed["address"], "diagnostics")
                         require(status == 200 and rpc["replica"] == replica["replica"]
                                 and rpc["node"] == replica["node"] and rpc["pid"] == deployed["host_process_id"]
                                 and rpc["role"] == "IdleSecondary" and not rpc["writable"] and not rpc["readable"],
@@ -301,7 +301,7 @@ class Workload:
                         self.result["held_destination"] = {"deployed": deployed, "rpc": rpc}
                         return value, replica
                 return False
-            value, interrupted = runtime.wait_condition(building, "held Full copy", 15)
+            value, interrupted = wait_condition(building, "held Full copy", 15)
             self.result["observations"]["held_copy"] = value
             self.remove(value, interrupted)
         finally:
@@ -314,24 +314,32 @@ class Workload:
         endpoint = before["primary"]["endpoint"]
         secondaries = [self.process(r) for r in before["replicas"] if r["role"] == "ActiveSecondary"]
         actions = self.result["quorum_actions"] = []
-        def signal(expected, action):
-            response = data.inspect_process(self.allocation, expected, action)
-            actions.append({"action": action, "pid": response["pid"], "start_ticks": response["start_ticks"]})
+        paused = process.PausedProcesses(self.allocation)
+        def record(response):
+            actions.append({key: response[key] for key in ("action", "pid", "start_ticks")})
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            with ExitStack() as cleanup:
+            try:
                 for expected in secondaries:
-                    cleanup.callback(signal, expected, "resume")
-                    signal(expected, "pause")
+                    record(paused.pause(expected))
                 future = pool.submit(self.command, endpoint, "write/210", [210])
                 def applied():
-                    status, rpc = data.request(endpoint, "diagnostics")
+                    status, rpc = observer.request(endpoint, "diagnostics")
                     return rpc if status == 200 and "210" in rpc["provider"]["markers"] else False
-                rpc = runtime.wait_condition(applied, "Apply without quorum", 5)
+                rpc = wait_condition(applied, "Apply without quorum", 5)
+                started = time.monotonic()
                 done, _ = concurrent.futures.wait([future], timeout=0.5)
                 require(not done, "write completed without quorum")
+                self.result["pending_without_quorum_seconds"] = time.monotonic() - started
                 validate_held_apply(before["primary"]["rpc"], rpc)
                 self.result["without_quorum"] = rpc
+            finally:
+                for response in paused.resume():
+                    if "error" in response:
+                        self.result["errors"].append("process resume: " + response["error"])
+                    else:
+                        record(response)
+                require(not paused.pending, "owned process resume not confirmed")
             future.result(timeout=25)
         after = self.wait("quorum_restored", lambda v: v["primary"]["rpc"]["stable"] >= self.commits["210"])
         require({r["rpc"]["host"] for r in before["replicas"]} == {r["rpc"]["host"] for r in after["replicas"]},
@@ -374,7 +382,7 @@ class Workload:
                            and all(r["rpc"]["tail"] >= pending["tail"] for r in v["replicas"]))
         victim = next(r for r in before["replicas"] if r["role"] == "Primary")
         self.remove(before, victim)
-        after = self.wait("pending_failover", lambda v: runtime.epoch_of(v) > runtime.epoch_of(before)
+        after = self.wait("pending_failover", lambda v: observer.epoch_of(v) > observer.epoch_of(before)
                           and v["primary"]["endpoint"] != endpoint and v["primary"]["rpc"]["stable"] > pending["tail"])
         self.command(after["primary"]["endpoint"], "write/222", [222])
         final = self.wait("post_failover")
@@ -384,33 +392,41 @@ class Workload:
 
 def qualify(args):
     require(re.fullmatch(r"[a-z][a-z0-9-]{0,39}", args.name), "invalid onebox name")
-    receipt = data.strict_json((args.bundle / "receipt.json").read_text())
-    for name in FILES:
-        require(runtime.digest(args.bundle / name) == receipt["sha256"][name], "bundle drift")
+    receipt = load_bundle(args.bundle)
     owner = args.owner_file.read_text().strip().removeprefix("owner=")
     require(re.fullmatch(r"[a-f0-9]{32}", owner), "invalid allocation capability")
     allocation = runtime.Allocation(args.name, owner)
+    with args.report.open("x") as report:
+        execute(allocation, args.bundle, receipt, report=report)
+
+
+def execute(allocation, directory: Path, receipt: dict, *, report=None) -> dict:
     token = uuid.uuid4().hex
     result = {"status": "FAIL", "build": receipt, "run_id": token, "sf_version": "11.8.121.4",
               "application": "fabric:/FubeTxn" + token, "type_name": "FubeTxn" + token + "Type",
               "version": "1.0", "container": allocation.container_id, "started": time.time(),
               "harness_sha256": runtime.digest(Path(__file__)),
+              **bundles.script_digests(bundles.SHARED_SCRIPTS),
               "observations": {}, "processes": [], "calls": [], "errors": [], "cleanup": {}}
-    attempts = dict.fromkeys(("provision", "provision_completed", "create", "create_completed"), False)
-    with args.report.open("x") as report:
+    installed = deployment.Deployment(result["version"])
+    with tempfile.TemporaryDirectory() as tmp:
         try:
-            deploy(allocation, args.bundle, result, attempts)
-            Workload(allocation, args.bundle, result).run()
-        except Exception as error:
-            result["errors"].append(str(error))
+            installed.install(allocation, package(directory, Path(tmp), result), result)
+            Workload(allocation, directory, result).run()
+        except (Exception, KeyboardInterrupt) as error:
+            result["errors"].append(f"{type(error).__name__}: {error}")
+            if getattr(error, "__notes__", None):
+                result["qualification_recovery_notes"] = list(error.__notes__)
             raise
         finally:
-            runtime.cleanup_deployment(allocation, result, attempts)
+            installed.cleanup(allocation, result)
             result["finished"] = time.time()
-            if not result["errors"] and "post_failover" in result["observations"]:
+            if installed.cleanup_complete and not result["errors"] and "post_failover" in result["observations"]:
                 result["status"] = "PASS"
-            json.dump(result, report, indent=2)
+            if report is not None:
+                json.dump(result, report, indent=2)
     require(result["status"] == "PASS", str(result["errors"]))
+    return result
 
 
 def main():

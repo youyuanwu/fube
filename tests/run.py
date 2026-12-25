@@ -35,16 +35,19 @@ def command(suite, args):
         if suite["resource"] == "onebox":
             needed(args, "name", "report_dir", "config_dir", "fixture_owner")
         return result
-    if kind in ("data", "legacy"):
+    if kind in ("data", "legacy", "txn"):
         needed(args, "name", "owner", "prebuilt", "report_dir")
+        directory = args.prebuilt
+        if args.partition is not None:
+            directory /= "txn" if kind == "txn" else "data"
         report = str(args.report_dir / suite["report"])
         if kind == "data":
             return [sys.executable, "-m", "tests.onebox.shared.data", args.name,
-                    "--existing-owner", args.owner, "--prebuilt", str(args.prebuilt),
+                    "--existing-owner", args.owner, "--prebuilt", str(directory),
                     "--profile", suite["profile"], "--report", report, "--summary"]
         needed(args, "producer")
-        return [sys.executable, "-m", "tests.onebox.shared.ci", "legacy",
-                "--name", args.name, "--owner", args.owner, "--prebuilt", str(args.prebuilt),
+        return [sys.executable, "-m", "tests.onebox.shared.ci", kind,
+                "--name", args.name, "--owner", args.owner, "--prebuilt", str(directory),
                 "--producer", str(args.producer), "--report", report]
     result = [sys.executable, "-m", "tests.native_runtime.runner", suite["action"]]
     needed(args, "prebuilt")
@@ -90,7 +93,7 @@ def execute(selected, args, manifest_hash):
                 environment = None
                 if native:
                     environment, archive_hash = native_environment(suite, args)
-                elif suite["kind"] in ("data", "legacy"):
+                elif suite["kind"] in ("data", "legacy", "txn"):
                     (args.report_dir / suite["report"]).parent.mkdir(parents=True, exist_ok=True)
                 if suite["kind"] == "unittest":
                     loader = unittest.TestLoader()

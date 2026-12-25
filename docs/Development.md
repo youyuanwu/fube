@@ -31,13 +31,17 @@ tests/
       shared/                      CI receipts, aggregation, partition routing
   native_runtime/runner.py         clusterless native acceptance
   onebox/
-    client_runtime/__main__.py     client-runtime partition alias
-    native_data/__main__.py        native-data partition alias
+    client_runtime/                partition alias, client and runtime validators
+    native_data/                   partition alias, V1 workload and validator
+    txn.py, txn_validation.py      volatile V2 workload and receipt validator
     shared/
-      data.py                     replication harness and bundle producer
-      runtime.py                  runtime harness and bundle producer
-      ci.py                       input validation, local behavioral checks, cleanup
-      fixture.py                  partition-owned onebox startup and finalization
+      bundle.py                    shared artifact checks
+      data.py                      replication runner and bundle producer
+      runtime.py                   runtime harness and bundle producer
+      evidence.py                  bounded receipt I/O and JSON projection
+      provenance.py                checkout, producer and artifact verification
+      ci.py                        CLI, suite dispatch and emergency cleanup
+      fixture.py                   partition-owned onebox startup and finalization
 ```
 
 The two onebox directory names map to the existing `client-runtime` and
@@ -126,8 +130,12 @@ The [Rust producer](../.github/workflows/rust-build.yaml) builds all workspace
 binaries/examples and a workspace-wide, all-target/all-feature nextest archive.
 It uses Ubuntu 22.04 x86-64 so its native executables also run on the oldest
 acceptance runner, rather than depending on Ubuntu 24.04's newer glibc.
-It publishes `rust-tests`, `fube-data-binaries`, `rust-runtime-binaries` and
-`native-runtime-binaries`. Tar bundles preserve executable permissions.
+It publishes `rust-tests`, `onebox-binaries` and `native-runtime-binaries`.
+The single `onebox-binaries.tar` contains `data/` (V1, including the runtime
+bundle in `data/legacy/`) and `txn/` (V2). V1 and the standalone native
+runtime are packaged first. V2 is built separately without workspace-wide
+features so the service does not inherit qualification hooks. Each subtree
+keeps its own observer executable and hashes. Tar bundles preserve executable permissions.
 These stable artifact names are overwritten only when the producer rebuilds;
 consumers verify their bytes against the selected producer receipt.
 
@@ -667,10 +675,28 @@ python3 -m tests.onebox.shared.data data-full-01 --prebuilt build/data-binaries 
 Dependent scenarios stay sequential within a profile. `mixed` is not simply
 `full` minus legacy: its data-loss auxiliary policy differs. `--summary` bounds
 console output only; the complete structured report is still written.
-The version-2 strict data bundle includes exact executable, package, launcher,
-source and dependency metadata. It is not interchangeable with the version-3
-empty-state bundle. Missing/tampered inputs fail before allocation; qualification
-never invokes Cargo. CI builds the native-backed oracle upstream. Linux
+
+The [data runner](../tests/onebox/shared/data.py) handles bundles, deployment
+and reporting. The [V1 workload](../tests/onebox/native_data/workload.py)
+orders the scenarios around one [client and write ledger](../tests/onebox/native_data/client.py).
+The [copy scenarios](../tests/onebox/native_data/copy.py) check that at least
+100 commits overlap both observed `InBuild` and copy-horizon intervals.
+Copy and ACK delays are reset on scenario exit, including partial setup.
+[Wire evidence](../tests/onebox/native_data/wire.py) distinguishes delivery
+from rejection. [Data-loss scenarios](../tests/onebox/native_data/data_loss.py)
+own their auxiliary services and block deployment cleanup while a native
+fault operation remains unresolved. The suite manifest lists required
+coverage, not execution order: ledger saturation must run last.
+
+The [shared bundle checks](../tests/onebox/shared/bundle.py) enforce bounded
+metadata, unique JSON keys, exact file and directory inventories, regular
+files, executable access, hashes and empty ownership templates. Producers
+reload their output before accepting a receipt. The version-2 data bundle
+adds exact modes, dependency graphs and ELF evidence, and embeds the
+version-3 empty-state bundle. The standalone [V2 workload](runtime/FubeTxn.md#onebox-workload)
+has its own smaller receipt and does not require an oracle. These layouts
+are not interchangeable. Missing/tampered inputs fail before allocation;
+qualification never invokes Cargo. CI builds the native-backed oracle upstream. Linux
 quality checks run independently; standalone acceptance consumes the same producer.
 
 Only the named oracle loads native SF libraries; `fube-data`, `fube-runtime` and
@@ -704,20 +730,21 @@ on **different hosted runners**. They never share a mutable cluster, daemon,
 application or port namespace:
 
 - **client-runtime**: all five archived native-client tests, complete Rust14
-  data, then the existing hardened full legacy empty-state/stateless suite.
+  data, the hardened full legacy empty-state/stateless suite, then the
+  [V2 transactional workload](runtime/FubeTxn.md#onebox-workload) on the same allocation.
 - **native-data**: the complete baseline 17-case mixed-native data chain,
   including both replication directions, held copy-ACK negatives, no-write
   moves, stale-frame ingress, failures and the original full-data auxiliary
   policy. No dependent scenario is sliced across workers.
 
 The existing **Linux onebox native client** check requires every build/test job
-to succeed: **Rust14 + native-data17 + hardened legacy1 =32 namespaced profile
+to succeed: **Rust14 + native-data17 + hardened legacy1 + txn1 = 33 namespaced profile
 assertions**, plus five archived native tests. A partial report cannot label
 itself full. Native-client reports retain their actual heterogeneous schemas;
 seven internal clear-client cases are not seven native tests.
 
 The upstream producer publishes its attempt-bound receipt outside the immutable
-bundle. [`shared/ci.py`](../tests/onebox/shared/ci.py) verifies actual checkout/tree,
+bundle. [Producer verification](../tests/onebox/shared/provenance.py) checks actual checkout/tree,
 PR head versus nullable merge, run/attempt, tar/archive/manifests and executable
 hashes before allocation. Each worker retains its immutable original creation
 capability through partial failure, checks behavioral results locally, verifies
@@ -726,11 +753,47 @@ container/volume/network absence during teardown. Missing/failed/skipped work
 or cleanup cannot become green. The final gate checks job outcomes, including
 all independent Rust/Python checks and standalone native acceptance.
 
-Legacy dispatch reuses the strict outer/nested loaders and
-`NativeDataDeploymentPolicy`, including both package versions. The direct
+For `tests.run --partition`, pass the extracted onebox root as `--prebuilt`
+and the combined archive as `--bundle-tar`. The single-suite commands still
+take the individual `data/` or `txn/` directory. Both workers verify the
+combined archive; neither compiles Rust.
+
+The [CI adapter](../tests/onebox/shared/ci.py) dispatches the
+[native client](../tests/onebox/client_runtime/client_validation.py),
+[runtime](../tests/onebox/client_runtime/runtime_validation.py),
+[V1](../tests/onebox/native_data/validation.py) and
+[V2](../tests/onebox/txn_validation.py) validators. To recheck saved
+runtime or V1 reports, use [evidence.read](../tests/onebox/shared/evidence.py)
+with `REPORT` and the validator's `LEGACY_SPEC` or `DATA_SPEC`, then pass the
+projected report and its original producer inputs to `validate_legacy` or
+`validate_data` (also supplying the V1 profile). The validators check the
+recorded head against those inputs, not the replay shell's environment.
+Replaying a receipt is not a new deployment or a replacement for the
+worker's allocation and execution-window checks.
+
+V1, the hardened legacy runtime and the V2 workload share
+[application deployment](../tests/onebox/shared/deployment.py). Each install
+checks the original allocation, reserves and verifies upload staging, then
+captures the provisioned manifest generation and native application instance.
+Cleanup requires those original identities, not just matching names or
+parameters. Ambiguous mutations without original proof retain resources for
+recovery and fail the run. Keep deployment reports private.
+
+The [stateful observer](../tests/onebox/shared/observer.py) checks native
+inventory identity and binds primary moves and non-force removals to the
+observed service and partition. [Polling](../tests/onebox/shared/polling.py)
+retries pending conditions, explicit `NotReady` results and failed/timed-out
+read commands, not arbitrary `RuntimeError` exceptions. Mutations run outside
+polling. V1 and V2 [process probes](../tests/onebox/shared/process.py) retain
+each captured secondary before requesting a pause. A lost reply still requires
+resume against the same process, never a replacement.
+
+Legacy dispatch uses the strict outer/nested loaders and
+`NativeDataDeploymentPolicy` to supply both package versions. The direct
 nested-bundle `tests.onebox.shared.runtime` CLI is not a substitute for this hardened
-CI adapter. Use `--profile full` above for local combined qualification.
-`python3 -m tests.onebox.shared.ci --help` describes input verification, legacy
+CI adapter. Use `--profile full` above for local V1 plus legacy qualification;
+it does not run V2.
+`python3 -m tests.onebox.shared.ci --help` describes input verification, legacy and V2
 execution and cleanup commands. The old `seal` and `aggregate` commands have
 been removed.
 

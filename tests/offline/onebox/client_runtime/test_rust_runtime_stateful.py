@@ -7,7 +7,7 @@ import subprocess
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
-from tests.onebox.shared import runtime
+from tests.onebox.shared import observer, runtime
 
 
 def snapshot():
@@ -64,15 +64,15 @@ class StatefulEvidenceTests(unittest.TestCase):
         value={"observer":"fube-client","node":"N0010","service":"fabric:/Owned/Stateful",
                "fixture_contacted":False,"deployed":[{"replica_id":7}]}
         def once(check,*_):return check()
-        with patch.object(runtime,"wait_condition",side_effect=once),patch.object(runtime,"run",side_effect=lambda *_args,**_kwargs:json.dumps(value)):
-            self.assertFalse(runtime.wait_native_replica_absent(Path("observer"),value["service"],value["node"],7))
+        with patch.object(observer,"wait_condition",side_effect=once),patch.object(observer,"run",side_effect=lambda *_args,**_kwargs:json.dumps(value)):
+            self.assertFalse(observer.wait_absent(Path("observer"),value["service"],value["node"],7))
             value["deployed"]=[]
-            self.assertEqual(runtime.wait_native_replica_absent(Path("observer"),value["service"],value["node"],7),value)
+            self.assertEqual(observer.wait_absent(Path("observer"),value["service"],value["node"],7),value)
             for mutation in [dict(observer="fixture"),dict(fixture_contacted=True),dict(deployed=[{"replica_id":"7"}])]:
                 bad={**value,**mutation}
-                with patch.object(runtime,"run",return_value=json.dumps(bad)):
+                with patch.object(observer,"run",return_value=json.dumps(bad)):
                     with self.assertRaises(RuntimeError):
-                        runtime.wait_native_replica_absent(Path("observer"),value["service"],value["node"],7)
+                        observer.wait_absent(Path("observer"),value["service"],value["node"],7)
 
     def test_three_replica_proof_requires_distinct_native_placements_and_secondary_route_denial(self):
         value=snapshot()

@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -21,7 +22,8 @@ import uuid
 from unittest.mock import MagicMock, patch
 import xml.etree.ElementTree as ET
 
-from tests.onebox.shared import data
+from tests.onebox.native_data import client as v1, copy as copy_scenario, wire, workload
+from tests.onebox.shared import bundle as bundles, data, deployment, observer, process
 
 
 GRAPHS = {
@@ -41,8 +43,8 @@ def executable(name):
 
 
 def store_generation(expected, generation=(131510254310497004, 23, 25769803776)):
-    return {"StoreFiles": [{"StoreRelativePath": data.type_store_path(expected),
-                           "FileVersion": dict(zip(data.TYPE_IDENTITY_METHOD["native_generation_fields"],
+    return {"StoreFiles": [{"StoreRelativePath": deployment.type_store_path(expected),
+                           "FileVersion": dict(zip(deployment.TYPE_IDENTITY_METHOD["native_generation_fields"],
                                                    map(str, generation)))}], "StoreFolders": []}
 
 
@@ -51,9 +53,10 @@ class ProjectFiles(unittest.TestCase):
         self.root = data.ROOT / "build/fube-data-unit" / uuid.uuid4().hex
         self.root.mkdir(parents=True, exist_ok=False)
         self.addCleanup(shutil.rmtree, self.root)
-        reader = patch.object(data.runtime, "run", side_effect=self.readelf_only)
-        reader.start()
-        self.addCleanup(reader.stop)
+        for module in (data.runtime, bundles):
+            reader = patch.object(module, "run", side_effect=self.readelf_only)
+            reader.start()
+            self.addCleanup(reader.stop)
 
     @staticmethod
     def readelf_only(*args, **kwargs):
@@ -110,7 +113,7 @@ class ProjectFiles(unittest.TestCase):
         metadata = {
             "version": data.BUNDLE_VERSION, "profile": data.BUNDLE_PROFILE, "source_revision": "a" * 40,
             "dependency_graphs": copy.deepcopy(GRAPHS),
-            "elf": {name: data.elf_identity(directory / "bin" / name, data.CLASSIFICATIONS[name])
+            "elf": {name: bundles.elf_identity(directory / "bin" / name, data.CLASSIFICATIONS[name])
                     for name in data.ENGINES},
             "artifacts": {name: {"sha256": data.runtime.digest(directory / name), "mode": mode}
                           for name, mode in data.expected_files().items()},
@@ -238,7 +241,7 @@ class BundleTests(ProjectFiles):
                     result = self.cli(directory, report=f"legacy-owner-{number}.json")
                 create.assert_not_called()
                 allocation.assert_not_called()
-                self.assertIn("legacy bundle ownership parameters must be absent or empty", result["errors"][0])
+                self.assertIn("ownership parameter templates before allocation", result["errors"][0])
 
     def test_extra_missing_symlink_fifo_tamper_and_modes_are_rejected(self):
         for case in ("extra-file", "extra-dir", "missing", "symlink", "fifo", "tamper",
@@ -301,10 +304,10 @@ class BundleTests(ProjectFiles):
 
     def test_native_dynamic_import_is_rejected_for_production_only(self):
         path = self.bundle() / "bin/rust-runtime-app"
-        with patch.object(data.runtime, "run", return_value=DYNAMIC + "libFabricRuntime.so"):
+        with patch.object(bundles, "run", return_value=DYNAMIC + "libFabricRuntime.so"):
             with self.assertRaisesRegex(RuntimeError, "native-free ELF"):
-                data.elf_identity(path, "native-free")
-            self.assertEqual(data.elf_identity(path, "native-classic-dynamic")["classification"], "native-classic-dynamic")
+                bundles.elf_identity(path, "native-free")
+            self.assertEqual(bundles.elf_identity(path, "native-classic-dynamic")["classification"], "native-classic-dynamic")
 
     def test_nested_legacy_loader_remains_strict(self):
         directory = self.bundle()
@@ -676,11 +679,11 @@ class NativeIdentityTests(unittest.TestCase):
                     "data_loss_number": 1,
                     "configuration_number": 2 << 32,
                 }
-                data.assert_data(value, value["service"], True, target,
+                v1.assert_data(value, value["service"], True, target,
                                  1 if target == 1 else 2)
                 rpc["native_epoch"] = {"data_loss": 1, "configuration": 2 << 32}
                 with self.assertRaises(RuntimeError):
-                    data.assert_data(value, value["service"], True, target,
+                    v1.assert_data(value, value["service"], True, target,
                                      1 if target == 1 else 2)
 
     def test_native_secondary_callback_epoch_can_remain_unknown_after_real_progress(self):
@@ -689,46 +692,46 @@ class NativeIdentityTests(unittest.TestCase):
         rpc["native_epoch"]=None
         rpc["native_current_progress"]=0
         rpc["engine"]["progress"]["received"]=0
-        data.assert_data(value,value["service"],True)
+        v1.assert_data(value,value["service"],True)
         rpc["state"]["last"]=1
         rpc["state"]["values"]={"key":"value"}
         rpc["state"]["results"]={"request":1}
         rpc["native_current_progress"]=1
         rpc["engine"]["progress"]["received"]=1
-        data.assert_data(value,value["service"],True)
+        v1.assert_data(value,value["service"],True)
         self.assertIsNone(rpc["native_epoch"])
         rpc["native_epoch"]={"data_loss_number":1,"configuration_number":1 << 32}
-        data.assert_data(value,value["service"],True)
+        v1.assert_data(value,value["service"],True)
         rpc["native_epoch"]={"data_loss_number":2,"configuration_number":2 << 32}
         with self.assertRaises(RuntimeError):
-            data.assert_data(value,value["service"],True)
+            v1.assert_data(value,value["service"],True)
         for index in (0,1):
             current=observation()
             current["replicas"][index]["rpc"]["native_epoch"]=None
             with self.assertRaises(RuntimeError):
-                data.assert_data(current,current["service"],True)
+                v1.assert_data(current,current["service"],True)
 
     def test_primary_refresh_allows_real_quorum_while_replacement_is_in_build(self):
         value=observation()
         value["replicas"][1]={"node":"N0020","replica":11,"role":"IdleSecondary","status":"InBuild","address":""}
         with self.assertRaises(RuntimeError):
-            data.assert_data(value,value["service"],True)
-        data.assert_data(value,value["service"],True,require_full=False)
+            v1.assert_data(value,value["service"],True)
+        v1.assert_data(value,value["service"],True,require_full=False)
         # This is availability only, never a full mixed-partition qualification.
         value["replicas"][2]["rpc"]["write_status"]="NoWriteQuorum"
         value["primary"]["rpc"]["write_status"]="NoWriteQuorum"
         value["replicas"][0]["rpc"]["write_status"]="NoWriteQuorum"
         with self.assertRaises(RuntimeError):
-            data.assert_data(value,value["service"],True,require_full=False)
+            v1.assert_data(value,value["service"],True,require_full=False)
 
     def test_real_native_and_rust_roles_and_null_native_endopen_are_distinct(self):
         value = observation()
-        self.assertIs(data.assert_data(value, value["service"], True), value)
+        self.assertIs(v1.assert_data(value, value["service"], True), value)
         self.assertIsNone(value["replicas"][0]["rpc"]["replication_address"])
         rust = observation(False)
-        data.assert_data(rust, rust["service"], False)
+        v1.assert_data(rust, rust["service"], False)
         native_singleton = observation(True, 1)
-        data.assert_data(native_singleton, native_singleton["service"], True, 1, 1)
+        v1.assert_data(native_singleton, native_singleton["service"], True, 1, 1)
 
     def test_mismatched_deployment_process_service_role_epoch_and_ack_flag_fail_closed(self):
         mutations = [
@@ -752,10 +755,10 @@ class NativeIdentityTests(unittest.TestCase):
             value = observation()
             action(value)
             with self.assertRaises(RuntimeError):
-                data.assert_data(value, value["service"], True)
+                v1.assert_data(value, value["service"], True)
 
     def test_initialization_is_sdk_integer_bytes_not_base64_and_placement_is_real_nodes(self):
-        description = data.service_description("fabric:/Owned", "fabric:/Owned/Data", data.MIXED_NODES)
+        description = v1.service_description("fabric:/Owned", "fabric:/Owned/Data", data.MIXED_NODES)
         self.assertEqual(description["InitializationData"], list(b"fube-data-v1"))
         self.assertEqual(description["PartitionDescription"], {"PartitionScheme": "Singleton"})
         self.assertFalse(description["HasPersistedState"])
@@ -763,7 +766,7 @@ class NativeIdentityTests(unittest.TestCase):
                          "NodeName == N0010 || NodeName == N0020 || NodeName == N0030")
         allocation = MagicMock()
         allocation.execute.return_value = '{"http_status":202,"body":""}'
-        data.create_data_service(allocation, "fabric:/Owned", "fabric:/Owned/Data", data.MIXED_NODES)
+        v1.create_data_service(allocation, "fabric:/Owned", "fabric:/Owned/Data", data.MIXED_NODES)
         args = allocation.execute.call_args.args
         self.assertEqual(args[:2], ("python3", "-c"))
         self.assertIn("/Applications/Owned/$/GetServices/$/Create?api-version=6.0", args)
@@ -774,7 +777,7 @@ class NativeIdentityTests(unittest.TestCase):
         for endpoint in ("127.0.0.1:32000+actor", "tcp://127.0.0.1:32000/",
                          "http://127.0.0.1:32000/not-service", "http://user@127.0.0.1:2/owner/service"):
             with self.assertRaises(RuntimeError):
-                data.request(endpoint, "diagnostics")
+                observer.request(endpoint, "diagnostics")
 
     def test_process_expected_comes_from_native_code_query_not_self_reported_exe(self):
         value = observation(False)
@@ -791,26 +794,26 @@ class NativeIdentityTests(unittest.TestCase):
         }}
         with patch.object(data.runtime, "native_read", return_value=[package]), \
              patch.object(data.runtime, "digest", return_value="a" * 64):
-            expected = data.process_expected(MagicMock(), bundle, value["service"], replica, False)
+            expected = v1.process_expected(MagicMock(), bundle, value["service"], replica, False)
             self.assertEqual(expected["native_entry_point"], "/native/deployed/rust-runtime-app")
             self.assertEqual(expected["engine_name"], "rust-runtime-app")
             self.assertEqual(expected["native_entry_point_instance"], 77)
             self.assertEqual(expected["engine_sha256"], "a" * 64)
             self.assertEqual(expected["launcher_sha256"], "a" * 64)
             package["MainEntryPoint"]["ProcessId"] = "100"
-            self.assertEqual(data.process_expected(
+            self.assertEqual(v1.process_expected(
                 MagicMock(), bundle, value["service"], replica, False)["native_pid"], 100)
             package["MainEntryPoint"]["ProcessId"] = 999
             with self.assertRaises(RuntimeError):
-                data.process_expected(MagicMock(), bundle, value["service"], replica, False)
+                v1.process_expected(MagicMock(), bundle, value["service"], replica, False)
 
     def test_native_rest_pid_normalization_preserves_strict_identity(self):
         for value in (1, 100, 2**31 - 1, "1", "100", str(2**31 - 1)):
-            self.assertEqual(data.native_process_id(value), int(value))
+            self.assertEqual(process.native_process_id(value), int(value))
         for value in (None, True, False, 0, -1, 2**31, "0", "-1", "+1", " 1", "1 ",
                       "01", "1.0", "1\n", str(2**31), "9" * 100):
             with self.subTest(value=value), self.assertRaises(RuntimeError):
-                data.native_process_id(value)
+                process.native_process_id(value)
 
 
 class CopyAckGateTests(unittest.TestCase):
@@ -823,17 +826,17 @@ class CopyAckGateTests(unittest.TestCase):
         expected = [replica["replica"] for replica in value["replicas"] if replica["role"] == "ActiveSecondary"]
         source["engine"]["peers"] = [{"replica": replica, "received": 20, "applied": 20,
             "native_catchup_prefix": 20, "building": False, "cleanup_required": False} for replica in expected]
-        self.assertTrue(data.no_write_native_acks(value, 20))
+        self.assertTrue(workload.no_write_native_acks(value, 20))
         for field in ("received", "applied"):
             altered = copy.deepcopy(value)
             altered["primary"]["rpc"]["engine"]["peers"][0][field] = 0
-            self.assertFalse(data.no_write_native_acks(altered, 20))
+            self.assertFalse(workload.no_write_native_acks(altered, 20))
         altered = copy.deepcopy(value)
         altered["primary"]["rpc"]["engine"]["progress"]["assigned"] = 21
-        self.assertFalse(data.no_write_native_acks(altered, 20))
+        self.assertFalse(workload.no_write_native_acks(altered, 20))
         altered = copy.deepcopy(value)
         altered["primary"]["rpc"]["engine"]["peers"].pop()
-        self.assertFalse(data.no_write_native_acks(altered, 20))
+        self.assertFalse(workload.no_write_native_acks(altered, 20))
 
     def fixture(self, primary_kind):
         before = observation()
@@ -859,16 +862,16 @@ class CopyAckGateTests(unittest.TestCase):
             "copy_applied": 6, "copy_finish": 8, "applied": 0, "building": True}]
         primary["native_copy_horizons"] = [{"requested_horizon": 5, "enumeration_end": True}]
         primary["state"]["last"] = 8
-        qualification = data.Qualification(MagicMock(), MagicMock(), {"application": "fabric:/Owned"}, True)
+        qualification = workload.Qualification(MagicMock(), MagicMock(), {"application": "fabric:/Owned"}, True)
         evidence = {}
-        return data.CopyAckGate(qualification, before, removed, evidence), value, destination, rpc
+        return copy_scenario.CopyAckGate(qualification, before, removed, evidence), value, destination, rpc
 
     def test_both_native_directions_require_bracketed_inbuild_then_explicit_release_and_same_ready_ledger(self):
         for primary_kind in ("rust", "native-classic-v1"):
             gate, value, destination, rpc = self.fixture(primary_kind)
             gate.qualification.hook = MagicMock(return_value={"qualification_only": True})
-            with patch.object(data, "request", return_value=(200, rpc)), \
-                 patch.object(data.time, "monotonic", side_effect=[1, 2, 3.2, 3.3]):
+            with patch.object(observer, "request", return_value=(200, rpc)), \
+                 patch.object(time, "monotonic", side_effect=[1, 2, 3.2, 3.3]):
                 gate.observe(value, 0)
                 self.assertEqual(gate.qualification.hook_identities[gate.endpoint],
                     {"node": destination["node"], "replica": destination["replica"],
@@ -895,22 +898,22 @@ class CopyAckGateTests(unittest.TestCase):
     def test_receive_eos_without_actual_held_ack_or_native_not_ready_never_passes(self):
         for primary_kind in ("rust", "native-classic-v1"):
             gate, value, replica, rpc = self.fixture(primary_kind)
-            data.CopyAckGate.negative(value, replica, rpc)
+            copy_scenario.CopyAckGate.negative(value, replica, rpc)
             for key, changed in (("held", False), ("copy_end_received", False), ("acknowledged", True),
                                  ("released", True), ("boundary", 0), ("sequence", None)):
                 altered = copy.deepcopy(rpc)
                 altered["copy_ack_hold"][key] = changed
-                with self.subTest(key=key), self.assertRaises(data.MissingEvidence):
-                    data.CopyAckGate.negative(value, replica, altered)
+                with self.subTest(key=key), self.assertRaises(v1.MissingEvidence):
+                    copy_scenario.CopyAckGate.negative(value, replica, altered)
             for key in ("expired", "cancelled"):
                 altered = copy.deepcopy(rpc)
                 altered["copy_ack_hold"][key] = True
                 with self.assertRaises(RuntimeError):
-                    data.CopyAckGate.negative(value, replica, altered)
+                    copy_scenario.CopyAckGate.negative(value, replica, altered)
             replica["status"] = "Ready"
             with self.assertRaisesRegex(RuntimeError, "before destination copy ACK release"):
-                data.CopyAckGate.negative(value, replica, rpc)
-            with self.assertRaises(data.MissingEvidence):
+                copy_scenario.CopyAckGate.negative(value, replica, rpc)
+            with self.assertRaises(v1.MissingEvidence):
                 gate.complete(value, {"last": 8})
 
     def test_missing_source_eos_and_receive_only_source_completion_are_refused(self):
@@ -920,19 +923,19 @@ class CopyAckGateTests(unittest.TestCase):
             if primary_kind == "rust":
                 primary["engine"]["peers"][0]["copy_applied"] = -1
                 with self.assertRaisesRegex(RuntimeError, "receive-only"):
-                    data.CopyAckGate.negative(value, replica, rpc)
+                    copy_scenario.CopyAckGate.negative(value, replica, rpc)
                 primary["engine"]["peers"][0]["copy_received"] = 6
             else:
                 primary["native_copy_horizons"][0]["enumeration_end"] = False
-            with self.assertRaises(data.MissingEvidence):
-                data.CopyAckGate.negative(value, replica, rpc)
+            with self.assertRaises(v1.MissingEvidence):
+                copy_scenario.CopyAckGate.negative(value, replica, rpc)
 
     def test_inbuild_discovery_and_release_never_rebind_to_a_different_incarnation(self):
         gate, value, _, rpc = self.fixture("rust")
         gate.qualification.hook = MagicMock()
         drifted = copy.deepcopy(rpc)
         drifted["incarnation"] = "different"
-        with patch.object(data, "request", side_effect=[(200, rpc), (200, drifted)]):
+        with patch.object(observer, "request", side_effect=[(200, rpc), (200, drifted)]):
             with self.assertRaisesRegex(RuntimeError, "lifetime drifted"):
                 gate.observe(value, 0)
         self.assertFalse(gate.released)
@@ -950,15 +953,55 @@ class CopyAckGateTests(unittest.TestCase):
             q = gate.qualification
             with patch.object(q, "wait", return_value=value), patch.object(q, "move", return_value=value), \
                  patch.object(q, "writes"), patch.object(q, "apply_ack_delay"), \
-                 patch.object(q, "copy") as copying, patch.object(q, "converge", return_value=value):
+                 patch.object(copy_scenario, "run") as copying, patch.object(q, "converge", return_value=value):
                 q.direction(kind, {})
             copying.assert_called_once()
             self.assertIs(copying.call_args.kwargs["hold_copy_ack"], True)
 
 
 class WorkloadTests(unittest.TestCase):
+    def test_partial_delay_setup_resets_only_attempted_hooks_before_next_scenario(self):
+        before = observation()
+        before["primary"]["rpc"]["state"]["last"] = 1
+        for name, action in (("ack_delay_ms", "ack"), ("copy_delay_ms", "copy")):
+            with self.subTest(name=name):
+                run = workload.Qualification(MagicMock(), MagicMock(), {"application": "fabric:/Owned"}, True)
+                calls = []
+                def reply(endpoint, operation, parameters):
+                    value = parameters[name]
+                    calls.append((endpoint, value))
+                    if len(calls) == 2:
+                        raise TimeoutError("lost hook reply")
+                    return 200, {"qualification_only": True, name: value}
+                evidence = {}
+                with patch.object(run, "converge", return_value=before), \
+                     patch.object(observer, "request", side_effect=reply), \
+                     self.assertRaisesRegex(TimeoutError, "lost hook reply"):
+                    if action == "copy":
+                        copy_scenario.run(run, evidence, move_during_copy=True)
+                    else:
+                        run.apply_ack_delay(evidence)
+                self.assertEqual(calls[2:], [(endpoint, 0) for endpoint, _ in calls[:2]])
+                self.assertEqual(len(evidence["hook_cleanup"]), 2)
+                self.assertFalse(run.hooks)
+
+    def test_copy_removal_failure_releases_source_delay_without_starting_writes(self):
+        before = observation()
+        before["primary"]["rpc"]["state"]["last"] = 1
+        run = workload.Qualification(MagicMock(), MagicMock(), {"application": "fabric:/Owned"}, True)
+        evidence = {}
+        with patch.object(run, "converge", return_value=before), patch.object(run, "writes") as writes, \
+             patch.object(observer, "remove_replica", side_effect=RuntimeError("removal refused")), \
+             patch.object(observer, "request", side_effect=[
+                 (200, {"qualification_only": True, "copy_delay_ms": delay}) for delay in (20, 0)]), \
+             self.assertRaisesRegex(RuntimeError, "removal refused"):
+            copy_scenario.run(run, evidence)
+        writes.assert_not_called()
+        self.assertFalse(run.hooks)
+        self.assertEqual(evidence["hook_cleanup"][0]["reset"]["copy_delay_ms"], 0)
+
     def test_ambiguous_retry_keeps_sequence_and_never_undoes_or_creates_new_identity(self):
-        ledger = data.Ledger()
+        ledger = v1.Ledger()
         record = ledger.mutation("operation")
         ledger.reply(record, 202, {"request_id": "operation", "outcome": "ambiguous", "sequence": 7})
         ledger.reply(record, 200, {"request_id": "operation", "outcome": "committed", "sequence": 7})
@@ -970,7 +1013,7 @@ class WorkloadTests(unittest.TestCase):
             ledger.reply(record, 503, {"request_id": "operation", "outcome": "rejected", "sequence": 7})
 
     def test_independent_map_ledger_comparison_requires_every_successful_id_and_value(self):
-        ledger = data.Ledger()
+        ledger = v1.Ledger()
         record = ledger.mutation("id-1")
         ledger.reply(record, 200, {"request_id": "id-1", "outcome": "committed", "sequence": 9})
         value = observation()
@@ -982,8 +1025,8 @@ class WorkloadTests(unittest.TestCase):
             ledger.compare(value)
 
     def test_client_caches_primary_and_refreshes_only_on_definite_rejection_or_ambiguous_poll(self):
-        ledger = data.Ledger()
-        client = data.Client(MagicMock(), "fabric:/Owned/Data", False, ledger)
+        ledger = v1.Ledger()
+        client = v1.Client(MagicMock(), "fabric:/Owned/Data", False, ledger)
         client.endpoint = "http://old:20/data/owner/service"
         def refresh():
             client.endpoint = "http://new:21/data/owner/service"
@@ -993,9 +1036,9 @@ class WorkloadTests(unittest.TestCase):
             (200, {"request_id": "one", "outcome": "committed", "sequence": 2}),
             (200, {"request_id": "two", "outcome": "committed", "sequence": 3}),
         ]
-        with patch.object(data, "request", side_effect=replies) as request, \
+        with patch.object(observer, "request", side_effect=replies) as request, \
              patch.object(client, "refresh", side_effect=refresh) as resolver, \
-             patch.object(data.time, "sleep"):
+             patch.object(time, "sleep"):
             client.write("one")
             client.write("two")
         self.assertEqual(resolver.call_count, 2)
@@ -1009,25 +1052,38 @@ class WorkloadTests(unittest.TestCase):
         value["replicas"][0].update(status="InBuild", replica=30)
         value["replicas"][1]["rpc"]["engine"]["peers"] = [
             {"replica": 30, "copy_horizon": 100, "copy_finish": 200, "address": "native-control+actor"}]
-        evidence = data.Qualification.copy_evidence([{"at_monotonic": 10, "native": value}], removed)
+        evidence = copy_scenario.copy_evidence([{"at_monotonic": 10, "native": value}], removed)
         self.assertEqual(evidence["native_in_build"][0]["replica"], 30)
         self.assertEqual(evidence["horizons"][0]["copy_horizon"], 100)
         value["replicas"][1]["rpc"]["engine"]["peers"] = []
-        self.assertFalse(data.Qualification.copy_evidence([{"at_monotonic": 10, "native": value}], removed)["horizons"])
+        self.assertFalse(copy_scenario.copy_evidence([{"at_monotonic": 10, "native": value}], removed)["horizons"])
+
+    def test_copy_window_counts_only_commits_inside_both_observed_intervals(self):
+        live = {"native_in_build": [{"at": 1}, {"at": 101}],
+                "horizons": [{"at": 2, "copy_horizon": 10}, {"at": 102, "copy_horizon": 10}]}
+        writes = {"successful": 102, "started_at_monotonic": 0, "finished_at_monotonic": 105,
+                  "commit_times_monotonic": list(range(1, 103)),
+                  "sequences": list(range(9, 111))}
+        copy_scenario.verify_live_writes(live, writes)
+        self.assertEqual(live["commits_inside_observed_build_horizon_window"], 100)
+        with self.assertRaisesRegex(RuntimeError, "100 commits"):
+            copy_scenario.verify_live_writes(live, {**writes, "commit_times_monotonic": list(range(3, 105))})
+        with self.assertRaisesRegex(RuntimeError, "100 writes beyond"):
+            copy_scenario.verify_live_writes(live, {**writes, "sequences": list(range(8, 110))})
 
     def test_no_force_remove_and_native_bound_partition_replica_node(self):
         allocation = MagicMock()
         result = {"application": "fabric:/Owned"}
-        qualification = data.Qualification(allocation, MagicMock(), result, True)
+        qualification = workload.Qualification(allocation, MagicMock(), result, True)
         value = observation()
-        qualification.remove(value, value["replicas"][1])
+        observer.remove_replica(allocation, qualification.service, value, value["replicas"][1])
         args = allocation.sf.call_args.args
         self.assertEqual(args, ("replica", "remove", "--node-name", "N0020", "--partition-id", "partition",
                                 "--replica-id", "11"))
         self.assertNotIn("--force-remove", args)
 
     def test_capacity_rejection_preserves_an_old_committed_identity_even_if_retry_is_ambiguous(self):
-        qualification = data.Qualification(MagicMock(), MagicMock(), {"application": "fabric:/Owned"}, False)
+        qualification = workload.Qualification(MagicMock(), MagicMock(), {"application": "fabric:/Owned"}, False)
         original = qualification.ledger.mutation("original")
         qualification.ledger.reply(original, 200, {
             "request_id": "original", "outcome": "committed", "sequence": 1})
@@ -1040,7 +1096,7 @@ class WorkloadTests(unittest.TestCase):
         retry = (202, {"request_id": "original", "outcome": "ambiguous", "duplicate": True, "sequence": 1})
         evidence = {}
         with patch.object(qualification, "converge", return_value=full), \
-             patch.object(data, "request", side_effect=[rejected, retry]) as request:
+             patch.object(observer, "request", side_effect=[rejected, retry]) as request:
             qualification.ledger_capacity_backpressure(evidence)
         self.assertEqual(request.call_count, 2)
         self.assertTrue(original["committed"])
@@ -1049,17 +1105,17 @@ class WorkloadTests(unittest.TestCase):
         self.assertEqual(evidence["old_identity_retry_at_capacity"]["outcome"], "ambiguous")
 
     def test_no_write_quorum_is_not_mislabeled_as_capacity_backpressure(self):
-        qualification = data.Qualification(MagicMock(), MagicMock(), {"application": "fabric:/Owned"}, False)
+        qualification = workload.Qualification(MagicMock(), MagicMock(), {"application": "fabric:/Owned"}, False)
         with patch.object(qualification, "converge", return_value=observation(False)), \
-             patch.object(data, "request", return_value=(503, {
+             patch.object(observer, "request", return_value=(503, {
                  "request_id": "ledger-capacity-0", "outcome": "rejected", "error": "NoWriteQuorum"})):
             with self.assertRaisesRegex(RuntimeError, "not actual provider capacity"):
                 qualification.ledger_capacity_backpressure({})
 
     def test_native_inbuild_gate_cancellation_joins_worker_without_sending_writes(self):
-        qualification = data.Qualification(MagicMock(), MagicMock(), {"application": "fabric:/Owned"}, False)
+        qualification = workload.Qualification(MagicMock(), MagicMock(), {"application": "fabric:/Owned"}, False)
         with patch.object(qualification, "writes") as writes:
-            with qualification.writing(200, "copy", threading.Event()) as worker:
+            with copy_scenario.writing(qualification, 200, "copy", threading.Event()) as worker:
                 pass
         self.assertTrue(worker.done())
         self.assertIsInstance(worker.exception(), RuntimeError)
@@ -1131,7 +1187,7 @@ class ProcessBindingTests(unittest.TestCase):
              contextlib.redirect_stdout(io.StringIO()) as output:
             poll.return_value.poll.return_value = [(44, 1)]
             try:
-                exec(data.DATA_PROCESS, {})
+                exec(process.DATA_PROCESS, {})
             except (RuntimeError, ProcessLookupError):
                 signal.assert_not_called()
                 return None
@@ -1201,13 +1257,32 @@ class ProcessBindingTests(unittest.TestCase):
                     changed["captured"][field] = value
                     self.assertIsNone(self.probe(changed, action=action))
 
+    def test_lost_pause_and_resume_replies_keep_only_unconfirmed_originals(self):
+        paused = process.PausedProcesses(MagicMock())
+        first, second = self.expected(), self.expected()
+        second["native_pid"] += 1
+        resumed = {"action": "resume", "pid": second["native_pid"]}
+        with patch.object(process, "inspect_process", side_effect=[
+                {"action": "pause"}, TimeoutError("pause lost"), RuntimeError("resume lost"), resumed,
+                {"action": "resume"}]) as signal:
+            paused.pause(first)
+            with self.assertRaisesRegex(TimeoutError, "pause lost"):
+                paused.pause(second)
+            evidence = paused.resume()
+            self.assertEqual(evidence, [{"native_identity": first, "error": "resume lost"}, resumed])
+            self.assertEqual(paused.pending, [first])
+            paused.resume()
+            self.assertEqual(paused.pending, [])
+            self.assertEqual([call.args[1:] for call in signal.call_args_list], [
+                (first, "pause"), (second, "pause"), (first, "resume"), (second, "resume"), (first, "resume")])
+
     def test_resume_keeps_paused_owner_on_malformed_capture_or_replacement_without_recapturing(self):
         for malformed in (False, True):
-            qualification = data.Qualification(MagicMock(), MagicMock(), {"application": "fabric:/Owned"}, False)
+            paused = process.PausedProcesses(MagicMock())
             expected = self.expected()
             if malformed:
                 expected["captured"] = {}
-            qualification.paused.append(expected)
+            paused.pending.append(expected)
             def resume(_allocation, original, action):
                 self.assertIs(original, expected)
                 self.assertEqual(action, "resume")
@@ -1215,18 +1290,18 @@ class ProcessBindingTests(unittest.TestCase):
                 if value is None:
                     raise RuntimeError("original captured identity refused")
                 return value
-            with patch.object(data, "inspect_process", side_effect=resume):
-                evidence = qualification.resume()
-            self.assertEqual(qualification.paused, [expected])
+            with patch.object(process, "inspect_process", side_effect=resume):
+                evidence = paused.resume()
+            self.assertEqual(paused.pending, [expected])
             self.assertIn("original captured identity refused", evidence[0]["error"])
             self.assertEqual(expected["captured"], {} if malformed else self.expected()["captured"])
-        qualification = data.Qualification(MagicMock(), MagicMock(), {"application": "fabric:/Owned"}, False)
+        paused = process.PausedProcesses(MagicMock())
         expected = self.expected()
-        qualification.paused.append(expected)
-        with patch.object(data, "inspect_process", side_effect=lambda _, original, action:
+        paused.pending.append(expected)
+        with patch.object(process, "inspect_process", side_effect=lambda _, original, action:
                           self.probe(original, action=action)):
-            evidence = qualification.resume()
-        self.assertEqual(qualification.paused, [])
+            evidence = paused.resume()
+        self.assertEqual(paused.pending, [])
         self.assertEqual(evidence[0]["action"], "resume")
 
 
@@ -1352,13 +1427,10 @@ class OwnershipTests(ProjectFiles):
         source.mkdir()
         manifest = ET.parse(data.PKG / "rust/ApplicationManifest.xml")
         manifest.getroot().set("ApplicationTypeName", type_name)
-        manifest.find(f"{{{data.runtime.NS}}}Parameters/{{{data.runtime.NS}}}Parameter"
-                      "[@Name='FubeDataTypeCapability']").set("DefaultValue", "c" * 64)
         manifest.write(source / "ApplicationManifest.xml", encoding="utf-8")
-        text = (source / "ApplicationManifest.xml").read_text()
         present = {"app": collision, "type": False, "native_id": type_name + "_App1",
-                   "capability": None, "manifest": text, "generation": (131510254310497004, 23, 25769803776)}
-        reservation = data.UploadOwnership("/var/lib/sf-node/fube-data-" + run_id,
+                   "capability": None, "generation": (131510254310497004, 23, 25769803776)}
+        reservation = deployment.UploadOwnership("/var/lib/sf-node/fube-data-" + run_id,
             "cid", (1, 2), (1, 3), (1, 4), "d" * 64)
         def sf(*args, **kwargs):
             if args[:2] == ("application", "list"):
@@ -1368,6 +1440,7 @@ class OwnershipTests(ProjectFiles):
                 return json.dumps({"items": [{"name": type_name, "version": "1.1"}] if present["type"] else []})
             if args[:2] == ("application", "provision"):
                 present["type"] = visible
+                present["manifest"] = (source / "ApplicationManifest.xml").read_text()
                 if stage == "provision-rejected":
                     raise RuntimeError("ApplicationTypeAlreadyExists: foreign resource won race")
                 if stage in ("provision", "provision-lost-response"):
@@ -1385,8 +1458,12 @@ class OwnershipTests(ProjectFiles):
                 present["type"] = False
             return "{}"
         allocation.sf.side_effect = sf
-        allocation.execute.side_effect = lambda *args, **kwargs: json.dumps({
-            "native_application_id": present["native_id"]})
+        def execute(*args, **kwargs):
+            if args[2] == deployment.OWNERSHIP_READ:
+                return json.dumps({"status": 404, "body": None})
+            self.assertEqual(args[2], deployment.APPLICATION_PACKAGE_ID)
+            return json.dumps({"native_application_id": present["native_id"]})
+        allocation.execute.side_effect = execute
         def native(_, path):
             if "/GetApplicationManifest?" in path:
                 return {"Manifest": present["manifest"]} if present["type"] else None
@@ -1395,7 +1472,8 @@ class OwnershipTests(ProjectFiles):
                     return {"StoreFiles": [], "StoreFolders": []}
                 if stage == "generation-unavailable":
                     raise RuntimeError("native ImageStore metadata unavailable")
-                value = store_generation(data.manifest_identity(text), present["generation"])
+                expected = deployment.manifest_identity((source / "ApplicationManifest.xml").read_text())
+                value = store_generation(expected, present["generation"])
                 if stage == "generation-missing":
                     value["StoreFiles"][0].pop("FileVersion")
                 elif stage == "generation-ambiguous":
@@ -1417,7 +1495,8 @@ class OwnershipTests(ProjectFiles):
                 # is not the captured, server-assigned native application ID.
                 present["native_id"] = type_name + "_App2"
             elif replacement == "type":
-                present["manifest"] = text.replace("c" * 64, "e" * 64)
+                marker = deployment.manifest_identity(present["manifest"]).capability
+                present["manifest"] = present["manifest"].replace(marker, "e" * 64)
             elif replacement == "type-generation":
                 present["generation"] = (131510254310497004, 24, 25769803776)
             if stage == "scenario-timeout":
@@ -1434,19 +1513,19 @@ class OwnershipTests(ProjectFiles):
         with patch.object(data.uuid, "uuid4", return_value=MagicMock(hex=run_id)), \
              patch.object(data, "provenance", return_value={}), \
              patch.object(data, "package", return_value=(source, type_name, "1.1")), \
-             patch.object(data, "ownership_read", side_effect=native), \
+             patch.object(deployment, "ownership_read", side_effect=native), \
              patch.object(data, "create_data_service", return_value={}), \
-             patch.object(data, "reserve_upload", side_effect=(
+             patch.object(deployment, "reserve_upload", side_effect=(
                  FileExistsError("foreign upload path") if stage == "reserve" else None),
                  return_value=reservation) as reserve, \
-             patch.object(data, "check_upload") as upload, \
-             patch.object(data.Qualification, "run", side_effect=run), \
+             patch.object(deployment, "check_upload") as upload, \
+             patch.object(workload.Qualification, "run", side_effect=run), \
              patch.object(data.runtime, "cleanup_deployment", side_effect=AssertionError(
                  "name/attempt-only shared cleanup must not run")), \
              patch.object(data.runtime, "qualify", side_effect=RuntimeError(
                  "modeled preserved legacy runtime failure")) as legacy, \
-             patch.object(data.runtime, "wait_condition", side_effect=wait), \
-             patch.object(data, "transfer_upload", side_effect=(
+             patch.object(deployment, "wait_condition", side_effect=wait), \
+             patch.object(deployment, "transfer_upload", side_effect=(
                  copy_error if stage == "copy" else None),
                  return_value={"copy_api": "docker cp", "upload_api": "sfctl application upload"}) as copy, \
              patch.object(data.runtime, "failure_artifacts", return_value={"diagnostic": "bounded"}):
@@ -1488,6 +1567,9 @@ class OwnershipTests(ProjectFiles):
             self.assertEqual(result["cleanup"]["application"], "deleted; absence confirmed")
             self.assertEqual(result["cleanup"]["type"], "unprovisioned; absence confirmed")
             self.assertEqual(result["cleanup"]["upload"], "original reservation removed")
+            self.assertTrue(result["cleanup"]["safe_owner_cleanup"])
+            self.assertEqual(result["cleanup"]["independent_absence"],
+                             {"application": True, "types": {"1.1": True}, "uploads": {"1.1": True}})
             allocation.copy.assert_called_once()
             self.assertEqual(str(allocation.copy.call_args.args[2]), result["local_package_path"])
             self.assertFalse(any(call.args[:2] == ("application", "upload")
@@ -1597,7 +1679,7 @@ class LegacyDeploymentTests(ProjectFiles):
         def reserve(owned, run_id):
             self.assertIs(owned, allocation)
             self.assertRegex(run_id, r"^[a-f0-9]{32}$")
-            proof = data.UploadOwnership("/var/lib/sf-node/fube-data-" + run_id,
+            proof = deployment.UploadOwnership("/var/lib/sf-node/fube-data-" + run_id,
                 allocation.container_id, (1, 2), (1, len(state["uploads"]) + 3),
                 (1, len(state["uploads"]) + 30), run_id * 2)
             state["uploads"][proof.path] = proof
@@ -1614,7 +1696,7 @@ class LegacyDeploymentTests(ProjectFiles):
         def transfer(owned, proof, source):
             self.assertIs(owned, allocation)
             text = (source / "ApplicationManifest.xml").read_text()
-            expected = data.manifest_identity(text)
+            expected = deployment.manifest_identity(text)
             state["transfers"][proof.path] = expected.version, text
             state["type_name"] = expected.name
             if stage == ("initial-copy" if expected.version == "1.1" else "v2-copy"):
@@ -1674,7 +1756,7 @@ class LegacyDeploymentTests(ProjectFiles):
                     return {"StoreFiles": [], "StoreFolders": []}
                 if stage == ("initial-generation-unavailable" if version == "1.1" else "v2-generation-unavailable"):
                     raise RuntimeError("native FileVersion unavailable")
-                return store_generation(data.manifest_identity(record["text"]), record["generation"])
+                return store_generation(deployment.manifest_identity(record["text"]), record["generation"])
             if "/GetApplicationManifest?" in path:
                 version = "1.2" if "ApplicationTypeVersion=1.2" in path else "1.1"
                 record = state["types"].get(version)
@@ -1690,10 +1772,10 @@ class LegacyDeploymentTests(ProjectFiles):
             self.fail(path)
 
         def execute(*args, **kwargs):
-            if args[2] == data.OWNERSHIP_READ:
+            if args[2] == deployment.OWNERSHIP_READ:
                 self.assertRegex(args[3],r"^/ImageStore/fube-data-[a-f0-9]{32}\?api-version=6\.2$")
                 return json.dumps({"status":404,"body":None})
-            if args[2] == data.APPLICATION_PACKAGE_ID:
+            if args[2] == deployment.APPLICATION_PACKAGE_ID:
                 if stage == "initial-native-id-unavailable":
                     raise RuntimeError("actual native ApplicationId unavailable")
                 return json.dumps({"native_application_id": state["native_id"]})
@@ -1740,11 +1822,11 @@ class LegacyDeploymentTests(ProjectFiles):
         outer = {"scenarios": {"legacy_full": {"status": "MISSING", "reason": "not executed"}}, "errors": []}
         with contextlib.ExitStack() as stack:
             stack.enter_context(patch.object(data.runtime, "ROOT", self.root))
-            stack.enter_context(patch.object(data, "reserve_upload", side_effect=reserve))
-            stack.enter_context(patch.object(data, "check_upload", side_effect=check))
-            stack.enter_context(patch.object(data, "transfer_upload", side_effect=transfer))
-            stack.enter_context(patch.object(data, "ownership_read", side_effect=native))
-            stack.enter_context(patch.object(data.runtime, "wait_condition", side_effect=wait))
+            stack.enter_context(patch.object(deployment, "reserve_upload", side_effect=reserve))
+            stack.enter_context(patch.object(deployment, "check_upload", side_effect=check))
+            stack.enter_context(patch.object(deployment, "transfer_upload", side_effect=transfer))
+            stack.enter_context(patch.object(deployment, "ownership_read", side_effect=native))
+            stack.enter_context(patch.object(deployment, "wait_condition", side_effect=wait))
             stack.enter_context(patch.object(data.runtime, "wait_observe", side_effect=observe))
             stack.enter_context(patch.object(data.runtime, "observe", side_effect=observe))
             stack.enter_context(patch.object(data.runtime, "deployment_artifacts", return_value={
@@ -1877,7 +1959,7 @@ class LegacyDeploymentTests(ProjectFiles):
 class UploadTests(ProjectFiles):
     def setUp(self):
         super().setUp()
-        parent = patch.object(data.staging, "PARENT", self.root)
+        parent = patch.object(deployment.staging, "PARENT", self.root)
         parent.start()
         self.addCleanup(parent.stop)
         self.source = self.root / "source"
@@ -1891,7 +1973,7 @@ class UploadTests(ProjectFiles):
         self.allocation.execute.side_effect = self.execute
         self.uploads = []
         self.on_upload = None
-        self.proof = data.reserve_upload(self.allocation, "1" * 32)
+        self.proof = deployment.reserve_upload(self.allocation, "1" * 32)
         self.path = Path(self.proof.path)
         self.remote = self.path / self.path.name
         copier = patch.object(data.runtime, "run", side_effect=self.copy)
@@ -1899,33 +1981,33 @@ class UploadTests(ProjectFiles):
         self.addCleanup(copier.stop)
 
     def execute(self, *args, **kwargs):
-        if args[:3] == ("python3", "-c", data.STAGING_PROGRAM):
+        if args[:3] == ("python3", "-c", deployment.STAGING_PROGRAM):
             with patch.object(sys, "argv", ["staging", *args[3:]]), \
                  contextlib.redirect_stdout(io.StringIO()) as output:
-                data.staging.main()
+                deployment.staging.main()
             return output.getvalue()
         self.assertEqual(args[:3], ("timeout", "--signal=TERM", "--kill-after=5s"))
         self.assertEqual(args[4:7], ("sfctl", "application", "upload"))
         self.assertEqual(args[7:9], ("--path", str(self.remote)))
         self.assertEqual(args[9], "--timeout")
         self.assertGreater(int(args[10]), 0)
-        self.assertLessEqual(int(args[10]), data.UPLOAD_SECONDS)
+        self.assertLessEqual(int(args[10]), deployment.UPLOAD_SECONDS)
         self.assertGreater(float(args[3].removesuffix("s")), 0)
-        self.assertLessEqual(float(args[3].removesuffix("s")), data.UPLOAD_SECONDS)
-        self.assertLessEqual(kwargs["timeout"], data.UPLOAD_SECONDS + 10)
-        self.uploads.append(data.staging.inventory(self.remote))
+        self.assertLessEqual(float(args[3].removesuffix("s")), deployment.UPLOAD_SECONDS)
+        self.assertLessEqual(kwargs["timeout"], deployment.UPLOAD_SECONDS + 10)
+        self.uploads.append(deployment.staging.inventory(self.remote))
         if self.on_upload is not None:
             self.on_upload()
         return ""
 
     def copy(self, *args, **kwargs):
         self.assertEqual(args, ("docker", "cp", str(self.source), f"original-cid:{self.remote}"))
-        self.assertLessEqual(kwargs["timeout"], data.UPLOAD_SECONDS)
+        self.assertLessEqual(kwargs["timeout"], deployment.UPLOAD_SECONDS)
         shutil.copytree(self.source, self.remote)
         return ""
 
     def test_sfctl_uploads_only_exact_package_and_owned_staging_is_removed(self):
-        result = data.transfer_upload(self.allocation, self.proof, self.source)
+        result = deployment.transfer_upload(self.allocation, self.proof, self.source)
         expected = {
             "ApplicationManifest.xml": {"kind": "file", "mode": 0o644, "bytes": 8,
                                        "sha256": hashlib.sha256(b"manifest").hexdigest()},
@@ -1939,17 +2021,17 @@ class UploadTests(ProjectFiles):
         self.assertEqual(result["container_id"], "original-cid")
         self.assertEqual(result["upload_api"], "sfctl application upload")
         self.assertEqual(result["copy_api"], "docker cp")
-        self.assertFalse((self.remote / data.staging.OWNER).exists())
-        self.assertTrue((self.path / data.staging.OWNER).is_file())
+        self.assertFalse((self.remote / deployment.staging.OWNER).exists())
+        self.assertTrue((self.path / deployment.staging.OWNER).is_file())
         self.copier.assert_called_once()
-        data.check_upload(self.allocation, self.proof, "remove")
+        deployment.check_upload(self.allocation, self.proof, "remove")
         self.assertFalse(self.path.exists())
 
     def test_staging_program_runs_unchanged_in_real_child(self):
         path = self.root / ("fube-data-" + "2" * 32)
         proof = {"capability": "a" * 64}
         for action in ("reserve", "verify", "remove"):
-            result = subprocess.run([sys.executable, "-c", data.STAGING_PROGRAM, str(self.root),
+            result = subprocess.run([sys.executable, "-c", deployment.STAGING_PROGRAM, str(self.root),
                 str(path), action, json.dumps(proof)], capture_output=True, text=True, timeout=5)
             self.assertEqual(result.returncode, 0, result.stderr)
             captured = json.loads(result.stdout)
@@ -1971,10 +2053,10 @@ class UploadTests(ProjectFiles):
                 else:
                     path.symlink_to(self.source)
                 with self.assertRaises(FileExistsError):
-                    data.reserve_upload(self.allocation, run_id)
+                    deployment.reserve_upload(self.allocation, run_id)
                 if kind == "directory":
                     self.assertEqual((path / "sentinel").read_text(), "foreign")
-                    self.assertFalse((path / data.staging.OWNER).exists())
+                    self.assertFalse((path / deployment.staging.OWNER).exists())
                 elif kind == "file":
                     self.assertEqual(path.read_text(), "foreign")
                 else:
@@ -1984,19 +2066,19 @@ class UploadTests(ProjectFiles):
         original = self.root / "original"
         self.path.rename(original)
         self.path.mkdir()
-        shutil.copyfile(original / data.staging.OWNER, self.path / data.staging.OWNER)
+        shutil.copyfile(original / deployment.staging.OWNER, self.path / deployment.staging.OWNER)
         (self.path / "sentinel").write_text("foreign")
         with self.assertRaisesRegex(RuntimeError, "capability changed|incarnation changed"):
-            data.check_upload(self.allocation, self.proof, "remove")
+            deployment.check_upload(self.allocation, self.proof, "remove")
         self.assertEqual((self.path / "sentinel").read_text(), "foreign")
         self.assertTrue(original.is_dir())
 
     def test_replaced_owner_file_does_not_authorize_cleanup(self):
-        owner = self.path / data.staging.OWNER
+        owner = self.path / deployment.staging.OWNER
         owner.rename(self.path / "original-owner")
         owner.write_text(self.proof.capability)
         with self.assertRaisesRegex(RuntimeError, "capability changed"):
-            data.check_upload(self.allocation, self.proof, "remove")
+            deployment.check_upload(self.allocation, self.proof, "remove")
         self.assertTrue(self.path.is_dir())
 
     def test_invalid_packages_fail_before_copy_or_upload(self):
@@ -2011,12 +2093,12 @@ class UploadTests(ProjectFiles):
                     path.write_bytes(b"invalid")
                     path.chmod(0o664 if kind == "mode" else 0o644)
                 with self.assertRaisesRegex(RuntimeError, "regular files|invalid package path"):
-                    data.transfer_upload(self.allocation, self.proof, self.source)
+                    deployment.transfer_upload(self.allocation, self.proof, self.source)
                 path.unlink()
         for limit in ("MAX_ENTRIES", "MAX_BYTES"):
-            with self.subTest(limit=limit), patch.object(data.staging, limit, 1):
+            with self.subTest(limit=limit), patch.object(deployment.staging, limit, 1):
                 with self.assertRaisesRegex(RuntimeError, "package (entry|byte) bound"):
-                    data.transfer_upload(self.allocation, self.proof, self.source)
+                    deployment.transfer_upload(self.allocation, self.proof, self.source)
         self.copier.assert_not_called()
         self.assertEqual(self.uploads, [])
 
@@ -2027,11 +2109,11 @@ class UploadTests(ProjectFiles):
             raise error
         self.copier.side_effect = partial
         with self.assertRaises(subprocess.TimeoutExpired) as raised:
-            data.transfer_upload(self.allocation, self.proof, self.source)
+            deployment.transfer_upload(self.allocation, self.proof, self.source)
         self.assertIs(raised.exception, error)
         self.assertIn(self.proof.capability, "\n".join(error.__notes__))
         self.assertEqual(self.uploads, [])
-        data.check_upload(self.allocation, self.proof, "remove")
+        deployment.check_upload(self.allocation, self.proof, "remove")
         self.assertFalse(self.path.exists())
 
     def test_sfctl_failure_preserves_original_cleanup_and_error(self):
@@ -2040,22 +2122,22 @@ class UploadTests(ProjectFiles):
             raise error
         self.on_upload = fail
         with self.assertRaisesRegex(RuntimeError, "sfctl upload failed") as raised:
-            data.transfer_upload(self.allocation, self.proof, self.source)
+            deployment.transfer_upload(self.allocation, self.proof, self.source)
         self.assertIs(raised.exception, error)
         self.assertIn(self.proof.capability, "\n".join(error.__notes__))
         self.assertTrue(self.remote.is_dir())
-        data.check_upload(self.allocation, self.proof, "remove")
+        deployment.check_upload(self.allocation, self.proof, "remove")
         self.assertFalse(self.path.exists())
 
     def test_allocation_drift_prevents_copy_or_upload_into_replacement(self):
         self.allocation.verify.return_value = "replacement-cid"
         with self.assertRaisesRegex(RuntimeError, "allocation changed"):
-            data.transfer_upload(self.allocation, self.proof, self.source)
+            deployment.transfer_upload(self.allocation, self.proof, self.source)
         self.copier.assert_not_called()
         self.assertEqual(self.uploads, [])
         self.allocation.verify.side_effect = ["original-cid", "replacement-cid"]
         with self.assertRaisesRegex(RuntimeError, "allocation changed"):
-            data.transfer_upload(self.allocation, self.proof, self.source)
+            deployment.transfer_upload(self.allocation, self.proof, self.source)
         self.assertEqual(self.uploads, [])
 
     def test_changed_staged_hash_prevents_sfctl_upload(self):
@@ -2064,7 +2146,7 @@ class UploadTests(ProjectFiles):
             (self.remote / "Code/app").write_bytes(b"wrong executable")
         self.copier.side_effect = changed
         with self.assertRaisesRegex(RuntimeError, "copied package inventory/hash changed"):
-            data.transfer_upload(self.allocation, self.proof, self.source)
+            deployment.transfer_upload(self.allocation, self.proof, self.source)
         self.assertEqual(self.uploads, [])
 
     def test_local_or_staged_drift_during_upload_cannot_report_success(self):
@@ -2072,25 +2154,36 @@ class UploadTests(ProjectFiles):
             with self.subTest(target=target):
                 self.on_upload = lambda: (target / "Code/app").write_bytes(b"changed")
                 with self.assertRaisesRegex(RuntimeError, "uploaded package inventory/hash changed"):
-                    data.transfer_upload(self.allocation, self.proof, self.source)
+                    deployment.transfer_upload(self.allocation, self.proof, self.source)
                 shutil.rmtree(self.remote)
                 (self.source / "Code/app").write_bytes(b"executable")
 
     def test_expired_deadline_never_starts_copy_or_upload(self):
-        with patch.object(data.time, "monotonic", side_effect=[0, data.UPLOAD_SECONDS + 1]):
+        with patch.object(time, "monotonic", side_effect=[0, deployment.UPLOAD_SECONDS + 1]):
             with self.assertRaisesRegex(RuntimeError, "upload deadline expired"):
-                data.transfer_upload(self.allocation, self.proof, self.source)
+                deployment.transfer_upload(self.allocation, self.proof, self.source)
         self.copier.assert_not_called()
         self.assertEqual(self.uploads, [])
 
     def test_fractional_deadline_never_disables_container_timeout_by_rounding_to_zero(self):
         clock = [0, .1, .2, 179.99999, 179.999991, 179.999992]
-        with patch.object(data.time, "monotonic", side_effect=clock):
-            data.transfer_upload(self.allocation, self.proof, self.source)
+        with patch.object(time, "monotonic", side_effect=clock):
+            deployment.transfer_upload(self.allocation, self.proof, self.source)
         self.assertEqual(len(self.uploads), 1)
 
 
 class NativeOwnershipIdentityTests(ProjectFiles):
+    def cleanup_original(self, allocation, result, outcomes, original, application=None):
+        version = original.version
+        installed = deployment.Deployment(version)
+        installed.outcomes["create"] = outcomes["create"]
+        installed.original_application = application
+        installed.versions[version] = deployment.DeploymentVersion(
+            self.root, deployment.replace(original, native_generation=None),
+            {"provision": outcomes["provision"]}, original)
+        installed.cleanup(allocation, result)
+        data.data_deployment_receipt(installed, result)
+
     def test_application_instance_id_comes_from_native_package_not_the_rest_encoded_name(self):
         native_id = "MintedType_App412"
         base = self.root / native_id
@@ -2103,7 +2196,7 @@ class NativeOwnershipIdentityTests(ProjectFiles):
         def run():
             with patch("sys.argv", ["native", str(work), "fabric:/Owned", "MintedType"]), \
                  contextlib.redirect_stdout(io.StringIO()) as output:
-                exec(data.APPLICATION_PACKAGE_ID, {})
+                exec(deployment.APPLICATION_PACKAGE_ID, {})
             return json.loads(output.getvalue())
         self.assertEqual(run(), {"native_application_id": native_id})
         manifest.write_text(manifest.read_text().replace(native_id, "OtherType_App413"))
@@ -2114,46 +2207,50 @@ class NativeOwnershipIdentityTests(ProjectFiles):
         text = (data.PKG / "rust/ApplicationManifest.xml").read_text().replace(
             'Name="FubeDataTypeCapability" DefaultValue=""',
             'Name="FubeDataTypeCapability" DefaultValue="' + "a" * 64 + '"')
-        original = data.replace(data.manifest_identity(text), native_generation=(131510254310497004, 23, 25769803776))
+        original = deployment.replace(deployment.manifest_identity(text), native_generation=(131510254310497004, 23, 25769803776))
         allocation = MagicMock()
         for replacement in (text.replace("a" * 64, "b" * 64),
                             text.replace('ApplicationTypeVersion="1.1"', 'ApplicationTypeVersion="1.2"'),
                             text.replace("native-override", "foreign-override")):
-            with patch.object(data, "ownership_read", return_value={"Manifest": replacement}):
+            with patch.object(deployment, "ownership_read", return_value={"Manifest": replacement}):
                 with self.assertRaisesRegex(RuntimeError, "manifest/capability changed"):
-                    data.native_type_identity(allocation, original)
-        with patch.object(data, "ownership_read", side_effect=lambda _, path:
+                    deployment.native_type_identity(allocation, original)
+        with patch.object(deployment, "ownership_read", side_effect=lambda _, path:
                           store_generation(original) if path.startswith("/ImageStore/") else
                           {"Manifest": text.replace("  <", "    <") + "\n"}):
-            self.assertEqual(data.native_type_identity(allocation, original), original)
+            self.assertEqual(deployment.native_type_identity(allocation, original), original)
 
     def test_original_type_can_be_cleaned_without_an_application_but_replaced_manifest_is_retained(self):
         text = (data.PKG / "rust/ApplicationManifest.xml").read_text().replace(
             'Name="FubeDataTypeCapability" DefaultValue=""',
             'Name="FubeDataTypeCapability" DefaultValue="' + "a" * 64 + '"')
-        requested = data.manifest_identity(text)
+        requested = deployment.manifest_identity(text)
         for replacement in (False, True):
             result = {"application": "fabric:/Owned", "type_name": requested.name, "version": requested.version,
                       "errors": [], "cleanup": {}}
             allocation = MagicMock()
             present = {"manifest": text}
-            def sf(*args):
+            def sf(*args, **kwargs):
+                if args[:2] == ("application", "type-list"):
+                    return '{"items":[]}'
                 self.assertEqual(args[:2], ("application", "unprovision"))
                 present["manifest"] = None
             allocation.sf.side_effect = sf
-            with patch.object(data, "ownership_read", side_effect=lambda _, path:
+            with patch.object(deployment, "ownership_read", side_effect=lambda _, path:
+                              None if not present["manifest"] else
                               store_generation(requested) if path.startswith("/ImageStore/") else
-                              {"Manifest": present["manifest"]} if present["manifest"] else None):
-                original = data.native_type_identity(allocation, requested, capture=True)
+                              {"Manifest": present["manifest"]}):
+                original = deployment.native_type_identity(allocation, requested, capture=True)
                 if replacement:
                     present["manifest"] = text.replace("native-override", "foreign-override")
-                data.cleanup_data_deployment(allocation, result,
-                    {"provision": "accepted", "create": "not_requested"}, original, None, None)
+                self.cleanup_original(allocation, result,
+                    {"provision": "accepted", "create": "not_requested"}, original)
             if replacement:
                 allocation.sf.assert_not_called()
                 self.assertIn("changed", result["cleanup"]["deployment"])
             else:
-                allocation.sf.assert_called_once()
+                allocation.sf.assert_any_call("application", "unprovision", "--application-type-name", requested.name,
+                                              "--application-type-version", requested.version)
                 self.assertEqual(result["cleanup"]["type"], "unprovisioned; absence confirmed")
 
     def type_manifest(self):
@@ -2163,7 +2260,7 @@ class NativeOwnershipIdentityTests(ProjectFiles):
 
     def test_identical_manifest_reprovision_with_different_native_generation_is_never_unprovisioned(self):
         text = self.type_manifest()
-        requested = data.manifest_identity(text)
+        requested = deployment.manifest_identity(text)
         for field in range(3):
             with self.subTest(field=field):
                 allocation = MagicMock()
@@ -2173,11 +2270,11 @@ class NativeOwnershipIdentityTests(ProjectFiles):
                 def native(_, path):
                     return (store_generation(requested, generation) if path.startswith("/ImageStore/")
                             else {"Manifest": text})
-                with patch.object(data, "ownership_read", side_effect=native):
-                    original = data.native_type_identity(allocation, requested, capture=True)
+                with patch.object(deployment, "ownership_read", side_effect=native):
+                    original = deployment.native_type_identity(allocation, requested, capture=True)
                     generation[field] += 1
-                    data.cleanup_data_deployment(allocation, result,
-                        {"provision": "accepted", "create": "not_requested"}, original, None, None)
+                    self.cleanup_original(allocation, result,
+                        {"provision": "accepted", "create": "not_requested"}, original)
                 allocation.sf.assert_not_called()
                 self.assertIn("generation changed", result["cleanup"]["deployment"])
                 self.assertTrue(result["errors"])
@@ -2186,21 +2283,21 @@ class NativeOwnershipIdentityTests(ProjectFiles):
 
     def test_replacement_during_native_generation_capture_is_not_pinned_as_original(self):
         text = self.type_manifest()
-        requested = data.manifest_identity(text)
+        requested = deployment.manifest_identity(text)
         generation_reads = []
         def native(_, path):
             if not path.startswith("/ImageStore/"):
                 return {"Manifest": text}
             generation_reads.append(path)
             return store_generation(requested, (131510254310497004, 22 + len(generation_reads), 25769803776))
-        with patch.object(data, "ownership_read", side_effect=native):
+        with patch.object(deployment, "ownership_read", side_effect=native):
             with self.assertRaisesRegex(RuntimeError, "generation changed during capture"):
-                data.native_type_identity(MagicMock(), requested, capture=True)
+                deployment.native_type_identity(MagicMock(), requested, capture=True)
         self.assertEqual(len(generation_reads), 2)
 
     def test_replacement_between_initial_manifest_and_generation_queries_cannot_be_adopted(self):
         text = self.type_manifest()
-        requested = data.manifest_identity(text)
+        requested = deployment.manifest_identity(text)
         generation = [131510254310497004, 23, 25769803776]
         manifests = []
         def native(_, path):
@@ -2212,13 +2309,13 @@ class NativeOwnershipIdentityTests(ProjectFiles):
                 generation[1] += 1
             manifests.append(path)
             return {"Manifest": text}
-        with patch.object(data, "ownership_read", side_effect=native):
+        with patch.object(deployment, "ownership_read", side_effect=native):
             with self.assertRaisesRegex(RuntimeError, "generation changed during capture"):
-                data.native_type_identity(MagicMock(), requested, capture=True)
+                deployment.native_type_identity(MagicMock(), requested, capture=True)
 
     def test_missing_ambiguous_malformed_and_staging_generations_grant_no_type_authority(self):
         text = self.type_manifest()
-        requested = data.manifest_identity(text)
+        requested = deployment.manifest_identity(text)
         valid = store_generation(requested)
         invalid = [None, {}, {"StoreFiles": []}, {**valid, "StoreFiles": valid["StoreFiles"] * 2},
                    {**valid, "ContinuationToken": "more"}]
@@ -2233,14 +2330,14 @@ class NativeOwnershipIdentityTests(ProjectFiles):
             item["StoreFiles"][0]["FileVersion"] = version
             invalid.append(item)
         for value in invalid:
-            with self.subTest(value=value), patch.object(data, "ownership_read", side_effect=lambda _, path:
+            with self.subTest(value=value), patch.object(deployment, "ownership_read", side_effect=lambda _, path:
                             value if path.startswith("/ImageStore/") else {"Manifest": text}):
                 with self.assertRaisesRegex(RuntimeError, "generation|FileVersion"):
-                    data.native_type_identity(MagicMock(), requested, capture=True)
+                    deployment.native_type_identity(MagicMock(), requested, capture=True)
 
     def test_loss_of_generation_metadata_at_teardown_retains_the_original_type(self):
         text = self.type_manifest()
-        requested = data.manifest_identity(text)
+        requested = deployment.manifest_identity(text)
         valid = store_generation(requested)
         for unavailable in ({"StoreFiles": []}, {**valid, "StoreFiles": valid["StoreFiles"] * 2}):
             with self.subTest(unavailable=unavailable):
@@ -2248,57 +2345,56 @@ class NativeOwnershipIdentityTests(ProjectFiles):
                 allocation = MagicMock()
                 result = {"application": "fabric:/Owned", "type_name": requested.name,
                           "version": requested.version, "errors": [], "cleanup": {}}
-                with patch.object(data, "ownership_read", side_effect=lambda _, path:
+                with patch.object(deployment, "ownership_read", side_effect=lambda _, path:
                                   current if path.startswith("/ImageStore/") else {"Manifest": text}):
-                    original = data.native_type_identity(allocation, requested, capture=True)
+                    original = deployment.native_type_identity(allocation, requested, capture=True)
                     current = unavailable
-                    data.cleanup_data_deployment(allocation, result,
-                        {"provision": "accepted", "create": "not_requested"}, original, None, None)
+                    self.cleanup_original(allocation, result,
+                        {"provision": "accepted", "create": "not_requested"}, original)
                 allocation.sf.assert_not_called()
                 self.assertIn("generation unavailable/ambiguous", result["cleanup"]["deployment"])
                 self.assertEqual(result["cleanup"]["retained_for_recovery"]["original_native_type_generation"],
                                  original.native_generation)
 
     def test_content_only_identity_cannot_be_promoted_into_cleanup_authority(self):
-        requested = data.manifest_identity(self.type_manifest())
+        requested = deployment.manifest_identity(self.type_manifest())
         allocation = MagicMock()
         result = {"application": "fabric:/Owned", "type_name": requested.name, "version": requested.version,
                   "errors": [], "cleanup": {}}
-        with patch.object(data, "ownership_read") as read:
+        with patch.object(deployment, "ownership_read") as read:
             with self.assertRaisesRegex(RuntimeError, "manifest-only adoption"):
-                data.native_type_identity(allocation, requested)
-            data.cleanup_data_deployment(allocation, result,
-                {"provision": "accepted", "create": "not_requested"}, requested, None, None)
+                deployment.native_type_identity(allocation, requested)
+            self.cleanup_original(allocation, result,
+                {"provision": "accepted", "create": "not_requested"}, requested)
         read.assert_not_called()
         allocation.sf.assert_not_called()
         self.assertIn("refuse manifest-only cleanup", result["cleanup"]["deployment"])
 
     def test_explicit_rejection_revokes_authority_even_if_a_matching_identity_was_supplied(self):
-        original_type = data.TypeIdentity("Type", "1.1", "a" * 64, "b" * 64)
-        original_app = data.ApplicationIdentity("fabric:/Owned", original_type, "c" * 64, "Type_App1")
+        original_type = deployment.TypeIdentity("Type", "1.1", "a" * 64, "b" * 64)
+        original_app = deployment.ApplicationIdentity("fabric:/Owned", original_type, "c" * 64, "Type_App1")
         for stage in ("provision", "create"):
             result = {"application": "fabric:/Owned", "type_name": "Type", "version": "1.1",
                       "errors": [], "cleanup": {}}
             allocation = MagicMock()
             outcomes = {"provision": "accepted", "create": "accepted"}
             outcomes[stage] = "rejected"
-            with patch.object(data, "ownership_read") as read:
-                data.cleanup_data_deployment(allocation, result, outcomes,
-                                             original_type, original_app, None)
+            with patch.object(deployment, "ownership_read") as read:
+                self.cleanup_original(allocation, result, outcomes, original_type, original_app)
             allocation.sf.assert_not_called()
             read.assert_not_called()
             self.assertIn("cannot grant original", result["cleanup"]["deployment"])
 
     def test_missing_native_instance_cannot_be_substituted_by_a_copied_application_parameter(self):
-        expected = data.TypeIdentity("Type", "1.1", "a" * 64, "b" * 64)
+        expected = deployment.TypeIdentity("Type", "1.1", "a" * 64, "b" * 64)
         allocation = MagicMock()
         app = {"Id": "Owned", "Name": "fabric:/Owned", "TypeName": "Type", "TypeVersion": "1.1", "Status": "Ready",
                "Parameters": [{"Key": "FubeDataCreationCapability", "Value": "c" * 64}]}
-        with patch.object(data, "ownership_read", side_effect=lambda _, path:
+        with patch.object(deployment, "ownership_read", side_effect=lambda _, path:
                           None if path.startswith("/Nodes/") else app), \
-             patch.object(data, "native_type_identity", return_value=expected):
+             patch.object(deployment, "native_type_identity", return_value=expected):
             with self.assertRaisesRegex(RuntimeError, "unavailable/ambiguous"):
-                data.native_application_identity(allocation, "fabric:/Owned", expected, "c" * 64)
+                deployment.native_application_identity(allocation, "fabric:/Owned", expected, "c" * 64)
 
     def test_native_ownership_reader_distinguishes_404_absence_from_unavailable_queries(self):
         allocation = MagicMock()
@@ -2307,14 +2403,14 @@ class NativeOwnershipIdentityTests(ProjectFiles):
                     if status == 404 else {"Name": "Owned"})
             allocation.execute.return_value = json.dumps({"status": status, "body": body})
             if status in (200, 204, 404):
-                self.assertEqual(data.ownership_read(allocation, "/Applications/Owned"),
+                self.assertEqual(deployment.ownership_read(allocation, "/Applications/Owned"),
                                  {"Name": "Owned"} if status == 200 else None)
             else:
                 with self.assertRaisesRegex(RuntimeError, "query failed"):
-                    data.ownership_read(allocation, "/Applications/Owned")
+                    deployment.ownership_read(allocation, "/Applications/Owned")
         allocation.execute.return_value = json.dumps({"status": 404, "body": {"Name": "not-an-error"}})
         with self.assertRaisesRegex(RuntimeError, "absence is not established"):
-            data.ownership_read(allocation, "/Applications/Owned")
+            deployment.ownership_read(allocation, "/Applications/Owned")
 
 
 class WireDeliveryTests(unittest.TestCase):
@@ -2380,7 +2476,7 @@ class WireDeliveryTests(unittest.TestCase):
                     observation["packets"] = [observation["packets"][2], observation["packets"][0],
                                               observation["packets"][1], observation["packets"][0]]
                     observation["payload_bytes"] += len(self.frame[:7])
-                    result = data.wire_receipt(before, source, kind, reply, observation)
+                    result = wire.wire_receipt(before, source, kind, reply, observation)
                     self.assertEqual(result["destination_kind"], "native-classic-v1")
                     delivery = result["wire_delivery"]
                     self.assertEqual(delivery["classification"],
@@ -2400,9 +2496,9 @@ class WireDeliveryTests(unittest.TestCase):
                 observation.update(packets=[], payload_bytes=0)
             result = {"profile": "rust", "errors": [], "application": "fabric:/Owned",
                       "scenarios": {name: {"status": "PASS"} for name in data.required_scenarios("rust")}}
-            qualification = data.Qualification(MagicMock(), MagicMock(), result, False)
+            qualification = workload.Qualification(MagicMock(), MagicMock(), result, False)
             qualification.scenario("stale_wire_receipts",
-                lambda _: data.wire_receipt(before, source, "wrong_sender", reply, observation))
+                lambda _: wire.wire_receipt(before, source, "wrong_sender", reply, observation))
             self.assertEqual(result["scenarios"]["stale_wire_receipts"]["status"], "MISSING")
             self.assertEqual(data.finalize(result)["status"], "FAIL")
 
@@ -2422,8 +2518,8 @@ class WireDeliveryTests(unittest.TestCase):
                 healthy = self.frame.replace(uuid.UUID(self.message_id["guid"]).bytes_le, uuid.uuid4().bytes_le)
                 observation["packets"] = [{**observation["packets"][0], "payload_hex": healthy.hex()}]
             observation["payload_bytes"] = sum(len(bytes.fromhex(p["payload_hex"])) for p in observation["packets"])
-            with self.subTest(invalid=invalid), self.assertRaises(data.MissingEvidence):
-                data.wire_receipt(before, source, "wrong_sender", reply, observation)
+            with self.subTest(invalid=invalid), self.assertRaises(v1.MissingEvidence):
+                wire.wire_receipt(before, source, "wrong_sender", reply, observation)
 
     def test_conflicting_retransmission_loss_wrong_session_or_capture_scope_rejected(self):
         for invalid in ("conflict", "drops", "session", "scope", "message_id", "listener", "accounting"):
@@ -2445,7 +2541,7 @@ class WireDeliveryTests(unittest.TestCase):
             else:
                 observation["payload_bytes"] += 1
             with self.subTest(invalid=invalid), self.assertRaises(RuntimeError):
-                data.wire_receipt(before, source, "wrong_sender", reply, observation)
+                wire.wire_receipt(before, source, "wrong_sender", reply, observation)
 
     def test_retained_native_mapping_guards_cannot_be_bypassed_by_matching_wire_bytes(self):
         for invalid in ("unconfigured", "native_identity", "native_host", "sender", "target", "epoch"):
@@ -2463,7 +2559,7 @@ class WireDeliveryTests(unittest.TestCase):
             else:
                 reply["native_epoch"]["configuration_number"] = 0
             with self.subTest(invalid=invalid), self.assertRaises(RuntimeError):
-                data.wire_receipt(before, source, "wrong_sender", reply, observation)
+                wire.wire_receipt(before, source, "wrong_sender", reply, observation)
 
 
 class WireCaptureTests(unittest.TestCase):
@@ -2474,7 +2570,7 @@ class WireCaptureTests(unittest.TestCase):
         processes = []
         def launch(command, **kwargs):
             self.assertEqual(command[:4], ["docker", "exec", "-i", "d" * 64])
-            self.assertEqual(command[4:7], ["python3", "-c", data.WIRE_CAPTURE])
+            self.assertEqual(command[4:7], ["python3", "-c", wire.WIRE_CAPTURE])
             arguments = [sys.executable, *command[5:]]
             if protocol_only:
                 # This fixture tests process ownership/cancellation only. It
@@ -2492,13 +2588,13 @@ os.read(0,16)
             processes.append(process)
             return process
         def execute(*args, **kwargs):
-            self.assertEqual(args[:3], ("python3", "-c", data.STOP_CAPTURE_HELPER))
+            self.assertEqual(args[:3], ("python3", "-c", wire.STOP_CAPTURE_HELPER))
             stopped = original_popen([sys.executable, *args[1:]], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             stdout, stderr = stopped.communicate(timeout=kwargs["timeout"])
             self.assertEqual(stopped.returncode, 0, stderr.decode())
             return stdout.decode()
         allocation.execute.side_effect = execute
-        return allocation, launch, processes, data.WireCapture(allocation, allowed, evidence)
+        return allocation, launch, processes, wire.WireCapture(allocation, allowed, evidence)
 
     def test_stop_helper_cannot_signal_unrelated_process_with_wrong_nonce_or_start_time(self):
         with open("/proc/self/stat") as status:
@@ -2508,19 +2604,19 @@ os.read(0,16)
             with patch("sys.argv", ["stop", json.dumps(proof)]), \
                  patch.object(signal, "pidfd_send_signal") as send:
                 with self.assertRaisesRegex(RuntimeError, "incarnation changed"):
-                    exec(data.STOP_CAPTURE_HELPER, {})
+                    exec(wire.STOP_CAPTURE_HELPER, {})
             send.assert_not_called()
 
     def test_original_helper_observes_loopback_destination_bytes_without_sender_receipt_input(self):
-        with data.socket.socket() as listener:
+        with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             listener.listen(1)
             peer = "127.0.0.1:" + str(listener.getsockname()[1])
             evidence = {}
             allocation, launch, processes, capture = self.local_capture([["127.0.0.1:30001", peer]], evidence)
             try:
-                with patch.object(data.subprocess, "Popen", side_effect=launch), capture:
-                    with data.socket.create_connection(listener.getsockname()) as client:
+                with patch.object(subprocess, "Popen", side_effect=launch), capture:
+                    with socket.create_connection(listener.getsockname()) as client:
                         server, _ = listener.accept()
                         with server:
                             payload = b"independent-offline-observer-" + uuid.uuid4().bytes
@@ -2531,7 +2627,7 @@ os.read(0,16)
                                         if packet["local"] == "127.0.0.1:" + str(client.getsockname()[1])
                                         and packet["remote"] == peer]
                             self.assertTrue(any(payload in bytes.fromhex(packet["payload_hex"]) for packet in matching))
-            except data.MissingEvidence as error:
+            except v1.MissingEvidence as error:
                 if "Operation not permitted" in str(error):
                     self.skipTest("current credentials lack AF_PACKET capability: " + str(error))
                 raise
@@ -2545,7 +2641,7 @@ os.read(0,16)
         allocation, launch, processes, capture = self.local_capture(
             [["127.0.0.1:30001", "127.0.0.1:30002"]], evidence, protocol_only=True)
         started = time.monotonic()
-        with patch.object(data.subprocess, "Popen", side_effect=launch):
+        with patch.object(subprocess, "Popen", side_effect=launch):
             with self.assertRaisesRegex(RuntimeError, "cancel fixture"):
                 with capture:
                     raise RuntimeError("cancel fixture")
@@ -2559,7 +2655,7 @@ os.read(0,16)
         evidence = {}
         allocation, launch, processes, capture = self.local_capture(
             [["127.0.0.1:30001", "127.0.0.1:30002"]], evidence, protocol_only=True)
-        with patch.object(data.subprocess, "Popen", side_effect=launch):
+        with patch.object(subprocess, "Popen", side_effect=launch):
             with self.assertRaisesRegex(RuntimeError, "allocation changed"):
                 with capture:
                     allocation.verify.return_value = "e" * 64
@@ -2573,9 +2669,9 @@ os.read(0,16)
         allocation, launch, processes, capture = self.local_capture(
             [["127.0.0.1:30001", "127.0.0.1:30002"]], evidence, protocol_only=True)
         started = time.monotonic()
-        with patch.object(data.subprocess, "Popen", side_effect=launch), \
+        with patch.object(subprocess, "Popen", side_effect=launch), \
                 patch.object(select, "select", return_value=([], [], [])):
-            with self.assertRaisesRegex(data.MissingEvidence, "readiness deadline"):
+            with self.assertRaisesRegex(v1.MissingEvidence, "readiness deadline"):
                 with capture:
                     self.fail("unready capture yielded to probe sender")
         self.assertLess(time.monotonic() - started, 3)
@@ -2591,7 +2687,7 @@ os.read(0,16)
         stdout = io.StringIO()
         allowed = [["127.0.0.1:30001", "127.0.0.1:30002"]]
         with contextlib.ExitStack() as stack:
-            stack.enter_context(patch.object(data.socket, "socket", return_value=fake))
+            stack.enter_context(patch.object(socket, "socket", return_value=fake))
             stack.enter_context(patch.object(select, "select", side_effect=[([fake], [], []), ([sys.stdin], [], [])]))
             stack.enter_context(patch.object(signal, "signal"))
             alarm = stack.enter_context(patch.object(signal, "alarm"))
@@ -2600,7 +2696,7 @@ os.read(0,16)
                                                          str(time.time() + 10), "a" * 64]))
             stack.enter_context(contextlib.redirect_stdout(stdout))
             try:
-                exec(data.WIRE_CAPTURE, {})
+                exec(wire.WIRE_CAPTURE, {})
                 code = 0
             except SystemExit as error:
                 code = error.code
@@ -2613,7 +2709,7 @@ os.read(0,16)
     def datagram(self, payload=b"invalid-fixture", *, packet_type=0, source=40001, destination=30002):
         tcp = struct.pack("!HHIIBBHHH", source, destination, 42, 0, 0x50, 0x18, 4096, 0, 0)
         ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(tcp) + len(payload), 0, 0, 64, 6, 0,
-                         data.socket.inet_aton("127.0.0.1"), data.socket.inet_aton("127.0.0.1"))
+                         socket.inet_aton("127.0.0.1"), socket.inet_aton("127.0.0.1"))
         return ip + tcp + payload, ("lo", 0x0800, packet_type, 772, b"")
 
     def test_helper_filters_destination_ingress_and_keeps_exact_tcp_tuple_sequence_bytes(self):
@@ -2702,12 +2798,12 @@ class ReportingTests(unittest.TestCase):
 
     def test_missing_live_probe_and_failed_scenario_never_get_relabelled_pass(self):
         result = self.result("rust")
-        qualification = data.Qualification(MagicMock(), MagicMock(), {**result, "application": "fabric:/Owned"}, False)
+        qualification = workload.Qualification(MagicMock(), MagicMock(), {**result, "application": "fabric:/Owned"}, False)
         record = qualification.ledger.mutation("retained-after-failure")
         record["attempts"].append({"outcome": "observation_unavailable", "error": "actual cause"})
         def missing(evidence):
             evidence["actual_writes"] = 100
-            raise data.MissingEvidence("no native stale-actor injection")
+            raise v1.MissingEvidence("no native stale-actor injection")
         qualification.scenario("stale_wire_receipts", missing)
         self.assertEqual(result["scenarios"]["stale_wire_receipts"]["status"], "MISSING")
         self.assertEqual(data.finalize(result)["status"], "FAIL")
@@ -2715,7 +2811,7 @@ class ReportingTests(unittest.TestCase):
 
     def test_interrupted_scenario_keeps_captured_evidence_and_never_stays_running(self):
         result = self.result("rust")
-        qualification = data.Qualification(
+        qualification = workload.Qualification(
             MagicMock(), MagicMock(), {**result, "application": "fabric:/Owned"}, False)
         def interrupted(evidence):
             evidence["original_native_instance"] = "captured-before-interruption"
@@ -2734,7 +2830,7 @@ class ReportingTests(unittest.TestCase):
         result["application"] = "fabric:/Owned"
         result["scenarios"] = {name: {"status": "MISSING", "reason": "not executed"}
                                for name in data.required_scenarios("mixed")}
-        qualification = data.Qualification(MagicMock(), MagicMock(), result, True)
+        qualification = workload.Qualification(MagicMock(), MagicMock(), result, True)
         def failed(evidence):
             evidence["activation_error"] = "selected prebuilt engine is not executable"
             raise RuntimeError(evidence["activation_error"])
@@ -2762,7 +2858,7 @@ class ReportingTests(unittest.TestCase):
     def test_failed_baseline_writes_leave_dependent_qualification_missing(self):
         result = {"application": "fabric:/Owned", "profile": "mixed", "errors": [],
                   "scenarios": {name: {"status": "MISSING"} for name in data.required_scenarios("mixed")}}
-        qualification = data.Qualification(MagicMock(), MagicMock(), result, True)
+        qualification = workload.Qualification(MagicMock(), MagicMock(), result, True)
         def failed(evidence):
             qualification.ledger.mutation("baseline-failed")["attempts"].append({"error": "cause"})
             raise RuntimeError("actual write rejection")
@@ -2781,18 +2877,18 @@ class ExecutedImageStoreContractTests(unittest.TestCase):
         prefix=f'<ApplicationManifest xmlns="{data.runtime.NS}" ApplicationTypeName="TestType" ApplicationTypeVersion="1.1"><Parameters><Parameter Name="FubeDataTypeCapability" DefaultValue="{"a"*64}"/></Parameters>'
         explicit=prefix+'<DefaultServices><Service Name="Bootstrap" ServicePackageActivationMode="SharedProcess"><StatefulService ServiceTypeName="Type" TargetReplicaSetSize="1" MinReplicaSetSize="1"><SingletonPartition/></StatefulService></Service></DefaultServices></ApplicationManifest>'
         omitted=explicit.replace(' ServicePackageActivationMode="SharedProcess"','').replace(' TargetReplicaSetSize="1"','').replace(' MinReplicaSetSize="1"','')
-        self.assertEqual(data.manifest_identity(explicit),data.manifest_identity(omitted))
+        self.assertEqual(deployment.manifest_identity(explicit),deployment.manifest_identity(omitted))
         for changed in [explicit.replace('MinReplicaSetSize="1"','MinReplicaSetSize="2"'),
                         explicit.replace('SharedProcess','ExclusiveProcess'),
                         explicit.replace('ServiceTypeName="Type"','ServiceTypeName="Other"')]:
-            self.assertNotEqual(data.manifest_identity(explicit),data.manifest_identity(changed))
+            self.assertNotEqual(deployment.manifest_identity(explicit),deployment.manifest_identity(changed))
 
     def test_native_upload_absence_is_independent_read_only_and_exact_container_bound(self):
         allocation=MagicMock()
         allocation.verify.return_value="cid"
-        upload=data.UploadOwnership("/var/lib/sf-node/fube-data-"+"1"*32,"cid",(1,2),(1,3),(1,4),"a"*64)
+        upload=deployment.UploadOwnership("/var/lib/sf-node/fube-data-"+"1"*32,"cid",(1,2),(1,3),(1,4),"a"*64)
         allocation.execute.return_value=json.dumps({"status":404,"body":None})
-        proof=data.verify_image_store_upload_absent(allocation,upload)
+        proof=deployment.verify_image_store_upload_absent(allocation,upload)
         self.assertTrue(proof["absence_verified"])
         self.assertEqual(proof["path"],"fube-data-"+"1"*32)
         allocation.sf.assert_not_called()
@@ -2800,10 +2896,10 @@ class ExecutedImageStoreContractTests(unittest.TestCase):
                       {"status":204,"body":None},{"status":503,"body":None}]:
             allocation.execute.return_value=json.dumps(reply)
             with self.assertRaises(RuntimeError):
-                data.verify_image_store_upload_absent(allocation,upload)
+                deployment.verify_image_store_upload_absent(allocation,upload)
         allocation.verify.return_value="replacement"
         with self.assertRaises(RuntimeError):
-            data.verify_image_store_upload_absent(allocation,upload)
+            deployment.verify_image_store_upload_absent(allocation,upload)
 
     def test_non_pull_request_ci_has_no_fabricated_merge_commit(self):
         bundle=MagicMock(source_revision="a"*40,manifest_sha256="b"*64)
@@ -2820,28 +2916,28 @@ class ExecutedImageStoreContractTests(unittest.TestCase):
         root=ET.fromstring(text)
         parameters=root.find(f"{{{data.runtime.NS}}}Parameters")
         parameters[:]=list(reversed(list(parameters)))
-        self.assertEqual(data.manifest_identity(text),data.manifest_identity(ET.tostring(root,encoding="unicode")))
+        self.assertEqual(deployment.manifest_identity(text),deployment.manifest_identity(ET.tostring(root,encoding="unicode")))
         parameters[0].set("DefaultValue","different")
-        self.assertNotEqual(data.manifest_identity(text),data.manifest_identity(ET.tostring(root,encoding="unicode")))
+        self.assertNotEqual(deployment.manifest_identity(text),deployment.manifest_identity(ET.tostring(root,encoding="unicode")))
 
     def test_native_empty_404_is_scoped_to_the_pinned_manifest_query(self):
         allocation=MagicMock()
         allocation.execute.return_value=json.dumps({"status":404,"body":None})
         path="/ImageStore/Store%2FFubeDataExampleType%2FApplicationManifest.1.1.xml?api-version=6.2"
-        self.assertIsNone(data.ownership_read(allocation,path))
+        self.assertIsNone(deployment.ownership_read(allocation,path))
         for invalid in ["/Applications/FubeDataExample?api-version=6.0",
                         "/ImageStore/Store?api-version=6.2",
                         "/ImageStore/Store%2FFubeDataExampleType%2FApplicationManifest.1.1.xml?api-version=6.0"]:
             with self.assertRaises(RuntimeError):
-                data.ownership_read(allocation,invalid)
+                deployment.ownership_read(allocation,invalid)
 
     def test_empty_404_never_becomes_positive_original_generation_proof(self):
         allocation=MagicMock()
         allocation.execute.return_value=json.dumps({"status":404,"body":None})
-        expected=data.TypeIdentity("FubeDataExampleType","1.1","a"*64,"b"*64)
-        self.assertIsNone(data.native_type_generation(allocation,expected,allow_absent=True))
+        expected=deployment.TypeIdentity("FubeDataExampleType","1.1","a"*64,"b"*64)
+        self.assertIsNone(deployment.native_type_generation(allocation,expected,allow_absent=True))
         with self.assertRaisesRegex(RuntimeError,"positive native"):
-            data.native_type_generation(allocation,expected)
+            deployment.native_type_generation(allocation,expected)
 
 
 if __name__ == "__main__":

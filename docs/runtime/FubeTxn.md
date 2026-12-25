@@ -314,6 +314,23 @@ records each unique byte with its Apply and commit LSNs. The [runner](../../test
 compares them with caller receipts and the [independent observer](../../crates/libs/fube-client/examples/runtime_observer.rs)
 checks placement, resolution, deployed processes and HTTP identities.
 
+`build` compiles only the sample and observer targets, packages their launch
+inputs, and rechecks the source fingerprint after loading the new bundle.
+`run` checks the exact inventory and receipt hashes, recorded dependency
+graph, ownership template and both native-free ELF files before opening the
+allocation. It needs `readelf`, not Cargo or the native replicator oracle.
+The receipt records local source dirtiness; use a clean checkout for
+revision-bound results.
+
+In [onebox CI](../Development.md#parallel-onebox-ci), the `client-runtime`
+worker runs this workload after the legacy suite. The producer puts the
+separately built V2 bundle under `txn/` in `onebox-binaries.tar`. The
+[receipt validator](../../tests/onebox/txn_validation.py) checks the caller
+commits against all three replicas, the no-write move and old-primary HTTP
+503, checkpoints, interrupted copy, quorum interruption and pending-work
+failover. The CI receipt excludes deployment capabilities; the local raw
+report below must stay private.
+
 Use only a disposable, unauthenticated [Linux onebox](../UbuntuOnebox.md)
 with the pinned image. Allow about 16 GiB for SF log preallocation plus
 build and application space. Both SF accounts must be able to traverse
@@ -332,8 +349,12 @@ python3 -m tests.onebox.txn run "$run/bundle" --name "$name" \
   --owner-file "$run/owner" --report "$run/report.json"
 ```
 
-Use a new report path on each attempt. The runner removes its application
-and type, **not the onebox**. After verifying ownership, including on failure:
+Use a new private report path on each attempt. The runner uses the same
+[owned deployment](../../tests/onebox/shared/deployment.py) as V1 and the
+hardened runtime suite. A pass requires original application, type, staging
+and ImageStore upload absence. An unconfirmed identity fails cleanup rather
+than authorizing deletion by name. The runner does **not** destroy the
+onebox. After verifying ownership, including on failure:
 
 ```sh
 python3 scripts/onebox_ctl.py destroy "$name" --confirm "$name"

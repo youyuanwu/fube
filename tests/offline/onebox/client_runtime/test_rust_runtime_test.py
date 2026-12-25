@@ -1,6 +1,7 @@
 """Offline ownership/qualification regressions; no native interoperability claim."""
 import contextlib
 import copy
+import hashlib
 import io
 import json
 import shlex
@@ -53,6 +54,17 @@ class BinaryBundleTests(unittest.TestCase):
              patch.object(runtime,"built_binaries") as build:
             with self.assertRaises(RuntimeError):runtime.build_bundle(self.root/"dirty")
             build.assert_not_called()
+
+    def test_duplicate_metadata_and_symlinked_bundle_root_are_rejected(self):
+        directory = self.bundle()
+        alias = self.root / "alias"
+        alias.symlink_to(directory, target_is_directory=True)
+        with self.assertRaises(RuntimeError):
+            runtime.load_bundle(alias)
+        manifest = directory / "build-info.json"
+        manifest.write_text(manifest.read_text()[:-1] + ',"version":3}')
+        with self.assertRaisesRegex(RuntimeError, "duplicate JSON"):
+            runtime.load_bundle(directory)
 
     def test_build_only_produces_verified_executables_without_allocation(self):
         directory = self.root / "bundle"
@@ -843,7 +855,7 @@ class ProcessTests(unittest.TestCase):
                 return False
             self.assertEqual(signal.call_args.args[:2], (44, 9))
             self.assertEqual(json.loads(output.getvalue())["executable_sha256"],
-                             runtime.hashlib.sha256(b"model executable").hexdigest())
+                             hashlib.sha256(b"model executable").hexdigest())
             return True
 
     def test_pidfd_signal_is_bound_to_verified_native_identity(self):

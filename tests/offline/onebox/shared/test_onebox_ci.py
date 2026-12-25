@@ -5,14 +5,18 @@ import copy
 import io
 import json
 import os
-from pathlib import Path
-import shutil
 import tarfile
+import time
 import unittest
 from unittest.mock import patch
 
-from tests.onebox.shared import ci, fixture
+from tests import ROOT, suites
+from tests.onebox import txn
+from tests.onebox.client_runtime import client_validation, runtime_validation
+from tests.onebox.native_data import validation as data_validation
+from tests.onebox.shared import ci, data, evidence as proof, fixture, provenance, runtime
 from tests.offline.onebox.native_data import test_fube_data_test as fixtures
+from tests.offline.onebox.native_data import test_txn as txn_fixtures
 
 
 class ProofFiles(fixtures.ProjectFiles):
@@ -28,10 +32,18 @@ class ProofFiles(fixtures.ProjectFiles):
         })
         self.env.start()
         self.addCleanup(self.env.stop)
-        self.context = patch.object(ci, "context", side_effect=lambda: copy.deepcopy(self.current))
+        self.context = patch.object(provenance, "context", side_effect=lambda: copy.deepcopy(self.current))
         self.context.start()
         self.addCleanup(self.context.stop)
-        self.directory = self.bundle()
+        self.directory = self.root / "onebox"
+        self.directory.mkdir()
+        self.data_dir = self.bundle("onebox/data")
+        self.txn_dir = self.directory / "txn"
+        self.txn_build = txn_fixtures.make_bundle(self.txn_dir, self.current["source"])
+        source = patch.object(txn, "source", return_value={
+            key: self.txn_build[key] for key in ("head", "dirty", "source_sha256")})
+        source.start()
+        self.addCleanup(source.stop)
         self.tar = self.root / "bundle.tar.gz"
         with tarfile.open(self.tar, "w:gz") as archive:
             archive.add(self.directory, arcname=".")
@@ -39,11 +51,11 @@ class ProofFiles(fixtures.ProjectFiles):
         self.archive.write_bytes(b"modeled upstream nextest archive")
         self.standalone = self.root / "standalone.tar"
         self.standalone.write_bytes(b"modeled upstream standalone bundle")
-        metadata = patch.object(ci, "build_metadata", return_value={
+        metadata = patch.object(provenance, "build_metadata", return_value={
             "target": "x86_64-unknown-linux-gnu", "profile": "debug",
             "rustc": "rustc fixture", "cargo": "cargo fixture", "nextest": "cargo-nextest fixture",
-            "cargo_lock": ci.identity(ci.ROOT / "Cargo.lock"),
-            "toolchain": ci.identity(ci.ROOT / "rust-toolchain.toml"),
+            "cargo_lock": proof.identity(ROOT / "Cargo.lock"),
+            "toolchain": proof.identity(ROOT / "rust-toolchain.toml"),
         })
         metadata.start()
         self.addCleanup(metadata.stop)
@@ -51,7 +63,7 @@ class ProofFiles(fixtures.ProjectFiles):
         self.assertEqual(self.cli("produce", "--bundle-tar", self.tar, "--bundle-dir", self.directory,
                                   "--archive", self.archive, "--standalone-bundle", self.standalone,
                                   "--out", self.producer), 0)
-        self.built = ci.read(self.producer)
+        self.built = proof.read(self.producer)
 
     def cli(self, *args):
         if args[0] == "produce" and "--standalone-bundle" not in args:
@@ -78,7 +90,8 @@ class ProofFiles(fixtures.ProjectFiles):
             "executable_source_revision": self.current["source"],
             "bundle_manifest_sha256": self.built["inputs"]["manifest"]["sha256"],
             "ci_head": self.current["head"], "ci_merge": self.current["merge"], "ci_run_id": "100",
-            "qualification_script_sha256": self.built["inputs"]["qualification_script"]["sha256"],
+            **{name + "_sha256": entry["sha256"] for name, entry in self.built["inputs"].items()
+               if name.endswith("_script")},
         }
 
     @staticmethod
@@ -112,7 +125,7 @@ class ProofFiles(fixtures.ProjectFiles):
 
     def essential_data(self, profile, reject_quorum=False):
         nodes = ["N0020", "N0040", "N0010"] if profile == "rust" else ["N0020", "N0030", "N0010"]
-        kinds = ["rust"] * 3 if profile == "rust" else [ci.data.NODE_ENGINES[node] for node in nodes]
+        kinds = ["rust"] * 3 if profile == "rust" else [data.NODE_ENGINES[node] for node in nodes]
         rows = [{
             "node": node, "replica": 1000 + index, "incarnation": 2000 + index if kind == "rust" else "engine-" + node,
             "engine_incarnation": "engine-" + node, "host": "host-" + node,
@@ -137,7 +150,7 @@ class ProofFiles(fixtures.ProjectFiles):
                                   "values": {"key-" + key: "value-" + key for key in results},
                                   "history_count": len(results), "retained_bytes": len(results) * 100},
                            engine={"closed": False, "fault": None, "copy_done": True,
-                                   "progress": dict.fromkeys(ci.PROGRESS_SPEC, max(results.values()))})
+                                   "progress": dict.fromkeys(data_validation.PROGRESS_SPEC, max(results.values()))})
                 if role == "ActiveSecondary" and rpc["engine_kind"] == "native-classic-v1":
                     rpc["engine"]["progress"].update(assigned=0, committed=0, completed=0, client_completed=0)
                 elif role == "Primary" and rpc["engine_kind"] == "rust":
@@ -300,7 +313,7 @@ class ProofFiles(fixtures.ProjectFiles):
         return scenarios, {lost_id: record}, processes
 
     def data_report(self, profile, name, owner, container, start, reject_quorum=False):
-        required = ci.data.required_scenarios(profile)
+        required = data.required_scenarios(profile)
         scenarios = {case: {"status": "PASS", "started_at": start + index / 100,
                             "finished_at": start + (index + 1) / 100}
                      for index, case in enumerate(required)}
@@ -342,7 +355,7 @@ class ProofFiles(fixtures.ProjectFiles):
             } for case, changed in (("unchanged", False), ("changed", True))
         })
         if profile == "native-data":
-            for case in ci.data.MIXED_SCENARIOS[:2]:
+            for case in data.MIXED_SCENARIOS[:2]:
                 moves = (["native-classic-v1", "rust"] * 2 if case.startswith("rust_primary")
                          else ["rust", "native-classic-v1"] * 2)
                 scenarios[case].update(
@@ -372,8 +385,8 @@ class ProofFiles(fixtures.ProjectFiles):
             "onebox": name, "owner": owner, "container_id": container,
             "provenance": self.provenance(),
             "bundle": {
-                "source_revision": self.current["source"], "version": ci.data.BUNDLE_VERSION,
-                "profile": ci.data.BUNDLE_PROFILE, "artifacts": {
+                "source_revision": self.current["source"], "version": data.BUNDLE_VERSION,
+                "profile": data.BUNDLE_PROFILE, "artifacts": {
                     name: {"sha256": self.built["inputs"][key]["sha256"]} for name, key in (
                         ("bin/rust-runtime-app", "app"), ("bin/runtime_observer", "observer"),
                         ("bin/native-replicator-oracle", "native_oracle"),
@@ -386,7 +399,7 @@ class ProofFiles(fixtures.ProjectFiles):
             },
             "auxiliary_data_services": [{
                 "mixed": False, "eligible_nodes": ["N0020", "N0040", "N0050"] if profile == "native-data"
-                else list(ci.data.NODE_ENGINES), "changed": changed, "target": 3, "minimum": 2,
+                else list(data.NODE_ENGINES), "changed": changed, "target": 3, "minimum": 2,
                 "cleanup": {"native_absence_confirmed": True, "original_routes_retired": True},
             } for changed in (False, True)],
         }
@@ -426,7 +439,7 @@ class ProofFiles(fixtures.ProjectFiles):
         health = {
             **common, "owner": "ci-" + self.current["run_id"] + "-" + self.current["attempt"], "cases": [{
                 "case": name, "native_start_ms": int(start * 1000) + 11,
-                "native_end_ms": int(start * 1000) + 12} for name in ci.HEALTH_CASES],
+                "native_end_ms": int(start * 1000) + 12} for name in client_validation.HEALTH_CASES],
             "concurrent_operations": 3, "generation": 1, "unknown_node_code": -2147017705,
             "unknown_node_management_code": "FABRIC_E_HEALTH_ENTITY_NOT_FOUND",
             "same_generation_after_error": True, "native_error_origin": "domain",
@@ -657,7 +670,7 @@ class ProofFiles(fixtures.ProjectFiles):
                         "SetupEntryPoint": copy.deepcopy(remote_entry), "MainEntryPoint": copy.deepcopy(remote_entry)}],
                     "native_replicas": native_replicas, "replicas": independent})
         notification = {
-            **common, "allocation": allocation, "passed": list(ci.NOTIFICATION_CASES),
+            **common, "allocation": allocation, "passed": list(client_validation.NOTIFICATION_CASES),
             "owned_cleanup_confirmed": True, "resolved": [{"model": 1}], "named": {"model": 1},
             "ack_retry": {"successful_acks_dropped": 1, "native_page_retries": 1,
                           "subsequent_target_acks_forwarded": 1, "unique_delivered_versions": 1,
@@ -732,7 +745,7 @@ class ProofFiles(fixtures.ProjectFiles):
             "empty_invalidations": [{**copy.deepcopy(update), "endpoints": []} for _ in range(2)],
             "native_start_ms": int(start * 1000) + 1, "native_end_ms": int(start * 1000) + 10,
         }
-        return dict(zip(ci.NATIVE_FILES, (clear, health, names, lists, notification)))
+        return dict(zip(client_validation.NATIVE_FILES, (clear, health, names, lists, notification)))
 
     def real_policy_report(self):
         case = fixtures.LegacyDeploymentTests(
@@ -746,8 +759,8 @@ class ProofFiles(fixtures.ProjectFiles):
             case.doCleanups()
         return {
             **outer, "version": 1, "kind": "legacy", "profile": "legacy", "status": "PASS", "context": self.current,
-            "producer_sha256": ci.identity(self.producer)["sha256"], "provenance": self.provenance(),
-            "allocation": ci.binding("owned", "a" * 32, "original-cid"),
+            "producer_sha256": proof.identity(self.producer)["sha256"], "provenance": self.provenance(),
+            "allocation": proof.binding("owned", "a" * 32, "original-cid"),
         }
 
     def worker(self, route):
@@ -755,38 +768,58 @@ class ProofFiles(fixtures.ProjectFiles):
         directory = validated.parent
         if route == "client-runtime":
             name, owner, container = "owned", "a" * 32, "original-cid"
-            start = ci.read(validated)["validated_at"]
+            start = proof.read(validated)["validated_at"]
             self.emit(directory / "rust-report.json", self.data_report("rust", name, owner, container, start))
             preserved = self.real_policy_report()
             self.emit(directory / "legacy-report.json", preserved)
+            with patch.object(runtime, "Allocation") as allocation, \
+                 patch.object(txn, "execute", return_value=txn_fixtures.workload_result(self.txn_build, start)):
+                allocation.return_value.container_id = container
+                self.assertEqual(self.cli("txn", "--name", name, "--owner", owner, "--prebuilt", self.txn_dir,
+                                          "--producer", self.producer, "--report", directory / "txn-report.json"),
+                                 0, self.last_stdout)
             for file, value in self.native_reports(name, start).items():
                 self.emit(directory / "client" / file, value)
         else:
             name, owner, container = "native-owned", "b" * 32, "native-original-cid"
-            start = ci.read(validated)["validated_at"]
+            start = proof.read(validated)["validated_at"]
             self.emit(directory / "native-data-report.json", self.data_report("native-data", name, owner, container, start))
         return directory
 
     def checking(self, route, directory):
         args = Namespace(producer=self.producer, report_dir=directory, fixture_owner="ci-100-1")
-        allocation = (ci.binding("owned", "a" * 32, "original-cid") if route == "client-runtime"
-                      else ci.binding("native-owned", "b" * 32, "native-original-cid"))
-        start = ci.read(directory / "validated-input.json")["validated_at"]
+        allocation = (proof.binding("owned", "a" * 32, "original-cid") if route == "client-runtime"
+                      else proof.binding("native-owned", "b" * 32, "native-original-cid"))
+        start = proof.read(directory / "validated-input.json")["validated_at"]
         with contextlib.redirect_stdout(io.StringIO()) as output:
             try:
-                ci.check_suites(ci.suites.MANIFEST.selected(route), args, allocation, start, ci.time.time() + 2)
-            except (ci.ProofError, KeyError, TypeError, FileNotFoundError) as error:
+                ci.check_suites(suites.MANIFEST.selected(route), args, allocation, start, time.time() + 2)
+            except (proof.ProofError, KeyError, TypeError, FileNotFoundError) as error:
                 self.last_stdout = str(error)
                 return 1
         self.last_stdout = output.getvalue()
         return 0
 
 class InputTests(ProofFiles):
+    def test_saved_report_head_is_bound_to_producer_not_replay_environment(self):
+        report = self.provenance()
+        with patch.dict(os.environ, {}, clear=True):
+            provenance.source_provenance(report, self.built)
+        with patch.dict(os.environ, {"FUBE_CI_HEAD": "d" * 40}):
+            with self.assertRaises(proof.ProofError):
+                provenance.source_provenance({**report, "ci_head": "d" * 40}, self.built)
+
+    def test_checkout_is_the_default_head_without_a_separate_review_revision(self):
+        with patch.dict(os.environ, {"GITHUB_SHA": self.current["checkout"]}, clear=True):
+            report = data.provenance(data.load_bundle(self.data_dir))
+        self.assertEqual(report["ci_head"], self.current["checkout"])
+        self.assertIsNone(report["ci_merge"])
+
     def test_changed_manifest_rejected_before_allocation(self):
         changed = self.root / "suites.toml"
-        changed.write_bytes(ci.suites.PATH.read_bytes() + b"\n# changed after producer\n")
-        with patch.object(ci.suites, "PATH", changed), \
-                patch.object(ci.runtime, "create_owned") as create:
+        changed.write_bytes(suites.PATH.read_bytes() + b"\n# changed after producer\n")
+        with patch.object(suites, "PATH", changed), \
+                patch.object(runtime, "create_owned") as create:
             self.assertEqual(self.cli(
                 "validate", "--receipt", self.producer, "--bundle-tar", self.tar,
                 "--bundle-dir", self.directory, "--archive", self.archive,
@@ -794,26 +827,30 @@ class InputTests(ProofFiles):
         create.assert_not_called()
 
     def test_produce_validate_both_routes_external_identity_no_allocation(self):
-        with patch.object(ci.runtime, "create_owned", side_effect=AssertionError("no allocation")):
+        with patch.object(runtime, "create_owned", side_effect=AssertionError("no allocation")):
             for route in ci.ROUTES:
                 path = self.validated(route)
-                value = ci.read(path)
+                value = proof.read(path)
                 self.assertEqual(value["inputs"], self.built["inputs"])
                 self.assertEqual(value["context"], self.current)
         self.assertEqual(set(self.built["inputs"]), {
             "bundle_tar", "manifest", "nested_manifest", "app", "observer",
+            "txn_manifest", "txn_app", "txn_observer", "txn_launcher", "txn_harness",
             "native_oracle", "native_archive", "qualification_script", "runtime_script", "suite_manifest",
-            "standalone_bundle"})
-        self.assertEqual(ci.data.load_bundle(self.directory).source_revision, self.current["source"])
+            "deployment_script", "staging_script", "bundle_script", "commands_script", "observer_script", "polling_script",
+            "process_script", "standalone_bundle", "v1_client_script", "v1_copy_script",
+            "v1_data_loss_script", "v1_wire_script", "v1_workload_script"})
+        self.assertEqual(data.load_bundle(self.data_dir).source_revision, self.current["source"])
+        self.assertNotEqual(self.built["inputs"]["observer"], self.built["inputs"]["txn_observer"])
 
     def test_tamper_tar_archive_and_source_rejected_before_allocation(self):
-        for target in ("tar", "archive", "manifest", "source", "tree", "head", "merge", "attempt", "run_id"):
-            with self.subTest(target=target), patch.object(ci.runtime, "Allocation") as allocation, \
-                    patch.object(ci.runtime, "create_owned") as create:
+        for target in ("tar", "archive", "manifest", "txn", "source", "tree", "head", "merge", "attempt", "run_id"):
+            with self.subTest(target=target), patch.object(runtime, "Allocation") as allocation, \
+                    patch.object(runtime, "create_owned") as create:
                 originals = {}
-                if target in ("tar", "archive", "manifest"):
+                if target in ("tar", "archive", "manifest", "txn"):
                     path = {"tar": self.tar, "archive": self.archive,
-                            "manifest": self.directory / "build-info.json"}[target]
+                            "manifest": self.data_dir / "build-info.json", "txn": self.txn_dir / txn.APP}[target]
                     originals[path] = path.read_bytes()
                     path.write_bytes(originals[path] + b"tamper")
                 else:
@@ -824,7 +861,7 @@ class InputTests(ProofFiles):
                     self.assertEqual(self.cli("validate", "--receipt", self.producer, "--bundle-tar", self.tar,
                                               "--bundle-dir", self.directory, "--archive", self.archive,
                                               "--route", "client-runtime", "--out", out), 1)
-                    self.assertEqual(ci.read(out)["status"], "FAIL")
+                    self.assertEqual(proof.read(out)["status"], "FAIL")
                     allocation.assert_not_called()
                     create.assert_not_called()
                 finally:
@@ -838,7 +875,7 @@ class InputTests(ProofFiles):
             original = path.read_bytes()
             for change in ("none", "bytes", "attempt"):
                 with self.subTest(input=key, change=change), \
-                        patch.object(ci.runtime, "run", side_effect=AssertionError("compiler invocation")):
+                        patch.object(runtime, "run", side_effect=AssertionError("compiler invocation")):
                     if change == "bytes":
                         path.write_bytes(original + b"changed")
                     if change == "attempt":
@@ -847,21 +884,21 @@ class InputTests(ProofFiles):
                     self.assertEqual(self.cli(
                         "verify-artifact", "--producer", self.producer, "--input", key,
                         "--file", path, "--out", output), 0 if change == "none" else 1)
-                    self.assertEqual(ci.read(output)["status"], "PASS" if change == "none" else "FAIL")
+                    self.assertEqual(proof.read(output)["status"], "PASS" if change == "none" else "FAIL")
                     path.write_bytes(original)
                     self.current["attempt"] = "1"
 
     def test_failed_job_rerun_reuses_only_the_explicit_same_run_producer(self):
         self.current["attempt"] = "2"
         with patch.dict(os.environ, {"FUBE_CI_PRODUCER_ATTEMPT": "1"}):
-            with patch.object(ci.runtime, "run", side_effect=AssertionError("compiler invocation")):
+            with patch.object(runtime, "run", side_effect=AssertionError("compiler invocation")):
                 for key, path in (("native_archive", self.archive), ("standalone_bundle", self.standalone)):
                     output = self.root / f"rerun-{key}.json"
                     self.assertEqual(self.cli("verify-artifact", "--producer", self.producer,
                                               "--input", key, "--file", path, "--out", output), 0)
-                    self.assertEqual(ci.read(output)["context"]["attempt"], "2")
+                    self.assertEqual(proof.read(output)["context"]["attempt"], "2")
             for route in ci.ROUTES:
-                self.assertEqual(ci.read(self.validated(route))["context"]["attempt"], "2")
+                self.assertEqual(proof.read(self.validated(route))["context"]["attempt"], "2")
             original = self.archive.read_bytes()
             self.archive.write_bytes(original + b"changed")
             self.assertEqual(self.cli("verify-artifact", "--producer", self.producer,
@@ -888,7 +925,7 @@ class InputTests(ProofFiles):
             path = self.root / (case + ".tar")
             with tarfile.open(path, "w") as archive:
                 archive.add(self.directory, arcname=".")
-                member = tarfile.TarInfo("unexpected" if case == "extra" else "bin/rust-runtime-app")
+                member = tarfile.TarInfo("unexpected" if case == "extra" else "data/bin/rust-runtime-app")
                 if case == "link":
                     member.type = tarfile.SYMTYPE
                     member.linkname = "build-info.json"
@@ -912,14 +949,14 @@ class InputTests(ProofFiles):
             return {("status", "--porcelain", "--untracked-files=normal"): "",
                     ("rev-parse", "HEAD"): "a" * 40,
                     ("rev-parse", "HEAD^{tree}"): "b" * 40}[args]
-        with patch.object(ci, "git", side_effect=git):
-            self.assertEqual(ci.context(), self.current)
+        with patch.object(provenance, "git", side_effect=git):
+            self.assertEqual(provenance.context(), self.current)
             for variable, value in (("GITHUB_SHA", "d" * 40), ("FUBE_CI_MERGE", "d" * 40),
                                     ("GITHUB_RUN_ATTEMPT", "0"), ("GITHUB_RUN_ID", "true")):
-                with patch.dict(os.environ, {variable: value}), self.assertRaises(ci.ProofError):
-                    ci.context()
-        with patch.object(ci, "git", return_value="dirty"), self.assertRaises(ci.ProofError):
-            ci.context()
+                with patch.dict(os.environ, {variable: value}), self.assertRaises(proof.ProofError):
+                    provenance.context()
+        with patch.object(provenance, "git", return_value="dirty"), self.assertRaises(proof.ProofError):
+            provenance.context()
         self.context.start()
 
 
@@ -946,8 +983,8 @@ class FixtureTests(ProofFiles):
 
         def diagnostics(args, owner):
             self.events.append("diagnostics")
-            with ci.reserve(args.report_dir / "diagnostics.json") as output:
-                ci.write(output, {"name": args.name, "project": "sf-onebox-" + args.name, "errors": []})
+            with proof.reserve(args.report_dir / "diagnostics.json") as output:
+                proof.write(output, {"name": args.name, "project": "sf-onebox-" + args.name, "errors": []})
 
         def destroy(name, owner):
             self.events.append("destroy")
@@ -958,10 +995,10 @@ class FixtureTests(ProofFiles):
             }
 
         for attribute, target, name, effect in (
-                ("create", ci.runtime, "create_owned", create),
-                ("ready", ci.runtime, "Allocation", ready),
+                ("create", runtime, "create_owned", create),
+                ("ready", runtime, "Allocation", ready),
                 ("diagnostics", fixture, "diagnostics", diagnostics),
-                ("destroy", ci.runtime, "destroy_owned", destroy)):
+                ("destroy", runtime, "destroy_owned", destroy)):
             mocker = patch.object(target, name, side_effect=effect)
             setattr(self, attribute, mocker.start())
             self.addCleanup(mocker.stop)
@@ -975,10 +1012,10 @@ class FixtureTests(ProofFiles):
             self.assertEqual(args.owner, "a" * 32)
             return 0
         with contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(output):
-            status = fixture.run(ci.suites.MANIFEST.selected(self.args.partition), self.args, execute or passed)
+            status = fixture.run(suites.MANIFEST.selected(self.args.partition), self.args, execute or passed)
         self.console = output.getvalue()
         report = self.args.report_dir / "fixture.json"
-        return status, ci.read(report) if report.exists() else None
+        return status, proof.read(report) if report.exists() else None
 
     def test_owned_partition_creates_waits_and_cleans_once(self):
         status, result = self.exercise()
@@ -989,13 +1026,13 @@ class FixtureTests(ProofFiles):
         self.diagnostics.assert_not_called()
         self.checks.assert_called_once()
         self.assertEqual(self.checks.call_args.args[2],
-                         ci.binding("fixture-owned", "a" * 32, "fixture-container"))
+                         proof.binding("fixture-owned", "a" * 32, "fixture-container"))
         self.destroy.assert_called_once_with("fixture-owned", "a" * 32)
         self.assertIn("owner=" + "a" * 32, self.args.github_output.read_text())
         self.assertIn("cleaned=true", self.args.github_output.read_text())
 
     def test_local_behavioral_check_failure_keeps_diagnostics_and_fails_before_cleanup(self):
-        self.checks.side_effect = ci.ProofError("provider contents differ")
+        self.checks.side_effect = proof.ProofError("provider contents differ")
         status, result = self.exercise()
         self.assertEqual(status, 1)
         self.assertEqual(result["outcomes"]["suites"], "failure")
@@ -1109,16 +1146,16 @@ class CleanupLegacyTests(ProofFiles):
                 self.producer.write_text('{"version":true}')
             if problem == "context":
                 self.current["attempt"] = "2"
-            with patch.object(ci.runtime, "destroy_owned", return_value={
+            with patch.object(runtime, "destroy_owned", return_value={
                 "name": "partial", "phase": "destroyed", "data_deleted": True, "absence_verified": True,
                 "independent_absence": {"container": [], "volume": [], "network": []},
-            }) as destroy, patch.object(ci.runtime, "Allocation") as allocation:
+            }) as destroy, patch.object(runtime, "Allocation") as allocation:
                 out = self.root / ("cleanup-" + problem + ".json")
                 self.assertEqual(self.cli("cleanup", "--name", "partial", "--owner", "a" * 32,
                                           "--route", "native-data", "--producer", path, "--report", out), 1)
                 destroy.assert_called_once_with("partial", "a" * 32)
                 allocation.assert_not_called()
-                report = ci.read(out)
+                report = proof.read(out)
                 self.assertEqual(report["status"], "FAIL")
                 self.assertTrue(report["destroy"]["absence_verified"])
                 self.assertNotIn("a" * 32, self.last_stdout)
@@ -1127,77 +1164,121 @@ class CleanupLegacyTests(ProofFiles):
 
     def test_cleanup_owner_drift_not_adopted_and_output_collision_cannot_block_destroy(self):
         out = self.emit(self.root / "existing.json", {"immutable": True})
-        with patch.object(ci.runtime, "destroy_owned", side_effect=RuntimeError("owner changed")) as destroy:
+        with patch.object(runtime, "destroy_owned", side_effect=RuntimeError("owner changed")) as destroy:
             self.assertEqual(self.cli("cleanup", "--name", "original", "--owner", "a" * 32,
                                       "--route", "client-runtime", "--producer", self.producer, "--report", out), 1)
             destroy.assert_called_once_with("original", "a" * 32)
-            self.assertEqual(ci.read(out), {"immutable": True})
+            self.assertEqual(proof.read(out), {"immutable": True})
         missing = self.root / "failed-destroy.json"
-        with patch.object(ci.runtime, "destroy_owned", side_effect=RuntimeError("owner changed; secret")):
+        with patch.object(runtime, "destroy_owned", side_effect=RuntimeError("owner changed; secret")):
             self.assertEqual(self.cli("cleanup", "--name", "original", "--owner", "a" * 32,
                                       "--route", "client-runtime", "--producer", self.producer,
                                       "--report", missing), 1)
-        self.assertIsNone(ci.read(missing)["destroy"])
+        self.assertIsNone(proof.read(missing)["destroy"])
         self.assertNotIn("secret", missing.read_text())
 
     def test_legacy_actual_hardened_wrapper_real_policy_and_bare_pass_rejection(self):
         preserved = self.real_policy_report()
-        self.assertEqual(ci.validate_legacy(preserved, self.built)["assertions"], ["legacy/legacy_full"])
-        with patch.object(ci.runtime, "Allocation") as allocation, \
-                patch.object(ci.data, "legacy_full") as dispatch, \
-                patch.object(ci.runtime, "create_owned") as create:
+        self.assertEqual(runtime_validation.validate_legacy(preserved, self.built)["assertions"], ["legacy/legacy_full"])
+        with patch.object(runtime, "Allocation") as allocation, \
+                patch.object(data, "legacy_full") as dispatch, \
+                patch.object(runtime, "create_owned") as create:
             allocation.return_value.container_id = "original-cid"
             def execute(owned, bundle, result):
                 result.update(copy.deepcopy(preserved))
             dispatch.side_effect = execute
             report = self.root / "legacy.json"
             self.assertEqual(self.cli("legacy", "--name", "owned", "--owner", "a" * 32,
-                                      "--prebuilt", self.directory, "--producer", self.producer,
+                                      "--prebuilt", self.data_dir, "--producer", self.producer,
                                       "--report", report), 0)
-            self.assertTrue(ci.same(ci.read(report)["scenarios"], preserved["scenarios"]))
+            self.assertTrue(proof.same(proof.read(report)["scenarios"], preserved["scenarios"]))
             dispatch.assert_called_once()
             create.assert_not_called()
         bare = copy.deepcopy(preserved)
         bare["scenarios"]["legacy_full"]["qualification"] = {
-            "status": ci.LEGACY_STATUS, "errors": [], "cleanup": {"safe_owner_cleanup": True}}
-        with self.assertRaises((ci.ProofError, KeyError)):
-            ci.validate_legacy(bare, self.built)
+            "status": runtime_validation.LEGACY_STATUS, "errors": [], "cleanup": {"safe_owner_cleanup": True}}
+        with self.assertRaises((proof.ProofError, KeyError)):
+            runtime_validation.validate_legacy(bare, self.built)
         for field in ("safe_owner_cleanup", "independent_absence", "image_store_uploads"):
             broken = copy.deepcopy(preserved)
             del broken["scenarios"]["legacy_full"]["qualification"]["cleanup"][field]
-            with self.subTest(field=field), self.assertRaises((ci.ProofError, KeyError)):
-                ci.validate_legacy(broken, self.built)
+            with self.subTest(field=field), self.assertRaises((proof.ProofError, KeyError)):
+                runtime_validation.validate_legacy(broken, self.built)
 
     def test_legacy_validation_failure_never_attaches_or_compiles(self):
         self.archive.write_bytes(b"unrelated archive")
         self.current["source"] = "f" * 40
-        with patch.object(ci.runtime, "Allocation") as allocation, patch.object(ci.data, "legacy_full") as dispatch:
+        with patch.object(runtime, "Allocation") as allocation, patch.object(data, "legacy_full") as dispatch:
             self.assertEqual(self.cli("legacy", "--name", "owned", "--owner", "a" * 32,
-                                      "--prebuilt", self.directory, "--producer", self.producer,
+                                      "--prebuilt", self.data_dir, "--producer", self.producer,
                                       "--report", self.root / "legacy-failed.json"), 1)
             allocation.assert_not_called()
             dispatch.assert_not_called()
 
     def test_legacy_real_wrapper_rejects_fake_policy_completion_and_keeps_failed_nested_report(self):
-        with patch.object(ci.runtime, "Allocation") as allocation, \
-                patch.object(ci.runtime, "qualify", return_value={
-                    "status": ci.LEGACY_STATUS, "errors": [], "cleanup": {"safe_owner_cleanup": True}}) as qualify:
+        with patch.object(runtime, "Allocation") as allocation, \
+                patch.object(runtime, "qualify", return_value={
+                    "status": runtime_validation.LEGACY_STATUS, "errors": [], "cleanup": {"safe_owner_cleanup": True}}) as qualify:
             allocation.return_value.name = "owned"
             allocation.return_value.owner = "a" * 32
             allocation.return_value.container_id = "original-cid"
             path = self.root / "fake-legacy.json"
             self.assertEqual(self.cli("legacy", "--name", "owned", "--owner", "a" * 32,
-                                      "--prebuilt", self.directory, "--producer", self.producer, "--report", path), 1)
-            report = ci.read(path)
+                                      "--prebuilt", self.data_dir, "--producer", self.producer, "--report", path), 1)
+            report = proof.read(path)
             self.assertEqual(report["status"], "FAIL")
             self.assertEqual(report["scenarios"]["legacy_full"]["status"], "FAIL")
-            self.assertEqual(report["scenarios"]["legacy_full"]["qualification"]["status"], ci.LEGACY_STATUS)
-            self.assertIsInstance(qualify.call_args.kwargs["deployment_policy"], ci.data.NativeDataDeploymentPolicy)
+            self.assertEqual(report["scenarios"]["legacy_full"]["qualification"]["status"], runtime_validation.LEGACY_STATUS)
+            self.assertIsInstance(qualify.call_args.kwargs["deployment_policy"], data.NativeDataDeploymentPolicy)
             self.assertEqual(qualify.call_args.kwargs["stateful"], "three")
             self.assertTrue(qualify.call_args.kwargs["full"])
 
 
 class WorkerTests(ProofFiles):
+    def test_transaction_receipt_requires_actual_behavior_original_inputs_and_cleanup(self):
+        directory = self.worker("client-runtime")
+        path = directory / "txn-report.json"
+        self.assertNotIn("creation_capability", path.read_text())
+        original = proof.read(path)
+        self.assertEqual(self.checking("client-runtime", directory), 0, self.last_stdout)
+        for field, mutate in (
+            ("process", lambda v: v["processes"][0]["captured"].update(executable_sha256="f" * 64)),
+            ("observer", lambda v: v["binaries"].update(runtime_observer="f" * 64)),
+            ("held copy", lambda v: v["held_destination"]["rpc"].update(readable=True)),
+            ("promotion", lambda v: v["move"].update(target="1")),
+            ("caller", lambda v: v.update(pending_without_quorum_seconds=0.49)),
+            ("resume", lambda v: v["quorum_actions"][-1].update(start_ticks=42)),
+            ("pending", lambda v: v["calls"][-2]["reply"].update(tail=999)),
+            ("missing final", lambda v: v["observations"].pop("post_failover")),
+            ("cleanup", lambda v: v["cleanup"]["independent_absence"]["uploads"].update({"1.0": False})),
+        ):
+            with self.subTest(field=field):
+                changed = copy.deepcopy(original)
+                mutate(changed["qualification"])
+                self.emit(path, changed)
+                self.assertEqual(self.checking("client-runtime", directory), 1)
+        path.unlink()
+        self.assertEqual(self.checking("client-runtime", directory), 1)
+
+    def test_changed_transaction_bundle_cannot_attach_after_worker_preflight(self):
+        self.validated("client-runtime")
+        (self.txn_dir / txn.OBSERVER).write_bytes(b"replaced")
+        with patch.object(runtime, "Allocation") as allocation, patch.object(txn, "execute") as execute:
+            self.assertEqual(self.cli("txn", "--name", "owned", "--owner", "a" * 32, "--prebuilt", self.txn_dir,
+                                      "--producer", self.producer, "--report", self.root / "txn.json"), 1)
+            allocation.assert_not_called()
+            execute.assert_not_called()
+
+    def test_native_client_receipt_inventory_rejects_unexpected_reports(self):
+        reports = self.native_reports("owned", 1)
+        allocation = proof.binding("owned", "a" * 32, "original-cid")
+        archive = self.built["inputs"]["native_archive"]["sha256"]
+        with self.assertRaisesRegex(proof.ProofError, "fixture owner"):
+            client_validation.validate_native(reports, archive, allocation, "ci-100-2")
+        reports["unlisted-report.json"] = copy.deepcopy(reports[client_validation.NATIVE_FILES[0]])
+        with self.assertRaisesRegex(proof.ProofError, "inventory"):
+            client_validation.validate_native(reports, archive, allocation, "ci-100-1")
+
     def reject_data_mutations(self, changes, routes=ci.ROUTES):
         for route in ci.ROUTES:
             self.assertEqual(self.checking(route, self.worker(route)), 0, self.last_stdout)
@@ -1241,6 +1322,7 @@ class WorkerTests(ProofFiles):
 
     def test_contradictory_typed_witnesses_rejected_by_local_checks(self):
         self.reject_data_mutations([
+            ("changed-observer", lambda v: v["provenance"].update(observer_script_sha256="0" * 64)),
             ("zero-writes", lambda v: v["scenarios"]["writes_100"]["writes"].update(
                 requested=0, successful=0, ids=[], sequences=[])),
             ("false-write-count", lambda v: v["scenarios"]["writes_100"]["writes"].update(successful=False)),
@@ -1314,7 +1396,7 @@ class WorkerTests(ProofFiles):
             ("capacity-bool-bytes", lambda v: v["scenarios"]["ledger_capacity_backpressure"]["observation"]
                 ["replicas"][1]["rpc"]["state"].update(retained_bytes=True)),
             ("capacity-over-budget", lambda v: v["scenarios"]["ledger_capacity_backpressure"]["observation"]
-                ["replicas"][1]["rpc"]["state"].update(retained_bytes=16 * ci.SMALL + 1)),
+                ["replicas"][1]["rpc"]["state"].update(retained_bytes=16 * proof.SMALL + 1)),
             ("capacity-missing-old-ID", lambda v: v["scenarios"]["ledger_capacity_backpressure"]["observation"]
                 ["primary"]["rpc"]["state"]["results"].pop("initial-1-0")),
             ("capacity-old-retry-false", lambda v: v["scenarios"]["ledger_capacity_backpressure"]
@@ -1464,8 +1546,8 @@ class WorkerTests(ProofFiles):
             self.assertEqual(self.checking(route, directory), 0, self.last_stdout)
 
     def test_all_declared_suites_pass_local_checks_without_reconnecting(self):
-        with patch.object(ci.runtime, "destroy_owned", side_effect=AssertionError("unexpected cleanup")), \
-                patch.object(ci.runtime, "Allocation", side_effect=AssertionError("unexpected attach")):
+        with patch.object(runtime, "destroy_owned", side_effect=AssertionError("unexpected cleanup")), \
+                patch.object(runtime, "Allocation", side_effect=AssertionError("unexpected attach")):
             for route in ci.ROUTES:
                 directory = self.worker(route)
                 self.assertEqual(self.checking(route, directory), 0, self.last_stdout)
@@ -1506,9 +1588,9 @@ class WorkerTests(ProofFiles):
 
     def test_heterogeneous_native_proofs_no_five_fake_pass_statuses(self):
         directory = self.worker("client-runtime")
-        for index, file in enumerate(ci.NATIVE_FILES):
+        for index, file in enumerate(client_validation.NATIVE_FILES):
             path = directory / "client" / file
-            original = ci.read(path)
+            original = proof.read(path)
             self.emit(path, {"status": "PASS"})
             self.assertEqual(self.checking("client-runtime", directory), 1)
             self.emit(path, original)
@@ -1517,27 +1599,27 @@ class WorkerTests(ProofFiles):
     def test_native_concurrency_requires_three_mixed_calls_and_generation_reuse(self):
         archive = self.built["inputs"]["native_archive"]["sha256"]
         reports = self.native_reports("owned", 1)
-        allocation = ci.binding("owned", "a" * 32, "original-cid")
-        ci.validate_native(reports, archive, allocation)
+        allocation = proof.binding("owned", "a" * 32, "original-cid")
+        client_validation.validate_native(reports, archive, allocation, "ci-100-1")
         for file, field, values in [
-            (ci.NATIVE_FILES[0], "mixed_concurrent_operations", (0, 7, 32, True)),
-            (ci.NATIVE_FILES[0], "same_generation_after_error", (False, 1)),
-            (ci.NATIVE_FILES[1], "concurrent_operations", (7, 32, True)),
-            (ci.NATIVE_FILES[1], "same_generation_after_error", (False, 1)),
+            (client_validation.NATIVE_FILES[0], "mixed_concurrent_operations", (0, 7, 32, True)),
+            (client_validation.NATIVE_FILES[0], "same_generation_after_error", (False, 1)),
+            (client_validation.NATIVE_FILES[1], "concurrent_operations", (7, 32, True)),
+            (client_validation.NATIVE_FILES[1], "same_generation_after_error", (False, 1)),
         ]:
             for value in values:
                 with self.subTest(file=file, field=field, value=value):
                     broken = copy.deepcopy(reports)
                     target = (broken[file]["furpc_management"]
-                              if file == ci.NATIVE_FILES[0] else broken[file])
+                              if file == client_validation.NATIVE_FILES[0] else broken[file])
                     target[field] = value
-                    with self.assertRaises(ci.ProofError):
-                        ci.validate_native(broken, archive, allocation)
+                    with self.assertRaises(proof.ProofError):
+                        client_validation.validate_native(broken, archive, allocation, "ci-100-1")
 
     def test_notification_retry_requires_fresh_target_id_and_its_exact_success_ack(self):
         reports = self.native_reports("owned", 1)
-        original = reports[ci.NATIVE_FILES[4]]["ack_retry"]
-        ci.validate_notification_retry(original)
+        original = reports[client_validation.NATIVE_FILES[4]]["ack_retry"]
+        client_validation.validate_notification_retry(original)
         mutations = [
             lambda value: value.pop("dropped_attempt"),
             lambda value: value.update(retry_attempt=None),
@@ -1558,12 +1640,12 @@ class WorkerTests(ProofFiles):
             with self.subTest(mutation=index):
                 broken = copy.deepcopy(original)
                 mutate(broken)
-                with self.assertRaises(ci.ProofError):
-                    ci.validate_notification_retry(broken)
+                with self.assertRaises(proof.ProofError):
+                    client_validation.validate_notification_retry(broken)
 
     def test_furpc_notifications_require_independent_sessions_native_updates_and_acks(self):
-        original = self.native_reports("owned", 1)[ci.NATIVE_FILES[4]]
-        self.assertEqual(ci.validate_furpc_notifications(original), [1.001, 1.010])
+        original = self.native_reports("owned", 1)[client_validation.NATIVE_FILES[4]]
+        self.assertEqual(client_validation.validate_furpc_notifications(original), [1.001, 1.010])
         mutations = [
             lambda value: value.pop("furpc_notifications"),
             lambda value: value["furpc_notifications"].update(session_generations=[2, 2, 3]),
@@ -1587,12 +1669,12 @@ class WorkerTests(ProofFiles):
             with self.subTest(mutation=index):
                 broken = copy.deepcopy(original)
                 mutate(broken)
-                with self.assertRaises(ci.ProofError):
-                    ci.validate_furpc_notifications(broken)
+                with self.assertRaises(proof.ProofError):
+                    client_validation.validate_furpc_notifications(broken)
 
     def test_furpc_names_require_native_errors_generation_and_independent_http(self):
-        original = self.native_reports("owned", 1)[ci.NATIVE_FILES[2]]
-        self.assertEqual(ci.validate_furpc_names(original), [1.001, 1.010])
+        original = self.native_reports("owned", 1)[client_validation.NATIVE_FILES[2]]
+        self.assertEqual(client_validation.validate_furpc_names(original), [1.001, 1.010])
         mutations = [
             lambda value: value.pop("furpc"),
             lambda value: value.update(duplicate_create_code=True),
@@ -1615,14 +1697,14 @@ class WorkerTests(ProofFiles):
             with self.subTest(mutation=index):
                 broken = copy.deepcopy(original)
                 mutate(broken)
-                with self.assertRaises(ci.ProofError):
-                    ci.validate_furpc_names(broken)
+                with self.assertRaises(proof.ProofError):
+                    client_validation.validate_furpc_names(broken)
 
     def test_native_movement_requires_owned_single_request_and_independent_role_change(self):
         archive = self.built["inputs"]["native_archive"]["sha256"]
         reports = self.native_reports("owned", 1)
-        allocation = ci.binding("owned", "a" * 32, "original-cid")
-        _, windows = ci.validate_native(reports, archive, allocation)
+        allocation = proof.binding("owned", "a" * 32, "original-cid")
+        _, windows = client_validation.validate_native(reports, archive, allocation, "ci-100-1")
         self.assertEqual(windows["native_move_primary"], [1.021, 1.022])
         changes = [
             lambda lists: lists.pop("movement"),
@@ -1667,13 +1749,13 @@ class WorkerTests(ProofFiles):
         for index, change in enumerate(changes):
             with self.subTest(change=index):
                 broken = copy.deepcopy(reports)
-                change(broken[ci.NATIVE_FILES[3]])
-                with self.assertRaises(ci.ProofError):
-                    ci.validate_native(broken, archive, allocation)
+                change(broken[client_validation.NATIVE_FILES[3]])
+                with self.assertRaises(proof.ProofError):
+                    client_validation.validate_native(broken, archive, allocation, "ci-100-1")
 
     def test_furpc_resolution_requires_all_selectors_refresh_and_independent_endpoints(self):
-        original = self.native_reports("owned", 1)[ci.NATIVE_FILES[4]]
-        self.assertEqual(ci.validate_furpc_resolution(original), [1.001, 1.010])
+        original = self.native_reports("owned", 1)[client_validation.NATIVE_FILES[4]]
+        self.assertEqual(client_validation.validate_furpc_resolution(original), [1.001, 1.010])
         changes = [
             lambda value: value.pop("furpc_resolution"),
             lambda value: value["furpc_resolution"].update(generation=True),
@@ -1701,12 +1783,12 @@ class WorkerTests(ProofFiles):
             with self.subTest(change=index):
                 broken = copy.deepcopy(original)
                 change(broken)
-                with self.assertRaises(ci.ProofError):
-                    ci.validate_furpc_resolution(broken)
+                with self.assertRaises(proof.ProofError):
+                    client_validation.validate_furpc_resolution(broken)
 
     def test_furpc_topology_requires_typed_native_results_and_independent_http(self):
-        original = self.native_reports("owned", 1)[ci.NATIVE_FILES[3]]
-        self.assertEqual(ci.validate_furpc_topology(original), [1.011, 1.020])
+        original = self.native_reports("owned", 1)[client_validation.NATIVE_FILES[3]]
+        self.assertEqual(client_validation.validate_furpc_topology(original), [1.011, 1.020])
         changes = [
             lambda topology: topology.pop("furpc"),
             lambda topology: topology["furpc"].update(generation=2),
@@ -1742,12 +1824,12 @@ class WorkerTests(ProofFiles):
             with self.subTest(change=index):
                 broken = copy.deepcopy(original)
                 change(broken["topology"])
-                with self.assertRaises(ci.ProofError):
-                    ci.validate_furpc_topology(broken)
+                with self.assertRaises(proof.ProofError):
+                    client_validation.validate_furpc_topology(broken)
 
     def test_furpc_deployments_require_independent_fields_and_original_generation(self):
-        original = self.native_reports("owned", 1)[ci.NATIVE_FILES[3]]
-        self.assertEqual(ci.validate_furpc_deployments(original), [1.021, 1.022])
+        original = self.native_reports("owned", 1)[client_validation.NATIVE_FILES[3]]
+        self.assertEqual(client_validation.validate_furpc_deployments(original), [1.021, 1.022])
         changes = [
             lambda value: value["deployment_inspection"].pop("furpc"),
             lambda value: value["deployment_inspection"]["furpc"].update(generation=2),
@@ -1778,13 +1860,13 @@ class WorkerTests(ProofFiles):
             with self.subTest(change=index):
                 broken = copy.deepcopy(original)
                 change(broken)
-                with self.assertRaises(ci.ProofError):
-                    ci.validate_furpc_deployments(broken)
+                with self.assertRaises(proof.ProofError):
+                    client_validation.validate_furpc_deployments(broken)
 
     def test_native_movement_observation_must_belong_to_current_execution(self):
         directory = self.worker("client-runtime")
-        path = directory / "client" / ci.NATIVE_FILES[3]
-        original = ci.read(path)
+        path = directory / "client" / client_validation.NATIVE_FILES[3]
+        original = proof.read(path)
         changed = copy.deepcopy(original)
         changed["movement"].update(native_start_unix_ms=1000, native_end_unix_ms=1001)
         self.emit(path, changed)
@@ -1796,7 +1878,7 @@ class WorkerTests(ProofFiles):
         directory = self.worker("native-data")
         path = directory / "native-data-report.json"
         original = json.loads(path.read_text())
-        for case in ci.data.MIXED_SCENARIOS[:2]:
+        for case in data.MIXED_SCENARIOS[:2]:
             changes = [
                 lambda gate: gate.update(source_eos={"kind": False}),
                 lambda gate: gate.update(source_eos={"kind": "unknown"}),
@@ -1832,16 +1914,16 @@ class WorkerTests(ProofFiles):
 
     def test_each_archived_native_digest_and_essential_boolean_is_enforced(self):
         directory = self.worker("client-runtime")
-        for index, file in enumerate(ci.NATIVE_FILES[1:]):
+        for index, file in enumerate(client_validation.NATIVE_FILES[1:]):
             path = directory / "client" / file
-            original = ci.read(path)
+            original = proof.read(path)
             broken = copy.deepcopy(original)
             broken["archive_sha256"] = "f" * 64
             self.emit(path, broken)
             self.assertEqual(self.checking("client-runtime", directory), 1)
             self.emit(path, original)
-        path = directory / "client" / ci.NATIVE_FILES[0]
-        original = ci.read(path)
+        path = directory / "client" / client_validation.NATIVE_FILES[0]
+        original = proof.read(path)
         for index, value in enumerate((False, 1, "true")):
             broken = copy.deepcopy(original)
             broken["furpc_management"]["same_generation_after_error"] = value
@@ -1860,8 +1942,8 @@ class WorkerTests(ProofFiles):
 
     def test_furpc_methods_require_independent_nodes_paging_and_native_error_reuse(self):
         directory = self.worker("client-runtime")
-        path = directory / "client" / ci.NATIVE_FILES[0]
-        original = ci.read(path)
+        path = directory / "client" / client_validation.NATIVE_FILES[0]
+        original = proof.read(path)
         for change in (
             lambda value: value.update(existing_name=1),
             lambda value: value.update(absent_name=0),
@@ -1889,8 +1971,8 @@ class WorkerTests(ProofFiles):
 
     def test_furpc_lists_require_native_fields_real_paging_and_generation_reuse(self):
         directory = self.worker("client-runtime")
-        path = directory / "client" / ci.NATIVE_FILES[3]
-        original = ci.read(path)
+        path = directory / "client" / client_validation.NATIVE_FILES[3]
+        original = proof.read(path)
         for change in (
             lambda value: value["furpc"].update(generation=True),
             lambda value: value["furpc"].update(application_page_lengths=[True, 1]),
@@ -1916,8 +1998,8 @@ class WorkerTests(ProofFiles):
 
     def test_furpc_health_requires_all_policy_cases_and_native_health_fields(self):
         directory = self.worker("client-runtime")
-        path = directory / "client" / ci.NATIVE_FILES[1]
-        original = ci.read(path)
+        path = directory / "client" / client_validation.NATIVE_FILES[1]
+        original = proof.read(path)
         for change in (
             lambda value: value.update(generation=True),
             lambda value: value["cases"].pop(),
@@ -1975,7 +2057,7 @@ class WorkerTests(ProofFiles):
                 "aggregated_health_state": 3, "unhealthy_event": copy.deepcopy(native_event),
             }],
         }
-        ci.health_against_http(native, observed, 10)
+        client_validation.health_against_http(native, observed, 10)
         for field, value in (
             ("health_state", True), ("time_to_live_ticks", "10000000"), ("sequence_number", "8"),
             ("is_expired", 0), ("last_error_transition_at", "1"),
@@ -1984,36 +2066,36 @@ class WorkerTests(ProofFiles):
         ):
             broken = copy.deepcopy(native)
             broken["health_events"][0][field] = value
-            with self.subTest(field=field), self.assertRaises(ci.ProofError):
-                ci.health_against_http(broken, observed, 10)
+            with self.subTest(field=field), self.assertRaises(proof.ProofError):
+                client_validation.health_against_http(broken, observed, 10)
         native["health_events"][0]["last_modified_utc_timestamp"] = str(int(ticks) + 100_000)
-        ci.health_against_http(native, observed, 10)
+        client_validation.health_against_http(native, observed, 10)
         for event in (observed_event, observed["UnhealthyEvaluations"][0]["HealthEvaluation"]["UnhealthyEvent"]):
             event["TimeToLiveInMilliSeconds"] = "P10675199DT2H48M5.4775807S"
         for event in (native_event, native["unhealthy_evaluations"][0]["unhealthy_event"]):
             event["time_to_live_ticks"] = str(2**63 - 1)
-        ci.health_against_http(native, observed, 10)
+        client_validation.health_against_http(native, observed, 10)
 
 class BoundedParserTests(fixtures.ProjectFiles):
     def test_selected_content_digest_is_canonical_local_strict_and_bounded(self):
         path = self.root / "contents.json"
         selected = {"initial-1": 1, "planned-move-2": 2}
-        spec = {"results": ci.DigestSpec(ci.PrefixSpec(("initial-", "planned-move-"), True))}
+        spec = {"results": proof.DigestSpec(proof.PrefixSpec(("initial-", "planned-move-"), True))}
         for records in (selected, dict(reversed(list(selected.items())))):
             path.write_text(json.dumps({"results": {**records, "discarded": "x" * 1000}}))
-            self.assertEqual(ci.read(path, ci.REPORT, spec), {"results": ci.content_digest(selected)})
+            self.assertEqual(proof.read(path, proof.REPORT, spec), {"results": proof.content_digest(selected)})
         # A supplied hash is not an attestation; the parser computes over the
         # selected entries itself and cannot fabricate the missing identities.
-        path.write_text(json.dumps({"results": ci.content_digest(selected)}))
-        self.assertNotEqual(ci.read(path, ci.REPORT, spec)["results"], ci.content_digest(selected))
+        path.write_text(json.dumps({"results": proof.content_digest(selected)}))
+        self.assertNotEqual(proof.read(path, proof.REPORT, spec)["results"], proof.content_digest(selected))
         for body in ('{"results":[]}', '{"results":{"discarded":{"x":1,"x":2}}}',
                      '{"results":{"initial-1":1,"initial-1":2}}'):
             path.write_text(body)
-            with self.assertRaises(ci.ProofError):
-                ci.read(path, ci.REPORT, spec)
-        path.write_text(json.dumps({"results": {"initial-1": "x" * ci.SMALL}}))
-        with self.assertRaises(ci.ProofError):
-            ci.read(path, ci.REPORT, spec)
+            with self.assertRaises(proof.ProofError):
+                proof.read(path, proof.REPORT, spec)
+        path.write_text(json.dumps({"results": {"initial-1": "x" * proof.SMALL}}))
+        with self.assertRaises(proof.ProofError):
+            proof.read(path, proof.REPORT, spec)
 
     def test_lost_reply_prefix_projection_retains_real_attempts_not_the_full_identity_ledger(self):
         path = self.root / "workload.json"
@@ -2021,15 +2103,15 @@ class BoundedParserTests(fixtures.ProjectFiles):
             {"outcome": "ambiguous_transport", "reply_intentionally_unread": True}]}
         discarded = {str(index): {"payload": "x" * 1000} for index in range(4096)}
         path.write_text(json.dumps({"identified_workload": {**discarded, "lost-reply-6": lost}}))
-        projected = ci.read(path, ci.REPORT, {"identified_workload": ci.DATA_SPEC["identified_workload"]})
+        projected = proof.read(path, proof.REPORT, {"identified_workload": data_validation.DATA_SPEC["identified_workload"]})
         self.assertEqual(projected, {"identified_workload": {"lost-reply-6": lost}})
-        self.assertLess(len(ci.encode(projected)), 1024)
+        self.assertLess(len(proof.encode(projected)), 1024)
         path.write_text('{"identified_workload":{"discarded":{"id":1,"id":2},"lost-reply-6":{}}}')
-        with self.assertRaises(ci.ProofError):
-            ci.read(path, ci.REPORT, ci.DATA_SPEC)
+        with self.assertRaises(proof.ProofError):
+            proof.read(path, proof.REPORT, data_validation.DATA_SPEC)
         path.write_text('{"identified_workload":[]}')
-        with self.assertRaises(ci.ProofError):
-            ci.read(path, ci.REPORT, ci.DATA_SPEC)
+        with self.assertRaises(proof.ProofError):
+            proof.read(path, proof.REPORT, data_validation.DATA_SPEC)
 
     def test_scalars_crossing_stream_chunks_do_not_truncate_numeric_prefixes(self):
         path = self.root / "chunks.json"
@@ -2038,44 +2120,44 @@ class BoundedParserTests(fixtures.ProjectFiles):
                 prefix = '{"value":'
                 path.write_text(" " * (65536 - len(prefix) - split) + prefix + token + "}")
                 with self.subTest(token=token, split=split):
-                    self.assertEqual(ci.read(path), json.loads('{"value":' + token + "}"))
+                    self.assertEqual(proof.read(path), json.loads('{"value":' + token + "}"))
 
     def test_projection_discards_large_arrays_but_detects_nested_duplicates(self):
         path = self.root / "large.json"
         path.write_text('{"keep":{"passed":true},"discard":['
                         + ",".join('{"large":"' + "x" * 1000 + '"}' for _ in range(3000)) + "]}")
-        self.assertEqual(ci.read(path, ci.REPORT, {"keep": True}), {"keep": {"passed": True}})
+        self.assertEqual(proof.read(path, proof.REPORT, {"keep": True}), {"keep": {"passed": True}})
         path.write_text('{"keep":true,"discard":{"x":1,"x":2}}')
-        with self.assertRaises(ci.ProofError):
-            ci.read(path, ci.REPORT, {"keep": True})
+        with self.assertRaises(proof.ProofError):
+            proof.read(path, proof.REPORT, {"keep": True})
 
     def test_bounds_symlink_nonregular_duplicates_nonfinite_and_bad_structure(self):
-        with self.assertRaises(ci.ProofError):
-            ci.Projection(io.StringIO('{"grow":"' + "x" * 100 + '"}'), limit=32).value(True)
+        with self.assertRaises(proof.ProofError):
+            proof.Projection(io.StringIO('{"grow":"' + "x" * 100 + '"}'), limit=32).value(True)
         path = self.root / "proof.json"
         for value in ('{"x":1,"x":2}', '{"x":NaN}', '{"x":Infinity}', '{"x":1}garbage',
                       '{"x":01}', '{"x":', '{"x":true,}', '[]'):
             path.write_text(value)
-            with self.subTest(value=value), self.assertRaises((ci.ProofError, ValueError)):
-                ci.read(path)
-        path.write_text('{"x":"' + "a" * ci.SMALL + '"}')
-        with self.assertRaises(ci.ProofError):
-            ci.read(path)
-        with self.assertRaises(ci.ProofError):
-            ci.read(self.root)
+            with self.subTest(value=value), self.assertRaises((proof.ProofError, ValueError)):
+                proof.read(path)
+        path.write_text('{"x":"' + "a" * proof.SMALL + '"}')
+        with self.assertRaises(proof.ProofError):
+            proof.read(path)
+        with self.assertRaises(proof.ProofError):
+            proof.read(self.root)
         path.write_text("{}")
         link = self.root / "link.json"
         try:
             link.symlink_to(path)
         except OSError:
             self.skipTest("symlinks unavailable")
-        with self.assertRaises(ci.ProofError):
-            ci.read(link)
+        with self.assertRaises(proof.ProofError):
+            proof.read(link)
         oversize = self.root / "oversize.json"
         with oversize.open("wb") as file:
-            file.truncate(ci.REPORT + 1)
-        with self.assertRaises(ci.ProofError):
-            ci.read(oversize, ci.REPORT)
+            file.truncate(proof.REPORT + 1)
+        with self.assertRaises(proof.ProofError):
+            proof.read(oversize, proof.REPORT)
 
 
 if __name__ == "__main__":
