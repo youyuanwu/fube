@@ -153,6 +153,7 @@ pub(crate) struct IpcClient {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProxyReplyKind {
     ReplicaOpen,
+    StatefulServiceReopen,
     ReplicaClose,
     UpdateConfiguration,
     BuildIdleReplica,
@@ -166,6 +167,7 @@ impl ProxyReplyKind {
     fn action(self) -> &'static str {
         match self {
             Self::ReplicaOpen => "ReplicaOpenReply",
+            Self::StatefulServiceReopen => "StatefulServiceReopenReply",
             Self::ReplicaClose => "ReplicaCloseReply",
             Self::UpdateConfiguration => "UpdateConfigurationReply",
             Self::BuildIdleReplica => "ReplicatorBuildIdleReplicaReply",
@@ -187,8 +189,9 @@ enum RapMethod {
 }
 
 impl RapMethod {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::ReplicaReply(ProxyReplyKind::ReplicaOpen),
+        Self::ReplicaReply(ProxyReplyKind::StatefulServiceReopen),
         Self::ReplicaReply(ProxyReplyKind::ReplicaClose),
         Self::ReplicaReply(ProxyReplyKind::UpdateConfiguration),
         Self::ReplicaReply(ProxyReplyKind::BuildIdleReplica),

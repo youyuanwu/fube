@@ -99,7 +99,7 @@ impl IStatefulServiceReplica for Replica {
         cancel: Cancellation,
     ) -> ApiFuture<'_, Box<dyn IPrimaryReplicator>> {
         Box::pin(async move {
-            mode.validate()?;
+            mode.validate_volatile()?;
             self.native.validate()?;
             let listener = TcpListener::bind(self.rpc).await?;
             let incarnation = Uuid::new_v4();

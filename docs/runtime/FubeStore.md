@@ -362,10 +362,11 @@ successful, interrupted and retried copy installations on the same object.
 The `public_ktl_primary` test registers a real store on a KTL primary,
 writes through V1/V2 until an automatic checkpoint publishes, commits
 another update and exits the child process without Close. The parent
-uses `Existing` with an advancing epoch, checks lazy checkpoint reads
-and the exact replayed commit LSN, updates a recovered value and restarts
-again before removing the replica with Role None. The RAP host remains
-volatile; the fixture selects local storage explicitly. Run with:
+issues `StatefulServiceReopen` through the model RAP host, checks recovered
+progress and denied access in standby, then promotes with a new epoch.
+The service passes the host's `OpenMode` to KTL. The test checks lazy
+checkpoint reads and the exact replayed commit LSN, updates a recovered
+value, closes normally and reopens again before a live RAP Drop. Run with:
 
 ```sh
 cargo test --locked -j1 -p fube-store --test public_store public_ktl_primary

@@ -897,7 +897,7 @@ impl IStatefulServiceReplica for Service {
         cancellation: Cancellation,
     ) -> ServiceFuture<'_, Box<dyn IPrimaryReplicator>> {
         Box::pin(async move {
-            mode.validate()?;
+            mode.validate_volatile()?;
             let _ = partition.get_partition_information()?;
             let partition = self.context.native.clone();
             if cancellation.is_cancelled() || partition.identity() != &self.context.identity {

@@ -164,7 +164,7 @@ impl IStatefulServiceReplica for Replica {
         _: Cancellation,
     ) -> ApiFuture<'_, Box<dyn IPrimaryReplicator>> {
         Box::pin(async move {
-            mode.validate()?;
+            mode.validate_volatile()?;
             let endpoint = self.endpoint.clone();
             let settings = Settings {
                 operation_bytes: 4096,
@@ -626,7 +626,7 @@ async fn first_primary_samples_actual_nonempty_provider_tail_after_construction(
         assert_eq!(imported.tail(), tail + 1);
         assert_eq!(upper.horizons.lock().unwrap().as_slice(), [tail + 1]);
         assert_eq!(
-            OpenMode::Existing.validate().unwrap_err().kind(),
+            OpenMode::Existing.validate_volatile().unwrap_err().kind(),
             ErrorKind::Unsupported
         );
     }

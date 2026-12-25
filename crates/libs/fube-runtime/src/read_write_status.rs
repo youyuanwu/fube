@@ -29,7 +29,8 @@ pub(super) fn calculate(
         }
         ReplicaLifecycle::Open => {}
     }
-    if status.current_role == Idle {
+    // A reopened standby still carries its old configuration role.
+    if status.current_role == Idle || status.service_role == ReplicaRole::Unknown {
         return denied;
     }
     if status.previous_epoch == Epoch::INVALID {

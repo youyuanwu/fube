@@ -750,7 +750,7 @@ impl IStatefulServiceReplica for Service {
         cancellation: Cancellation,
     ) -> ServiceFuture<'_, Box<dyn IPrimaryReplicator>> {
         Box::pin(async move {
-            mode.validate()?;
+            mode.validate_volatile()?;
             let native = self.context.native.clone();
             if self.opened.swap(true, Ordering::SeqCst)
                 || cancellation.is_cancelled()

@@ -1,4 +1,4 @@
-//! Owned volatile stateful/custom-replicator contract.
+//! Owned stateful/custom-replicator contract.
 //!
 //! These interfaces describe lifecycle and control operations, not a storage or
 //! application-write API. A custom replicator must justify its build/catch-up

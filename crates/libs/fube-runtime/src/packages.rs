@@ -143,10 +143,14 @@ impl DataPackage {
 pub struct PackageSnapshot {
     configuration: Vec<Arc<ConfigurationPackage>>,
     data: Vec<Arc<DataPackage>>,
+    persisted_types: BTreeSet<String>,
     pub(crate) code_fingerprint: String,
     pub(crate) endpoints: BTreeMap<String, u16>,
 }
 impl PackageSnapshot {
+    pub(crate) fn has_persisted_state(&self, name: &str) -> bool {
+        self.persisted_types.contains(&name.to_lowercase())
+    }
     /// Read a deployment using a genuine registration's node context.
     /// No node discovery, management fallback or native directory lease occurs.
     pub fn from_deployment(
@@ -410,7 +414,7 @@ fn overrides(node: Node<'_, '_>, package: &mut ConfigurationPackage) -> Result<(
     Ok(())
 }
 
-fn service_types(node: Node<'_, '_>) -> Result<BTreeMap<String, String>> {
+fn service_types(node: Node<'_, '_>) -> Result<BTreeMap<String, (bool, String)>> {
     shape(node, &[], &["StatelessServiceType", "StatefulServiceType"])?;
     let mut result = BTreeMap::new();
     for service in node.children().filter(Node::is_element) {
@@ -430,10 +434,8 @@ fn service_types(node: Node<'_, '_>) -> Result<BTreeMap<String, String>> {
             ],
         )?;
         let name = attr(service, "ServiceTypeName")?;
-        if name.is_empty()
-            || (stateful && boolean(service, "HasPersistedState")?)
-            || (!stateful && boolean(service, "UseImplicitHost")?)
-        {
+        let persisted = stateful && boolean(service, "HasPersistedState")?;
+        if name.is_empty() || (!stateful && boolean(service, "UseImplicitHost")?) {
             return invalid();
         }
         let mut metrics = BTreeMap::new();
@@ -508,7 +510,11 @@ fn service_types(node: Node<'_, '_>) -> Result<BTreeMap<String, String>> {
             }
         }
         let declaration = format!("{name:?}:{stateful}:{metrics:?}:{constraint:?}");
-        if result.insert(name.to_lowercase(), declaration).is_some() || result.len() > 32 {
+        if result
+            .insert(name.to_lowercase(), (persisted, declaration))
+            .is_some()
+            || result.len() > 32
+        {
             return invalid();
         }
     }
@@ -978,6 +984,10 @@ pub(crate) fn load(activation: &ActivationContext, deployment: &Path) -> Result<
     Ok(PackageSnapshot {
         configuration,
         data,
+        persisted_types: types
+            .into_iter()
+            .filter_map(|(name, (persisted, _))| persisted.then_some(name))
+            .collect(),
         code_fingerprint: fingerprint,
         endpoints,
     })

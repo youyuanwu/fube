@@ -319,7 +319,7 @@ impl IStatefulServiceReplica for Replica {
         _: Cancellation,
     ) -> ApiFuture<'_, Box<dyn IPrimaryReplicator>> {
         Box::pin(async move {
-            mode.validate()?;
+            mode.validate_volatile()?;
             let bridge = Arc::new(Bridge(Arc::downgrade(&self.core)));
             let lower = self.native.create_replicator_with_capabilities(
                 partition,

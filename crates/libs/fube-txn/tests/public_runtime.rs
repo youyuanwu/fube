@@ -481,7 +481,7 @@ impl IStatefulServiceReplica for Replica {
         _: Cancellation,
     ) -> ApiFuture<'_, Box<dyn IPrimaryReplicator>> {
         Box::pin(async move {
-            mode.validate()?;
+            mode.validate_volatile()?;
             let partition: Arc<dyn IStatefulServicePartition> = match &self.access {
                 Some(access) => Arc::new(AccessPartition {
                     inner: partition,
@@ -930,7 +930,7 @@ async fn public_full_hierarchy_and_observer(delegating: bool) {
     assert!(root.create_atomic_operation().is_err());
     assert!(root.create_atomic_redo_operation().is_err());
     assert!(root.restore(PathBuf::from("unsupported")).await.is_err());
-    assert!(OpenMode::Existing.validate().is_err());
+    assert!(OpenMode::Existing.validate_volatile().is_err());
     let remove = root.create_transaction().unwrap();
     root.remove(
         remove.clone(),

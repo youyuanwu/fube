@@ -34,9 +34,11 @@ control listener/address**, not a client endpoint or native FabricReplicator
 wire implementation
 ([manifest](../../crates/samples/rust-runtime-app/pkg/RustRuntimeService/ServiceManifest.xml),
 [application](../../crates/samples/rust-runtime-app/pkg/ApplicationManifest.xml)).
-The package reader validates both manifest and native digested type declarations;
-persisted/implicit/group types and unrelated host-profile expansions remain
-rejected.
+The package reader validates both manifest and native digested type declarations.
+`HasPersistedState` must agree between them and with the RAP service description.
+Changing it is not a configuration-only update. Implicit hosting and service
+groups remain unsupported. The persisted lifecycle below is tested with the
+in-process RAP model, not the deployed volatile sample.
 
 ## Owned programming model
 
@@ -47,9 +49,10 @@ rejected.
    borrowed initialization bytes, partition UUID and public replica ID, returning
    `Result<Box<dyn IStatefulServiceReplica>>`. Factory-owned context and explicit
    `NativeIntegrationProvider` separately capture activation and native binding.
-3. `IStatefulServiceReplica::open(New, Arc<dyn IStatefulServicePartition>, cancellation)`
-   asynchronously returns `Box<dyn IPrimaryReplicator>`. Existing is explicitly
-   unsupported in this volatile profile; Invalid rejects before activation.
+3. `IStatefulServiceReplica::open(mode, Arc<dyn IStatefulServicePartition>, cancellation)`
+   asynchronously returns `Box<dyn IPrimaryReplicator>`. The runtime validates
+   `New` or `Existing`; `Invalid` rejects before activation. Volatile-only
+   services use `mode.validate_volatile()` to reject recovery.
    Common `IReplicator` Open returns its control
    address; service ChangeRole independently returns its client address.
 4. Implement service/replicator Close and Abort, role/epoch changes, progress,
@@ -236,11 +239,11 @@ replies. Other partitions can progress independently.
 ### Replica lifetime
 
 The [replica lifecycle](../../crates/libs/fube-runtime/src/replica_lifecycle.rs)
-installs a fresh volatile generation, partition, reporting handle and native
+installs a fresh generation, partition, reporting handle and native
 binding under one lock. Close revokes that generation before waiting for gates
 and records the highest closed incarnation. A retryable Open failure permits
 another attempt at the same native incarnation, never reuse of the old local
-handles. On both Open and promotion, `OnDataLoss` returning true requires
+handles. On both initial primary Open and promotion, `OnDataLoss` returning true requires
 `GetStatus` to supply valid progress before RAP records `DataLossReported`.
 Success returns the changed-state control result with progress rather than
 entering failed-Open cleanup. If either callback fails, RAP reports a transient
@@ -250,9 +253,32 @@ changed-state reply.
 Graceful Close calls the replicator before the service. If replicator Close
 fails, RAP aborts both. If only service Close fails, RAP aborts the service
 without calling the already closed replicator again. A duplicate Close or
-Abort with no participants acknowledges the tombstone without callbacks.
+Abort with no participants acknowledges the tombstone without callbacks
+for volatile services.
 If cancellation races service Open and it returns a control, Fube still
 supervises its Abort before service Abort, even if replicator Open never ran.
+
+### Persisted Open and standby
+
+`ReplicaOpen` starts a new persisted replica with `OpenMode::New`. Successful
+service Open switches subsequent attempts for that replica to `Existing`,
+even if replicator Open or ChangeRole later fails. Failed service Open alone
+does not switch modes (`FailoverUnitProxy.OpenReplicaAsyncOperation.cpp:140-170`).
+
+`StatefulServiceReopen` opens an existing persisted standby. Its action list
+ends at replicator Open (`ProxyActionsList.cpp:55-61`). The
+`StatefulServiceReopenReply` carries the replication endpoint; no role callback,
+data-loss callback or client endpoint is synthesized. Duplicate requests do
+not reopen the participants. Both roles stay Unknown and access is denied,
+even if the request describes the old primary. `ReplicatorGetStatus` can
+sample recovered progress. A later `UpdateConfiguration` performs promotion,
+catch-up and endpoint publication; current configuration completes the transition.
+
+Normal Close preserves state. A live Drop requests Role None before disposal.
+A persisted Drop or Abort without a live owner or a confirmed removal returns
+Unsupported: the native cold removal action list is not implemented. The
+[TStore restart test](FubeStore.md#verification-and-limits) covers host-issued
+New, standby reopen, promotion, normal Close and live Drop.
 
 ### Selecting and executing reconfiguration
 
@@ -370,7 +396,7 @@ built the deployed SF binaries.
 
 | Native reference | Scope of the Rust implementation |
 | --- | --- |
-| `ReconfigurationAgentProxy.cpp`, `ProxyActionsList.cpp` | Volatile New opens and supported role changes. No persisted reopen, standby recovery or persisted access-revocation notification. |
+| `ReconfigurationAgentProxy.cpp`, `ProxyActionsList.cpp` | Volatile and persisted New, persisted standby reopen and primary promotion. No cold Drop or persisted access-revocation notification. |
 | `ProxyActionsList.ConcurrentExecutionCompatibilityLookupTable.cpp`, `ReplicatorOperationManager.cpp` | Per-unit gates and directional callback checks, not the full native action-list scheduler. In particular the Rust planner does not admit a membership refresh while demotion still has mismatched roles. |
 | `FailoverUnitProxy.ReplicatorCatchupReplicaSetAsyncOperation.cpp` | Write quorum for promotion, All for both demotion waits. No negotiation of the native catch-up-specific-quorum extension. |
 | `FailoverUnitProxy.ReplicatorOnDataLossAsyncOperation.cpp` | Changed-state progress and transient faults are covered by [controlled callbacks](../../crates/libs/fube-runtime/src/stateful_control_tests.rs), not by the empty-state deployment. |

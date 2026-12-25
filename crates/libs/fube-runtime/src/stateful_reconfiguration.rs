@@ -173,6 +173,7 @@ impl Registry {
         state.request.unit = request.unit.clone();
         state.request.local.current_role = request.local.current_role;
         state.request.local.previous_role = request.local.previous_role;
+        state.request.local.state = request.local.state;
         if let Some(reporting) = &state.reporting {
             reporting.update(&state.request);
         }

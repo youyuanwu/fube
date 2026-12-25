@@ -554,7 +554,7 @@ impl Runtime {
         self.register_type(name)
     }
 
-    /// Register a volatile stateful factory on this same host/runtime. Native
+    /// Register a stateful factory on this same host/runtime. Native
     /// placement remains the only source of replica membership and roles.
     /// Like [`Self::register_stateless_service_factory`], this synchronously
     /// waits for native registration on a reserved entry. An invalid-context

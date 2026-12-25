@@ -1183,6 +1183,99 @@ async fn data_loss_state_change_is_a_control_outcome_not_a_failed_open_cleanup()
 }
 
 #[tokio::test]
+async fn persisted_open_retry_switches_mode_only_after_service_open_succeeds() {
+    for (failure, retry) in [(28, OpenMode::New), (73, OpenMode::Existing)] {
+        let mut h = Harness::new().await;
+        let calls = register(&h);
+        let mut open = request(&h, 2, 1, failure);
+        open.service.persisted = true;
+        h.send("ReplicaOpen", &open).await;
+        let failed: ProxyReply = from_slice(&h.receive("ReplicaOpenReply").await.body).unwrap();
+        assert_ne!(failed.error.error, 0);
+        h.send("ReplicaOpen", &open).await;
+        let retried: ProxyReply = from_slice(&h.receive("ReplicaOpenReply").await.body).unwrap();
+        assert_eq!(retried.error.error, 0);
+        assert_eq!(*calls.open_modes.lock().unwrap(), [OpenMode::New, retry]);
+    }
+}
+
+#[tokio::test]
+async fn reopen_requires_persisted_standby_and_cold_drop_never_claims_removal() {
+    let mut h = Harness::new().await;
+    let calls = register(&h);
+    let mut open = request(&h, 2, 1, 20);
+    for (persisted, state) in [
+        (false, NativeReplicaState::StandBy),
+        (true, NativeReplicaState::Ready),
+    ] {
+        open.service.persisted = persisted;
+        open.local.state = state;
+        assert!(matches!(
+            h.engine
+                .shared
+                .stateful
+                .dispatch(RapAction::StatefulServiceReopen, open.clone())
+                .await,
+            Err(Error::Protocol(_))
+        ));
+    }
+    let mut drop = request(&h, 3, 1, 20);
+    drop.service.persisted = true;
+    drop.flags = NativeProxyFlags::DROP;
+    h.send("ReplicaClose", &drop).await;
+    let reply: ProxyReply = from_slice(&h.receive("ReplicaCloseReply").await.body).unwrap();
+    assert_eq!(reply.error.error as u32, 0x80004001);
+    assert!(calls.events.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn persisted_reopen_stays_on_standby_across_duplicates_status_and_close() {
+    let mut h = Harness::new().await;
+    let calls = register(&h);
+    let mut open = request(&h, 2, 1, 20);
+    open.local.state = NativeReplicaState::StandBy;
+    open.unit.previous = open.unit.current.clone();
+    open.unit.previous.configuration -= 1;
+    open.service.persisted = true;
+    for _ in 0..2 {
+        h.send("StatefulServiceReopen", &open).await;
+        let reply: ProxyReply =
+            from_slice(&h.receive("StatefulServiceReopenReply").await.body).unwrap();
+        assert_eq!(reply.error.error, 0);
+        assert!(reply.local.service_endpoint.is_empty());
+        assert_eq!(reply.local.replication_endpoint, "model://stateful/control");
+    }
+    assert_eq!(*calls.open_modes.lock().unwrap(), [OpenMode::Existing]);
+    let partition = calls.partitions.lock().unwrap()[0].clone();
+    assert_eq!(partition.access_status().unwrap(), (N, N));
+    let status = control(&open, "ReplicatorGetStatus", vec![]);
+    h.send("ReplicatorGetStatus", &status).await;
+    let reply: ProxyReply = from_slice(&h.receive("ReplicatorGetStatusReply").await.body).unwrap();
+    assert_eq!(reply.error.error, 0);
+    assert_eq!((reply.local.first_lsn, reply.local.last_lsn), (0, 0));
+    h.engine.shared.stateful.wait_idle([2; 16]).await;
+    h.send("ReplicaClose", &open).await;
+    h.receive("ReplicaCloseReply").await;
+    assert_eq!(
+        *calls.events.lock().unwrap(),
+        [
+            "create",
+            "serviceOpen",
+            "replicatorOpen",
+            "progress",
+            "replicatorClose",
+            "serviceClose"
+        ]
+    );
+    assert!(partition.validate().is_err());
+    h.send("StatefulServiceReopen", &open).await;
+    let stale: ProxyReply =
+        from_slice(&h.receive("StatefulServiceReopenReply").await.body).unwrap();
+    assert_ne!(stale.error.error, 0);
+    assert_eq!(calls.open_modes.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn failed_open_can_retry_same_native_incarnation_without_reviving_old_local_owner() {
     let mut h = Harness::new().await;
     let calls = register(&h);
@@ -1196,6 +1289,7 @@ async fn failed_open_can_retry_same_native_incarnation_without_reviving_old_loca
     h.send("ReplicaOpen", &open).await;
     let retried: ProxyReply = from_slice(&h.receive("ReplicaOpenReply").await.body).unwrap();
     assert_eq!(retried.error.error, 0);
+    assert_eq!(*calls.open_modes.lock().unwrap(), [OpenMode::New; 2]);
     let new = calls.partitions.lock().unwrap()[1].clone();
     assert_eq!(old.identity(), new.identity());
     assert!(old.validate().is_err());

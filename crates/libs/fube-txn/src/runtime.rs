@@ -52,7 +52,7 @@ pub enum RuntimeStorage {
     Memory(usize),
     /// Dedicated KTL log for a local primary. `New` creates a fresh replica;
     /// `Existing` requires intact state and never falls back to creation.
-    /// This is explicit local intent, not a persisted RAP service Open.
+    /// For persisted services pass the mode supplied to the replica's Open.
     Ktl(OpenMode),
 }
 
@@ -105,7 +105,7 @@ impl Default for TransactionalReplicatorSettings {
 /// internally. Observer Drop is not rollback; explicit transaction Dispose
 /// releases native retained registry locks, including after read-only commit.
 ///
-/// Persisted secondary roles, Build, native persisted service activation,
+/// Persisted secondary roles and Build, cold Drop without a live replica,
 /// atomic/redo-only execution, managed/false-progress formats, restore,
 /// backup and change-handler products are explicitly unsupported.
 /// This is source-derived offline integration, not executed native-binary,
@@ -136,10 +136,8 @@ impl TransactionalReplicator {
             RuntimeStorage::Memory(bytes) if !(512 * 1024..=16 * 1024 * 1024).contains(&bytes) => {
                 return Err(Error::InvalidInput("invalid volatile log allocation"));
             }
-            RuntimeStorage::Ktl(OpenMode::Invalid) => {
-                return Err(Error::InvalidInput("invalid KTL open mode"));
-            }
-            _ => {}
+            RuntimeStorage::Ktl(mode) => mode.validate()?,
+            RuntimeStorage::Memory(_) => {}
         }
         Self::create_with_config(
             partition,

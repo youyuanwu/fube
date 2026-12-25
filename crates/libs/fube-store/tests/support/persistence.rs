@@ -6,26 +6,60 @@ use std::{fs, path::PathBuf, sync::Weak};
 #[path = "cold_recovery.rs"]
 mod cold_recovery;
 
-async fn local_primary(
+async fn persisted_primary(
     partition: Uuid,
     folder: &std::path::Path,
-    mode: OpenMode,
+    previous: Option<Epoch>,
     epoch: Epoch,
 ) -> Fixture {
     let fixture = Fixture::start_with_settings(
         partition,
         1,
         ReplicaRole::Primary,
-        epoch,
+        previous.unwrap_or(epoch),
         None,
-        TransactionalReplicatorSettings {
-            work_folder: folder.to_owned(),
-            storage: RuntimeStorage::Ktl(mode),
-            ..Default::default()
+        if previous.is_some() {
+            ReplicaStart::Reopen
+        } else {
+            ReplicaStart::Persisted
         },
+        Some(folder.to_owned()),
     )
     .await;
+    if let Some(previous) = previous {
+        assert_eq!(fixture.owner.get_role(), ReplicaRole::Unknown);
+        assert!(!fixture.owner.get_is_readable());
+        assert!(fixture.owner.create_transaction().is_err());
+        assert_eq!(fixture.owner.get_current_epoch().unwrap(), previous);
+        let tail = fixture.owner.get_last_committed_sequence_number().unwrap();
+        fixture.host.get_status().await.unwrap();
+        let standby = fixture.native.status().unwrap();
+        assert_eq!(standby.progress.last, tail);
+        assert_eq!(standby.service_role, ReplicaRole::Unknown);
+        assert_eq!(standby.replicator_role, ReplicaRole::Unknown);
+        assert_eq!(
+            standby.access(),
+            (
+                ServicePartitionAccessStatus::NotPrimary,
+                ServicePartitionAccessStatus::NotPrimary
+            )
+        );
+        fixture
+            .host
+            .catch_up(membership(epoch, &[]), membership(previous, &[]))
+            .await
+            .unwrap();
+        assert_eq!(fixture.owner.get_role(), ReplicaRole::Primary);
+        assert_eq!(
+            fixture.native.access_status().unwrap().1,
+            ServicePartitionAccessStatus::ReconfigurationPending
+        );
+    }
     fixture.configure(epoch, &[]).await;
+    assert_eq!(
+        fixture.native.access_status().unwrap().1,
+        ServicePartitionAccessStatus::Granted
+    );
     assert!(fixture.owner.get_has_persisted_state());
     assert_eq!(fixture.owner.get_current_epoch().unwrap(), epoch);
     fixture
@@ -36,8 +70,8 @@ async fn public_ktl_primary_recovers_checkpoint_and_redo_after_process_exit() {
     const CHILD: &str = "FUBE_STORE_KTL_PRIMARY";
     if let Ok(id) = std::env::var(CHILD) {
         let partition = Uuid::parse_str(&id).unwrap();
-        let folder = std::env::temp_dir().join(format!("store-ktl-{partition}"));
-        let primary = local_primary(partition, &folder, OpenMode::New, INITIAL).await;
+        let folder = PathBuf::from(std::env::var_os("FUBE_STORE_KTL_WORK").unwrap());
+        let primary = persisted_primary(partition, &folder, None, INITIAL).await;
         primary.add_store().await;
         let registry = folder.join(format!("{}_1/StateManager.cpt", partition.simple()));
         let empty = fs::metadata(&registry).unwrap().len();
@@ -59,18 +93,24 @@ async fn public_ktl_primary_recovers_checkpoint_and_redo_after_process_exit() {
     let partition = Uuid::new_v4();
     let folder = std::env::temp_dir().join(format!("store-ktl-{partition}"));
     fs::create_dir(&folder).unwrap();
+    // The child exits before its model deployment's Drop can run.
+    let deployment = folder.join("child");
+    fs::create_dir(&deployment).unwrap();
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
             "persistence::public_ktl_primary_recovers_checkpoint_and_redo_after_process_exit",
         ])
         .env(CHILD, partition.to_string())
+        .env("FUBE_STORE_KTL_WORK", &folder)
+        .env("TMPDIR", &deployment)
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(73), "{output:?}");
+    fs::remove_dir_all(deployment).unwrap();
     let receipt = folder.join("receipt");
     let commit_lsn = i64::from_le_bytes(fs::read(&receipt).unwrap().try_into().unwrap());
-    let primary = local_primary(partition, &folder, OpenMode::Existing, SWAP).await;
+    let primary = persisted_primary(partition, &folder, Some(INITIAL), SWAP).await;
     assert_eq!(primary.store().count(), 6);
     assert_eq!(
         primary.buffers.0.load(Ordering::Relaxed),
@@ -103,7 +143,7 @@ async fn public_ktl_primary_recovers_checkpoint_and_redo_after_process_exit() {
         configuration_number: 3 << 32,
         ..SWAP
     };
-    let primary = local_primary(partition, &folder, OpenMode::Existing, epoch).await;
+    let primary = persisted_primary(partition, &folder, Some(SWAP), epoch).await;
     let (tx, view) = primary.begin();
     assert_eq!(
         view.conditional_get(&2, None, Cancellation::default())
@@ -112,12 +152,7 @@ async fn public_ktl_primary_recovers_checkpoint_and_redo_after_process_exit() {
         Some((next, vec![8]))
     );
     tx.dispose().unwrap();
-    primary
-        .owner
-        .replicator()
-        .change_role(epoch, ReplicaRole::None, Cancellation::default())
-        .await
-        .unwrap();
+    primary.host.drop_replica().await.unwrap();
     drop(primary);
     fs::remove_file(receipt).unwrap();
     fs::remove_dir(folder).unwrap();

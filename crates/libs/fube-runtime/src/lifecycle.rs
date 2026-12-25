@@ -586,7 +586,10 @@ async fn dispatch(shared: Arc<Shared>, kind: RapAction, request: ProxyRequest) -
     let owner = owner(
         &shared,
         &request,
-        matches!(kind, RapAction::ReplicaOpen | RapAction::ReplicaClose),
+        matches!(
+            kind,
+            RapAction::ReplicaOpen | RapAction::StatefulServiceReopen | RapAction::ReplicaClose
+        ),
     )?;
     if owner == Some(true) || request.service.stateful {
         return shared.stateful.dispatch(kind, request).await;

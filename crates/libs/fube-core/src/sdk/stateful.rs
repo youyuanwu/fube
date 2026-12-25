@@ -1,4 +1,4 @@
-//! Owned volatile stateful/custom-replicator contracts. The native node, not
+//! Owned stateful/custom-replicator contracts. The native node, not
 //! these objects, chooses membership. Descriptors do not mint host authority.
 use crate::{ApiFuture, Cancellation, Error, Result, ServicePartitionInformation};
 use std::sync::Arc;
@@ -54,8 +54,8 @@ pub trait IStatefulServiceFactory: Send + Sync + 'static {
 /// cancellation is not a completed operation. Callback deadlines/panics are
 /// terminal host faults. Abort disposes owned resources synchronously.
 pub trait IStatefulServiceReplica: Send + Sync + 'static {
-    /// Runtime dispatches New for this volatile profile. Existing/Invalid are
-    /// rejected before activation, not advertised as recovery/persistence.
+    /// New creates state. Existing reopens a persisted replica; the service
+    /// must recover its own state before role assignment.
     /// Return owned primary control; application-spawned descendants remain
     /// service-owned and must be stopped/joined in Close/Abort.
     fn open(
@@ -151,9 +151,7 @@ pub enum ReplicaSetQuorumMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-/// Explicit open intent. New is supported; Existing is Unsupported and Invalid
-/// is InvalidArgument before activation. Corrects reference mssf `Invald`
-/// spelling without an alias; this does not add persistence/recovery.
+/// Explicit replica open intent, independent of subsequent role assignment.
 pub enum OpenMode {
     Invalid,
     New,
@@ -161,6 +159,13 @@ pub enum OpenMode {
 }
 impl OpenMode {
     pub fn validate(self) -> Result<()> {
+        match self {
+            Self::New | Self::Existing => Ok(()),
+            Self::Invalid => Err(Error::InvalidInput("invalid open mode")),
+        }
+    }
+    /// Reject recovery requests in services that implement only volatile state.
+    pub fn validate_volatile(self) -> Result<()> {
         match self {
             Self::New => Ok(()),
             Self::Existing => Err(Error::new(

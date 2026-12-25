@@ -225,7 +225,7 @@ The IPC session must support:
   partial-I/O safety and no user callback on the reader.
 
 The relevant lifecycle actor is **RA (12) in both directions**, not RS (13).
-`ReplicaOpen`/`ReplicaClose` and semantic replies are one-way messages;
+`ReplicaOpen`, `StatefulServiceReopen`, `ReplicaClose` and their semantic replies are one-way messages;
 `RAPQuery` is correlated. Include service-description updates, queries and
 app-host context/invalidation control in reconnaissance rather than assuming
 only open/close can arrive for a stateless deployment.

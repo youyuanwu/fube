@@ -1,5 +1,5 @@
 use fube_data::{extensions::ReplicationEndpointOptions, Settings};
-use fube_rap_test_support::{Host, ReplicaSource};
+use fube_rap_test_support::{Host, ReplicaSource, ReplicaStart};
 use fube_runtime::{
     extensions::{
         NativeIntegrationProvider, NativeReplicaDescriptor, NativeReplicaSetConfiguration,
@@ -64,13 +64,13 @@ struct Factory(
     NativeIntegrationProvider,
     Arc<Created>,
     Option<Handler>,
-    TransactionalReplicatorSettings,
+    Option<std::path::PathBuf>,
 );
 struct Replica(
     NativeRuntimeIntegration,
     Arc<Created>,
     Option<Handler>,
-    TransactionalReplicatorSettings,
+    Option<std::path::PathBuf>,
 );
 struct ObservedFactory(StoreFactory<i32, Vec<u8>>, Handler);
 impl IStateProvider2Factory for ObservedFactory {
@@ -111,7 +111,20 @@ impl IStatefulServiceReplica for Replica {
         _: Cancellation,
     ) -> ApiFuture<'_, Box<dyn IPrimaryReplicator>> {
         Box::pin(async move {
-            mode.validate()?;
+            let settings = match &self.3 {
+                Some(folder) => TransactionalReplicatorSettings {
+                    work_folder: folder.clone(),
+                    storage: RuntimeStorage::Ktl(mode),
+                    ..Default::default()
+                },
+                None => {
+                    mode.validate_volatile()?;
+                    TransactionalReplicatorSettings {
+                        work_folder: "store-fixture".into(),
+                        ..Default::default()
+                    }
+                }
+            };
             let buffers = Arc::new(CountingBuffers::default());
             let factory = StoreFactory::new(
                 TYPE.into(),
@@ -137,7 +150,7 @@ impl IStatefulServiceReplica for Replica {
                 },
                 factory,
                 Arc::new(DataLoss),
-                self.3.clone(),
+                settings,
             )?;
             let control = owner.into_service_replicator();
             self.1
@@ -187,10 +200,8 @@ impl Fixture {
             role,
             epoch,
             handler,
-            TransactionalReplicatorSettings {
-                work_folder: "store-fixture".into(),
-                ..Default::default()
-            },
+            ReplicaStart::Volatile,
+            None,
         )
         .await
     }
@@ -200,7 +211,8 @@ impl Fixture {
         role: ReplicaRole,
         epoch: Epoch,
         handler: Option<Handler>,
-        settings: TransactionalReplicatorSettings,
+        start: ReplicaStart,
+        folder: Option<std::path::PathBuf>,
     ) -> Self {
         let (send, recv) = oneshot::channel();
         let source = ReplicaSource {
@@ -209,15 +221,17 @@ impl Fixture {
             node_id: [id as u8; 16],
             node_instance: 1,
         };
-        let host = Host::start_source_at_epoch(partition, source, role, epoch, move |native| {
-            Box::new(Factory(
-                native,
-                Arc::new(Mutex::new(Some(send))),
-                handler,
-                settings,
-            ))
-        })
-        .await;
+        let (host, opened) =
+            Host::start_replica(partition, source, role, epoch, start, move |native| {
+                Box::new(Factory(
+                    native,
+                    Arc::new(Mutex::new(Some(send))),
+                    handler,
+                    folder,
+                ))
+            })
+            .await;
+        opened.unwrap();
         let Opened {
             owner,
             native,

@@ -292,7 +292,7 @@ impl IStatefulServiceReplica for Replica {
         cancellation: Cancellation,
     ) -> ServiceFuture<'_, Box<dyn IPrimaryReplicator>> {
         Box::pin(async move {
-            mode.validate()?;
+            mode.validate_volatile()?;
             *self.opening_cancel.lock().unwrap() = Some(cancellation);
             let partition: Arc<dyn IStatefulServicePartition> = match &self.access {
                 Some(access) => Arc::new(AccessPartition {

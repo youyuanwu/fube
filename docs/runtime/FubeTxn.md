@@ -49,7 +49,7 @@ the service factory. In replica Open, validate the open mode and create the
 [transactional replicator](../../crates/libs/fube-txn/src/runtime.rs):
 
 ```rust,ignore
-mode.validate()?;
+mode.validate_volatile()?;
 let replicator = fube_txn::TransactionalReplicator::create(
     partition, self.native.clone(), endpoint, fube_data::Settings::default(),
     provider_factory, data_loss_handler,
@@ -460,23 +460,23 @@ readers and deleted-provider cleanup are not enabled.
 `TransactionalReplicatorSettings` replaces `VolatileRuntimeSettings`.
 The default `storage` is `RuntimeStorage::Memory(8 * 1024 * 1024)`;
 pass a different byte budget to `Memory` instead of setting `memory_bytes`.
-To persist a local primary, pass these settings to the same `create` call:
+For a persisted service, use the mode supplied to the replica's Open
+instead of calling `validate_volatile`. Pass these settings to the same `create` call:
 
 ```rust,ignore
-use fube_txn::{OpenMode, RuntimeStorage, TransactionalReplicatorSettings};
+use fube_txn::{RuntimeStorage, TransactionalReplicatorSettings};
 
 let settings = TransactionalReplicatorSettings {
     work_folder: activation.work_directory.clone().into(),
-    storage: RuntimeStorage::Ktl(OpenMode::New),
+    storage: RuntimeStorage::Ktl(mode),
     ..Default::default()
 };
 ```
 
-On restart use `RuntimeStorage::Ktl(OpenMode::Existing)` with the same
+On restart [RAP reopens the replica](RustStatefulRuntime.md#persisted-open-and-standby)
+with `OpenMode::Existing`. Use the same
 application work directory, partition, replica ID and provider factory.
-The caller selects this local storage intent explicitly. It is independent
-of the service's RAP Open mode, which is still volatile `New`. Do not
-infer intent from the presence of files. `OpenMode::Invalid` is rejected
+Do not infer intent from the presence of files. `OpenMode::Invalid` is rejected
 at construction. Providers see persistence via `get_has_persisted_state()`.
 
 The [transactional replicator](../../crates/libs/fube-txn/src/kernel/transactional_replicator.rs)
@@ -524,9 +524,9 @@ use the in-process RAP host and real V1 primary to verify registry writes
 across restarts, interrupted publication, inherited abort and retry after
 failed provider recovery. Controlled kernel tests also continue a pending
 chain on a secondary. The [TStore process-exit test](FubeStore.md#verification-and-limits)
-uses public construction and automatic checkpointing. Persisted secondary
-roles and Build are rejected rather than using volatile copy. Native persisted
-RAP activation, standby, persisted copy and cluster rejoin remain unsupported.
+uses public construction, standby reopen and RAP promotion. Persisted secondary
+roles and Build are rejected rather than using volatile copy. Persisted copy,
+multi-replica rejoin and cold Drop are unsupported.
 
 ### Persisted Role None and interrupted removal
 
@@ -726,7 +726,7 @@ sentinel (`TRConfigMacros.h`, `TransactionalReplicatorSettings::GetMinLogSizeInM
 Rust does not rescale explicit settings or guarantee progress at exhaustion:
 pending transactions and pinned readers can still prevent reclamation.
 
-Unsupported in the runtime: persisted cluster activation and failover, false-progress undo,
+Unsupported in the runtime: persisted multi-replica failover, false-progress undo,
 atomic and redo-only execution, managed formats, backup/restore, public
 transaction and state-manager change handlers, and Reliable Collections.
 [Dictionary notifications](FubeStore.md#dictionary-change-notifications) are

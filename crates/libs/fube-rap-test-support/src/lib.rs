@@ -194,6 +194,7 @@ record!(ReplicaMessage {
 enum Action {
     Open,
     Close,
+    DropReplica,
     Configure(NativeReplicaSetConfiguration),
     CatchUp {
         current: NativeReplicaSetConfiguration,
@@ -240,6 +241,13 @@ pub struct ReplicaSource {
     pub native_incarnation: i64,
     pub node_id: [u8; 16],
     pub node_instance: u64,
+}
+/// Native model command and matching service-type declaration.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ReplicaStart {
+    Volatile,
+    Persisted,
+    Reopen,
 }
 impl Host {
     pub async fn start(
@@ -322,6 +330,28 @@ impl Host {
             + Send
             + 'static,
     ) -> (Arc<Self>, Result<()>) {
+        Self::start_replica(
+            partition,
+            source,
+            role,
+            epoch,
+            ReplicaStart::Volatile,
+            factory,
+        )
+        .await
+    }
+    /// Reopen retains the configuration role in the request but leaves the
+    /// participants on standby until a separate UpdateConfiguration.
+    pub async fn start_replica(
+        partition: uuid::Uuid,
+        source: ReplicaSource,
+        role: ReplicaRole,
+        epoch: fube_runtime::Epoch,
+        start: ReplicaStart,
+        factory: impl FnOnce(NativeIntegrationProvider) -> Box<dyn IStatefulServiceFactory>
+            + Send
+            + 'static,
+    ) -> (Arc<Self>, Result<()>) {
         let (ready, readiness) = oneshot::channel();
         let (commands, receive) = mpsc::channel(32);
         let shutdown_commands = commands.clone();
@@ -339,7 +369,7 @@ impl Host {
                     .build()
                     .unwrap();
                 application.block_on(async move {
-                    let artifacts = Artifacts::new();
+                    let artifacts = Artifacts::new(start != ReplicaStart::Volatile);
                     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                     let context = artifacts.activation(listener.local_addr().unwrap());
                     let peer = tokio::spawn(serve(
@@ -348,7 +378,7 @@ impl Host {
                         artifacts.root.clone(),
                         partition,
                         source,
-                        (role, epoch),
+                        (role, epoch, start),
                         (peer_events, peer_address),
                     ));
                     let runtime = attach_runtime(context).await.unwrap();
@@ -388,7 +418,7 @@ impl Host {
         });
         readiness.await.expect("RAP model bootstrap");
         let mut opened = host.request(Action::Open).await;
-        if opened.is_ok() && role == ReplicaRole::ActiveSecondary {
+        if opened.is_ok() && start != ReplicaStart::Reopen && role == ReplicaRole::ActiveSecondary {
             opened = host.change_role(role).await;
         }
         (host, opened)
@@ -484,6 +514,10 @@ impl Host {
     }
     pub async fn get_status(&self) -> Result<()> {
         self.request(Action::Status).await
+    }
+    /// Request Role None and disposal via the node's ReplicaClose DROP flag.
+    pub async fn drop_replica(&self) -> Result<()> {
+        self.request(Action::DropReplica).await
     }
     pub async fn build(
         &self,
@@ -651,6 +685,7 @@ fn control(base: &ProxyRequest) -> ProxyRequest {
     request.service.application.clear();
     request.service.service_type.name.clear();
     request.service.stateful = false;
+    request.service.persisted = false;
     request.flags = NativeProxyFlags::NONE;
     request
 }
@@ -669,13 +704,13 @@ async fn serve(
     deployment: PathBuf,
     partition: uuid::Uuid,
     source: ReplicaSource,
-    initial: (ReplicaRole, fube_runtime::Epoch),
+    initial: (ReplicaRole, fube_runtime::Epoch, ReplicaStart),
     observation: (
         broadcast::Sender<HostEvent>,
         Arc<std::sync::Mutex<Option<String>>>,
     ),
 ) {
-    let (role, epoch) = initial;
+    let (role, epoch, start) = initial;
     let (events, opened_address) = observation;
     let mut connection = ModelPeer::accept(listener).await.unwrap();
     let mut context = None;
@@ -714,7 +749,13 @@ async fn serve(
                         let registration: TypeRequest = from_slice(&message.body).unwrap();
                         assert_eq!(registration.id.name, "ModelStatefulType");
                         assert_eq!(registration.context.id, context.as_ref().unwrap().id);
-                        local = Some(base(context.as_ref().unwrap(), partition, &source, role, epoch));
+                        let mut request = base(context.as_ref().unwrap(), partition, &source, role, epoch);
+                        request.service.persisted = start != ReplicaStart::Volatile;
+                        if start == ReplicaStart::Reopen {
+                            request.local.current_role = native_role(role);
+                            request.local.state = NativeReplicaState::StandBy;
+                        }
+                        local = Some(request);
                         to_vec(&ErrorReply { error: 0 }).unwrap()
                     },
                     "FinishRegisterApplicationHostRequest" | "UnregisterFabricRuntimeRequest" | "UnregisterApplicationHostRequest" => to_vec(&ErrorReply { error: 0 }).unwrap(),
@@ -731,6 +772,7 @@ async fn serve(
                         let reply: ProxyReply = from_slice(&message.body).unwrap();
                         if let Some(index) = pending.iter().position(|p|
                             action == format!("{}Reply", p.action)
+                            && (p.action != "ReplicaClose" || reply.flags == p.request.flags)
                             && reply.unit.id.id == p.request.unit.id.id
                             && reply.unit.current.configuration == p.request.unit.current.configuration
                             && reply.unit.current.data_loss == p.request.unit.current.data_loss
@@ -743,7 +785,7 @@ async fn serve(
                         {
                             let pending = pending.remove(index);
                             if reply.error.error == 0 {
-                                if pending.action == "ReplicaOpen" {
+                                if matches!(pending.action, "ReplicaOpen" | "StatefulServiceReopen") {
                                     *opened_address.lock().unwrap() = Some(reply.local.replication_endpoint.clone());
                                 }
                                 let state = local.as_mut().unwrap();
@@ -778,14 +820,18 @@ async fn serve(
                 }
                 assert!(pending.len() < 32, "model native command bound");
                 let closing = matches!(command.action, Action::Close);
-                let mut request = match command.action { Action::Open | Action::Close => local.as_ref().unwrap().clone(), _ => control(local.as_ref().unwrap()) };
+                let mut request = match command.action { Action::Open | Action::Close | Action::DropReplica => local.as_ref().unwrap().clone(), _ => control(local.as_ref().unwrap()) };
                 let action = match command.action {
                     Action::Open => {
                         // Model startup is one final native Open attempt, even if its frame is retried.
                         request.flags = NativeProxyFlags::ABORT;
-                        "ReplicaOpen"
+                        if start == ReplicaStart::Reopen { "StatefulServiceReopen" } else { "ReplicaOpen" }
                     },
                     Action::Close => "ReplicaClose",
+                    Action::DropReplica => {
+                        request.flags = NativeProxyFlags::DROP;
+                        "ReplicaClose"
+                    },
                     Action::Configure(configuration) => {
                         request.flags = NativeProxyFlags::END_RECONFIGURATION; // native end-reconfiguration/current configuration
                         request.unit.previous = Epoch { data_loss: 0, configuration: 0 };
@@ -799,6 +845,7 @@ async fn serve(
                     },
                     Action::CatchUp { current, previous, new_role } => {
                         request.flags = NativeProxyFlags::CATCH_UP;
+                        request.local.state = NativeReplicaState::Ready;
                         request.unit.current = Epoch { data_loss: current.epoch.data_loss_number, configuration: current.epoch.configuration_number };
                         request.unit.previous = if previous.epoch == fube_runtime::Epoch::INVALID { Epoch { data_loss: 0, configuration: 0 } } else { Epoch { data_loss: previous.epoch.data_loss_number, configuration: previous.epoch.configuration_number } };
                         if let Some(role) = new_role {
@@ -872,13 +919,15 @@ struct Artifacts {
     root: PathBuf,
 }
 impl Artifacts {
-    fn new() -> Self {
+    fn new(persisted: bool) -> Self {
         let root = std::env::temp_dir().join(format!("rap-model-{}", uuid::Uuid::new_v4()));
         let base = root.join("RustApp_App0");
         std::fs::create_dir_all(&base).unwrap();
         let ns = "http://schemas.microsoft.com/2011/01/fabric";
         let code = r#"<CodePackage Name="Code" Version="1"><EntryPoint><ExeHost><Program>app</Program></ExeHost></EntryPoint></CodePackage>"#;
-        let types = r#"<ServiceTypes><StatefulServiceType ServiceTypeName="ModelStatefulType" HasPersistedState="false"/></ServiceTypes>"#;
+        let types = format!(
+            r#"<ServiceTypes><StatefulServiceType ServiceTypeName="ModelStatefulType" HasPersistedState="{persisted}"/></ServiceTypes>"#
+        );
         std::fs::write(base.join("App.1.0.xml"), format!(r#"<ApplicationPackage xmlns="{ns}" ApplicationId="RustApp_App0" ApplicationTypeName="RustApp" NameUri="fabric:/RustApp" RolloutVersion="1.0"><DigestedEnvironment RolloutVersion="1.0"><Principals/><Policies/><Diagnostics/></DigestedEnvironment><DigestedCertificates RolloutVersion="1.0"/></ApplicationPackage>"#)).unwrap();
         std::fs::write(base.join("RustService.Manifest.1.xml"), format!(r#"<ServiceManifest xmlns="{ns}" Name="RustService" Version="1">{types}{code}</ServiceManifest>"#)).unwrap();
         let digest = code
