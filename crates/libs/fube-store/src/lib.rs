@@ -140,7 +140,7 @@ struct State<K, V> {
     sessions: BTreeMap<i64, Session<K, V>>,
     next_ticket: u64,
     versions: VersionIndex<K>,
-    prepared: Option<(i64, Arc<[Item]>)>,
+    prepared: Option<Arc<[Item]>>,
     completed: Arc<[Item]>,
     disk: Option<persistence::Disk<K>>,
     checkpoint_lsn: Option<i64>,

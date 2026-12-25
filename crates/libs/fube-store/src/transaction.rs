@@ -479,8 +479,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreTransaction<K, V> 
                     .lock()
                     .unwrap()
                     .versions
-                    .current
-                    .get(&key)
+                    .read(&key, i64::MAX)
                     .cloned()
             })
             .filter(|item| item.value.is_some());

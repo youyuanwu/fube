@@ -127,7 +127,8 @@ cannot write or acquire repeatable-read key locks.
 
 The [version index](../../crates/libs/fube-store/src/versions.rs) follows
 `DifferentialStoreComponent.h:116-228` and `ConsolidationManager.h:537-625`.
-It keeps current and previous versions per key. Repeated writes at the same
+The active differential keeps current and previous versions per key.
+Repeated writes at the same
 commit LSN replace the current entry. Before a third distinct version displaces
 the previous one, the store asks V2 which readers still need it. Only readers
 in `[old commit, successor commit)` keep the old value. A reader exactly at
@@ -139,11 +140,22 @@ last one unregisters. Rather than spawn a task per notification, the store
 reclaims completed snapshots on the next Apply or checkpoint consolidation.
 An idle store can therefore retain released snapshots until work resumes.
 
-Prepare captures an immutable ordered live set. Completion consolidates only
-versions whose successors are covered by that checkpoint, removing covered
-tombstones from the live index without hiding older keys from pinned readers.
-Later writes cannot enter the prepared copy. Live keys, retained snapshots
-and checkpoint images consume memory independently of the V2 log.
+At the V2 dispatch fence, Prepare rotates the active differential into the
+consolidation manager and installs an empty one. The usual Prepare neither
+visits the consolidated index nor clones keys. A second Prepare before
+Perform appends the new differential's previous and current versions to the
+pending delta in that order (`Store.h:1799-1864,4265-4286`). Reads continue
+through the active differential, pinned snapshot, frozen delta, older deltas
+and consolidated state. A visible tombstone ends the search.
+
+Perform moves pinned previous versions into the snapshot container. Every
+third delta, including empty deltas, triggers synchronous in-memory
+consolidation (`Constants.h:47`, `ConsolidationManager.h:130-169`). Fube
+updates only affected keys in its ordered base map. Before discarding older
+versions it retains the newest version required by each reader, including
+file-backed values. Consolidation does not compact checkpoint files.
+Volatile Perform builds the ordered live copy image without the new active
+differential. Complete publishes it. Later writes cannot enter that image.
 
 ## Replacement copy
 
@@ -182,7 +194,7 @@ The [cursors](../../crates/libs/fube-store/src/transaction/enumeration.rs)
 follow `Store.h:4708-4855`, `StoreKeysEnumerator.h` and
 `StoreKeyValueEnumerator.h`. Creation registers or reuses the transaction's
 visibility LSN and captures the in-range write-set keys. Each advance merges
-these with the current and pinned key indexes, resolving duplicates and deletions in
+these with active, frozen, consolidated and pinned keys, resolving duplicates and deletions in
 favor of local writes. Key-only advancement is synchronous and does not decode
 values. Both key selection and value lookup use the visibility LSN captured
 at cursor creation. A later point read through another binding can switch
@@ -226,10 +238,11 @@ For a persisted owner, Open locks the existing provider directory. The
 disk work on owned execution outside the store state lock. The caller must
 complete any interrupted publication before Recover, as described below.
 
-Prepare captures changed keys and tombstones at the checkpoint horizon.
-Perform stages those serialized values without re-encoding the application
-values. Complete publishes the metadata and consolidates only covered
-versions. Recovery and secondary redo below the provider checkpoint are
+Prepare freezes changed keys and tombstones at the checkpoint horizon.
+Perform stages only that delta outside the store lock without re-encoding
+application values, then consolidates in memory. Complete validates the
+selected checkpoint files and publishes the metadata. Recovery and
+secondary redo below the provider checkpoint are
 skipped by **commit** LSN, not operation LSN. An equal commit LSN violates
 the native checkpoint boundary invariant (`Store.h:4031`).
 
@@ -375,6 +388,10 @@ update locks, upgrade ordering, waiter cleanup, abort, conditional writes,
 removal, bounded and unbounded scans, duplicate snapshots and deleted keys
 across checkpoints, nonempty provider copy, secondary replication, callback
 ordering, masks and failure propagation.
+The [version tests](../../crates/libs/fube-store/src/versions.rs) check sparse
+Prepare over 4,096 stable keys and snapshot retention across double Prepare.
+The persisted provider tests retry failed Perform and Complete, then reopen
+to verify that only the frozen changes reached the checkpoint.
 An isolated provider callback test also feeds a real checkpoint through
 successful, interrupted and retried copy installations on the same object.
 

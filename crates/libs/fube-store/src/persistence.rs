@@ -8,22 +8,23 @@ use crate::{
     checkpoint::{MetadataManager, Record, VersionedItem},
     codec::Kind,
     transaction::check_cancel,
+    versions::DifferentialStoreComponent,
     Phase, State, StateSerializer, Store, VersionIndex,
 };
-use fube_txn::{Cancellation, Error, ReplicaRole, Result};
+use fube_txn::{Cancellation, Error, IVersionManager, ReplicaRole, Result};
 use std::{collections::BTreeMap, sync::Arc};
 
 type Delta<K> = BTreeMap<K, VersionedItem<Arc<[u8]>>>;
 
-enum Stage<K> {
+enum Stage {
     Idle,
-    Prepared(i64, Delta<K>),
-    Performed(i64),
+    Prepared(i64),
+    Performed,
 }
 
 pub(crate) struct Disk<K> {
     manager: MetadataManager<K>,
-    stage: Stage<K>,
+    stage: Stage,
 }
 
 #[derive(Clone, Copy)]
@@ -48,21 +49,26 @@ impl StateSerializer<Arc<[u8]>> for Serialized {
 }
 
 impl<K: Ord + Clone, V> State<K, V> {
-    pub(crate) fn prepare_disk(&mut self, lsn: i64) -> Result<()> {
-        let previous = self.checkpoint_lsn.ok_or(Error::Closed)?;
+    pub(crate) fn prepare_disk(
+        &mut self,
+        owner: &dyn IVersionManager,
+        id: i64,
+        lsn: i64,
+    ) -> Result<()> {
         let disk = self.disk.as_mut().ok_or(Error::Closed)?;
-        if lsn < 0 || matches!(disk.stage, Stage::Performed(_)) {
+        if matches!(disk.stage, Stage::Performed) {
             return Err(Error::InvalidInput("invalid TStore PrepareCheckpoint"));
         }
+        self.versions.prepare(owner, id, lsn)?;
+        disk.stage = Stage::Prepared(lsn);
+        Ok(())
+    }
+}
+
+impl<K: Ord + Clone> DifferentialStoreComponent<K> {
+    fn checkpoint_delta(&self) -> Result<Delta<K>> {
         let mut delta = BTreeMap::new();
-        for key in self.versions.current.keys() {
-            let Some(item) = self
-                .versions
-                .read(key, lsn)
-                .filter(|row| row.version > previous)
-            else {
-                continue;
-            };
+        for (key, item) in &self.current {
             let record = match (item.kind, item.memory_value()?) {
                 (Kind::Add, Some(value)) => Record::Inserted(value.clone()),
                 (Kind::Update, Some(value)) => Record::Updated(value.clone()),
@@ -77,8 +83,7 @@ impl<K: Ord + Clone, V> State<K, V> {
                 },
             );
         }
-        disk.stage = Stage::Prepared(lsn, delta);
-        Ok(())
+        Ok(delta)
     }
 }
 
@@ -171,20 +176,28 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
                 state.phase = Phase::Ready;
                 Ok(())
             }
-            (Action::Perform, false, Stage::Prepared(lsn, delta)) => {
-                disk.manager.perform_checkpoint(*lsn, delta, &Serialized)?;
-                disk.stage = Stage::Performed(*lsn);
-                Ok(())
-            }
-            (Action::Complete, false, Stage::Performed(lsn)) => {
-                disk.manager.complete_checkpoint()?;
+            (Action::Perform, false, Stage::Prepared(lsn)) => {
+                let delta = {
+                    let frozen = self.state.lock().unwrap().versions.prepared()?;
+                    frozen.checkpoint_delta()?
+                };
+                disk.manager.perform_checkpoint(*lsn, &delta, &Serialized)?;
                 let owner = self.owner()?;
                 let mut state = self.state.lock().unwrap();
                 if !state.ready() {
                     return Err(Error::Closed);
                 }
+                state.versions.consolidate(owner.as_ref(), self.id)?;
+                disk.stage = Stage::Performed;
+                Ok(())
+            }
+            (Action::Complete, false, Stage::Performed) => {
+                disk.manager.complete_checkpoint()?;
+                let mut state = self.state.lock().unwrap();
+                if !state.ready() {
+                    return Err(Error::Closed);
+                }
                 state.checkpoint_lsn = Some(disk.manager.current()?.checkpoint_lsn());
-                state.versions.consolidate(owner.as_ref(), self.id, *lsn)?;
                 disk.stage = Stage::Idle;
                 Ok(())
             }

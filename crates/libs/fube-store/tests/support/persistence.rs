@@ -612,6 +612,68 @@ async fn lazy_restart_reads_only_requested_values() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn double_prepare_retries_only_the_frozen_delta_and_restarts_at_its_horizon() {
+    let f = Fixture::primary(Uuid::new_v4()).await;
+    let owner = Owner::new(&f);
+    let store = owner.open(&f).await;
+    store
+        .recover_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    owner.replay(&store, 1, 7, Some(70)).await.unwrap();
+    owner.replay(&store, 2, 8, Some(80)).await.unwrap();
+    store.prepare_checkpoint(3).unwrap();
+    owner.replay(&store, 4, 7, None).await.unwrap();
+    owner.replay(&store, 5, 9, Some(90)).await.unwrap();
+    store.prepare_checkpoint(6).unwrap();
+    owner.replay(&store, 7, 7, Some(71)).await.unwrap();
+    assert_eq!(store.count(), 3);
+
+    let temporary = owner.directory.join("temp_metadata.sfm");
+    fs::write(&temporary, b"occupied").unwrap();
+    assert!(store
+        .perform_checkpoint(Cancellation::default())
+        .await
+        .is_err());
+    fs::remove_file(&temporary).unwrap();
+    store
+        .perform_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    owner.replay(&store, 8, 8, None).await.unwrap();
+    let staged = fs::read(&temporary).unwrap();
+    fs::remove_file(&temporary).unwrap();
+    assert!(store
+        .complete_checkpoint(Cancellation::default())
+        .await
+        .is_err());
+    assert!(store.prepare_checkpoint(9).is_err());
+    fs::write(temporary, staged).unwrap();
+    store
+        .complete_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    assert_eq!(store.count(), 2);
+    store.close(Cancellation::default()).await.unwrap();
+
+    let store = owner.open(&f).await;
+    let changes = Arc::new(Recorder::default());
+    store.set_dictionary_change_handler(Some(changes.clone()));
+    store
+        .recover_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        *changes.rebuilds.lock().unwrap(),
+        [vec![(8, (2, vec![80])), (9, (5, vec![90]))]]
+    );
+    owner.replay(&store, 7, 7, Some(71)).await.unwrap();
+    owner.replay(&store, 8, 8, None).await.unwrap();
+    assert_eq!(store.count(), 2);
+    store.close(Cancellation::default()).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cold_complete_installs_incremental_tombstones_before_rebuild() {
     let f = Fixture::primary(Uuid::new_v4()).await;
     let owner = Owner::new(&f);

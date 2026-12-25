@@ -91,20 +91,16 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> KeyEnumerator<'_, K, V>
         let state = self.view.store.state.lock().unwrap();
         let writes = self.view.writes(&state)?;
         let bounds = (self.start.as_ref(), self.end.as_ref());
-        let mut stored = state.versions.current.range::<K, _>(bounds).peekable();
-        let mut pinned = state
+        let mut sources: Vec<_> = state
             .versions
-            .snapshot(self.visibility)
-            .into_iter()
-            .flat_map(|rows| rows.range::<K, _>(bounds))
-            .peekable();
+            .key_sources(self.visibility)
+            .map(|rows| rows.range::<K, _>(bounds).peekable())
+            .collect();
         loop {
-            let committed = stored.peek().map(|(k, _)| *k);
-            let retained = pinned.peek().map(|(k, _)| *k);
             let pending = self.pending.as_slice().first();
-            let Some(key) = committed
-                .into_iter()
-                .chain(retained)
+            let Some(key) = sources
+                .iter_mut()
+                .filter_map(|source| source.peek().map(|(k, _)| *k))
                 .chain(pending)
                 .min()
                 .cloned()
@@ -117,8 +113,9 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> KeyEnumerator<'_, K, V>
             if pending == Some(&key) {
                 self.pending.next();
             }
-            stored.next_if(|(k, _)| *k == &key);
-            pinned.next_if(|(k, _)| *k == &key);
+            for source in &mut sources {
+                source.next_if(|(k, _)| *k == &key);
+            }
             let item = writes
                 .get(&key)
                 .or_else(|| state.versions.read(&key, self.visibility));

@@ -221,22 +221,33 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
     }
 
     fn prepare_checkpoint(&self, lsn: i64) -> Result<()> {
+        let owner = self.owner()?;
         let mut state = self.state.lock().unwrap();
         if !state.ready() {
             return Err(Error::Closed);
         }
         if self.persisted() {
-            return state.prepare_disk(lsn);
+            return state.prepare_disk(owner.as_ref(), self.id, lsn);
         }
-        state.prepared = Some((lsn, state.versions.prepare(lsn)));
-        Ok(())
+        if state.prepared.is_some() {
+            return Err(Error::InvalidInput("TStore checkpoint awaiting Complete"));
+        }
+        state.versions.prepare(owner.as_ref(), self.id, lsn)
     }
     fn perform_checkpoint(&self, cancel: Cancellation) -> ApiFuture<'_, ()> {
         Box::pin(async move {
             if self.persisted() {
                 return self.disk_action(Action::Perform, cancel).await;
             }
-            check_cancel(&cancel)
+            check_cancel(&cancel)?;
+            let owner = self.owner()?;
+            let mut state = self.state.lock().unwrap();
+            if !state.ready() {
+                return Err(Error::Closed);
+            }
+            state.versions.consolidate(owner.as_ref(), self.id)?;
+            state.prepared = Some(state.versions.checkpoint_image());
+            Ok(())
         })
     }
     fn complete_checkpoint(&self, cancel: Cancellation) -> ApiFuture<'_, ()> {
@@ -245,15 +256,11 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
             if self.persisted() {
                 return self.disk_action(Action::Complete, cancel).await;
             }
-            let owner = self.owner()?;
             let mut state = self.state.lock().unwrap();
-            let (lsn, snapshot) = state
+            state.completed = state
                 .prepared
-                .clone()
+                .take()
                 .ok_or(Error::InvalidInput("missing TStore checkpoint"))?;
-            state.versions.consolidate(owner.as_ref(), self.id, lsn)?;
-            state.completed = snapshot;
-            state.prepared = None;
             Ok(())
         })
     }
@@ -340,7 +347,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
             let receiver = state.take_receiver(Phase::CopyFailed)?;
             check_cancel(&cancel)?;
             state.versions = VersionIndex::new(receiver.finish()?);
-            state.completed = state.versions.prepare(i64::MAX);
+            state.completed = state.versions.checkpoint_image();
             state.phase = Phase::Ready;
             Ok(())
         })
