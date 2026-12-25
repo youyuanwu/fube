@@ -289,7 +289,8 @@ Optional implementation `test-hooks` is not a supported application construction
 path and is absent from default txn dependencies.
 The [TStore](runtime/FubeStore.md) tests exercise a real volatile V2 primary
 and secondary through the same public service and replica contracts. The
-separate `checkpoint` target checks native-format file pairs without a replica.
+separate `checkpoint` target checks native-format file pairs, metadata
+publication and restart without a replica.
 
 The [Hosting H1 core](cluster/RustHosting.md#implemented-h1-model) adds ordinary
 native-free registration, lookup, event/bound and RA-bridge tests to the

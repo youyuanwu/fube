@@ -1,10 +1,15 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-//! Standalone, immutable TStore key/value checkpoint pairs. These blocking
-//! operations do not publish a metadata table or change a live Store.
+//! Blocking TStore checkpoint files and metadata-table publication. The
+//! caller owns the provider checkpoint sequence, not the replication log.
 
+mod metadata;
+mod metadata_file;
 mod writer;
+
+pub use metadata::{MetadataManager, MetadataTable};
+pub use metadata_file::FileMetadata;
 
 use crate::{codec::Kind, StateSerializer};
 use fube_txn::{
@@ -113,7 +118,7 @@ fn properties(size: u64, count: u64, file_id: u32) -> Vec<u8> {
     bytes
 }
 
-fn read_properties(file: &File, file_id: u32) -> Result<(u64, u64)> {
+fn read_property_block(file: &File) -> Result<(u64, Vec<u8>)> {
     let stat = file.metadata()?;
     let footer_start = stat
         .len()
@@ -125,33 +130,53 @@ fn read_properties(file: &File, file_id: u32) -> Result<(u64, u64)> {
     let mut footer = [0; FOOTER_SIZE];
     file.read_exact_at(&mut footer, footer_start)?;
     let handle = BlockHandle::from_footer(&footer)?;
-    if !handle.offset.is_multiple_of(PAGE as u64)
-        || !handle.size.is_multiple_of(ALIGNMENT as u64)
-        || handle.size > PAGE as u64
-        || footer_start.checked_sub(handle.offset) != Some(handle.size + 8)
+    if handle.size > PAGE as u64 || footer_start.checked_sub(handle.offset) != Some(handle.size + 8)
     {
         return Err(invalid());
     }
     let mut block = vec![0; handle.size as usize + 8];
     file.read_exact_at(&mut block, handle.offset)?;
-    let mut body = verified(&block)?;
+    verified(&block)?;
+    block.truncate(handle.size as usize);
+    Ok((handle.offset, block))
+}
+
+// FileMetadata uses aligned entries but unaligned properties, unlike .sfk/.sfv.
+fn property_fields(mut body: &[u8], aligned: bool) -> Result<[&[u8]; 3]> {
+    if aligned && !body.len().is_multiple_of(ALIGNMENT) {
+        return Err(invalid());
+    }
     let mut fields = [None; 3];
     while !body.is_empty() {
         let id = u32::from_le_bytes(take(&mut body)?);
         let size = read_varint(&mut body)? as usize;
-        skip_padding(&mut body)?;
+        if aligned {
+            skip_padding(&mut body)?;
+        }
         let value = body.split_off(..size).ok_or_else(invalid)?;
-        skip_padding(&mut body)?;
+        if aligned {
+            skip_padding(&mut body)?;
+        }
         // FilePropertySection skips unknown property IDs by declared length.
         if (1..=3).contains(&id) && fields[id as usize - 1].replace(value).is_some() {
             return Err(invalid());
         }
     }
-    let [Some(data), Some(count), Some(id)] = fields else {
+    let [Some(data), Some(count), Some(last)] = fields else {
         return Err(invalid());
     };
+    Ok([data, count, last])
+}
+
+fn read_properties(file: &File, file_id: u32) -> Result<(u64, u64)> {
+    let (offset, block) = read_property_block(file)?;
+    let [data, count, id] = property_fields(&block, true)?;
     let data = BlockHandle::decode(data)?;
-    if data.offset != 0 || data.size != handle.offset || id != file_id.to_le_bytes() {
+    if data.offset != 0
+        || data.size != offset
+        || !offset.is_multiple_of(PAGE as u64)
+        || id != file_id.to_le_bytes()
+    {
         return Err(Error::InvalidInput(
             "TStore checkpoint properties or file ID mismatch",
         ));
@@ -267,12 +292,18 @@ impl<K: Ord + 'static> CheckpointFile<K> {
             Some(Record::Inserted(value) | Record::Updated(value)) => value,
             Some(Record::Deleted) | None => return Ok(None),
         };
-        let mut bytes = vec![0; value.size as usize];
-        self.values.read_exact_at(&mut bytes, value.offset)?;
-        if crc64(&bytes) != value.checksum {
+        value.read(&self.values, serializer).map(Some)
+    }
+}
+
+impl ValueReference {
+    fn read<V: 'static>(&self, file: &File, serializer: &dyn StateSerializer<V>) -> Result<V> {
+        let mut bytes = vec![0; self.size as usize];
+        file.read_exact_at(&mut bytes, self.offset)?;
+        if crc64(&bytes) != self.checksum {
             return Err(Error::InvalidInput("TStore value checksum mismatch"));
         }
-        serializer.read(&bytes).map(Some)
+        serializer.read(&bytes)
     }
 }
 

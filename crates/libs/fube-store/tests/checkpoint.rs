@@ -6,6 +6,9 @@ use fube_txn::storage::file_block::{crc64, BlockHandle};
 use std::{collections::BTreeMap, fs, path::PathBuf};
 use uuid::Uuid;
 
+#[path = "checkpoint/metadata.rs"]
+mod metadata;
+
 const STAMP: u64 = 0x0102_0304_0506_0708;
 
 struct Pair {

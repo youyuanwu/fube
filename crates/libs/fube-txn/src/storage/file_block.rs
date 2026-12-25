@@ -4,7 +4,7 @@
 //! Native SF Utilities file blocks shared by State Manager and TStore.
 
 use crate::{
-    kernel::native_bytes::{invalid, unsupported, Reader},
+    kernel::native_bytes::{invalid, put_string, unsupported, Reader},
     Error, Result,
 };
 
@@ -14,6 +14,19 @@ pub fn read_varint(bytes: &mut &[u8]) -> Result<u32> {
     let value = reader.varint()?;
     *bytes = &bytes[reader.position..];
     Ok(value)
+}
+
+/// Consume one length-prefixed native UTF-8 string.
+pub fn read_string(bytes: &mut &[u8]) -> Result<String> {
+    let mut reader = Reader::new(bytes);
+    let value = reader.string()?;
+    *bytes = &bytes[reader.position..];
+    Ok(value)
+}
+
+/// Append one length-prefixed native UTF-8 string.
+pub fn write_string(bytes: &mut Vec<u8>, value: &str) -> Result<()> {
+    put_string(bytes, value)
 }
 
 /// Utilities::CRC64 uses complemented input/output and MSB-first shifts,

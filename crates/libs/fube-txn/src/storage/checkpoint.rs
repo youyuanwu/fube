@@ -6,39 +6,21 @@
 
 mod file;
 
-use super::{PhysicalRecord, RecordData, RecoveryPlan, RegistryMetadata};
+use super::{CheckpointFiles, PhysicalRecord, RecordData, RecoveryPlan, RegistryMetadata};
 use crate::{Error, Result};
-use std::{
-    fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::{Path, PathBuf},
-};
+use std::{fs::File, io::Read, path::Path};
 use uuid::Uuid;
 
 /// Blocking State Manager registry storage, not a provider factory or replica.
 /// Holds an exclusive advisory lock on an existing, trusted replica directory.
 pub struct StateManagerCheckpoint {
-    directory: File,
-    current: PathBuf,
-    temporary: PathBuf,
-    backup: PathBuf,
+    files: CheckpointFiles,
     partition: Uuid,
     replica: i64,
     begin: u64,
     lsn: i64,
     rows: Vec<RegistryMetadata>,
     staged: Option<(u64, i64)>,
-    failed: bool,
-}
-
-fn exists(path: &Path) -> Result<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_file() && metadata.nlink() == 1 => Ok(true),
-        Ok(_) => Err(Error::InvalidInput("expected private checkpoint file")),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e.into()),
-    }
 }
 
 impl StateManagerCheckpoint {
@@ -51,64 +33,50 @@ impl StateManagerCheckpoint {
         replica: i64,
         plan: &RecoveryPlan<'_>,
     ) -> Result<Self> {
-        let path = directory.canonicalize()?;
-        let directory = File::open(&path)?;
-        if !directory.metadata()?.is_dir() {
-            return Err(Error::InvalidInput("expected a replica directory"));
-        }
-        directory.try_lock().map_err(io::Error::from)?;
         let info = plan.info();
         let mut checkpoint = Self {
-            directory,
-            current: path.join("StateManager.cpt"),
-            temporary: path.join("StateManager.tmp"),
-            backup: path.join("StateManager.bkp"),
+            files: CheckpointFiles::open(
+                directory,
+                "StateManager.cpt",
+                "StateManager.tmp",
+                "StateManager.bkp",
+            )?,
             partition,
             replica,
             begin: info.begin_checkpoint,
             lsn: info.checkpoint_lsn,
             rows: Vec::new(),
             staged: None,
-            failed: false,
         };
-        let current = exists(&checkpoint.current)?;
-        let temporary = exists(&checkpoint.temporary)?;
-        let backup = exists(&checkpoint.backup)?;
+        let current = checkpoint.files.current()?;
+        let temporary = checkpoint.files.temporary()?;
+        let backup = checkpoint.files.backup()?;
         let lsn = checkpoint.lsn;
-        if backup {
-            checkpoint.read(&checkpoint.backup, 0..=lsn)?;
-            // A previous process may have exited between rename and sync.
-            checkpoint.directory.sync_all()?;
+        if let Some(path) = backup {
+            checkpoint.read(path, 0..=lsn)?;
         }
-        if !current && !backup && checkpoint.lsn == 0 {
-            if !temporary {
-                checkpoint.write_temporary(&file::encode(partition, replica, 0, &[])?)?;
+        if current.is_none() && backup.is_none() && lsn == 0 {
+            if temporary.is_none() {
+                checkpoint
+                    .files
+                    .write_temporary(&file::encode(partition, replica, 0, &[])?)?;
             }
-            if !checkpoint.read(&checkpoint.temporary, 0..=0)?.is_empty() {
+            if !checkpoint.read_temporary(0)?.is_empty() {
                 return Err(Error::InvalidInput("nonempty initial registry"));
             }
-            checkpoint.publish(false, false)?;
-        } else if info.complete_checkpoint.is_none() && temporary {
-            if current && backup {
-                return Err(Error::InvalidInput(
-                    "ambiguous State Manager checkpoint files",
-                ));
+            checkpoint.files.publish()?;
+        } else if info.complete_checkpoint.is_none() && temporary.is_some() {
+            if let Some(path) = current {
+                checkpoint.read(path, 0..=lsn)?;
             }
-            if current {
-                checkpoint.read(&checkpoint.current, 0..=lsn)?;
-            }
-            checkpoint.rows = checkpoint.read(&checkpoint.temporary, lsn..=lsn)?;
-            checkpoint.publish(current, backup)?;
+            checkpoint.rows = checkpoint.read_temporary(lsn)?;
+            checkpoint.files.publish()?;
         } else {
             // Without a durable End, even a valid newer temporary file is
             // uncommitted. Without a temp after End, the move must have finished.
-            checkpoint.rows = checkpoint.read(&checkpoint.current, lsn..=lsn)?;
-            if temporary {
-                checkpoint.remove(&checkpoint.temporary)?;
-            }
-            if backup {
-                checkpoint.remove(&checkpoint.backup)?;
-            }
+            let path = current.ok_or(Error::InvalidInput("missing State Manager checkpoint"))?;
+            checkpoint.rows = checkpoint.read(path, lsn..=lsn)?;
+            checkpoint.files.cleanup()?;
         }
         Ok(checkpoint)
     }
@@ -130,9 +98,7 @@ impl StateManagerCheckpoint {
         begin: &PhysicalRecord,
         rows: &[RegistryMetadata],
     ) -> Result<()> {
-        if self.failed {
-            return Err(Error::Closed);
-        }
+        self.files.check()?;
         if !matches!(begin.data, RecordData::BeginCheckpoint { .. })
             || begin.position <= self.begin
             || begin.lsn < self.lsn
@@ -141,7 +107,7 @@ impl StateManagerCheckpoint {
             return Err(Error::InvalidInput("invalid registry checkpoint boundary"));
         }
         let bytes = file::encode(self.partition, self.replica, begin.lsn, rows)?;
-        self.write_temporary(&bytes)?;
+        self.files.write_temporary(&bytes)?;
         self.staged = Some((begin.position, begin.lsn));
         Ok(())
     }
@@ -149,20 +115,17 @@ impl StateManagerCheckpoint {
     /// Publish the staged registry after the matching marked EndCheckpoint
     /// and normal provider completion. The caller still owns CompleteCheckpoint.
     pub fn complete_checkpoint(&mut self, plan: &RecoveryPlan<'_>) -> Result<()> {
-        if self.failed {
-            return Err(Error::Closed);
-        }
+        self.files.check()?;
         let info = plan.info();
         if info.complete_checkpoint.is_some()
             || self.staged != Some((info.begin_checkpoint, info.checkpoint_lsn))
-            || !exists(&self.temporary)?
-            || !exists(&self.current)?
-            || exists(&self.backup)?
+            || self.files.current()?.is_none()
+            || self.files.backup()?.is_some()
         {
             return Err(Error::InvalidInput("missing matching registry checkpoint"));
         }
-        let rows = self.read(&self.temporary, info.checkpoint_lsn..=info.checkpoint_lsn)?;
-        self.publish(true, false)?;
+        let rows = self.read_temporary(info.checkpoint_lsn)?;
+        self.files.publish()?;
         self.rows = rows;
         self.begin = info.begin_checkpoint;
         self.lsn = info.checkpoint_lsn;
@@ -185,46 +148,11 @@ impl StateManagerCheckpoint {
         file::decode(&bytes, self.partition, self.replica, expected)
     }
 
-    fn write_temporary(&mut self, bytes: &[u8]) -> Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&self.temporary)?;
-        self.failed = true;
-        let (body, footer) = bytes.split_at(bytes.len() - super::file_block::FOOTER_SIZE);
-        file.write_all(body)
-            .and_then(|()| file.sync_data())
-            .and_then(|()| file.write_all(footer))
-            .and_then(|()| file.sync_all())
-            .and_then(|()| self.directory.sync_all())
-            .map_err(|e| Error::from(e).uncertain())?;
-        self.failed = false;
-        Ok(())
-    }
-
-    fn publish(&mut self, current: bool, backup: bool) -> Result<()> {
-        self.failed = true;
-        if current {
-            self.rename(&self.current, &self.backup)?;
-        }
-        self.rename(&self.temporary, &self.current)?;
-        if current || backup {
-            self.remove(&self.backup)?;
-        }
-        self.failed = false;
-        Ok(())
-    }
-
-    fn rename(&self, from: &Path, to: &Path) -> Result<()> {
-        fs::rename(from, to)
-            .and_then(|()| self.directory.sync_all())
-            .map_err(|e| Error::from(e).uncertain())
-    }
-
-    fn remove(&self, path: &Path) -> Result<()> {
-        fs::remove_file(path)
-            .and_then(|()| self.directory.sync_all())
-            .map_err(|e| Error::from(e).uncertain())
+    fn read_temporary(&self, lsn: i64) -> Result<Vec<RegistryMetadata>> {
+        let path = self
+            .files
+            .temporary()?
+            .ok_or(Error::InvalidInput("missing staged registry"))?;
+        self.read(path, lsn..=lsn)
     }
 }

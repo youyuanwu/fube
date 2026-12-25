@@ -4,7 +4,8 @@
 enumeration from Service Fabric's native `data/tstore`. It is a V2 state provider,
 not a Reliable Dictionary facade or a separate replication engine.
 The service provider is volatile. The [standalone checkpoint API](#standalone-checkpoint-files)
-reads and writes immutable files independently of replica lifecycle.
+reads and writes immutable files and [publishes metadata](#metadata-publication-and-recovery)
+independently of replica lifecycle.
 The reference checkout is `887a7e5bd2de155adab9d4a74c68faa9e691ee0f`,
 TStore tree `62adf2537bd9e918a30fec344b4154b6ab4e88e1`.
 
@@ -252,8 +253,68 @@ values of at most 1 MiB each, and property sections of at most 4 KiB.
 File access is blocking. Use a fresh base name per pair. Creation never
 replaces existing files and syncs both files and their directory. A crash
 can leave an incomplete or unreferenced pair. The files alone do not select
-an authoritative checkpoint: that requires TStore metadata-table publication.
-This API neither publishes that table nor changes provider checkpoint callbacks.
+an authoritative checkpoint.
+
+## Metadata publication and recovery
+
+[`MetadataManager`](../../crates/libs/fube-store/src/checkpoint/metadata.rs)
+owns a dedicated provider directory under an exclusive advisory lock.
+Like SF `Store.h:1799-2077,3046-3198`, it does not open the V2 log or decide
+whether an interrupted checkpoint should be completed. **Complete publishes;
+Recover reads current.** The logging layer makes that decision and the State
+Manager dispatches the corresponding provider callbacks.
+
+```rust
+use fube_store::{checkpoint::MetadataManager, Int32Serializer};
+use std::sync::Arc;
+
+let mut manager = MetadataManager::open(provider_directory, Arc::new(Int32Serializer))?;
+if complete_interrupted_checkpoint {
+    manager.complete_checkpoint()?;
+}
+manager.recover_checkpoint()?;
+let table = manager.current()?;
+let value = table.read_value(&7, &Int32Serializer)?;
+```
+
+- **Open** locks the directory without publishing anything. The first Recover
+  in an empty directory creates `current_metadata.sfm` at LSN zero.
+- **Perform** takes the prepared LSN and an immutable, ordered differential,
+  including deletions. A nonempty differential produces one new GUID-named
+  pair. The new `temp_metadata.sfm` references both old and new pairs. An
+  empty differential still stages metadata. The checkpoint LSN is the greater
+  of the current and prepared LSNs. Readers still see the published table.
+- **Complete** runs after durable EndCheckpoint. It validates the staged
+  table and referenced key indexes, moves current to `backup_metadata.sfm`,
+  then moves temporary to current before deleting the backup. Each move
+  is directory-synced. Normal completion swaps the in-memory table too.
+- **Restart** after EndCheckpoint without CompleteCheckpoint requires
+  Complete before Recover. Completion can resume between moves or find
+  the new current already installed. Without that instruction, Recover
+  uses current and discards a later prepare. It never promotes a temporary
+  table on its own or silently substitutes a backup for missing current.
+
+The [metadata codec](../../crates/libs/fube-store/src/checkpoint/metadata_file.rs)
+follows `FileMetadata.cpp`, `MetadataManager.cpp` and
+`MetadataManagerFileProperties.cpp`. Each entry contains total, valid and
+deleted counts, a logical timestamp, file ID and relative base name. Entries
+are eight-byte aligned. Unlike key chunks, a metadata chunk's length excludes
+the CRC; unlike key/value file properties, metadata properties are **not**
+aligned. This profile requires the checkpoint LSN property.
+
+As in `RecoveryStoreComponent.h:85-264`, recovery chooses the highest commit
+LSN per typed key, not the highest file ID. Equal winning versions must both
+be tombstones; the greater logical timestamp wins. Tombstones hide older
+values before live enumeration. File IDs and timestamps resume from the
+respective maxima. A corrupt winning value fails on read, without fallback.
+The Rust implementation merges into an ordered map instead of keeping a
+priority queue of file enumerators.
+
+Use an exclusive work directory: after validating all current references,
+Recover trims unreferenced GUID-named `.sfk` and `.sfv` files there. It does
+not scan nested directories or delete arbitrary file names. No automatic
+file compaction is implemented. This blocking API is not wired into the
+volatile Store's provider callbacks.
 
 ## Verification and limits
 
@@ -274,6 +335,13 @@ A local C++ probe with native `WriteKey`, `WriteValue`, alignment, properties,
 footer and checksum routines and local ABI/serializer adapters produced the
 same 4,188 bytes in each respective file for a three-row Int32/KBuffer
 fixture. The tests retain the checksum vectors, not the temporary probe.
+
+The [metadata tests](../../crates/libs/fube-store/tests/checkpoint/metadata.rs)
+cover empty and incremental checkpoints, restart across both renames, process
+exit after Perform, missing references and damaged metadata or values. A
+local C++ probe using native metadata, alignment, properties, footer and CRC
+routines with ABI adapters matched all 175 bytes of a one-file table. The
+codec tests retain its checksums and cover tables spanning multiple chunks.
 
 The three-replica pressure test commits two batches of 42 writes of 200 KiB
 across six keys. Each batch exceeds the default 8 MiB log. All three stores'

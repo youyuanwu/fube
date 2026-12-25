@@ -397,6 +397,11 @@ If temporary is gone, current must already match the selected LSN. A damaged
 staged file is not a reason to fall back to an older snapshot. After an
 uncertain write or publication failure, drop the handle and recover again.
 
+[TStore metadata publication](FubeStore.md#metadata-publication-and-recovery)
+uses the same [file replacement helper](../../crates/libs/fube-txn/src/storage/checkpoint_files.rs)
+in the provider's own directory. The helper owns file operations and sync
+ordering, not the decision to complete an interrupted checkpoint.
+
 The [file codec](../../crates/libs/fube-txn/src/storage/checkpoint/file.rs)
 follows SF `statemanager/CheckpointFile.cpp`, `CheckpointFileProperties.cpp`
 and `utilities/FileBlock.h`. It shares native copy row encoding, groups

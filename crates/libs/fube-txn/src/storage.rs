@@ -11,6 +11,7 @@
 //! marks a batch for recovery.
 
 mod checkpoint;
+mod checkpoint_files;
 pub(crate) mod codec;
 pub mod file_block;
 mod reader;
@@ -22,6 +23,7 @@ pub use crate::kernel::{
     registry_codec::Metadata as RegistryMetadata, RecoveredProviders,
 };
 pub use checkpoint::StateManagerCheckpoint;
+pub use checkpoint_files::CheckpointFiles;
 pub use reader::PhysicalLogReader;
 pub use recovery::{Recovery, RecoveryInfo, RecoveryOperation, RecoveryPlan};
 pub use writer::PhysicalLogWriter;
