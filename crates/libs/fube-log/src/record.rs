@@ -5,7 +5,7 @@
 
 use super::{crc64, invalid, ErrorKind, FileExt, Result, RvdContainer, Uuid, BLOCK, VERSION};
 
-const HEADER: usize = 128;
+pub(super) const HEADER: usize = 128;
 
 /// RVD LSNs are absolute byte addresses in the physical ring, not V2 sequence numbers.
 #[derive(Debug, PartialEq, Eq)]
@@ -21,10 +21,26 @@ pub struct RecordHeader {
     pub metadata_size: u32,
 }
 
+impl RecordHeader {
+    pub(super) fn end(&self) -> u64 {
+        self.lsn + u64::from(self.header_size) + u64::from(self.io_buffer_size)
+    }
+}
+
 impl RvdContainer {
     /// Validate the common header and metadata at an exact physical LSN.
     /// Does not verify stream-specific payloads or establish that a record is live.
     pub fn read_record_header(&self, lsn: u64) -> Result<RecordHeader> {
+        self.read_record(lsn, |_, _, _| Ok(()))
+    }
+
+    // Feed consumers the same bytes we checksum, including across a ring wrap.
+    // Metadata is provisional until the final checksum succeeds.
+    pub(super) fn read_record(
+        &self,
+        lsn: u64,
+        mut metadata: impl FnMut(&RecordHeader, usize, &[u8]) -> Result<()>,
+    ) -> Result<RecordHeader> {
         if !lsn.is_multiple_of(BLOCK as u64) || lsn >= i64::MAX as u64 {
             return Err(ErrorKind::InvalidInput.into());
         }
@@ -75,11 +91,14 @@ impl RvdContainer {
         block[120..128].fill(0);
         let lsns: [u8; 32] = block[..32].try_into().unwrap();
         let mut sum = crc64(0, &block[32..checked.min(BLOCK)]);
+        metadata(&header, 0, &block[HEADER..checked.min(BLOCK)])?;
         for offset in (BLOCK..checked).step_by(BLOCK) {
             let position = (lsn + offset as u64) % space;
             self.file
                 .read_exact_at(&mut block, BLOCK as u64 + position)?;
-            sum = crc64(sum, &block[..(checked - offset).min(BLOCK)]);
+            let chunk = &block[..(checked - offset).min(BLOCK)];
+            sum = crc64(sum, chunk);
+            metadata(&header, offset - HEADER, chunk)?;
         }
         if crc64(sum, &lsns) != expected {
             return Err(invalid("RVD record checksum mismatch"));

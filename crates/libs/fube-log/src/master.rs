@@ -33,7 +33,7 @@ impl Geometry {
         let depth = u64::from(self.max_queued_write_depth);
         // RvdLogPhysicalCheckpointRecord including the entire stream table
         // must fit one recovery chunk. Widen before multiplying disk fields.
-        let checkpoint = 136 + 56 * u64::from(self.max_streams);
+        let checkpoint = super::directory::checkpoint_size(self.max_streams);
         record >= 4 * BLOCK as u64
             && record.is_multiple_of(BLOCK as u64)
             && depth.is_multiple_of(BLOCK as u64)

@@ -6,9 +6,11 @@
 //! This is blocking, low-level file I/O. Opening a container validates its master
 //! blocks, not stream recovery or the durable logical tail. No existing file is modified.
 
+mod directory;
 mod master;
 mod record;
 
+pub use directory::{StreamDirectory, StreamInformation, CHECKPOINT_STREAM_ID};
 pub use master::{Geometry, MasterBlock, MasterBlocks};
 pub use record::RecordHeader;
 

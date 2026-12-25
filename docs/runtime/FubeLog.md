@@ -36,6 +36,28 @@ then the four leading LSNs. It excludes header padding and the I/O payload.
 Reads use a fixed 4 KiB buffer even for wrapped metadata. A valid header
 alone does not establish that a record is live, complete or recoverable.
 
+## Physical stream directory
+
+`recover_stream_directory(completed_lsn)` takes the **starting byte LSN**
+of a record independently known to have completed, not a next-write offset
+or a V2 commit LSN. Passing a physical checkpoint reads that snapshot. For a
+later record the reader follows its physical checkpoint link and scans every
+intervening record up to and including the supplied record. It checks stream
+identity, type, links and header plus payload lengths, and rejects gaps,
+overlaps, an intervening physical checkpoint or extents larger than the ring.
+It does not select a tail by looking for the highest valid checksum.
+
+The physical checkpoint contains a count and reserved word, then 56-byte
+stream slots. Only that table is buffered, not the user records. Free,
+unassigned and deleting entries do not identify live streams. The returned
+directory includes the internal checkpoint stream, advanced past the
+checkpoint itself because the table was captured before its write. At LSN
+zero its three on-disk positions must be null. A null previous-stream link
+after the checkpoint can represent a truncation and resets that stream's
+low bound without advancing the checkpoint's conservative global low bound.
+The low bound is not necessarily a record address: native ASN truncation
+can retain the byte just before a record.
+
 ## Source and verification
 
 Source baseline: Service Fabric `887a7e5bd2de155adab9d4a74c68faa9e691ee0f`,
@@ -45,6 +67,8 @@ under `src/prod/ktl/src/`:
 | --- | --- |
 | `logger/src/InternalKtlLogger.h`, `logger/inc/PhysLogManager.h` | Geometry, master fields, physical header and ring mapping |
 | `logger/src/KtlLog.AsyncCreateLog.cpp`, `logger/src/KtlLogRecovery.cpp` | Size rounding, master placement and validation precedence |
+| `logger/src/KtlLog.cpp`, `logger/src/KtlLogStream.AsyncWriteStream.cpp` | Stream slot states and physical checkpoint capture |
+| `logger/src/KtlLogRecovery.cpp`, `logger/src/InternalKtlLogger.cpp` | Completed-prefix stream limits and inclusive truncation positions |
 | `src/kchecksum.cpp` | Incremental `KChecksum::Crc64`, not CRC32 or CRC64-ECMA |
 
 Run `cargo test --locked -p fube-log`. The checksum vectors in the tests
@@ -52,8 +76,11 @@ come from a local Clang probe using the native layout declarations,
 `RvdLogMasterBlock::Validate`, `RvdLogRecordHeader::ChecksumIsValid` and
 CRC routines with ABI adapters and `-fshort-wchar`. The probe also validated
 both Rust-created masters and produced a wrapped record read by Rust.
+A separate native layout probe verified the two-slot initial physical
+checkpoint checksum (248 checked bytes in one 4 KiB block).
 The ordinary tests require neither Clang nor an SF checkout.
 
-This checks the file format, not a mount by a running KTL logger. Stream
-directories, record writes, shared/dedicated overlay metadata, logical flush
-markers, tail recovery and truncation are not implemented.
+This checks the file format, not a mount by a running KTL logger. Automatic
+tail discovery, user payload verification, per-stream ASN index recovery,
+record writes, shared/dedicated overlay metadata, logical flush markers and
+truncation are not implemented.
