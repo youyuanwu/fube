@@ -10,7 +10,7 @@ use std::{
 };
 
 impl TransactionalReplicator {
-    pub(in crate::kernel) fn open_for_callbacks(&self) {
+    pub(super) fn open_for_callbacks(&self) {
         self.logging.open_cleanup_gate();
         self.read_after
             .store(self.logging.tail(), Ordering::Release);

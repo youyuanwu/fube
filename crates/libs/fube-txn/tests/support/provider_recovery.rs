@@ -301,6 +301,41 @@ async fn interrupted_publication_opens_all_before_active_recovery_and_chain_appl
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_standalone_close_aborts_only_unfinished_providers_and_releases_checkpoint() {
+    let partition = Uuid::new_v4();
+    let caller = Fixture::start(partition, 1, ReplicaRole::Primary, false).await;
+    let replicator: Arc<dyn ITransactionalReplicator> = caller.owner.clone();
+    let (host, mut log) = Host::start(partition, &replicator);
+    let mut writer = PhysicalLogWriter::resume(&mut log, STREAM).unwrap();
+    for (id, name) in [(1, "fabric:/first"), (2, "fabric:/second")] {
+        let insert = Operation::insert_provider(&row(id, 0, name)).unwrap();
+        writer.append(begin(id, true, insert)).unwrap();
+    }
+    writer.flush().unwrap();
+    let factory = host.factory();
+    let providers = host.restore(&log, factory.clone()).await.unwrap();
+    factory.events.lock().unwrap().clear();
+    tokio::select! {
+        biased;
+        () = providers.close() => panic!("first provider should still be closing"),
+        () = std::future::ready(()) => {}
+    }
+    assert_eq!(
+        *factory.events.lock().unwrap(),
+        [
+            "fabric:/second:close",
+            "fabric:/first:close",
+            "fabric:/first:abort"
+        ]
+    );
+    host.restore(&log, host.factory())
+        .await
+        .unwrap()
+        .close()
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn replay_creates_a_provider_tree_and_unlocks_before_aborting_a_failed_reopen() {
     let partition = Uuid::new_v4();
     let caller = Fixture::start(partition, 1, ReplicaRole::Primary, false).await;

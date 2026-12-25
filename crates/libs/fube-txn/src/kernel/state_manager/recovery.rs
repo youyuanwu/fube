@@ -2,7 +2,7 @@
 // Licensed under the MIT License.
 
 //! StateManager.cpp:2421-2750,2982-3060,3160-3210,3462-3482,3524-3584.
-//! The caller supplies the replicator used by Initialize, not a role or a live map.
+//! Hosted and standalone State Managers share checkpoint restoration and redo.
 
 use super::{Metadata, Provider, ProviderDirectory, ProviderMode, Registry, StateManager};
 use crate::{
@@ -11,56 +11,19 @@ use crate::{
     storage::{CheckpointFiles, RecoveryOperation, RecoveryPlan, StateManagerCheckpoint},
     ApplyContext, Cancellation, Error, IStateProvider2, IStateProvider2Factory,
     ITransactionalReplicator, OperationContext, ProviderWorker, Result, TransactionBase,
-    TransactionalReplicator,
 };
-use std::{
-    path::Path,
-    sync::{atomic::Ordering, Arc, Weak},
-};
+use std::{path::Path, sync::Arc};
 use uuid::Uuid;
 
 /// Open providers recovered into an isolated State Manager. Explicitly
 /// [`close`](Self::close) when finished. Drop aborts remaining open providers.
 pub struct RecoveredProviders {
-    pub(in crate::kernel) manager: Arc<StateManager>,
-    lifetime: RecoveryLifetime,
-}
-
-pub(in crate::kernel) enum RecoveryLifetime {
-    Standalone {
-        _checkpoint: StateManagerCheckpoint,
-        _replicator: Arc<dyn ITransactionalReplicator>,
-    },
-    Kernel(Weak<TransactionalReplicator>),
+    manager: Arc<StateManager>,
+    _checkpoint: StateManagerCheckpoint,
+    _replicator: Arc<dyn ITransactionalReplicator>,
 }
 
 impl RecoveredProviders {
-    pub(in crate::kernel) async fn resume_removal(
-        manager: Arc<StateManager>,
-        lifetime: RecoveryLifetime,
-    ) -> Result<(Self, Option<CheckpointFiles>)> {
-        let recovered = Self { manager, lifetime };
-        let state = &recovered.manager;
-        match state.work_folder.symlink_metadata() {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((recovered, None)),
-            Err(e) => return Err(e.into()),
-            Ok(meta) if !meta.is_dir() => {
-                return Err(Error::InvalidInput("invalid replica work directory"))
-            }
-            Ok(_) => {}
-        }
-        let (files, rows) = StateManagerCheckpoint::open_for_removal(
-            &state.work_folder,
-            state.identity.0,
-            state.identity.1,
-        )?;
-        state.registry.metadata.restore(rows)?;
-        let mut worker = state.worker.clone();
-        worker.removing_state = true;
-        state.restore_checkpoint(false, &worker).await?;
-        Ok((recovered, Some(files)))
-    }
-
     /// Restore registry files, open providers and replay committed operations.
     /// Supply a live replicator for the same replica. It is held strongly here and
     /// passed weakly to Initialize; its own role and registry are not changed.
@@ -88,61 +51,18 @@ impl RecoveredProviders {
             (partition, replica),
             work_folder,
         );
-        Self::restore(
+        let recovered = Self {
             manager,
-            RecoveryLifetime::Standalone {
-                _checkpoint: checkpoint,
-                _replicator: replicator,
-            },
-            plan,
-        )
-        .await
-    }
-
-    pub(in crate::kernel) async fn restore(
-        manager: Arc<StateManager>,
-        lifetime: RecoveryLifetime,
-        plan: &RecoveryPlan<'_>,
-    ) -> Result<Self> {
-        let recovered = Self { manager, lifetime };
-        recovered
-            .manager
-            .restore_checkpoint(
-                plan.info().complete_checkpoint.is_none(),
-                &recovered.manager.worker,
-            )
-            .await?;
-        for batch in plan.commits() {
-            let mut contexts = ApplyContexts {
-                directory: &recovered.manager.directory,
-                pending: Vec::new(),
-            };
-            for item in batch? {
-                contexts.apply(item?).await?;
-            }
-            contexts.unlock()?;
-            if recovered.manager.registry.metadata.has_staged() {
-                return Err(Error::InvalidInput(
-                    "incomplete recovered provider hierarchy",
-                ));
-            }
-        }
+            _checkpoint: checkpoint,
+            _replicator: replicator,
+        };
+        recovered.manager.recover_providers(plan).await?;
         Ok(recovered)
-    }
-
-    fn fence(&self) {
-        if let RecoveryLifetime::Kernel(weak) = &self.lifetime {
-            if let Some(replicator) = weak.upgrade() {
-                replicator.logging.fence_terminal();
-                replicator.ready.store(false, Ordering::Release);
-                replicator.opened.store(false, Ordering::Release);
-            }
-        }
     }
 
     /// Lookup by active URI in the recovered map, excluding soft deletes.
     pub fn get(&self, name: &str) -> Result<Arc<dyn IStateProvider2>> {
-        Ok(self.manager.registry.metadata.lookup_metadata(name)?.1)
+        self.manager.registry.lookup(name)
     }
 
     /// Snapshot after redo, including retained deleted rows.
@@ -152,30 +72,32 @@ impl RecoveredProviders {
 
     /// Close all opened objects, falling back to Abort on a failed Close.
     pub async fn close(self) {
-        self.fence();
-        loop {
-            let next = self.manager.opened.lock().unwrap().last().cloned();
-            let Some((_, provider)) = next else { return };
-            StateManager::close_one(&provider, Cancellation::default()).await;
-            self.manager.opened.lock().unwrap().pop();
-        }
-    }
-}
-
-impl Drop for RecoveredProviders {
-    fn drop(&mut self) {
-        self.fence();
-        let opened = std::mem::take(&mut *self.manager.opened.lock().unwrap());
-        for (_, provider) in opened.into_iter().rev() {
-            provider.abort();
-        }
-        if let Some(disk) = self.manager.registry.durable.get() {
-            disk.files.lock().unwrap().take();
-        }
+        self.manager.close_standalone().await;
     }
 }
 
 impl StateManager {
+    pub(in crate::kernel) async fn resume_removal(&self) -> Result<Option<CheckpointFiles>> {
+        match self.work_folder.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+            Ok(meta) if !meta.is_dir() => {
+                return Err(Error::InvalidInput("invalid replica work directory"))
+            }
+            Ok(_) => {}
+        }
+        let (files, rows) = StateManagerCheckpoint::open_for_removal(
+            &self.work_folder,
+            self.identity.0,
+            self.identity.1,
+        )?;
+        self.registry.metadata.restore(rows)?;
+        let mut worker = self.worker.clone();
+        worker.removing_state = true;
+        self.restore_checkpoint(false, &worker).await?;
+        Ok(Some(files))
+    }
+
     pub(in crate::kernel) fn recover_registry(
         &self,
         plan: &RecoveryPlan<'_>,
@@ -188,6 +110,27 @@ impl StateManager {
         )?;
         self.registry.metadata.restore(files.metadata().to_vec())?;
         Ok(files)
+    }
+
+    pub(in crate::kernel) async fn recover_providers(&self, plan: &RecoveryPlan<'_>) -> Result<()> {
+        self.restore_checkpoint(plan.info().complete_checkpoint.is_none(), &self.worker)
+            .await?;
+        for batch in plan.commits() {
+            let mut contexts = ApplyContexts {
+                directory: &self.directory,
+                pending: Vec::new(),
+            };
+            for item in batch? {
+                contexts.apply(item?).await?;
+            }
+            contexts.unlock()?;
+            if self.registry.metadata.has_staged() {
+                return Err(Error::InvalidInput(
+                    "incomplete recovered provider hierarchy",
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn stage_recovered(

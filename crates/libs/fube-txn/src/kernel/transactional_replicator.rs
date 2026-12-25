@@ -8,19 +8,22 @@ use super::{
     checkpoint_manager::CheckpointManager,
     copy_codec::CopyContext,
     copy_stream::CopyStream,
+    log_manager::{DurableLog, PendingRemoval},
     log_truncation_manager::LogTruncationManager,
     logging_replicator::LoggingReplicator,
+    memory_log::Checkpoint,
     provider::ProviderDirectory,
     record::InformationEvent,
     registry::{Registry, RegistrySettings},
     runtime_lower::RuntimeLower,
     secondary_drain_manager::SecondaryDrainManager,
-    state_manager::{RecoveredProviders, StateManager},
+    state_manager::StateManager,
     status::Status,
     transaction::{own, RetryRuntime},
     version::Completion,
 };
 use crate::{
+    storage::{AsyncPhysicalLogWriter, PhysicalLogReader, Recovery},
     ApiFuture, Cancellation, Epoch, Error, FaultType, IDataLossHandler, IStateProvider2,
     IStatefulPartition, LogSettings, ReplicaRole, Result, RuntimeStorage,
     ServicePartitionAccessStatus, ServicePartitionInformation,
@@ -34,11 +37,13 @@ use fube_runtime::{
     extensions::{ExecutionRuntime, NativeRuntimeIntegration},
     IPrimaryReplicator, IStatefulServicePartition, OpenMode,
 };
+#[cfg(test)]
+use std::sync::Mutex;
 use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicI64, Ordering},
-        Arc, Mutex, OnceLock, Weak,
+        Arc, OnceLock, Weak,
     },
 };
 use uuid::Uuid;
@@ -120,7 +125,6 @@ pub struct TransactionalReplicator {
     pub(crate) closing_lower: AtomicBool,
     pub(super) native: NativeRuntimeIntegration,
     storage: RuntimeStorage,
-    recovered: Mutex<Option<RecoveredProviders>>,
     providers: Vec<(i64, Arc<dyn IStateProvider2>)>,
     data_loss: Arc<dyn IDataLossHandler>,
     life: tokio::sync::Mutex<()>,
@@ -231,7 +235,6 @@ impl TransactionalReplicator {
                 closing_lower: AtomicBool::new(false),
                 native,
                 storage: config.storage,
-                recovered: Mutex::new(None),
                 providers: config.providers,
                 data_loss: config.data_loss,
                 life: tokio::sync::Mutex::new(()),
@@ -396,28 +399,85 @@ impl TransactionalReplicator {
         Ok(())
     }
 
+    // Run on a blocking worker. The recovery plan borrows the locked log
+    // until the State Manager has finished provider recovery and redo.
+    async fn open_durable(&self, mode: OpenMode) -> Result<()> {
+        let state = &self.state_manager;
+        let path = self.log_path();
+        let container = open_container(&path, &state.work_folder, mode, self.identity().0)?;
+        let stream = container.dedicated_stream(&path)?;
+        let reader = PhysicalLogReader::new(container.recovered_logical_stream(stream)?);
+        let Recovery::Replay(plan) = reader.recover()? else {
+            // Incomplete Role None still opens providers, but never resumes writes.
+            self.open_for_callbacks();
+            let files = state
+                .resume_removal()
+                .await
+                .inspect_err(|_| self.abort_open())?;
+            self.logging
+                .log
+                .inner
+                .resume_removal(PendingRemoval { container, files });
+            return Ok(());
+        };
+
+        let info = plan.info();
+        state.ensure_replica_folder()?;
+        let files = state.recover_registry(&plan)?;
+        let pending_head = self.logging.restore_log(&reader, info)?;
+        let completed = Checkpoint::recovered(&reader, info)?;
+        self.open_for_callbacks();
+        // Abort failed callbacks before releasing either exclusive lock.
+        state
+            .recover_providers(&plan)
+            .await
+            .inspect_err(|_| self.abort_open())?;
+
+        let vector = info.vector.clone();
+        let complete_checkpoint = info.complete_checkpoint.is_none();
+        let storage = DurableLog {
+            writer: AsyncPhysicalLogWriter::resume(container, stream).await?,
+            completed,
+            registry: state.registry.clone(),
+            files,
+            checkpoints: self.checkpoints().clone(),
+            vector,
+            pending_head,
+        };
+        self.logging
+            .finish_recovery(storage, complete_checkpoint)
+            .await
+    }
+
+    fn abort_open(&self) {
+        self.logging.fence_terminal();
+        self.ready.store(false, Ordering::Release);
+        self.opened.store(false, Ordering::Release);
+        self.state_manager.abort();
+    }
+
     pub(crate) async fn open(&self, cancellation: Cancellation) -> Result<()> {
         let _life = self.life.lock().await;
         match self.storage {
             RuntimeStorage::Memory(bytes) => self.logging.open_memory(bytes)?,
             RuntimeStorage::Ktl(mode) => {
+                if self.logging.tail() != 0 {
+                    return Err(Error::InvalidInput("durable open repeated"));
+                }
                 let replicator = self.shared();
-                let recovered = tokio::task::spawn_blocking(move || {
-                    let path = replicator.log_path();
-                    let log = open_container(
-                        &path,
-                        &replicator.state_manager.work_folder,
-                        mode,
-                        replicator.identity().0,
-                    )?;
-                    let stream = log.dedicated_stream(&path)?;
-                    tokio::runtime::Handle::current()
-                        .block_on(LoggingReplicator::recover_durable(log, stream, replicator))
+                let result = tokio::task::spawn_blocking(move || {
+                    tokio::runtime::Handle::current().block_on(replicator.open_durable(mode))
                 })
                 .await
-                .map_err(|_| Error::Closed.uncertain())??;
-                *self.recovered.lock().unwrap() = Some(recovered);
-                return Ok(());
+                .map_err(|_| Error::Closed.uncertain())
+                .flatten();
+                if result.is_err() {
+                    if self.opened.load(Ordering::Acquire) {
+                        self.abort_open();
+                    }
+                    self.logging.close_cleanup_gate().await;
+                }
+                return result;
             }
         }
         self.open_for_callbacks();
@@ -592,11 +652,13 @@ impl TransactionalReplicator {
         self.runtime_lower().drained().await;
         self.logging.close_cleanup_gate().await;
         self.logging.cleanup_pending_operations();
-        self.state_manager.close(cancellation).await?;
-        self.recovered.lock().unwrap().take();
+        self.close_state_manager(cancellation).await
+    }
+    pub(super) async fn close_state_manager(&self, cancellation: Cancellation) -> Result<()> {
+        let result = self.state_manager.close(cancellation).await;
         self.logging.log.inner.release_removal();
         self.opened.store(false, Ordering::Release);
-        Ok(())
+        result
     }
     async fn close_work(&self, cancellation: Cancellation) -> Result<()> {
         let _life = self.life.lock().await;

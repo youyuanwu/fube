@@ -1,10 +1,6 @@
 use super::*;
 use crate::{
-    kernel::{
-        logging_replicator::LoggingReplicator,
-        record::{Record, RecordKind},
-        RecoveredProviders,
-    },
+    kernel::record::{Record, RecordKind},
     storage::{
         InformationEvent, Operation, PhysicalLogReader, PhysicalLogWriter, ProgressEntry,
         RecordData, Recovery, StateManagerCheckpoint,
@@ -161,10 +157,7 @@ impl Disk {
         PhysicalLogReader::new(log.recovered_logical_stream(stream).unwrap())
     }
 
-    async fn recover(
-        &self,
-        f: &Fixture,
-    ) -> Result<(Arc<TransactionalReplicator>, RecoveredProviders)> {
+    async fn recover(&self, f: &Fixture) -> Result<Arc<TransactionalReplicator>> {
         let replicator = TransactionalReplicator::new(
             f.runtime.get_stateful_partition(),
             f.runtime.native.clone(),
@@ -180,15 +173,13 @@ impl Disk {
                 data_loss: Arc::new(DataLoss),
             },
         )?;
+        replicator.open(Cancellation::default()).await?;
         let manager = &replicator.logging;
-        let log = self.log();
-        let stream = log.dedicated_stream(&self.log_path())?;
-        let providers = LoggingReplicator::recover_durable(log, stream, replicator.clone()).await?;
         manager.lower.script([manager
             .tail()
             .checked_add(1)
             .ok_or(Error::ResourceLimit("lower LSN exhausted"))]);
-        Ok((replicator, providers))
+        Ok(replicator)
     }
 
     async fn primary(&self, mode: OpenMode, generation: i64) -> Fixture {
@@ -202,6 +193,16 @@ impl Disk {
         )
         .await
     }
+}
+
+// Controlled replicas have no runtime lower; tests drive their log boundary directly.
+async fn close_recovered(replica: &TransactionalReplicator) {
+    replica.logging.close_activity_gate();
+    replica.ready.store(false, Ordering::Release);
+    replica
+        .close_state_manager(Cancellation::default())
+        .await
+        .unwrap();
 }
 
 async fn remove(f: &Fixture) -> Result<()> {
@@ -271,7 +272,7 @@ async fn failed_remove_keeps_the_marker_until_an_explicit_none_retry() {
     let rejected = rejected_primary(&disk, Factory::new(), OpenMode::Existing, 3).await;
     assert!(rejected.get_last_committed_sequence_number().is_err());
     let host = Fixture::replica(disk.partition, 1, ReplicaRole::Primary).await;
-    let (replica, providers) = disk.recover(&host).await.unwrap();
+    let replica = disk.recover(&host).await.unwrap();
     assert!(replica
         .role(ReplicaRole::Primary, Cancellation::default())
         .await
@@ -282,20 +283,20 @@ async fn failed_remove_keeps_the_marker_until_an_explicit_none_retry() {
         .point
         .versions(6)
         .is_empty());
-    providers.close().await;
+    close_recovered(&replica).await;
     drop(replica);
     {
         let log = disk.log();
         let reader = disk.reader(&log);
         assert_eq!(reader.end(), marked);
     }
-    let (replica, providers) = disk.recover(&host).await.unwrap();
+    let replica = disk.recover(&host).await.unwrap();
     replica
         .role(ReplicaRole::None, Cancellation::default())
         .await
         .unwrap();
     assert!(!disk.state().exists() && !disk.log_path().exists());
-    providers.close().await;
+    close_recovered(&replica).await;
     host.close().await;
 }
 
@@ -365,7 +366,7 @@ async fn process_exit_during_replica_removal() {
             .unwrap();
         assert_eq!(status.code(), Some(73), "{window}");
         let host = Fixture::replica(disk.partition, 1, ReplicaRole::Primary).await;
-        let (replica, providers) = disk.recover(&host).await.unwrap();
+        let replica = disk.recover(&host).await.unwrap();
         assert!(disk.log_path().is_file());
         assert_eq!(disk.state().exists(), window != "folder");
         assert!(replica.create_transaction().is_err());
@@ -394,7 +395,7 @@ async fn process_exit_during_replica_removal() {
             !disk.state().exists() && !disk.log_path().exists(),
             "{window}"
         );
-        providers.close().await;
+        close_recovered(&replica).await;
         host.close().await;
     }
 }
@@ -760,10 +761,10 @@ async fn runtime_recovers_interrupted_checkpoint_and_reconciles_at_v1_tail() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn restored_owner_continues_pending_chain_and_reopens_without_duplicate_apply() {
+async fn restored_replica_continues_pending_chain_and_reopens_without_duplicate_apply() {
     let f = Fixture::start().await;
     let disk = Disk::interrupted(f.runtime.identity().0);
-    let (owner, providers) = disk.recover(&f).await.unwrap();
+    let owner = disk.recover(&f).await.unwrap();
     assert_eq!(
         fs::read(disk.state().join("7/current")).unwrap(),
         b"checkpoint"
@@ -786,15 +787,15 @@ async fn restored_owner_continues_pending_chain_and_reopens_without_duplicate_ap
     assert_eq!(point.versions(6)[0].commit, 6);
     let manager = &owner.logging;
     manager.set_role(ReplicaRole::ActiveSecondary);
-    providers
-        .manager
+    owner
+        .state_manager
         .change_role(ReplicaRole::ActiveSecondary, Cancellation::default())
         .await
         .unwrap();
     manager.open_activity_gate().unwrap();
     owner.ready.store(true, Ordering::Release);
     assert!(Arc::ptr_eq(
-        &providers.get(NAME).unwrap(),
+        &owner.state_manager.registry.lookup(NAME).unwrap(),
         &owner.get(NAME).unwrap()
     ));
     assert!(f.runtime.get(NAME).is_err());
@@ -826,13 +827,13 @@ async fn restored_owner_continues_pending_chain_and_reopens_without_duplicate_ap
         .wait()
         .await
         .is_ok());
-    providers.close().await;
+    close_recovered(&owner).await;
     assert!(owner.get(NAME).is_err());
     assert!(owner.create_transaction().is_err());
     assert!(owner.get_last_committed_sequence_number().is_err());
     drop(owner);
 
-    let (owner, providers) = disk.recover(&f).await.unwrap();
+    let owner = disk.recover(&f).await.unwrap();
     let point = f.providers.state.lock().unwrap().objects[NAME]
         .point
         .clone();
@@ -844,8 +845,8 @@ async fn restored_owner_continues_pending_chain_and_reopens_without_duplicate_ap
     assert_eq!(owner.logging.tail(), 8);
     assert!(owner.logging.map.pending().is_empty());
     owner.logging.set_role(ReplicaRole::Primary);
-    providers
-        .manager
+    owner
+        .state_manager
         .change_role(ReplicaRole::Primary, Cancellation::default())
         .await
         .unwrap();
@@ -871,7 +872,7 @@ async fn restored_owner_continues_pending_chain_and_reopens_without_duplicate_ap
         .wait()
         .await
         .is_ok());
-    providers.close().await;
+    close_recovered(&owner).await;
     drop(owner);
     let log = disk.log();
     let scan = disk.reader(&log);
@@ -900,11 +901,11 @@ async fn restored_owner_continues_pending_chain_and_reopens_without_duplicate_ap
 async fn recovered_registry_mutations_survive_reopen() {
     let f = Fixture::start().await;
     let disk = Disk::interrupted(f.runtime.identity().0);
-    let (owner, providers) = disk.recover(&f).await.unwrap();
+    let owner = disk.recover(&f).await.unwrap();
     let manager = &owner.logging;
     manager.set_role(ReplicaRole::Primary);
-    providers
-        .manager
+    owner
+        .state_manager
         .change_role(ReplicaRole::Primary, Cancellation::default())
         .await
         .unwrap();
@@ -977,7 +978,7 @@ async fn recovered_registry_mutations_survive_reopen() {
     assert!(owner.get(REMOVE).is_ok());
     commit(tx).await;
     assert!(Status::NameDoesNotExist.matches(&owner.get(REMOVE).err().unwrap()));
-    let rows = providers.metadata();
+    let rows = owner.state_manager.registry.rows();
     let retained = rows.iter().find(|row| row.name == KEEP).unwrap();
     assert!(disk.state().join(retained.id.to_string()).is_dir());
     assert_eq!(
@@ -991,17 +992,17 @@ async fn recovered_registry_mutations_survive_reopen() {
         .wait()
         .await
         .is_ok());
-    providers.close().await;
+    close_recovered(&owner).await;
     drop(owner);
 
-    let (owner, providers) = disk.recover(&f).await.unwrap();
-    assert_eq!(providers.metadata(), rows);
-    assert!(providers.get(KEEP).is_ok());
-    assert!(providers.get(REMOVE).is_err());
+    let owner = disk.recover(&f).await.unwrap();
+    assert_eq!(owner.state_manager.registry.rows(), rows);
+    assert!(owner.state_manager.registry.lookup(KEEP).is_ok());
+    assert!(owner.state_manager.registry.lookup(REMOVE).is_err());
     let manager = &owner.logging;
     manager.set_role(ReplicaRole::ActiveSecondary);
-    providers
-        .manager
+    owner
+        .state_manager
         .change_role(ReplicaRole::ActiveSecondary, Cancellation::default())
         .await
         .unwrap();
@@ -1053,7 +1054,7 @@ async fn recovered_registry_mutations_survive_reopen() {
             "role:ActiveSecondary"
         ]
     );
-    providers.close().await;
+    close_recovered(&owner).await;
     drop(owner);
     f.close().await;
 }
@@ -1097,12 +1098,17 @@ async fn provider_failure_aborts_opened_objects_without_marking_completion() {
     providers.state.lock().unwrap().fail_recover = true;
     let runtime = rejected_primary(&disk, providers.clone(), OpenMode::Existing, 2).await;
     assert!(runtime.get_last_committed_sequence_number().is_err());
-    assert!(providers
-        .state
-        .lock()
-        .unwrap()
-        .events
-        .contains(&(NAME.into(), "abort".into())));
+    assert_eq!(
+        providers
+            .state
+            .lock()
+            .unwrap()
+            .events
+            .iter()
+            .map(|(_, event)| event.as_str())
+            .collect::<Vec<_>>(),
+        ["initialize", "open", "complete", "recover", "abort"]
+    );
     let log = disk.log();
     let scan = disk.reader(&log);
     let Recovery::Replay(plan) = scan.recover().unwrap() else {

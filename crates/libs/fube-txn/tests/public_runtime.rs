@@ -180,7 +180,15 @@ impl IStateProvider2 for Provider {
             Ok(())
         })
     }
-    callback!(close, "close");
+    fn close(&self, _: Cancellation) -> ApiFuture<'_, ()> {
+        Box::pin(async move {
+            self.event("close");
+            if self.recovery.is_some() && self.id == 1 {
+                tokio::task::yield_now().await;
+            }
+            Ok(())
+        })
+    }
     fn abort(&self) {
         self.event("abort");
     }

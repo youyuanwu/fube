@@ -533,9 +533,10 @@ and replay on a blocking worker during composite Open, after lower Open but
 before the initial V1 progress query. Neither replaces the replicator returned at
 construction nor opens recovered providers a second time.
 
-The [internal recovery path](../../crates/libs/fube-txn/src/kernel/logging_replicator/recovery.rs)
-starts with an exclusively owned KTL container. Like SF
-`RecoveryManager.cpp:524-649`, it restores the selected checkpoint, epoch,
+As in `TransactionalReplicator.cpp:257-335`, the transactional replicator
+coordinates log discovery, State Manager Open and recovery. It keeps the KTL
+container locked throughout. The [logging replicator](../../crates/libs/fube-txn/src/kernel/logging_replicator/recovery.rs)
+restores the selected checkpoint, epoch,
 progress vector, tail and stable frontier before continuing the log. It
 rebuilds transaction links from the replay range without dispatching old
 records as new writes. The resumed writer retains pending Begin positions
@@ -556,9 +557,10 @@ If the recovered tail exceeds the last progress-vector entry's LSN, a new
 epoch must first record that tail. As in `BecomePrimaryAsync`, retaining
 Primary without this reconfiguration is unsupported; Fube rejects promotion
 rather than asserting.
-The runtime retains the recovery session through provider Close. Terminal
-cleanup releases the writer and registry directory lock even if a caller
-retains the closed replicator.
+The State Manager tracks every successful provider Open through Close or
+Abort, including providers opened before a recovery failure. Hosted recovery
+needs no separate provider session. Terminal cleanup releases the writer and
+registry directory lock even if a caller retains the closed replicator.
 
 The [restart tests](../../crates/libs/fube-txn/src/kernel/registry_tests/durable.rs)
 use the in-process RAP host and real V1 primary to verify registry writes
@@ -732,8 +734,9 @@ For each committed transaction, dispatch `RecoveryRedo` with the original
 operation LSN and the transaction's commit LSN. Unlock returned contexts in
 operation order after the chain, including earlier contexts when Apply fails.
 Recovery errors abort opened providers rather than exposing partial state.
-Explicit Close falls back to Abort on failure; dropping the session aborts
-remaining opened objects. The caller remains responsible for writing any
+Standalone Close runs in reverse Open order and falls back to Abort on failure.
+Dropping the session or an unfinished Close aborts the remaining opened
+objects. The caller remains responsible for writing any
 missing CompleteCheckpoint and the Recovered event after successful recovery.
 
 The [public recovery tests](../../crates/libs/fube-txn/tests/support/provider_recovery.rs)

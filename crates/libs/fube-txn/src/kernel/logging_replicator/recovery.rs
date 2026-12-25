@@ -6,18 +6,9 @@
 
 use super::*;
 use crate::{
-    kernel::{
-        identity, log_manager::PendingRemoval, memory_log::Checkpoint,
-        state_manager::RecoveryLifetime, transactional_replicator::TransactionalReplicator,
-        RecoveredProviders,
-    },
-    storage::{
-        codec::logical_kind, AsyncPhysicalLogWriter, PhysicalLogReader, RecordData, Recovery,
-        RecoveryInfo,
-    },
+    kernel::{identity, memory_log::Checkpoint},
+    storage::{codec::logical_kind, PhysicalLogReader, RecordData, RecoveryInfo},
 };
-use fube_log::RvdWriter;
-use uuid::Uuid;
 
 impl Checkpoint {
     pub(in crate::kernel) fn recovered(
@@ -60,68 +51,39 @@ impl Checkpoint {
 }
 
 impl LoggingReplicator {
-    // The plan borrows the locked stream throughout redo. Run on a blocking
-    // caller and keep the provider session through the replica's Close.
-    pub(in crate::kernel) async fn recover_durable(
-        container: RvdWriter,
-        stream: Uuid,
-        replicator: Arc<TransactionalReplicator>,
-    ) -> Result<RecoveredProviders> {
-        let manager = &replicator.logging;
-        let state = &replicator.state_manager;
-        if manager.tail() != 0 {
-            return Err(Error::InvalidInput("durable open repeated"));
-        }
-        let reader = PhysicalLogReader::new(container.recovered_logical_stream(stream)?);
-        let lifetime = RecoveryLifetime::Kernel(Arc::downgrade(&replicator));
-        let Recovery::Replay(plan) = reader.recover()? else {
-            // SF RecoveryManager::OpenAsync: open the State Manager but do
-            // not redo operations, resume writes or append another marker.
-            replicator.open_for_callbacks();
-            let (providers, files) =
-                RecoveredProviders::resume_removal(state.clone(), lifetime).await?;
-            manager
-                .log
-                .inner
-                .resume_removal(PendingRemoval { container, files });
-            return Ok(providers);
-        };
-        let info = plan.info();
-        state.ensure_replica_folder()?;
-        let files = state.recover_registry(&plan)?;
-        manager.map.set_covered(info.checkpoint_lsn);
-        let pending_head = manager.restore_chains(&reader, info)?;
-        manager.log.restore_progress(info.tail_lsn, &info.vector);
-        manager.operations.reset_progress(info.tail_lsn, 0);
-        manager.operations.advance_stable(info.stable_lsn);
-        replicator.open_for_callbacks();
-        let providers = RecoveredProviders::restore(state.clone(), lifetime, &plan).await?;
-        let vector = info.vector.clone();
-        let completed = Checkpoint::recovered(&reader, info)?;
-        let complete = info.complete_checkpoint.is_none();
-        let mut writer = AsyncPhysicalLogWriter::resume(container, stream).await?;
-        if complete {
+    pub(in crate::kernel) fn restore_log(
+        &self,
+        reader: &PhysicalLogReader<'_>,
+        info: &RecoveryInfo,
+    ) -> Result<Option<(i64, u64)>> {
+        self.map.set_covered(info.checkpoint_lsn);
+        let pending_head = self.restore_chains(reader, info)?;
+        self.log.restore_progress(info.tail_lsn, &info.vector);
+        self.operations.reset_progress(info.tail_lsn, 0);
+        self.operations.advance_stable(info.stable_lsn);
+        Ok(pending_head)
+    }
+
+    pub(in crate::kernel) async fn finish_recovery(
+        &self,
+        mut storage: DurableLog,
+        complete_checkpoint: bool,
+    ) -> Result<()> {
+        if complete_checkpoint {
+            let writer = &mut storage.writer;
             let (record, receipt) = writer.submit(RecordData::CompleteCheckpoint(writer.head()))?;
             if receipt.await? != record.next_position {
                 return Err(Error::InvalidInput("invalid recovery completion marker").uncertain());
             }
         }
-        manager.log.install_durable(DurableLog {
-            writer,
-            completed,
-            registry: state.registry.clone(),
-            files,
-            checkpoints: replicator.checkpoints().clone(),
-            vector,
-            pending_head,
-        });
-        let recovered = manager.information(InformationEvent::Recovered)?;
+        self.log.install_durable(storage);
+        let recovered = self.information(InformationEvent::Recovered)?;
         recovered.flush.wait().await.as_ref().clone()?;
         recovered.processing.wait().await.as_ref().clone()?;
         recovered.result.wait().await.as_ref().clone()?;
         // Recovery has ended even though the initial UpdateEpoch precedes ChangeRole.
-        manager.set_role(ReplicaRole::Unknown);
-        Ok(providers)
+        self.set_role(ReplicaRole::Unknown);
+        Ok(())
     }
 
     fn restore_chains(
