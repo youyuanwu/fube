@@ -413,6 +413,31 @@ the writer also drains but does not wait. An I/O failure fences admission,
 fails the group and queued receipts with the first uncertain error, and
 fails `close`. Reopen the log to establish the recoverable prefix.
 
+### Durable tail truncation
+
+`PhysicalLogWriter::truncate_tail(&mut file, stream_id, target_lsn)` cuts a
+quiescent stream and returns a writer at the new tail. For asynchronous
+writers, first drain the old writer with `close`, then pass its still-locked
+container to `AsyncPhysicalLogWriter::truncate_tail(file, stream_id, target_lsn)`.
+These are **storage operations only**. Callers must exclude readers and undo
+discarded provider changes first. Divergent replica Build remains disabled.
+
+Like `TruncateTailManager.cpp:82-138,537-789`, the writer walks backwards
+to the last frame at the target LSN, preserving same-LSN epoch and physical
+records. Before writing, it validates the marked history and reconstructs
+the retained PSN, backward links, pending transactions and indices. The
+target must be below the tail, at or above the stable and completed checkpoint
+LSNs, and cannot undo a stable head or require reclaimed bytes. An incomplete
+checkpoint publication or terminal RemovingState prevents truncation.
+
+The two writes follow SF order, **not** an atomic replacement. KTL first
+marks the byte cut. V2 then reissues displaced EndCheckpoint and
+CompleteCheckpoint records, appends the physical TruncateTail record
+(type 11, empty final section) and marks the batch. TruncateTail is not
+replicated or replayed as provider data. An interruption between writes can
+leave only the shorter prefix. Recovery does not invent a missing checkpoint
+or silently pair an older checkpoint with newer State Manager metadata.
+
 ### Durable kernel dispatch
 
 The [internal durable drain](../../crates/libs/fube-txn/src/kernel/log_manager/durable.rs)

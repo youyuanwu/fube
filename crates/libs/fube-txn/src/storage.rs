@@ -162,6 +162,8 @@ pub enum RecordData {
         /// Native periodic truncation timestamp.
         ticks: i64,
     },
+    /// Physical record following a successful logical tail cut. Not redo data.
+    TruncateTail,
     /// Physical lifecycle event.
     Information(InformationEvent),
 }

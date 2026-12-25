@@ -128,6 +128,7 @@ impl Layout {
                 fields.extend(ticks.to_le_bytes());
                 PhysicalRecordType::TruncateHead
             }
+            TruncateTail => PhysicalRecordType::TruncateTail,
             _ => {
                 let kind = logical_kind(data)?;
                 return self.logical(&Record { lsn, kind }, parent);
@@ -341,6 +342,7 @@ pub(super) fn decode(position: u64, bytes: &[u8]) -> Result<PhysicalRecord> {
                 }
             }
             9 => Indexing(body.epoch()?),
+            11 => TruncateTail,
             12 => Information(event(body.i32()?)?),
             8 | 10 | 13 => {
                 let head = LogHead {

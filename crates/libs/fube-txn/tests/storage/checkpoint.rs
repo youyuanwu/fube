@@ -135,6 +135,40 @@ fn publication_requires_a_matching_marked_end_and_preserves_native_rows() {
 }
 
 #[test]
+fn interrupted_tail_cut_cannot_select_an_older_checkpoint_for_published_providers() {
+    let (file, mut log) = File::new();
+    let dir = Directory::new();
+    let (mut registry, begin) = prepare(&dir, &mut log);
+    registry.perform_checkpoint(&begin, &[root()]).unwrap();
+    let mut writer = PhysicalLogWriter::resume(&mut log, STREAM).unwrap();
+    writer.append(RecordData::Barrier(begin.lsn)).unwrap();
+    writer.flush().unwrap();
+    mark_end(&mut log, &begin);
+    let scan = PhysicalLogReader::new(log.recovered_logical_stream(STREAM).unwrap());
+    registry.complete_checkpoint(&replay_plan(&scan)).unwrap();
+    drop(registry);
+    let mut writer = PhysicalLogWriter::resume(&mut log, STREAM).unwrap();
+    writer
+        .append(RecordData::CompleteCheckpoint(writer.head()))
+        .unwrap();
+    writer.flush().unwrap();
+    let current = dir.0.join("StateManager.cpt");
+    let published = fs::read(&current).unwrap();
+
+    // Stop between KTL TruncateTail and the replacement End/Complete flush.
+    log.resume_logical_stream(STREAM)
+        .unwrap()
+        .truncate_tail(begin.next_position)
+        .unwrap();
+    drop(log);
+    let log = RvdWriter::resume(&file.0, LOG).unwrap();
+    let scan = PhysicalLogReader::new(log.recovered_logical_stream(STREAM).unwrap());
+    assert_eq!(replay_plan(&scan).info().checkpoint_lsn, 0);
+    assert!(dir.recover(&log).is_err());
+    assert_eq!(fs::read(current).unwrap(), published);
+}
+
+#[test]
 fn restart_resolves_each_file_move_only_after_end_checkpoint() {
     for phase in 0..=3 {
         let (file, mut log) = File::new();

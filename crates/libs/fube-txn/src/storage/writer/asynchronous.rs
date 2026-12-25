@@ -16,6 +16,7 @@ enum Open {
     Create,
     Copy(Epoch, i64),
     Resume,
+    TruncateTail(i64),
 }
 
 struct Request {
@@ -72,6 +73,13 @@ impl AsyncPhysicalLogWriter {
         Self::start(container, id, Open::Resume).await
     }
 
+    /// Run [`PhysicalLogWriter::truncate_tail`] on the writer thread before
+    /// accepting new records. Use [`Self::close`] to drain a previous writer
+    /// and transfer its locked container without reopening the file.
+    pub async fn truncate_tail(container: RvdWriter, id: Uuid, target_lsn: i64) -> Result<Self> {
+        Self::start(container, id, Open::TruncateTail(target_lsn)).await
+    }
+
     pub(crate) async fn create_copy(container: RvdWriter, epoch: Epoch, lsn: i64) -> Result<Self> {
         Self::start(container, Uuid::new_v4(), Open::Copy(epoch, lsn)).await
     }
@@ -98,6 +106,9 @@ impl AsyncPhysicalLogWriter {
                         PhysicalLogWriter::create_copy(&mut container, id, epoch, lsn)
                     }
                     Open::Resume => PhysicalLogWriter::resume(&mut container, id),
+                    Open::TruncateTail(lsn) => {
+                        PhysicalLogWriter::truncate_tail(&mut container, id, lsn)
+                    }
                 };
                 let writer = match open {
                     Ok(writer) => writer,

@@ -632,6 +632,291 @@ fn failed_append_fences_the_batch_without_advancing_the_durable_position() {
 }
 
 #[tokio::test]
+async fn tail_cut_recovers_the_last_same_lsn_frame_and_reopens_a_committed_chain() {
+    const CHILD: &str = "FUBE_TXN_TAIL_CUT";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let container = RvdWriter::resume(Path::new(&path), LOG).unwrap();
+        let _writer = AsyncPhysicalLogWriter::truncate_tail(container, STREAM, 4)
+            .await
+            .unwrap();
+        std::process::exit(73);
+    }
+    let (file, mut container) = File::new();
+    let mut writer = PhysicalLogWriter::create(&mut container, STREAM).unwrap();
+    let first = writer.append(begin(1, false)).unwrap();
+    writer.append(begin(2, true)).unwrap();
+    let op = writer
+        .append(RecordData::Operation {
+            transaction_id: 1,
+            operation: Operation::default(),
+        })
+        .unwrap();
+    let epoch = Epoch {
+        configuration_number: 4,
+        ..ZERO
+    };
+    writer
+        .append(RecordData::UpdateEpoch {
+            epoch,
+            primary_replica_id: 7,
+            timestamp_ticks: 11,
+        })
+        .unwrap();
+    writer.append(RecordData::Indexing(epoch)).unwrap();
+    let kept = writer
+        .append(RecordData::Information(InformationEvent::CopyFinished))
+        .unwrap();
+    writer.append(end(1, true)).unwrap();
+    writer.append(begin(3, true)).unwrap();
+    writer
+        .append(RecordData::UpdateEpoch {
+            epoch: Epoch {
+                configuration_number: 5,
+                ..ZERO
+            },
+            primary_replica_id: 8,
+            timestamp_ticks: 12,
+        })
+        .unwrap();
+    writer.flush().unwrap();
+    drop(container);
+
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "tail_cut_recovers_the_last_same_lsn_frame_and_reopens_a_committed_chain",
+        ])
+        .env(CHILD, &file.0)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(73), "{output:?}");
+    let container = RvdWriter::resume(&file.0, LOG).unwrap();
+    let stream = container.recovered_logical_stream(STREAM).unwrap();
+    // Bootstrap, Recovered, original batch, KTL zero-byte cut, V2 marker.
+    assert_eq!(stream.highest_operation_id(), 5);
+    let mut frame = [0; 60];
+    assert_eq!(stream.read_at(kept.next_position, &mut frame).unwrap(), 60);
+    assert_eq!(&frame[8..12], &11_i32.to_le_bytes());
+    assert_eq!(&frame[52..56], &4_u32.to_le_bytes());
+    let scan = PhysicalLogReader::new(stream);
+    scan.validate().unwrap();
+    let marker = scan.read_previous(scan.end()).unwrap().unwrap();
+    assert_eq!(marker.data, RecordData::TruncateTail);
+    assert_eq!(
+        (marker.position, marker.lsn, marker.psn),
+        (kept.next_position, 4, kept.psn + 1)
+    );
+    assert_eq!(marker.previous_physical, Some(kept.position));
+    assert_eq!(marker.linked_physical, kept.linked_physical);
+    let plan = replay_plan(&scan);
+    assert_eq!(plan.info().vector.last().unwrap().epoch, epoch);
+    assert_eq!(plan.info().pending[&1], (first.position, op.position));
+    let mut redo = Vec::new();
+    plan.replay(|r| {
+        redo.push(r.transaction_id);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(redo, [2]);
+    let mut writer = AsyncPhysicalLogWriter::resume(container, STREAM)
+        .await
+        .unwrap();
+    let (decision, receipt) = writer.submit(end(1, true)).unwrap();
+    assert_eq!(decision.parent, Some(op.position));
+    assert_eq!(decision.previous_physical, Some(marker.position));
+    assert_eq!((decision.lsn, decision.psn), (5, marker.psn + 1));
+    assert_eq!(receipt.await.unwrap(), decision.next_position);
+    let container = writer.close().await.unwrap();
+    let scan = PhysicalLogReader::new(container.recovered_logical_stream(STREAM).unwrap());
+    let mut redo = Vec::new();
+    replay_plan(&scan)
+        .replay(|r| {
+            redo.push((r.lsn, r.commit_lsn));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(redo, [(3, 3), (2, 5), (4, 5)]);
+}
+
+#[test]
+fn tail_cut_reissues_only_displaced_checkpoint_records_at_the_new_tail() {
+    for target in [2, 3, 4] {
+        let (_file, mut log) = File::new();
+        let mut writer = PhysicalLogWriter::create(&mut log, STREAM).unwrap();
+        let head = writer.head();
+        let first = writer.append(begin(1, false)).unwrap();
+        let cp = writer.append(checkpoint(Some(first.position))).unwrap();
+        writer.append(begin(2, true)).unwrap();
+        let old_end = writer
+            .append(RecordData::EndCheckpoint {
+                begin: cp.position,
+                stable: cp.lsn,
+                head,
+            })
+            .unwrap();
+        writer.append(end(1, true)).unwrap();
+        let old_complete = writer.append(RecordData::CompleteCheckpoint(head)).unwrap();
+        writer.append(RecordData::Barrier(cp.lsn)).unwrap();
+        writer.flush().unwrap();
+
+        let mut writer = PhysicalLogWriter::truncate_tail(&mut log, STREAM, target).unwrap();
+        let next = writer.append(begin(3, true)).unwrap();
+        assert_eq!(next.lsn, target + 1);
+        writer.flush().unwrap();
+        let scan = PhysicalLogReader::new(log.recovered_logical_stream(STREAM).unwrap());
+        scan.validate().unwrap();
+        let plan = replay_plan(&scan);
+        let info = plan.info();
+        assert_eq!(info.begin_checkpoint, cp.position);
+        assert_eq!(info.replay_start, first.position);
+        assert_eq!(info.pending.contains_key(&1), target < 4);
+        let end = scan.read_at(info.end_checkpoint).unwrap().unwrap();
+        let complete = scan
+            .read_at(info.complete_checkpoint.unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(end.data, old_end.data);
+        assert_eq!(end.lsn, target.min(old_end.lsn));
+        assert_eq!(complete.data, old_complete.data);
+        assert_eq!(complete.lsn, target);
+        assert_eq!(complete.linked_physical, Some(end.position));
+        let cut = scan.read_previous(next.position).unwrap().unwrap();
+        assert_eq!(cut.data, RecordData::TruncateTail);
+        assert_eq!(cut.linked_physical, Some(complete.position));
+        assert_eq!(cut.psn, complete.psn + 1);
+    }
+}
+
+#[test]
+fn tail_cut_rejects_unsafe_boundaries_without_changing_the_marker() {
+    let (_file, mut log) = File::new();
+    let mut writer = PhysicalLogWriter::create(&mut log, STREAM).unwrap();
+    writer.append(begin(1, true)).unwrap();
+    writer.append(begin(2, true)).unwrap();
+    writer.append(RecordData::Barrier(3)).unwrap();
+    let marked = writer.flush().unwrap();
+    for target in [-1, 2, 4, 5] {
+        assert!(matches!(
+            PhysicalLogWriter::truncate_tail(&mut log, STREAM, target),
+            Err(Error::InvalidInput(_))
+        ));
+        let stream = log.recovered_logical_stream(STREAM).unwrap();
+        assert_eq!(
+            (stream.write_position(), stream.highest_operation_id()),
+            (marked, 3)
+        );
+    }
+    let mut writer = PhysicalLogWriter::resume(&mut log, STREAM).unwrap();
+    let cp = writer.append(checkpoint(None)).unwrap();
+    writer
+        .append(RecordData::EndCheckpoint {
+            head: writer.head(),
+            begin: cp.position,
+            stable: cp.lsn,
+        })
+        .unwrap();
+    writer.append(begin(3, true)).unwrap();
+    writer.flush().unwrap();
+    assert!(PhysicalLogWriter::truncate_tail(&mut log, STREAM, cp.lsn).is_err());
+    let mut writer = PhysicalLogWriter::resume(&mut log, STREAM).unwrap();
+    writer
+        .append(RecordData::CompleteCheckpoint(writer.head()))
+        .unwrap();
+    writer.flush().unwrap();
+    assert!(PhysicalLogWriter::truncate_tail(&mut log, STREAM, cp.lsn - 1).is_err());
+    let mut writer = PhysicalLogWriter::resume(&mut log, STREAM).unwrap();
+    writer
+        .append(RecordData::Information(InformationEvent::RemovingState))
+        .unwrap();
+    writer.flush().unwrap();
+    assert!(matches!(
+        PhysicalLogWriter::truncate_tail(&mut log, STREAM, cp.lsn),
+        Err(Error::Closed)
+    ));
+}
+
+#[tokio::test]
+async fn tail_cut_keeps_the_ktl_boundary_when_the_v2_marker_cannot_fit() {
+    let (file, mut log) = File::new();
+    let mut writer = PhysicalLogWriter::create(&mut log, STREAM).unwrap();
+    // In this 1 MiB ring 216 user blocks leave room only for KTL's cut.
+    for _ in 0..213 {
+        writer.append(RecordData::Barrier(1)).unwrap();
+        writer.flush().unwrap();
+    }
+    let kept = writer.flushed_position();
+    let removed = writer.append(begin(5, true)).unwrap();
+    writer.flush().unwrap();
+    let Err(error) = AsyncPhysicalLogWriter::truncate_tail(log, STREAM, removed.lsn - 1).await
+    else {
+        panic!("writer must not resume after a failed TruncateTail flush");
+    };
+    assert!(error.is_uncertain());
+    let container = RvdContainer::open(&file.0, LOG).unwrap();
+    let scan = reader(&container);
+    assert_eq!(scan.end(), kept);
+    assert_eq!(
+        scan.read_previous(kept).unwrap().unwrap().data,
+        RecordData::Barrier(1)
+    );
+    assert_eq!(replay_plan(&scan).info().tail_lsn, removed.lsn - 1);
+}
+
+#[test]
+fn tail_cut_respects_stable_and_physically_reclaimed_heads() {
+    for (stable, reclaimed) in [(false, false), (true, false), (false, true)] {
+        let (_file, mut log) = File::new();
+        let mut writer = PhysicalLogWriter::create(&mut log, STREAM).unwrap();
+        let old = writer.head();
+        let index = writer.append(RecordData::Indexing(ZERO)).unwrap();
+        let head = LogHead {
+            position: index.position,
+            lsn: index.lsn,
+            psn: index.psn,
+            epoch: ZERO,
+        };
+        writer.append(begin(1, true)).unwrap();
+        let cp = writer.append(checkpoint(None)).unwrap();
+        writer
+            .append(RecordData::EndCheckpoint {
+                head: old,
+                begin: cp.position,
+                stable: cp.lsn,
+            })
+            .unwrap();
+        writer.append(RecordData::CompleteCheckpoint(old)).unwrap();
+        writer.append(begin(2, true)).unwrap();
+        let trim = writer
+            .append(RecordData::TruncateHead {
+                head,
+                stable,
+                ticks: 1,
+            })
+            .unwrap();
+        let barrier = writer.append(RecordData::Barrier(cp.lsn)).unwrap();
+        writer.append(RecordData::Barrier(cp.lsn)).unwrap();
+        writer.flush().unwrap();
+        if reclaimed {
+            let mut stream = log.resume_logical_stream(STREAM).unwrap();
+            stream.truncate_head(head.position).unwrap();
+            stream.truncate_tail(barrier.next_position).unwrap();
+        }
+        let target = if stable || reclaimed {
+            assert!(PhysicalLogWriter::truncate_tail(&mut log, STREAM, cp.lsn).is_err());
+            trim.lsn
+        } else {
+            cp.lsn
+        };
+        let expected = if target == trim.lsn { head } else { old };
+        let writer = PhysicalLogWriter::truncate_tail(&mut log, STREAM, target).unwrap();
+        assert_eq!(writer.head(), expected);
+        let scan = PhysicalLogReader::new(log.recovered_logical_stream(STREAM).unwrap());
+        scan.validate().unwrap();
+        assert_eq!(replay_plan(&scan).info().head, expected);
+    }
+}
+
+#[tokio::test]
 async fn async_receipt_survives_process_exit_and_resumes_the_pending_chain() {
     const CHILD: &str = "FUBE_ASYNC_WRITER_CHILD";
     if let Some(path) = std::env::var_os(CHILD) {

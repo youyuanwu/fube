@@ -28,6 +28,7 @@ pub(crate) enum PhysicalRecordType {
     EndCheckpoint = 8,
     Indexing = 9,
     TruncateHead = 10,
+    TruncateTail = 11,
     Information = 12,
     CompleteCheckpoint = 13,
 }
