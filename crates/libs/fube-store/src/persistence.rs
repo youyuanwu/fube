@@ -28,9 +28,9 @@ pub(crate) struct Disk<K> {
 }
 
 impl<K> Disk<K> {
-    pub(crate) fn check_copy_ready(&self) -> Result<()> {
+    pub(crate) fn check_idle(&self) -> Result<()> {
         if !matches!(self.stage, Stage::Idle) {
-            return Err(Error::InvalidInput("TStore copy during checkpoint"));
+            return Err(Error::InvalidInput("TStore checkpoint in progress"));
         }
         Ok(())
     }

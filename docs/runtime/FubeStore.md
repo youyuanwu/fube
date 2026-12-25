@@ -158,6 +158,33 @@ file-backed values. For persisted stores this is also when the
 Volatile Perform builds the ordered live copy image without the new active
 differential. Complete publishes it. Later writes cannot enter that image.
 
+## False-progress undo
+
+`SecondaryFalseProgress` takes the original operation metadata and **null**
+data, not a serialized old value (`Store.h:3624-3781`). The first operation
+creates the store session and returns its Unlock context. Later constituents
+of that transaction reuse the session. Persisted undo requires an idle
+checkpoint writer and a commit LSN above the published checkpoint; individual
+operations may precede the checkpoint.
+
+The [differential](../../crates/libs/fube-store/src/versions.rs) matches the
+commit LSN against previous and current versions, in that order. Removing
+current promotes previous or exposes the underlying checkpoint or delta.
+Removing previous leaves current intact. A missing match is a duplicate:
+repeated writes to one key at one commit LSN undo only once. As in
+`DifferentialStoreComponent.h:232-302`, this is not an unbounded history of
+older versions. Undo does not rewrite frozen or consolidated rows or consume
+pinned snapshots. A checkpoint below the old high-water mark checks the
+remaining differential before rotating it.
+
+Inverse notifications use the **discarded commit LSN** and `is_primary=false`.
+Restoring a value after a Remove reports Add; replacing a live value reports
+Update; removing a newly created value reports Remove. Absent to absent
+reports nothing. The mask applies to the inverse event. Restored file-backed
+values use verified, caching reads. Count changes follow successful callbacks
+(`Store.h:5073-5140`). A read or handler failure propagates to V2 and requires
+recovery, not a retry against the partially undone store.
+
 ## Replacement copy
 
 V2 may reuse a retained provider without another Open or RecoverCheckpoint.
@@ -451,6 +478,9 @@ The [version tests](../../crates/libs/fube-store/src/versions.rs) check sparse
 Prepare over 4,096 stable keys and snapshot retention across double Prepare.
 The persisted provider tests retry failed Perform and Complete, then reopen
 to verify that only the frozen changes reached the checkpoint.
+The [false-progress tests](../../crates/libs/fube-store/tests/support/persistence.rs)
+drive provider Apply directly, check inverse events and errors, checkpoint
+the corrected state, and reopen to verify the original versions.
 An isolated provider callback test also feeds a real checkpoint through
 successful, interrupted and retried copy installations on the same object.
 
@@ -530,5 +560,5 @@ cargo test --locked -j1 -p fube-store --test public_store three_replicas_reclaim
 ```
 
 This is not evidence of native binary interoperability. `NoLock` and
-`ReadPast` hints, false-progress undo, divergent rejoin and live failover, backup and
+`ReadPast` hints, divergent rejoin and live failover, backup and
 restore are not implemented. No onebox workload is added by this crate.

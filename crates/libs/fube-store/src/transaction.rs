@@ -139,7 +139,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
         active(tx.as_ref())?;
         self.owner()?
             .error_if_state_provider_is_not_registered(self.id, tx.get_transaction_id())?;
-        let lease = self.session(tx.as_ref())?;
+        let (lease, _) = self.session(tx.as_ref())?;
         Ok(StoreTransaction {
             store: self.clone(),
             tx,
@@ -147,7 +147,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
         })
     }
 
-    fn session(&self, tx: &dyn TransactionBase) -> Result<Arc<Lease<K, V>>> {
+    pub(crate) fn session(&self, tx: &dyn TransactionBase) -> Result<(Arc<Lease<K, V>>, bool)> {
         let id = tx.get_transaction_id();
         let primary = self.owner()?.get_role() == ReplicaRole::Primary;
         let mut state = self.state.lock().unwrap();
@@ -155,7 +155,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
             return Err(Error::Closed);
         }
         if let Some(session) = state.sessions.get(&id) {
-            return Ok(session.lease.clone());
+            return Ok((session.lease.clone(), false));
         }
         let lease = Arc::new(Lease {
             store: self.this.clone(),
@@ -181,7 +181,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
                 prime: None,
             },
         );
-        Ok(lease)
+        Ok((lease, true))
     }
 
     pub(crate) async fn lock_for_remove(
@@ -189,7 +189,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
         tx: Arc<dyn TransactionBase>,
         cancel: Cancellation,
     ) -> Result<()> {
-        let lease = self.session(tx.as_ref())?;
+        let (lease, _) = self.session(tx.as_ref())?;
         self.check_writable()?;
         let until = Instant::now() + Duration::from_secs(1);
         self.acquire(&lease, None, Mode::Exclusive, Some(until), &cancel)

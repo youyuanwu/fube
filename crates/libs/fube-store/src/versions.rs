@@ -4,7 +4,7 @@
 //! Store.h:1799-1864,4265-4286, DifferentialStoreComponent.h:116-228 and
 //! ConsolidationManager.h:130-169,537-625,1072-1100.
 
-use crate::codec::Item;
+use crate::codec::{Item, Kind, Value};
 use fube_txn::{EnumerationCompletionResult, Error, IVersionManager, Result};
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -140,6 +140,34 @@ impl<K: Ord + Clone> DifferentialStoreComponent<K> {
         self.current.insert(key, item);
         Ok(())
     }
+
+    // DifferentialStoreComponent.h:232-302. Same-commit writes share a
+    // single version, so later undo callbacks for that key are duplicates.
+    fn undo(&mut self, key: &K, commit: i64, kind: Kind) -> Result<bool> {
+        let previous = self.previous.get(key).filter(|row| row.version == commit);
+        let Some(item) =
+            previous.or_else(|| self.current.get(key).filter(|row| row.version == commit))
+        else {
+            return Ok(false);
+        };
+        if item.kind != kind && !(kind == Kind::Update && item.kind == Kind::Add) {
+            return Err(Error::InvalidInput("TStore undo modification mismatch"));
+        }
+        if previous.is_some() {
+            self.previous.remove(key);
+        } else if let Some(old) = self.previous.remove(key) {
+            self.current.insert(key.clone(), old);
+        } else {
+            self.current.remove(key);
+        }
+        Ok(true)
+    }
+
+    fn exceeds(&self, lsn: i64) -> bool {
+        // After rollback highest is an upper bound. Only a checkpoint
+        // below that bound needs to inspect the remaining active rows.
+        self.highest > lsn && self.current.values().any(|row| row.version > lsn)
+    }
 }
 
 impl<K: Ord + Clone> SnapshotContainer<K> {
@@ -224,11 +252,46 @@ impl<K: Ord + Clone> VersionIndex<K> {
         Ok(())
     }
 
+    pub fn undo(
+        &mut self,
+        key: &K,
+        commit: i64,
+        kind: Kind,
+    ) -> Result<Option<(Kind, Option<Value>)>> {
+        let live = self
+            .differential
+            .current
+            .get(key)
+            .is_some_and(|row| row.value.is_some());
+        if !self.differential.undo(key, commit, kind)? {
+            return Ok(None);
+        }
+        let restored = self.read(key, i64::MAX).and_then(|row| row.value.clone());
+        let change = match (live, restored.is_some()) {
+            (true, false) => Kind::Remove,
+            (true, true) => Kind::Update,
+            (false, true) => Kind::Add,
+            (false, false) => return Ok(None),
+        };
+        Ok(Some((change, restored)))
+    }
+
+    pub fn finish_undo(&mut self, change: Kind) {
+        match change {
+            Kind::Add => self.count += 1,
+            Kind::Remove => self.count -= 1,
+            Kind::Update => {}
+        }
+    }
+
     pub fn prepare(&mut self, owner: &dyn IVersionManager, id: i64, lsn: i64) -> Result<()> {
         // V2 fences Apply at BeginCheckpoint. Never rotate a future commit
         // into an earlier checkpoint.
         let frozen = &mut self.consolidation.frozen;
-        if lsn < self.differential.highest || frozen.as_ref().is_some_and(|d| d.highest > lsn) {
+        if lsn < 0
+            || self.differential.exceeds(lsn)
+            || frozen.as_ref().is_some_and(|d| d.exceeds(lsn))
+        {
             return Err(Error::InvalidInput("TStore checkpoint precedes Apply"));
         }
         if let Some(previous) = frozen {
@@ -440,6 +503,34 @@ mod tests {
         reader.released.cancel();
         index.apply(&reader, 7, 3, item(3, 10)).unwrap();
         assert!(pinned.iter().all(|value| value.upgrade().is_none()));
+    }
+
+    #[test]
+    fn false_progress_removes_only_the_matching_version_and_preserves_pinned_history() {
+        let reader = Reader::default();
+        let mut index = VersionIndex::new(BTreeMap::new());
+        for version in [3, 6, 8] {
+            index.apply(&reader, 7, 1, item(1, version)).unwrap();
+        }
+        assert!(index.undo(&1, 6, Kind::Remove).is_err());
+        assert_eq!(index.read(&1, 6).unwrap().version, 6);
+        assert_eq!(
+            index.undo(&1, 6, Kind::Update).unwrap().unwrap().0,
+            Kind::Update
+        );
+        assert!(index.undo(&1, 6, Kind::Update).unwrap().is_none());
+        assert_eq!(index.read(&1, i64::MAX).unwrap().version, 8);
+        assert!(index.read(&1, 6).is_none());
+        assert_eq!(index.read(&1, 5).unwrap().version, 3);
+        assert!(index.prepare(&reader, 7, 7).is_err());
+        index.apply(&reader, 7, 2, item(2, 10)).unwrap();
+        let (change, _) = index.undo(&2, 10, Kind::Update).unwrap().unwrap();
+        index.finish_undo(change);
+        assert!(index.prepare(&reader, 7, 7).is_err());
+        index.prepare(&reader, 7, 9).unwrap();
+        index.consolidate(&reader, 7).unwrap();
+        assert_eq!(index.count(), 1);
+        assert_eq!(index.read(&1, 5).unwrap().version, 3);
     }
 
     #[test]

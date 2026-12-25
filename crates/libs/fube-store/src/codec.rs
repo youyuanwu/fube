@@ -161,12 +161,10 @@ impl Item {
         Ok((metadata, OperationData::new(redo)?))
     }
 
-    pub fn decode(
+    pub fn decode_metadata(
         transaction: i64,
-        version: i64,
-        metadata: OperationData,
-        redo: OperationData,
-    ) -> Result<Self> {
+        metadata: &OperationData,
+    ) -> Result<(Kind, &Arc<[u8]>)> {
         let [header, key] = metadata.segments() else {
             return Err(Error::InvalidInput("TStore metadata segments"));
         };
@@ -177,7 +175,16 @@ impl Item {
         {
             return Err(Error::InvalidInput("TStore metadata header"));
         }
-        let kind = Kind::try_from(header[12])?;
+        Ok((Kind::try_from(header[12])?, key))
+    }
+
+    pub fn decode(
+        transaction: i64,
+        version: i64,
+        metadata: OperationData,
+        redo: OperationData,
+    ) -> Result<Self> {
+        let (kind, key) = Self::decode_metadata(transaction, &metadata)?;
         let value = match redo.segments() {
             [counts] if kind == Kind::Remove && **counts == [0; 8] => None,
             [counts, value] if kind != Kind::Remove && **counts == [1, 0, 0, 0, 0, 0, 0, 0] => {

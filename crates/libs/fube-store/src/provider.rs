@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-//! Store.h: primary write-set publication, secondary redo, Unlock and
+//! Store.h: primary write-set publication, secondary redo/undo, Unlock and
 //! checkpoint and copy lifecycle.
 
 use crate::{
@@ -9,7 +9,7 @@ use crate::{
     copy,
     persistence::Action,
     transaction::{check_cancel, Lease},
-    Binding, Phase, Store, VersionIndex,
+    Binding, IDictionaryChangeHandler, Phase, Store, VersionIndex,
 };
 use fube_txn::{
     ApiFuture, ApplyContext, Cancellation, Error, ErrorKind, IOperationDataStream, IStateProvider2,
@@ -36,19 +36,26 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
         self.changed.notify_waiters();
     }
 
-    async fn redo(
+    async fn apply_operation(
         &self,
         lsn: i64,
         tx: &dyn TransactionBase,
         context: ApplyContext,
         metadata: OperationData,
-        data: OperationData,
+        data: Option<OperationData>,
     ) -> Result<Option<Arc<dyn OperationContext>>> {
         let id = tx.get_transaction_id();
         let commit = tx.get_commit_sequence_number();
         if id <= 0 || lsn <= 0 || commit < lsn {
             return Err(Error::InvalidInput("invalid TStore apply identity"));
         }
+        if context == ApplyContext::SecondaryFalseProgress {
+            if data.is_some() {
+                return Err(Error::InvalidInput("TStore undo requires null data"));
+            }
+            return self.undo_false_progress(tx, metadata).await;
+        }
+        let data = data.ok_or(Error::InvalidInput("missing TStore redo"))?;
         if self.persisted() {
             let state = self.state.lock().unwrap();
             if !state.ready() {
@@ -114,15 +121,85 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
         };
         if let Some((handler, key)) = notification {
             let primary = context == ApplyContext::PrimaryRedo;
-            let callback = match (kind, value) {
-                (Kind::Add, Some(value)) => handler.on_added(tx, key, value, commit, primary),
-                (Kind::Update, Some(value)) => handler.on_updated(tx, key, value, commit, primary),
-                (Kind::Remove, None) => handler.on_removed(tx, key, commit, primary),
-                _ => return Err(Error::InvalidInput("invalid TStore change payload")),
-            };
-            callback.await?;
+            Self::notify_change(handler.as_ref(), tx, kind, key, value, primary).await?;
         }
         Ok(lease)
+    }
+
+    // Store.h:3624-3781,5073-5140. The first constituent owns Unlock for
+    // this store, even when multiple operations on one key share the End.
+    async fn undo_false_progress(
+        &self,
+        tx: &dyn TransactionBase,
+        metadata: OperationData,
+    ) -> Result<Option<Arc<dyn OperationContext>>> {
+        let id = tx.get_transaction_id();
+        let commit = tx.get_commit_sequence_number();
+        let (kind, bytes) = Item::decode_metadata(id, &metadata)?;
+        let key = self.keys.read(bytes)?;
+        let (lease, created) = self.session(tx)?;
+        let (change, restored, handler) = {
+            let mut state = self.state.lock().unwrap();
+            if !state.ready() {
+                return Err(Error::Closed);
+            }
+            if self.persisted() {
+                state.disk.as_ref().ok_or(Error::Closed)?.check_idle()?;
+                if commit <= state.checkpoint_lsn.ok_or(Error::Closed)? {
+                    return Err(Error::InvalidInput(
+                        "cannot undo checkpointed TStore commit",
+                    ));
+                }
+            }
+            let Some((change, restored)) = state.versions.undo(&key, commit, kind)? else {
+                return Ok(created.then_some(lease));
+            };
+            let handler = state
+                .handler
+                .as_ref()
+                .filter(|_| state.mask.contains(change.into()))
+                .cloned();
+            (change, restored, handler)
+        };
+        let bytes = match restored {
+            Some(value) => Some(match value.resident() {
+                Some(bytes) => bytes.clone(),
+                None => self.worker.run(async move { value.bytes(true) }).await?,
+            }),
+            None => None,
+        };
+        if let Some(handler) = handler {
+            let value = bytes.map(|bytes| self.values.read(&bytes)).transpose()?;
+            Self::notify_change(handler.as_ref(), tx, change, key, value, false).await?;
+        }
+        let mut state = self.state.lock().unwrap();
+        if !state.ready()
+            || !state
+                .sessions
+                .get(&id)
+                .is_some_and(|s| Arc::ptr_eq(&lease, &s.lease))
+        {
+            return Err(Error::Closed);
+        }
+        state.versions.finish_undo(change);
+        Ok(created.then_some(lease))
+    }
+
+    fn notify_change<'a>(
+        handler: &'a dyn IDictionaryChangeHandler<K, V>,
+        tx: &'a dyn TransactionBase,
+        kind: Kind,
+        key: K,
+        value: Option<V>,
+        primary: bool,
+    ) -> ApiFuture<'a, ()> {
+        let commit = tx.get_commit_sequence_number();
+        match (kind, value) {
+            (Kind::Add, Some(value)) => handler.on_added(tx, key, value, commit, primary),
+            (Kind::Update, Some(value)) => handler.on_updated(tx, key, value, commit, primary),
+            (Kind::Remove, None) => handler.on_removed(tx, key, commit, primary),
+            _ => Box::pin(async { Err(Error::InvalidInput("invalid TStore change payload")) }),
+        }
     }
 }
 
@@ -316,11 +393,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
             // Store.h:2435-2490 also resets a retained provider, without
             // requiring a second Open or RecoverCheckpoint.
             state.phase = if self.persisted() {
-                state
-                    .disk
-                    .as_ref()
-                    .ok_or(Error::Closed)?
-                    .check_copy_ready()?;
+                state.disk.as_ref().ok_or(Error::Closed)?.check_idle()?;
                 state.copy_snapshot = None;
                 state.checkpoint_lsn = None;
                 Phase::ReceivingFiles(Box::new(copy::CopyManager::new()))
@@ -386,12 +459,12 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
         data: Option<OperationData>,
     ) -> ApiFuture<'_, Option<Arc<dyn OperationContext>>> {
         Box::pin(async move {
-            self.redo(
+            self.apply_operation(
                 lsn,
                 tx.as_ref(),
                 context,
                 metadata.ok_or(Error::InvalidInput("missing TStore metadata"))?,
-                data.ok_or(Error::InvalidInput("missing TStore redo"))?,
+                data,
             )
             .await
         })

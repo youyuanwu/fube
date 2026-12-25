@@ -456,7 +456,8 @@ resetting its contents. After the marked cut, V2 rebuilds pending chains and
 the progress vector from the retained log, not by replaying providers again.
 The tail, stable LSN, visibility and read-consistency boundary move to the
 target. The checkpoint and stream identity are unchanged. This path is
-exercised internally only; TStore undo and divergent Build are not enabled.
+exercised internally only. [TStore undo](FubeStore.md#false-progress-undo)
+is implemented at the provider boundary; divergent Build is not enabled.
 
 ### Durable kernel dispatch
 

@@ -873,6 +873,293 @@ async fn checkpoint(store: &Map, lsn: i64) {
         .unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn false_progress_undo_restores_checkpoint_and_differential_once_per_key() {
+    let f = Fixture::primary(Uuid::new_v4()).await;
+    let owner = Owner::new(&f);
+    let store = owner.open(&f).await;
+    store
+        .recover_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    for (lsn, key) in [(1, 7), (2, 8), (3, 9)] {
+        owner
+            .replay(&store, lsn, key, Some((key * 10) as u8))
+            .await
+            .unwrap();
+    }
+    checkpoint(&store, 4).await;
+    store.close(Cancellation::default()).await.unwrap();
+
+    let store = owner.open(&f).await;
+    store
+        .recover_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    store
+        .change_role(ReplicaRole::IdleSecondary, Cancellation::default())
+        .await
+        .unwrap();
+    owner.replay(&store, 5, 9, None).await.unwrap();
+    owner.replay(&store, 6, 10, Some(100)).await.unwrap();
+    let tx = owner.create_transaction().unwrap();
+    let id = tx.get_transaction_id();
+    tx.set_commit_sequence_number(20).unwrap();
+    let mut undo = Vec::new();
+    for change in [
+        Change::Update(7, vec![71]),
+        Change::Update(7, vec![72]),
+        Change::Remove(8),
+        Change::Add(9, vec![91]),
+        Change::Add(11, vec![110]),
+        Change::Remove(11),
+        Change::Add(12, vec![120]),
+        Change::Update(12, vec![121]),
+        Change::Remove(10),
+        Change::Add(10, vec![101]),
+    ] {
+        let op = operation(id, change).unwrap();
+        let lsn = undo.len() as i64 + 1;
+        store
+            .apply(
+                lsn,
+                tx.clone(),
+                ApplyContext::SecondaryRedo,
+                op.metadata.clone(),
+                op.redo,
+            )
+            .await
+            .unwrap();
+        undo.push((lsn, op.metadata));
+    }
+    assert_eq!(store.count(), 4);
+    let changes = Arc::new(Recorder::default());
+    store.set_dictionary_change_handler(Some(changes.clone()));
+    let mut lease = None;
+    for (lsn, metadata) in undo.into_iter().rev() {
+        let returned = store
+            .apply(
+                lsn,
+                tx.clone(),
+                ApplyContext::SecondaryFalseProgress,
+                metadata,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(returned.is_some(), lease.is_none());
+        lease = lease.or(returned);
+    }
+    store.unlock(lease.unwrap().as_ref()).unwrap();
+    tx.dispose().unwrap();
+    assert_eq!(
+        *changes.events.lock().unwrap(),
+        [
+            (id, 20, false, Change::Update(10, vec![100])),
+            (id, 20, false, Change::Remove(12)),
+            (id, 20, false, Change::Remove(9)),
+            (id, 20, false, Change::Add(8, vec![80])),
+            (id, 20, false, Change::Update(7, vec![70])),
+        ]
+    );
+    assert_eq!(store.count(), 3);
+    checkpoint(&store, 7).await;
+    store.close(Cancellation::default()).await.unwrap();
+    let store = owner.open(&f).await;
+    store.set_dictionary_change_handler(Some(changes.clone()));
+    store
+        .recover_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        *changes.rebuilds.lock().unwrap(),
+        [vec![
+            (7, (1, vec![70])),
+            (8, (2, vec![80])),
+            (10, (6, vec![100])),
+        ]]
+    );
+    assert_eq!(store.count(), 3);
+    store.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn false_progress_undo_validates_metadata_and_honors_inverse_masks() {
+    let f = Fixture::primary(Uuid::new_v4()).await;
+    let owner = Owner::new(&f);
+    let store = owner.open(&f).await;
+    store
+        .recover_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    owner.replay(&store, 1, 7, Some(70)).await.unwrap();
+    checkpoint(&store, 2).await;
+    let changes = Arc::new(Recorder::default());
+    store.set_dictionary_change_handler(Some(changes.clone()));
+    store.set_dictionary_change_handler_mask(Mask::ADD);
+    for commit in [1, 2] {
+        let tx = owner.create_transaction().unwrap();
+        tx.set_commit_sequence_number(commit).unwrap();
+        let op = operation(tx.get_transaction_id(), Change::Add(7, vec![70])).unwrap();
+        assert!(store
+            .apply(
+                1,
+                tx.clone(),
+                ApplyContext::SecondaryFalseProgress,
+                op.metadata,
+                None
+            )
+            .await
+            .is_err());
+        tx.dispose().unwrap();
+    }
+    let tx = owner.create_transaction().unwrap();
+    tx.set_commit_sequence_number(5).unwrap();
+    let id = tx.get_transaction_id();
+    let delete = operation(id, Change::Remove(7)).unwrap();
+    let add = operation(id, Change::Add(8, vec![80])).unwrap();
+    for (lsn, op) in [(3, &delete), (4, &add)] {
+        store
+            .apply(
+                lsn,
+                tx.clone(),
+                ApplyContext::SecondaryRedo,
+                op.metadata.clone(),
+                op.redo.clone(),
+            )
+            .await
+            .unwrap();
+    }
+    changes.events.lock().unwrap().clear();
+    for (metadata, data) in [
+        (add.metadata.clone(), add.redo),
+        (
+            operation(id + 1, Change::Add(8, vec![80]))
+                .unwrap()
+                .metadata,
+            None,
+        ),
+        (None, None),
+    ] {
+        assert!(store
+            .apply(
+                3,
+                tx.clone(),
+                ApplyContext::SecondaryFalseProgress,
+                metadata,
+                data
+            )
+            .await
+            .is_err());
+    }
+    let context = store
+        .apply(
+            4,
+            tx.clone(),
+            ApplyContext::SecondaryFalseProgress,
+            add.metadata,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(store.count(), 0);
+    assert!(store
+        .apply(
+            3,
+            tx.clone(),
+            ApplyContext::SecondaryFalseProgress,
+            delete.metadata,
+            None
+        )
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        *changes.events.lock().unwrap(),
+        [(id, 5, false, Change::Add(7, vec![70]))]
+    );
+    assert_eq!(store.count(), 1);
+    store.unlock(context.as_ref()).unwrap();
+    tx.dispose().unwrap();
+    store.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn false_progress_undo_propagates_lazy_checksum_and_callback_failures() {
+    let f = Fixture::primary(Uuid::new_v4()).await;
+    let owner = Owner::new(&f);
+    let store = owner.open(&f).await;
+    store
+        .recover_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    owner.replay(&store, 1, 7, Some(70)).await.unwrap();
+    checkpoint(&store, 2).await;
+    store.close(Cancellation::default()).await.unwrap();
+    for corrupt in [false, true] {
+        let store = owner.open(&f).await;
+        store
+            .recover_checkpoint(Cancellation::default())
+            .await
+            .unwrap();
+        let tx = owner.create_transaction().unwrap();
+        tx.set_commit_sequence_number(3).unwrap();
+        let op = operation(tx.get_transaction_id(), Change::Remove(7)).unwrap();
+        store
+            .apply(
+                3,
+                tx.clone(),
+                ApplyContext::RecoveryRedo,
+                op.metadata.clone(),
+                op.redo,
+            )
+            .await
+            .unwrap();
+        let changes = Arc::new(Recorder {
+            fail: true,
+            ..Default::default()
+        });
+        store.set_dictionary_change_handler(Some(changes.clone()));
+        if corrupt {
+            let path = fs::read_dir(&owner.directory)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.extension().is_some_and(|ext| ext == "sfv"))
+                .unwrap();
+            let mut bytes = fs::read(&path).unwrap();
+            bytes[4] ^= 1;
+            fs::write(path, bytes).unwrap();
+        }
+        let result = store
+            .apply(
+                3,
+                tx.clone(),
+                ApplyContext::SecondaryFalseProgress,
+                op.metadata,
+                None,
+            )
+            .await;
+        if corrupt {
+            assert!(matches!(
+                result,
+                Err(Error::InvalidInput("TStore value checksum mismatch"))
+            ));
+            assert!(changes.events.lock().unwrap().is_empty());
+        } else {
+            assert!(matches!(
+                result,
+                Err(Error::InvalidInput("rejected notification"))
+            ));
+            assert_eq!(changes.events.lock().unwrap().len(), 1);
+        }
+        // Native Undo updates the count only after notification success.
+        assert_eq!(store.count(), 0);
+        tx.dispose().unwrap();
+        store.abort();
+    }
+}
+
 async fn copy_frames(store: &Map) -> Vec<OperationData> {
     let stream = store.get_current_state().unwrap().unwrap();
     let mut frames = Vec::new();
