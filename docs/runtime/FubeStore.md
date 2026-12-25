@@ -1,8 +1,10 @@
-# Volatile TStore
+# TStore
 
 [fube-store](../../crates/libs/fube-store) ports point operations and snapshot
 enumeration from Service Fabric's native `data/tstore`. It is a V2 state provider,
 not a Reliable Dictionary facade or a separate replication engine.
+The service provider is volatile. The [standalone checkpoint API](#standalone-checkpoint-files)
+reads and writes immutable files independently of replica lifecycle.
 The reference checkout is `887a7e5bd2de155adab9d4a74c68faa9e691ee0f`,
 TStore tree `62adf2537bd9e918a30fec344b4154b6ab4e88e1`.
 
@@ -201,6 +203,58 @@ this is empty. Native `Store.h:2015-2070,2586-2625,4654-4697` only runs copy
 recovery for persisted stores. Volatile copy installs the snapshot without
 another Rebuild or per-row Adds. Subsequent log replay delivers item changes.
 
+## Standalone checkpoint files
+
+[`CheckpointFile`](../../crates/libs/fube-store/src/checkpoint.rs) follows
+native `CheckpointFile.h`, `KeyCheckpointFile.h` and `ValueCheckpointFile.h`.
+It takes a base path in a trusted directory and appends `.sfk` and `.sfv`.
+Use the same typed serializers and ordering when reopening:
+
+```rust
+use fube_store::{
+    checkpoint::{CheckpointFile, Record, VersionedItem},
+    BufferSerializer, Int32Serializer,
+};
+use std::collections::BTreeMap;
+
+let rows = BTreeMap::from([
+    (7, VersionedItem { version: 42, record: Record::Inserted(vec![1, 2]) }),
+    (9, VersionedItem { version: 43, record: Record::Deleted }),
+]);
+let file = CheckpointFile::create(base, 10, &rows, &Int32Serializer, &BufferSerializer, 99)?;
+drop(file);
+let file = CheckpointFile::open(base, 10, &Int32Serializer)?;
+assert_eq!(file.read_value(&7, &BufferSerializer)?, Some(vec![1, 2]));
+assert_eq!(file.keys()[&9].logical_timestamp, 99);
+```
+
+The [writer](../../crates/libs/fube-store/src/checkpoint/writer.rs) places each
+serialized value before encoding its key. Values share a 4 KiB page when they
+fit; larger values start on a page boundary and can share their last partial
+page. A live key records the value offset, CRC64 and serialized length. A
+deleted key records the checkpoint logical timestamp instead. Both preserve
+the transaction commit LSN. The key count includes tombstones; the value
+count excludes them.
+
+Key records are eight-byte aligned and packed into page-aligned chunks.
+The chunk length includes the header and checksum but not the trailing page
+padding. Padding uses native `0b ad f0 0d`. Each file ends with aligned numeric
+properties and a version-1 footer using the same [SF Utilities file blocks](../../crates/libs/fube-txn/src/storage/file_block.rs)
+as State Manager, not the KTL log CRC.
+
+Open verifies both file IDs, extents, counts, key chunks, typed ordering
+and value references. It retains the ordered key index, not value payloads.
+`read_value` verifies the referenced bytes before deserialization. A missing
+or deleted key returns `None`; use `keys()` to distinguish those cases.
+This profile requires positive versions, nonempty serialized keys, keys and
+values of at most 1 MiB each, and property sections of at most 4 KiB.
+
+File access is blocking. Use a fresh base name per pair. Creation never
+replaces existing files and syncs both files and their directory. A crash
+can leave an incomplete or unreferenced pair. The files alone do not select
+an authoritative checkpoint: that requires TStore metadata-table publication.
+This API neither publishes that table nor changes provider checkpoint callbacks.
+
 ## Verification and limits
 
 Run `cargo test --locked -j1 -p fube-store -- --test-threads=1`.
@@ -212,6 +266,14 @@ across checkpoints, nonempty provider copy, secondary replication, callback
 ordering, masks and failure propagation.
 An isolated provider callback test also feeds a real checkpoint through
 successful, interrupted and retried copy installations on the same object.
+
+The [file tests](../../crates/libs/fube-store/tests/checkpoint.rs) cover
+page boundaries, large keys and values, tombstones, lazy corruption detection,
+invalid checksummed references, property extensions and no-replace creation.
+A local C++ probe with native `WriteKey`, `WriteValue`, alignment, properties,
+footer and checksum routines and local ABI/serializer adapters produced the
+same 4,188 bytes in each respective file for a three-row Int32/KBuffer
+fixture. The tests retain the checksum vectors, not the temporary probe.
 
 The three-replica pressure test commits two batches of 42 writes of 200 KiB
 across six keys. Each batch exceeds the default 8 MiB log. All three stores'
@@ -228,5 +290,5 @@ cargo test --locked -j1 -p fube-store --test public_store three_replicas_reclaim
 ```
 
 This is not evidence of native binary interoperability. `NoLock` and
-`ReadPast` hints, false-progress undo, durable storage, restart, backup and
+`ReadPast` hints, false-progress undo, durable provider checkpoints, replica restart, backup and
 restore are not implemented. No onebox workload is added by this crate.

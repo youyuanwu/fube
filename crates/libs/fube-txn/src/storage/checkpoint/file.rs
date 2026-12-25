@@ -4,10 +4,13 @@
 //! StateManager/CheckpointFile.cpp, CheckpointFileProperties.cpp and
 //! Utilities/FileBlock.h. Block handles do not include their trailing CRC.
 
-use super::super::{ProviderMode, RegistryMetadata};
+use super::super::{
+    file_block::{crc64, verified, BlockHandle, FOOTER_SIZE},
+    ProviderMode, RegistryMetadata,
+};
 use crate::{
     kernel::{
-        native_bytes::{invalid, put_string, unsupported, Reader},
+        native_bytes::{invalid, put_string, Reader},
         record::check_size,
         registry::Registry,
     },
@@ -19,37 +22,9 @@ use uuid::Uuid;
 const BLOCK_TARGET: usize = 32 * 1024;
 const MAX_PROVIDERS: usize = 64;
 const MAX_PROPERTIES: usize = 4096;
-pub(super) const FOOTER_SIZE: usize = 16 + 4 + 8;
 
 pub(super) fn max_size() -> usize {
     MAX_PROVIDERS * fube_data::Settings::default().operation_bytes + MAX_PROPERTIES + 512
-}
-
-// Utilities::CRC64 is MSB-first with complemented input/output, unlike KTL.
-fn crc64(bytes: &[u8]) -> u64 {
-    const TABLE: [u64; 256] = {
-        let mut table = [0; 256];
-        let mut i = 0;
-        while i < table.len() {
-            let mut crc = (i as u64) << 56;
-            let mut bit = 0;
-            while bit < 8 {
-                crc = (crc << 1)
-                    ^ if crc >> 63 != 0 {
-                        0x42f0_e1eb_a9ea_3693
-                    } else {
-                        0
-                    };
-                bit += 1;
-            }
-            table[i] = crc;
-            i += 1;
-        }
-        table
-    };
-    !bytes.iter().fold(u64::MAX, |crc, b| {
-        TABLE[usize::from((crc >> 56) as u8 ^ b)] ^ (crc << 8)
-    })
 }
 
 fn validate(lsn: i64, rows: &[RegistryMetadata]) -> Result<u32> {
@@ -94,14 +69,14 @@ fn validate(lsn: i64, rows: &[RegistryMetadata]) -> Result<u32> {
     Ok(roots)
 }
 
-fn handle(start: usize, end: usize) -> [u8; 16] {
-    let mut bytes = [0; 16];
-    bytes[..8].copy_from_slice(&(start as u64).to_le_bytes());
-    bytes[8..].copy_from_slice(&((end - start) as u64).to_le_bytes());
-    bytes
+fn handle(start: usize, end: usize) -> BlockHandle {
+    BlockHandle {
+        offset: start as u64,
+        size: (end - start) as u64,
+    }
 }
 
-fn seal(bytes: &mut Vec<u8>, start: usize) -> [u8; 16] {
+fn seal(bytes: &mut Vec<u8>, start: usize) -> BlockHandle {
     let block = handle(start, bytes.len());
     bytes.extend(crc64(&bytes[start..]).to_le_bytes());
     block
@@ -132,12 +107,12 @@ pub(super) fn encode(
         sizes.push((bytes.len() - start) as u32);
     }
     let start = bytes.len();
-    let metadata = handle(0, start);
+    let metadata = handle(0, start).encode();
     bytes.extend((sizes.len() as u32).to_le_bytes());
     for size in sizes {
         bytes.extend(size.to_le_bytes());
     }
-    let blocks = seal(&mut bytes, start);
+    let blocks = seal(&mut bytes, start).encode();
     let start = bytes.len();
     for (name, value) in [
         ("metadata", metadata.as_slice()),
@@ -153,30 +128,14 @@ pub(super) fn encode(
         bytes.extend(value);
     }
     let properties = seal(&mut bytes, start);
-    let start = bytes.len();
-    bytes.extend(properties);
-    bytes.extend(1u32.to_le_bytes());
-    seal(&mut bytes, start);
+    bytes.extend(properties.footer());
     Ok(bytes)
 }
 
-fn verified(bytes: &[u8]) -> Result<&[u8]> {
-    let end = bytes.len().checked_sub(8).ok_or_else(invalid)?;
-    let (body, checksum) = bytes.split_at(end);
-    if crc64(body).to_le_bytes() != checksum {
-        return Err(Error::InvalidInput(
-            "State Manager checkpoint checksum mismatch",
-        ));
-    }
-    Ok(body)
-}
-
 // Consume exactly the block immediately preceding the caller's section.
-fn preceding<'a>(before: &mut &'a [u8], handle: &[u8], limit: usize) -> Result<&'a [u8]> {
-    let mut reader = Reader::new(handle);
-    let start = usize::try_from(reader.i64()?).map_err(|_| invalid())?;
-    let size = usize::try_from(reader.i64()?).map_err(|_| invalid())?;
-    reader.finish()?;
+fn preceding<'a>(before: &mut &'a [u8], handle: BlockHandle, limit: usize) -> Result<&'a [u8]> {
+    let start = usize::try_from(handle.offset).map_err(|_| invalid())?;
+    let size = usize::try_from(handle.size).map_err(|_| invalid())?;
     if size > limit || before.len().checked_sub(start) != Some(size + 8) {
         return Err(invalid());
     }
@@ -191,13 +150,10 @@ pub(super) fn decode(
     replica: i64,
     expected: std::ops::RangeInclusive<i64>,
 ) -> Result<Vec<RegistryMetadata>> {
-    let (mut prefix, footer) =
-        bytes.split_at(bytes.len().checked_sub(FOOTER_SIZE).ok_or_else(invalid)?);
-    let mut footer = Reader::new(verified(footer)?);
-    let properties = footer.take(16)?;
-    if footer.u32()? != 1 {
-        return Err(unsupported("State Manager checkpoint version"));
-    }
+    let (mut prefix, footer) = bytes
+        .split_last_chunk::<FOOTER_SIZE>()
+        .ok_or_else(invalid)?;
+    let properties = BlockHandle::from_footer(footer)?;
     let mut reader = Reader::new(preceding(&mut prefix, properties, MAX_PROPERTIES)?);
     let mut fields = BTreeMap::new();
     while reader.remaining() != 0 {
@@ -219,10 +175,10 @@ pub(super) fn decode(
     }
     let mut blocks = Reader::new(preceding(
         &mut prefix,
-        field("blocks")?,
+        BlockHandle::decode(field("blocks")?)?,
         4 + MAX_PROVIDERS * 4,
     )?);
-    if field("metadata")? != handle(0, prefix.len()) {
+    if BlockHandle::decode(field("metadata")?)? != handle(0, prefix.len()) {
         return Err(invalid());
     }
     let count = blocks.u32()? as usize;

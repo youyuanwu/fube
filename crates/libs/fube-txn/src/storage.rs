@@ -12,6 +12,7 @@
 
 mod checkpoint;
 pub(crate) mod codec;
+pub mod file_block;
 mod reader;
 mod recovery;
 mod writer;

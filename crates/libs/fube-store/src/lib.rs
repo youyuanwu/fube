@@ -5,7 +5,9 @@
 //! Register a [`StoreFactory`] with V2, add a provider with its configured
 //! type name, then resolve the committed provider with [`Store::get`].
 //! Transactions are V2-owned: commit or abort and explicitly dispose them.
+//! [`checkpoint`] provides standalone native key/value files, not a persisted Store.
 
+pub mod checkpoint;
 mod codec;
 mod copy;
 mod notifications;

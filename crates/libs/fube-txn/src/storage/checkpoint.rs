@@ -192,7 +192,7 @@ impl StateManagerCheckpoint {
             .mode(0o600)
             .open(&self.temporary)?;
         self.failed = true;
-        let (body, footer) = bytes.split_at(bytes.len() - file::FOOTER_SIZE);
+        let (body, footer) = bytes.split_at(bytes.len() - super::file_block::FOOTER_SIZE);
         file.write_all(body)
             .and_then(|()| file.sync_data())
             .and_then(|()| file.write_all(footer))
