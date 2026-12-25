@@ -9,7 +9,7 @@ pub(super) const HEADER: usize = 128;
 pub(super) const PREFIX: usize = 40;
 pub(super) const VERIFICATION_SIZE: usize = 24;
 pub(super) const DEFAULT_STREAM: Uuid = Uuid::from_u128(0xb81bf9ba_cda3_45ae_adbb_09cac3b11c01);
-const LOGICAL_STREAM: Uuid = Uuid::from_u128(0x99847eb8_b2ca_47c5_8919_62d16f3694a8);
+pub(super) const LOGICAL_STREAM: Uuid = Uuid::from_u128(0x99847eb8_b2ca_47c5_8919_62d16f3694a8);
 pub(super) const VERIFICATION_SIGNATURE: u64 = 0xabbadaba;
 pub(super) const RESERVED: usize = HEADER + PREFIX + VERIFICATION_SIZE;
 

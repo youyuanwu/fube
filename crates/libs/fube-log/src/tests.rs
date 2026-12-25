@@ -202,6 +202,7 @@ fn validates_native_two_pass_record_crc_across_ring_wrap() {
     );
 }
 
+mod logical;
 mod read;
 mod recovery;
 mod stream;

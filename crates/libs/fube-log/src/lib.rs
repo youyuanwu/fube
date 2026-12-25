@@ -8,6 +8,7 @@
 //! not stream recovery or the durable logical tail.
 
 mod directory;
+mod logical;
 mod master;
 mod read;
 mod record;
@@ -16,6 +17,7 @@ mod stream;
 mod writer;
 
 pub use directory::{StreamDirectory, StreamInformation, CHECKPOINT_STREAM_ID};
+pub use logical::{LogicalLogReader, LogicalLogWriter};
 pub use master::{Geometry, MasterBlock, MasterBlocks};
 pub use read::{ReadType, RvdStream, UserRecord};
 pub use record::RecordHeader;

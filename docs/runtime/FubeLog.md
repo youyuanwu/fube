@@ -65,6 +65,46 @@ atomic transaction; interruption can leave a recoverable prefix. Without
 truncation the writer does not wrap or overwrite retained physical records.
 The in-memory location and version indexes grow with the retained records.
 
+## Logical byte streams
+
+`RvdWriter::create_logical_stream(id)` creates a logical-type stream and
+returns a buffered writer borrowing the new container exclusively. Default
+stream appends cannot bypass its framing. No file is reopened for writing.
+Use a geometry with a block-aligned logical block size of at least 4 KiB
+(`max_record_size / 4 - 4096`); the default geometry qualifies.
+
+- `append(bytes)` advances `write_position()` including buffered bytes.
+  A full block flushes without a marker only when more input remains.
+- `flush()` syncs pending bytes as a physical record without moving the
+  recovery boundary. `flush_with_marker()` syncs pending bytes and advances
+  `marked_position()`. **Mark the final nonempty block**: an empty flush
+  cannot retroactively mark a previous block. Dropping the writer does not
+  flush. A failed block write fences this logical handle because earlier
+  blocks of the same append may already have reached disk.
+- After physical recovery, `open_logical_stream(&directory, id)` filters
+  obsolete higher ASNs left by tail overwrites and walks backward to the
+  last marker. `highest_operation_id()` includes unmarked writes, while
+  `write_position()` ends at the marker, or zero if there is none.
+  `read_at(position, output)` uses zero-based byte positions, trims reads
+  at newer overlapping records and the marked tail, and rejects gaps.
+  Recovery never removes stale records from the file.
+
+The physical ASN is the starting byte position plus one; the version is
+the logical operation ID. The fixed 4 KiB block has 192 reserved bytes,
+an 8-byte metadata header and a 72-byte stream header. Up to 3,824 data
+bytes fit inline. Larger writes spill into whole I/O blocks. For a spill,
+SF's `SealForWrite` reports the fixed size minus the reserved bytes, so
+logical decoding uses the full verified metadata block, not the trimmed
+application metadata returned by a normal physical read.
+
+The on-disk marker is an offset **plus one** within the data, not a Boolean.
+This supports a marker inside a coalesced record and a zero-byte tail
+marker. A newer unmarked overwrite cannot inherit a superseded marker.
+The writer emits inner header and data CRCs (data CRC zero for inline
+records). The reader also accepts both inner CRCs absent, as in release
+coalescing, without bypassing the outer KTL checks. This is a single-file
+logical stream, not shared-to-dedicated log reconciliation.
+
 ## Offline record reads
 
 `read_record_header` takes an exact, block-aligned **physical byte LSN**.
@@ -214,6 +254,10 @@ under `src/prod/ktl/src/`:
 | `logger/src/KtlLog.AsyncCreateLogStream.cpp`, `logger/src/KtlLogStream.AsyncWriteStream.cpp` | Forced directory snapshots, write quota, checkpoint intervals, multipart spacing and final-segment tracking |
 | `src/kchecksum.cpp` | Incremental `KChecksum::Crc64`, not CRC32 or CRC64-ECMA |
 
+Logical layout and recovery use `src/prod/src/data/logicallog/LogicalLog.cpp`,
+`LogicalLogBuffer.cpp` and `src/prod/src/ktllogger/sys/` (`inc/KLogicalLog.h`,
+`ktlshim/OverlayStream.cpp`, `LLRecord.cpp` and `coalescerecords.cpp`).
+
 Run `cargo test --locked -p fube-log`. The checksum vectors in the tests
 come from a local Clang probe using the native layout declarations,
 `RvdLogMasterBlock::Validate`, `RvdLogRecordHeader::ChecksumIsValid` and
@@ -241,9 +285,13 @@ The Rust read tests verify both subprocess results, historical payload
 corruption outside the recovery window, wrapped I/O, metadata padding,
 truncation and navigation across gaps. The metadata-length convention
 follows `src/prod/src/ktllogger/sys/ktlshim/StreamShimKernel.cpp`.
+The logical writer subprocess leaves 16,262 bytes physically present, with
+16,256 bytes marked across two blocks and six unmarked bytes in operation
+three. A Clang probe using the native `FindLogicalLogHeaders`,
+`ComputeStreamBlockHeaderCRC` and `ComputeDataBlockCRC` with buffer adapters
+verified all three Rust-generated frames, including their exact data bytes.
 The ordinary tests require neither Clang nor an SF checkout.
 
 This checks the file format, not a mount by a running KTL logger. Existing-file
-write resumption, logical stream writes, application-defined verification
-callbacks, shared/dedicated overlay metadata, logical flush markers and
-truncation are not implemented.
+write resumption, application-defined verification callbacks, shared/dedicated
+overlay metadata and truncation writes are not implemented.

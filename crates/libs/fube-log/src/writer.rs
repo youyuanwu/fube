@@ -7,7 +7,7 @@
 use super::{
     crc64,
     directory::{checkpoint_size, CHECKPOINT_TYPE, INVALID_ID},
-    record::{DEFAULT_STREAM, HEADER, PREFIX, RESERVED, VERIFICATION_SIGNATURE},
+    record::{DEFAULT_STREAM, HEADER, LOGICAL_STREAM, PREFIX, RESERVED, VERIFICATION_SIGNATURE},
     stream::{ASN_SIZE, LSN_SIZE},
     ErrorKind, FileExt, Geometry, Path, Result, RvdContainer, Uuid, BLOCK, CHECKPOINT_STREAM_ID,
     VERSION,
@@ -31,6 +31,7 @@ impl Location {
 
 struct Stream {
     id: Uuid,
+    kind: Uuid,
     asns: BTreeMap<u64, (u64, Location)>,
     records: Vec<Location>,
     checkpoint: Option<u64>,
@@ -81,6 +82,14 @@ impl RvdWriter {
 
     /// Create a KTL default-type stream, forcing a physical directory checkpoint.
     pub fn create_stream(&mut self, id: Uuid) -> Result<()> {
+        self.create_typed_stream(id, DEFAULT_STREAM)
+    }
+
+    pub(super) fn geometry(&self) -> Geometry {
+        self.log.master.geometry
+    }
+
+    pub(super) fn create_typed_stream(&mut self, id: Uuid, kind: Uuid) -> Result<()> {
         self.check_writer()?;
         if id.is_nil() || id == INVALID_ID || id == CHECKPOINT_STREAM_ID {
             return Err(io::Error::new(
@@ -97,12 +106,13 @@ impl RvdWriter {
                 "no free RVD stream slots",
             ));
         }
-        let checkpoint = self.physical_checkpoint(id, None)?;
+        let checkpoint = self.physical_checkpoint(id, kind, None)?;
         let location = checkpoint.location;
         self.persist(vec![checkpoint])?;
         self.physical = Some(location);
         self.streams.push(Stream {
             id,
+            kind,
             asns: BTreeMap::new(),
             records: Vec::new(),
             checkpoint: None,
@@ -121,6 +131,18 @@ impl RvdWriter {
         metadata: &[u8],
         io: &[u8],
     ) -> Result<u64> {
+        self.append_record(id, DEFAULT_STREAM, asn, version, metadata, io)
+    }
+
+    pub(super) fn append_record(
+        &mut self,
+        id: Uuid,
+        kind: Uuid,
+        asn: u64,
+        version: u64,
+        metadata: &[u8],
+        io: &[u8],
+    ) -> Result<u64> {
         self.check_writer()?;
         let slot = self
             .streams
@@ -128,6 +150,12 @@ impl RvdWriter {
             .position(|s| s.id == id)
             .ok_or(ErrorKind::NotFound)?;
         let stream = &self.streams[slot];
+        if stream.kind != kind {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "wrong RVD stream type",
+            ));
+        }
         if matches!(asn, 0 | NULL) || !io.len().is_multiple_of(BLOCK) {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
@@ -161,7 +189,7 @@ impl RvdWriter {
         let last_cp = self.physical.expect("stream creation forced a checkpoint");
         let mut user = self.frame(
             self.last.unwrap().end(),
-            (id, DEFAULT_STREAM),
+            (id, kind),
             Some(last_cp.lsn),
             stream.records.last().map(|r| r.lsn),
             padded - HEADER,
@@ -173,7 +201,14 @@ impl RvdWriter {
         data[32..40].copy_from_slice(&version.to_le_bytes());
         data[40..48].copy_from_slice(&VERIFICATION_SIGNATURE.to_le_bytes());
         data[48..56].copy_from_slice(&crc64(0, io).to_le_bytes());
-        data[56..60].copy_from_slice(&(actual as u32).to_le_bytes());
+        // LogicalLogBuffer::SealForWrite excludes the reserved bytes from
+        // ActualMetadataSize when data spills out of the fixed metadata block.
+        let reported = if kind == LOGICAL_STREAM && !io.is_empty() {
+            BLOCK - RESERVED
+        } else {
+            actual
+        };
+        data[56..60].copy_from_slice(&(reported as u32).to_le_bytes());
         user.header[RESERVED..actual].copy_from_slice(metadata);
 
         // The physical checkpoint sees the new user record, but not the
@@ -182,7 +217,7 @@ impl RvdWriter {
         let mut frames = vec![user];
         let mut physical = last_cp;
         if location.end() - last_cp.end() >= 4 * max {
-            let checkpoint = self.physical_checkpoint(id, Some(location))?;
+            let checkpoint = self.physical_checkpoint(id, kind, Some(location))?;
             physical = checkpoint.location;
             frames.push(checkpoint);
         }
@@ -280,7 +315,12 @@ impl RvdWriter {
         Ok(())
     }
 
-    fn physical_checkpoint(&self, id: Uuid, pending: Option<Location>) -> Result<Frame<'static>> {
+    fn physical_checkpoint(
+        &self,
+        id: Uuid,
+        kind: Uuid,
+        pending: Option<Location>,
+    ) -> Result<Frame<'static>> {
         let count = self.streams.len() + 1 + usize::from(pending.is_none());
         let lsn = pending.or(self.last).map_or(0, Location::end);
         let previous = self.physical.map(|r| r.lsn);
@@ -315,10 +355,10 @@ impl RvdWriter {
             let update = pending.filter(|_| stream.id == id);
             let first = stream.records.first().copied().or(update);
             let last = update.or_else(|| stream.records.last().copied());
-            row(stream.id, DEFAULT_STREAM, first.map(|r| r.lsn), last);
+            row(stream.id, stream.kind, first.map(|r| r.lsn), last);
         }
         if pending.is_none() {
-            row(id, DEFAULT_STREAM, None, None);
+            row(id, kind, None, None);
         }
         Ok(frame)
     }
@@ -370,7 +410,7 @@ impl RvdWriter {
             };
             let mut segment = self.frame(
                 frames.last().unwrap().location.end(),
-                (stream.id, DEFAULT_STREAM),
+                (stream.id, stream.kind),
                 Some(physical),
                 Some(previous),
                 PREFIX + a * ASN_SIZE + b * LSN_SIZE,

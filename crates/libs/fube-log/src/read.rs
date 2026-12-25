@@ -41,9 +41,9 @@ pub struct UserRecord {
 /// A read-only stream bound to one offline container and its recovered index.
 pub struct RvdStream<'a> {
     log: &'a RvdContainer,
-    id: Uuid,
-    stream_type: Uuid,
-    index: StreamIndex,
+    pub(super) id: Uuid,
+    pub(super) stream_type: Uuid,
+    pub(super) index: StreamIndex,
 }
 
 impl RvdContainer {
@@ -70,6 +70,15 @@ impl RvdStream<'_> {
     /// Return the actual selected ASN and its highest recovered version.
     /// Missing or truncated selections return `NotFound`, never a nearby fallback.
     pub fn read(&self, requested: u64, mode: ReadType) -> Result<UserRecord> {
+        self.read_inner(requested, mode, false)
+    }
+
+    pub(super) fn read_inner(
+        &self,
+        requested: u64,
+        mode: ReadType,
+        fixed_metadata: bool,
+    ) -> Result<UserRecord> {
         let asns = &self.index.asns;
         let (&asn, entry) = match mode {
             ReadType::Exact => asns.get_key_value(&requested),
@@ -116,7 +125,14 @@ impl RvdStream<'_> {
                     return Err(invalid("invalid KTL actual metadata length"));
                 }
                 expected = Some(verification.checksum);
-                remaining = verification.actual_size - RESERVED;
+                remaining = if fixed_metadata {
+                    if stored != BLOCK {
+                        return Err(invalid("invalid KTL logical metadata block size"));
+                    }
+                    BLOCK - RESERVED
+                } else {
+                    verification.actual_size - RESERVED
+                };
                 &user[VERIFICATION_SIZE..]
             } else {
                 chunk
