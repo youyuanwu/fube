@@ -10,12 +10,80 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from tests.onebox import txn
-from tests.onebox.shared import deployment, polling, runtime
+from tests.onebox.shared import bundle, deployment, polling, runtime
 from tests.onebox.shared.commands import CommandError
-from tests.offline.onebox.native_data.test_fube_data_test import observation
+from tests.offline.onebox.native_data.test_fube_data_test import DYNAMIC, executable, observation
 
 
-class TransactionEvidenceTests(unittest.TestCase):
+class TransactionBundleTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.args = SimpleNamespace(name="owned", owner_file=self.root / "owner", report=self.root / "report",
+                                    bundle=self.root / "bundle")
+        self.args.owner_file.write_text("a" * 32)
+        shutil.copytree(txn.PKG, self.args.bundle / "pkg")
+        shutil.copyfile(txn.PKG.parent / "launch.py", self.args.bundle / "launch.py")
+        for name in (txn.APP, txn.OBSERVER):
+            binary = self.args.bundle / name
+            binary.write_bytes(executable(name))
+            binary.chmod(0o755)
+        self.metadata = {"head": "b" * 40, "dirty": False, "source_sha256": "c" * 64,
+                         "graph": "rust-txn-app v0.1.0\n fube-txn v0.1.0",
+                         "sha256": {name: runtime.digest(self.args.bundle / name) for name in txn.FILES}}
+        self.manifest = self.args.bundle / "receipt.json"
+        self.manifest.write_text(json.dumps(self.metadata))
+
+    def test_invalid_receipt_or_extra_file_rejected_before_allocation(self):
+        for case in ({"head": "dirty"}, {"dirty": 0}, {"source_sha256": "bad"},
+                     {"graph": "fube-txn v1\n mssf-core"},
+                     {"graph": 'fube-txn v1\n fube-data feature "qualification"'},
+                     {"extra": True}, {"sha256": {**self.metadata["sha256"], "extra": "d" * 64}}):
+            with self.subTest(case=case), patch.object(runtime, "Allocation") as allocation:
+                self.manifest.write_text(json.dumps(self.metadata | case))
+                with self.assertRaises(RuntimeError):
+                    txn.qualify(self.args)
+                allocation.assert_not_called()
+        self.manifest.write_text(json.dumps(self.metadata))
+        (self.args.bundle / "unlisted").touch()
+        with patch.object(runtime, "Allocation") as allocation, self.assertRaises(RuntimeError):
+            txn.qualify(self.args)
+        allocation.assert_not_called()
+
+    def test_matching_hash_does_not_authorize_a_symlinked_observer(self):
+        binary = self.args.bundle / txn.OBSERVER
+        moved = binary.rename(self.root / "observer")
+        binary.symlink_to(moved)
+        with patch.object(runtime, "Allocation") as allocation, self.assertRaises(RuntimeError):
+            txn.qualify(self.args)
+        allocation.assert_not_called()
+
+    def test_consumer_checks_both_native_free_executables_without_rebuilding(self):
+        with patch.object(runtime, "run", side_effect=AssertionError("no build fallback")), \
+             patch.object(bundle, "run", side_effect=[DYNAMIC, DYNAMIC + "libFabricClient.so"]) as readelf, \
+             patch.object(runtime, "Allocation") as allocation:
+            with self.assertRaisesRegex(RuntimeError, "native-free ELF"):
+                txn.qualify(self.args)
+            self.assertEqual([call.args for call in readelf.call_args_list],
+                             [("readelf", "-d", str(self.args.bundle / name)) for name in (txn.APP, txn.OBSERVER)])
+            allocation.assert_not_called()
+
+    def test_source_change_during_packaging_withdraws_receipt(self):
+        output = self.root / "new-bundle"
+        def source():
+            return {"head": "a" * 40 if (output / "receipt.json").exists() else "b" * 40,
+                    "dirty": False, "source_sha256": "c" * 64}
+
+        messages = "\n".join(json.dumps({"executable": str(self.args.bundle / name), "target": {"name": name}})
+                             for name in (txn.OBSERVER, txn.APP))
+        with patch.object(txn, "source", side_effect=source), \
+             patch.object(runtime, "run", side_effect=[self.metadata["graph"], messages]), \
+             patch.object(bundle, "run", return_value=DYNAMIC):
+            with self.assertRaisesRegex(RuntimeError, "source changed"):
+                txn.build(output)
+        self.assertFalse((output / "receipt.json").exists())
+
     def test_lost_create_response_cannot_authorize_cleanup_by_name(self):
         allocation = MagicMock(owner="a" * 32, container_id="cid")
         allocation.name = "owned"
@@ -29,16 +97,8 @@ class TransactionEvidenceTests(unittest.TestCase):
             return '{"items":[]}'
 
         allocation.sf.side_effect = sf
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            args = SimpleNamespace(name="owned", owner_file=root / "owner", report=root / "report",
-                                   bundle=root / "bundle")
-            args.owner_file.write_text("a" * 32)
-            shutil.copytree(txn.PKG, args.bundle / "pkg")
-            for name in (txn.APP, txn.OBSERVER, "launch.py"):
-                (args.bundle / name).write_text(name)
-            hashes = {name: runtime.digest(args.bundle / name) for name in txn.FILES}
-            (args.bundle / "receipt.json").write_text(json.dumps({"sha256": hashes}))
+        args = self.args
+        with patch.object(bundle, "run", return_value=DYNAMIC):
             with patch.object(runtime, "Allocation", return_value=allocation), \
                  patch.object(deployment, "reserve_upload", return_value=upload), \
                  patch.object(deployment, "check_upload") as check, \
@@ -56,7 +116,10 @@ class TransactionEvidenceTests(unittest.TestCase):
             self.assertFalse(any(call.args[:2] in {("application", "delete"), ("application", "unprovision")}
                                  for call in allocation.sf.call_args_list))
             check.assert_called_with(allocation, upload, "remove")
-            self.assertEqual(hashes, {name: runtime.digest(args.bundle / name) for name in txn.FILES})
+            self.assertEqual(self.metadata["sha256"], {name: runtime.digest(args.bundle / name) for name in txn.FILES})
+
+
+class TransactionEvidenceTests(unittest.TestCase):
 
     def snapshot(self):
         value = observation(False)

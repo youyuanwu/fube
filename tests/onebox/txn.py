@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 import uuid
 import xml.etree.ElementTree as ET
 
-from tests.onebox.shared import data, deployment, observer, process, runtime
+from tests.onebox.shared import bundle as bundles, deployment, observer, process, runtime
 from tests.onebox.shared.commands import require, strict_json
 from tests.onebox.shared.polling import ready, wait_condition
 
@@ -39,12 +39,30 @@ def source():
             "source_sha256": tree.hexdigest()}
 
 
-def build(bundle):
-    before = source()
-    graph = runtime.run("cargo", "tree", "--locked", "-p", APP, "-e", "normal,features")
-    data.native_free_graph(graph)
+def validate_graph(graph: str) -> None:
+    bundles.native_free_graph(graph)
     require("fube-txn " in graph and 'fube-data feature "qualification"' not in graph,
             "expected public transactional service without qualification hooks")
+
+
+def load_bundle(directory: Path) -> dict:
+    receipt = bundles.read_manifest(directory, set(FILES), filename="receipt.json")
+    require(set(receipt) == {"head", "dirty", "source_sha256", "graph", "sha256"}
+            and isinstance(receipt["head"], str) and re.fullmatch(r"[a-f0-9]{40}", receipt["head"])
+            and type(receipt["dirty"]) is bool and isinstance(receipt["source_sha256"], str)
+            and re.fullmatch(r"[a-f0-9]{64}", receipt["source_sha256"]), "invalid transaction build receipt")
+    validate_graph(receipt["graph"])
+    bundles.verify_hashes(directory, receipt["sha256"], set(FILES), {APP, OBSERVER})
+    bundles.check_template(directory / "pkg/ApplicationManifest.xml")
+    for name in (APP, OBSERVER):
+        bundles.elf_identity(directory / name, "native-free")
+    return receipt
+
+
+def build(bundle: Path) -> None:
+    before = source()
+    graph = runtime.run("cargo", "tree", "--locked", "-p", APP, "-e", "normal,features")
+    validate_graph(graph)
     built = runtime.run("cargo", "build", "--locked", "--message-format=json", "-j", "1",
                         "-p", APP, "-p", "fube-client", "--bin", APP, "--example", OBSERVER, timeout=900)
     binaries = [Path(record["executable"]) for record in map(json.loads, built.splitlines())
@@ -52,13 +70,14 @@ def build(bundle):
     require(len(binaries) == 2 and {path.name for path in binaries} == {APP, OBSERVER}, "missing transaction build output")
     require(before == source(), "source changed during build")
     bundle.mkdir(parents=True, exist_ok=False)
-    shutil.copytree(PKG, bundle / "pkg")
-    shutil.copy2(PKG.parent / "launch.py", bundle / "launch.py")
-    for binary in binaries:
-        data.elf_identity(binary, "native-free")
-        shutil.copy2(binary, bundle / binary.name)
+    bundles.copy_files(bundle, {
+        **{binary.name: binary for binary in binaries},
+        **{name: PKG.parent / name for name in FILES if name not in (APP, OBSERVER)},
+    })
     receipt = dict(before, graph=graph, sha256={name: runtime.digest(bundle / name) for name in FILES})
-    (bundle / "receipt.json").write_text(json.dumps(receipt, indent=2))
+    with bundles.publish(bundle / "receipt.json", receipt):
+        load_bundle(bundle)
+        require(before == source(), "source changed during transaction packaging")
 
 
 def package(bundle, directory, result):
@@ -367,9 +386,7 @@ class Workload:
 
 def qualify(args):
     require(re.fullmatch(r"[a-z][a-z0-9-]{0,39}", args.name), "invalid onebox name")
-    receipt = strict_json((args.bundle / "receipt.json").read_text())
-    for name in FILES:
-        require(runtime.digest(args.bundle / name) == receipt["sha256"][name], "bundle drift")
+    receipt = load_bundle(args.bundle)
     owner = args.owner_file.read_text().strip().removeprefix("owner=")
     require(re.fullmatch(r"[a-f0-9]{32}", owner), "invalid allocation capability")
     allocation = runtime.Allocation(args.name, owner)
@@ -378,7 +395,7 @@ def qualify(args):
               "application": "fabric:/FubeTxn" + token, "type_name": "FubeTxn" + token + "Type",
               "version": "1.0", "container": allocation.container_id, "started": time.time(),
               "harness_sha256": runtime.digest(Path(__file__)),
-              **data.script_digests(),
+              **bundles.script_digests(bundles.SHARED_SCRIPTS),
               "observations": {}, "processes": [], "calls": [], "errors": [], "cleanup": {}}
     installed = deployment.Deployment(result["version"])
     with args.report.open("x") as report, tempfile.TemporaryDirectory() as tmp:

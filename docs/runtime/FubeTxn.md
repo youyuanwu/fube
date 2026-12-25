@@ -314,6 +314,14 @@ records each unique byte with its Apply and commit LSNs. The [runner](../../test
 compares them with caller receipts and the [independent observer](../../crates/libs/fube-client/examples/runtime_observer.rs)
 checks placement, resolution, deployed processes and HTTP identities.
 
+`build` compiles only the sample and observer targets, packages their launch
+inputs, and rechecks the source fingerprint after loading the new bundle.
+`run` checks the exact inventory and receipt hashes, recorded dependency
+graph, ownership template and both native-free ELF files before opening the
+allocation. It needs `readelf`, not Cargo or the native replicator oracle.
+The receipt records local source dirtiness; use a clean checkout for
+revision-bound results.
+
 Use only a disposable, unauthenticated [Linux onebox](../UbuntuOnebox.md)
 with the pinned image. Allow about 16 GiB for SF log preallocation plus
 build and application space. Both SF accounts must be able to traverse

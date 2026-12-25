@@ -20,15 +20,14 @@ from pathlib import Path
 import re
 import shutil
 import stat
-import struct
 import time
 import uuid
 import xml.etree.ElementTree as ET
 
 from tests.onebox.native_data.client import MIXED_NODES, NODE_ENGINES, create_data_service
 from tests.onebox.native_data.workload import Qualification
-from tests.onebox.shared import deployment, runtime
-from tests.onebox.shared.commands import require, strict_json
+from tests.onebox.shared import bundle as bundles, deployment, runtime
+from tests.onebox.shared.commands import require
 from tests.suites import MANIFEST
 
 ROOT = runtime.ROOT
@@ -45,8 +44,7 @@ COMMON_SCENARIOS = tuple(MANIFEST.groups["common"])
 MIXED_SCENARIOS = tuple(MANIFEST.groups["mixed"])
 SCRIPT_PATHS = {
     "qualification_script": Path(__file__),
-    **{name + "_script": Path(__file__).with_name(name + ".py")
-       for name in ("runtime", "deployment", "commands", "observer", "polling", "process")},
+    **bundles.SHARED_SCRIPTS,
     **{"v1_" + name + "_script": ROOT / "tests/onebox/native_data" / (name + ".py")
        for name in ("client", "copy", "data_loss", "wire", "workload")},
 }
@@ -57,40 +55,20 @@ def expected_files() -> dict[str, int]:
     files.update({f"launchers/launch-{name}.py": 0o755 for name in ("rust", "mixed")})
     files.update({f"packages/{profile}/{name}": 0o644
                   for profile in ("rust", "mixed") for name in runtime.PACKAGE_FILES})
-    files.update({f"legacy/{name}": 0o755 for name in ("rust-runtime-app", "runtime_observer")})
-    files.update({f"legacy/package-v{version}/{name}": 0o644
-                  for version in (1, 2) for name in runtime.PACKAGE_FILES})
+    files.update({f"legacy/{name}": 0o755 if name in runtime.EXECUTABLES else 0o644
+                  for name in sorted(runtime.BUNDLE_FILES)})
     files["legacy/build-info.json"] = 0o644
     return files
-
-
-def native_free_graph(graph: str) -> None:
-    runtime.validate_dependency_graph(graph)
-    require("fabricclient" not in graph.lower(), "native FabricClient dependency")
 
 
 def validate_graphs(graphs: dict) -> None:
     require(isinstance(graphs, dict) and set(graphs) == set(ENGINES), "dependency graph inventory")
     for name in ENGINES[:2]:
-        native_free_graph(graphs[name])
+        bundles.native_free_graph(graphs[name])
     graph = graphs["native-replicator-oracle"]
     require(isinstance(graph, str) and all(token in graph.lower()
             for token in ("native-replicator-oracle", "mssf-core", "mssf-com")),
             "native oracle must explicitly contain published native bindings")
-
-
-def elf_identity(path: Path, classification: str) -> dict:
-    with path.open("rb") as file:
-        header = file.read(64)
-    require(len(header) == 64 and header[:6] == b"\x7fELF\x02\x01"
-            and struct.unpack_from("<H", header, 18)[0] == 62, "expected Linux x86-64 ELF")
-    dynamic = runtime.run("readelf", "-d", str(path))
-    require(len(dynamic) <= 131072, "ELF dynamic evidence bound")
-    if classification == "native-free":
-        require(not any(token in dynamic.lower() for token in
-                        ("fabricruntime", "fabriccommon", "fabricclient")), "native-free ELF imports native SF")
-    return {"class": "ELF64", "machine": "EM_X86_64", "classification": classification,
-            "dynamic": dynamic}
 
 
 @dataclass(frozen=True)
@@ -136,27 +114,16 @@ def build_bundle(directory: Path, target_dir: Path | None = None) -> None:
                                "fube-client" if name == "runtime_observer" else name)
               for name in ENGINES}
     validate_graphs(graphs)
-    for name, source in sources.items():
-        target = directory / "bin" / name
-        target.parent.mkdir(exist_ok=True)
-        shutil.copyfile(source, target)
-        target.chmod(0o755)
-    for profile in ("rust", "mixed"):
-        launcher = directory / f"launchers/launch-{profile}.py"
-        launcher.parent.mkdir(exist_ok=True)
-        if profile == "mixed":
-            launcher.write_text(render_mixed_launcher(directory), encoding="utf-8")
-        else:
-            shutil.copyfile(PKG / launcher.name, launcher)
-        launcher.chmod(0o755)
-        for name in runtime.PACKAGE_FILES:
-            target = directory / f"packages/{profile}" / name
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(PKG / profile / name, target)
-            target.chmod(0o644)
+    bundles.copy_files(directory, {
+        **{"bin/" + name: source for name, source in sources.items()},
+        "launchers/launch-rust.py": PKG / "launch-rust.py",
+        **{f"packages/{profile}/{name}": PKG / profile / name
+           for profile in ("rust", "mixed") for name in runtime.PACKAGE_FILES},
+    })
+    (directory / "launchers/launch-mixed.py").write_text(render_mixed_launcher(directory), encoding="utf-8")
     for name, mode in expected_files().items():
         (directory / name).chmod(mode)
-    elf = {name: elf_identity(directory / "bin" / name, CLASSIFICATIONS[name]) for name in ENGINES}
+    elf = {name: bundles.elf_identity(directory / "bin" / name, CLASSIFICATIONS[name]) for name in ENGINES}
     require(runtime.clean_source_revision() == revision, "source changed during immutable data build")
     metadata = {
         "version": BUNDLE_VERSION, "profile": BUNDLE_PROFILE, "source_revision": revision,
@@ -165,16 +132,10 @@ def build_bundle(directory: Path, target_dir: Path | None = None) -> None:
                       for name, mode in expected_files().items()},
     }
     manifest = directory / "build-info.json"
-    with manifest.open("x", encoding="utf-8") as file:
-        json.dump(metadata, file, indent=2)
-    manifest.chmod(0o644)
-    # Includes exact inventories and the independently strict nested v3 loader.
-    try:
+    with bundles.publish(manifest, metadata):
+        manifest.chmod(0o644)
         load_bundle(directory)
         require(runtime.clean_source_revision() == revision, "source changed before immutable data build finished")
-    except Exception:
-        manifest.unlink()
-        raise
 
 
 def render_mixed_launcher(directory: Path) -> str:
@@ -187,15 +148,11 @@ def render_mixed_launcher(directory: Path) -> str:
 
 
 def load_bundle(directory: Path) -> Bundle:
-    require(not directory.is_symlink(), "bundle directory must not be a symlink")
+    expected = expected_files()
+    metadata = bundles.read_manifest(directory, set(expected), limit=160, max_bytes=2 * 1024 * 1024, mode=0o644)
     directory = directory.resolve(strict=True)
     manifest = directory / "build-info.json"
-    require(not manifest.is_symlink() and manifest.is_file()
-            and stat.S_ISREG(manifest.stat().st_mode)
-            and stat.S_IMODE(manifest.stat().st_mode) == 0o644
-            and manifest.stat().st_size <= 2 * 1024 * 1024, "bounded regular bundle metadata/mode")
-    metadata = strict_json(manifest.read_text(encoding="utf-8"))
-    require(isinstance(metadata, dict) and set(metadata) == {
+    require(set(metadata) == {
         "version", "profile", "source_revision", "dependency_graphs", "elf", "artifacts"
     }, "data bundle exact schema")
     require(type(metadata["version"]) is int and metadata["version"] == BUNDLE_VERSION
@@ -203,19 +160,6 @@ def load_bundle(directory: Path) -> Bundle:
             and isinstance(metadata["source_revision"], str)
             and re.fullmatch(r"[a-f0-9]{40}", metadata["source_revision"]), "unsupported data bundle/source")
     validate_graphs(metadata["dependency_graphs"])
-    expected = expected_files()
-    entries = []
-    for entry in directory.rglob("*"):
-        require(len(entries) < 160, "bundle inventory bound")
-        entries.append(entry)
-    require(all(not entry.is_symlink() and (entry.is_file() or entry.is_dir()) for entry in entries),
-            "bundle contains nonregular/symlinked entries")
-    directories = {parent.as_posix() for name in expected for parent in Path(name).parents
-                   if parent != Path(".")}
-    require({entry.relative_to(directory).as_posix() for entry in entries if entry.is_file()}
-            == set(expected) | {"build-info.json"}
-            and {entry.relative_to(directory).as_posix() for entry in entries if entry.is_dir()}
-            == directories, "bundle exact inventory mismatch")
     artifacts = metadata["artifacts"]
     require(isinstance(artifacts, dict) and set(artifacts) == set(expected), "artifact exact inventory")
     for name, mode in expected.items():
@@ -223,36 +167,18 @@ def load_bundle(directory: Path) -> Bundle:
         require(isinstance(item, dict) and set(item) == {"sha256", "mode"}
                 and type(item["mode"]) is int and item["mode"] == mode
                 and stat.S_IMODE(entry.stat().st_mode) == mode, f"artifact regular file mode: {name}")
-        require(isinstance(item["sha256"], str) and re.fullmatch(r"[a-f0-9]{64}", item["sha256"])
-                and runtime.digest(entry) == item["sha256"], f"artifact hash mismatch: {name}")
+    bundles.verify_hashes(directory, {name: item["sha256"] for name, item in artifacts.items()},
+                          set(expected), {name for name, mode in expected.items() if mode == 0o755})
     for profile in ("rust", "mixed"):
-        template = directory / "packages" / profile / "ApplicationManifest.xml"
-        require(template.stat().st_size <= 65536, "application ownership template byte bound")
-        root = ET.fromstring(template.read_text())
-        require(root.tag == f"{{{runtime.NS}}}ApplicationManifest", "application ownership template schema")
-        for parameter in ("FubeDataTypeCapability", "FubeDataCreationCapability"):
-            matches = root.findall(f"{{{runtime.NS}}}Parameters/{{{runtime.NS}}}Parameter[@Name='{parameter}']")
-            require(len(matches) == 1 and matches[0].get("DefaultValue") == "",
-                    "bundle requires empty, unambiguous ownership parameter templates before allocation")
+        bundles.check_template(directory / "packages" / profile / "ApplicationManifest.xml", required=True)
     elf = metadata["elf"]
     require(isinstance(elf, dict) and set(elf) == set(ENGINES), "ELF evidence inventory")
     for name in ENGINES:
         require(isinstance(elf[name], dict) and set(elf[name]) == {
             "class", "machine", "classification", "dynamic"
-        } and elf[name] == elf_identity(directory / "bin" / name, CLASSIFICATIONS[name]),
+        } and elf[name] == bundles.elf_identity(directory / "bin" / name, CLASSIFICATIONS[name]),
             f"ELF classification/identity mismatch: {name}")
     legacy = runtime.load_bundle(directory / "legacy")
-    for version in (1, 2):
-        template = directory / "legacy" / f"package-v{version}" / "ApplicationManifest.xml"
-        require(template.stat().st_size <= 65536, "legacy ownership template byte bound")
-        root = ET.fromstring(template.read_text())
-        require(root.tag == f"{{{runtime.NS}}}ApplicationManifest"
-                and len(root.findall(f"{{{runtime.NS}}}Parameters")) <= 1,
-                "legacy ownership template schema/parameter container")
-        for parameter in ("FubeDataTypeCapability", "FubeDataCreationCapability"):
-            matches = root.findall(f"{{{runtime.NS}}}Parameters/{{{runtime.NS}}}Parameter[@Name='{parameter}']")
-            require(len(matches) <= 1 and (not matches or matches[0].get("DefaultValue") == ""),
-                    "legacy bundle ownership parameters must be absent or empty before allocation")
     require(legacy.source_revision == metadata["source_revision"], "legacy/data source mismatch")
     require(runtime.digest(legacy.app) == artifacts["bin/rust-runtime-app"]["sha256"]
             and runtime.digest(legacy.observer) == artifacts["bin/runtime_observer"]["sha256"],
@@ -265,14 +191,7 @@ def package(bundle: Bundle, run_id: str, mixed: bool) -> tuple[Path, str, str]:
     profile = "mixed" if mixed else "rust"
     destination = ROOT / "build/fube-data" / run_id
     shutil.copytree(bundle.directory / "packages" / profile, destination)
-    entries = list(destination.rglob("*"))
-    directories = {parent.as_posix() for name in runtime.PACKAGE_FILES for parent in Path(name).parents
-                   if parent != Path(".")}
-    require(len(entries) <= 16 and all(not entry.is_symlink() and (entry.is_file() or entry.is_dir())
-            for entry in entries) and {entry.relative_to(destination).as_posix()
-            for entry in entries if entry.is_file()} == set(runtime.PACKAGE_FILES)
-            and {entry.relative_to(destination).as_posix() for entry in entries if entry.is_dir()} == directories,
-            "copied package template inventory drift")
+    bundles.check_inventory(destination, set(runtime.PACKAGE_FILES), 16)
     for name in runtime.PACKAGE_FILES:
         bundle.artifact(f"packages/{profile}/{name}", destination / name)
     code = destination / "RustRuntimeService/Code"
@@ -307,10 +226,6 @@ def finalize(result: dict) -> dict:
     return result
 
 
-def script_digests() -> dict:
-    return {name + "_sha256": runtime.digest(path) for name, path in SCRIPT_PATHS.items()}
-
-
 def provenance(bundle: Bundle) -> dict:
     def sha_env(name):
         value = os.environ.get(name) or None
@@ -323,7 +238,7 @@ def provenance(bundle: Bundle) -> dict:
         "ci_head": sha_env("FUBE_CI_HEAD"),
         "ci_merge": sha_env("FUBE_CI_MERGE"),
         "ci_run_id": os.environ.get("FUBE_CI_RUN_ID") or os.environ.get("GITHUB_RUN_ID"),
-        **script_digests(),
+        **bundles.script_digests(SCRIPT_PATHS),
         "note": "Review/CI revisions are caller labels, not executable or successful CI evidence.",
     }
 

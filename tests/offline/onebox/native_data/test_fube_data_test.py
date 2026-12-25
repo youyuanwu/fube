@@ -23,7 +23,7 @@ from unittest.mock import MagicMock, patch
 import xml.etree.ElementTree as ET
 
 from tests.onebox.native_data import client as v1, copy as copy_scenario, wire, workload
-from tests.onebox.shared import data, deployment, observer, process
+from tests.onebox.shared import bundle as bundles, data, deployment, observer, process
 
 
 GRAPHS = {
@@ -53,9 +53,10 @@ class ProjectFiles(unittest.TestCase):
         self.root = data.ROOT / "build/fube-data-unit" / uuid.uuid4().hex
         self.root.mkdir(parents=True, exist_ok=False)
         self.addCleanup(shutil.rmtree, self.root)
-        reader = patch.object(data.runtime, "run", side_effect=self.readelf_only)
-        reader.start()
-        self.addCleanup(reader.stop)
+        for module in (data.runtime, bundles):
+            reader = patch.object(module, "run", side_effect=self.readelf_only)
+            reader.start()
+            self.addCleanup(reader.stop)
 
     @staticmethod
     def readelf_only(*args, **kwargs):
@@ -112,7 +113,7 @@ class ProjectFiles(unittest.TestCase):
         metadata = {
             "version": data.BUNDLE_VERSION, "profile": data.BUNDLE_PROFILE, "source_revision": "a" * 40,
             "dependency_graphs": copy.deepcopy(GRAPHS),
-            "elf": {name: data.elf_identity(directory / "bin" / name, data.CLASSIFICATIONS[name])
+            "elf": {name: bundles.elf_identity(directory / "bin" / name, data.CLASSIFICATIONS[name])
                     for name in data.ENGINES},
             "artifacts": {name: {"sha256": data.runtime.digest(directory / name), "mode": mode}
                           for name, mode in data.expected_files().items()},
@@ -240,7 +241,7 @@ class BundleTests(ProjectFiles):
                     result = self.cli(directory, report=f"legacy-owner-{number}.json")
                 create.assert_not_called()
                 allocation.assert_not_called()
-                self.assertIn("legacy bundle ownership parameters must be absent or empty", result["errors"][0])
+                self.assertIn("ownership parameter templates before allocation", result["errors"][0])
 
     def test_extra_missing_symlink_fifo_tamper_and_modes_are_rejected(self):
         for case in ("extra-file", "extra-dir", "missing", "symlink", "fifo", "tamper",
@@ -303,10 +304,10 @@ class BundleTests(ProjectFiles):
 
     def test_native_dynamic_import_is_rejected_for_production_only(self):
         path = self.bundle() / "bin/rust-runtime-app"
-        with patch.object(data.runtime, "run", return_value=DYNAMIC + "libFabricRuntime.so"):
+        with patch.object(bundles, "run", return_value=DYNAMIC + "libFabricRuntime.so"):
             with self.assertRaisesRegex(RuntimeError, "native-free ELF"):
-                data.elf_identity(path, "native-free")
-            self.assertEqual(data.elf_identity(path, "native-classic-dynamic")["classification"], "native-classic-dynamic")
+                bundles.elf_identity(path, "native-free")
+            self.assertEqual(bundles.elf_identity(path, "native-classic-dynamic")["classification"], "native-classic-dynamic")
 
     def test_nested_legacy_loader_remains_strict(self):
         directory = self.bundle()

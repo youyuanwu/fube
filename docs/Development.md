@@ -680,10 +680,15 @@ own their auxiliary services and block deployment cleanup while a native
 fault operation remains unresolved. The suite manifest lists required
 coverage, not execution order: ledger saturation must run last.
 
-The version-2 strict data bundle includes exact executable, package, launcher,
-source and dependency metadata. It is not interchangeable with the version-3
-empty-state bundle. Missing/tampered inputs fail before allocation; qualification
-never invokes Cargo. CI builds the native-backed oracle upstream. Linux
+The [shared bundle checks](../tests/onebox/shared/bundle.py) enforce bounded
+metadata, unique JSON keys, exact file and directory inventories, regular
+files, executable access, hashes and empty ownership templates. Producers
+reload their output before accepting a receipt. The version-2 data bundle
+adds exact modes, dependency graphs and ELF evidence, and embeds the
+version-3 empty-state bundle. The standalone [V2 workload](runtime/FubeTxn.md#onebox-workload)
+has its own smaller receipt and does not require an oracle. These layouts
+are not interchangeable. Missing/tampered inputs fail before allocation;
+qualification never invokes Cargo. CI builds the native-backed oracle upstream. Linux
 quality checks run independently; standalone acceptance consumes the same producer.
 
 Only the named oracle loads native SF libraries; `fube-data`, `fube-runtime` and

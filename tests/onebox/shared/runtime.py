@@ -11,7 +11,6 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 from dataclasses import dataclass
-import hashlib
 import concurrent.futures
 import json
 import os
@@ -26,12 +25,12 @@ import xml.etree.ElementTree as ET
 
 from tests import ROOT
 from scripts import onebox_ctl
-from tests.onebox.shared import observer as native
+from tests.onebox.shared import bundle, observer as native
+from tests.onebox.shared.bundle import NS, digest
 from tests.onebox.shared.commands import run
 from tests.onebox.shared.polling import NotReady, ready, wait_condition
 
 OWNER_LABEL = "io.github.service-fabric-apps.cluster-owner"
-NS = "http://schemas.microsoft.com/2011/01/fabric"
 ET.register_namespace("", NS)
 DEFAULT_APP = ROOT / "target/debug/rust-runtime-app"
 DEFAULT_OBSERVER = ROOT / "target/debug/examples/runtime_observer"
@@ -66,6 +65,8 @@ PACKAGE_FILES = (
     "ApplicationManifest.xml", "RustRuntimeService/ServiceManifest.xml",
     "RustRuntimeService/Config/Settings.xml", "RustRuntimeService/Data/marker.txt",
 )
+EXECUTABLES = {"rust-runtime-app", "runtime_observer"}
+BUNDLE_FILES = EXECUTABLES | {f"package-v{version}/{name}" for version in (1, 2) for name in PACKAGE_FILES}
 
 
 def upgrade_template(directory: Path) -> None:
@@ -85,18 +86,6 @@ def upgrade_template(directory: Path) -> None:
     settings.write(path, encoding="utf-8", xml_declaration=True)
 
 
-def validate_dependency_graph(graph: str) -> None:
-    if not isinstance(graph, str) or not graph.strip():
-        raise RuntimeError("missing application dependency graph")
-    if any(name in graph.lower() for name in ("mssf-core", "mssf-com", "fabricruntime", "fabriccommon")):
-        raise RuntimeError("application dependency graph contains native SF adapters")
-
-
-def digest(path: Path) -> str:
-    with path.open("rb") as file:
-        return hashlib.file_digest(file, "sha256").hexdigest()
-
-
 def built_binaries(target_dir: Path | None = None) -> Binaries:
     app = target_dir / "debug/rust-runtime-app" if target_dir is not None else DEFAULT_APP
     observer = target_dir / "debug/examples/runtime_observer" if target_dir is not None else DEFAULT_OBSERVER
@@ -104,7 +93,7 @@ def built_binaries(target_dir: Path | None = None) -> Binaries:
         if not path.is_file() or path.is_symlink() or not os.access(path, os.X_OK):
             raise RuntimeError(f"missing executable build output: {path}; run cargo build upstream")
     graph = run("cargo", "tree", "--locked", "-p", "rust-runtime-app")
-    validate_dependency_graph(graph)
+    bundle.native_free_graph(graph)
     return Binaries(app, observer, graph)
 
 
@@ -121,65 +110,36 @@ def build_bundle(directory: Path, target_dir: Path | None = None) -> None:
     revision = clean_source_revision()
     binaries = built_binaries() if target_dir is None else built_binaries(target_dir)
     directory.mkdir(parents=True, exist_ok=False)
-    hashes = {}
-    for source, name in ((binaries.app, "rust-runtime-app"), (binaries.observer, "runtime_observer")):
-        destination = directory / name
-        shutil.copy2(source, destination)
-        hashes[name] = digest(destination)
-    for version in (1, 2):
-        destination = directory / f"package-v{version}"
-        shutil.copytree(ROOT / "crates/samples/rust-runtime-app/pkg", destination)
-        if version == 2:
-            upgrade_template(destination)
-        for name in PACKAGE_FILES:
-            relative = f"package-v{version}/{name}"
-            hashes[relative] = digest(directory / relative)
+    templates = ROOT / "crates/samples/rust-runtime-app/pkg"
+    bundle.copy_files(directory, {
+        "rust-runtime-app": binaries.app, "runtime_observer": binaries.observer,
+        **{f"package-v{version}/{name}": templates / name for version in (1, 2) for name in PACKAGE_FILES},
+    })
+    upgrade_template(directory / "package-v2")
+    hashes = {name: digest(directory / name) for name in sorted(BUNDLE_FILES)}
     if clean_source_revision() != revision:
         raise RuntimeError("source changed while building immutable runtime bundle")
     metadata = {"version": BUNDLE_VERSION, "profile": BUNDLE_PROFILE,
                 "dependency_graph": binaries.dependency_graph, "source_revision": revision, "sha256": hashes}
-    (directory / "build-info.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+    with bundle.publish(directory / "build-info.json", metadata):
+        load_bundle(directory)
+        if clean_source_revision() != revision:
+            raise RuntimeError("source changed during runtime bundle validation")
 
 
 def load_bundle(directory: Path) -> Binaries:
+    metadata = bundle.read_manifest(directory, BUNDLE_FILES)
     directory = directory.resolve(strict=True)
-    manifest = directory / "build-info.json"
-    if manifest.is_symlink() or not manifest.is_file() or manifest.stat().st_size>1048576:
-        raise RuntimeError("runtime bundle metadata must be a bounded regular file")
-    metadata = json.loads(manifest.read_text(encoding="utf-8"))
-    if (not isinstance(metadata, dict) or set(metadata) != {"version","profile","dependency_graph","source_revision","sha256"}
-        or metadata.get("version") != BUNDLE_VERSION or metadata.get("profile") != BUNDLE_PROFILE
-        or not isinstance(metadata.get("source_revision"), str)
-        or not re.fullmatch(r"[a-f0-9]{40}", metadata["source_revision"])):
+    if (set(metadata) != {"version", "profile", "dependency_graph", "source_revision", "sha256"}
+            or type(metadata["version"]) is not int or metadata["version"] != BUNDLE_VERSION
+            or metadata["profile"] != BUNDLE_PROFILE or not isinstance(metadata["source_revision"], str)
+            or not re.fullmatch(r"[a-f0-9]{40}", metadata["source_revision"])):
         raise RuntimeError("unsupported runtime binary bundle")
-    graph = metadata.get("dependency_graph")
-    validate_dependency_graph(graph)
-    hashes = metadata.get("sha256")
-    expected_names = {"rust-runtime-app", "runtime_observer"} | {
-        f"package-v{version}/{name}" for version in (1, 2) for name in PACKAGE_FILES
-    }
-    if not isinstance(hashes, dict) or set(hashes) != expected_names:
-        raise RuntimeError("missing runtime binary hashes")
-    entries = []
-    for entry in directory.rglob("*"):
-        entries.append(entry)
-        if len(entries)>64:
-            raise RuntimeError("runtime bundle entry bound")
-    expected_directories = {parent.as_posix() for name in expected_names for parent in Path(name).parents if parent != Path(".")}
-    if any(entry.is_symlink() or not (entry.is_file() or entry.is_dir()) for entry in entries) or {
-        entry.relative_to(directory).as_posix() for entry in entries if entry.is_file()
-    } != expected_names | {"build-info.json"} or {
-        entry.relative_to(directory).as_posix() for entry in entries if entry.is_dir()
-    } != expected_directories:
-        raise RuntimeError("unexpected/symlinked runtime bundle entries")
-    for name, expected in hashes.items():
-        binary = directory / name
-        if binary.is_symlink() or not binary.is_file() or (
-            name in {"rust-runtime-app", "runtime_observer"} and not os.access(binary, os.X_OK)
-        ):
-            raise RuntimeError(f"missing regular executable in runtime bundle: {name}")
-        if not isinstance(expected, str) or not re.fullmatch(r"[a-f0-9]{64}",expected) or digest(binary) != expected:
-            raise RuntimeError(f"runtime bundle binary hash mismatch: {name}")
+    graph = metadata["dependency_graph"]
+    bundle.native_free_graph(graph)
+    bundle.verify_hashes(directory, metadata["sha256"], BUNDLE_FILES, EXECUTABLES)
+    for version in (1, 2):
+        bundle.check_template(directory / f"package-v{version}/ApplicationManifest.xml")
     return Binaries(directory / "rust-runtime-app", directory / "runtime_observer", graph,
                     directory, digest(directory / "build-info.json"), metadata["source_revision"])
 

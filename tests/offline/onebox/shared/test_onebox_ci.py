@@ -804,7 +804,7 @@ class InputTests(ProofFiles):
         self.assertEqual(set(self.built["inputs"]), {
             "bundle_tar", "manifest", "nested_manifest", "app", "observer",
             "native_oracle", "native_archive", "qualification_script", "runtime_script", "suite_manifest",
-            "deployment_script", "commands_script", "observer_script", "polling_script",
+            "deployment_script", "staging_script", "bundle_script", "commands_script", "observer_script", "polling_script",
             "process_script", "standalone_bundle", "v1_client_script", "v1_copy_script",
             "v1_data_loss_script", "v1_wire_script", "v1_workload_script"})
         self.assertEqual(ci.data.load_bundle(self.directory).source_revision, self.current["source"])
