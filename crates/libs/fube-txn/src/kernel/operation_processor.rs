@@ -11,9 +11,13 @@ use super::{
     provider::ProviderDirectory,
     record::RecordKind,
     status::Status,
+    transaction::KernelTransaction,
     version::VersionManager,
 };
-use crate::{internal::IStateProviderManager, ApplyContext, Error, Result, SequenceNumber};
+use crate::{
+    internal::IStateProviderManager, storage::RecoveryOperation, ApplyContext, Error,
+    OperationContext, OperationData, Result, SequenceNumber, TransactionBase,
+};
 use std::sync::{
     atomic::{AtomicI64, Ordering},
     Arc, Mutex, OnceLock,
@@ -155,6 +159,41 @@ pub(super) struct OperationProcessor {
     commit_callback: Mutex<Option<CommitCallback>>,
 }
 
+// Recovery streams redo one operation at a time. Keep transaction locks, not
+// the decoded payloads, through the commit's last Unlock.
+struct RecoveryContexts<'a> {
+    directory: &'a ProviderDirectory,
+    pending: Vec<Applied>,
+}
+
+struct Applied {
+    _transaction: Arc<KernelTransaction>,
+    context: Option<Arc<dyn OperationContext>>,
+}
+
+impl RecoveryContexts<'_> {
+    fn unlock(&mut self) -> Result<()> {
+        let contexts = self
+            .pending
+            .iter_mut()
+            .filter_map(|item| item.context.take());
+        let result = OperationProcessor::unlock_operations(self.directory, contexts, true);
+        self.pending.clear();
+        result.map_err(|error| {
+            self.directory
+                .faults
+                .process_service_error(ProcessingRole::Recovery, error)
+        })
+    }
+}
+
+impl Drop for RecoveryContexts<'_> {
+    fn drop(&mut self) {
+        // Failed Apply, failed reads and abandoned recovery still owe Unlock.
+        let _ = self.unlock();
+    }
+}
+
 impl OperationProcessor {
     pub(super) fn new(
         directory: Arc<ProviderDirectory>,
@@ -274,6 +313,40 @@ impl OperationProcessor {
         }
     }
 
+    pub(super) async fn process_recovery_batch(
+        directory: &ProviderDirectory,
+        batch: impl Iterator<Item = Result<RecoveryOperation>>,
+    ) -> Result<()> {
+        let mut contexts = RecoveryContexts {
+            directory,
+            pending: Vec::new(),
+        };
+        for item in batch {
+            let item = item?;
+            let transaction = KernelTransaction::replay_object(item.transaction_id);
+            let returned = Self::apply_operation(
+                directory,
+                ApplyContext::RecoveryRedo,
+                item.commit_lsn,
+                item.lsn,
+                transaction.clone(),
+                item.operation.metadata,
+                item.operation.redo,
+            )
+            .await
+            .map_err(|error| {
+                directory
+                    .faults
+                    .process_service_error(ProcessingRole::Recovery, error)
+            })?;
+            contexts.pending.push(Applied {
+                _transaction: transaction,
+                context: returned,
+            });
+        }
+        contexts.unlock()
+    }
+
     async fn apply(&self, node: &Arc<RecordNode>, role: ProcessingRole) -> Result<()> {
         if !node.record().is_commit() || node.lsn() <= self.map.covered_prefix() {
             return Ok(());
@@ -284,32 +357,57 @@ impl OperationProcessor {
             ProcessingRole::Recovery => ApplyContext::RecoveryRedo,
             ProcessingRole::Inactive => return Err(Status::InvalidOperation.error()),
         };
-        let transaction = node.transaction().expect("operation has transaction");
-        transaction.set_commit_sequence_number(node.lsn())?;
         let single = matches!(node.record().kind, RecordKind::Begin { single: true, .. });
+        if role == ProcessingRole::Primary || !single {
+            node.transaction()
+                .expect("operation has transaction")
+                .set_commit_sequence_number(node.lsn())?;
+        }
         for constituent in node.constituents()? {
             let transaction = constituent
                 .transaction()
                 .expect("constituent has transaction");
-            if role != ProcessingRole::Primary && !single {
-                transaction.set_commit_sequence_number(node.lsn())?;
-            } else if transaction.get_commit_sequence_number() != node.lsn() {
-                return Err(Error::InvalidInput(
-                    "primary transaction owner/commit LSN mismatch",
-                ));
-            }
             let (metadata, redo) = match &constituent.record().kind {
                 RecordKind::Begin { metadata, redo, .. }
                 | RecordKind::Operation { metadata, redo, .. } => (metadata.clone(), redo.clone()),
                 _ => unreachable!("constituents exclude end"),
             };
-            let returned = self
-                .directory
-                .apply(constituent.lsn(), transaction, context, metadata, redo)
-                .await?;
+            let returned = Self::apply_operation(
+                &self.directory,
+                context,
+                node.lsn(),
+                constituent.lsn(),
+                transaction,
+                metadata,
+                redo,
+            )
+            .await?;
             constituent.replace_context(returned);
         }
         Ok(())
+    }
+
+    async fn apply_operation(
+        directory: &ProviderDirectory,
+        context: ApplyContext,
+        commit_lsn: SequenceNumber,
+        operation_lsn: SequenceNumber,
+        transaction: Arc<dyn TransactionBase>,
+        metadata: Option<OperationData>,
+        redo: Option<OperationData>,
+    ) -> Result<Option<Arc<dyn OperationContext>>> {
+        // A primary shares its decision transaction; decoded operations each
+        // carry their own transaction and must receive the decision LSN.
+        if context != ApplyContext::PrimaryRedo {
+            transaction.set_commit_sequence_number(commit_lsn)?;
+        } else if transaction.get_commit_sequence_number() != commit_lsn {
+            return Err(Error::InvalidInput(
+                "primary transaction owner/commit LSN mismatch",
+            ));
+        }
+        directory
+            .apply(operation_lsn, transaction, context, metadata, redo)
+            .await
     }
 
     pub(super) fn unlock(&self, node: &Arc<RecordNode>) {
@@ -328,11 +426,12 @@ impl OperationProcessor {
             return Ok(());
         }
         if node.lsn() > self.map.covered_prefix() {
-            for constituent in node.constituents()? {
-                if let Some(context) = constituent.take_context() {
-                    self.directory.unlock(context.as_ref())?;
-                }
-            }
+            let chain = node.constituents()?;
+            Self::unlock_operations(
+                &self.directory,
+                chain.iter().filter_map(|record| record.take_context()),
+                false,
+            )?;
         }
         #[cfg(test)]
         if node.record().is_commit() {
@@ -346,6 +445,23 @@ impl OperationProcessor {
             }
         }
         Ok(())
+    }
+
+    fn unlock_operations(
+        directory: &ProviderDirectory,
+        contexts: impl Iterator<Item = Arc<dyn OperationContext>>,
+        drain_on_error: bool,
+    ) -> Result<()> {
+        let mut result = Ok(());
+        for context in contexts {
+            result = result.and(directory.unlock(context.as_ref()));
+            // Live records retain untouched slots. A streamed recovery batch
+            // has no other owner to release later contexts on failure.
+            if result.is_err() && !drain_on_error {
+                break;
+            }
+        }
+        result
     }
 
     #[cfg(test)]

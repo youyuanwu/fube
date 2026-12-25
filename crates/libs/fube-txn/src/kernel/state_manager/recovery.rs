@@ -6,11 +6,10 @@
 
 use super::{Metadata, Provider, ProviderDirectory, ProviderMode, Registry, StateManager};
 use crate::{
-    internal::IStateProviderManager,
-    kernel::transaction::KernelTransaction,
-    storage::{CheckpointFiles, RecoveryOperation, RecoveryPlan, StateManagerCheckpoint},
-    ApplyContext, Cancellation, Error, IStateProvider2, IStateProvider2Factory,
-    ITransactionalReplicator, OperationContext, ProviderWorker, Result, TransactionBase,
+    kernel::operation_processor::OperationProcessor,
+    storage::{CheckpointFiles, RecoveryPlan, StateManagerCheckpoint},
+    Cancellation, Error, IStateProvider2, IStateProvider2Factory, ITransactionalReplicator,
+    ProviderWorker, Result,
 };
 use std::{path::Path, sync::Arc};
 use uuid::Uuid;
@@ -116,14 +115,7 @@ impl StateManager {
         self.restore_checkpoint(plan.info().complete_checkpoint.is_none(), &self.worker)
             .await?;
         for batch in plan.commits() {
-            let mut contexts = ApplyContexts {
-                directory: &self.directory,
-                pending: Vec::new(),
-            };
-            for item in batch? {
-                contexts.apply(item?).await?;
-            }
-            contexts.unlock()?;
+            OperationProcessor::process_recovery_batch(&self.directory, batch?).await?;
             if self.registry.metadata.has_staged() {
                 return Err(Error::InvalidInput(
                     "incomplete recovered provider hierarchy",
@@ -206,56 +198,5 @@ impl StateManager {
             provider.recover_checkpoint(Cancellation::default()).await?;
         }
         Ok(())
-    }
-}
-
-struct ApplyContexts<'a> {
-    directory: &'a ProviderDirectory,
-    pending: Vec<Applied>,
-}
-
-struct Applied {
-    // Keep transaction-owned lock contexts alive until the whole batch unlocks.
-    _transaction: Arc<KernelTransaction>,
-    context: Option<Arc<dyn OperationContext>>,
-}
-
-impl ApplyContexts<'_> {
-    async fn apply(&mut self, item: RecoveryOperation) -> Result<()> {
-        let transaction = KernelTransaction::replay_object(item.transaction_id);
-        transaction.set_commit_sequence_number(item.commit_lsn)?;
-        let context = self
-            .directory
-            .apply(
-                item.lsn,
-                transaction.clone(),
-                ApplyContext::RecoveryRedo,
-                item.operation.metadata,
-                item.operation.redo,
-            )
-            .await?;
-        self.pending.push(Applied {
-            _transaction: transaction,
-            context,
-        });
-        Ok(())
-    }
-
-    fn unlock(&mut self) -> Result<()> {
-        let mut result = Ok(());
-        for applied in &mut self.pending {
-            if let Some(context) = applied.context.take() {
-                result = result.and(self.directory.unlock(context.as_ref()));
-            }
-        }
-        self.pending.clear();
-        result
-    }
-}
-
-impl Drop for ApplyContexts<'_> {
-    fn drop(&mut self) {
-        // A failed Apply or abandoned future still owns earlier contexts.
-        let _ = self.unlock();
     }
 }

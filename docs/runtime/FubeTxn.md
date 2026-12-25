@@ -196,8 +196,8 @@ A returned context replaces the original; a null result preserves it.
 | Completion | Apply may precede quorum. Wait for both, then attempt Unlock even on failure. | Normal replay includes Unlock before the next group. |
 | Stable progress | Successful barrier's own LSN after Apply and quorum. | Advertised stable LSN after barrier Apply. |
 
-Unlock takes each context before calling the provider. Failure stops the
-traversal and faults the processor without rewriting an already determined
+Unlock takes each context before calling the provider. For live records,
+failure stops the traversal and faults the processor without rewriting an already determined
 transaction result. **Commit does not dispose the transaction.** Dispose
 releases retained name locks and reader registrations. During a role change,
 new application work is fenced but Dispose can still unregister readers.
@@ -544,9 +544,12 @@ for the next checkpoint. A selected but not yet reclaimed head still waits
 for stability and a marker.
 
 Providers initialize against the same transactional replicator during recovery.
-They share its registry, transaction manager and version manager. Recovery
-uses the same Complete, Recover, redo and Unlock sequence as standalone
-provider recovery. Only after success does it mark a missing CompleteCheckpoint
+They share its registry, transaction manager and version manager. After
+Complete and Recover, hosted and standalone recovery use the [operation
+processor](../../crates/libs/fube-txn/src/kernel/operation_processor.rs)
+for the same commit-LSN assignment, Apply and Unlock as live records. A
+recovery callback error latches the first service error without reporting
+a partition fault. Only after success does hosted Open mark a missing CompleteCheckpoint
 and append Recovered. A provider failure aborts opened objects and leaves the
 log available for retry. RemovingState is not reopened for writes.
 
@@ -733,6 +736,9 @@ Apply by ID. `metadata()` includes retained deletes; `get()` does not.
 For each committed transaction, dispatch `RecoveryRedo` with the original
 operation LSN and the transaction's commit LSN. Unlock returned contexts in
 operation order after the chain, including earlier contexts when Apply fails.
+Unlike live records, streamed batches have no retained log nodes to hold
+unprocessed contexts. They drain all returned contexts even after an Unlock
+failure or cancellation, retaining transaction locks until the drain finishes.
 Recovery errors abort opened providers rather than exposing partial state.
 Standalone Close runs in reverse Open order and falls back to Abort on failure.
 Dropping the session or an unfinished Close aborts the remaining opened

@@ -1887,6 +1887,48 @@ async fn first_multi_apply_failure_retains_all_originals_and_suppresses_remainin
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn abandoned_recovery_apply_drains_prior_contexts_and_latches_the_first_unlock_error() {
+    use super::operation_processor::OperationProcessor;
+    use crate::storage::{Operation, RecoveryOperation};
+
+    let (manager, point) = fixture_with(
+        ProcessingRole::Recovery,
+        0,
+        Arc::new(RetryRuntime::default()),
+    );
+    point.inject_apply(ApplyPlan::default());
+    point.inject_apply(ApplyPlan::default());
+    point.inject_apply(ApplyPlan {
+        gate: Some(Completion::new()),
+        ..ApplyPlan::default()
+    });
+    point.inject_unlock(Err(Status::InvalidOperation.error()));
+    point.inject_unlock(Err(Status::InvalidParameter.error()));
+    let batch = (2..=4).map(|lsn| {
+        Ok(RecoveryOperation {
+            transaction_id: 800,
+            lsn,
+            commit_lsn: 5,
+            operation: Operation {
+                redo: Some(PointProvider::payload(lsn, 100)),
+                ..Default::default()
+            }
+            .named(7)?,
+        })
+    });
+    tokio::select! {
+        biased;
+        result = OperationProcessor::process_recovery_batch(&manager.directory, batch) =>
+            panic!("third Apply should be pending: {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+    assert_eq!(applies(&point), [(2, 5, 800), (3, 5, 800), (4, 5, 800)]);
+    assert_eq!(unlocks(&point).len(), 2);
+    code(manager.recovery_result(), Status::InvalidOperation);
+    assert!(manager.faults.reported().is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn recovery_service_apply_unlock_and_log_failures_surface_exact_status_without_report_fault()
 {
     for boundary in ["apply", "unlock", "flush"] {

@@ -1092,6 +1092,84 @@ async fn rejected_primary(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn durable_redo_latches_apply_failure_and_unlocks_the_spanning_chain_without_reporting() {
+    use crate::kernel::point_provider::PointEvent;
+
+    let disk = Disk::interrupted(Uuid::new_v4());
+    {
+        let mut log = disk.log();
+        let stream = log.dedicated_stream(&disk.log_path()).unwrap();
+        let mut writer = PhysicalLogWriter::resume(&mut log, stream).unwrap();
+        let mut bad = point(7);
+        bad.redo = None;
+        writer
+            .append(RecordData::Operation {
+                transaction_id: 12,
+                operation: bad,
+            })
+            .unwrap();
+        writer
+            .append(RecordData::End {
+                transaction_id: 12,
+                committed: true,
+            })
+            .unwrap();
+        writer.flush().unwrap();
+    }
+    let factory = Factory::new();
+    let replica = rejected_primary(&disk, factory.clone(), OpenMode::Existing, 2).await;
+    assert!(matches!(
+        replica.logging.recovery_result(),
+        Err(Error::InvalidInput("point fixture requires redo data"))
+    ));
+    assert!(replica.logging.faults.reported().is_empty());
+    let events = factory.state.lock().unwrap().objects[NAME].point.events();
+    assert!(
+        matches!(
+            &events[..],
+            [
+                PointEvent::Apply {
+                    operation: 6,
+                    commit: 6,
+                    ..
+                },
+                PointEvent::Unlock {
+                    transaction: 13,
+                    ..
+                },
+                PointEvent::Apply {
+                    operation: 3,
+                    commit: 8,
+                    role: ApplyContext::RecoveryRedo,
+                    ..
+                },
+                PointEvent::Apply {
+                    operation: 5,
+                    commit: 8,
+                    role: ApplyContext::RecoveryRedo,
+                    ..
+                },
+                PointEvent::Unlock {
+                    transaction: 12,
+                    ..
+                },
+                PointEvent::Unlock {
+                    transaction: 12,
+                    ..
+                }
+            ]
+        ),
+        "{events:?}"
+    );
+    let log = disk.log();
+    let reader = disk.reader(&log);
+    let Recovery::Replay(plan) = reader.recover().unwrap() else {
+        panic!()
+    };
+    assert!(plan.info().complete_checkpoint.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn provider_failure_aborts_opened_objects_without_marking_completion() {
     let disk = Disk::interrupted(Uuid::new_v4());
     let providers = Factory::new();
