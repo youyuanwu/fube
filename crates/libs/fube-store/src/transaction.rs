@@ -20,7 +20,7 @@ use fube_txn::{
 };
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Weak},
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 use tokio::time::Instant;
@@ -48,11 +48,24 @@ pub(crate) struct Session<K, V> {
     prime: Option<Mode>,
 }
 
+impl<K, V> Session<K, V> {
+    pub(crate) fn holds_prime_lock(&self) -> bool {
+        self.prime.is_some()
+    }
+}
+
 pub(crate) struct Lease<K, V> {
     store: Weak<Store<K, V>>,
     transaction: Weak<dyn TransactionBase>,
     id: i64,
+    settings: Mutex<ReadSettings>,
     busy: Arc<tokio::sync::Mutex<()>>,
+}
+
+#[derive(Clone, Copy)]
+struct ReadSettings {
+    isolation: ReadIsolationLevel,
+    hints: LockingHints,
 }
 
 impl<K, V> Lease<K, V> {
@@ -85,13 +98,11 @@ impl<K: Send + Sync + 'static, V: 'static> LockContext for Lease<K, V> {
 }
 
 /// Store-local view of one replicator transaction. Repeated bindings share
-/// locks and pending writes. As with V2, use a transaction serially.
+/// settings, locks and pending writes. As with V2, use a transaction serially.
 pub struct StoreTransaction<K, V> {
     store: Arc<Store<K, V>>,
     tx: Arc<dyn Transaction>,
-    lease: Option<Arc<Lease<K, V>>>,
-    pub read_isolation_level: ReadIsolationLevel,
-    pub locking_hints: LockingHints,
+    lease: Arc<Lease<K, V>>,
 }
 
 fn active(tx: &dyn TransactionBase) -> Result<()> {
@@ -127,36 +138,32 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
         tx: Arc<dyn Transaction>,
     ) -> Result<StoreTransaction<K, V>> {
         active(tx.as_ref())?;
-        let primary = self.check_access(false)? == ReplicaRole::Primary;
-        if primary != tx.get_is_primary_transaction() {
-            return Err(Error::new(
-                ErrorKind::InvalidState,
-                "transaction role changed",
-            ));
-        }
-        let lease = if primary {
-            Some(self.session(tx.clone())?)
-        } else {
-            None
-        };
+        self.check_access(false)?;
+        let lease = self.session(tx.clone())?;
         Ok(StoreTransaction {
             store: self.clone(),
             tx,
             lease,
-            locking_hints: LockingHints::None,
-            read_isolation_level: if primary {
-                ReadIsolationLevel::ReadRepeatable
-            } else {
-                ReadIsolationLevel::Snapshot
-            },
         })
     }
 
     fn session(&self, tx: Arc<dyn TransactionBase>) -> Result<Arc<Lease<K, V>>> {
         let id = tx.get_transaction_id();
         let mut state = self.state.lock().unwrap();
-        if !state.open || state.role != ReplicaRole::Primary {
+        if !state.open
+            || !matches!(
+                state.role,
+                ReplicaRole::Primary | ReplicaRole::ActiveSecondary
+            )
+        {
             return Err(Error::Closed);
+        }
+        let primary = state.role == ReplicaRole::Primary;
+        if primary != tx.get_is_primary_transaction() {
+            return Err(Error::new(
+                ErrorKind::InvalidState,
+                "transaction role changed",
+            ));
         }
         if let Some(session) = state.sessions.get(&id) {
             if !session.lease.transaction.ptr_eq(&Arc::downgrade(&tx)) {
@@ -168,9 +175,21 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
             store: self.this.clone(),
             id,
             transaction: Arc::downgrade(&tx),
+            settings: Mutex::new(ReadSettings {
+                isolation: if primary {
+                    ReadIsolationLevel::ReadRepeatable
+                } else {
+                    ReadIsolationLevel::Snapshot
+                },
+                hints: LockingHints::None,
+            }),
             busy: Arc::default(),
         });
-        tx.add_lock_context(lease.clone())?;
+        fube_txn::extensions::add_provider_lock_context(
+            self.owner()?.as_ref(),
+            tx.as_ref(),
+            lease.clone(),
+        )?;
         state.sessions.insert(
             id,
             Session {
@@ -189,83 +208,118 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
         tx: Arc<dyn TransactionBase>,
         cancel: Cancellation,
     ) -> Result<()> {
+        self.check_access(true)?;
         let lease = self.session(tx)?;
-        self.acquire(
-            &lease,
-            None,
-            Mode::Exclusive,
-            deadline(Some(Duration::from_secs(10)))?,
-            &cancel,
-        )
-        .await
+        let until = Instant::now() + Duration::from_secs(1);
+        self.acquire(&lease, None, Mode::Exclusive, Some(until), &cancel)
+            .await?;
+        check_cancel(&cancel)?;
+        if Instant::now() >= until {
+            return Err(Error::Timeout);
+        }
+        Ok(())
     }
 }
 
 impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreTransaction<K, V> {
-    fn enter(&self) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>> {
-        active(self.tx.as_ref())?;
-        self.lease
-            .as_ref()
-            .map(|lease| {
-                lease.busy.clone().try_lock_owned().map_err(|_| {
-                    Error::new(ErrorKind::InvalidState, "concurrent TStore transaction use")
-                })
-            })
-            .transpose()
+    pub fn read_isolation_level(&self) -> ReadIsolationLevel {
+        self.lease.settings.lock().unwrap().isolation
     }
 
-    fn writes<'a>(&self, state: &'a crate::State<K, V>) -> Result<Option<&'a BTreeMap<K, Item>>> {
-        let Some(lease) = &self.lease else {
-            return Ok(None);
-        };
-        let session = state.sessions.get(&lease.id).ok_or(Error::Closed)?;
-        if !Arc::ptr_eq(&session.lease, lease) || session.prime == Some(Mode::Exclusive) {
+    pub fn set_read_isolation_level(&self, level: ReadIsolationLevel) {
+        self.lease.settings.lock().unwrap().isolation = level;
+    }
+
+    pub fn locking_hints(&self) -> LockingHints {
+        self.lease.settings.lock().unwrap().hints
+    }
+
+    pub fn set_locking_hints(&self, hints: LockingHints) {
+        self.lease.settings.lock().unwrap().hints = hints;
+    }
+
+    /// Close all aliases of this store transaction. Admitted writes and
+    /// removal must retain their locks until V2 Unlock or disposal.
+    pub fn close(&self) -> Result<()> {
+        let _guard = self.reserve()?;
+        {
+            let state = self.store.state.lock().unwrap();
+            let Some(session) = state.sessions.get(&self.lease.id) else {
+                return Ok(());
+            };
+            if !Arc::ptr_eq(&session.lease, &self.lease) {
+                return Ok(());
+            }
+            if !session.writes.is_empty() || session.prime == Some(Mode::Exclusive) {
+                return Err(Error::new(
+                    ErrorKind::InvalidState,
+                    "TStore transaction has pending writes",
+                ));
+            }
+        }
+        self.lease.unlock()
+    }
+
+    fn reserve(&self) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        self.lease
+            .busy
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| Error::new(ErrorKind::InvalidState, "concurrent TStore transaction use"))
+    }
+
+    fn enter(&self) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        active(self.tx.as_ref())?;
+        let guard = self.reserve()?;
+        self.writes(&self.store.state.lock().unwrap())?;
+        Ok(guard)
+    }
+
+    fn writes<'a>(&self, state: &'a crate::State<K, V>) -> Result<&'a BTreeMap<K, Item>> {
+        if !state.open {
             return Err(Error::Closed);
         }
-        Ok(Some(&session.writes))
+        let session = state.sessions.get(&self.lease.id).ok_or(Error::Closed)?;
+        if !Arc::ptr_eq(&session.lease, &self.lease) || session.prime == Some(Mode::Exclusive) {
+            return Err(Error::Closed);
+        }
+        Ok(&session.writes)
     }
 
     fn pending(&self, key: &K) -> Result<Option<Item>> {
         let state = self.store.state.lock().unwrap();
-        Ok(self
-            .writes(&state)?
-            .and_then(|writes| writes.get(key))
-            .cloned())
+        Ok(self.writes(&state)?.get(key).cloned())
     }
 
-    /// Returns (commit LSN, value). Pending writes have version zero.
-    pub async fn conditional_get(
+    async fn read_item(
         &self,
         key: &K,
         timeout: Option<Duration>,
         cancel: Cancellation,
-    ) -> Result<Option<(i64, V)>> {
-        let _guard = self.enter()?;
+    ) -> Result<Option<Item>> {
         check_cancel(&cancel)?;
         self.store.check_access(false)?;
         let item = if let Some(item) = self.pending(key)? {
             Some(item)
         } else {
-            let visibility = match self.read_isolation_level {
+            let settings = *self.lease.settings.lock().unwrap();
+            let visibility = match settings.isolation {
                 ReadIsolationLevel::Snapshot => {
-                    if let Some(lease) = &self.lease {
-                        self.store
-                            .acquire(lease, None, Mode::Shared, deadline(timeout)?, &cancel)
-                            .await?;
-                    }
+                    self.store
+                        .acquire(&self.lease, None, Mode::Shared, deadline(timeout)?, &cancel)
+                        .await?;
                     self.tx.get_visibility_sequence_number().await?
                 }
                 ReadIsolationLevel::ReadRepeatable => {
-                    let lease = self
-                        .lease
-                        .as_ref()
-                        .ok_or(Error::InvalidInput("secondary requires snapshot reads"))?;
-                    let mode = match self.locking_hints {
+                    if !self.tx.get_is_primary_transaction() {
+                        return Err(Error::InvalidInput("secondary requires snapshot reads"));
+                    }
+                    let mode = match settings.hints {
                         LockingHints::None => Mode::Shared,
                         LockingHints::UpdateLock => Mode::Update,
                     };
                     self.store
-                        .acquire(lease, Some(key), mode, deadline(timeout)?, &cancel)
+                        .acquire(&self.lease, Some(key), mode, deadline(timeout)?, &cancel)
                         .await?;
                     i64::MAX
                 }
@@ -277,7 +331,18 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreTransaction<K, V> 
             self.writes(&state)?;
             state.versions.read(key, visibility).cloned()
         };
-        match item {
+        Ok(item)
+    }
+
+    /// Returns (commit LSN, value). Pending writes have version zero.
+    pub async fn conditional_get(
+        &self,
+        key: &K,
+        timeout: Option<Duration>,
+        cancel: Cancellation,
+    ) -> Result<Option<(i64, V)>> {
+        let _guard = self.enter()?;
+        match self.read_item(key, timeout, cancel).await? {
             Some(Item {
                 version,
                 value: Some(value),
@@ -287,13 +352,18 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreTransaction<K, V> 
         }
     }
 
+    /// Native ReadMode::Off: retain the read's isolation without loading the value.
     pub async fn contains_key(
         &self,
         key: &K,
         timeout: Option<Duration>,
         cancel: Cancellation,
     ) -> Result<bool> {
-        Ok(self.conditional_get(key, timeout, cancel).await?.is_some())
+        let _guard = self.enter()?;
+        Ok(self
+            .read_item(key, timeout, cancel)
+            .await?
+            .is_some_and(|row| row.value.is_some()))
     }
 
     pub async fn add(
@@ -340,10 +410,10 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreTransaction<K, V> 
         timeout: Option<Duration>,
         cancel: Cancellation,
     ) -> Result<bool> {
-        let _guard = self.enter()?;
+        let guard = Arc::new(self.enter()?);
         check_cancel(&cancel)?;
         self.store.check_access(true)?;
-        let lease = self.lease.as_ref().ok_or(Error::Closed)?;
+        let lease = &self.lease;
         let until = deadline(timeout)?;
         let item = Item {
             kind,
@@ -389,6 +459,8 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreTransaction<K, V> 
             check_cancel(&cancel)?;
             let tx = self.tx.clone();
             let store = self.store.clone();
+            let admission = guard.clone();
+            let original = self.lease.clone();
             let (key, item, metadata, redo) =
                 (key.clone(), item.clone(), metadata.clone(), redo.clone());
             let result = self
@@ -396,12 +468,14 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreTransaction<K, V> 
                 .execution
                 .try_reserve()?
                 .run_owned(move || {
+                    let _guard = admission;
                     store.check_access(true)?;
                     tx.add_operation(Some(metadata), None, Some(redo), store.id, None)?;
                     let mut state = store.state.lock().unwrap();
                     let session = state
                         .sessions
                         .get_mut(&tx.get_transaction_id())
+                        .filter(|session| Arc::ptr_eq(&session.lease, &original))
                         .ok_or_else(|| Error::Closed.uncertain())?;
                     session.writes.insert(key, item);
                     Ok(())

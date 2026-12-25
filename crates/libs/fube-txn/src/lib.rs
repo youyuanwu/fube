@@ -75,3 +75,26 @@ pub use types::{
 pub fn is_retriable_admission_error(error: &Error) -> bool {
     !error.is_uncertain() && kernel::status::retryable(error)
 }
+
+/// Rust integration helpers outside the native transaction interfaces.
+pub mod extensions {
+    use super::{
+        kernel::runtime_owner::ProviderOwner, Error, ITransactionalReplicator, LockContext, Result,
+        TransactionBase,
+    };
+    use std::{any::Any, sync::Arc};
+
+    /// Attach a provider lock only to a transaction created by this replica.
+    /// This checks shared identity without exposing the transaction manager.
+    pub fn add_provider_lock_context(
+        replicator: &dyn ITransactionalReplicator,
+        transaction: &dyn TransactionBase,
+        context: Arc<dyn LockContext>,
+    ) -> Result<()> {
+        let owner = (replicator as &dyn Any)
+            .downcast_ref::<ProviderOwner>()
+            .ok_or(Error::InvalidInput("unknown transactional replicator"))?;
+        owner.validate_transaction(transaction)?;
+        transaction.add_lock_context(context)
+    }
+}

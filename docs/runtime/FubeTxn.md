@@ -196,6 +196,13 @@ map. SF's source retries failed End calls while eligible.
 
 ## Provider ownership
 
+`TransactionBase::AddLockContext` is independent of write admission: primary
+and secondary transactions can both register disposal work. For the volatile
+runtime, the Rust-only `extensions::add_provider_lock_context` helper checks
+the replica's transaction object before delegating to that operation. The
+registry uses the same check before accepting transactional mutations.
+No transaction-manager lookup is exposed on the native interfaces.
+
 The registry coordinates transactions, replay and copy packets. The metadata
 manager owns provider identities, pending and deleted rows, child staging,
 checkpoint snapshots and name locks. A newly admitted GetOrAdd is not a commit.

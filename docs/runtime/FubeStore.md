@@ -32,7 +32,8 @@ result?;
 disposal?;
 ```
 
-Always use a transaction from the same replica. Use it serially and explicitly
+Use a transaction created by the same replica. Binding checks the actual V2
+transaction object, not just its ID or role. Use it serially and explicitly
 dispose it, including on failure. Dropping a pending call does not prove
 rollback. `None` is an infinite timeout; zero allows an immediate lock attempt.
 Use finite timeouts for competing upgrades or transactions taking keys in
@@ -42,7 +43,7 @@ different orders. There is no deadlock detector.
 
 | Native source | Rust behavior |
 |---|---|
-| `IStore.h`, `Store.h:378-445`, `StoreTransaction.h:310-330` | [Transaction binding](../../crates/libs/fube-store/src/transaction.rs) shares a primary write set and lock context per store and transaction. V2 Unlock and disposal release the same context idempotently. |
+| `IStoreTransaction.h`, `Store.h:378-445`, `StoreTransaction.h:310-330` | [Transaction binding](../../crates/libs/fube-store/src/transaction.rs) shares properties, locks and the write set per store and transaction. V2 Unlock and disposal release the same context idempotently. |
 | `Store.h:447-959,4081-4194` | Exclusive writes, shared repeatable reads (including absent keys), read-your-writes before committed lookup, and an exclusive store lock for removal. Conflicts are checked against the bounded set of transaction owners using ordered keys rather than CRC lock resources. |
 | `Store.h:4427-4516` | A synchronous V2 admission runs on the service execution lane. Only accepted operations enter the write set. Retry uses V2's four transient admission statuses, not generic exhaustion or uncertain results. |
 | `MetadataOperationData.cpp`, `RedoUndoOperationData.cpp` | [Operation data](../../crates/libs/fube-store/src/codec.rs) uses version 1, transaction ID, modification byte, key-presence flag and a separate serialized key. Redo carries two segment counts and, except for removal, one value segment. |
@@ -52,10 +53,29 @@ different orders. There is no deadlock detector.
 Pending writes have version zero. Duplicate Add reports write conflict.
 Conditional update and remove return false for a missing key or a mismatched
 nonnegative version; `None` skips the version check. `count` is best effort.
+`contains_key` follows `Store.h:810-819,2864` (`ReadMode::Off`). It uses the
+same locks, pending writes and snapshot visibility as `conditional_get` but
+does not deserialize the value.
+
+## Store transaction lifetime
+
+Repeated `create_or_find_transaction` calls for the same live transaction
+share `read_isolation_level()` and `locking_hints()` properties. Their setters
+affect subsequent operations through every binding. Closing a store transaction
+with `view.close()` releases its read locks and invalidates its aliases, not
+the underlying V2 transaction. A later binding gets fresh defaults. Repeated
+Close on an old binding cannot release a new binding's locks.
+
+Rust rejects early Close with an operation, admitted write or removal still
+outstanding. This protects the state needed by Apply and Unlock. Finish the
+V2 transaction and dispose it instead. A role change invalidates old bindings.
+Provider Close fences new work, wakes blocked requests and waits up to ten
+seconds for store-wide lock holders, as in `Store.h:1735-1778`. Abort does
+not wait for that drain.
 
 ## Key locking and upgrades
 
-Set `view.locking_hints = LockingHints::UpdateLock` before a repeatable
+Call `view.set_locking_hints(LockingHints::UpdateLock)` before a repeatable
 read when the transaction intends to modify that key. As in
 `Store.h:4159-4187`, this selects an update lock instead of a shared one.
 Snapshot reads do not request key locks. Writes always request exclusive
@@ -74,12 +94,20 @@ in order among conversions. Timeout, cancellation and dropping a waiting
 future remove its queue entry without releasing earlier grants. This does
 not undo an operation already admitted to V2.
 
+Removal uses a separate store-wide reader/writer lock, not a key conversion.
+As in `Store.h:2080-2115` and `utilities/ReaderWriterAsyncLock.cpp:256-365`,
+`PrepareForRemove` has a one-second exclusive-lock budget. Existing readers
+may continue, but a queued removal blocks new readers. An earlier point read
+or write in the removing transaction itself also prevents exclusive access.
+Dispose that transaction and retry removal in a fresh transaction.
+
 ## Visibility and retention
 
-The primary defaults to repeatable reads. Set `read_isolation_level` on a
-view to `Snapshot` to use the transaction's lazily registered visibility LSN.
-Readable active secondaries use snapshots only. They do not register primary
-lock contexts.
+The primary defaults to repeatable reads. Call
+`view.set_read_isolation_level(ReadIsolationLevel::Snapshot)` to use the
+transaction's lazily registered visibility LSN. Readable active secondaries
+use snapshots only. They register a cleanup context on the transaction but
+cannot write or acquire repeatable-read key locks.
 
 The [version index](../../crates/libs/fube-store/src/versions.rs) follows
 `DifferentialStoreComponent.h:116-228` and `ConsolidationManager.h:537-625`.
@@ -103,7 +131,7 @@ and checkpoint images consume memory independently of the V2 log.
 
 ## Snapshot enumeration
 
-Set `view.read_isolation_level = ReadIsolationLevel::Snapshot` before creating
+Call `view.set_read_isolation_level(ReadIsolationLevel::Snapshot)` before creating
 a cursor. Both `create_key_enumerator(first, last)` and
 `create_enumerator(first, last)` use inclusive bounds in key comparison order.
 `None` leaves that end unbounded. Reversed bounds and repeatable-read views

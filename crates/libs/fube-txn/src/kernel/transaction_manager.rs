@@ -130,6 +130,20 @@ impl TransactionManager {
             .and_then(Weak::upgrade)
     }
 
+    pub(super) fn validate_owner(&self, transaction: &dyn TransactionBase) -> Result<()> {
+        if !self
+            .owner(transaction.get_transaction_id())
+            .is_some_and(|owned| {
+                std::ptr::addr_eq(Arc::as_ptr(&owned), transaction) && !owned.is_disposed()
+            })
+        {
+            return Err(Error::InvalidInput(
+                "transaction does not belong to this replica",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn admit_borrowed(
         &self,
         transaction: &dyn Transaction,

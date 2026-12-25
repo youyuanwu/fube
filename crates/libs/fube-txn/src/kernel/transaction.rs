@@ -340,9 +340,8 @@ impl TransactionBase for KernelTransaction {
             .map_err(|_| Error::InvalidInput("native commit LSN already assigned"))
     }
     fn add_lock_context(&self, context: Arc<dyn LockContext>) -> Result<()> {
-        if !self.primary {
-            return Err(Status::TransactionNotActive.error());
-        }
+        // TransactionBase.cpp:243-257 gates writes, not lock registration.
+        // Secondary readers also retire provider contexts on Dispose.
         let mut locks = self.locks.lock().expect("locks poisoned");
         let limits = self.limits.lock().unwrap().clone();
         if limits.is_some() && locks.len() >= 64 {

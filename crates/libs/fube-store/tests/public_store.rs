@@ -15,7 +15,10 @@ use fube_store::{
 use fube_txn::*;
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 use tokio::sync::oneshot;
@@ -32,8 +35,26 @@ const SWAP: Epoch = Epoch {
     configuration_number: 2 << 32,
 };
 type Map = Store<i32, Vec<u8>>;
-type Created =
-    Mutex<Option<oneshot::Sender<(VolatileTransactionalReplicator, NativeRuntimeIntegration)>>>;
+type Created = Mutex<Option<oneshot::Sender<Opened>>>;
+
+struct Opened {
+    owner: VolatileTransactionalReplicator,
+    native: NativeRuntimeIntegration,
+    buffers: Arc<CountingBuffers>,
+}
+
+#[derive(Default)]
+struct CountingBuffers(AtomicUsize);
+
+impl StateSerializer<Vec<u8>> for CountingBuffers {
+    fn write(&self, value: &Vec<u8>) -> Result<Vec<u8>> {
+        BufferSerializer.write(value)
+    }
+    fn read(&self, bytes: &[u8]) -> Result<Vec<u8>> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        BufferSerializer.read(bytes)
+    }
+}
 
 type Handler = Arc<dyn IDictionaryChangeHandler<i32, Vec<u8>>>;
 struct Factory(NativeIntegrationProvider, Arc<Created>, Option<Handler>);
@@ -77,11 +98,12 @@ impl IStatefulServiceReplica for Replica {
     ) -> ApiFuture<'_, Box<dyn IPrimaryReplicator>> {
         Box::pin(async move {
             mode.validate()?;
+            let buffers = Arc::new(CountingBuffers::default());
             let factory = StoreFactory::new(
                 TYPE.into(),
                 self.0.execution(),
                 Arc::new(Int32Serializer),
-                Arc::new(BufferSerializer),
+                buffers.clone(),
             );
             let factory: Arc<dyn IStateProvider2Factory> = match &self.2 {
                 Some(handler) => Arc::new(ObservedFactory(factory, handler.clone())),
@@ -112,7 +134,11 @@ impl IStatefulServiceReplica for Replica {
                 .unwrap()
                 .take()
                 .unwrap()
-                .send((owner, self.0.clone()))
+                .send(Opened {
+                    owner,
+                    native: self.0.clone(),
+                    buffers,
+                })
                 .map_err(|_| Error::Closed)?;
             Ok(control)
         })
@@ -130,6 +156,7 @@ struct Fixture {
     host: Arc<Host>,
     owner: VolatileTransactionalReplicator,
     native: NativeRuntimeIntegration,
+    buffers: Arc<CountingBuffers>,
 }
 
 impl Fixture {
@@ -154,11 +181,16 @@ impl Fixture {
             Box::new(Factory(native, Arc::new(Mutex::new(Some(send))), handler))
         })
         .await;
-        let (owner, native) = recv.await.unwrap();
+        let Opened {
+            owner,
+            native,
+            buffers,
+        } = recv.await.unwrap();
         Self {
             host,
             owner,
             native,
+            buffers,
         }
     }
     fn root(&self) -> Arc<dyn ITransactionalReplicator> {
@@ -385,8 +417,8 @@ async fn verify_replicas(replicas: [&Fixture; 3], epoch: Epoch, receipts: &Recei
         );
         assert_eq!(root.get_current_epoch().unwrap(), epoch);
         assert_eq!(replica.store().count(), receipts.current.len());
-        let (tx, mut view) = replica.begin();
-        view.read_isolation_level = ReadIsolationLevel::Snapshot;
+        let (tx, view) = replica.begin();
+        view.set_read_isolation_level(ReadIsolationLevel::Snapshot);
         let mut cursor = view.create_enumerator(None, None).await.unwrap();
         for (key, &marker) in &receipts.current {
             assert!(cursor.move_next(Cancellation::default()).await.unwrap());
@@ -421,6 +453,11 @@ async fn three_replicas_reclaim_across_primary_swap_and_replacement_copy() {
     for replica in [&original, &target, &third] {
         verify_checkpoint(replica, &receipts, 0).await;
     }
+    let (reader, secondary_view) = target.begin();
+    assert!(secondary_view
+        .contains_key(&1, None, Cancellation::default())
+        .await
+        .unwrap());
     let peer = third.descriptor(ActiveSecondary);
     let old = original.descriptor(Primary);
     original
@@ -447,6 +484,15 @@ async fn three_replicas_reclaim_across_primary_swap_and_replacement_copy() {
         .await
         .expect("promote caught-up secondary");
     target.configure(SWAP, &[&original, &third]).await;
+    assert!(secondary_view
+        .contains_key(&1, None, Cancellation::default())
+        .await
+        .is_err());
+    assert!(target
+        .store()
+        .create_or_find_transaction(reader.clone())
+        .is_err());
+    reader.dispose().unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         while target.root().get_last_stable_sequence_number().unwrap() <= before {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -666,6 +712,110 @@ async fn callback_error_fails_apply_instead_of_reporting_commit_success() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn foreign_transaction_cannot_bind_to_another_primary() {
+    let local = Fixture::primary(Uuid::new_v4()).await;
+    let other = Fixture::primary(Uuid::new_v4()).await;
+    let tx = local.root().create_transaction().unwrap();
+    assert!(other
+        .store()
+        .create_or_find_transaction(tx.clone())
+        .is_err());
+    assert!(other
+        .root()
+        .remove(tx.clone(), NAME.into(), None, Cancellation::default())
+        .await
+        .is_err());
+    let view = local
+        .store()
+        .create_or_find_transaction(tx.clone())
+        .unwrap();
+    view.add(1, vec![1], None, Cancellation::default())
+        .await
+        .unwrap();
+    commit(&tx).await;
+    assert_eq!(local.store().count(), 1);
+    assert_eq!(other.store().count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn provider_close_wakes_blocked_writes_and_drains_existing_readers() {
+    let f = Fixture::primary(Uuid::new_v4()).await;
+    let (reader, view) = f.begin();
+    assert!(!view
+        .contains_key(&1, None, Cancellation::default())
+        .await
+        .unwrap());
+    let (writer, writes) = f.begin();
+    let mut pending = std::pin::pin!(writes.add(1, vec![1], None, Cancellation::default()));
+    tokio::select! {
+        biased;
+        result = &mut pending => panic!("write did not wait for reader: {result:?}"),
+        _ = std::future::ready(()) => {}
+    }
+
+    let mut closing = tokio::task::spawn_blocking(move || drop(f.host));
+    let result = tokio::time::timeout(Duration::from_secs(3), pending).await;
+    writer.dispose().unwrap();
+    let drained = tokio::time::timeout(Duration::from_millis(30), &mut closing).await;
+    reader.dispose().unwrap();
+    assert!(drained.is_err(), "Close did not wait for the reader");
+    tokio::time::timeout(Duration::from_secs(3), closing)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.unwrap().unwrap_err().kind(), ErrorKind::ObjectClosed);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_bindings_share_properties_and_close_only_the_original_session() {
+    let f = Fixture::primary(Uuid::new_v4()).await;
+    let store = f.store();
+    let (tx, first) = f.begin();
+    first.set_read_isolation_level(ReadIsolationLevel::Snapshot);
+    first.set_locking_hints(LockingHints::UpdateLock);
+    let same = store.create_or_find_transaction(tx.clone()).unwrap();
+    assert_eq!(same.read_isolation_level(), ReadIsolationLevel::Snapshot);
+    assert_eq!(same.locking_hints(), LockingHints::UpdateLock);
+    same.set_read_isolation_level(ReadIsolationLevel::ReadRepeatable);
+    assert!(!first
+        .contains_key(&7, None, Cancellation::default())
+        .await
+        .unwrap());
+    let (reader, other) = f.begin();
+    let immediate = Some(Duration::ZERO);
+    assert_eq!(
+        other
+            .contains_key(&7, immediate, Cancellation::default())
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Timeout
+    );
+    same.close().unwrap();
+    assert!(first
+        .contains_key(&7, immediate, Cancellation::default())
+        .await
+        .is_err());
+    assert!(!other
+        .contains_key(&7, immediate, Cancellation::default())
+        .await
+        .unwrap());
+    reader.dispose().unwrap();
+
+    let fresh = store.create_or_find_transaction(tx.clone()).unwrap();
+    assert_eq!(fresh.locking_hints(), LockingHints::None);
+    first.close().unwrap();
+    fresh
+        .add(7, vec![7], immediate, Cancellation::default())
+        .await
+        .unwrap();
+    assert!(fresh.close().is_err());
+    commit(&tx).await;
+    fresh.close().unwrap();
+    assert_eq!(store.count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn write_set_versions_abort_and_repeated_unlock() {
     let f = Fixture::primary(Uuid::new_v4()).await;
     let (tx, writes) = f.begin();
@@ -761,8 +911,8 @@ async fn update_lock_joins_readers_but_blocks_later_readers_and_writers() {
         .contains_key(&7, instant, Cancellation::default())
         .await
         .unwrap());
-    let (updater, mut view) = f.begin();
-    view.locking_hints = LockingHints::UpdateLock;
+    let (updater, view) = f.begin();
+    view.set_locking_hints(LockingHints::UpdateLock);
     for _ in 0..2 {
         assert_eq!(
             view.conditional_get(&7, instant, Cancellation::default())
@@ -778,9 +928,9 @@ async fn update_lock_joins_readers_but_blocks_later_readers_and_writers() {
             .kind(),
         ErrorKind::Timeout
     );
-    let (late, mut other) = f.begin();
+    let (late, other) = f.begin();
     for hint in [LockingHints::None, LockingHints::UpdateLock] {
-        other.locking_hints = hint;
+        other.set_locking_hints(hint);
         assert_eq!(
             other
                 .contains_key(&7, instant, Cancellation::default())
@@ -798,7 +948,7 @@ async fn update_lock_joins_readers_but_blocks_later_readers_and_writers() {
             .kind(),
         ErrorKind::Timeout
     );
-    other.read_isolation_level = ReadIsolationLevel::Snapshot;
+    other.set_read_isolation_level(ReadIsolationLevel::Snapshot);
     assert!(other
         .contains_key(&7, instant, Cancellation::default())
         .await
@@ -829,7 +979,7 @@ async fn update_lock_joins_readers_but_blocks_later_readers_and_writers() {
 async fn queued_upgrade_precedes_new_writer_without_allowing_new_readers_to_barge() {
     let f = Fixture::primary(Uuid::new_v4()).await;
     let (reader, reads) = f.begin();
-    let (updater, mut view) = f.begin();
+    let (updater, view) = f.begin();
     for owner in [&reads, &view] {
         assert!(!owner
             .contains_key(&7, None, Cancellation::default())
@@ -857,7 +1007,7 @@ async fn queued_upgrade_precedes_new_writer_without_allowing_new_readers_to_barg
         .await
         .unwrap());
     late.dispose().unwrap();
-    view.locking_hints = LockingHints::UpdateLock;
+    view.set_locking_hints(LockingHints::UpdateLock);
     assert!(!view
         .contains_key(&7, Some(Duration::ZERO), Cancellation::default())
         .await
@@ -994,11 +1144,77 @@ async fn repeatable_reads_lock_absent_keys_until_disposal() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn contains_key_does_not_load_pending_or_committed_values() {
+    let f = Fixture::primary(Uuid::new_v4()).await;
+    let reads = || f.buffers.0.load(Ordering::Relaxed);
+    let (tx, view) = f.begin();
+    view.add(7, vec![7], None, Cancellation::default())
+        .await
+        .unwrap();
+    let before = reads();
+    assert!(view
+        .contains_key(&7, None, Cancellation::default())
+        .await
+        .unwrap());
+    assert_eq!(reads(), before);
+    commit(&tx).await;
+
+    let (tx, view) = f.begin();
+    let before = reads();
+    for level in [
+        ReadIsolationLevel::ReadRepeatable,
+        ReadIsolationLevel::Snapshot,
+    ] {
+        view.set_read_isolation_level(level);
+        assert!(view
+            .contains_key(&7, None, Cancellation::default())
+            .await
+            .unwrap());
+    }
+    assert_eq!(reads(), before);
+    assert!(view
+        .conditional_get(&7, None, Cancellation::default())
+        .await
+        .unwrap()
+        .is_some());
+    assert_eq!(reads(), before + 1);
+    tx.dispose().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removal_reacquires_the_store_lock_even_for_its_own_reader() {
+    let f = Fixture::primary(Uuid::new_v4()).await;
+    let root = f.root();
+    let (reader, view) = f.begin();
+    assert!(!view
+        .contains_key(&7, None, Cancellation::default())
+        .await
+        .unwrap());
+    let started = tokio::time::Instant::now();
+    let error = tokio::time::timeout(
+        Duration::from_secs(3),
+        root.remove(reader.clone(), NAME.into(), None, Cancellation::default()),
+    )
+    .await
+    .expect("PrepareForRemove did not honor its one-second lock timeout")
+    .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Timeout);
+    assert!(started.elapsed() >= Duration::from_secs(1));
+    reader.dispose().unwrap();
+    let retry = root.create_transaction().unwrap();
+    root.remove(retry.clone(), NAME.into(), None, Cancellation::default())
+        .await
+        .unwrap();
+    commit(&retry).await;
+    assert!(root.get(NAME).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn removal_waits_for_store_reader_then_rejects_stale_handles() {
     let f = Fixture::primary(Uuid::new_v4()).await;
     let old = f.store();
-    let (reader, mut view) = f.begin();
-    view.read_isolation_level = ReadIsolationLevel::Snapshot;
+    let (reader, view) = f.begin();
+    view.set_read_isolation_level(ReadIsolationLevel::Snapshot);
     assert!(!view
         .contains_key(&9, None, Cancellation::default())
         .await
@@ -1009,6 +1225,22 @@ async fn removal_waits_for_store_reader_then_rejects_stale_handles() {
     assert!(tokio::time::timeout(Duration::from_millis(20), &mut remove)
         .await
         .is_err());
+    // An existing prime reader can continue, but a new one must not
+    // overtake the queued exclusive removal, even on a different key.
+    assert!(!view
+        .contains_key(&10, Some(Duration::ZERO), Cancellation::default())
+        .await
+        .unwrap());
+    let (late, another) = f.begin();
+    assert_eq!(
+        another
+            .contains_key(&11, Some(Duration::ZERO), Cancellation::default())
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Timeout
+    );
+    late.dispose().unwrap();
     reader.dispose().unwrap();
     tokio::time::timeout(Duration::from_secs(2), remove)
         .await
@@ -1031,10 +1263,10 @@ async fn snapshot_enumeration_merges_write_set_with_inclusive_ordered_ranges() {
             .unwrap();
     }
     let version = commit(&seed).await;
-    let (tx, mut view) = f.begin();
+    let (tx, view) = f.begin();
     assert!(view.create_key_enumerator(None, None).await.is_err());
     assert!(view.create_enumerator(None, None).await.is_err());
-    view.read_isolation_level = ReadIsolationLevel::Snapshot;
+    view.set_read_isolation_level(ReadIsolationLevel::Snapshot);
     assert!(view.create_key_enumerator(Some(8), Some(2)).await.is_err());
     view.add(5, vec![5], None, Cancellation::default())
         .await
@@ -1088,8 +1320,8 @@ async fn snapshot_enumeration_merges_write_set_with_inclusive_ordered_ranges() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn key_cursor_does_not_hold_the_point_read_lock_against_removal() {
     let f = Fixture::primary(Uuid::new_v4()).await;
-    let (reader, mut view) = f.begin();
-    view.read_isolation_level = ReadIsolationLevel::Snapshot;
+    let (reader, view) = f.begin();
+    view.set_read_isolation_level(ReadIsolationLevel::Snapshot);
     let mut keys = view.create_key_enumerator(None, None).await.unwrap();
     let root = f.root();
     let remove = root.create_transaction().unwrap();
@@ -1114,8 +1346,8 @@ async fn enumeration_pins_visibility_at_creation_and_rejects_disposed_transactio
         .await
         .unwrap();
     let version = commit(&seed).await;
-    let (reader, mut view) = f.begin();
-    view.read_isolation_level = ReadIsolationLevel::Snapshot;
+    let (reader, view) = f.begin();
+    view.set_read_isolation_level(ReadIsolationLevel::Snapshot);
     let mut cursor = view.create_enumerator(None, None).await.unwrap();
     let (tx, writes) = f.begin();
     assert!(writes
@@ -1149,10 +1381,10 @@ async fn snapshot_survives_checkpoint_and_secondary_receives_copy_and_redo() {
         .await
         .unwrap();
     let first = commit(&tx).await;
-    let (snapshot, mut reads) = source.begin();
-    reads.read_isolation_level = ReadIsolationLevel::Snapshot;
-    let (duplicate, mut second) = source.begin();
-    second.read_isolation_level = ReadIsolationLevel::Snapshot;
+    let (snapshot, reads) = source.begin();
+    reads.set_read_isolation_level(ReadIsolationLevel::Snapshot);
+    let (duplicate, second) = source.begin();
+    second.set_read_isolation_level(ReadIsolationLevel::Snapshot);
     let mut keys = second.create_key_enumerator(None, None).await.unwrap();
     assert_eq!(
         snapshot.get_visibility_sequence_number().await.unwrap(),
@@ -1242,6 +1474,17 @@ async fn snapshot_survives_checkpoint_and_secondary_receives_copy_and_redo() {
     }
     let (read, view) = peer.begin();
     assert_eq!(peer.store().count(), 1);
+    let same = peer
+        .store()
+        .create_or_find_transaction(read.clone())
+        .unwrap();
+    assert_eq!(same.read_isolation_level(), ReadIsolationLevel::Snapshot);
+    same.set_read_isolation_level(ReadIsolationLevel::ReadRepeatable);
+    assert!(view
+        .contains_key(&1, None, Cancellation::default())
+        .await
+        .is_err());
+    same.set_read_isolation_level(ReadIsolationLevel::Snapshot);
     assert!(!view
         .contains_key(&0, None, Cancellation::default())
         .await

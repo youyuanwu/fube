@@ -25,7 +25,8 @@ pub(super) struct Grant {
 }
 
 pub(super) struct Pending<K> {
-    key: K,
+    // None identifies an exclusive store-wide PrepareForRemove request.
+    key: Option<K>,
     upgrade: bool,
     ticket: u64,
 }
@@ -46,19 +47,39 @@ impl<K: Ord + Clone, V> State<K, V> {
     ) -> Result<bool> {
         let id = lease.id;
         let current = self.sessions.get(&id).ok_or(Error::Closed)?;
-        if !std::ptr::eq(current.lease.as_ref(), lease) || current.prime == Some(Mode::Exclusive) {
+        if !self.open
+            || !std::ptr::eq(current.lease.as_ref(), lease)
+            || current.prime == Some(Mode::Exclusive)
+        {
             return Err(Error::Closed);
         }
-        let prime = if key.is_some() { Mode::Shared } else { mode };
-        if self.sessions.iter().any(|(&other, session)| {
-            other != id
-                && session
-                    .prime
-                    .is_some_and(|held| held == Mode::Exclusive || prime == Mode::Exclusive)
-        }) {
+        let first = self
+            .sessions
+            .values()
+            .filter_map(|s| s.pending.as_ref())
+            .filter(|p| p.key.as_ref() == key)
+            .map(Pending::priority)
+            .min();
+        let turn = first.is_none() || current.pending.as_ref().map(Pending::priority) == first;
+
+        // Unlike per-key conversions, the native prime lock is an ownerless
+        // reader/writer lock. Removal must drain even its own earlier read.
+        if key.is_none() && mode == Mode::Exclusive {
+            if !turn || self.sessions.values().any(|s| s.prime.is_some()) {
+                return self.enqueue(id, None, false, until);
+            }
+            self.sessions.get_mut(&id).unwrap().prime = Some(Mode::Exclusive);
+            return Ok(true);
+        }
+        if current.prime.is_none()
+            && self.sessions.values().any(|s| {
+                s.prime == Some(Mode::Exclusive)
+                    || s.pending.as_ref().is_some_and(|p| p.key.is_none())
+            })
+        {
             return Ok(false);
         }
-        self.sessions.get_mut(&id).unwrap().prime = Some(prime);
+        self.sessions.get_mut(&id).unwrap().prime = Some(Mode::Shared);
         let Some(key) = key else { return Ok(true) };
 
         let current = &self.sessions[&id];
@@ -75,14 +96,6 @@ impl<K: Ord + Clone, V> State<K, V> {
         let compatible =
             granted.is_none() || (granted == Some(Mode::Shared) && mode != Mode::Exclusive);
         let owner_grant = own.is_some_and(|g| g.first == mode || other.is_none() || compatible);
-        let first = self
-            .sessions
-            .values()
-            .filter_map(|s| s.pending.as_ref())
-            .filter(|p| &p.key == key)
-            .map(Pending::priority)
-            .min();
-        let turn = first.is_none() || current.pending.as_ref().map(Pending::priority) == first;
         if (current.pending.is_none() && owner_grant) || (turn && (compatible || other.is_none())) {
             let locks = &mut self.sessions.get_mut(&id).unwrap().locks;
             locks
@@ -94,17 +107,26 @@ impl<K: Ord + Clone, V> State<K, V> {
                 });
             return Ok(true);
         }
-        if current.pending.is_none() {
+        self.enqueue(id, Some(key), own.is_some(), until)
+    }
+
+    fn enqueue(
+        &mut self,
+        id: i64,
+        key: Option<&K>,
+        upgrade: bool,
+        until: Option<Instant>,
+    ) -> Result<bool> {
+        if self.sessions[&id].pending.is_none() {
             if until.is_some_and(|end| Instant::now() >= end) {
                 return Err(Error::Timeout);
             }
-            let upgrade = own.is_some();
             self.next_ticket = self
                 .next_ticket
                 .checked_add(1)
                 .ok_or(Error::ResourceLimit("TStore lock tickets"))?;
             self.sessions.get_mut(&id).unwrap().pending = Some(Pending {
-                key: key.clone(),
+                key: key.cloned(),
                 upgrade,
                 ticket: self.next_ticket,
             });

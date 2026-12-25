@@ -36,7 +36,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreTransaction<K, V> 
         last: Option<K>,
     ) -> Result<KeyEnumerator<'_, K, V>> {
         let _guard = self.enter()?;
-        if self.read_isolation_level != ReadIsolationLevel::Snapshot {
+        if self.read_isolation_level() != ReadIsolationLevel::Snapshot {
             return Err(Error::new(
                 ErrorKind::InvalidState,
                 "TStore enumeration requires snapshot isolation",
@@ -56,8 +56,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreTransaction<K, V> 
         let state = self.store.state.lock().unwrap();
         let pending: Vec<_> = self
             .writes(&state)?
-            .into_iter()
-            .flat_map(|writes| writes.range::<K, _>((start.as_ref(), end.as_ref())))
+            .range::<K, _>((start.as_ref(), end.as_ref()))
             .map(|(key, _)| key.clone())
             .collect();
         Ok(KeyEnumerator {
@@ -122,7 +121,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> KeyEnumerator<'_, K, V>
             stored.next_if(|(k, _)| *k == &key);
             pinned.next_if(|(k, _)| *k == &key);
             let item = writes
-                .and_then(|w| w.get(&key))
+                .get(&key)
                 .or_else(|| state.versions.read(&key, self.visibility));
             if item.is_some_and(|item| item.value.is_some()) {
                 self.start = Excluded(key);

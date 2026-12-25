@@ -143,6 +143,27 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
     }
     fn close(&self, _: Cancellation) -> ApiFuture<'_, ()> {
         Box::pin(async move {
+            // Store.h:1737-1778 fences entry before draining prime holders.
+            // Native Close proceeds even when the ten-second drain expires.
+            self.state.lock().unwrap().open = false;
+            self.changed.notify_waiters();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let changed = self.changed.notified();
+                if !self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .sessions
+                    .values()
+                    .any(|s| s.holds_prime_lock())
+                {
+                    break;
+                }
+                if tokio::time::timeout_at(deadline, changed).await.is_err() {
+                    break;
+                }
+            }
             self.stop();
             Ok(())
         })
