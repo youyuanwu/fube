@@ -6,12 +6,14 @@ import itertools
 import json
 import struct
 import sys
+import time
 import unittest
 import urllib.error
 import uuid
 from unittest.mock import MagicMock, patch
 from urllib.parse import parse_qs, urlsplit
 
+from tests.onebox.native_data import client as v1, copy as copy_scenario, data_loss, wire, workload
 from tests.onebox.shared import data, deployment, observer
 from tests.offline.onebox.native_data.test_fube_data_test import observation
 
@@ -112,7 +114,7 @@ def wire_observation(reply):
 
 
 def loss_model(changed, native=False):
-    seed = data.Ledger()
+    seed = v1.Ledger()
     for index in range(20):
         record = seed.mutation(f"seed-{index}")
         seed.reply(record, 200, {"request_id": record["id"], "sequence": index + 1, "outcome": "committed"})
@@ -166,33 +168,33 @@ def operation_record():
 class NativeFaultHttpModels(unittest.TestCase):
     def test_exact_native_paths_encode_service_id_and_never_request_full_loss_or_force(self):
         service = "fabric:/Owned/name with+symbols"
-        path = data.fas_path(service, PARTITION, OPERATION, "StartDataLoss")
+        path = data_loss.fas_path(service, PARTITION, OPERATION, "StartDataLoss")
         self.assertEqual(urlsplit(path).path,
                          f"/Faults/Services/Owned~name%20with%2Bsymbols/$/GetPartitions/{PARTITION}/$/StartDataLoss")
         self.assertEqual(parse_qs(urlsplit(path).query),
                          {"api-version": ["6.0"], "OperationId": [OPERATION], "DataLossMode": ["PartialDataLoss"]})
-        progress = data.fas_path(service, PARTITION, OPERATION, "GetDataLossProgress")
+        progress = data_loss.fas_path(service, PARTITION, OPERATION, "GetDataLossProgress")
         self.assertEqual(parse_qs(urlsplit(progress).query), {"api-version": ["6.0"], "OperationId": [OPERATION]})
-        cancel = data.fas_path(service, PARTITION, OPERATION, "Cancel")
+        cancel = data_loss.fas_path(service, PARTITION, OPERATION, "Cancel")
         self.assertEqual(urlsplit(cancel).path, "/Faults/$/Cancel")
         self.assertEqual(parse_qs(urlsplit(cancel).query)["Force"], ["false"])
         for partition in ("partition", "00000000-0000-0000-0000-000000000000", PARTITION + "?other=1"):
             with self.assertRaises((ValueError, RuntimeError)):
-                data.fas_path(service, partition, OPERATION, "StartDataLoss")
+                data_loss.fas_path(service, partition, OPERATION, "StartDataLoss")
 
     def test_management_executes_only_on_the_original_allocation_with_bounded_http(self):
         allocation = MagicMock()
         allocation.execute.return_value = '{"http_status":202,"body":null}'
-        path = data.fas_path(SERVICE, PARTITION, OPERATION, "StartDataLoss")
-        self.assertEqual(data.native_management(allocation, "POST", path)["http_status"], 202)
-        allocation.execute.assert_called_once_with("python3", "-c", data.NATIVE_MANAGEMENT, "POST", path, timeout=15)
+        path = data_loss.fas_path(SERVICE, PARTITION, OPERATION, "StartDataLoss")
+        self.assertEqual(data_loss.native_management(allocation, "POST", path)["http_status"], 202)
+        allocation.execute.assert_called_once_with("python3", "-c", data_loss.NATIVE_MANAGEMENT, "POST", path, timeout=15)
         allocation.sf.assert_not_called()
         for invalid in ("//other-host/path", "http://other-host/path", "/path#fragment"):
             with self.assertRaises(RuntimeError):
-                data.native_management(allocation, "POST", invalid)
+                data_loss.native_management(allocation, "POST", invalid)
 
     def test_remote_http_snippet_uses_empty_post_and_actual_native_error_json(self):
-        path = data.fas_path(SERVICE, PARTITION, OPERATION, "StartDataLoss")
+        path = data_loss.fas_path(SERVICE, PARTITION, OPERATION, "StartDataLoss")
         for method, status, body in (("POST", 202, b""), ("GET", 200, json.dumps(completed()).encode())):
             response = MagicMock(code=status)
             response.__enter__.return_value = response
@@ -202,13 +204,13 @@ class NativeFaultHttpModels(unittest.TestCase):
             with patch("urllib.request.build_opener", return_value=opener), \
                  patch.object(sys, "argv", ["native-management", method, path]), \
                  contextlib.redirect_stdout(io.StringIO()) as output:
-                exec(data.NATIVE_MANAGEMENT, {})
+                exec(data_loss.NATIVE_MANAGEMENT, {})
             request = opener.open.call_args.args[0]
             self.assertEqual(request.full_url, "http://127.0.0.1:19080" + path)
             self.assertEqual(request.get_method(), method)
             self.assertEqual(request.data, b"" if method == "POST" else None)
             self.assertEqual(opener.open.call_args.kwargs, {"timeout": 10})
-            response.read.assert_called_once_with(data.MAX_RESPONSE + 1)
+            response.read.assert_called_once_with(observer.MAX_RESPONSE + 1)
             self.assertEqual(json.loads(output.getvalue())["http_status"], status)
         error = urllib.error.HTTPError("http://127.0.0.1:19080/", 403, "denied", {},
                                        io.BytesIO(b'{"Error":{"Code":"E_ACCESSDENIED"}}'))
@@ -216,22 +218,22 @@ class NativeFaultHttpModels(unittest.TestCase):
         with patch("urllib.request.build_opener", return_value=opener), \
              patch.object(sys, "argv", ["native-management", "POST", path]), \
              contextlib.redirect_stdout(io.StringIO()) as output:
-            exec(data.NATIVE_MANAGEMENT, {})
+            exec(data_loss.NATIVE_MANAGEMENT, {})
         reply = json.loads(output.getvalue())
         with self.assertRaisesRegex(RuntimeError, "required native.*403.*E_ACCESSDENIED"):
-            data.native_success(reply, 202, "StartDataLoss")
+            data_loss.native_success(reply, 202, "StartDataLoss")
         opener.open.side_effect = urllib.error.HTTPError(
             "http://127.0.0.1:19080/", 404, "unsupported route", {}, io.BytesIO(b"<html>not an API</html>"))
         with patch("urllib.request.build_opener", return_value=opener), \
              patch.object(sys, "argv", ["native-management", "POST", path]), \
              contextlib.redirect_stdout(io.StringIO()) as output:
-            exec(data.NATIVE_MANAGEMENT, {})
+            exec(data_loss.NATIVE_MANAGEMENT, {})
         with self.assertRaisesRegex(RuntimeError, "required native.*404.*not an API"):
-            data.native_success(json.loads(output.getvalue()), 202, "StartDataLoss")
+            data_loss.native_success(json.loads(output.getvalue()), 202, "StartDataLoss")
 
     def test_source_backed_fas_json_requires_actual_completed_result_and_owned_partition(self):
         operation = operation_record()
-        self.assertEqual(data.fas_state(completed(), operation), "Completed")
+        self.assertEqual(data_loss.fas_state(completed(), operation), "Completed")
         mutations = [
             lambda value: value.update(State=3),
             lambda value: value.update(State="Unknown"),
@@ -245,36 +247,36 @@ class NativeFaultHttpModels(unittest.TestCase):
             value = completed()
             mutate(value)
             with self.subTest(value=value), self.assertRaises((RuntimeError, ValueError)):
-                data.fas_state(value, operation)
+                data_loss.fas_state(value, operation)
         for state in ("Faulted", "Cancelled", "ForceCancelled"):
             with self.assertRaises(RuntimeError):
-                data.fas_state({"State": state}, operation)
+                data_loss.fas_state({"State": state}, operation)
 
     def test_progress_poll_is_bounded_and_native_faults_are_not_passes(self):
         operation = operation_record()
         replies = [{"http_status": 200, "body": {"State": "Running"}},
                    {"http_status": 200, "body": {"State": "RollingBack"}},
                    {"http_status": 200, "body": completed()}]
-        with patch.object(data, "native_management", side_effect=replies) as management, \
-             patch.object(data.time, "sleep"):
-            self.assertEqual(data.poll_fas(MagicMock(), operation), completed())
+        with patch.object(data_loss, "native_management", side_effect=replies) as management, \
+             patch.object(time, "sleep"):
+            self.assertEqual(data_loss.poll_fas(MagicMock(), operation), completed())
         self.assertTrue(operation["native_cleanup_terminal"])
         self.assertTrue(all(call.args[1] == "GET" and "GetDataLossProgress" in call.args[2]
                             for call in management.call_args_list))
         clock = iter((0, .1, 1, 2, 2.1, 3, 4))
         operation = operation_record()
-        with patch.object(data, "native_management", return_value=replies[0]) as management, \
-             patch.object(data.time, "monotonic", side_effect=lambda: next(clock)), \
-             patch.object(data.time, "sleep"):
+        with patch.object(data_loss, "native_management", return_value=replies[0]) as management, \
+             patch.object(time, "monotonic", side_effect=lambda: next(clock)), \
+             patch.object(time, "sleep"):
             with self.assertRaisesRegex(RuntimeError, "bounded polling"):
-                data.poll_fas(MagicMock(), operation, timeout=2)
+                data_loss.poll_fas(MagicMock(), operation, timeout=2)
         self.assertLessEqual(management.call_count, 2)
         self.assertFalse(operation.get("native_cleanup_terminal", False))
         for reply in ({"http_status": 404, "body": {"Error": {"Code": "UnknownAPI"}}},
                       {"http_status": 200, "body": {"State": "Faulted", "InvokeDataLossResult": {"ErrorCode": -1}}}):
-            with patch.object(data, "native_management", return_value=reply):
+            with patch.object(data_loss, "native_management", return_value=reply):
                 with self.assertRaises(RuntimeError):
-                    data.poll_fas(MagicMock(), operation_record())
+                    data_loss.poll_fas(MagicMock(), operation_record())
 
     def test_cancellation_polls_normal_native_rollback_and_only_its_recorded_operation_id(self):
         operation = operation_record()
@@ -284,9 +286,9 @@ class NativeFaultHttpModels(unittest.TestCase):
             {"http_status": 200, "body": {"State": "RollingBack"}},
             {"http_status": 200, "body": {"State": "Cancelled"}},
         ]
-        with patch.object(data, "native_management", side_effect=replies) as management, \
-             patch.object(data.time, "sleep"):
-            data.cancel_fas(MagicMock(), operation)
+        with patch.object(data_loss, "native_management", side_effect=replies) as management, \
+             patch.object(time, "sleep"):
+            data_loss.cancel_fas(MagicMock(), operation)
         self.assertTrue(operation["native_cleanup_terminal"])
         self.assertEqual(operation["state"], "Cancelled")
         calls = management.call_args_list
@@ -300,9 +302,9 @@ class NativeFaultHttpModels(unittest.TestCase):
         replies = [{"http_status": 200, "body": {"State": "Running"}},
                    {"http_status": 200, "body": None},
                    {"http_status": 200, "body": {"State": "ForceCancelled"}}]
-        with patch.object(data, "native_management", side_effect=replies):
+        with patch.object(data_loss, "native_management", side_effect=replies):
             with self.assertRaisesRegex(RuntimeError, "transport cleanup"):
-                data.cancel_fas(MagicMock(), operation)
+                data_loss.cancel_fas(MagicMock(), operation)
         self.assertFalse(operation.get("native_cleanup_terminal", False))
 
     def test_ambiguous_start_missing_query_still_attempts_cancel_and_completion_race_is_verified(self):
@@ -312,8 +314,8 @@ class NativeFaultHttpModels(unittest.TestCase):
             {"http_status": 409, "body": {"Error": {"Code": "AlreadyCompleted"}}},
             {"http_status": 200, "body": completed()},
         ]
-        with patch.object(data, "native_management", side_effect=replies) as management:
-            data.cancel_fas(MagicMock(), operation)
+        with patch.object(data_loss, "native_management", side_effect=replies) as management:
+            data_loss.cancel_fas(MagicMock(), operation)
         self.assertEqual(management.call_args_list[1].args[1], "POST")
         self.assertTrue(operation["native_cleanup_terminal"])
         self.assertIn("cleanup_query_error", operation)
@@ -322,13 +324,13 @@ class NativeFaultHttpModels(unittest.TestCase):
         operation = operation_record()
         operation.pop("start_http_status")
         absent = {"http_status": 404, "body": {"Error": {"Code": "FABRIC_E_TEST_COMMAND_OPERATION_ID_NOT_FOUND"}}}
-        with patch.object(data, "native_management", return_value=absent) as management:
-            data.cancel_fas(MagicMock(), operation)
+        with patch.object(data_loss, "native_management", return_value=absent) as management:
+            data_loss.cancel_fas(MagicMock(), operation)
         self.assertEqual(operation["state"], "Absent")
         self.assertEqual(management.call_count, 1)
-        with patch.object(data, "native_management", return_value={"http_status": 404, "body": {}}):
+        with patch.object(data_loss, "native_management", return_value={"http_status": 404, "body": {}}):
             with self.assertRaises(RuntimeError):
-                data.cancel_fas(MagicMock(), operation_record())
+                data_loss.cancel_fas(MagicMock(), operation_record())
 
 
 class WireFaultModels(unittest.TestCase):
@@ -337,10 +339,10 @@ class WireFaultModels(unittest.TestCase):
         source = value["replicas"][1]
         source["rpc"]["observed_primary"] = endpoints[0].removesuffix(";transport")
         proof = receipt(value, source, "stale_copy_ack")
-        result = data.wire_receipt(value, source, "stale_copy_ack", proof, wire_observation(proof))
+        result = wire.wire_receipt(value, source, "stale_copy_ack", proof, wire_observation(proof))
         self.assertEqual(result["destination_kind"], "rust")
-        self.assertIsNone(data.wire_endpoint(proof["native_selected_peer"])["suffix"])
-        self.assertEqual(data.wire_endpoint(endpoints[0])["suffix"], ";transport")
+        self.assertIsNone(wire.wire_endpoint(proof["native_selected_peer"])["suffix"])
+        self.assertEqual(wire.wire_endpoint(endpoints[0])["suffix"], ";transport")
 
     def test_native_empty_transport_suffix_reaches_actual_wire_receipt_validation(self):
         value, endpoints = wire_model(True, True)
@@ -348,12 +350,12 @@ class WireFaultModels(unittest.TestCase):
         source["rpc"]["replication_address"] = endpoints[1].removesuffix("transport")
         for kind in ("stale_epoch", "wrong_sender", "wrong_target"):
             proof = receipt(value, source, kind)
-            result = data.wire_receipt(value, source, kind, proof, wire_observation(proof))
+            result = wire.wire_receipt(value, source, kind, proof, wire_observation(proof))
             self.assertEqual(result["source_kind"], "rust")
-        self.assertEqual(data.wire_endpoint(source["rpc"]["replication_address"])["suffix"], ";")
+        self.assertEqual(wire.wire_endpoint(source["rpc"]["replication_address"])["suffix"], ";")
         for suffix in (";bad/path", ";bad id", ";a;b"):
             with self.assertRaises(RuntimeError):
-                data.wire_endpoint(endpoints[1].removesuffix(";transport") + suffix)
+                wire.wire_endpoint(endpoints[1].removesuffix(";transport") + suffix)
 
     def test_both_rust_to_native_negative_directions_correlate_actual_configured_peers(self):
         for rust_primary, kinds in ((True, ("stale_epoch", "wrong_sender", "wrong_target")),
@@ -363,7 +365,7 @@ class WireFaultModels(unittest.TestCase):
             for kind in kinds:
                 with self.subTest(rust_primary=rust_primary, kind=kind):
                     proof = receipt(value, source, kind)
-                    result = data.wire_receipt(value, source, kind, proof, wire_observation(proof))
+                    result = wire.wire_receipt(value, source, kind, proof, wire_observation(proof))
                     self.assertEqual(result["source_kind"], "rust")
                     self.assertEqual(result["destination_kind"], "native-classic-v1")
                     # The native fixture UUID/port-zero bind is not EndOpen.
@@ -384,14 +386,14 @@ class WireFaultModels(unittest.TestCase):
             reply = receipt(value, source, "stale_epoch")
             action(reply)
             with self.assertRaises(RuntimeError):
-                data.wire_receipt(value, source, "stale_epoch", reply)
+                wire.wire_receipt(value, source, "stale_epoch", reply)
         value["replicas"][0]["rpc"]["replication_bind_address"] = "127.0.0.2:0"
         with self.assertRaisesRegex(RuntimeError, "listener host"):
-            data.wire_receipt(value, source, "stale_epoch", receipt(value, source, "stale_epoch"))
+            wire.wire_receipt(value, source, "stale_epoch", receipt(value, source, "stale_epoch"))
 
     def test_rejection_evidence_requires_unchanged_native_epoch_identity_ledger_state_and_progress(self):
         before, _ = wire_model()
-        data.stable_data(before, copy.deepcopy(before))
+        v1.stable_data(before, copy.deepcopy(before))
         actions = [
             lambda value: value["native_partition"]["epoch"].update(data_loss=2),
             lambda value: value["replicas"][0]["rpc"]["native_epoch"].update(configuration_number=9 << 32),
@@ -406,11 +408,11 @@ class WireFaultModels(unittest.TestCase):
             after = copy.deepcopy(before)
             action(after)
             with self.assertRaises(RuntimeError):
-                data.stable_data(before, after)
+                v1.stable_data(before, after)
 
     def test_scenario_sends_exactly_one_wire_parameter_then_queries_and_continues_writes_and_copy(self):
         before, _ = wire_model()
-        qualification = data.Qualification(MagicMock(), MagicMock(), {"application": "fabric:/Owned"}, False)
+        qualification = workload.Qualification(MagicMock(), MagicMock(), {"application": "fabric:/Owned"}, False)
         evidence = {}
         latest = {}
         capture = MagicMock()
@@ -423,12 +425,12 @@ class WireFaultModels(unittest.TestCase):
             return 200, latest["reply"]
         with patch.object(qualification, "converge", return_value=before), \
              patch.object(qualification, "wait", return_value=before), \
-             patch.object(data, "native_snapshot", return_value=before) as native, \
-             patch.object(data, "request", side_effect=send) as request, \
+             patch.object(wire, "native_snapshot", return_value=before) as native, \
+             patch.object(observer, "request", side_effect=send) as request, \
              patch.object(qualification, "writes", return_value={"sequences": [21]}) as writes, \
-             patch.object(qualification, "copy") as positive_copy, patch.object(data.time, "sleep"), \
-             patch.object(data, "WireCapture", return_value=capture):
-            qualification.stale_wire_receipts(evidence)
+             patch.object(copy_scenario, "run") as positive_copy, patch.object(time, "sleep"), \
+             patch.object(wire, "WireCapture", return_value=capture):
+            wire.run(qualification, evidence)
         self.assertEqual(request.call_count, 6)
         self.assertEqual(native.call_count, 18)
         self.assertEqual(writes.call_count, 7)  # real post-move primary-session establishment plus six positives
@@ -437,10 +439,10 @@ class WireFaultModels(unittest.TestCase):
         with patch.object(qualification, "converge", return_value=before), \
              patch.object(qualification, "wait", return_value=before), \
              patch.object(qualification, "writes", return_value={"sequences": [21]}), \
-             patch.object(data, "request", return_value=(400, {"error": "wire API unsupported"})), \
-             patch.object(data, "WireCapture", return_value=capture):
+             patch.object(observer, "request", return_value=(400, {"error": "wire API unsupported"})), \
+             patch.object(wire, "WireCapture", return_value=capture):
             with self.assertRaisesRegex(RuntimeError, "required actual wire probe API"):
-                qualification.stale_wire_receipts({})
+                wire.run(qualification, {})
 
 
 class DataLossInvariantModels(unittest.TestCase):
@@ -461,7 +463,7 @@ class DataLossInvariantModels(unittest.TestCase):
             for changed in (False, True):
                 with self.subTest(native=native, changed=changed):
                     before, after, seed = loss_model(changed, native)
-                    result = data.data_loss_invariants(before, after, seed, changed)
+                    result = data_loss.data_loss_invariants(before, after, seed, changed)
                     self.assertEqual(len(result.records), 5 if changed else 20)
                     self.assertEqual(len(seed.records), 20)
                     self.assertTrue(all(record["committed"] for record in seed.records.values()))
@@ -483,31 +485,31 @@ class DataLossInvariantModels(unittest.TestCase):
             # Refresh the primary's independently resolved RPC where relevant.
             after["primary"]["rpc"] = copy.deepcopy(after["replicas"][1]["rpc"])
             with self.assertRaises(RuntimeError):
-                data.data_loss_invariants(before, after, seed, True)
+                data_loss.data_loss_invariants(before, after, seed, True)
 
     def test_unchanged_rejects_changed_callback_missing_acknowledged_values_and_counter_reset(self):
         before, after, seed = loss_model(False)
         after["replicas"][1]["rpc"]["state"]["data_loss_changed_calls"] = 1
         with self.assertRaisesRegex(RuntimeError, "unarmed"):
-            data.data_loss_invariants(before, after, seed, False)
+            data_loss.data_loss_invariants(before, after, seed, False)
         before, after, seed = loss_model(False)
         after["replicas"][0]["rpc"]["state"]["results"].pop("seed-19")
         with self.assertRaises(RuntimeError):
-            data.data_loss_invariants(before, after, seed, False)
+            data_loss.data_loss_invariants(before, after, seed, False)
         before, after, seed = loss_model(False)
         before["replicas"][1]["rpc"]["state"]["data_loss_calls"] = 2
         with self.assertRaisesRegex(RuntimeError, "counters reset"):
-            data.data_loss_invariants(before, after, seed, False)
+            data_loss.data_loss_invariants(before, after, seed, False)
 
     def test_native_progress_cannot_lie_and_replacement_alone_is_not_survivor_callback_evidence(self):
         before, after, seed = loss_model(True, True)
         after["replicas"][0]["rpc"]["native_current_progress"] = 20
         with self.assertRaisesRegex(RuntimeError, "native replicator progress"):
-            data.data_loss_invariants(before, after, seed, True)
+            data_loss.data_loss_invariants(before, after, seed, True)
         before, after, seed = loss_model(True)
         after["replicas"][1]["rpc"].update(incarnation="another replacement", engine_incarnation="another replacement")
         with self.assertRaisesRegex(RuntimeError, "original survivor"):
-            data.data_loss_invariants(before, after, seed, True)
+            data_loss.data_loss_invariants(before, after, seed, True)
 
     def test_actual_callback_counter_and_boundary_schema_is_required_even_on_copied_replacements(self):
         for field, invalid in (("data_loss_calls", True), ("data_loss_calls", -1),
@@ -515,23 +517,23 @@ class DataLossInvariantModels(unittest.TestCase):
             before, after, seed = loss_model(True)
             after["replicas"][0]["rpc"]["state"][field] = invalid
             with self.subTest(field=field, invalid=invalid), self.assertRaises(RuntimeError):
-                data.data_loss_invariants(before, after, seed, True)
+                data_loss.data_loss_invariants(before, after, seed, True)
         before, after, seed = loss_model(True)
         after["replicas"][0]["rpc"]["state"].pop("last_data_loss_boundary")
         with self.assertRaisesRegex(RuntimeError, "boundary telemetry"):
-            data.data_loss_invariants(before, after, seed, True)
+            data_loss.data_loss_invariants(before, after, seed, True)
 
     def test_mixed_auxiliary_requires_three_ready_before_fault_but_client_can_use_real_minimum(self):
         value = observation(True)
-        data.assert_data(value, value["service"], True, 3, 2)
-        client = data.Client(MagicMock(), value["service"], True, data.Ledger(), 3, 2)
-        with patch.object(data, "native_snapshot", return_value=value):
+        v1.assert_data(value, value["service"], True, 3, 2)
+        client = v1.Client(MagicMock(), value["service"], True, v1.Ledger(), 3, 2)
+        with patch.object(v1, "native_snapshot", return_value=value):
             self.assertIs(client.refresh(), value)
             value["replicas"] = [value["replicas"][0], value["replicas"][2]]
             self.assertIs(client.refresh(),value)
             # Fault setup and qualification convergence remain full-three checks.
             with self.assertRaisesRegex(RuntimeError, "cardinality"):
-                data.assert_data(value,value["service"],True,3,2)
+                v1.assert_data(value,value["service"],True,3,2)
             value["native_partition"].update(target=2, minimum=2)
             with self.assertRaisesRegex(RuntimeError, "requested size"):
                 client.refresh()
@@ -548,7 +550,7 @@ class DataLossInvariantModels(unittest.TestCase):
             before, after, seed = loss_model(True, True)
             action(before, after)
             with self.subTest(action=action), self.assertRaisesRegex(RuntimeError, "mixed partial loss"):
-                data.data_loss_invariants(before, after, seed, True)
+                data_loss.data_loss_invariants(before, after, seed, True)
 
 
 class AuxiliaryOwnershipModels(unittest.TestCase):
@@ -557,7 +559,7 @@ class AuxiliaryOwnershipModels(unittest.TestCase):
         original = deployment.ApplicationIdentity("fabric:/Owned", expected, "e" * 64, "OwnedType_App1")
         allocation = MagicMock()
         allocation.sf.return_value = "[]"
-        qualification = data.Qualification(allocation, MagicMock(),
+        qualification = workload.Qualification(allocation, MagicMock(),
             {"application": "fabric:/Owned", "profile": profile}, mixed, original)
         return qualification, original
 
@@ -570,9 +572,9 @@ class AuxiliaryOwnershipModels(unittest.TestCase):
         qualification, original = self.qualification()
         replacement = deployment.replace(original, native_application_id="OwnedType_App2")
         with patch.object(deployment, "native_application_identity", return_value=replacement), \
-             patch.object(data, "create_data_service") as create:
+             patch.object(data_loss, "create_data_service") as create:
             with self.assertRaisesRegex(RuntimeError, "instance/capability drift"):
-                qualification.create_auxiliary(False, {})
+                qualification.data_loss.create_auxiliary(False, {})
         create.assert_not_called()
         qualification.allocation.sf.assert_not_called()
 
@@ -580,8 +582,8 @@ class AuxiliaryOwnershipModels(unittest.TestCase):
         qualification, original = self.qualification()
         evidence = {}
         def lose_response(*args):
-            self.assertEqual(len(qualification.auxiliaries), 1)
-            record = qualification.auxiliaries[0]
+            self.assertEqual(len(qualification.data_loss.auxiliaries), 1)
+            record = qualification.data_loss.auxiliaries[0]
             self.assertIs(evidence["auxiliary"], record)
             self.assertEqual(record["application_native_id"], original.native_application_id)
             self.assertIsNone(record["partition"])
@@ -590,13 +592,13 @@ class AuxiliaryOwnershipModels(unittest.TestCase):
             self.assertEqual(args[2], record["service"])
             raise TimeoutError("modeled lost native create reply")
         with patch.object(deployment, "native_application_identity", return_value=original), \
-             patch.object(data, "create_data_service", side_effect=lose_response):
+             patch.object(data_loss, "create_data_service", side_effect=lose_response):
             with self.assertRaisesRegex(TimeoutError, "lost native create"):
-                qualification.create_auxiliary(True, evidence)
-        record = qualification.auxiliaries[0]
+                qualification.data_loss.create_auxiliary(True, evidence)
+        record = qualification.data_loss.auxiliaries[0]
         with patch.object(deployment, "native_application_identity", return_value=original):
             with self.assertRaisesRegex(RuntimeError, "no captured partition"):
-                qualification.cleanup_auxiliary(record)
+                qualification.data_loss.cleanup_auxiliary(record)
         self.assertFalse(any(call.args[:2] == ("service", "delete")
                              for call in qualification.allocation.sf.call_args_list))
 
@@ -609,15 +611,15 @@ class AuxiliaryOwnershipModels(unittest.TestCase):
             qualification, original = self.qualification(mixed, profile)
             evidence = {}
             def observe(**kwargs):
-                record = qualification.auxiliaries[0]
+                record = qualification.data_loss.auxiliaries[0]
                 value = observation(False)
                 value.update(service=record["service"], partition=PARTITION)
                 return value
             with patch.object(deployment, "native_application_identity", return_value=original), \
-                 patch.object(data, "create_data_service", return_value={}) as create, \
+                 patch.object(data_loss, "create_data_service", return_value={}) as create, \
                  patch.object(qualification, "wait", side_effect=observe) as wait, \
-                 patch.object(qualification, "auxiliary_partition", return_value=PARTITION):
-                record = qualification.create_auxiliary(False, evidence)
+                 patch.object(qualification.data_loss, "auxiliary_partition", return_value=PARTITION):
+                record = qualification.data_loss.create_auxiliary(False, evidence)
             self.assertEqual(create.call_args.args[3:], (nodes, target, 2))
             self.assertEqual(wait.call_args.kwargs["mixed"], aux_mixed)
             self.assertEqual(record["mixed"], aux_mixed)
@@ -630,9 +632,9 @@ class AuxiliaryOwnershipModels(unittest.TestCase):
         partitions = {"http_status": 200, "body": {"Items": [
             {"ServiceKind": "Stateful", "PartitionInformation": {"Id": OPERATION}}]}}
         with patch.object(deployment, "native_application_identity", return_value=original), \
-             patch.object(data, "native_management", side_effect=[description, partitions]) as native:
+             patch.object(data_loss, "native_management", side_effect=[description, partitions]) as native:
             with self.assertRaisesRegex(RuntimeError, "name reused"):
-                qualification.cleanup_auxiliary(auxiliary)
+                qualification.data_loss.cleanup_auxiliary(auxiliary)
         self.assertEqual(native.call_args_list[0].args[2],
                          "/Applications/Owned/$/GetServices/Owned~DataLossChanged-model?api-version=6.0")
         qualification.allocation.sf.assert_not_called()
@@ -654,12 +656,12 @@ class AuxiliaryOwnershipModels(unittest.TestCase):
         def wait(check, description, timeout):
             order.append("absence")
             return True
-        with patch.object(data, "cancel_fas", side_effect=cancel), \
+        with patch.object(data_loss, "cancel_fas", side_effect=cancel), \
              patch.object(deployment, "native_application_identity", return_value=original), \
-             patch.object(qualification, "auxiliary_partition", side_effect=check), \
-             patch.object(data, "wait_condition", side_effect=wait), \
-             patch.object(data, "request", return_value=(404, {})):
-            qualification.cleanup_auxiliary(auxiliary)
+             patch.object(qualification.data_loss, "auxiliary_partition", side_effect=check), \
+             patch.object(data_loss, "wait_condition", side_effect=wait), \
+             patch.object(observer, "request", return_value=(404, {})):
+            qualification.data_loss.cleanup_auxiliary(auxiliary)
         self.assertEqual(order, ["cancel", "partition", "delete", "absence"])
         self.assertTrue(auxiliary["cleanup"]["native_absence_confirmed"])
         self.assertTrue(auxiliary["cleanup"]["original_routes_retired"])
@@ -674,19 +676,19 @@ class AuxiliaryOwnershipModels(unittest.TestCase):
                 ({"http_status": 404, "body": {"Error": {"Code": "FABRIC_E_SERVICE_DOES_NOT_EXIST"}}}, True),
                 ({"http_status": 404, "body": {"Error": {"Code": "FABRIC_E_APPLICATION_NOT_FOUND"}}}, True),
                 ({"http_status": 204, "body": None}, True)):
-            with patch.object(data, "native_management", return_value=response):
+            with patch.object(data_loss, "native_management", return_value=response):
                 if accepted:
-                    self.assertIsNone(qualification.auxiliary_partition(auxiliary, allow_absent=True))
+                    self.assertIsNone(qualification.data_loss.auxiliary_partition(auxiliary, allow_absent=True))
                 else:
                     with self.assertRaisesRegex(RuntimeError, "required native"):
-                        qualification.auxiliary_partition(auxiliary, allow_absent=True)
+                        qualification.data_loss.auxiliary_partition(auxiliary, allow_absent=True)
 
     def test_retired_route_cannot_still_serve_data(self):
         auxiliary = {"original_routes": ["http://127.0.0.1:2000/data/old/service"],
                      "cleanup": {"native_absence_confirmed": True}}
-        with patch.object(data, "request", return_value=(200, {"state": "still usable"})):
+        with patch.object(observer, "request", return_value=(200, {"state": "still usable"})):
             with self.assertRaisesRegex(RuntimeError, "usable original route"):
-                data.Qualification.retired_auxiliary_routes(auxiliary)
+                data_loss.DataLoss.retired_auxiliary_routes(auxiliary)
         self.assertFalse(auxiliary["cleanup"].get("original_routes_retired", False))
 
 
@@ -706,12 +708,12 @@ class DataLossCommandModels(unittest.TestCase):
             self.assertIs(value, before)
             removed.append((replica["node"], replica["replica"], replica["role"]))
         evidence = {}
-        with patch.object(qualification, "guard_application"), \
-             patch.object(qualification, "auxiliary_partition", return_value=PARTITION), \
+        with patch.object(qualification.data_loss, "guard_application"), \
+             patch.object(qualification.data_loss, "auxiliary_partition", return_value=PARTITION), \
              patch.object(observer, "remove_replica", side_effect=remove), \
              patch.object(observer, "wait_absent", return_value={"absent": True}) as absent, \
-             patch.object(data, "native_management") as fas:
-            qualification.native_partial_loss_removals(auxiliary, before, evidence)
+             patch.object(data_loss, "native_management") as fas:
+            qualification.data_loss.native_partial_loss_removals(auxiliary, before, evidence)
         self.assertEqual(len(removed), 2)
         self.assertEqual(sum(role == "Primary" for _, _, role in removed), 1)
         self.assertEqual(sum(role == "ActiveSecondary" for _, _, role in removed), 1)
@@ -721,7 +723,7 @@ class DataLossCommandModels(unittest.TestCase):
         self.assertEqual(evidence["native_removal_driver"]["accepted_requests"], 2)
         with patch.object(observer, "remove_replica") as remove:
             with self.assertRaises(RuntimeError):
-                qualification.native_partial_loss_removals(
+                qualification.data_loss.native_partial_loss_removals(
                     {**auxiliary, "partition": MAIN_PARTITION}, before, {})
             remove.assert_not_called()
 
@@ -755,11 +757,11 @@ class DataLossCommandModels(unittest.TestCase):
             else:
                 auxiliary["eligible_nodes"] = ("N0010", "N0030")
             with self.subTest(invalid=invalid), \
-                 patch.object(qualification, "guard_application"), \
-                 patch.object(qualification, "auxiliary_partition", return_value=partition), \
+                 patch.object(qualification.data_loss, "guard_application"), \
+                 patch.object(qualification.data_loss, "auxiliary_partition", return_value=partition), \
                  patch.object(observer, "run") as move:
                 with self.assertRaises(RuntimeError):
-                    qualification.move_auxiliary_primary(auxiliary, before, "N0020", seed, {})
+                    qualification.data_loss.move_auxiliary_primary(auxiliary, before, "N0020", seed, {})
             move.assert_not_called()
 
     def test_auxiliary_move_rejects_another_guid_target_or_unenforced_native_receipt(self):
@@ -768,12 +770,12 @@ class DataLossCommandModels(unittest.TestCase):
             qualification, auxiliary, before, _, seed, reply = self.move_fixture()
             reply[field] = invalid
             with self.subTest(field=field), \
-                 patch.object(qualification, "guard_application"), \
-                 patch.object(qualification, "auxiliary_partition", return_value=PARTITION), \
+                 patch.object(qualification.data_loss, "guard_application"), \
+                 patch.object(qualification.data_loss, "auxiliary_partition", return_value=PARTITION), \
                  patch.object(observer, "run", return_value=json.dumps(reply)), \
                  patch.object(qualification, "wait") as wait:
                 with self.assertRaisesRegex(RuntimeError, "constraints enforced"):
-                    qualification.move_auxiliary_primary(auxiliary, before, "N0020", seed, {})
+                    qualification.data_loss.move_auxiliary_primary(auxiliary, before, "N0020", seed, {})
             wait.assert_not_called()
 
     def test_auxiliary_move_requires_full_membership_epoch_agreement_all_applied_and_same_lifetimes(self):
@@ -799,12 +801,12 @@ class DataLossCommandModels(unittest.TestCase):
                         "configuration_number": native_epoch["configuration"]}
                 primary(after, 1)
             with self.subTest(invalid=invalid), \
-                 patch.object(qualification, "guard_application"), \
-                 patch.object(qualification, "auxiliary_partition", return_value=PARTITION), \
+                 patch.object(qualification.data_loss, "guard_application"), \
+                 patch.object(qualification.data_loss, "auxiliary_partition", return_value=PARTITION), \
                  patch.object(observer, "run", return_value=json.dumps(reply)), \
                  patch.object(qualification, "wait", return_value=after):
                 with self.assertRaises(RuntimeError):
-                    qualification.move_auxiliary_primary(auxiliary, before, "N0020", seed, {})
+                    qualification.data_loss.move_auxiliary_primary(auxiliary, before, "N0020", seed, {})
 
     def test_changed_and_unchanged_dispatch_native_fas_with_local_ledger_and_truthful_next_assignment(self):
         for changed, mixed, initial_rust_primary in itertools.product((False, True), (False, True), (False, True)):
@@ -833,7 +835,7 @@ class DataLossCommandModels(unittest.TestCase):
                     if replica["role"] == "Primary" and replica["rpc"]["engine_kind"] == "rust":
                         replica["rpc"]["engine"]["progress"]["applied"] = 0
             final = copy.deepcopy(after)
-            retained = data.data_loss_invariants(before, after, seed, changed)
+            retained = data_loss.data_loss_invariants(before, after, seed, changed)
             start = 6 if changed else 21
             for index in range(4):
                 record = retained.mutation(f"post-native-data-loss-{index}")
@@ -852,7 +854,7 @@ class DataLossCommandModels(unittest.TestCase):
             primary(main, 0)
             main_ledger = qualification.ledger
             def create_aux(changed, evidence):
-                qualification.auxiliaries.append(auxiliary)
+                qualification.data_loss.auxiliaries.append(auxiliary)
                 evidence.update(auxiliary=auxiliary, initial_observation=initial)
                 return auxiliary
             def client_factory(bundle, service, mixed, ledger, target, minimum):
@@ -895,24 +897,24 @@ class DataLossCommandModels(unittest.TestCase):
                 self.assertEqual((kwargs["service"], kwargs["target"], kwargs["minimum"], kwargs["mixed"]),
                                  (SERVICE, 3, 2, mixed))
                 value = waits.pop(0)
-                data.assert_data(value, SERVICE, mixed, 3, 2)
+                v1.assert_data(value, SERVICE, mixed, 3, 2)
                 if kwargs.get("accept"):
                     self.assertTrue(kwargs["accept"](value) or kwargs["accept"](value))
                 return value
             with patch.object(qualification, "converge", return_value=main), \
                  patch.object(qualification, "stateless_siblings", return_value=[]), \
                  patch.object(qualification, "unchanged_stateless", return_value=[]), \
-                 patch.object(qualification, "create_auxiliary", side_effect=create_aux), \
+                 patch.object(qualification.data_loss, "create_auxiliary", side_effect=create_aux), \
                  patch.object(qualification, "wait", side_effect=observe), \
-                 patch.object(qualification, "guard_application"), \
-                 patch.object(qualification, "auxiliary_partition", return_value=PARTITION), \
-                 patch.object(qualification, "cleanup_auxiliary", side_effect=cleanup_aux) as cleanup, \
-                 patch.object(data, "Client", side_effect=client_factory), \
-                 patch.object(data, "request", side_effect=arm) as request, \
+                 patch.object(qualification.data_loss, "guard_application"), \
+                 patch.object(qualification.data_loss, "auxiliary_partition", return_value=PARTITION), \
+                 patch.object(qualification.data_loss, "cleanup_auxiliary", side_effect=cleanup_aux) as cleanup, \
+                 patch.object(data_loss, "Client", side_effect=client_factory), \
+                 patch.object(observer, "request", side_effect=arm) as request, \
                  patch.object(observer, "run", side_effect=move) as native_move, \
-                 patch.object(data, "native_management", side_effect=management), \
-                 patch.object(data, "poll_fas", return_value=completed()):
-                qualification.data_loss_case(evidence, changed)
+                 patch.object(data_loss, "native_management", side_effect=management), \
+                 patch.object(data_loss, "poll_fas", return_value=completed()):
+                qualification.data_loss.data_loss_case(evidence, changed)
             self.assertEqual(waits, [])
             self.assertIs(qualification.ledger, main_ledger)
             self.assertEqual(qualification.service, "fabric:/Owned/Data")
@@ -942,7 +944,7 @@ class DataLossCommandModels(unittest.TestCase):
             auxiliary = self.auxiliary(original)
             auxiliary.update(mixed=mixed, eligible_nodes=data.MIXED_NODES)
             def create_aux(changed, evidence):
-                qualification.auxiliaries.append(auxiliary)
+                qualification.data_loss.auxiliaries.append(auxiliary)
                 evidence.update(auxiliary=auxiliary, initial_observation=before)
                 return auxiliary
             client = MagicMock()
@@ -964,18 +966,18 @@ class DataLossCommandModels(unittest.TestCase):
                 return client
             with patch.object(qualification, "converge", return_value=before), \
                  patch.object(qualification, "stateless_siblings", return_value=[]), \
-                 patch.object(qualification, "create_auxiliary", side_effect=create_aux), \
+                 patch.object(qualification.data_loss, "create_auxiliary", side_effect=create_aux), \
                  patch.object(qualification, "wait", return_value=before), \
-                 patch.object(data, "Client", side_effect=make_client), \
-                 patch.object(data, "request", return_value=(400, {"error": "hook unavailable"})), \
-                 patch.object(qualification, "guard_application"), \
-                 patch.object(qualification, "auxiliary_partition", return_value=PARTITION), \
+                 patch.object(data_loss, "Client", side_effect=make_client), \
+                 patch.object(observer, "request", return_value=(400, {"error": "hook unavailable"})), \
+                 patch.object(qualification.data_loss, "guard_application"), \
+                 patch.object(qualification.data_loss, "auxiliary_partition", return_value=PARTITION), \
                  patch.object(observer, "run", side_effect=RuntimeError("move failed")), \
-                 patch.object(qualification, "cleanup_auxiliary", side_effect=cleanup_aux) as cleanup, \
-                 patch.object(data, "native_management") as native:
+                 patch.object(qualification.data_loss, "cleanup_auxiliary", side_effect=cleanup_aux) as cleanup, \
+                 patch.object(data_loss, "native_management") as native:
                 with self.assertRaisesRegex(RuntimeError, {
                         "seed": "seed failed", "move": "move failed", "arming": "arming API"}[stage]):
-                    qualification.data_loss_case({}, True)
+                    qualification.data_loss.data_loss_case({}, True)
             cleanup.assert_called_once_with(auxiliary)
             native.assert_not_called()
 
@@ -989,8 +991,8 @@ class DataLossCommandModels(unittest.TestCase):
         with patch.object(qualification, "scenario", side_effect=lambda name, action: names.append((name, action))):
             qualification.run()
         actions = dict(names)
-        self.assertEqual(actions["stale_wire_receipts"], qualification.stale_wire_receipts)
-        self.assertEqual(actions["authoritative_data_loss"], qualification.authoritative_data_loss)
+        self.assertIs(actions["stale_wire_receipts"].func, wire.run)
+        self.assertEqual(actions["authoritative_data_loss"], qualification.data_loss.run)
         for profile in ("rust", "mixed", "full"):
             self.assertIn("stale_wire_receipts", data.required_scenarios(profile))
             self.assertIn("authoritative_data_loss", data.required_scenarios(profile))
@@ -1001,7 +1003,7 @@ class DataLossCommandModels(unittest.TestCase):
         qualification, _ = self.qualification()
         qualification.result["scenarios"] = {"authoritative_data_loss": {"status": "MISSING", "reason": "not executed"}}
         def action(evidence):
-            data.native_success({"http_status": 403, "body": {"Error": {"Code": "E_ACCESSDENIED"}}},
+            data_loss.native_success({"http_status": 403, "body": {"Error": {"Code": "E_ACCESSDENIED"}}},
                                 202, "StartDataLoss")
         qualification.scenario("authoritative_data_loss", action)
         report = qualification.result["scenarios"]["authoritative_data_loss"]

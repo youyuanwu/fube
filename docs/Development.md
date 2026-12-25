@@ -667,6 +667,19 @@ python3 -m tests.onebox.shared.data data-full-01 --prebuilt build/data-binaries 
 Dependent scenarios stay sequential within a profile. `mixed` is not simply
 `full` minus legacy: its data-loss auxiliary policy differs. `--summary` bounds
 console output only; the complete structured report is still written.
+
+The [data runner](../tests/onebox/shared/data.py) handles bundles, deployment
+and reporting. The [V1 workload](../tests/onebox/native_data/workload.py)
+orders the scenarios around one [client and write ledger](../tests/onebox/native_data/client.py).
+The [copy scenarios](../tests/onebox/native_data/copy.py) check that at least
+100 commits overlap both observed `InBuild` and copy-horizon intervals.
+Copy and ACK delays are reset on scenario exit, including partial setup.
+[Wire evidence](../tests/onebox/native_data/wire.py) distinguishes delivery
+from rejection. [Data-loss scenarios](../tests/onebox/native_data/data_loss.py)
+own their auxiliary services and block deployment cleanup while a native
+fault operation remains unresolved. The suite manifest lists required
+coverage, not execution order: ledger saturation must run last.
+
 The version-2 strict data bundle includes exact executable, package, launcher,
 source and dependency metadata. It is not interchangeable with the version-3
 empty-state bundle. Missing/tampered inputs fail before allocation; qualification

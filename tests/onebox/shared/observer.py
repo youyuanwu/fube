@@ -1,6 +1,8 @@
 """Native stateful observations and placement commands for all onebox profiles."""
 
+import http.client
 from pathlib import Path
+from urllib.parse import urlencode, urlsplit
 
 from scripts.onebox_ctl import NODES
 from tests.onebox.shared.commands import MAX_RESPONSE, require, run, strict_json
@@ -64,3 +66,25 @@ def remove_replica(allocation, service: str, value: dict, replica: dict, *, time
     allocation.sf("replica", "remove", "--node-name", replica["node"],
                   "--partition-id", value["partition"], "--replica-id", str(replica["replica"]),
                   timeout=timeout)
+
+
+def request(address: str, operation: str | None = None, parameters: dict | None = None,
+            timeout: float = 9) -> tuple[int, dict]:
+    url = urlsplit(address)
+    require(url.scheme == "http" and url.hostname and url.port and not url.username
+            and not url.password and not url.query and not url.fragment
+            and url.path.endswith("/service"), "owned data HTTP endpoint required (never Fabric TCP)")
+    path = url.path if operation is None else url.path.rsplit("/", 1)[0] + "/" + operation
+    if parameters:
+        path += "?" + urlencode(parameters)
+    connection = http.client.HTTPConnection(url.hostname, url.port, timeout=timeout)
+    try:
+        connection.request("GET", path)
+        response = connection.getresponse()
+        body = response.read(MAX_RESPONSE + 1)
+        require(len(body) <= MAX_RESPONSE, "bounded data HTTP response")
+        value = strict_json(body.decode("utf-8"))
+        require(isinstance(value, dict), "data response must be an object")
+        return response.status, value
+    finally:
+        connection.close()

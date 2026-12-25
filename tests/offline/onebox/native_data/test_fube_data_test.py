@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -21,7 +22,8 @@ import uuid
 from unittest.mock import MagicMock, patch
 import xml.etree.ElementTree as ET
 
-from tests.onebox.shared import data, deployment, process
+from tests.onebox.native_data import client as v1, copy as copy_scenario, wire, workload
+from tests.onebox.shared import data, deployment, observer, process
 
 
 GRAPHS = {
@@ -676,11 +678,11 @@ class NativeIdentityTests(unittest.TestCase):
                     "data_loss_number": 1,
                     "configuration_number": 2 << 32,
                 }
-                data.assert_data(value, value["service"], True, target,
+                v1.assert_data(value, value["service"], True, target,
                                  1 if target == 1 else 2)
                 rpc["native_epoch"] = {"data_loss": 1, "configuration": 2 << 32}
                 with self.assertRaises(RuntimeError):
-                    data.assert_data(value, value["service"], True, target,
+                    v1.assert_data(value, value["service"], True, target,
                                      1 if target == 1 else 2)
 
     def test_native_secondary_callback_epoch_can_remain_unknown_after_real_progress(self):
@@ -689,46 +691,46 @@ class NativeIdentityTests(unittest.TestCase):
         rpc["native_epoch"]=None
         rpc["native_current_progress"]=0
         rpc["engine"]["progress"]["received"]=0
-        data.assert_data(value,value["service"],True)
+        v1.assert_data(value,value["service"],True)
         rpc["state"]["last"]=1
         rpc["state"]["values"]={"key":"value"}
         rpc["state"]["results"]={"request":1}
         rpc["native_current_progress"]=1
         rpc["engine"]["progress"]["received"]=1
-        data.assert_data(value,value["service"],True)
+        v1.assert_data(value,value["service"],True)
         self.assertIsNone(rpc["native_epoch"])
         rpc["native_epoch"]={"data_loss_number":1,"configuration_number":1 << 32}
-        data.assert_data(value,value["service"],True)
+        v1.assert_data(value,value["service"],True)
         rpc["native_epoch"]={"data_loss_number":2,"configuration_number":2 << 32}
         with self.assertRaises(RuntimeError):
-            data.assert_data(value,value["service"],True)
+            v1.assert_data(value,value["service"],True)
         for index in (0,1):
             current=observation()
             current["replicas"][index]["rpc"]["native_epoch"]=None
             with self.assertRaises(RuntimeError):
-                data.assert_data(current,current["service"],True)
+                v1.assert_data(current,current["service"],True)
 
     def test_primary_refresh_allows_real_quorum_while_replacement_is_in_build(self):
         value=observation()
         value["replicas"][1]={"node":"N0020","replica":11,"role":"IdleSecondary","status":"InBuild","address":""}
         with self.assertRaises(RuntimeError):
-            data.assert_data(value,value["service"],True)
-        data.assert_data(value,value["service"],True,require_full=False)
+            v1.assert_data(value,value["service"],True)
+        v1.assert_data(value,value["service"],True,require_full=False)
         # This is availability only, never a full mixed-partition qualification.
         value["replicas"][2]["rpc"]["write_status"]="NoWriteQuorum"
         value["primary"]["rpc"]["write_status"]="NoWriteQuorum"
         value["replicas"][0]["rpc"]["write_status"]="NoWriteQuorum"
         with self.assertRaises(RuntimeError):
-            data.assert_data(value,value["service"],True,require_full=False)
+            v1.assert_data(value,value["service"],True,require_full=False)
 
     def test_real_native_and_rust_roles_and_null_native_endopen_are_distinct(self):
         value = observation()
-        self.assertIs(data.assert_data(value, value["service"], True), value)
+        self.assertIs(v1.assert_data(value, value["service"], True), value)
         self.assertIsNone(value["replicas"][0]["rpc"]["replication_address"])
         rust = observation(False)
-        data.assert_data(rust, rust["service"], False)
+        v1.assert_data(rust, rust["service"], False)
         native_singleton = observation(True, 1)
-        data.assert_data(native_singleton, native_singleton["service"], True, 1, 1)
+        v1.assert_data(native_singleton, native_singleton["service"], True, 1, 1)
 
     def test_mismatched_deployment_process_service_role_epoch_and_ack_flag_fail_closed(self):
         mutations = [
@@ -752,10 +754,10 @@ class NativeIdentityTests(unittest.TestCase):
             value = observation()
             action(value)
             with self.assertRaises(RuntimeError):
-                data.assert_data(value, value["service"], True)
+                v1.assert_data(value, value["service"], True)
 
     def test_initialization_is_sdk_integer_bytes_not_base64_and_placement_is_real_nodes(self):
-        description = data.service_description("fabric:/Owned", "fabric:/Owned/Data", data.MIXED_NODES)
+        description = v1.service_description("fabric:/Owned", "fabric:/Owned/Data", data.MIXED_NODES)
         self.assertEqual(description["InitializationData"], list(b"fube-data-v1"))
         self.assertEqual(description["PartitionDescription"], {"PartitionScheme": "Singleton"})
         self.assertFalse(description["HasPersistedState"])
@@ -763,7 +765,7 @@ class NativeIdentityTests(unittest.TestCase):
                          "NodeName == N0010 || NodeName == N0020 || NodeName == N0030")
         allocation = MagicMock()
         allocation.execute.return_value = '{"http_status":202,"body":""}'
-        data.create_data_service(allocation, "fabric:/Owned", "fabric:/Owned/Data", data.MIXED_NODES)
+        v1.create_data_service(allocation, "fabric:/Owned", "fabric:/Owned/Data", data.MIXED_NODES)
         args = allocation.execute.call_args.args
         self.assertEqual(args[:2], ("python3", "-c"))
         self.assertIn("/Applications/Owned/$/GetServices/$/Create?api-version=6.0", args)
@@ -774,7 +776,7 @@ class NativeIdentityTests(unittest.TestCase):
         for endpoint in ("127.0.0.1:32000+actor", "tcp://127.0.0.1:32000/",
                          "http://127.0.0.1:32000/not-service", "http://user@127.0.0.1:2/owner/service"):
             with self.assertRaises(RuntimeError):
-                data.request(endpoint, "diagnostics")
+                observer.request(endpoint, "diagnostics")
 
     def test_process_expected_comes_from_native_code_query_not_self_reported_exe(self):
         value = observation(False)
@@ -791,18 +793,18 @@ class NativeIdentityTests(unittest.TestCase):
         }}
         with patch.object(data.runtime, "native_read", return_value=[package]), \
              patch.object(data.runtime, "digest", return_value="a" * 64):
-            expected = data.process_expected(MagicMock(), bundle, value["service"], replica, False)
+            expected = v1.process_expected(MagicMock(), bundle, value["service"], replica, False)
             self.assertEqual(expected["native_entry_point"], "/native/deployed/rust-runtime-app")
             self.assertEqual(expected["engine_name"], "rust-runtime-app")
             self.assertEqual(expected["native_entry_point_instance"], 77)
             self.assertEqual(expected["engine_sha256"], "a" * 64)
             self.assertEqual(expected["launcher_sha256"], "a" * 64)
             package["MainEntryPoint"]["ProcessId"] = "100"
-            self.assertEqual(data.process_expected(
+            self.assertEqual(v1.process_expected(
                 MagicMock(), bundle, value["service"], replica, False)["native_pid"], 100)
             package["MainEntryPoint"]["ProcessId"] = 999
             with self.assertRaises(RuntimeError):
-                data.process_expected(MagicMock(), bundle, value["service"], replica, False)
+                v1.process_expected(MagicMock(), bundle, value["service"], replica, False)
 
     def test_native_rest_pid_normalization_preserves_strict_identity(self):
         for value in (1, 100, 2**31 - 1, "1", "100", str(2**31 - 1)):
@@ -823,17 +825,17 @@ class CopyAckGateTests(unittest.TestCase):
         expected = [replica["replica"] for replica in value["replicas"] if replica["role"] == "ActiveSecondary"]
         source["engine"]["peers"] = [{"replica": replica, "received": 20, "applied": 20,
             "native_catchup_prefix": 20, "building": False, "cleanup_required": False} for replica in expected]
-        self.assertTrue(data.no_write_native_acks(value, 20))
+        self.assertTrue(workload.no_write_native_acks(value, 20))
         for field in ("received", "applied"):
             altered = copy.deepcopy(value)
             altered["primary"]["rpc"]["engine"]["peers"][0][field] = 0
-            self.assertFalse(data.no_write_native_acks(altered, 20))
+            self.assertFalse(workload.no_write_native_acks(altered, 20))
         altered = copy.deepcopy(value)
         altered["primary"]["rpc"]["engine"]["progress"]["assigned"] = 21
-        self.assertFalse(data.no_write_native_acks(altered, 20))
+        self.assertFalse(workload.no_write_native_acks(altered, 20))
         altered = copy.deepcopy(value)
         altered["primary"]["rpc"]["engine"]["peers"].pop()
-        self.assertFalse(data.no_write_native_acks(altered, 20))
+        self.assertFalse(workload.no_write_native_acks(altered, 20))
 
     def fixture(self, primary_kind):
         before = observation()
@@ -859,16 +861,16 @@ class CopyAckGateTests(unittest.TestCase):
             "copy_applied": 6, "copy_finish": 8, "applied": 0, "building": True}]
         primary["native_copy_horizons"] = [{"requested_horizon": 5, "enumeration_end": True}]
         primary["state"]["last"] = 8
-        qualification = data.Qualification(MagicMock(), MagicMock(), {"application": "fabric:/Owned"}, True)
+        qualification = workload.Qualification(MagicMock(), MagicMock(), {"application": "fabric:/Owned"}, True)
         evidence = {}
-        return data.CopyAckGate(qualification, before, removed, evidence), value, destination, rpc
+        return copy_scenario.CopyAckGate(qualification, before, removed, evidence), value, destination, rpc
 
     def test_both_native_directions_require_bracketed_inbuild_then_explicit_release_and_same_ready_ledger(self):
         for primary_kind in ("rust", "native-classic-v1"):
             gate, value, destination, rpc = self.fixture(primary_kind)
             gate.qualification.hook = MagicMock(return_value={"qualification_only": True})
-            with patch.object(data, "request", return_value=(200, rpc)), \
-                 patch.object(data.time, "monotonic", side_effect=[1, 2, 3.2, 3.3]):
+            with patch.object(observer, "request", return_value=(200, rpc)), \
+                 patch.object(time, "monotonic", side_effect=[1, 2, 3.2, 3.3]):
                 gate.observe(value, 0)
                 self.assertEqual(gate.qualification.hook_identities[gate.endpoint],
                     {"node": destination["node"], "replica": destination["replica"],
@@ -895,22 +897,22 @@ class CopyAckGateTests(unittest.TestCase):
     def test_receive_eos_without_actual_held_ack_or_native_not_ready_never_passes(self):
         for primary_kind in ("rust", "native-classic-v1"):
             gate, value, replica, rpc = self.fixture(primary_kind)
-            data.CopyAckGate.negative(value, replica, rpc)
+            copy_scenario.CopyAckGate.negative(value, replica, rpc)
             for key, changed in (("held", False), ("copy_end_received", False), ("acknowledged", True),
                                  ("released", True), ("boundary", 0), ("sequence", None)):
                 altered = copy.deepcopy(rpc)
                 altered["copy_ack_hold"][key] = changed
-                with self.subTest(key=key), self.assertRaises(data.MissingEvidence):
-                    data.CopyAckGate.negative(value, replica, altered)
+                with self.subTest(key=key), self.assertRaises(v1.MissingEvidence):
+                    copy_scenario.CopyAckGate.negative(value, replica, altered)
             for key in ("expired", "cancelled"):
                 altered = copy.deepcopy(rpc)
                 altered["copy_ack_hold"][key] = True
                 with self.assertRaises(RuntimeError):
-                    data.CopyAckGate.negative(value, replica, altered)
+                    copy_scenario.CopyAckGate.negative(value, replica, altered)
             replica["status"] = "Ready"
             with self.assertRaisesRegex(RuntimeError, "before destination copy ACK release"):
-                data.CopyAckGate.negative(value, replica, rpc)
-            with self.assertRaises(data.MissingEvidence):
+                copy_scenario.CopyAckGate.negative(value, replica, rpc)
+            with self.assertRaises(v1.MissingEvidence):
                 gate.complete(value, {"last": 8})
 
     def test_missing_source_eos_and_receive_only_source_completion_are_refused(self):
@@ -920,19 +922,19 @@ class CopyAckGateTests(unittest.TestCase):
             if primary_kind == "rust":
                 primary["engine"]["peers"][0]["copy_applied"] = -1
                 with self.assertRaisesRegex(RuntimeError, "receive-only"):
-                    data.CopyAckGate.negative(value, replica, rpc)
+                    copy_scenario.CopyAckGate.negative(value, replica, rpc)
                 primary["engine"]["peers"][0]["copy_received"] = 6
             else:
                 primary["native_copy_horizons"][0]["enumeration_end"] = False
-            with self.assertRaises(data.MissingEvidence):
-                data.CopyAckGate.negative(value, replica, rpc)
+            with self.assertRaises(v1.MissingEvidence):
+                copy_scenario.CopyAckGate.negative(value, replica, rpc)
 
     def test_inbuild_discovery_and_release_never_rebind_to_a_different_incarnation(self):
         gate, value, _, rpc = self.fixture("rust")
         gate.qualification.hook = MagicMock()
         drifted = copy.deepcopy(rpc)
         drifted["incarnation"] = "different"
-        with patch.object(data, "request", side_effect=[(200, rpc), (200, drifted)]):
+        with patch.object(observer, "request", side_effect=[(200, rpc), (200, drifted)]):
             with self.assertRaisesRegex(RuntimeError, "lifetime drifted"):
                 gate.observe(value, 0)
         self.assertFalse(gate.released)
@@ -950,15 +952,55 @@ class CopyAckGateTests(unittest.TestCase):
             q = gate.qualification
             with patch.object(q, "wait", return_value=value), patch.object(q, "move", return_value=value), \
                  patch.object(q, "writes"), patch.object(q, "apply_ack_delay"), \
-                 patch.object(q, "copy") as copying, patch.object(q, "converge", return_value=value):
+                 patch.object(copy_scenario, "run") as copying, patch.object(q, "converge", return_value=value):
                 q.direction(kind, {})
             copying.assert_called_once()
             self.assertIs(copying.call_args.kwargs["hold_copy_ack"], True)
 
 
 class WorkloadTests(unittest.TestCase):
+    def test_partial_delay_setup_resets_only_attempted_hooks_before_next_scenario(self):
+        before = observation()
+        before["primary"]["rpc"]["state"]["last"] = 1
+        for name, action in (("ack_delay_ms", "ack"), ("copy_delay_ms", "copy")):
+            with self.subTest(name=name):
+                run = workload.Qualification(MagicMock(), MagicMock(), {"application": "fabric:/Owned"}, True)
+                calls = []
+                def reply(endpoint, operation, parameters):
+                    value = parameters[name]
+                    calls.append((endpoint, value))
+                    if len(calls) == 2:
+                        raise TimeoutError("lost hook reply")
+                    return 200, {"qualification_only": True, name: value}
+                evidence = {}
+                with patch.object(run, "converge", return_value=before), \
+                     patch.object(observer, "request", side_effect=reply), \
+                     self.assertRaisesRegex(TimeoutError, "lost hook reply"):
+                    if action == "copy":
+                        copy_scenario.run(run, evidence, move_during_copy=True)
+                    else:
+                        run.apply_ack_delay(evidence)
+                self.assertEqual(calls[2:], [(endpoint, 0) for endpoint, _ in calls[:2]])
+                self.assertEqual(len(evidence["hook_cleanup"]), 2)
+                self.assertFalse(run.hooks)
+
+    def test_copy_removal_failure_releases_source_delay_without_starting_writes(self):
+        before = observation()
+        before["primary"]["rpc"]["state"]["last"] = 1
+        run = workload.Qualification(MagicMock(), MagicMock(), {"application": "fabric:/Owned"}, True)
+        evidence = {}
+        with patch.object(run, "converge", return_value=before), patch.object(run, "writes") as writes, \
+             patch.object(observer, "remove_replica", side_effect=RuntimeError("removal refused")), \
+             patch.object(observer, "request", side_effect=[
+                 (200, {"qualification_only": True, "copy_delay_ms": delay}) for delay in (20, 0)]), \
+             self.assertRaisesRegex(RuntimeError, "removal refused"):
+            copy_scenario.run(run, evidence)
+        writes.assert_not_called()
+        self.assertFalse(run.hooks)
+        self.assertEqual(evidence["hook_cleanup"][0]["reset"]["copy_delay_ms"], 0)
+
     def test_ambiguous_retry_keeps_sequence_and_never_undoes_or_creates_new_identity(self):
-        ledger = data.Ledger()
+        ledger = v1.Ledger()
         record = ledger.mutation("operation")
         ledger.reply(record, 202, {"request_id": "operation", "outcome": "ambiguous", "sequence": 7})
         ledger.reply(record, 200, {"request_id": "operation", "outcome": "committed", "sequence": 7})
@@ -970,7 +1012,7 @@ class WorkloadTests(unittest.TestCase):
             ledger.reply(record, 503, {"request_id": "operation", "outcome": "rejected", "sequence": 7})
 
     def test_independent_map_ledger_comparison_requires_every_successful_id_and_value(self):
-        ledger = data.Ledger()
+        ledger = v1.Ledger()
         record = ledger.mutation("id-1")
         ledger.reply(record, 200, {"request_id": "id-1", "outcome": "committed", "sequence": 9})
         value = observation()
@@ -982,8 +1024,8 @@ class WorkloadTests(unittest.TestCase):
             ledger.compare(value)
 
     def test_client_caches_primary_and_refreshes_only_on_definite_rejection_or_ambiguous_poll(self):
-        ledger = data.Ledger()
-        client = data.Client(MagicMock(), "fabric:/Owned/Data", False, ledger)
+        ledger = v1.Ledger()
+        client = v1.Client(MagicMock(), "fabric:/Owned/Data", False, ledger)
         client.endpoint = "http://old:20/data/owner/service"
         def refresh():
             client.endpoint = "http://new:21/data/owner/service"
@@ -993,9 +1035,9 @@ class WorkloadTests(unittest.TestCase):
             (200, {"request_id": "one", "outcome": "committed", "sequence": 2}),
             (200, {"request_id": "two", "outcome": "committed", "sequence": 3}),
         ]
-        with patch.object(data, "request", side_effect=replies) as request, \
+        with patch.object(observer, "request", side_effect=replies) as request, \
              patch.object(client, "refresh", side_effect=refresh) as resolver, \
-             patch.object(data.time, "sleep"):
+             patch.object(time, "sleep"):
             client.write("one")
             client.write("two")
         self.assertEqual(resolver.call_count, 2)
@@ -1009,25 +1051,38 @@ class WorkloadTests(unittest.TestCase):
         value["replicas"][0].update(status="InBuild", replica=30)
         value["replicas"][1]["rpc"]["engine"]["peers"] = [
             {"replica": 30, "copy_horizon": 100, "copy_finish": 200, "address": "native-control+actor"}]
-        evidence = data.Qualification.copy_evidence([{"at_monotonic": 10, "native": value}], removed)
+        evidence = copy_scenario.copy_evidence([{"at_monotonic": 10, "native": value}], removed)
         self.assertEqual(evidence["native_in_build"][0]["replica"], 30)
         self.assertEqual(evidence["horizons"][0]["copy_horizon"], 100)
         value["replicas"][1]["rpc"]["engine"]["peers"] = []
-        self.assertFalse(data.Qualification.copy_evidence([{"at_monotonic": 10, "native": value}], removed)["horizons"])
+        self.assertFalse(copy_scenario.copy_evidence([{"at_monotonic": 10, "native": value}], removed)["horizons"])
+
+    def test_copy_window_counts_only_commits_inside_both_observed_intervals(self):
+        live = {"native_in_build": [{"at": 1}, {"at": 101}],
+                "horizons": [{"at": 2, "copy_horizon": 10}, {"at": 102, "copy_horizon": 10}]}
+        writes = {"successful": 102, "started_at_monotonic": 0, "finished_at_monotonic": 105,
+                  "commit_times_monotonic": list(range(1, 103)),
+                  "sequences": list(range(9, 111))}
+        copy_scenario.verify_live_writes(live, writes)
+        self.assertEqual(live["commits_inside_observed_build_horizon_window"], 100)
+        with self.assertRaisesRegex(RuntimeError, "100 commits"):
+            copy_scenario.verify_live_writes(live, {**writes, "commit_times_monotonic": list(range(3, 105))})
+        with self.assertRaisesRegex(RuntimeError, "100 writes beyond"):
+            copy_scenario.verify_live_writes(live, {**writes, "sequences": list(range(8, 110))})
 
     def test_no_force_remove_and_native_bound_partition_replica_node(self):
         allocation = MagicMock()
         result = {"application": "fabric:/Owned"}
-        qualification = data.Qualification(allocation, MagicMock(), result, True)
+        qualification = workload.Qualification(allocation, MagicMock(), result, True)
         value = observation()
-        qualification.remove(value, value["replicas"][1])
+        observer.remove_replica(allocation, qualification.service, value, value["replicas"][1])
         args = allocation.sf.call_args.args
         self.assertEqual(args, ("replica", "remove", "--node-name", "N0020", "--partition-id", "partition",
                                 "--replica-id", "11"))
         self.assertNotIn("--force-remove", args)
 
     def test_capacity_rejection_preserves_an_old_committed_identity_even_if_retry_is_ambiguous(self):
-        qualification = data.Qualification(MagicMock(), MagicMock(), {"application": "fabric:/Owned"}, False)
+        qualification = workload.Qualification(MagicMock(), MagicMock(), {"application": "fabric:/Owned"}, False)
         original = qualification.ledger.mutation("original")
         qualification.ledger.reply(original, 200, {
             "request_id": "original", "outcome": "committed", "sequence": 1})
@@ -1040,7 +1095,7 @@ class WorkloadTests(unittest.TestCase):
         retry = (202, {"request_id": "original", "outcome": "ambiguous", "duplicate": True, "sequence": 1})
         evidence = {}
         with patch.object(qualification, "converge", return_value=full), \
-             patch.object(data, "request", side_effect=[rejected, retry]) as request:
+             patch.object(observer, "request", side_effect=[rejected, retry]) as request:
             qualification.ledger_capacity_backpressure(evidence)
         self.assertEqual(request.call_count, 2)
         self.assertTrue(original["committed"])
@@ -1049,17 +1104,17 @@ class WorkloadTests(unittest.TestCase):
         self.assertEqual(evidence["old_identity_retry_at_capacity"]["outcome"], "ambiguous")
 
     def test_no_write_quorum_is_not_mislabeled_as_capacity_backpressure(self):
-        qualification = data.Qualification(MagicMock(), MagicMock(), {"application": "fabric:/Owned"}, False)
+        qualification = workload.Qualification(MagicMock(), MagicMock(), {"application": "fabric:/Owned"}, False)
         with patch.object(qualification, "converge", return_value=observation(False)), \
-             patch.object(data, "request", return_value=(503, {
+             patch.object(observer, "request", return_value=(503, {
                  "request_id": "ledger-capacity-0", "outcome": "rejected", "error": "NoWriteQuorum"})):
             with self.assertRaisesRegex(RuntimeError, "not actual provider capacity"):
                 qualification.ledger_capacity_backpressure({})
 
     def test_native_inbuild_gate_cancellation_joins_worker_without_sending_writes(self):
-        qualification = data.Qualification(MagicMock(), MagicMock(), {"application": "fabric:/Owned"}, False)
+        qualification = workload.Qualification(MagicMock(), MagicMock(), {"application": "fabric:/Owned"}, False)
         with patch.object(qualification, "writes") as writes:
-            with qualification.writing(200, "copy", threading.Event()) as worker:
+            with copy_scenario.writing(qualification, 200, "copy", threading.Event()) as worker:
                 pass
         self.assertTrue(worker.done())
         self.assertIsInstance(worker.exception(), RuntimeError)
@@ -1463,7 +1518,7 @@ class OwnershipTests(ProjectFiles):
                  FileExistsError("foreign upload path") if stage == "reserve" else None),
                  return_value=reservation) as reserve, \
              patch.object(deployment, "check_upload") as upload, \
-             patch.object(data.Qualification, "run", side_effect=run), \
+             patch.object(workload.Qualification, "run", side_effect=run), \
              patch.object(data.runtime, "cleanup_deployment", side_effect=AssertionError(
                  "name/attempt-only shared cleanup must not run")), \
              patch.object(data.runtime, "qualify", side_effect=RuntimeError(
@@ -2103,7 +2158,7 @@ class UploadTests(ProjectFiles):
                 (self.source / "Code/app").write_bytes(b"executable")
 
     def test_expired_deadline_never_starts_copy_or_upload(self):
-        with patch.object(data.time, "monotonic", side_effect=[0, deployment.UPLOAD_SECONDS + 1]):
+        with patch.object(time, "monotonic", side_effect=[0, deployment.UPLOAD_SECONDS + 1]):
             with self.assertRaisesRegex(RuntimeError, "upload deadline expired"):
                 deployment.transfer_upload(self.allocation, self.proof, self.source)
         self.copier.assert_not_called()
@@ -2111,7 +2166,7 @@ class UploadTests(ProjectFiles):
 
     def test_fractional_deadline_never_disables_container_timeout_by_rounding_to_zero(self):
         clock = [0, .1, .2, 179.99999, 179.999991, 179.999992]
-        with patch.object(data.time, "monotonic", side_effect=clock):
+        with patch.object(time, "monotonic", side_effect=clock):
             deployment.transfer_upload(self.allocation, self.proof, self.source)
         self.assertEqual(len(self.uploads), 1)
 
@@ -2420,7 +2475,7 @@ class WireDeliveryTests(unittest.TestCase):
                     observation["packets"] = [observation["packets"][2], observation["packets"][0],
                                               observation["packets"][1], observation["packets"][0]]
                     observation["payload_bytes"] += len(self.frame[:7])
-                    result = data.wire_receipt(before, source, kind, reply, observation)
+                    result = wire.wire_receipt(before, source, kind, reply, observation)
                     self.assertEqual(result["destination_kind"], "native-classic-v1")
                     delivery = result["wire_delivery"]
                     self.assertEqual(delivery["classification"],
@@ -2440,9 +2495,9 @@ class WireDeliveryTests(unittest.TestCase):
                 observation.update(packets=[], payload_bytes=0)
             result = {"profile": "rust", "errors": [], "application": "fabric:/Owned",
                       "scenarios": {name: {"status": "PASS"} for name in data.required_scenarios("rust")}}
-            qualification = data.Qualification(MagicMock(), MagicMock(), result, False)
+            qualification = workload.Qualification(MagicMock(), MagicMock(), result, False)
             qualification.scenario("stale_wire_receipts",
-                lambda _: data.wire_receipt(before, source, "wrong_sender", reply, observation))
+                lambda _: wire.wire_receipt(before, source, "wrong_sender", reply, observation))
             self.assertEqual(result["scenarios"]["stale_wire_receipts"]["status"], "MISSING")
             self.assertEqual(data.finalize(result)["status"], "FAIL")
 
@@ -2462,8 +2517,8 @@ class WireDeliveryTests(unittest.TestCase):
                 healthy = self.frame.replace(uuid.UUID(self.message_id["guid"]).bytes_le, uuid.uuid4().bytes_le)
                 observation["packets"] = [{**observation["packets"][0], "payload_hex": healthy.hex()}]
             observation["payload_bytes"] = sum(len(bytes.fromhex(p["payload_hex"])) for p in observation["packets"])
-            with self.subTest(invalid=invalid), self.assertRaises(data.MissingEvidence):
-                data.wire_receipt(before, source, "wrong_sender", reply, observation)
+            with self.subTest(invalid=invalid), self.assertRaises(v1.MissingEvidence):
+                wire.wire_receipt(before, source, "wrong_sender", reply, observation)
 
     def test_conflicting_retransmission_loss_wrong_session_or_capture_scope_rejected(self):
         for invalid in ("conflict", "drops", "session", "scope", "message_id", "listener", "accounting"):
@@ -2485,7 +2540,7 @@ class WireDeliveryTests(unittest.TestCase):
             else:
                 observation["payload_bytes"] += 1
             with self.subTest(invalid=invalid), self.assertRaises(RuntimeError):
-                data.wire_receipt(before, source, "wrong_sender", reply, observation)
+                wire.wire_receipt(before, source, "wrong_sender", reply, observation)
 
     def test_retained_native_mapping_guards_cannot_be_bypassed_by_matching_wire_bytes(self):
         for invalid in ("unconfigured", "native_identity", "native_host", "sender", "target", "epoch"):
@@ -2503,7 +2558,7 @@ class WireDeliveryTests(unittest.TestCase):
             else:
                 reply["native_epoch"]["configuration_number"] = 0
             with self.subTest(invalid=invalid), self.assertRaises(RuntimeError):
-                data.wire_receipt(before, source, "wrong_sender", reply, observation)
+                wire.wire_receipt(before, source, "wrong_sender", reply, observation)
 
 
 class WireCaptureTests(unittest.TestCase):
@@ -2514,7 +2569,7 @@ class WireCaptureTests(unittest.TestCase):
         processes = []
         def launch(command, **kwargs):
             self.assertEqual(command[:4], ["docker", "exec", "-i", "d" * 64])
-            self.assertEqual(command[4:7], ["python3", "-c", data.WIRE_CAPTURE])
+            self.assertEqual(command[4:7], ["python3", "-c", wire.WIRE_CAPTURE])
             arguments = [sys.executable, *command[5:]]
             if protocol_only:
                 # This fixture tests process ownership/cancellation only. It
@@ -2532,13 +2587,13 @@ os.read(0,16)
             processes.append(process)
             return process
         def execute(*args, **kwargs):
-            self.assertEqual(args[:3], ("python3", "-c", data.STOP_CAPTURE_HELPER))
+            self.assertEqual(args[:3], ("python3", "-c", wire.STOP_CAPTURE_HELPER))
             stopped = original_popen([sys.executable, *args[1:]], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             stdout, stderr = stopped.communicate(timeout=kwargs["timeout"])
             self.assertEqual(stopped.returncode, 0, stderr.decode())
             return stdout.decode()
         allocation.execute.side_effect = execute
-        return allocation, launch, processes, data.WireCapture(allocation, allowed, evidence)
+        return allocation, launch, processes, wire.WireCapture(allocation, allowed, evidence)
 
     def test_stop_helper_cannot_signal_unrelated_process_with_wrong_nonce_or_start_time(self):
         with open("/proc/self/stat") as status:
@@ -2548,19 +2603,19 @@ os.read(0,16)
             with patch("sys.argv", ["stop", json.dumps(proof)]), \
                  patch.object(signal, "pidfd_send_signal") as send:
                 with self.assertRaisesRegex(RuntimeError, "incarnation changed"):
-                    exec(data.STOP_CAPTURE_HELPER, {})
+                    exec(wire.STOP_CAPTURE_HELPER, {})
             send.assert_not_called()
 
     def test_original_helper_observes_loopback_destination_bytes_without_sender_receipt_input(self):
-        with data.socket.socket() as listener:
+        with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             listener.listen(1)
             peer = "127.0.0.1:" + str(listener.getsockname()[1])
             evidence = {}
             allocation, launch, processes, capture = self.local_capture([["127.0.0.1:30001", peer]], evidence)
             try:
-                with patch.object(data.subprocess, "Popen", side_effect=launch), capture:
-                    with data.socket.create_connection(listener.getsockname()) as client:
+                with patch.object(subprocess, "Popen", side_effect=launch), capture:
+                    with socket.create_connection(listener.getsockname()) as client:
                         server, _ = listener.accept()
                         with server:
                             payload = b"independent-offline-observer-" + uuid.uuid4().bytes
@@ -2571,7 +2626,7 @@ os.read(0,16)
                                         if packet["local"] == "127.0.0.1:" + str(client.getsockname()[1])
                                         and packet["remote"] == peer]
                             self.assertTrue(any(payload in bytes.fromhex(packet["payload_hex"]) for packet in matching))
-            except data.MissingEvidence as error:
+            except v1.MissingEvidence as error:
                 if "Operation not permitted" in str(error):
                     self.skipTest("current credentials lack AF_PACKET capability: " + str(error))
                 raise
@@ -2585,7 +2640,7 @@ os.read(0,16)
         allocation, launch, processes, capture = self.local_capture(
             [["127.0.0.1:30001", "127.0.0.1:30002"]], evidence, protocol_only=True)
         started = time.monotonic()
-        with patch.object(data.subprocess, "Popen", side_effect=launch):
+        with patch.object(subprocess, "Popen", side_effect=launch):
             with self.assertRaisesRegex(RuntimeError, "cancel fixture"):
                 with capture:
                     raise RuntimeError("cancel fixture")
@@ -2599,7 +2654,7 @@ os.read(0,16)
         evidence = {}
         allocation, launch, processes, capture = self.local_capture(
             [["127.0.0.1:30001", "127.0.0.1:30002"]], evidence, protocol_only=True)
-        with patch.object(data.subprocess, "Popen", side_effect=launch):
+        with patch.object(subprocess, "Popen", side_effect=launch):
             with self.assertRaisesRegex(RuntimeError, "allocation changed"):
                 with capture:
                     allocation.verify.return_value = "e" * 64
@@ -2613,9 +2668,9 @@ os.read(0,16)
         allocation, launch, processes, capture = self.local_capture(
             [["127.0.0.1:30001", "127.0.0.1:30002"]], evidence, protocol_only=True)
         started = time.monotonic()
-        with patch.object(data.subprocess, "Popen", side_effect=launch), \
+        with patch.object(subprocess, "Popen", side_effect=launch), \
                 patch.object(select, "select", return_value=([], [], [])):
-            with self.assertRaisesRegex(data.MissingEvidence, "readiness deadline"):
+            with self.assertRaisesRegex(v1.MissingEvidence, "readiness deadline"):
                 with capture:
                     self.fail("unready capture yielded to probe sender")
         self.assertLess(time.monotonic() - started, 3)
@@ -2631,7 +2686,7 @@ os.read(0,16)
         stdout = io.StringIO()
         allowed = [["127.0.0.1:30001", "127.0.0.1:30002"]]
         with contextlib.ExitStack() as stack:
-            stack.enter_context(patch.object(data.socket, "socket", return_value=fake))
+            stack.enter_context(patch.object(socket, "socket", return_value=fake))
             stack.enter_context(patch.object(select, "select", side_effect=[([fake], [], []), ([sys.stdin], [], [])]))
             stack.enter_context(patch.object(signal, "signal"))
             alarm = stack.enter_context(patch.object(signal, "alarm"))
@@ -2640,7 +2695,7 @@ os.read(0,16)
                                                          str(time.time() + 10), "a" * 64]))
             stack.enter_context(contextlib.redirect_stdout(stdout))
             try:
-                exec(data.WIRE_CAPTURE, {})
+                exec(wire.WIRE_CAPTURE, {})
                 code = 0
             except SystemExit as error:
                 code = error.code
@@ -2653,7 +2708,7 @@ os.read(0,16)
     def datagram(self, payload=b"invalid-fixture", *, packet_type=0, source=40001, destination=30002):
         tcp = struct.pack("!HHIIBBHHH", source, destination, 42, 0, 0x50, 0x18, 4096, 0, 0)
         ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(tcp) + len(payload), 0, 0, 64, 6, 0,
-                         data.socket.inet_aton("127.0.0.1"), data.socket.inet_aton("127.0.0.1"))
+                         socket.inet_aton("127.0.0.1"), socket.inet_aton("127.0.0.1"))
         return ip + tcp + payload, ("lo", 0x0800, packet_type, 772, b"")
 
     def test_helper_filters_destination_ingress_and_keeps_exact_tcp_tuple_sequence_bytes(self):
@@ -2742,12 +2797,12 @@ class ReportingTests(unittest.TestCase):
 
     def test_missing_live_probe_and_failed_scenario_never_get_relabelled_pass(self):
         result = self.result("rust")
-        qualification = data.Qualification(MagicMock(), MagicMock(), {**result, "application": "fabric:/Owned"}, False)
+        qualification = workload.Qualification(MagicMock(), MagicMock(), {**result, "application": "fabric:/Owned"}, False)
         record = qualification.ledger.mutation("retained-after-failure")
         record["attempts"].append({"outcome": "observation_unavailable", "error": "actual cause"})
         def missing(evidence):
             evidence["actual_writes"] = 100
-            raise data.MissingEvidence("no native stale-actor injection")
+            raise v1.MissingEvidence("no native stale-actor injection")
         qualification.scenario("stale_wire_receipts", missing)
         self.assertEqual(result["scenarios"]["stale_wire_receipts"]["status"], "MISSING")
         self.assertEqual(data.finalize(result)["status"], "FAIL")
@@ -2755,7 +2810,7 @@ class ReportingTests(unittest.TestCase):
 
     def test_interrupted_scenario_keeps_captured_evidence_and_never_stays_running(self):
         result = self.result("rust")
-        qualification = data.Qualification(
+        qualification = workload.Qualification(
             MagicMock(), MagicMock(), {**result, "application": "fabric:/Owned"}, False)
         def interrupted(evidence):
             evidence["original_native_instance"] = "captured-before-interruption"
@@ -2774,7 +2829,7 @@ class ReportingTests(unittest.TestCase):
         result["application"] = "fabric:/Owned"
         result["scenarios"] = {name: {"status": "MISSING", "reason": "not executed"}
                                for name in data.required_scenarios("mixed")}
-        qualification = data.Qualification(MagicMock(), MagicMock(), result, True)
+        qualification = workload.Qualification(MagicMock(), MagicMock(), result, True)
         def failed(evidence):
             evidence["activation_error"] = "selected prebuilt engine is not executable"
             raise RuntimeError(evidence["activation_error"])
@@ -2802,7 +2857,7 @@ class ReportingTests(unittest.TestCase):
     def test_failed_baseline_writes_leave_dependent_qualification_missing(self):
         result = {"application": "fabric:/Owned", "profile": "mixed", "errors": [],
                   "scenarios": {name: {"status": "MISSING"} for name in data.required_scenarios("mixed")}}
-        qualification = data.Qualification(MagicMock(), MagicMock(), result, True)
+        qualification = workload.Qualification(MagicMock(), MagicMock(), result, True)
         def failed(evidence):
             qualification.ledger.mutation("baseline-failed")["attempts"].append({"error": "cause"})
             raise RuntimeError("actual write rejection")

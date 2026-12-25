@@ -270,7 +270,7 @@ class Workload:
                         if (deployed["replica_id"] != replica["replica"]
                                 or deployed["partition_id"] != value["partition"] or not deployed["address"]):
                             continue
-                        status, rpc = data.request(deployed["address"], "diagnostics")
+                        status, rpc = observer.request(deployed["address"], "diagnostics")
                         require(status == 200 and rpc["replica"] == replica["replica"]
                                 and rpc["node"] == replica["node"] and rpc["pid"] == deployed["host_process_id"]
                                 and rpc["role"] == "IdleSecondary" and not rpc["writable"] and not rpc["readable"],
@@ -301,7 +301,7 @@ class Workload:
                     record(paused.pause(expected))
                 future = pool.submit(self.command, endpoint, "write/210", [210])
                 def applied():
-                    status, rpc = data.request(endpoint, "diagnostics")
+                    status, rpc = observer.request(endpoint, "diagnostics")
                     return rpc if status == 200 and "210" in rpc["provider"]["markers"] else False
                 rpc = wait_condition(applied, "Apply without quorum", 5)
                 done, _ = concurrent.futures.wait([future], timeout=0.5)
