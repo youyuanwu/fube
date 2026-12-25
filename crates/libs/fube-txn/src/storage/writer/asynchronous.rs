@@ -1,0 +1,180 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+//! PhysicalLogWriter.cpp:349-496,558-823. One active flush, with the records
+//! submitted during I/O collected for the next marked write.
+
+use super::{LogHead, PhysicalLogWriter, PhysicalRecord, RecordData, State};
+use crate::{ApiFuture, Error, Result};
+use fube_log::{LogicalLogWriter, RvdWriter};
+use tokio::sync::{mpsc, oneshot};
+use uuid::Uuid;
+
+const QUEUE_DEPTH: usize = 8;
+
+struct Request {
+    bytes: Vec<u8>,
+    receipt: oneshot::Sender<Result<u64>>,
+}
+
+/// Ordered local submission to a single KTL logical stream. The caller
+/// assigns positions by submitting records; one worker owns all disk I/O.
+/// Drop drains accepted writes in the background. Use [`Self::close`] to
+/// observe the final result and regain exclusive ownership of the container.
+pub struct AsyncPhysicalLogWriter {
+    state: State,
+    sender: mpsc::Sender<Request>,
+    finished: oneshot::Receiver<Result<RvdWriter>>,
+}
+
+impl AsyncPhysicalLogWriter {
+    /// Bootstrap and mark a new V2 stream on the writer thread.
+    pub async fn create(container: RvdWriter, id: Uuid) -> Result<Self> {
+        Self::start(container, id, true).await
+    }
+
+    /// Validate the existing marked history and continue at its byte tail.
+    pub async fn resume(container: RvdWriter, id: Uuid) -> Result<Self> {
+        Self::start(container, id, false).await
+    }
+
+    async fn start(mut container: RvdWriter, id: Uuid, create: bool) -> Result<Self> {
+        let (sender, receiver) = mpsc::channel(QUEUE_DEPTH);
+        let (ready, opened) = oneshot::channel();
+        let (done, finished) = oneshot::channel();
+        std::thread::Builder::new()
+            .name("v2-log-writer".into())
+            .spawn(move || {
+                let open = if create {
+                    PhysicalLogWriter::create(&mut container, id)
+                } else {
+                    PhysicalLogWriter::resume(&mut container, id)
+                };
+                let writer = match open {
+                    Ok(writer) => writer,
+                    Err(error) => {
+                        drop(container);
+                        let _ = ready.send(Err(error));
+                        return;
+                    }
+                };
+                if ready.send(Ok(writer.state)).is_err() {
+                    return;
+                }
+                let result = run(writer.stream, receiver);
+                let _ = done.send(result.map(|()| container));
+            })?;
+        let state = opened.await.map_err(|_| Error::Closed.uncertain())??;
+        Ok(Self {
+            state,
+            sender,
+            finished,
+        })
+    }
+
+    /// Index named by subsequent checkpoints, including admitted head changes.
+    pub fn head(&self) -> LogHead {
+        self.state.head.expect("bootstrapped V2 log")
+    }
+
+    /// Admit one record without waiting for disk. A full queue rejects the
+    /// record before advancing any sequence number. The independent receipt
+    /// yields the marked exclusive byte position covering this record, which
+    /// can include later submissions. Dropping it does not cancel the write.
+    pub fn submit(
+        &mut self,
+        data: RecordData,
+    ) -> Result<(PhysicalRecord, ApiFuture<'static, u64>)> {
+        let slot = self.sender.try_reserve().map_err(|error| match error {
+            mpsc::error::TrySendError::Full(_) => Error::ResourceLimit("V2 flush queue full"),
+            mpsc::error::TrySendError::Closed(_) => Error::Closed,
+        })?;
+        let (record, bytes) = self.state.encode(data)?;
+        let (receipt, result) = oneshot::channel();
+        slot.send(Request { bytes, receipt });
+        self.state.advance(&record);
+        Ok((
+            record,
+            Box::pin(async move { result.await.map_err(|_| Error::Closed.uncertain())? }),
+        ))
+    }
+
+    /// Drain all accepted records. On I/O failure return the first uncertain
+    /// error, never the partially written container.
+    pub async fn close(self) -> Result<RvdWriter> {
+        drop(self.sender);
+        self.finished.await.map_err(|_| Error::Closed.uncertain())?
+    }
+}
+
+fn run(mut stream: LogicalLogWriter<'_>, mut receiver: mpsc::Receiver<Request>) -> Result<()> {
+    let mut batch = Vec::with_capacity(QUEUE_DEPTH);
+    while let Some(first) = receiver.blocking_recv() {
+        batch.push(first);
+        while batch.len() < QUEUE_DEPTH {
+            let Ok(next) = receiver.try_recv() else { break };
+            batch.push(next);
+        }
+        let result = batch
+            .iter()
+            .try_for_each(|r| stream.append(&r.bytes))
+            .and_then(|()| stream.flush_with_marker())
+            .map(|()| stream.marked_position())
+            .map_err(|error| Error::from(error).uncertain());
+        if result.is_err() {
+            receiver.close();
+        }
+        for request in batch.drain(..) {
+            let _ = request.receipt.send(result.clone());
+        }
+        if let Err(error) = result {
+            while let Some(request) = receiver.blocking_recv() {
+                let _ = request.receipt.send(Err(error.clone()));
+            }
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fube_log::Geometry;
+
+    #[tokio::test]
+    async fn queued_records_share_a_marker_and_rejection_preserves_the_tail() {
+        let id = Uuid::new_v4();
+        let path = std::env::temp_dir().join(format!("v2-group-{id}.log"));
+        let mut container =
+            RvdWriter::create_sparse(&path, id, "V2", 256 << 20, Geometry::default()).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let stream_id = Uuid::new_v4();
+        let opened = PhysicalLogWriter::create(&mut container, stream_id).unwrap();
+        let (sender, receiver) = mpsc::channel(2);
+        let (_, finished) = oneshot::channel();
+        let mut writer = AsyncPhysicalLogWriter {
+            state: opened.state,
+            sender,
+            finished,
+        };
+
+        // Fill the queue before starting the disk worker so grouping does not
+        // depend on the relative scheduling of two threads.
+        let (_, first) = writer.submit(RecordData::Barrier(1)).unwrap();
+        let (tail, last) = writer.submit(RecordData::Barrier(2)).unwrap();
+        assert!(matches!(
+            writer.submit(RecordData::Barrier(3)),
+            Err(Error::ResourceLimit(_))
+        ));
+        drop(writer);
+        std::thread::scope(|scope| {
+            scope.spawn(move || run(opened.stream, receiver).unwrap());
+        });
+        assert_eq!(first.await.unwrap(), tail.next_position);
+        assert_eq!(last.await.unwrap(), tail.next_position);
+        let stream = container.recovered_logical_stream(stream_id).unwrap();
+        assert_eq!(stream.highest_operation_id(), 3);
+        assert_eq!(stream.write_position(), tail.next_position);
+    }
+}

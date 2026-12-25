@@ -3,6 +3,9 @@
 
 //! Standalone PhysicalLogWriter, with byte-position flush receipts.
 
+mod asynchronous;
+pub use asynchronous::AsyncPhysicalLogWriter;
+
 use super::{
     codec::{self, Layout},
     InformationEvent, LogHead, PhysicalLogReader, PhysicalRecord, RecordData, RecoveryInfo,
@@ -251,6 +254,26 @@ impl State {
         Ok((layout, lsn, parent))
     }
 
+    fn encode(&self, data: RecordData) -> Result<(PhysicalRecord, Vec<u8>)> {
+        let (layout, lsn, parent) = self.plan(&data)?;
+        let bytes = codec::frame(layout.sections(lsn, &data, parent)?)?;
+        let next_position = layout
+            .position
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(invalid)?;
+        let record = PhysicalRecord {
+            position: layout.position,
+            next_position,
+            psn: layout.psn,
+            lsn,
+            previous_physical: layout.previous,
+            linked_physical: layout.linked,
+            parent,
+            data,
+        };
+        Ok((record, bytes))
+    }
+
     fn advance_layout(&mut self, record: &PhysicalRecord) {
         use RecordData::*;
         self.lsn = record.lsn;
@@ -413,22 +436,12 @@ impl<'a> PhysicalLogWriter<'a> {
         if self.failed {
             return Err(Error::Closed);
         }
-        let (layout, lsn, parent) = self.state.plan(&data)?;
-        let bytes = codec::frame(layout.sections(lsn, &data, parent)?)?;
+        let (record, bytes) = self.state.encode(data)?;
         if let Err(error) = self.stream.append(&bytes) {
             self.failed = true;
             return Err(Error::from(error).uncertain());
         }
-        let record = PhysicalRecord {
-            position: layout.position,
-            next_position: self.stream.write_position(),
-            psn: layout.psn,
-            lsn,
-            previous_physical: layout.previous,
-            linked_physical: layout.linked,
-            parent,
-            data,
-        };
+        debug_assert_eq!(record.next_position, self.stream.write_position());
         self.state.advance(&record);
         Ok(record)
     }

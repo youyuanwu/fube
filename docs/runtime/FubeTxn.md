@@ -322,6 +322,38 @@ first retained frame must be an index at or before the current V2 head.
 Superseded checkpoints and intermediate heads can refer to retired bytes;
 the current index and the entire replay range must still be present.
 
+### Asynchronous local submission
+
+[`AsyncPhysicalLogWriter`](../../crates/libs/fube-txn/src/storage/writer/asynchronous.rs)
+takes ownership of an already opened `RvdWriter`. `create` and `resume`
+bootstrap or validate the stream on a dedicated thread. Container creation
+and `RvdWriter::resume` themselves are still blocking. This is a standalone
+local writer, not a persisted replica or a quorum receipt.
+
+```rust
+use fube_txn::{storage::{AsyncPhysicalLogWriter, RecordData}, Result};
+
+async fn append(file: fube_log::RvdWriter, id: uuid::Uuid) -> Result<fube_log::RvdWriter> {
+    let mut writer = AsyncPhysicalLogWriter::create(file, id).await?;
+    let (record, flushed) = writer.submit(RecordData::Barrier(1))?;
+    assert!(flushed.await? >= record.next_position);
+    writer.close().await
+}
+```
+
+`submit` validates and encodes a frame in order, without disk I/O. The
+worker collects up to eight frames per marked flush, with room for eight
+more queued frames. A full queue rejects admission without advancing the
+LSN, PSN or byte position. Like SF `PhysicalLogWriter.cpp:349-496,558-823`,
+pending records can share the next marker. A successful receipt gives the
+exclusive byte position of that marker, **not** necessarily the end of the
+individual frame. Dropping a receipt cannot cancel an accepted write.
+
+`close` drains accepted work and returns the container on success. Dropping
+the writer also drains but does not wait. An I/O failure fences admission,
+fails the group and queued receipts with the first uncertain error, and
+fails `close`. Reopen the log to establish the recoverable prefix.
+
 ### Standalone checkpoint recovery
 
 [`PhysicalLogReader::recover`](../../crates/libs/fube-txn/src/storage/recovery.rs)

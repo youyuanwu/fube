@@ -1,8 +1,8 @@
 use fube_log::{Geometry, RvdContainer, RvdWriter};
 use fube_txn::{
     storage::{
-        InformationEvent, LogHead, Operation, PhysicalLogReader, PhysicalLogWriter, ProgressEntry,
-        RecordData, Recovery, RecoveryPlan,
+        AsyncPhysicalLogWriter, InformationEvent, LogHead, Operation, PhysicalLogReader,
+        PhysicalLogWriter, ProgressEntry, RecordData, Recovery, RecoveryPlan,
     },
     Epoch, Error, OperationData,
 };
@@ -629,6 +629,97 @@ fn failed_append_fences_the_batch_without_advancing_the_durable_position() {
     let scan = reader(&log);
     scan.validate().unwrap();
     assert_eq!(scan.end(), 700);
+}
+
+#[tokio::test]
+async fn async_receipt_survives_process_exit_and_resumes_the_pending_chain() {
+    const CHILD: &str = "FUBE_ASYNC_WRITER_CHILD";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let mut writer = AsyncPhysicalLogWriter::create(File::create(Path::new(&path)), STREAM)
+            .await
+            .unwrap();
+        let (first, ignored) = writer.submit(begin(21, false)).unwrap();
+        drop(ignored);
+        assert!(matches!(
+            writer.submit(begin(21, true)),
+            Err(Error::InvalidInput(_))
+        ));
+        let (single, receipt) = writer.submit(begin(22, true)).unwrap();
+        assert_eq!(single.position, first.next_position);
+        assert_eq!(receipt.await.unwrap(), single.next_position);
+        std::process::exit(73);
+    }
+    let file = File(File::path());
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "async_receipt_survives_process_exit_and_resumes_the_pending_chain",
+        ])
+        .env(CHILD, &file.0)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(73), "{output:?}");
+    let container = RvdWriter::resume(&file.0, LOG).unwrap();
+    let scan = PhysicalLogReader::new(container.recovered_logical_stream(STREAM).unwrap());
+    let plan = replay_plan(&scan);
+    assert_eq!(plan.info().tail_lsn, 3);
+    let parent = plan.info().pending[&21].0;
+    let head = plan.info().head;
+    let mut writer = AsyncPhysicalLogWriter::resume(container, STREAM)
+        .await
+        .unwrap();
+    assert_eq!(writer.head(), head);
+    let (commit, receipt) = writer.submit(end(21, true)).unwrap();
+    assert_eq!((commit.lsn, commit.parent), (4, Some(parent)));
+    let (closed, last) = writer
+        .submit(RecordData::Information(InformationEvent::Closed))
+        .unwrap();
+    assert_eq!(closed.lsn, commit.lsn);
+    let container = writer.close().await.unwrap();
+    assert_eq!(last.await.unwrap(), closed.next_position);
+    assert!([commit.next_position, closed.next_position].contains(&receipt.await.unwrap()));
+    let scan = PhysicalLogReader::new(container.recovered_logical_stream(STREAM).unwrap());
+    assert_eq!(scan.end(), closed.next_position);
+    let mut applied = Vec::new();
+    replay_plan(&scan)
+        .replay(|op| {
+            applied.push((op.transaction_id, op.lsn, op.commit_lsn));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(applied, [(22, 3, 3), (21, 2, 4)]);
+}
+
+#[tokio::test]
+async fn async_disk_failure_fences_submission_and_close_at_the_last_marker() {
+    let (file, container) = File::new();
+    let mut writer = AsyncPhysicalLogWriter::create(container, STREAM)
+        .await
+        .unwrap();
+    let (first, marked) = writer.submit(begin(1, true)).unwrap();
+    assert_eq!(marked.await.unwrap(), first.next_position);
+    let (_, failed) = writer
+        .submit(RecordData::Begin {
+            transaction_id: 2,
+            single: true,
+            operation: Operation {
+                redo: Some(OperationData::new(vec![vec![9; 960_000]]).unwrap()),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    let error = failed.await.unwrap_err();
+    assert!(error.is_uncertain());
+    assert!(matches!(writer.submit(begin(3, true)), Err(Error::Closed)));
+    let Err(close) = writer.close().await else {
+        panic!("returned a failed container")
+    };
+    assert!(close.is_uncertain());
+    assert_eq!(close.to_string(), error.to_string());
+    let log = RvdContainer::open(&file.0, LOG).unwrap();
+    let scan = reader(&log);
+    scan.validate().unwrap();
+    assert_eq!(scan.end(), first.next_position);
 }
 
 #[test]
