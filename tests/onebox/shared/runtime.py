@@ -26,6 +26,9 @@ import xml.etree.ElementTree as ET
 
 from tests import ROOT
 from scripts import onebox_ctl
+from tests.onebox.shared import observer as native
+from tests.onebox.shared.commands import run
+from tests.onebox.shared.polling import NotReady, ready, wait_condition
 
 OWNER_LABEL = "io.github.service-fabric-apps.cluster-owner"
 NS = "http://schemas.microsoft.com/2011/01/fabric"
@@ -34,13 +37,6 @@ DEFAULT_APP = ROOT / "target/debug/rust-runtime-app"
 DEFAULT_OBSERVER = ROOT / "target/debug/examples/runtime_observer"
 BUNDLE_VERSION = 3
 BUNDLE_PROFILE = "linux-x86_64-volatile-empty-control-v1"
-
-
-def run(*args: str, timeout: float = 120) -> str:
-    result = subprocess.run(args, cwd=ROOT, text=True, capture_output=True, timeout=timeout)
-    if result.returncode:
-        raise RuntimeError(f"{args[0]} failed ({result.returncode}): {result.stderr[-6000:]}")
-    return result.stdout
 
 
 @dataclass(frozen=True)
@@ -337,66 +333,61 @@ def observe(service: str, key: str | None = None, *, observer: Path = DEFAULT_OB
     return observed
 
 
-def stateful_observe(service: str, *, observer: Path = DEFAULT_OBSERVER) -> dict:
-    text = run(str(observer), "127.0.0.1:19000", service, "--stateful", timeout=60)
-    if len(text) > 2_000_000 or len(text.splitlines()) != 1:
-        raise RuntimeError("bounded singleton stateful observation required")
-    return json.loads(text)
-
-
 def assert_stateful(value: dict, service: str, count: int, minimum: int) -> dict:
     """Native placement/discovery/deployment and actual HTTP must all agree."""
     if value.get("observer") != "fube-client" or value.get("service") != service:
         raise RuntimeError("stateful observer/service mismatch")
     partition = value["native_partition"]
     if partition["target"] != count or partition["minimum"] != minimum or partition["status"] != "Ready":
-        raise RuntimeError("native stateful partition size/status not ready")
+        raise NotReady("native stateful partition size/status not ready")
     ready = [replica for replica in value["replicas"] if replica["status"] == "Ready"]
     if (len(ready) != count or len({replica["node"] for replica in ready}) != count
         or len({replica["replica"] for replica in ready}) != count
         or sum(replica["role"] == "Primary" for replica in ready) != 1):
-        raise RuntimeError("independent native placement/role cardinality mismatch")
+        raise NotReady("independent native placement/role cardinality mismatch")
     for replica in ready:
         expected = replica["role"]
         if replica["role"] not in {"Primary","ActiveSecondary"}:
-            raise RuntimeError("native ready replica is not active")
+            raise NotReady("native ready replica is not active")
         rpc, deployed, control = replica["rpc"], replica["deployed"], replica["control"]
         if (rpc["service"] != service or rpc["partition"] != value["partition"]
             or rpc["replica"] != replica["replica"] or rpc["node"] != replica["node"]
-            or rpc["pid"] != deployed["host_process_id"] or rpc["role"] != expected
-            or rpc["replicator_role"] != expected or rpc["current_role"] != expected
+            or rpc["pid"] != deployed["host_process_id"]
             or not rpc["stateful"] or rpc["persisted"]
-            or {"data_loss":rpc["epoch"]["data_loss_number"],"configuration":rpc["epoch"]["configuration_number"] & ~0xFFFFFFFF} != partition["epoch"]
             or deployed["service_type_name"] != "RustStatefulRuntimeType"):
-            raise RuntimeError("native placement/deployment/HTTP stateful identity, role or epoch mismatch")
+            raise RuntimeError("native placement/deployment/HTTP stateful identity mismatch")
+        ready_role = rpc["role"] == rpc["replicator_role"] == rpc["current_role"] == control["role"] == expected
+        if (not ready_role or control["epoch"] != {
+                "data_loss_number":partition["epoch"]["data_loss"],
+                "configuration_number":partition["epoch"]["configuration"] & ~0xFFFFFFFF}
+                or (rpc["epoch"]["data_loss_number"], rpc["epoch"]["configuration_number"] & ~0xFFFFFFFF)
+                != native.epoch_of(value)):
+            raise NotReady("stateful role or epoch has not converged")
         if (rpc["replication_address"] == replica["address"] or rpc["service_address"] != replica["address"]
             or control["version"] != 1 or control["state"] != "empty"
             or control["partition"] != value["partition"] or control["replica"] != replica["replica"]
             or control["incarnation"] != rpc["incarnation"] or control["first"] != 0 or control["last"] != 0
-            or control["role"] != expected
-            or control["epoch"] != {"data_loss_number":partition["epoch"]["data_loss"],
-                                     "configuration_number":partition["epoch"]["configuration"] & ~0xFFFFFFFF}
             or rpc["replicator"]["application_writes"] or rpc["replicator"]["durability"]):
             raise RuntimeError("stateful service/control address or empty-frontier evidence mismatch")
         if expected == "Primary":
             if rpc["read_status"] != "Granted" or rpc["write_status"] != "Granted" or replica["service_http_status"] != 200:
-                raise RuntimeError("native primary does not have granted usable access")
+                raise NotReady("native primary does not have granted usable access")
         elif rpc["read_status"] != "NotPrimary" or rpc["write_status"] != "NotPrimary" or replica["service_http_status"] != 503:
-            raise RuntimeError("secondary incorrectly serves the primary route")
+            raise NotReady("secondary access has not converged")
     primary = value["primary"]
     placed = next(replica for replica in ready if replica["role"] == "Primary")
     if (primary["resolver"] != "fube-client" or primary["rpc"]["pid"] != primary["native_pid"]
         or primary["rpc"]["role"] != "Primary"
         or any(primary["rpc"][field] != placed["rpc"][field] for field in ("service","partition","replica","incarnation","node","host","pid"))
         or primary["endpoint"] not in {replica["address"] for replica in ready if replica["role"] == "Primary"}):
-        raise RuntimeError("native primary discovery/HTTP mismatch")
+        raise NotReady("native primary discovery/HTTP mismatch")
     return value
 
 
 def wait_stateful(service: str, count: int, minimum: int, *, observer: Path = DEFAULT_OBSERVER,
                   accept=None, timeout: float = 180, capture: dict | None = None) -> dict:
     def check():
-        value = stateful_observe(service,observer=observer)
+        value = native.snapshot(observer, service)
         if capture is not None:
             capture["last_observation"] = value
         value = assert_stateful(value, service,count,minimum)
@@ -453,26 +444,6 @@ def http_probe(address: str) -> dict:
         connection.close()
 
 
-def epoch_of(value: dict) -> tuple[int,int]:
-    epoch=value["native_partition"]["epoch"]
-    return epoch["data_loss"],epoch["configuration"]
-
-
-def wait_native_replica_absent(observer: Path, service: str, node: str, replica: int) -> dict:
-    """RA inventory is independent of route teardown and callback counters."""
-    def check():
-        value=json.loads(run(str(observer),"127.0.0.1:19000",service,"--deployed-replicas",node,timeout=30))
-        if (value.get("observer")!="fube-client" or value.get("node")!=node
-            or value.get("service")!=service or value.get("fixture_contacted") is not False
-            or not isinstance(value.get("deployed"),list)
-            or any(not isinstance(v,dict) or type(v.get("replica_id")) is not int for v in value.get("deployed",[]))):
-            raise RuntimeError("native replica departure observation shape")
-        # Native query records use their owned Rust field names. Errors never
-        # count as absence.
-        return value if all(v["replica_id"]!=replica for v in value["deployed"]) else False
-    return wait_condition(check,"native RA replica departure after owned cleanup",90)
-
-
 def stateful_three(allocation: Allocation, application: str, binaries: Binaries, result: dict) -> dict:
     """Actual native roles/configuration/failover and mixed SharedProcess proof."""
     service=application+"/Stateful"
@@ -489,10 +460,9 @@ def stateful_three(allocation: Allocation, application: str, binaries: Binaries,
     before=result["initial"]
     old=before["primary"]
     target=next(replica for replica in before["replicas"] if replica["role"]=="ActiveSecondary")["node"]
-    result["move_request"]=json.loads(run(str(binaries.observer),"127.0.0.1:19000",service,
-                                         "--move-primary",target,timeout=75))
+    result["move_request"] = native.move_primary(binaries.observer, service, before, target)
     swapped=wait_stateful(service,3,2,observer=binaries.observer,capture=result,
-        accept=lambda value:value["primary"]["rpc"]["node"]==target and epoch_of(value)>epoch_of(before))
+        accept=lambda value:value["primary"]["rpc"]["node"]==target and native.epoch_of(value)>native.epoch_of(before))
     result["planned_swap"]={"before":before,"after":swapped,"old_primary_service":http_probe(old["endpoint"])}
     old_replica=next((r for r in swapped["replicas"] if r["replica"]==old["rpc"]["replica"]),None)
     if (old_replica is None or old_replica["role"]!="ActiveSecondary" or old_replica["rpc"]["pid"]!=old["native_pid"]
@@ -507,10 +477,10 @@ def stateful_three(allocation: Allocation, application: str, binaries: Binaries,
     if sibling["native_pid"]!=abort_old["native_pid"] or sibling["rpc"]["host"]!=abort_old["rpc"]["host"]:
         raise RuntimeError("stateful/stateless native SharedProcess colocation not established")
     baseline=sibling["rpc"]["native_actions"]
-    allocation.sf("replica","remove","--node-name",abort_old["rpc"]["node"],"--partition-id",swapped["partition"],
-                  "--replica-id",str(abort_old["rpc"]["replica"]))
+    primary = next(r for r in swapped["replicas"] if r["replica"] == abort_old["rpc"]["replica"])
+    native.remove_replica(allocation, service, swapped, primary)
     recovered=wait_stateful(service,3,2,observer=binaries.observer,capture=result,
-        accept=lambda value:epoch_of(value)>epoch_of(swapped)
+        accept=lambda value:native.epoch_of(value)>native.epoch_of(swapped)
             and (value["primary"]["rpc"]["node"],value["primary"]["rpc"]["replica"],value["primary"]["rpc"]["incarnation"])
                 !=(abort_old["rpc"]["node"],abort_old["rpc"]["replica"],abort_old["rpc"]["incarnation"]))
     sibling_after=next(v for v in wait_mixed(mixed,binaries.observer) if v["rpc"]["node"]==sibling["rpc"]["node"])
@@ -520,7 +490,7 @@ def stateful_three(allocation: Allocation, application: str, binaries: Binaries,
     if (old_service["http_status"]==200 or old_control["http_status"]==200
         or sibling_after["rpc"]["native_actions"]["abort_callbacks"]<=baseline["abort_callbacks"]):
         raise RuntimeError("per-replica native Abort cleanup/fencing was not independently established")
-    departed=wait_native_replica_absent(binaries.observer,service,abort_old["rpc"]["node"],abort_old["rpc"]["replica"])
+    departed=native.wait_absent(binaries.observer,service,abort_old["rpc"]["node"],abort_old["rpc"]["replica"])
     result["replica_abort"]={"old":abort_old,"replacement":recovered,"native_departure":departed,"sibling_before":sibling,
                             "sibling_after":sibling_after,"old_service":old_service,"old_control":old_control}
 
@@ -549,7 +519,7 @@ def stateful_three(allocation: Allocation, application: str, binaries: Binaries,
         or close_after["rpc"]["native_actions"]["close_failures"]!=close_baseline["close_failures"]
         or close_after["rpc"]["native_actions"]["abort_callbacks"]!=close_baseline["abort_callbacks"]):
         raise RuntimeError("graceful Close was not proven distinct from Abort fallback")
-    departed=wait_native_replica_absent(binaries.observer,auxiliary,aux["primary"]["rpc"]["node"],aux["primary"]["rpc"]["replica"])
+    departed=native.wait_absent(binaries.observer,auxiliary,aux["primary"]["rpc"]["node"],aux["primary"]["rpc"]["replica"])
     result["replica_close"]={"before":aux,"native_departure":departed,"sibling_before":sibling_after,"sibling_after":close_after,
                              "old_service":closed_service,"old_control":closed_control}
 
@@ -570,7 +540,7 @@ def stateful_three(allocation: Allocation, application: str, binaries: Binaries,
     replacement_siblings=wait_mixed(mixed,binaries.observer,accept=replaced)
     new_sibling=next(v for v in replacement_siblings if v["rpc"]["node"]==old["rpc"]["node"])
     after=wait_stateful(service,3,2,observer=binaries.observer,capture=result,
-        accept=lambda value:epoch_of(value)>epoch_of(before)
+        accept=lambda value:native.epoch_of(value)>native.epoch_of(before)
             and value["primary"]["rpc"]["replica"]!=old["rpc"]["replica"])
     old_endpoint=http_probe(old["endpoint"]); old_control=http_probe(old["rpc"]["replication_address"])
     if old_endpoint["http_status"]==200 or old_control["http_status"]==200:
@@ -615,23 +585,14 @@ print(json.dumps({"visited":visited,"files":result}))
 def wait_observe(service: str, *, old: dict | None = None, started: float | None = None,
                  key: str | None = None, observer: Path = DEFAULT_OBSERVER) -> dict:
     started = time.monotonic() if started is None else started
-    last = "no attempt"
-    while time.monotonic() - started < 180:
-        try:
-            value = observe(service, key, observer=observer)
-            if old and (
-                value["native_pid"] == old["native_pid"]
-                or value["rpc"]["host"] == old["rpc"]["host"]
-                or value["native_entry_point_instance"] == old["native_entry_point_instance"]
-            ):
-                raise RuntimeError("replacement identity has not changed")
-            if time.monotonic() - started > 180:
-                raise RuntimeError("RPC completed outside recovery bound")
-            return value
-        except (RuntimeError, subprocess.TimeoutExpired) as error:
-            last = str(error)
-            time.sleep(0.25)
-    raise RuntimeError(f"native resolution/RPC did not recover within 180s: {last}")
+    def check():
+        value = observe(service, key, observer=observer)
+        if old:
+            ready(value["native_pid"] != old["native_pid"] and value["rpc"]["host"] != old["rpc"]["host"]
+                  and value["native_entry_point_instance"] != old["native_entry_point_instance"],
+                  "replacement identity has not changed")
+        return value
+    return wait_condition(check, "native resolution/RPC recovery", started + 180 - time.monotonic())
 
 
 def restart(allocation: Allocation, service: str, *, observer: Path = DEFAULT_OBSERVER) -> dict:
@@ -661,20 +622,6 @@ def package(run_id: str, app: Path, *, templates: Path | None = None, upgrade: b
     manifest.getroot().set("ApplicationTypeName", type_name)
     manifest.write(path, encoding="utf-8", xml_declaration=True)
     return destination, type_name, manifest.getroot().attrib["ApplicationTypeVersion"]
-
-
-def wait_condition(check, description: str, timeout: float = 60):
-    end=time.monotonic()+timeout
-    last="not attempted"
-    while time.monotonic()<end:
-        try:
-            value=check()
-            if value:
-                return value
-        except (RuntimeError,subprocess.TimeoutExpired) as error:
-            last=str(error)
-        time.sleep(0.1)
-    raise RuntimeError(f"{description} not established: {last}")
 
 
 def native_read(allocation: Allocation, path: str) -> dict:

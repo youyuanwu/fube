@@ -10,7 +10,8 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from tests.onebox import txn
-from tests.onebox.shared import deployment, runtime
+from tests.onebox.shared import deployment, polling, runtime
+from tests.onebox.shared.commands import CommandError
 from tests.offline.onebox.native_data.test_fube_data_test import observation
 
 
@@ -84,6 +85,28 @@ class TransactionEvidenceTests(unittest.TestCase):
             invalid["replicas"][1]["rpc"].update(change)
             with self.subTest(change=change), self.assertRaises(RuntimeError):
                 txn.validate(invalid, value["service"], commits)
+
+    def test_wait_retries_lag_but_does_not_hide_changed_apply_history(self):
+        initial = self.snapshot()
+        workload = txn.Workload(None, Path("bundle"), {
+            "application": initial["service"].rsplit("/", 1)[0], "observations": {}})
+        workload.service = initial["service"]
+        workload.commits = {"1": 10, "2": 10}
+        lagging = copy.deepcopy(initial)
+        del lagging["replicas"][1]["rpc"]["provider"]["markers"]["2"]
+        changed = copy.deepcopy(initial)
+        changed["replicas"][1]["rpc"]["provider"]["markers"]["2"] = [9, 10]
+        with patch.object(polling.time, "sleep") as sleep, \
+             patch.object(workload, "snapshot", side_effect=[CommandError("not connected"), lagging, changed, initial]):
+            with self.assertRaisesRegex(RuntimeError, "Apply traces differ"):
+                workload.wait("convergence")
+            self.assertEqual(sleep.call_count, 2)
+            self.assertNotIn("convergence", workload.result["observations"])
+
+    def test_poll_rejects_an_observation_that_finishes_past_the_deadline(self):
+        with patch.object(polling.time, "monotonic", side_effect=[0, 0, 6]):
+            with self.assertRaisesRegex(RuntimeError, "after deadline"):
+                polling.wait_condition(lambda: True, "held Apply", 5)
 
     def test_matching_replicas_still_have_to_preserve_transaction_boundaries(self):
         for markers in ({"1": [7, 8]}, {"1": [7, 10], "2": [10, 10]},

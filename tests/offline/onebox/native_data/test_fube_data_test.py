@@ -21,7 +21,7 @@ import uuid
 from unittest.mock import MagicMock, patch
 import xml.etree.ElementTree as ET
 
-from tests.onebox.shared import data, deployment
+from tests.onebox.shared import data, deployment, process
 
 
 GRAPHS = {
@@ -806,11 +806,11 @@ class NativeIdentityTests(unittest.TestCase):
 
     def test_native_rest_pid_normalization_preserves_strict_identity(self):
         for value in (1, 100, 2**31 - 1, "1", "100", str(2**31 - 1)):
-            self.assertEqual(data.native_process_id(value), int(value))
+            self.assertEqual(process.native_process_id(value), int(value))
         for value in (None, True, False, 0, -1, 2**31, "0", "-1", "+1", " 1", "1 ",
                       "01", "1.0", "1\n", str(2**31), "9" * 100):
             with self.subTest(value=value), self.assertRaises(RuntimeError):
-                data.native_process_id(value)
+                process.native_process_id(value)
 
 
 class CopyAckGateTests(unittest.TestCase):
@@ -1131,7 +1131,7 @@ class ProcessBindingTests(unittest.TestCase):
              contextlib.redirect_stdout(io.StringIO()) as output:
             poll.return_value.poll.return_value = [(44, 1)]
             try:
-                exec(data.DATA_PROCESS, {})
+                exec(process.DATA_PROCESS, {})
             except (RuntimeError, ProcessLookupError):
                 signal.assert_not_called()
                 return None
@@ -1201,13 +1201,32 @@ class ProcessBindingTests(unittest.TestCase):
                     changed["captured"][field] = value
                     self.assertIsNone(self.probe(changed, action=action))
 
+    def test_lost_pause_and_resume_replies_keep_only_unconfirmed_originals(self):
+        paused = process.PausedProcesses(MagicMock())
+        first, second = self.expected(), self.expected()
+        second["native_pid"] += 1
+        resumed = {"action": "resume", "pid": second["native_pid"]}
+        with patch.object(process, "inspect_process", side_effect=[
+                {"action": "pause"}, TimeoutError("pause lost"), RuntimeError("resume lost"), resumed,
+                {"action": "resume"}]) as signal:
+            paused.pause(first)
+            with self.assertRaisesRegex(TimeoutError, "pause lost"):
+                paused.pause(second)
+            evidence = paused.resume()
+            self.assertEqual(evidence, [{"native_identity": first, "error": "resume lost"}, resumed])
+            self.assertEqual(paused.pending, [first])
+            paused.resume()
+            self.assertEqual(paused.pending, [])
+            self.assertEqual([call.args[1:] for call in signal.call_args_list], [
+                (first, "pause"), (second, "pause"), (first, "resume"), (second, "resume"), (first, "resume")])
+
     def test_resume_keeps_paused_owner_on_malformed_capture_or_replacement_without_recapturing(self):
         for malformed in (False, True):
-            qualification = data.Qualification(MagicMock(), MagicMock(), {"application": "fabric:/Owned"}, False)
+            paused = process.PausedProcesses(MagicMock())
             expected = self.expected()
             if malformed:
                 expected["captured"] = {}
-            qualification.paused.append(expected)
+            paused.pending.append(expected)
             def resume(_allocation, original, action):
                 self.assertIs(original, expected)
                 self.assertEqual(action, "resume")
@@ -1215,18 +1234,18 @@ class ProcessBindingTests(unittest.TestCase):
                 if value is None:
                     raise RuntimeError("original captured identity refused")
                 return value
-            with patch.object(data, "inspect_process", side_effect=resume):
-                evidence = qualification.resume()
-            self.assertEqual(qualification.paused, [expected])
+            with patch.object(process, "inspect_process", side_effect=resume):
+                evidence = paused.resume()
+            self.assertEqual(paused.pending, [expected])
             self.assertIn("original captured identity refused", evidence[0]["error"])
             self.assertEqual(expected["captured"], {} if malformed else self.expected()["captured"])
-        qualification = data.Qualification(MagicMock(), MagicMock(), {"application": "fabric:/Owned"}, False)
+        paused = process.PausedProcesses(MagicMock())
         expected = self.expected()
-        qualification.paused.append(expected)
-        with patch.object(data, "inspect_process", side_effect=lambda _, original, action:
+        paused.pending.append(expected)
+        with patch.object(process, "inspect_process", side_effect=lambda _, original, action:
                           self.probe(original, action=action)):
-            evidence = qualification.resume()
-        self.assertEqual(qualification.paused, [])
+            evidence = paused.resume()
+        self.assertEqual(paused.pending, [])
         self.assertEqual(evidence[0]["action"], "resume")
 
 
@@ -1449,7 +1468,7 @@ class OwnershipTests(ProjectFiles):
                  "name/attempt-only shared cleanup must not run")), \
              patch.object(data.runtime, "qualify", side_effect=RuntimeError(
                  "modeled preserved legacy runtime failure")) as legacy, \
-             patch.object(data.runtime, "wait_condition", side_effect=wait), \
+             patch.object(deployment, "wait_condition", side_effect=wait), \
              patch.object(deployment, "transfer_upload", side_effect=(
                  copy_error if stage == "copy" else None),
                  return_value={"copy_api": "docker cp", "upload_api": "sfctl application upload"}) as copy, \
@@ -1751,7 +1770,7 @@ class LegacyDeploymentTests(ProjectFiles):
             stack.enter_context(patch.object(deployment, "check_upload", side_effect=check))
             stack.enter_context(patch.object(deployment, "transfer_upload", side_effect=transfer))
             stack.enter_context(patch.object(deployment, "ownership_read", side_effect=native))
-            stack.enter_context(patch.object(data.runtime, "wait_condition", side_effect=wait))
+            stack.enter_context(patch.object(deployment, "wait_condition", side_effect=wait))
             stack.enter_context(patch.object(data.runtime, "wait_observe", side_effect=observe))
             stack.enter_context(patch.object(data.runtime, "observe", side_effect=observe))
             stack.enter_context(patch.object(data.runtime, "deployment_artifacts", return_value={

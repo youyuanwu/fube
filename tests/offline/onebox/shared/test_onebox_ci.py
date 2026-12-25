@@ -78,8 +78,8 @@ class ProofFiles(fixtures.ProjectFiles):
             "executable_source_revision": self.current["source"],
             "bundle_manifest_sha256": self.built["inputs"]["manifest"]["sha256"],
             "ci_head": self.current["head"], "ci_merge": self.current["merge"], "ci_run_id": "100",
-            "qualification_script_sha256": self.built["inputs"]["qualification_script"]["sha256"],
-            "deployment_script_sha256": self.built["inputs"]["deployment_script"]["sha256"],
+            **{name + "_sha256": entry["sha256"] for name, entry in self.built["inputs"].items()
+               if name.endswith("_script")},
         }
 
     @staticmethod
@@ -804,7 +804,8 @@ class InputTests(ProofFiles):
         self.assertEqual(set(self.built["inputs"]), {
             "bundle_tar", "manifest", "nested_manifest", "app", "observer",
             "native_oracle", "native_archive", "qualification_script", "runtime_script", "suite_manifest",
-            "deployment_script", "standalone_bundle"})
+            "deployment_script", "commands_script", "observer_script", "polling_script",
+            "process_script", "standalone_bundle"})
         self.assertEqual(ci.data.load_bundle(self.directory).source_revision, self.current["source"])
 
     def test_tamper_tar_archive_and_source_rejected_before_allocation(self):
@@ -1242,6 +1243,7 @@ class WorkerTests(ProofFiles):
 
     def test_contradictory_typed_witnesses_rejected_by_local_checks(self):
         self.reject_data_mutations([
+            ("changed-observer", lambda v: v["provenance"].update(observer_script_sha256="0" * 64)),
             ("zero-writes", lambda v: v["scenarios"]["writes_100"]["writes"].update(
                 requested=0, successful=0, ids=[], sequences=[])),
             ("false-write-count", lambda v: v["scenarios"]["writes_100"]["writes"].update(successful=False)),

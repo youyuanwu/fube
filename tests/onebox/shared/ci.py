@@ -379,9 +379,7 @@ def bundle_identity(tar, directory, archive=None):
         "app": identity(bundle.directory / "bin/rust-runtime-app"),
         "observer": identity(bundle.directory / "bin/runtime_observer"),
         "native_oracle": identity(bundle.directory / "bin/native-replicator-oracle"),
-        "qualification_script": identity(ROOT / "tests/onebox/shared/data.py"),
-        "deployment_script": identity(ROOT / "tests/onebox/shared/deployment.py"),
-        "runtime_script": identity(ROOT / "tests/onebox/shared/runtime.py"),
+        **{name: identity(path) for name, path in data.SCRIPT_PATHS.items()},
         "suite_manifest": identity(suites.PATH),
     }
     if archive is not None:
@@ -411,8 +409,8 @@ def producer(path, current):
     exact(value, {"version", "kind", "status", "errors", "context", "inputs", "build", "created_at"},
           "producer receipt schema")
     exact(value["inputs"], {"bundle_tar", "manifest", "nested_manifest", "app", "observer",
-                           "native_oracle", "native_archive", "qualification_script", "runtime_script",
-                           "deployment_script", "suite_manifest", "standalone_bundle"},
+                           "native_oracle", "native_archive", *data.SCRIPT_PATHS,
+                           "suite_manifest", "standalone_bundle"},
           "producer input inventory")
     for item in value["inputs"].values():
         exact(item, {"sha256", "bytes"}, "input identity schema")
@@ -588,8 +586,7 @@ def source_provenance(value, built):
             and value.get("ci_run_id") == current["run_id"]
             and value.get("ci_head") == (os.environ.get("FUBE_CI_HEAD") or None)
             and value.get("ci_merge") == current["merge"]
-            and value.get("qualification_script_sha256") == inputs["qualification_script"]["sha256"]
-            and value.get("deployment_script_sha256") == inputs["deployment_script"]["sha256"],
+            and all(value.get(name + "_sha256") == inputs[name]["sha256"] for name in data.SCRIPT_PATHS),
             "suite executable/source/CI provenance binding")
 
 

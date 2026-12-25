@@ -35,8 +35,9 @@ import uuid
 from urllib.parse import quote, urlencode, urlsplit
 import xml.etree.ElementTree as ET
 
-from tests.onebox.shared import deployment, runtime
-from tests.onebox.shared.deployment import MAX_RESPONSE, require, strict_json
+from tests.onebox.shared import deployment, observer, process as processes, runtime
+from tests.onebox.shared.commands import MAX_RESPONSE, require, strict_json
+from tests.onebox.shared.polling import TRANSIENT, NotReady, ready as require_ready, wait_condition
 from tests.suites import MANIFEST
 
 ROOT = runtime.ROOT
@@ -56,6 +57,11 @@ NODE_ENGINES = {
 MIXED_NODES = ("N0010", "N0020", "N0030")
 COMMON_SCENARIOS = tuple(MANIFEST.groups["common"])
 MIXED_SCENARIOS = tuple(MANIFEST.groups["mixed"])
+SCRIPT_PATHS = {
+    "qualification_script": Path(__file__),
+    **{name + "_script": Path(__file__).with_name(name + ".py")
+       for name in ("runtime", "deployment", "commands", "observer", "polling", "process")},
+}
 
 
 def expected_files() -> dict[str, int]:
@@ -504,12 +510,7 @@ def request(address: str, operation: str | None = None, parameters: dict | None 
 
 
 def native_snapshot(bundle: Bundle, service: str) -> dict:
-    text = runtime.run(str(bundle.observer), "127.0.0.1:19000", service, "--stateful", timeout=60)
-    require(len(text) <= MAX_RESPONSE and len(text.splitlines()) == 1, "bounded native data observation")
-    value = strict_json(text)
-    require(isinstance(value, dict) and value.get("observer") == "fube-client"
-            and value.get("service") == service and value.get("partition"), "native observer service identity")
-    return value
+    return observer.snapshot(bundle.observer, service, limit=MAX_RESPONSE)
 
 
 def identity(replica: dict) -> tuple:
@@ -522,17 +523,17 @@ def assert_data(value: dict, service: str, mixed: bool, target: int = 3, minimum
     require(value.get("observer") == "fube-client" and value.get("service") == service,
             "native data service identity")
     native = value["native_partition"]
-    require(native["target"] == target and native["minimum"] == minimum and native["status"] == "Ready",
-            "native partition is not ready at its actual requested size")
+    require_ready(native["target"] == target and native["minimum"] == minimum and native["status"] == "Ready",
+                  "native partition is not ready at its actual requested size")
     ready = [replica for replica in value["replicas"] if replica["status"] == "Ready"]
-    require((len(ready) == target if require_full else minimum <= len(ready) <= target)
-            and len({r["node"] for r in ready}) == len(ready)
-            and len({r["replica"] for r in ready}) == len(ready)
-            and sum(r["role"] == "Primary" for r in ready) == 1, "native role/placement cardinality")
+    require_ready((len(ready) == target if require_full else minimum <= len(ready) <= target)
+                  and sum(r["role"] == "Primary" for r in ready) == 1, "native role/placement cardinality")
+    require(len({r["node"] for r in ready}) == len(ready)
+            and len({r["replica"] for r in ready}) == len(ready), "duplicate native placement")
     kinds = set()
     for replica in ready:
         rpc, deployed = replica["rpc"], replica["deployed"]
-        require(replica["role"] in {"Primary", "ActiveSecondary"}, "inactive ready data replica")
+        require_ready(replica["role"] in {"Primary", "ActiveSecondary"}, "inactive ready data replica")
         role = replica["role"]
         kind = NODE_ENGINES.get(replica["node"]) if mixed else "rust"
         require(kind is not None and (not mixed or replica["node"] in MIXED_NODES), "unexpected engine placement")
@@ -541,9 +542,9 @@ def assert_data(value: dict, service: str, mixed: bool, target: int = 3, minimum
                 and rpc["partition"] == value["partition"] and rpc["replica"] == replica["replica"]
                 and rpc["node"] == replica["node"] and rpc["pid"] == deployed["host_process_id"]
                 and rpc["service_address"] == replica["address"]
-                and rpc["role"] == role and rpc["current_role"] == role
                 and deployed["service_type_name"] == "RustStatefulRuntimeType"
                 and rpc.get("host") and rpc.get("engine_incarnation"), "native deployment/data HTTP identity mismatch")
+        require_ready(rpc["role"] == rpc["current_role"] == role, "native and service roles have not converged")
         if "service" in rpc:
             require(rpc["service"] == service, "HTTP service mismatch")
         epoch = rpc["native_epoch"]
@@ -560,16 +561,16 @@ def assert_data(value: dict, service: str, mixed: bool, target: int = 3, minimum
                         <= (native["epoch"]["data_loss"], native["epoch"]["configuration"]),
                         "native provider callback epoch is invalid or ahead of authority")
         else:
-            require(isinstance(epoch, dict) and type(epoch.get("data_loss_number")) is int
-                    and type(epoch.get("configuration_number")) is int
-                    and epoch["data_loss_number"] == native["epoch"]["data_loss"]
-                    and epoch["configuration_number"] & ~0xFFFFFFFF == native["epoch"]["configuration"],
-                    "native projected/full epoch mismatch")
-        require(not rpc["state"]["copy_in_progress"] and rpc["engine"]["copy_done"]
-                and not rpc["engine"]["closed"] and not rpc["engine"]["fault"] and not rpc["pump_fault"],
-                "data provider/engine not ready or faulted")
+            require_ready(isinstance(epoch, dict) and type(epoch.get("data_loss_number")) is int
+                          and type(epoch.get("configuration_number")) is int
+                          and (epoch["data_loss_number"], epoch["configuration_number"] & ~0xFFFFFFFF)
+                          == observer.epoch_of(value), "native projected/full epoch mismatch")
+        require(not rpc["engine"]["fault"] and not rpc["pump_fault"], "data provider/engine faulted")
+        require_ready(not rpc["state"]["copy_in_progress"] and rpc["engine"]["copy_done"]
+                      and not rpc["engine"]["closed"], "data provider/engine not ready")
         if kind == "rust":
-            require(rpc["replicator_role"] == role and isinstance(rpc["replication_address"], str)
+            require_ready(rpc["replicator_role"] == role, "Rust replicator role has not converged")
+            require(isinstance(rpc["replication_address"], str)
                     and not rpc["replication_address"].startswith("http")
                     and rpc["replication_address"] != replica["address"], "Rust data/control separation")
         else:
@@ -585,19 +586,19 @@ def assert_data(value: dict, service: str, mixed: bool, target: int = 3, minimum
                     and settings["flags"] & requested["require_service_ack_flag"]
                         == requested["require_service_ack_flag"], "effective native RequireServiceAck flag missing")
         if role == "Primary":
-            require(replica["service_http_status"] == 200 and rpc["read_status"] == "Granted"
-                    and rpc["write_status"] == "Granted", "native primary access is not granted")
+            require_ready(replica["service_http_status"] == 200 and rpc["read_status"] == "Granted"
+                          and rpc["write_status"] == "Granted", "native primary access is not granted")
         else:
-            require(replica["service_http_status"] == 503, "secondary serves authoritative reads")
+            require_ready(replica["service_http_status"] == 503, "secondary serves authoritative reads")
     require(not require_full or not mixed or target != 3 or kinds == {"rust", "native-classic-v1"},
             "actual partition is not mixed")
     primary = value["primary"]
     placed = next(r for r in ready if r["role"] == "Primary")
-    require(primary["resolver"] == "fube-client"
-            and primary["endpoint"] == placed["address"] and primary["native_pid"] == placed["rpc"]["pid"]
-            and all(primary["rpc"][key] == placed["rpc"][key]
-                    for key in ("partition", "replica", "incarnation", "node", "host", "pid")),
-            "native primary resolver/deployed code/data identity mismatch")
+    require(primary["resolver"] == "fube-client", "unexpected primary resolver")
+    require_ready(primary["endpoint"] == placed["address"] and primary["native_pid"] == placed["rpc"]["pid"]
+                  and all(primary["rpc"][key] == placed["rpc"][key]
+                          for key in ("partition", "replica", "incarnation", "node", "host", "pid")),
+                  "native primary resolver/deployed code/data identity mismatch")
     return value
 
 
@@ -639,7 +640,8 @@ class Ledger:
         for record in self.records.values():
             observed = results.get(record["id"])
             if record["sequence"] is not None:
-                require(observed == record["sequence"], "accepted/acknowledged ledger ID missing or changed")
+                require_ready(observed is not None, "accepted/acknowledged ledger ID missing")
+                require(observed == record["sequence"], "accepted/acknowledged ledger sequence changed")
             elif observed is not None:
                 require(type(observed) is int and observed > 0, "observed accepted sequence")
                 record["sequence"] = observed
@@ -649,9 +651,9 @@ class Ledger:
         expected_values = {r["key"]: r["value"] for r in ordered}
         require(len({r["sequence"] for r in ordered}) == len(ordered), "nonunique accepted sequences")
         for snapshot in snapshots:
-            require(not snapshot["copy_in_progress"] and snapshot["results"] == results
-                    and snapshot["values"] == snapshots[0]["values"]
-                    and snapshot["last"] == snapshots[0]["last"], "provider maps/ledgers/progress differ")
+            require_ready(not snapshot["copy_in_progress"] and snapshot["results"] == results
+                          and snapshot["values"] == snapshots[0]["values"]
+                          and snapshot["last"] == snapshots[0]["last"], "provider maps/ledgers/progress differ")
             if not allow_extra:
                 require(snapshot["results"] == expected_results and snapshot["values"] == expected_values,
                         "independent provider map/ledger differs from identified workload")
@@ -680,7 +682,7 @@ class Client:
             if self.endpoint is None:
                 try:
                     self.refresh()
-                except (RuntimeError, subprocess.TimeoutExpired, OSError) as error:
+                except TRANSIENT as error:
                     record["attempts"].append({"at":time.monotonic(),"outcome":"observation_unavailable",
                                                "error":str(error)})
                     time.sleep(.1)
@@ -707,133 +709,19 @@ class Client:
                            f"sequence={record['sequence']}, last_attempt={last}")
 
 
-DATA_PROCESS = r"""
-import hashlib,json,os,select,signal,sys
-from pathlib import Path
-expected=json.loads(sys.argv[1]);action=sys.argv[2];pid=expected["native_pid"]
-def require(value,message):
-    if not value: raise RuntimeError(message)
-def digest(path):
-    value=hashlib.sha256()
-    with path.open("rb") as file:
-        for chunk in iter(lambda:file.read(1048576),b""):value.update(chunk)
-    return value.hexdigest()
-require(type(pid) is int and pid>1,"invalid native-deployed PID")
-fd=os.pidfd_open(pid)
-try:
-    root=Path("/proc")/str(pid);exe=os.readlink(root/"exe")
-    launcher=Path(expected["native_entry_point"])
-    require(launcher.is_absolute() and launcher.name==expected["launcher_name"],"native launcher identity")
-    require(not launcher.is_symlink() and launcher.is_file() and digest(launcher)==expected["launcher_sha256"],
-            "deployed launcher SHA differs from bundle")
-    require(exe==str(launcher.parent/expected["engine_name"]),"post-exec native executable identity")
-    require(digest(root/"exe")==expected["engine_sha256"],"post-exec engine SHA differs from bundle")
-    env=dict(item.split("=",1) for item in (root/"environ").read_bytes().decode().split("\0") if "=" in item)
-    require(env["Fabric_ApplicationHostId"]==expected["host"],"native host identity drift")
-    require(env["Fabric_ApplicationName"]==expected["application"],"application identity drift")
-    require(env["Fabric_NodeName"]==expected["node"],"activated selector node mismatch")
-    require(env["Fabric_ServicePackageName"]=="RustRuntimeService","service package identity drift")
-    sequence=int(env["Fabric_CodePackageInstanceSeqNum"])
-    require(sequence>0,"invalid activated code-package sequence")
-    process_stat=(root/"stat").read_text().rsplit(") ",1)[1].split()
-    start=int(process_stat[19])
-    paths=sorted({row.split(maxsplit=5)[5] for row in (root/"maps").read_text().splitlines()
-                  if len(row.split(maxsplit=5))==6 and row.split(maxsplit=5)[5].startswith("/")})
-    libraries={name:any(name in path.lower() for path in paths)
-               for name in ("fabricruntime","fabriccommon","fabricclient")}
-    if expected["kind"]=="rust":
-        require(not any(libraries.values()),"production Rust process maps native SF libraries")
-    else:
-        require(all(libraries.values()),
-                "native oracle did not load actual native runtime/common/client")
-    captured=expected.get("captured")
-    if captured is not None:
-        require(type(captured) is dict
-                and all(field in captured for field in (
-                    "pid","start_ticks","code_sequence","host","exe","launcher_sha256","executable_sha256"))
-                and all(type(captured[field]) is int and captured[field]>0
-                        for field in ("pid","start_ticks","code_sequence"))
-                and all(type(captured[field]) is str and bool(captured[field])
-                        for field in ("host","exe","launcher_sha256","executable_sha256")),
-                "malformed captured native process identity")
-        require(captured["start_ticks"]==start and captured["code_sequence"]==sequence
-                and captured["pid"]==pid and captured["exe"]==exe
-                and captured["launcher_sha256"]==expected["launcher_sha256"]
-                and captured["executable_sha256"]==expected["engine_sha256"]
-                and captured["host"]==env["Fabric_ApplicationHostId"],"process/code incarnation drift")
-    result={"pid":pid,"exe":exe,"start_ticks":start,"code_sequence":sequence,
-            "host":env["Fabric_ApplicationHostId"],"native_libraries":libraries,"loaded_files":paths,
-            "classification":"native-free" if expected["kind"]=="rust" else "native-classic-dynamic",
-            "launcher_sha256":digest(launcher),"executable_sha256":digest(root/"exe"),
-            "activation_environment":{key:env[key] for key in (
-                "Fabric_ApplicationId","Fabric_ApplicationName","Fabric_ApplicationHostId","Fabric_NodeName",
-                "Fabric_ServicePackageName","Fabric_ServicePackageVersionInstance",
-                "Fabric_CodePackageInstanceSeqNum","Fabric_ServicePackageInstanceSeqNum") if key in env},
-            "action":action}
-    if action!="inspect":
-        require(captured is not None,"mutation requires a previously captured native process identity")
-        require(action in ("kill","pause","resume"),"unknown pidfd action")
-        signal.pidfd_send_signal(fd,{"kill":signal.SIGKILL,"pause":signal.SIGSTOP,"resume":signal.SIGCONT}[action])
-        if action=="kill":
-            poll=select.poll();poll.register(fd,select.POLLIN)
-            require(bool(poll.poll(3000)),"verified killed process did not exit")
-            result["old_process_exit_confirmed"]=True
-        elif action=="pause":
-            import time
-            deadline=time.monotonic()+1
-            while time.monotonic()<deadline and (root/"stat").read_text().rsplit(") ",1)[1].split()[0]!="T":
-                time.sleep(.01)
-            require((root/"stat").read_text().rsplit(") ",1)[1].split()[0]=="T","owned process not stopped")
-    print(json.dumps(result))
-finally:
-    os.close(fd)
-"""
-
-
-def native_process_id(value) -> int:
-    # Native REST represents its INT64 ProcessId as a decimal JSON string.
-    require(type(value) is int or (type(value) is str
-            and re.fullmatch(r"[1-9][0-9]{0,9}", value)), "invalid native process ID")
-    number = int(value)
-    require(0 < number <= 2**31 - 1, "invalid native process ID")
-    return number
-
-
-def deployed_code_package(allocation, service: str, replica: dict) -> dict:
-    node, rpc = replica["node"], replica["rpc"]
-    sid = service.rsplit("/", 1)[0].removeprefix("fabric:/").replace("/", "~")
-    query = runtime.native_read(allocation,
-        f"/Nodes/{quote(node, safe='')}/$/GetApplications/{quote(sid, safe='')}/$/GetCodePackages"
-        "?api-version=6.0&ServiceManifestName=RustRuntimeService&CodePackageName=Code")
-    packages = query if isinstance(query, list) else query["Items"]
-    matches = [item for item in packages if item["Name"] == "Code"
-               and item["ServiceManifestName"] == "RustRuntimeService"
-               and native_process_id(item["MainEntryPoint"]["ProcessId"]) == rpc["pid"]]
-    require(len(matches) == 1 and replica["deployed"]["host_process_id"] == rpc["pid"],
-            "independent native code package/PID identity mismatch")
-    return matches[0]
-
-
 def process_expected(allocation, bundle: Bundle, service: str, replica: dict, mixed: bool) -> dict:
-    node, rpc = replica["node"], replica["rpc"]
-    package_info = deployed_code_package(allocation, service, replica)
-    kind = NODE_ENGINES[node] if mixed else "rust"
+    package_info = processes.deployed_code_package(allocation, service, replica)
+    kind = NODE_ENGINES[replica["node"]] if mixed else "rust"
     engine = bundle.binary(kind)
     launcher_name = "launch-mixed.py" if mixed else engine.name
+    artifacts = bundle.metadata["artifacts"]
     return {
-        "native_pid": rpc["pid"], "native_entry_point": package_info["MainEntryPoint"]["EntryPointLocation"],
+        **processes.expected(service, replica, package_info, kind=kind, engine=engine.name,
+                             engine_sha256=artifacts["bin/" + engine.name]["sha256"], launcher=launcher_name,
+                             launcher_sha256=artifacts[("launchers/" if mixed else "bin/") + launcher_name]["sha256"]),
         "native_entry_point_instance": package_info["MainEntryPoint"]["InstanceId"],
         "native_code_version": package_info["Version"], "native_query": package_info,
-        "host": rpc["host"], "node": node, "application": service.rsplit("/", 1)[0], "kind": kind,
-        "engine_name": engine.name, "engine_sha256": bundle.metadata["artifacts"]["bin/" + engine.name]["sha256"],
-        "launcher_name": launcher_name,
-        "launcher_sha256": bundle.metadata["artifacts"][
-            ("launchers/" if mixed else "bin/") + launcher_name]["sha256"],
     }
-
-
-def inspect_process(allocation, expected: dict, action: str = "inspect") -> dict:
-    return json.loads(allocation.execute("python3", "-c", DATA_PROCESS, json.dumps(expected), action, timeout=15))
 
 
 def required_scenarios(profile: str) -> tuple[str, ...]:
@@ -1474,7 +1362,7 @@ class Qualification:
         self.client = Client(bundle, self.service, mixed, self.ledger)
         self.hooks: set[tuple[str, str]] = set()
         self.hook_identities: dict[str, dict] = {}
-        self.paused: list[dict] = []
+        self.paused = processes.PausedProcesses(allocation)
         self.serial = 0
         self.original_application = original_application
         self.auxiliaries: list[dict] = []
@@ -1518,14 +1406,14 @@ class Qualification:
             if accept is not None and not accept(value):
                 return False
             return value
-        return runtime.wait_condition(check, "native data placement/identity/access", timeout)
+        return wait_condition(check, "native data placement/identity/access", timeout)
 
     def converge(self, evidence: dict) -> dict:
         def coherent(value):
             try:
                 self.ledger.compare(value)
                 return True
-            except RuntimeError:
+            except NotReady:
                 return False
         value = self.wait(accept=coherent, capture=evidence)
         evidence.update(observation=value, workload=self.ledger.compare(value))
@@ -1593,7 +1481,7 @@ class Qualification:
         evidence["processes"] = []
         for replica in value["replicas"]:
             expected = process_expected(self.allocation, self.bundle, self.service, replica, self.mixed)
-            captured = inspect_process(self.allocation, expected)
+            captured = processes.inspect_process(self.allocation, expected)
             evidence["processes"].append({"native_identity": expected, "process": captured})
         if not self.mixed:
             evidence["default_stateless"] = runtime.wait_observe(
@@ -1655,12 +1543,10 @@ class Qualification:
                       and (kind is None or replica["rpc"]["engine_kind"] == kind)]
         require(bool(candidates), "planned MovePrimary requires an observed ActiveSecondary of the requested engine")
         target = candidates[0]["node"]
-        response = runtime.run(str(self.bundle.observer), "127.0.0.1:19000", self.service,
-                               "--move-primary", target, timeout=75)
-        evidence["move_request"] = strict_json(response)
+        evidence["move_request"] = observer.move_primary(self.bundle.observer, self.service, before, target)
         after = self.wait(capture=evidence, accept=lambda value:
                           value["primary"]["rpc"]["node"] == target
-                          and runtime.epoch_of(value) > runtime.epoch_of(before))
+                          and observer.epoch_of(value) > observer.epoch_of(before))
         status, _ = request(before["primary"]["endpoint"])
         old = next((replica for replica in after["replicas"]
                     if replica["replica"] == before["primary"]["rpc"]["replica"]), None)
@@ -1677,13 +1563,7 @@ class Qualification:
         self.converge(evidence)
 
     def remove(self, value: dict, replica: dict) -> None:
-        require(replica in value["replicas"] and replica["node"] in NODE_ENGINES
-                and type(replica["replica"]) is int and replica["replica"] > 0,
-                "unbound native replica removal")
-        # No --force-remove. Partition, replica and node come from one native query.
-        self.allocation.sf("replica", "remove", "--node-name", replica["node"],
-                           "--partition-id", value["partition"], "--replica-id", str(replica["replica"]),
-                           timeout=40)
+        observer.remove_replica(self.allocation, self.service, value, replica, timeout=40)
 
     @staticmethod
     def copy_evidence(samples: list[dict], removed: dict) -> dict:
@@ -1754,7 +1634,7 @@ class Qualification:
                     stamp = time.monotonic()
                     try:
                         value = native_snapshot(self.bundle, self.service)
-                    except (RuntimeError, OSError) as error:
+                    except TRANSIENT as error:
                         evidence["samples"].append({"at_monotonic": stamp, "error": str(error)})
                         require(len(evidence["samples"]) < 500, "bounded copy observation count")
                         time.sleep(.05)
@@ -1777,16 +1657,15 @@ class Qualification:
                             eligible = [r for r in value["replicas"] if r["role"] == "ActiveSecondary"
                                         and r["status"] == "Ready"]
                             require(bool(eligible), "no ready secondary for an interrupted-copy epoch transition")
-                            move_request = move_pool.submit(runtime.run,
-                                str(self.bundle.observer), "127.0.0.1:19000", self.service,
-                                "--move-primary", eligible[0]["node"], timeout=75)
+                            move_request = move_pool.submit(observer.move_primary, self.bundle.observer,
+                                                           self.service, value, eligible[0]["node"])
                         else:
                             self.remove(value, first_build)
-                            evidence["cancelled_native_departure"] = runtime.wait_native_replica_absent(
+                            evidence["cancelled_native_departure"] = observer.wait_absent(
                                 self.bundle.observer, self.service, first_build["node"], first_build["replica"])
                             action_done = True
                     if move_request is not None and move_request.done() and not action_done:
-                        evidence["interrupt_move"] = strict_json(move_request.result())
+                        evidence["interrupt_move"] = move_request.result()
                         action_done = True
                     if cancel and action_done and first_build is not None and any(
                             (replica["node"], replica["replica"]) !=
@@ -1806,7 +1685,7 @@ class Qualification:
             recovered = self.converge(evidence)
             if gate is not None:
                 gate.complete(recovered, evidence["workload"])
-            evidence["removed_native_departure"] = runtime.wait_native_replica_absent(
+            evidence["removed_native_departure"] = observer.wait_absent(
                 self.bundle.observer, self.service, removed["node"], removed["replica"])
             replacement = next((replica for replica in recovered["replicas"] if (
                 replica["node"], replica["replica"]) != (removed["node"], removed["replica"])
@@ -1814,7 +1693,7 @@ class Qualification:
             require(replacement is not None and identity(replacement) != identity(removed),
                     "replacement has no new native/engine identity")
             expected = process_expected(self.allocation, self.bundle, self.service, replacement, self.mixed)
-            evidence["replacement"] = {"native_identity": expected, "process": inspect_process(self.allocation, expected),
+            evidence["replacement"] = {"native_identity": expected, "process": processes.inspect_process(self.allocation, expected),
                                        "replica": replacement}
             if siblings is not None:
                 evidence["stateless_siblings_after"] = self.unchanged_stateless(siblings)
@@ -1826,7 +1705,7 @@ class Qualification:
             require(any(writes["started_at_monotonic"] <= sample["at"] <= writes["finished_at_monotonic"]
                         for sample in live["native_in_build"]), "live writes did not overlap native build")
             if move_during_copy:
-                require(runtime.epoch_of(recovered) > runtime.epoch_of(before), "copy interruption did not change native epoch")
+                require(observer.epoch_of(recovered) > observer.epoch_of(before), "copy interruption did not change native epoch")
             if not live["horizons"]:
                 raise MissingEvidence("native InBuild and concurrent writes executed, but no observed requested copy horizon")
             require(any(horizon["copy_horizon"] > 0 for horizon in live["horizons"]), "copy horizon was empty")
@@ -1903,10 +1782,8 @@ class Qualification:
         try:
             for replica in secondaries:
                 expected = process_expected(self.allocation, self.bundle, self.service, replica, self.mixed)
-                expected["captured"] = inspect_process(self.allocation, expected)
-                # Capture before the fallible signal response, for unconditional resume.
-                self.paused.append(expected)
-                evidence["paused_processes"].append(inspect_process(self.allocation, expected, "pause"))
+                expected["captured"] = processes.inspect_process(self.allocation, expected)
+                evidence["paused_processes"].append(self.paused.pause(expected))
             sid = self.service.removeprefix("fabric:/").replace("/", "~")
             native = runtime.native_read(self.allocation, f"/Services/{quote(sid, safe='')}/$/GetPartitions?api-version=6.0")
             evidence["native_while_unavailable"] = native
@@ -1927,21 +1804,11 @@ class Qualification:
                     "unavailable quorum advanced commitment from sends/receipts")
             evidence.update(write=record, duration_seconds=time.monotonic() - started, diagnostics=diagnostics)
         finally:
-            evidence["resume"] = self.resume()
+            evidence["resume"] = self.paused.resume()
+        require(not self.paused.pending, "owned process resume not confirmed")
         self.converge(evidence)
         # Never turn the uncertain write into a success merely because it applied.
         evidence["accepted_write_outcome_after_recovery"] = record
-
-    def resume(self) -> list:
-        evidence = []
-        for expected in list(self.paused):
-            try:
-                value = inspect_process(self.allocation, expected, "resume")
-                self.paused.remove(expected)
-                evidence.append(value)
-            except Exception as error:
-                evidence.append({"native_identity": expected, "error": str(error)})
-        return evidence
 
     def lost_reply_dedup(self, evidence: dict) -> None:
         before = self.converge(evidence)
@@ -1979,13 +1846,13 @@ class Qualification:
                     "abrupt loss fixture has no colocated stateless unit")
             evidence["stateless_siblings_before"] = siblings
         expected = process_expected(self.allocation, self.bundle, self.service, old, self.mixed)
-        expected["captured"] = inspect_process(self.allocation, expected)
+        expected["captured"] = processes.inspect_process(self.allocation, expected)
         evidence["native_identity"] = expected
-        evidence["kill"] = inspect_process(self.allocation, expected, "kill")
+        evidence["kill"] = processes.inspect_process(self.allocation, expected, "kill")
         after = self.wait(capture=evidence, accept=lambda value:
             value["primary"]["rpc"]["host"] != old["rpc"]["host"]
             and value["primary"]["rpc"]["engine_incarnation"] != old["rpc"]["engine_incarnation"]
-            and runtime.epoch_of(value) > runtime.epoch_of(before))
+            and observer.epoch_of(value) > observer.epoch_of(before))
         self.client.endpoint = after["primary"]["endpoint"]
         evidence["process_wide_not_per_unit"] = True
         evidence["post_failure_writes"] = self.writes(5, "abrupt-primary-loss")
@@ -2004,7 +1871,7 @@ class Qualification:
         new_primary = next(replica for replica in after["replicas"] if replica["role"] == "Primary")
         fresh = process_expected(self.allocation, self.bundle, self.service, new_primary, self.mixed)
         evidence["new_primary_native_identity"] = fresh
-        evidence["new_primary_process"] = inspect_process(self.allocation, fresh)
+        evidence["new_primary_process"] = processes.inspect_process(self.allocation, fresh)
         require(fresh["host"] != expected["host"], "abrupt recovery did not have a new native host identity")
         previous = {identity(replica) for replica in before["replicas"]}
         replacements = [replica for replica in after["replicas"] if identity(replica) not in previous]
@@ -2014,7 +1881,7 @@ class Qualification:
             replacement = process_expected(self.allocation, self.bundle, self.service, replica, self.mixed)
             require(replacement["host"] != expected["host"], "killed host identity was reused")
             evidence["replacement_hosts"].append({
-                "native_identity": replacement, "process": inspect_process(self.allocation, replacement)})
+                "native_identity": replacement, "process": processes.inspect_process(self.allocation, replacement)})
         if not self.mixed:
             after_siblings = self.stateless_siblings()
             for original in siblings:
@@ -2044,10 +1911,10 @@ class Qualification:
         require(aux["primary"]["rpc"]["host"] == primary["host"], "per-unit Close did not share the main data host")
         self.allocation.sf("service", "delete", "--service-id", auxiliary.removeprefix("fabric:/").replace("/", "~"))
         app_id = self.result["application"].removeprefix("fabric:/")
-        runtime.wait_condition(lambda: not any(item["name"] == auxiliary for item in runtime.items(
+        wait_condition(lambda: not any(item["name"] == auxiliary for item in runtime.items(
             self.allocation.sf("service", "list", "--application-id", app_id))),
             "native auxiliary deletion", 60)
-        evidence["native_departure"] = runtime.wait_native_replica_absent(self.bundle.observer, auxiliary,
+        evidence["native_departure"] = observer.wait_absent(self.bundle.observer, auxiliary,
             aux["primary"]["rpc"]["node"], aux["primary"]["rpc"]["replica"])
         after = self.converge(evidence)
         unchanged = next(replica for replica in after["replicas"] if replica["role"] == "Primary")
@@ -2228,19 +2095,13 @@ class Qualification:
                             "identity": identity(replica), "node": replica["node"], "role": replica["role"],
                             "engine_kind": replica["rpc"]["engine_kind"], "epoch": replica["rpc"]["native_epoch"]}
                             for replica in targets])
-        response = runtime.run(str(self.bundle.observer), "127.0.0.1:19000", service,
-                               "--move-primary", target_node, timeout=75)
-        reply = evidence["move_request"] = strict_json(response)
-        require(reply.get("request") == "MovePrimary" and reply.get("partition") == auxiliary["partition"]
-                and reply.get("target") == target_node and reply.get("constraints") == "enforced"
-                and reply.get("native_request_completed") is True,
-                "native auxiliary MovePrimary did not confirm the owned partition/target with constraints enforced")
+        evidence["move_request"] = observer.move_primary(self.bundle.observer, service, before, target_node)
         original = {identity(replica) for replica in before["replicas"]}
         def settled(value):
             require(value["partition"] == auxiliary["partition"], "auxiliary MovePrimary partition identity drift")
             seed.compare(value)
             return (value["primary"]["rpc"]["node"] == target_node
-                    and runtime.epoch_of(value) > runtime.epoch_of(before)
+                    and observer.epoch_of(value) > observer.epoch_of(before)
                     and {identity(replica) for replica in value["replicas"]} == original
                     and all(replica["rpc"]["state"]["last"] == 20
                             and (replica["role"] == "Primary"
@@ -2273,7 +2134,7 @@ class Qualification:
             cleanup["delete_requested"] = True
             self.allocation.sf("service", "delete", "--service-id",
                                auxiliary["service"].removeprefix("fabric:/").replace("/", "~"))
-        runtime.wait_condition(lambda: self.auxiliary_partition(auxiliary, allow_absent=True) is None,
+        wait_condition(lambda: self.auxiliary_partition(auxiliary, allow_absent=True) is None,
                                "original auxiliary native absence", timeout=60)
         cleanup["native_absence_confirmed"] = True
         self.retired_auxiliary_routes(auxiliary)
@@ -2349,7 +2210,7 @@ class Qualification:
                 try:
                     ledger.compare(value)
                     return True
-                except RuntimeError:
+                except NotReady:
                     return False
             return accept
         settled_seed = None
@@ -2499,12 +2360,13 @@ class Qualification:
         require(self.auxiliary_partition(auxiliary) == before["partition"],
                 "original auxiliary partition changed before native loss")
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            requests = [pool.submit(self.remove, before, replica) for replica in targets]
+            requests = [pool.submit(observer.remove_replica, self.allocation, auxiliary["service"], before,
+                                    replica, timeout=40) for replica in targets]
             for result in requests:
                 result.result(timeout=45)
         evidence["native_removal_driver"]["accepted_requests"] = len(requests)
         evidence["native_removed_departures"] = [
-            runtime.wait_native_replica_absent(self.bundle.observer, auxiliary["service"],
+            observer.wait_absent(self.bundle.observer, auxiliary["service"],
                                               replica["node"], replica["replica"])
             for replica in targets]
 
@@ -2647,6 +2509,10 @@ class Qualification:
         self.result["identified_workload"] = self.ledger.records
 
 
+def script_digests() -> dict:
+    return {name + "_sha256": runtime.digest(path) for name, path in SCRIPT_PATHS.items()}
+
+
 def provenance(bundle: Bundle) -> dict:
     def sha_env(name):
         value = os.environ.get(name) or None
@@ -2659,8 +2525,7 @@ def provenance(bundle: Bundle) -> dict:
         "ci_head": sha_env("FUBE_CI_HEAD"),
         "ci_merge": sha_env("FUBE_CI_MERGE"),
         "ci_run_id": os.environ.get("FUBE_CI_RUN_ID") or os.environ.get("GITHUB_RUN_ID"),
-        "qualification_script_sha256": runtime.digest(Path(__file__)),
-        "deployment_script_sha256": runtime.digest(Path(deployment.__file__)),
+        **script_digests(),
         "note": "Review/CI revisions are caller labels, not executable or successful CI evidence.",
     }
 
@@ -2791,10 +2656,10 @@ def qualify(allocation, bundle: Bundle, profile: str) -> dict:
             result["qualification_recovery_notes"] = list(error.__notes__)
     finally:
         if qualification is not None:
-            result["cleanup"]["resume"] = qualification.resume()
+            result["cleanup"]["resume"] = qualification.paused.resume()
             result["cleanup"]["hooks"] = qualification.reset_hooks()
             result["cleanup"]["auxiliaries"] = qualification.cleanup_auxiliaries()
-            if qualification.paused:
+            if qualification.paused.pending:
                 result["errors"].append("owned process resume not confirmed")
             if qualification.hooks:
                 # Departed unit hooks no longer exist, but absence must be queried,
@@ -2807,7 +2672,7 @@ def qualify(allocation, bundle: Bundle, profile: str) -> dict:
                         if endpoint not in endpoints:
                             original = qualification.hook_identities.get(endpoint)
                             require(original is not None, "original hook owner was not captured")
-                            departed[endpoint] = runtime.wait_native_replica_absent(
+                            departed[endpoint] = observer.wait_absent(
                                 bundle.observer, original["service"], original["node"], original["replica"])
                     result["cleanup"]["departed_hook_endpoints"] = departed
                     qualification.hooks = {(endpoint, name) for endpoint, name in qualification.hooks

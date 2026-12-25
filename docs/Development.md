@@ -734,6 +734,15 @@ Cleanup requires those original identities, not just matching names or
 parameters. Ambiguous mutations without original proof retain resources for
 recovery and fail the run. Keep deployment reports private.
 
+The [stateful observer](../tests/onebox/shared/observer.py) checks native
+inventory identity and binds primary moves and non-force removals to the
+observed service and partition. [Polling](../tests/onebox/shared/polling.py)
+retries pending conditions, explicit `NotReady` results and failed/timed-out
+read commands, not arbitrary `RuntimeError` exceptions. Mutations run outside
+polling. V1 and V2 [process probes](../tests/onebox/shared/process.py) retain
+each captured secondary before requesting a pause. A lost reply still requires
+resume against the same process, never a replacement.
+
 Legacy dispatch uses the strict outer/nested loaders and
 `NativeDataDeploymentPolicy` to supply both package versions. The direct
 nested-bundle `tests.onebox.shared.runtime` CLI is not a substitute for this hardened

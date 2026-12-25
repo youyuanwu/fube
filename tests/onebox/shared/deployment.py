@@ -14,24 +14,8 @@ from urllib.parse import quote, urlencode
 import xml.etree.ElementTree as ET
 
 from tests.onebox.shared import runtime, staging
-
-MAX_RESPONSE = 4 * 1024 * 1024
-
-
-def require(condition, message: str) -> None:
-    if not condition:
-        raise RuntimeError(message)
-
-
-def strict_json(text: str):
-    def unique(pairs):
-        result = {}
-        for key, value in pairs:
-            require(key not in result, "duplicate JSON metadata key")
-            result[key] = value
-        return result
-    return json.loads(text, object_pairs_hook=unique)
-
+from tests.onebox.shared.commands import MAX_RESPONSE, require, strict_json
+from tests.onebox.shared.polling import ready, wait_condition
 
 UPLOAD_SECONDS = 180
 STAGING_PROGRAM = Path(staging.__file__).read_text()
@@ -322,8 +306,8 @@ def native_application_identity(allocation, application: str, expected: TypeIden
     if value is None:
         return None
     require(value.get("Name") == application and value.get("TypeName") == expected.name
-            and value.get("TypeVersion") == expected.version and value.get("Status") == "Ready",
-            "native application type identity/status drift")
+            and value.get("TypeVersion") == expected.version, "native application type identity drift")
+    ready(value.get("Status") == "Ready", "native application not ready")
     parameters = value.get("Parameters")
     require(type(parameters) is list, "native application creation parameters unavailable")
     markers = [item["Value"] for item in parameters if item.get("Key") == "FubeDataCreationCapability"]
@@ -338,16 +322,17 @@ def native_application_identity(allocation, application: str, expected: TypeIden
             continue
         # Native DeployedApplicationQueryResult exposes no TypeVersion. Version
         # is established by the application query and immutable type manifest.
-        require(deployed.get("Name") == application and deployed.get("TypeName") == expected.name
-                and deployed.get("Status") == "Active",
-                "native deployed application identity/status ambiguous")
+        require(deployed.get("Name") == application and deployed.get("TypeName") == expected.name,
+                "native deployed application identity ambiguous")
+        ready(deployed.get("Status") == "Active", "native deployed application not active")
         captured = strict_json(allocation.execute("python3", "-c", APPLICATION_PACKAGE_ID,
             deployed["WorkDirectory"], application, expected.name, timeout=15))
         require(type(captured) is dict and set(captured) == {"native_application_id"}
                 and type(captured["native_application_id"]) is str and captured["native_application_id"],
                 "native application instance ID missing")
         ids.add(captured["native_application_id"])
-    require(len(ids) == 1, "original native application instance is unavailable/ambiguous; retain")
+    ready(ids, "original native application instance is unavailable/ambiguous; retain")
+    require(len(ids) == 1, "original native application instance is ambiguous; retain")
     return ApplicationIdentity(application, expected, capability, ids.pop())
 
 
@@ -479,7 +464,7 @@ class Deployment:
                             "--app-version", record.expected.version, "--parameters", json.dumps(self.parameters))
         if after_create is not None:
             after_create()
-        self.original_application = runtime.wait_condition(lambda: native_application_identity(
+        self.original_application = wait_condition(lambda: native_application_identity(
             allocation, result["application"], record.original, self.parameters["FubeDataCreationCapability"]),
             "initial native application instance/capability", timeout=60)
         result["original_application_identity"] = {
@@ -517,11 +502,11 @@ class Deployment:
     def require_type_absent(self, allocation, record: DeploymentVersion) -> bool:
         expected = record.original
         require(expected is not None, "no original native type generation; retain")
-        require(native_type_identity(allocation, expected) is None
-                and native_type_generation(allocation, expected, allow_absent=True) is None
-                and not any(item["name"] == expected.name and item["version"] == expected.version for item in
-                            runtime.items(allocation.sf("application", "type-list", timeout=10))),
-                "original type absence not independently confirmed")
+        ready(native_type_identity(allocation, expected) is None
+              and native_type_generation(allocation, expected, allow_absent=True) is None
+              and not any(item["name"] == expected.name and item["version"] == expected.version for item in
+                          runtime.items(allocation.sf("application", "type-list", timeout=10))),
+              "original type absence not independently confirmed")
         return True
 
     def cleanup(self, allocation, result: dict) -> None:
@@ -550,7 +535,7 @@ class Deployment:
                 if current is not None:
                     allocation.sf("application", "delete", "--application-id",
                                   current.name.removeprefix("fabric:/"))
-                    runtime.wait_condition(lambda: ownership_read(allocation,
+                    wait_condition(lambda: ownership_read(allocation,
                         application_path(current.name) + "?api-version=6.0") is None,
                         "original application absence (no replacement retries)", timeout=60)
                 cleanup["application"] = "deleted; absence confirmed" if current else "absence confirmed"
@@ -570,7 +555,7 @@ class Deployment:
                     if present:
                         allocation.sf("application", "unprovision", "--application-type-name", record.original.name,
                                       "--application-type-version", version)
-                    runtime.wait_condition(lambda: self.require_type_absent(allocation, record),
+                    wait_condition(lambda: self.require_type_absent(allocation, record),
                                            "original type absence in independent native queries", timeout=60)
                     cleanup.setdefault("types", {})[version] = (
                         "unprovisioned; absence confirmed" if present else "absence confirmed")

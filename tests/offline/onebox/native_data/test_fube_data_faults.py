@@ -12,7 +12,7 @@ import uuid
 from unittest.mock import MagicMock, patch
 from urllib.parse import parse_qs, urlsplit
 
-from tests.onebox.shared import data, deployment
+from tests.onebox.shared import data, deployment, observer
 from tests.offline.onebox.native_data.test_fube_data_test import observation
 
 
@@ -657,7 +657,7 @@ class AuxiliaryOwnershipModels(unittest.TestCase):
         with patch.object(data, "cancel_fas", side_effect=cancel), \
              patch.object(deployment, "native_application_identity", return_value=original), \
              patch.object(qualification, "auxiliary_partition", side_effect=check), \
-             patch.object(data.runtime, "wait_condition", side_effect=wait), \
+             patch.object(data, "wait_condition", side_effect=wait), \
              patch.object(data, "request", return_value=(404, {})):
             qualification.cleanup_auxiliary(auxiliary)
         self.assertEqual(order, ["cancel", "partition", "delete", "absence"])
@@ -700,14 +700,16 @@ class DataLossCommandModels(unittest.TestCase):
         auxiliary = self.auxiliary(original)
         auxiliary.update(mixed=True, eligible_nodes=data.MIXED_NODES)
         removed = []
-        def remove(value, replica):
+        def remove(allocation, service, value, replica, *, timeout):
+            self.assertIs(allocation, qualification.allocation)
+            self.assertEqual(service, auxiliary["service"])
             self.assertIs(value, before)
             removed.append((replica["node"], replica["replica"], replica["role"]))
         evidence = {}
         with patch.object(qualification, "guard_application"), \
              patch.object(qualification, "auxiliary_partition", return_value=PARTITION), \
-             patch.object(qualification, "remove", side_effect=remove), \
-             patch.object(data.runtime, "wait_native_replica_absent", return_value={"absent": True}) as absent, \
+             patch.object(observer, "remove_replica", side_effect=remove), \
+             patch.object(observer, "wait_absent", return_value={"absent": True}) as absent, \
              patch.object(data, "native_management") as fas:
             qualification.native_partial_loss_removals(auxiliary, before, evidence)
         self.assertEqual(len(removed), 2)
@@ -717,7 +719,7 @@ class DataLossCommandModels(unittest.TestCase):
         self.assertEqual(absent.call_count, 2)
         fas.assert_not_called()
         self.assertEqual(evidence["native_removal_driver"]["accepted_requests"], 2)
-        with patch.object(qualification, "remove") as remove:
+        with patch.object(observer, "remove_replica") as remove:
             with self.assertRaises(RuntimeError):
                 qualification.native_partial_loss_removals(
                     {**auxiliary, "partition": MAIN_PARTITION}, before, {})
@@ -755,7 +757,7 @@ class DataLossCommandModels(unittest.TestCase):
             with self.subTest(invalid=invalid), \
                  patch.object(qualification, "guard_application"), \
                  patch.object(qualification, "auxiliary_partition", return_value=partition), \
-                 patch.object(data.runtime, "run") as move:
+                 patch.object(observer, "run") as move:
                 with self.assertRaises(RuntimeError):
                     qualification.move_auxiliary_primary(auxiliary, before, "N0020", seed, {})
             move.assert_not_called()
@@ -768,7 +770,7 @@ class DataLossCommandModels(unittest.TestCase):
             with self.subTest(field=field), \
                  patch.object(qualification, "guard_application"), \
                  patch.object(qualification, "auxiliary_partition", return_value=PARTITION), \
-                 patch.object(data.runtime, "run", return_value=json.dumps(reply)), \
+                 patch.object(observer, "run", return_value=json.dumps(reply)), \
                  patch.object(qualification, "wait") as wait:
                 with self.assertRaisesRegex(RuntimeError, "constraints enforced"):
                     qualification.move_auxiliary_primary(auxiliary, before, "N0020", seed, {})
@@ -799,7 +801,7 @@ class DataLossCommandModels(unittest.TestCase):
             with self.subTest(invalid=invalid), \
                  patch.object(qualification, "guard_application"), \
                  patch.object(qualification, "auxiliary_partition", return_value=PARTITION), \
-                 patch.object(data.runtime, "run", return_value=json.dumps(reply)), \
+                 patch.object(observer, "run", return_value=json.dumps(reply)), \
                  patch.object(qualification, "wait", return_value=after):
                 with self.assertRaises(RuntimeError):
                     qualification.move_auxiliary_primary(auxiliary, before, "N0020", seed, {})
@@ -907,7 +909,7 @@ class DataLossCommandModels(unittest.TestCase):
                  patch.object(qualification, "cleanup_auxiliary", side_effect=cleanup_aux) as cleanup, \
                  patch.object(data, "Client", side_effect=client_factory), \
                  patch.object(data, "request", side_effect=arm) as request, \
-                 patch.object(data.runtime, "run", side_effect=move) as native_move, \
+                 patch.object(observer, "run", side_effect=move) as native_move, \
                  patch.object(data, "native_management", side_effect=management), \
                  patch.object(data, "poll_fas", return_value=completed()):
                 qualification.data_loss_case(evidence, changed)
@@ -968,7 +970,7 @@ class DataLossCommandModels(unittest.TestCase):
                  patch.object(data, "request", return_value=(400, {"error": "hook unavailable"})), \
                  patch.object(qualification, "guard_application"), \
                  patch.object(qualification, "auxiliary_partition", return_value=PARTITION), \
-                 patch.object(data.runtime, "run", side_effect=RuntimeError("move failed")), \
+                 patch.object(observer, "run", side_effect=RuntimeError("move failed")), \
                  patch.object(qualification, "cleanup_auxiliary", side_effect=cleanup_aux) as cleanup, \
                  patch.object(data, "native_management") as native:
                 with self.assertRaisesRegex(RuntimeError, {
