@@ -230,8 +230,24 @@ actually changed. Close and Abort retain ownership until cleanup finishes.
   role completion. Abort inherited chains with their original IDs. With no
   chains, attempt a barrier even without a client write. A racing first write
   shares establishment and waits for barrier admission, not processing.
-- **Demotion:** cancel election retries, drain accepted work and start a
-  fresh secondary generation. An old stream cannot publish into the new role.
+- **Demotion:** cancel election retries, drain accepted work and flush a
+  local `PrimarySwap` information record. V1 transfers the queue with copy
+  already complete. Start a fresh secondary generation with dispatch paused
+  during provider role callbacks. An old stream cannot publish into the new role.
+
+For a live KTL role change, quiesce **logical** work without cancelling or
+waiting for an ordinary physical checkpoint (`LoggingReplicatorImpl.cpp:871-918,
+1434-1555`). The demoted replica keeps its writer and may finish Perform and
+publish End and Complete after PrimarySwap. A secondary's prepared checkpoint
+may need the new primary's election barrier to become stable. Waiting for it
+before promotion would block that barrier. Close and Role None still stop
+checkpoint work. The volatile profile retains its existing maintenance drain.
+
+The [persisted tests](FubeStore.md#verification-and-limits) exercise a planned
+three-member swap and a primary process exit. In both cases RAP supplies
+the new epoch, roles and memberships. V2 does not select a winner or trigger
+automatic recovery. After loss, the surviving quorum must reconcile inherited
+transaction chains; the old primary rejoins via standby and Idle Build.
 
 If an inherited End was admitted but its processing fails, Rust stops that
 worker rather than resubmitting an End for a chain already removed from the
@@ -551,8 +567,8 @@ rollback prevents activation and requires recovery.
 A fresh target (initial progress vector and tail LSN 1) can also use Partial.
 If the source has truncated the required history, comparison selects Full.
 Full installation is limited to new targets: a reopened replica rejects it
-before starting provider replacement. Live persisted primary demotion to
-secondary remains unsupported.
+before starting provider replacement. A [live demotion](#replica-lifecycle-and-promotion)
+is not a Build and does not replace the log or provider instances.
 
 For Full copy, the source pins the last completed checkpoint's replay
 position and captures the marked byte end under the log lock. A transaction
@@ -687,7 +703,7 @@ chain on a secondary. The [TStore process-exit test](FubeStore.md#verification-a
 uses public construction, standby reopen and RAP promotion. A fresh secondary
 can recover as a standby after either log-only copy or [persisted checkpoint
 transfer](FubeStore.md#persisted-checkpoint-transfer), then promote with a
-new epoch. This is not a live primary swap.
+new epoch. This restart path is separate from a live primary swap.
 
 ### Persisted Role None and interrupted removal
 
@@ -894,12 +910,12 @@ sentinel (`TRConfigMacros.h`, `TransactionalReplicatorSettings::GetMinLogSizeInM
 Rust does not rescale explicit settings or guarantee progress at exhaustion:
 pending transactions and pinned readers can still prevent reclamation.
 
-Unsupported in the runtime: live persisted multi-replica failover,
+Unsupported in the runtime: Full replacement of a reopened replica,
 atomic and redo-only execution, managed formats, backup/restore, public
 transaction and state-manager change handlers, and Reliable Collections.
 [Dictionary notifications](FubeStore.md#dictionary-change-notifications) are
-provider callbacks, not replicator change handlers. Standby rejoin does not
-implement live primary demotion or Full replacement of a reopened replica.
+provider callbacks, not replicator change handlers. The model-host failover
+tests do not establish native SF deployment or data-loss recovery.
 
 ## Verification
 

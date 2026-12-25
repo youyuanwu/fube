@@ -160,7 +160,8 @@ impl Default for TransactionalReplicatorSettings {
 /// Partial copy and reopened standbys through None, Partial or false-progress
 /// copy. Providers must handle `ApplyContext::SecondaryFalseProgress` for
 /// discarded commits above the stable and checkpoint frontiers.
-/// Full replacement of an existing replica, persisted failover,
+/// KTL replicas can change primary through a planned swap or surviving-quorum
+/// promotion under runtime direction. Full replacement of an existing replica,
 /// atomic/redo-only execution, managed formats, restore,
 /// backup and change-handler products are explicitly unsupported.
 /// This is source-derived offline integration, not executed native-binary,

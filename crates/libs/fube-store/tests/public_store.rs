@@ -487,26 +487,15 @@ async fn verify_replicas<const N: usize>(
     tail
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn three_replicas_reclaim_across_primary_swap_and_replacement_copy() {
-    use ReplicaRole::{ActiveSecondary, IdleSecondary, Primary};
-    let partition = Uuid::new_v4();
-    let original = Fixture::primary(partition).await;
-    let target = Fixture::start(partition, 2, IdleSecondary).await;
-    let third = Fixture::start(partition, 3, IdleSecondary).await;
-    original.build(&target).await;
-    original.build(&third).await;
-    let initial = original
-        .change_membership(INITIAL, &[], &[&target, &third])
-        .await;
-
-    // Each batch alone exceeds the default 8 MiB log on all three replicas.
-    let mut receipts = Receipts::default();
-    write_batch(&original, &mut receipts, 1..=42).await;
-    let before = verify_replicas([&original, &target, &third], INITIAL, &receipts).await;
-    for replica in [&original, &target, &third] {
-        verify_checkpoint(replica, &receipts, 0).await;
-    }
+async fn swap_primary(
+    original: &Fixture,
+    target: &Fixture,
+    third: &Fixture,
+    initial: Epoch,
+    before: i64,
+    receipts: &Receipts,
+) {
+    use ReplicaRole::{ActiveSecondary, Primary};
     let (reader, secondary_view) = target.begin();
     secondary_view.set_read_isolation_level(ReadIsolationLevel::ReadRepeatable);
     let denied = secondary_view
@@ -526,7 +515,7 @@ async fn three_replicas_reclaim_across_primary_swap_and_replacement_copy() {
         .swap_primary(
             ActiveSecondary,
             configuration(SWAP, vec![target.descriptor(Primary), peer.clone()]),
-            membership(initial, &[&target, &third]),
+            membership(initial, &[target, third]),
         )
         .await
         .expect("demote original primary");
@@ -539,12 +528,12 @@ async fn three_replicas_reclaim_across_primary_swap_and_replacement_copy() {
         .host
         .swap_primary(
             Primary,
-            membership(SWAP, &[&original, &third]),
+            membership(SWAP, &[original, third]),
             configuration(initial, vec![old, peer]),
         )
         .await
         .expect("promote caught-up secondary");
-    target.configure(SWAP, &[&original, &third]).await;
+    target.configure(SWAP, &[original, third]).await;
     // ChangeRole does not release the old snapshot or turn it into a primary transaction.
     assert!(secondary_view
         .contains_key(&1, None, Cancellation::default())
@@ -567,7 +556,7 @@ async fn three_replicas_reclaim_across_primary_swap_and_replacement_copy() {
     })
     .await
     .expect("promotion did not establish without application writes");
-    verify_replicas([&target, &original, &third], SWAP, &receipts).await;
+    verify_replicas([target, original, third], SWAP, receipts).await;
     let (tx, view) = original.begin();
     assert_eq!(
         view.add(99, vec![99], None, Cancellation::default())
@@ -577,6 +566,29 @@ async fn three_replicas_reclaim_across_primary_swap_and_replacement_copy() {
         ErrorKind::NotPrimary
     );
     tx.dispose().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn three_replicas_reclaim_across_primary_swap_and_replacement_copy() {
+    use ReplicaRole::IdleSecondary;
+    let partition = Uuid::new_v4();
+    let original = Fixture::primary(partition).await;
+    let target = Fixture::start(partition, 2, IdleSecondary).await;
+    let third = Fixture::start(partition, 3, IdleSecondary).await;
+    original.build(&target).await;
+    original.build(&third).await;
+    let initial = original
+        .change_membership(INITIAL, &[], &[&target, &third])
+        .await;
+
+    // Each batch alone exceeds the default 8 MiB log on all three replicas.
+    let mut receipts = Receipts::default();
+    write_batch(&original, &mut receipts, 1..=42).await;
+    let before = verify_replicas([&original, &target, &third], INITIAL, &receipts).await;
+    for replica in [&original, &target, &third] {
+        verify_checkpoint(replica, &receipts, 0).await;
+    }
+    swap_primary(&original, &target, &third, initial, before, &receipts).await;
 
     write_batch(&target, &mut receipts, 43..=84).await;
     verify_replicas([&target, &original, &third], SWAP, &receipts).await;

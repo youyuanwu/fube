@@ -267,13 +267,17 @@ impl TransactionalReplicator {
         self.terminal_started.load(Ordering::Acquire) || self.closing_lower.load(Ordering::Acquire)
     }
     pub(super) fn validate_secondary_role(&self, role: ReplicaRole) -> Result<()> {
-        use ReplicaRole::{ActiveSecondary, IdleSecondary, Unknown};
+        use ReplicaRole::{ActiveSecondary, IdleSecondary, Primary, Unknown};
         let previous = crate::ITransactionManager::get_role(self.logging.as_ref());
         match (self.storage, previous, role) {
             (RuntimeStorage::Memory(_), _, _)
             | (RuntimeStorage::Ktl(_), Unknown | IdleSecondary, IdleSecondary)
-            | (RuntimeStorage::Ktl(_), IdleSecondary | ActiveSecondary, ActiveSecondary) => Ok(()),
-            // A primary cannot bypass the standby copy negotiation on demotion.
+            | (
+                RuntimeStorage::Ktl(_),
+                Primary | IdleSecondary | ActiveSecondary,
+                ActiveSecondary,
+            ) => Ok(()),
+            // A reopened standby still needs Idle copy negotiation.
             _ => Err(Status::NotImplemented.error()),
         }
     }
@@ -509,7 +513,19 @@ impl TransactionalReplicator {
             }
         } else {
             self.secondary.wait_for_drain().await?;
-            self.checkpoints().stop().await;
+            // LoggingReplicatorImpl.cpp:1434-1555 quiesces logical work, not
+            // physical records. A prepared KTL checkpoint may need the new
+            // primary's first barrier for stability and still owns its Begin.
+            let demoting = previous == ReplicaRole::Primary && role == ReplicaRole::ActiveSecondary;
+            let promoting = matches!(
+                previous,
+                ReplicaRole::IdleSecondary | ReplicaRole::ActiveSecondary
+            ) && role == ReplicaRole::Primary;
+            let keep_checkpoint =
+                matches!(self.storage, RuntimeStorage::Ktl(_)) && (demoting || promoting);
+            if !keep_checkpoint {
+                self.checkpoints().stop().await;
+            }
             // A recovered RemovingState is already terminal. No writer was resumed.
             if !resume_removal {
                 if previous == ReplicaRole::Primary
@@ -533,11 +549,16 @@ impl TransactionalReplicator {
             self.secondary.retire();
             let _pause = self.logging.pause_dispatch().await?;
             self.logging.set_role(role);
-            if role != ReplicaRole::None {
+            if !keep_checkpoint && role != ReplicaRole::None {
                 self.checkpoints().resume();
             }
             if role == ReplicaRole::Primary {
                 self.runtime_lower().become_primary(&self.logging)?;
+            }
+            if demoting {
+                // V1 transfers the existing queue with an already closed copy
+                // stream. Dispatch stays paused during provider ChangeRole.
+                SecondaryDrainManager::start(self.shared())?;
             }
             // Native newly initialized ActiveSecondary providers pass Idle first.
             if previous == ReplicaRole::Unknown && role == ReplicaRole::ActiveSecondary {
@@ -556,10 +577,9 @@ impl TransactionalReplicator {
             if role == ReplicaRole::None && matches!(self.storage, RuntimeStorage::Ktl(_)) {
                 self.delete_local_state().await?;
             }
-            if matches!(
-                role,
-                ReplicaRole::IdleSecondary | ReplicaRole::ActiveSecondary
-            ) {
+            if role == ReplicaRole::IdleSecondary
+                || (previous == ReplicaRole::Unknown && role == ReplicaRole::ActiveSecondary)
+            {
                 SecondaryDrainManager::start(self.shared())?;
             }
         }

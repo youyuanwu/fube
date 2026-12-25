@@ -19,7 +19,8 @@
 //! and pinned implementation or caller evidence. Contracts describe native
 //! semantics; private deterministic tests execute supported source-derived paths.
 //! Neither declarations nor those tests establish COM ABI, executed native
-//! interoperability, deployment qualification or persisted failover support.
+//! interoperability or deployment qualification. Persisted swap and failover
+//! tests run against the model RAP host.
 //!
 //! Rust follows the existing fube SDK representation: object-safe Send futures,
 //! Result for native status/exception results, UTF-8 URI/type names, UUIDs,

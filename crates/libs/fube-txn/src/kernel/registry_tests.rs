@@ -418,8 +418,12 @@ impl Fixture {
         let providers = Factory::new();
         let input = providers.clone();
         let (send, receive) = oneshot::channel();
-        let host =
-            rap::Host::start_source_at_epoch(partition, source(id), role, epoch, move |native| {
+        let start = match storage {
+            RuntimeStorage::Memory(_) => rap::ReplicaStart::Volatile,
+            RuntimeStorage::Ktl(_) => rap::ReplicaStart::Persisted,
+        };
+        let (host, opened) =
+            rap::Host::start_replica(partition, source(id), role, epoch, start, move |native| {
                 Box::new(ServiceFactory {
                     native,
                     providers: input,
@@ -429,6 +433,7 @@ impl Fixture {
                 })
             })
             .await;
+        opened.unwrap();
         let runtime = receive.await.unwrap();
         if role == ReplicaRole::Primary {
             host.configure(NativeReplicaSetConfiguration {
@@ -445,6 +450,26 @@ impl Fixture {
             runtime,
             providers,
         }
+    }
+    async fn build(&self, target: &Self) {
+        let identity = target.runtime.native.identity();
+        let build = self.host.build(
+            NativeReplicaDescriptor {
+                node_id: identity.node_id,
+                node_instance: identity.node_instance,
+                replica_id: identity.replica_id,
+                incarnation: identity.incarnation,
+                role: ReplicaRole::IdleSecondary,
+                previous_role: ReplicaRole::None,
+                up: true,
+                ready: true,
+                must_catch_up: false,
+                address: target.host.replication_address().unwrap(),
+                progress: ReplicationProgress { first: 1, last: 1 },
+            },
+            Cancellation::default(),
+        );
+        tokio::try_join!(build, target.runtime.secondary.wait_for_copy()).unwrap();
     }
     async fn close(self) {
         let runtime = self.runtime.clone();
@@ -1627,28 +1652,7 @@ async fn primary_created_hierarchy_full_copies_then_promoted_id_advances() {
         .unwrap();
     checkpoint.finished.wait().await.as_ref().clone().unwrap();
     let target = Fixture::replica(partition, 2, ReplicaRole::IdleSecondary).await;
-    source
-        .host
-        .build(
-            NativeReplicaDescriptor {
-                node_id: [2; 16],
-                node_instance: 1,
-                replica_id: 2,
-                incarnation: 12,
-                role: ReplicaRole::IdleSecondary,
-                previous_role: ReplicaRole::None,
-                up: true,
-                ready: true,
-                must_catch_up: false,
-                address: target.host.replication_address().unwrap(),
-                progress: ReplicationProgress { first: 1, last: 1 },
-            },
-            Cancellation::default(),
-        )
-        .await
-        .unwrap();
-    let generation = target.runtime.secondary.generation().unwrap();
-    generation.copy_done.wait().await.as_ref().clone().unwrap();
+    source.build(&target).await;
     let original = source.runtime.state_manager.registry.rows();
     let copied = target.runtime.state_manager.registry.rows();
     assert_eq!(original.len(), 3);

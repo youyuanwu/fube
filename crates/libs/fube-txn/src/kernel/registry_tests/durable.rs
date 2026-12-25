@@ -1047,6 +1047,169 @@ async fn durable_false_progress_stream_sends_the_source_cut_then_the_bounded_suf
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn durable_promotion_establishes_stability_for_the_secondary_checkpoint() {
+    use crate::kernel::checkpoint::CheckpointState;
+    let disk = Disk::interrupted(Uuid::new_v4());
+    // Cross the checkpoint interval with no later stability advertisement.
+    // The secondary cannot Perform until its own election barrier commits.
+    {
+        let mut log = disk.log();
+        let id = log.dedicated_stream(&disk.log_path()).unwrap();
+        let mut writer = PhysicalLogWriter::resume(&mut log, id).unwrap();
+        writer
+            .append(RecordData::End {
+                transaction_id: 12,
+                committed: false,
+            })
+            .unwrap();
+        for key in [20, 21] {
+            writer
+                .append(RecordData::Begin {
+                    transaction_id: key,
+                    single: true,
+                    operation: Operation {
+                        undo: Some(OperationData::new(vec![vec![0; 530_000]]).unwrap()),
+                        ..point(key)
+                    },
+                })
+                .unwrap();
+        }
+        writer.append(RecordData::Barrier(4)).unwrap();
+        writer.flush().unwrap();
+    }
+    let source = disk.primary(OpenMode::Existing, 2).await;
+    until(|| source.runtime.logging.stable() >= 11).await;
+    let target = Fixture::with_storage(
+        disk.partition,
+        2,
+        ReplicaRole::IdleSecondary,
+        epoch(2),
+        RuntimeStorage::Ktl(OpenMode::New),
+        disk.folder.clone(),
+    )
+    .await;
+    source.build(&target).await;
+    target
+        .host
+        .change_role(ReplicaRole::ActiveSecondary)
+        .await
+        .unwrap();
+    let checkpoint = target.runtime.checkpoints().pending_checkpoint().unwrap();
+    assert_eq!(checkpoint.state(), CheckpointState::Ready);
+    assert!(checkpoint.lsn > target.runtime.logging.stable());
+    source.close().await;
+    let singleton = |generation| NativeReplicaSetConfiguration {
+        epoch: epoch(generation),
+        write_quorum: 1,
+        replicas: vec![],
+        local_member: true,
+    };
+    target
+        .host
+        .swap_primary(ReplicaRole::Primary, singleton(3), singleton(2))
+        .await
+        .unwrap();
+    target.host.configure(singleton(3)).await.unwrap();
+    until(|| checkpoint.finished.is_completed()).await;
+    checkpoint.finished.wait().await.as_ref().clone().unwrap();
+    assert_eq!(checkpoint.state(), CheckpointState::Completed);
+    assert!(target.runtime.logging.stable() > checkpoint.lsn);
+    target.close().await;
+    let path = disk.folder.join(format!("Log_{}_2.SFLog", disk.partition));
+    let log = RvdWriter::resume(&path, disk.partition).unwrap();
+    let id = log.dedicated_stream(&path).unwrap();
+    let reader = PhysicalLogReader::new(log.recovered_logical_stream(id).unwrap());
+    let Recovery::Replay(plan) = reader.recover().unwrap() else {
+        panic!()
+    };
+    assert_eq!(plan.info().checkpoint_lsn, checkpoint.lsn);
+    assert!(plan.info().complete_checkpoint.is_some());
+}
+
+async fn write_padded_point(
+    owner: &TransactionalReplicator,
+    point: &PointProvider,
+    key: i64,
+    bytes: usize,
+) -> i64 {
+    let tx = owner.create_transaction().unwrap();
+    let context = point.stage(tx.as_ref(), key, key * 10).unwrap();
+    tx.add_operation(
+        None,
+        Some(OperationData::new(vec![vec![key as u8; bytes]]).unwrap()),
+        Some(PointProvider::payload(key, key * 10)),
+        7,
+        Some(context),
+    )
+    .unwrap();
+    tx.commit().await.unwrap();
+    let commit = tx.get_commit_sequence_number();
+    tx.dispose().unwrap();
+    commit
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn durable_primary_swap_does_not_wait_for_checkpoint_perform() {
+    use crate::kernel::point_provider::{CallbackKind, CallbackPlan};
+
+    let disk = Disk::interrupted(Uuid::new_v4());
+    let f = disk.primary(OpenMode::Existing, 2).await;
+    let owner = &f.runtime;
+    until(|| owner.logging.stable() >= 7).await;
+    let point = f.providers.state.lock().unwrap().objects[NAME]
+        .point
+        .clone();
+    let entered = Completion::new();
+    let release = Completion::new();
+    point.inject_callback(
+        CallbackKind::Perform,
+        CallbackPlan {
+            gate: Some(release.clone()),
+            on_enter: Some(Arc::new({
+                let entered = entered.clone();
+                move || {
+                    entered.complete(Ok(()));
+                }
+            })),
+            ..Default::default()
+        },
+    );
+    for key in [20, 21] {
+        write_padded_point(owner, &point, key, 530_000).await;
+    }
+    until(|| entered.is_completed()).await;
+    let checkpoint = owner.checkpoints().pending_checkpoint().unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        f.host.change_role(ReplicaRole::ActiveSecondary),
+    )
+    .await;
+    let pending = !checkpoint.finished.is_completed();
+    release.complete(Ok(()));
+    result.expect("demotion waited for Perform").unwrap();
+    assert!(pending);
+    checkpoint.finished.wait().await.as_ref().clone().unwrap();
+    assert_eq!(owner.get_role(), ReplicaRole::ActiveSecondary);
+    assert_eq!(owner.fault_reports.load(Ordering::Acquire), 0);
+    f.close().await;
+    let log = disk.log();
+    let reader = disk.reader(&log);
+    let Recovery::Replay(plan) = reader.recover().unwrap() else {
+        panic!()
+    };
+    assert_eq!(plan.info().checkpoint_lsn, checkpoint.lsn);
+    let swap = reader
+        .records()
+        .map(Result::unwrap)
+        .find(|record| record.data == RecordData::Information(InformationEvent::PrimarySwap))
+        .unwrap();
+    assert!(
+        plan.info().begin_checkpoint < swap.position && swap.position < plan.info().end_checkpoint
+    );
+    assert!(plan.info().complete_checkpoint.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn durable_copy_stops_at_selected_tail_and_releases_bounded_readers() {
     use crate::kernel::{copy_codec::CopyMessage, copy_stream::CopyStream};
     let disk = Disk::interrupted(Uuid::new_v4());
@@ -1055,22 +1218,7 @@ async fn durable_copy_stops_at_selected_tail_and_releases_bounded_readers() {
     let point = f.providers.state.lock().unwrap().objects[NAME]
         .point
         .clone();
-    let write = async |key: i64| {
-        let tx = owner.create_transaction().unwrap();
-        let context = point.stage(tx.as_ref(), key, key * 10).unwrap();
-        tx.add_operation(
-            None,
-            Some(OperationData::new(vec![vec![key as u8; 150_000]]).unwrap()),
-            Some(PointProvider::payload(key, key * 10)),
-            7,
-            Some(context),
-        )
-        .unwrap();
-        tx.commit().await.unwrap();
-        let commit = tx.get_commit_sequence_number();
-        tx.dispose().unwrap();
-        commit
-    };
+    let write = |key| write_padded_point(owner, &point, key, 150_000);
     let first = write(20).await;
     let upto = write(21).await;
     let mut target = owner.copy_context().unwrap();

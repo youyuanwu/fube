@@ -163,6 +163,28 @@ async fn public_ktl_primary_recovers_checkpoint_and_redo_after_process_exit() {
     fs::remove_dir(folder).unwrap();
 }
 
+fn save_receipts(folder: &std::path::Path, receipts: &Receipts) {
+    let versions: Vec<_> = receipts
+        .commits
+        .values()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    fs::write(folder.join("receipts"), versions).unwrap();
+}
+
+fn load_receipts(folder: &std::path::Path, count: u8) -> Receipts {
+    let versions = fs::read(folder.join("receipts")).unwrap();
+    assert_eq!(versions.len(), usize::from(count) * 8);
+    let mut receipts = Receipts::default();
+    for (marker, version) in (1..=count).zip(versions.as_chunks::<8>().0) {
+        receipts.current.insert(i32::from(marker % KEYS), marker);
+        receipts
+            .commits
+            .insert(marker, i64::from_le_bytes(*version));
+    }
+    receipts
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn public_ktl_new_secondary_build_replicate_and_recover() {
     const CHILD: &str = "FUBE_STORE_KTL_SECONDARY";
@@ -219,12 +241,7 @@ async fn public_ktl_new_secondary_build_replicate_and_recover() {
             .unwrap()
             .iter()
             .any(|(_, lsn, primary, _)| *lsn == last && !primary));
-        let versions: Vec<_> = receipts
-            .commits
-            .values()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
-        fs::write(folder.join("receipts"), versions).unwrap();
+        save_receipts(&folder, &receipts);
         std::process::exit(73);
     }
 
@@ -248,15 +265,7 @@ async fn public_ktl_new_secondary_build_replicate_and_recover() {
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(73), "count {count}: {output:?}");
-        let versions = fs::read(folder.join("receipts")).unwrap();
-        assert_eq!(versions.len(), usize::from(count + 2) * 8);
-        let mut receipts = Receipts::default();
-        for (marker, version) in (1..=count + 2).zip(versions.as_chunks::<8>().0) {
-            receipts.current.insert(i32::from(marker % KEYS), marker);
-            receipts
-                .commits
-                .insert(marker, i64::from_le_bytes(*version));
-        }
+        let mut receipts = load_receipts(&folder, count + 2);
         let reopened = Fixture::start_with_settings(
             partition,
             2,
@@ -300,21 +309,289 @@ async fn public_ktl_new_secondary_build_replicate_and_recover() {
     }
 }
 
-async fn detached_secondary(
-    partition: Uuid,
-    folder: &std::path::Path,
-) -> (Fixture, Receipts, Epoch, i64) {
-    let (primary, mut receipts) = checkpointed_primary(partition, folder).await;
-    let target = Fixture::start_with_settings(
+async fn persisted_idle(partition: Uuid, folder: &std::path::Path, id: i64) -> Fixture {
+    Fixture::start_with_settings(
         partition,
-        2,
+        id,
         ReplicaRole::IdleSecondary,
         INITIAL,
         None,
         ReplicaStart::Persisted,
         Some(folder.to_owned()),
     )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_ktl_primary_swap_continues_all_logs_and_restarts_the_demoted_replica() {
+    use fube_log::RvdWriter;
+    use fube_txn::storage::{InformationEvent, PhysicalLogReader, RecordData, Recovery};
+    let partition = Uuid::new_v4();
+    let folder = std::env::temp_dir().join(format!("store-swap-{partition}"));
+    fs::create_dir(&folder).unwrap();
+    let (original, mut receipts) = checkpointed_primary(partition, &folder).await;
+    let target = persisted_idle(partition, &folder, 2).await;
+    let third = persisted_idle(partition, &folder, 3).await;
+    original.build(&target).await;
+    original.build(&third).await;
+    let initial = original
+        .change_membership(INITIAL, &[], &[&target, &third])
+        .await;
+    let before = verify_replicas([&original, &target, &third], INITIAL, &receipts).await;
+    let stores = [original.store(), target.store(), third.store()];
+    swap_primary(&original, &target, &third, initial, before, &receipts).await;
+    write_batch(&target, &mut receipts, 7..=13).await;
+    verify_replicas([&target, &original, &third], SWAP, &receipts).await;
+    for (prior, replica) in stores.iter().zip([&original, &target, &third]) {
+        assert!(Arc::ptr_eq(prior, &replica.store()));
+    }
+    drop(stores);
+    drop(target);
+    drop(original);
+    drop(third);
+    for id in 1..=3 {
+        let path = folder.join(format!("Log_{partition}_{id}.SFLog"));
+        let log = RvdWriter::resume(&path, partition).unwrap();
+        let stream = log.dedicated_stream(&path).unwrap();
+        let reader = PhysicalLogReader::new(log.recovered_logical_stream(stream).unwrap());
+        let Recovery::Replay(plan) = reader.recover().unwrap() else {
+            panic!()
+        };
+        assert_eq!(plan.info().vector.last().unwrap().epoch, SWAP);
+        assert!(plan.info().tail_lsn >= receipts.commits[&13]);
+        assert!(plan.info().checkpoint_lsn > before);
+        let swaps: Vec<_> = reader
+            .records()
+            .map(Result::unwrap)
+            .filter(|record| record.data == RecordData::Information(InformationEvent::PrimarySwap))
+            .map(|record| record.lsn)
+            .collect();
+        if id == 1 {
+            assert_eq!(swaps.len(), 1);
+            assert!(swaps[0] >= before && swaps[0] < receipts.commits[&7]);
+        } else {
+            assert!(swaps.is_empty());
+        }
+    }
+    let next = Epoch {
+        configuration_number: 3 << 32,
+        ..SWAP
+    };
+    let reopened = persisted_primary(partition, &folder, Some(SWAP), next).await;
+    verify_replicas([&reopened], next, &receipts).await;
+    write_batch(&reopened, &mut receipts, 14..=14).await;
+    drop(reopened);
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_ktl_surviving_quorum_promotes_after_primary_process_exit() {
+    use fube_log::RvdWriter;
+    use fube_txn::storage::{PhysicalLogReader, RecordData, Recovery};
+    use std::io::{Read, Write};
+    use ReplicaRole::{ActiveSecondary, IdleSecondary, Primary};
+    const CHILD: &str = "FUBE_KTL_FAILOVER_PRIMARY";
+    let initial = Epoch {
+        configuration_number: INITIAL.configuration_number + 1,
+        ..INITIAL
+    };
+    let member = |id: i64, role, address| NativeReplicaDescriptor {
+        node_id: [id as u8; 16],
+        node_instance: 1,
+        replica_id: id,
+        incarnation: id + 10,
+        role,
+        previous_role: ReplicaRole::None,
+        up: true,
+        ready: true,
+        must_catch_up: false,
+        address,
+        progress: ReplicationProgress::EMPTY,
+    };
+    if let Ok(id) = std::env::var(CHILD) {
+        let partition = Uuid::parse_str(&id).unwrap();
+        let folder = PathBuf::from(std::env::var_os("FUBE_STORE_KTL_WORK").unwrap());
+        let (primary, mut receipts) = checkpointed_primary(partition, &folder).await;
+        let mut peers = Vec::new();
+        for id in [2, 3] {
+            let address = std::env::var(format!("FUBE_KTL_PEER_{id}")).unwrap();
+            let peer = member(id, IdleSecondary, address);
+            primary
+                .host
+                .build(peer.clone(), Cancellation::default())
+                .await
+                .unwrap();
+            peers.push(peer);
+        }
+        // The parent owns both live secondary hosts. Wait for their actual
+        // ActiveSecondary progress before installing the three-member set.
+        fs::write(folder.join("built"), []).unwrap();
+        for peer in &mut peers {
+            let mut progress = [0; 16];
+            std::io::stdin().read_exact(&mut progress).unwrap();
+            peer.progress.first = i64::from_le_bytes(progress[..8].try_into().unwrap());
+            peer.progress.last = i64::from_le_bytes(progress[8..].try_into().unwrap());
+            peer.role = ActiveSecondary;
+        }
+        let current = configuration(initial, peers);
+        primary
+            .host
+            .catch_up(current.clone(), membership(INITIAL, &[]))
+            .await
+            .unwrap();
+        primary.host.configure(current).await.unwrap();
+        write_batch(&primary, &mut receipts, 7..=7).await;
+        // The second Add publishes the pending Begin and Operation. A
+        // different transaction's commit puts both in the quorum prefix.
+        let (_pending, view) = primary.begin();
+        for key in [41, 42] {
+            view.add(key, vec![1], None, Cancellation::default())
+                .await
+                .unwrap();
+        }
+        write_batch(&primary, &mut receipts, 8..=8).await;
+        save_receipts(&folder, &receipts);
+        std::process::exit(73);
+    }
+
+    let partition = Uuid::new_v4();
+    let folder = std::env::temp_dir().join(format!("store-failover-{partition}"));
+    let deployment = folder.join("child");
+    fs::create_dir_all(&deployment).unwrap();
+    let a = persisted_idle(partition, &folder, 2).await;
+    let b = persisted_idle(partition, &folder, 3).await;
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "persistence::public_ktl_surviving_quorum_promotes_after_primary_process_exit",
+            "--nocapture",
+        ])
+        .env(CHILD, partition.to_string())
+        .env("FUBE_STORE_KTL_WORK", &folder)
+        .env("FUBE_KTL_PEER_2", a.host.replication_address().unwrap())
+        .env("FUBE_KTL_PEER_3", b.host.replication_address().unwrap())
+        .env("TMPDIR", &deployment)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !folder.join("built").try_exists().unwrap() {
+            assert_eq!(
+                child.try_wait().unwrap(),
+                None,
+                "primary exited before Build"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("primary did not build both replicas");
+    let mut input = child.stdin.take().unwrap();
+    for replica in [&a, &b] {
+        replica.host.change_role(ActiveSecondary).await.unwrap();
+        let progress = replica.descriptor(ActiveSecondary).progress;
+        input.write_all(&progress.first.to_le_bytes()).unwrap();
+        input.write_all(&progress.last.to_le_bytes()).unwrap();
+    }
+    drop(input);
+    assert_eq!(child.wait().unwrap().code(), Some(73));
+    fs::remove_dir_all(deployment).unwrap();
+    let mut receipts = load_receipts(&folder, 8);
+    let open_log = |id: i64| {
+        let path = folder.join(format!("Log_{partition}_{id}.SFLog"));
+        let log = RvdWriter::resume(&path, partition).unwrap();
+        let stream = log.dedicated_stream(&path).unwrap();
+        (log, stream)
+    };
+    let inherited = {
+        let (log, stream) = open_log(1);
+        let reader = PhysicalLogReader::new(log.recovered_logical_stream(stream).unwrap());
+        let Recovery::Replay(plan) = reader.recover().unwrap() else {
+            panic!()
+        };
+        assert_eq!(plan.info().pending.len(), 1);
+        *plan.info().pending.keys().next().unwrap()
+    };
+    a.host.get_status().await.unwrap();
+    b.host.get_status().await.unwrap();
+    let (winner, peer) =
+        if a.native.status().unwrap().progress.last >= b.native.status().unwrap().progress.last {
+            (&a, &b)
+        } else {
+            (&b, &a)
+        };
+    assert!(winner.native.status().unwrap().progress.last >= receipts.commits[&8]);
+    let mut lost = member(1, Primary, String::new());
+    lost.up = false;
+    peer.host.change_epoch(SWAP).await.unwrap();
+    winner
+        .host
+        .swap_primary(
+            Primary,
+            membership(SWAP, &[peer]),
+            configuration(initial, vec![lost, peer.descriptor(ActiveSecondary)]),
+        )
+        .await
+        .unwrap();
+    winner.configure(SWAP, &[peer]).await;
+    verify_replicas([winner, peer], SWAP, &receipts).await;
+    write_batch(winner, &mut receipts, 9..=10).await;
+
+    let standby = Fixture::start_with_settings(
+        partition,
+        1,
+        ActiveSecondary,
+        SWAP,
+        None,
+        ReplicaStart::Reopen,
+        Some(folder.clone()),
+    )
     .await;
+    assert_eq!(standby.owner.get_role(), ReplicaRole::Unknown);
+    assert!(!standby.owner.get_is_readable());
+    standby.host.open_idle().await.unwrap();
+    winner.build(&standby).await;
+    winner
+        .change_membership(SWAP, &[peer], &[peer, &standby])
+        .await;
+    write_batch(winner, &mut receipts, 11..=11).await;
+    verify_replicas([winner, peer, &standby], SWAP, &receipts).await;
+    drop(standby);
+    drop(a);
+    drop(b);
+    let mut abort_lsn = None;
+    for id in 1..=3 {
+        let (log, stream) = open_log(id);
+        let reader = PhysicalLogReader::new(log.recovered_logical_stream(stream).unwrap());
+        let Recovery::Replay(plan) = reader.recover().unwrap() else {
+            panic!()
+        };
+        assert!(plan.info().pending.is_empty());
+        let ends: Vec<_> = reader
+            .records()
+            .map(Result::unwrap)
+            .filter_map(|r| match r.data {
+                RecordData::End {
+                    transaction_id,
+                    committed,
+                } if transaction_id == inherited => Some((r.lsn, committed)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ends.len(), 1);
+        let lsn = *abort_lsn.get_or_insert(ends[0].0);
+        assert_eq!(ends, [(lsn, false)]);
+        assert!(lsn > receipts.commits[&8]);
+    }
+    fs::remove_dir_all(folder).unwrap();
+}
+
+async fn detached_secondary(
+    partition: Uuid,
+    folder: &std::path::Path,
+) -> (Fixture, Receipts, Epoch, i64) {
+    let (primary, mut receipts) = checkpointed_primary(partition, folder).await;
+    let target = persisted_idle(partition, folder, 2).await;
     primary.build(&target).await;
     let joined = primary.change_membership(INITIAL, &[], &[&target]).await;
     write_batch(&primary, &mut receipts, 7..=8).await;

@@ -500,6 +500,23 @@ Both join a write quorum of two and receive live updates. After abrupt
 process exit, the parent reopens the secondary in standby, promotes it,
 checks every value and commit LSN, then commits another update.
 
+`public_ktl_primary_swap` moves the primary across three live persisted
+replicas. It checks the retained snapshot and provider instances, write
+rejection on the demoted replica, election without a client write, later
+checkpoints on all three logs and restart of the demoted replica. The
+[V2 checkpoint tests](../../crates/libs/fube-txn/src/kernel/registry_tests/durable.rs)
+also hold Perform across demotion and promote a secondary whose prepared
+checkpoint is waiting for stability.
+
+`public_ktl_surviving_quorum` runs the primary in a child process. It exits
+without Close after a quorum commit that follows a different transaction's
+pending Begin and Operation. Both secondaries stay live. The test queries
+their progress, explicitly promotes the most advanced survivor, commits
+with the two-member quorum and rejoins the former primary through standby
+and Idle Build. It verifies the committed values and exactly one matching
+abort End at the same LSN on all three logs. These are model RAP controls,
+not automatic election or a native cluster deployment.
+
 `public_ktl_standby_rejoins` removes a secondary from membership, closes it,
 and reopens the same files with a newer incarnation. It checks matching
 and lagging histories, no extra Rebuild, only missing change notifications,
@@ -571,5 +588,5 @@ cargo test --locked -j1 -p fube-store --test public_store three_replicas_reclaim
 ```
 
 This is not evidence of native binary interoperability. `NoLock` and
-`ReadPast` hints, live persisted failover, backup and
+`ReadPast` hints, Full replacement of a reopened replica, backup and
 restore are not implemented. No onebox workload is added by this crate.
