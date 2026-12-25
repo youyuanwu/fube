@@ -14,7 +14,7 @@ use super::{
 };
 use crate::{
     ApiFuture, Cancellation, FactoryArguments, IStateProvider2, IStateProvider2Factory,
-    ITransactionalReplicator, ReplicaRole, Result, StateProviderId,
+    ITransactionalReplicator, ProviderWorker, ReplicaRole, Result, StateProviderId,
 };
 use std::{
     collections::BTreeMap,
@@ -35,6 +35,7 @@ pub(super) struct StateManager {
     pub(super) registry: Arc<Registry>,
     pub(super) directory: Arc<ProviderDirectory>,
     factory: Option<Arc<dyn IStateProvider2Factory>>,
+    worker: ProviderWorker,
     identity: (uuid::Uuid, i64),
     pub(super) work_folder: PathBuf,
     opened: Mutex<Vec<(StateProviderId, Provider)>>,
@@ -102,6 +103,7 @@ impl StateManager {
         registry: Arc<Registry>,
         directory: Arc<ProviderDirectory>,
         factory: Option<Arc<dyn IStateProvider2Factory>>,
+        worker: ProviderWorker,
         identity: (uuid::Uuid, i64),
         work_folder: PathBuf,
     ) -> Arc<Self> {
@@ -110,6 +112,7 @@ impl StateManager {
             directory,
             replicator,
             factory,
+            worker,
             identity,
             work_folder,
             opened: Mutex::new(Vec::new()),
@@ -139,6 +142,7 @@ impl StateManager {
                 partition_id: self.identity.0,
                 replica_id: self.identity.1,
                 initialization_parameters: row.initialization.clone(),
+                worker: self.worker.clone(),
             })
     }
 

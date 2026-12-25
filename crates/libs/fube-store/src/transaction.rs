@@ -13,10 +13,10 @@ use crate::{
     codec::{Item, Kind, Value},
     Store,
 };
-use fube_runtime::ErrorKind;
 use fube_txn::{
-    is_retriable_admission_error, Cancellation, Error, LockContext, OperationContext, ReplicaRole,
-    Result, Transaction, TransactionBase, TransactionState,
+    is_retriable_admission_error, Cancellation, Error, ErrorKind, LockContext, OperationContext,
+    ReplicaRole, Result, ServicePartitionAccessStatus as Access, Transaction, TransactionBase,
+    TransactionState,
 };
 use std::{
     collections::BTreeMap,
@@ -137,7 +137,8 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
         tx: Arc<dyn Transaction>,
     ) -> Result<StoreTransaction<K, V>> {
         active(tx.as_ref())?;
-        self.check_access(false)?;
+        self.owner()?
+            .error_if_state_provider_is_not_registered(self.id, tx.get_transaction_id())?;
         let lease = self.session(tx.as_ref())?;
         Ok(StoreTransaction {
             store: self.clone(),
@@ -148,21 +149,10 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
 
     fn session(&self, tx: &dyn TransactionBase) -> Result<Arc<Lease<K, V>>> {
         let id = tx.get_transaction_id();
+        let primary = self.owner()?.get_role() == ReplicaRole::Primary;
         let mut state = self.state.lock().unwrap();
-        if !state.ready()
-            || !matches!(
-                state.role,
-                ReplicaRole::Primary | ReplicaRole::ActiveSecondary
-            )
-        {
+        if !state.ready() {
             return Err(Error::Closed);
-        }
-        let primary = state.role == ReplicaRole::Primary;
-        if primary != tx.get_is_primary_transaction() {
-            return Err(Error::new(
-                ErrorKind::InvalidState,
-                "transaction role changed",
-            ));
         }
         if let Some(session) = state.sessions.get(&id) {
             return Ok(session.lease.clone());
@@ -199,8 +189,8 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
         tx: Arc<dyn TransactionBase>,
         cancel: Cancellation,
     ) -> Result<()> {
-        self.check_access(true)?;
         let lease = self.session(tx.as_ref())?;
+        self.check_writable()?;
         let until = Instant::now() + Duration::from_secs(1);
         self.acquire(&lease, None, Mode::Exclusive, Some(until), &cancel)
             .await?;
@@ -282,6 +272,27 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreTransaction<K, V> 
         Ok(self.writes(&state)?.get(key).cloned())
     }
 
+    fn check_readable(&self) -> Result<()> {
+        let owner = self.store.owner()?;
+        // Key cursors do not hold the prime lock. A retained handle may
+        // outlive a committed removal even while the provider is still open.
+        owner.error_if_state_provider_is_not_registered(self.store.id, self.lease.id)?;
+        match owner.get_stateful_partition().get_read_status()? {
+            Access::Invalid => Err(Error::InvalidInput("invalid partition read status")),
+            Access::Granted => Ok(()),
+            _ if owner.get_role() == ReplicaRole::ActiveSecondary
+                && owner.get_is_readable()
+                && self.read_isolation_level() == ReadIsolationLevel::Snapshot =>
+            {
+                Ok(())
+            }
+            _ => Err(Error::Remote {
+                code: 0x80071c7cu32 as i32 as i64,
+                message: "NotReadable".into(),
+            }),
+        }
+    }
+
     async fn read_item(
         &self,
         key: &K,
@@ -290,7 +301,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreTransaction<K, V> 
         cursor_visibility: Option<i64>,
     ) -> Result<Option<Item>> {
         check_cancel(&cancel)?;
-        self.store.check_access(false)?;
+        self.check_readable()?;
         let item = if let Some(item) = self.pending(key)? {
             Some(item)
         } else {
@@ -321,7 +332,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreTransaction<K, V> 
             };
             check_cancel(&cancel)?;
             active(self.tx.as_ref())?;
-            self.store.check_access(false)?;
+            self.check_readable()?;
             let state = self.store.state.lock().unwrap();
             self.writes(&state)?;
             state.versions.read(key, visibility).cloned()
@@ -361,13 +372,12 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreTransaction<K, V> 
                     None => {
                         let bytes = self
                             .store
-                            .execution
-                            .try_reserve()?
-                            .run_owned(move || value.bytes(cursor_visibility.is_none()))
+                            .worker
+                            .run(async move { value.bytes(cursor_visibility.is_none()) })
                             .await?;
                         check_cancel(&cancel)?;
                         active(self.tx.as_ref())?;
-                        self.store.check_access(false)?;
+                        self.check_readable()?;
                         self.writes(&self.store.state.lock().unwrap())?;
                         bytes
                     }
@@ -438,7 +448,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreTransaction<K, V> 
     ) -> Result<bool> {
         let guard = Arc::new(self.enter()?);
         check_cancel(&cancel)?;
-        self.store.check_access(true)?;
+        self.store.check_writable()?;
         let lease = &self.lease;
         let until = deadline(timeout)?;
         let item = Item {
@@ -460,7 +470,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreTransaction<K, V> 
             .await?;
         check_cancel(&cancel)?;
         active(self.tx.as_ref())?;
-        self.store.check_access(true)?;
+        self.store.check_writable()?;
         let current = self
             .pending(&key)?
             .or_else(|| {
@@ -496,11 +506,10 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreTransaction<K, V> 
                 (key.clone(), item.clone(), metadata.clone(), redo.clone());
             let result = self
                 .store
-                .execution
-                .try_reserve()?
-                .run_owned(move || {
+                .worker
+                .run(async move {
                     let _guard = admission;
-                    store.check_access(true)?;
+                    store.check_writable()?;
                     tx.add_operation(Some(metadata), None, Some(redo), store.id, None)?;
                     let mut state = store.state.lock().unwrap();
                     let session = state

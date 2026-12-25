@@ -95,7 +95,12 @@ result?;
 disposal?;
 ```
 
-The factory must recognize the provider type. Providers own payloads,
+The factory must recognize the provider type. `FactoryArguments::worker`
+is a Rust scheduling aid, not serialized metadata or an additional
+replicator interface. V2 binds it to the service at construction and
+preserves callback supervision for blocking provider work, including
+removal during Role None. Standalone recovery uses a Tokio blocking worker
+without granting service admission. Providers own payloads,
 isolation and rollback. [TStore](FubeStore.md) implements this
 contract for transactional point operations and snapshot enumeration.
 For synchronous second and later `add_operation`

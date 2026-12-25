@@ -12,9 +12,10 @@ TStore tree `62adf2537bd9e918a30fec344b4154b6ab4e88e1`.
 
 ## Service use
 
-Pass a `StoreFactory` to `TransactionalReplicator::create`. Give the
-factory the service's execution runtime and a type name identifying the
-schema. The same type name must select the same serializers and key ordering
+Pass `StoreFactory::new(type_name, keys, values)` to `TransactionalReplicator::create`.
+V2 supplies the worker when it constructs the provider. TStore has no direct
+runtime dependency or execution-lane selection. The same type name must
+select the same serializers and key ordering
 on every replica. Keys use Rust `Ord` instead of a separate comparer. The
 included serializers support signed 32-bit integers and non-null KBuffers.
 
@@ -74,10 +75,19 @@ Close on an old binding cannot release a new binding's locks.
 
 Rust rejects early Close with an operation, admitted write or removal still
 outstanding. This protects the state needed by Apply and Unlock. Finish the
-V2 transaction and dispose it instead. A role change invalidates old bindings.
+V2 transaction and dispose it instead. A role change does not release locks,
+clear a write set or change the transaction's creation role. A promoted
+secondary reader keeps its snapshot but cannot become a primary writer.
 Provider Close fences new work, wakes blocked requests and waits up to ten
 seconds for store-wide lock holders, as in `Store.h:1735-1778`. Abort does
 not wait for that drain.
+
+Like `Store.h:5224-5311`, writes check partition write status independently
+of read access. `NotPrimary` rejects a write; transient revocations still
+reach V2 admission. A denied read is allowed only for a consistent active
+secondary snapshot. Binding and reads check registration by provider ID,
+not by name lookup or pointer comparison, so a retired provider or stale
+key cursor cannot read after removal.
 
 ## Key locking and upgrades
 

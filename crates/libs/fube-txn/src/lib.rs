@@ -49,8 +49,8 @@ mod types;
 
 pub use fube_data::OperationData;
 pub use fube_runtime::{
-    ApiFuture, Cancellation, Epoch, Error, FaultType, IStatefulServicePartition, OpenMode,
-    ReplicaRole, Result, ServicePartitionAccessStatus, ServicePartitionInformation,
+    ApiFuture, Cancellation, Epoch, Error, ErrorKind, FaultType, IStatefulServicePartition,
+    OpenMode, ReplicaRole, Result, ServicePartitionAccessStatus, ServicePartitionInformation,
 };
 pub use kernel::transactional_replicator::TransactionalReplicator;
 pub use provider::{
@@ -61,7 +61,7 @@ pub use replicator::{
     IStateManagerChangeHandler, IStateProviderMap, IStatefulPartition, ITransactionChangeHandler,
     ITransactionManager, ITransactionVersionManager, ITransactionalReplicator, IVersionManager,
 };
-pub use runtime::{LogSettings, RuntimeStorage, TransactionalReplicatorSettings};
+pub use runtime::{LogSettings, ProviderWorker, RuntimeStorage, TransactionalReplicatorSettings};
 pub use transaction::{
     AtomicOperation, AtomicRedoOperation, ITransaction, LockContext, OperationContext, Transaction,
     TransactionBase,

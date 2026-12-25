@@ -10,7 +10,6 @@ use crate::{
     transaction::check_cancel,
     Phase, State, StateSerializer, Store, VersionIndex,
 };
-use fube_runtime::extensions::{CallLane, CallOrigin};
 use fube_txn::{Cancellation, Error, ReplicaRole, Result};
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -86,23 +85,9 @@ impl<K: Ord + Clone, V> State<K, V> {
 impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
     pub(crate) async fn disk_action(&self, action: Action, cancel: Cancellation) -> Result<()> {
         check_cancel(&cancel)?;
-        // RAP Drop owns the native lane through ChangeRole(None). Keep disk
-        // removal off that lane and within the original callback deadline.
-        let permit = if matches!(action, Action::Remove) && self.execution.is_current_entry() {
-            self.execution
-                .reserve(
-                    CallLane::Provider,
-                    CallOrigin::default(),
-                    std::time::Duration::from_secs(30),
-                    true,
-                )?
-                .with_deadline(self.execution.current_deadline()?)?
-        } else {
-            self.execution.try_reserve()?
-        };
         let store = self.this.upgrade().ok_or(Error::Closed)?;
-        permit
-            .run_owned(move || {
+        self.worker
+            .run(async move {
                 check_cancel(&cancel)?;
                 store.run_disk_action(action)
             })
@@ -145,12 +130,8 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
             if !cold && !state.ready() {
                 return Err(Error::Closed);
             }
-            if matches!(action, Action::Remove)
-                && (state.role != ReplicaRole::None || !state.sessions.is_empty())
-            {
-                return Err(Error::InvalidInput(
-                    "TStore RemoveState requires a drained provider",
-                ));
+            if matches!(action, Action::Remove) && state.role != ReplicaRole::None {
+                return Err(Error::InvalidInput("TStore RemoveState requires Role None"));
             }
             let disk = state.disk.take().ok_or(Error::InvalidInput(
                 "TStore checkpoint operation in progress",

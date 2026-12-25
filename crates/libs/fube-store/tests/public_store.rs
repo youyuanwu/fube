@@ -126,12 +126,8 @@ impl IStatefulServiceReplica for Replica {
                 }
             };
             let buffers = Arc::new(CountingBuffers::default());
-            let factory = StoreFactory::new(
-                TYPE.into(),
-                self.0.execution(),
-                Arc::new(Int32Serializer),
-                buffers.clone(),
-            );
+            let factory =
+                StoreFactory::new(TYPE.into(), Arc::new(Int32Serializer), buffers.clone());
             let factory: Arc<dyn IStateProvider2Factory> = match &self.2 {
                 Some(handler) => Arc::new(ObservedFactory(factory, handler.clone())),
                 None => Arc::new(factory),
@@ -508,6 +504,13 @@ async fn three_replicas_reclaim_across_primary_swap_and_replacement_copy() {
         verify_checkpoint(replica, &receipts, 0).await;
     }
     let (reader, secondary_view) = target.begin();
+    secondary_view.set_read_isolation_level(ReadIsolationLevel::ReadRepeatable);
+    let denied = secondary_view
+        .contains_key(&1, None, Cancellation::default())
+        .await
+        .unwrap_err();
+    assert_eq!(denied.native_result_code() as u32, 0x80071c7c);
+    secondary_view.set_read_isolation_level(ReadIsolationLevel::Snapshot);
     assert!(secondary_view
         .contains_key(&1, None, Cancellation::default())
         .await
@@ -538,13 +541,19 @@ async fn three_replicas_reclaim_across_primary_swap_and_replacement_copy() {
         .await
         .expect("promote caught-up secondary");
     target.configure(SWAP, &[&original, &third]).await;
+    // ChangeRole does not release the old snapshot or turn it into a primary transaction.
     assert!(secondary_view
         .contains_key(&1, None, Cancellation::default())
         .await
-        .is_err());
-    assert!(target
+        .unwrap());
+    let rebound = target
         .store()
         .create_or_find_transaction(reader.clone())
+        .unwrap();
+    assert_eq!(rebound.read_isolation_level(), ReadIsolationLevel::Snapshot);
+    assert!(rebound
+        .add(99, vec![1], None, Cancellation::default())
+        .await
         .is_err());
     reader.dispose().unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -1473,7 +1482,6 @@ async fn retained_provider_replaces_its_copy_image_and_fences_an_aborted_transfe
     // live replica or asking V2 to publish an incomplete transfer.
     let factory = StoreFactory::new(
         TYPE.into(),
-        source.native.execution(),
         Arc::new(Int32Serializer),
         Arc::new(BufferSerializer),
     );
@@ -1485,6 +1493,7 @@ async fn retained_provider_replaces_its_copy_image_and_fences_an_aborted_transfe
             replica_id: 2,
             state_provider_id: 42,
             initialization_parameters: None,
+            worker: Default::default(),
         })
         .unwrap();
     retained

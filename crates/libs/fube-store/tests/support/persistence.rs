@@ -161,6 +161,7 @@ async fn public_ktl_primary_recovers_checkpoint_and_redo_after_process_exit() {
 // Only the provider under test has a persistent work folder.
 struct Owner {
     inner: Arc<dyn ITransactionalReplicator>,
+    partition: Arc<dyn IStatefulPartition>,
     provider: Mutex<Option<Weak<dyn IStateProvider2>>>,
     directory: PathBuf,
 }
@@ -191,13 +192,26 @@ impl IVersionManager for Owner {
     }
 }
 impl ITransactionManager for Owner {
+    fn error_if_state_provider_is_not_registered(&self, id: i64, _: i64) -> Result<()> {
+        if id == 42
+            && self
+                .provider
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .is_some()
+        {
+            return Ok(());
+        }
+        Err(Error::Closed)
+    }
     forward! {
         get_role() -> ReplicaRole;
         create_transaction() -> Result<Tx>;
         create_atomic_operation() -> Result<Arc<dyn AtomicOperation>>;
         create_atomic_redo_operation() -> Result<Arc<dyn AtomicRedoOperation>>;
         single_operation_transaction_abort_unlock(id: i64, context: &dyn OperationContext) -> Result<()>;
-        error_if_state_provider_is_not_registered(id: i64, tx: i64) -> Result<()>;
         begin_transaction(tx: &dyn Transaction, m: Data, u: Data, r: Data, id: i64, c: Context) -> Result<()>;
         begin_transaction_async(tx: Tx, m: Data, u: Data, r: Data, id: i64, c: Context) -> ApiFuture<'_, i64>;
         add_operation(tx: &dyn Transaction, m: Data, u: Data, r: Data, id: i64, c: Context) -> Result<()>;
@@ -209,6 +223,9 @@ impl ITransactionManager for Owner {
 }
 impl IStateProviderMap for Owner {
     fn get(&self, name: &str) -> Result<Arc<dyn IStateProvider2>> {
+        if self.partition.get_read_status()? != ServicePartitionAccessStatus::Granted {
+            return Err(Error::Closed);
+        }
         let store = self
             .provider
             .lock()
@@ -227,12 +244,14 @@ impl IStateProviderMap for Owner {
     }
 }
 impl ITransactionalReplicator for Owner {
+    fn get_stateful_partition(&self) -> Arc<dyn IStatefulPartition> {
+        self.partition.clone()
+    }
     fn get_has_persisted_state(&self) -> bool {
         true
     }
     forward! {
         get_is_readable() -> bool;
-        get_stateful_partition() -> Arc<dyn IStatefulPartition>;
         get_last_stable_sequence_number() -> Result<i64>;
         get_last_committed_sequence_number() -> Result<i64>;
         get_current_epoch() -> Result<Epoch>;
@@ -257,18 +276,14 @@ impl Owner {
         fs::create_dir(&directory).unwrap();
         Arc::new(Self {
             inner: f.root(),
+            partition: f.owner.get_stateful_partition(),
             provider: Mutex::default(),
             directory,
         })
     }
 
     fn factory(f: &Fixture) -> StoreFactory<i32, Vec<u8>> {
-        StoreFactory::new(
-            TYPE.into(),
-            f.native.execution(),
-            Arc::new(Int32Serializer),
-            f.buffers.clone(),
-        )
+        StoreFactory::new(TYPE.into(), Arc::new(Int32Serializer), f.buffers.clone())
     }
 
     async fn open(self: &Arc<Self>, f: &Fixture) -> Arc<Map> {
@@ -280,6 +295,7 @@ impl Owner {
                 replica_id: 1,
                 state_provider_id: 42,
                 initialization_parameters: None,
+                worker: Default::default(),
             })
             .unwrap();
         let owner: Arc<dyn ITransactionalReplicator> = self.clone();
@@ -351,6 +367,48 @@ impl Drop for Owner {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.directory).unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn binding_and_conditional_write_do_not_require_read_access() {
+    struct ReadRevoked(Arc<dyn IStatefulPartition>);
+    impl IStatefulPartition for ReadRevoked {
+        fn get_partition_info(&self) -> Result<ServicePartitionInformation> {
+            self.0.get_partition_info()
+        }
+        fn get_write_status(&self) -> Result<ServicePartitionAccessStatus> {
+            self.0.get_write_status()
+        }
+        fn get_read_status(&self) -> Result<ServicePartitionAccessStatus> {
+            Ok(ServicePartitionAccessStatus::ReconfigurationPending)
+        }
+        fn report_fault(&self, fault: FaultType) -> Result<()> {
+            self.0.report_fault(fault)
+        }
+    }
+    let f = Fixture::primary(Uuid::new_v4()).await;
+    let mut owner = Owner::new(&f);
+    Arc::get_mut(&mut owner).unwrap().partition =
+        Arc::new(ReadRevoked(f.owner.get_stateful_partition()));
+    let store = owner.open(&f).await;
+    store
+        .recover_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    assert!(owner.get(NAME).is_err());
+    let tx = owner.create_transaction().unwrap();
+    let view = store.create_or_find_transaction(tx.clone()).unwrap();
+    let denied = view
+        .contains_key(&7, None, Cancellation::default())
+        .await
+        .unwrap_err();
+    assert_eq!(denied.native_result_code() as u32, 0x80071c7c);
+    assert!(!view
+        .conditional_update(7, vec![1], None, None, Cancellation::default())
+        .await
+        .unwrap());
+    tx.dispose().unwrap();
+    store.close(Cancellation::default()).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

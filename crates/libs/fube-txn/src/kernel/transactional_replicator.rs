@@ -212,6 +212,7 @@ impl TransactionalReplicator {
                     registry,
                     directory,
                     factory,
+                    crate::ProviderWorker(Some(native.execution())),
                     identity,
                     StateManager::replica_folder(&config.work_folder, identity),
                 ),

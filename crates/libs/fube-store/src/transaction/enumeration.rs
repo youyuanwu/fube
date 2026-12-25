@@ -4,8 +4,7 @@
 //! Store.h:1252-1354,4708-4855; StoreKeysEnumerator.h and StoreKeyValueEnumerator.h.
 
 use super::{active, check_cancel, ReadIsolationLevel, StoreTransaction};
-use fube_runtime::ErrorKind;
-use fube_txn::{Cancellation, Error, Result};
+use fube_txn::{Cancellation, Error, ErrorKind, Result};
 use std::{
     ops::Bound::{self, Excluded, Included, Unbounded},
     time::Duration,
@@ -45,12 +44,12 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreTransaction<K, V> 
         if matches!((&first, &last), (Some(a), Some(b)) if a > b) {
             return Err(Error::InvalidInput("reversed TStore enumeration range"));
         }
-        self.store.check_access(false)?;
+        self.check_readable()?;
         // The key cursor registers visibility without taking a store lock.
         // Only fetching values enters the normal point-read lock path.
         let visibility = self.tx.get_visibility_sequence_number().await?;
         active(self.tx.as_ref())?;
-        self.store.check_access(false)?;
+        self.check_readable()?;
         let start = first.map_or(Unbounded, Included);
         let end = last.map_or(Unbounded, Included);
         let state = self.store.state.lock().unwrap();
@@ -88,7 +87,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> KeyEnumerator<'_, K, V>
             return Ok(false);
         }
         let _guard = self.view.enter()?;
-        self.view.store.check_access(false)?;
+        self.view.check_readable()?;
         let state = self.view.store.state.lock().unwrap();
         let writes = self.view.writes(&state)?;
         let bounds = (self.start.as_ref(), self.end.as_ref());

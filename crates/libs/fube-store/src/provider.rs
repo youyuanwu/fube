@@ -11,9 +11,8 @@ use crate::{
     transaction::{check_cancel, Lease},
     Binding, Phase, Store, VersionIndex,
 };
-use fube_runtime::ErrorKind;
 use fube_txn::{
-    ApiFuture, ApplyContext, Cancellation, Error, IOperationDataStream, IStateProvider2,
+    ApiFuture, ApplyContext, Cancellation, Error, ErrorKind, IOperationDataStream, IStateProvider2,
     ITransactionalReplicator, LockContext, OperationContext, OperationData, ReplicaRole, Result,
     StateProviderInfo, TransactionBase,
 };
@@ -161,15 +160,11 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
             Ok(())
         })
     }
-    fn change_role(&self, role: ReplicaRole, cancel: Cancellation) -> ApiFuture<'_, ()> {
+    fn change_role(&self, role: ReplicaRole, _: Cancellation) -> ApiFuture<'_, ()> {
         Box::pin(async move {
-            check_cancel(&cancel)?;
-            let mut state = self.state.lock().unwrap();
-            if state.role != role {
-                state.role = role;
-                state.sessions.clear();
-                self.changed.notify_waiters();
-            }
+            // Only guard destructive lifecycle callbacks. Role changes do not
+            // own transaction locks; Unlock and Dispose release them.
+            self.state.lock().unwrap().role = role;
             Ok(())
         })
     }
@@ -269,9 +264,8 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
                 self.disk_action(Action::Recover, cancel).await?;
                 let store = self.this.upgrade().ok_or(Error::Closed)?;
                 return self
-                    .execution
-                    .try_reserve()?
-                    .run_future(async move { store.notify_rebuilt().await })
+                    .worker
+                    .run(async move { store.notify_rebuilt().await })
                     .await;
             }
             self.notify_rebuilt().await

@@ -81,6 +81,7 @@ impl RecoveredProviders {
             registry,
             directory,
             Some(factory),
+            Default::default(),
             (partition, replica),
             work_folder,
         );

@@ -9,9 +9,51 @@ use crate::{
     TransactionalReplicator,
 };
 use fube_data::{extensions::ReplicationEndpointOptions, Settings};
-use fube_runtime::extensions::NativeRuntimeIntegration;
+use fube_runtime::extensions::{CallLane, CallOrigin, ExecutionRuntime, NativeRuntimeIntegration};
 use fube_runtime::IPrimaryReplicator;
-use std::{path::PathBuf, sync::Arc};
+use std::{future::Future, path::PathBuf, sync::Arc, time::Duration};
+
+/// Worker supplied by the State Manager for blocking provider work, including
+/// synchronous transaction admission. Standalone storage has no service runtime.
+#[derive(Clone, Default)]
+pub struct ProviderWorker(pub(crate) Option<ExecutionRuntime>);
+
+impl std::fmt::Debug for ProviderWorker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderWorker").finish_non_exhaustive()
+    }
+}
+
+impl ProviderWorker {
+    /// Run owned work off the caller's reactor. Hosted work remains subject
+    /// to the service's admission, callback deadline and disposal supervision.
+    pub async fn run<T: Send + 'static>(
+        &self,
+        work: impl Future<Output = Result<T>> + Send + 'static,
+    ) -> Result<T> {
+        let Some(execution) = &self.0 else {
+            let runtime = tokio::runtime::Handle::current();
+            return tokio::task::spawn_blocking(move || runtime.block_on(work))
+                .await
+                .map_err(|_| Error::Closed.uncertain())?;
+        };
+        // Role None can arrive under a retained native callback. Recursively
+        // reserving that lane would fail before RemoveState could run.
+        let permit = if execution.is_current_entry() && ExecutionRuntime::is_cleanup_entry() {
+            execution
+                .reserve(
+                    CallLane::Provider,
+                    CallOrigin::default(),
+                    Duration::from_secs(30),
+                    true,
+                )?
+                .with_deadline(execution.current_deadline()?)?
+        } else {
+            execution.try_reserve()?
+        };
+        permit.run_future(work).await
+    }
+}
 
 /// Native MB-based checkpoint/truncation policy shared by memory and KTL logs.
 ///
