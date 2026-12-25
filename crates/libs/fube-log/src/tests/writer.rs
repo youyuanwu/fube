@@ -6,6 +6,30 @@ const FIRST: Uuid = Uuid::from_u128(0x100);
 const SECOND: Uuid = Uuid::from_u128(0x200);
 
 #[test]
+fn dedicated_container_requires_one_stream_and_the_locked_file() {
+    let path = TempFile::new();
+    let other = TempFile::new();
+    let mut writer = RvdWriter::create_sparse(
+        &path.0,
+        ID,
+        "default",
+        SIZE,
+        Geometry {
+            max_streams: 3,
+            ..SMALL
+        },
+    )
+    .unwrap();
+    writer.create_stream(FIRST).unwrap();
+    writer.check_dedicated(&path.0, FIRST).unwrap();
+    assert!(writer.check_dedicated(&path.0, SECOND).is_err());
+    std::fs::write(&other.0, b"unrelated").unwrap();
+    assert!(writer.check_dedicated(&other.0, FIRST).is_err());
+    writer.create_stream(SECOND).unwrap();
+    assert!(writer.check_dedicated(&path.0, FIRST).is_err());
+}
+
+#[test]
 fn process_exit_after_durable_appends_recovers_both_streams() {
     const CHILD: &str = "FUBE_LOG_NEW_WRITER_PATH";
     if let Some(path) = std::env::var_os(CHILD) {

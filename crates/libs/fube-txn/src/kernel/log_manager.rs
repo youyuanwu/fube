@@ -20,7 +20,7 @@ use super::{
     version::Completion,
 };
 use crate::{
-    storage::{AsyncPhysicalLogWriter, StateManagerCheckpoint},
+    storage::{AsyncPhysicalLogWriter, CheckpointFiles, StateManagerCheckpoint},
     Result,
 };
 use std::sync::{atomic::Ordering, Arc, Mutex};
@@ -39,6 +39,12 @@ pub(super) struct DurableLog {
     pub(super) checkpoints: Arc<CheckpointManager>,
     pub(super) vector: Vec<ProgressEntry>,
     pub(super) pending_head: Option<(i64, u64)>,
+}
+
+// Keep both exclusive locks from the terminal marker through DeleteLog.
+pub(super) struct PendingRemoval {
+    pub(super) container: fube_log::RvdWriter,
+    pub(super) files: Option<CheckpointFiles>,
 }
 
 struct Frame {
@@ -68,6 +74,7 @@ struct Writer {
     requested: usize,
     flushed_lsn: i64,
     durable: Option<Box<KLogManager>>,
+    removal: Option<Arc<PendingRemoval>>,
 }
 
 impl Writer {
@@ -116,6 +123,18 @@ pub(super) struct LogManager {
 }
 
 impl LogManager {
+    pub(super) fn resume_removal(&self, pending: PendingRemoval) {
+        self.state.lock().unwrap().removal = Some(Arc::new(pending));
+    }
+
+    pub(super) fn pending_removal(&self) -> Option<Arc<PendingRemoval>> {
+        self.state.lock().unwrap().removal.clone()
+    }
+
+    pub(super) fn release_removal(&self) {
+        self.state.lock().unwrap().removal.take();
+    }
+
     pub(super) fn memory(&self) -> Option<Arc<Mutex<MemoryLog>>> {
         self.memory.lock().unwrap().clone()
     }

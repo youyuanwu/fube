@@ -58,24 +58,30 @@ pub(crate) enum RuntimeStorage {
 }
 
 fn open_container(
-    folder: &Path,
+    path: &Path,
+    replica_folder: &Path,
     mode: OpenMode,
     container: Uuid,
     stream: Uuid,
 ) -> Result<RvdWriter> {
-    let path = folder.join("log");
     match mode {
         OpenMode::New => {
-            if std::fs::read_dir(folder)?.next().transpose()?.is_some() {
-                return Err(Error::InvalidInput("new replica directory is not empty"));
+            match replica_folder.symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+                Ok(_) => return Err(Error::InvalidInput("replica work directory already exists")),
             }
             let mut log =
-                RvdWriter::create_sparse(&path, container, "V2", 256 << 20, Geometry::default())?;
+                RvdWriter::create_sparse(path, container, "V2", 256 << 20, Geometry::default())?;
             // Recovery appends the single Recovered marker after provider Open.
             crate::storage::PhysicalLogWriter::bootstrap(&mut log, stream)?;
             Ok(log)
         }
-        OpenMode::Existing => Ok(RvdWriter::resume(&path, container)?),
+        OpenMode::Existing => {
+            let log = RvdWriter::resume(path, container)?;
+            log.check_dedicated(path, stream)?;
+            Ok(log)
+        }
         OpenMode::Invalid => Err(Error::InvalidInput("invalid open mode")),
     }
 }
@@ -195,7 +201,7 @@ impl TransactionalReplicator {
                     directory,
                     factory,
                     identity,
-                    config.work_folder,
+                    StateManager::replica_folder(&config.work_folder, identity),
                 ),
                 logging,
                 partition,
@@ -318,6 +324,49 @@ impl TransactionalReplicator {
     pub(super) fn checkpoints(&self) -> &Arc<CheckpointManager> {
         self.logging.checkpoints().expect("configured replica")
     }
+    fn log_path(&self) -> PathBuf {
+        // Use SF's replica log alias as the dedicated file stem. We do not
+        // yet have the shared logger's alias-to-stream directory.
+        let (partition, replica) = self.identity();
+        self.state_manager
+            .work_folder
+            .with_file_name(format!("Log_{partition}_{replica}.SFLog"))
+    }
+
+    pub(super) fn removing_state(&self) -> bool {
+        self.logging.log.inner.pending_removal().is_some()
+            || crate::ITransactionManager::get_role(self.logging.as_ref()) == ReplicaRole::None
+    }
+
+    async fn delete_local_state(&self, stream: Uuid) -> Result<()> {
+        let pending = self
+            .logging
+            .log
+            .inner
+            .pending_removal()
+            .ok_or(Error::InvalidInput("missing marked replica removal"))?;
+        let state = self.state_manager.clone();
+        let path = self.log_path();
+        tokio::task::spawn_blocking(move || {
+            let parent = std::fs::File::open(
+                path.parent()
+                    .ok_or(Error::InvalidInput("missing application work directory"))?,
+            )?;
+            pending.container.check_dedicated(&path, stream)?;
+            state.delete_work_folder(pending.files.as_ref())?;
+            parent.sync_all()?;
+            // KLogManager::DeleteLogAsync: the current log carries the
+            // removal intent and must survive all earlier cleanup steps.
+            pending.container.check_dedicated(&path, stream)?;
+            std::fs::remove_file(&path)?;
+            parent.sync_all().map_err(|e| Error::from(e).uncertain())
+        })
+        .await
+        .map_err(|_| Error::Closed.uncertain())??;
+        self.logging.log.inner.release_removal();
+        Ok(())
+    }
+
     pub(crate) async fn open(&self, cancellation: Cancellation) -> Result<()> {
         let _life = self.life.lock().await;
         match self.storage {
@@ -330,6 +379,7 @@ impl TransactionalReplicator {
                 let replicator = self.shared();
                 let recovered = tokio::task::spawn_blocking(move || {
                     let log = open_container(
+                        &replicator.log_path(),
                         &replicator.state_manager.work_folder,
                         mode,
                         container,
@@ -361,13 +411,20 @@ impl TransactionalReplicator {
             return Err(Status::ObjectClosed.error());
         }
         let previous = crate::ITransactionManager::get_role(self.logging.as_ref());
+        let resume_removal = self.logging.log.inner.pending_removal().is_some();
+        if (resume_removal || previous == ReplicaRole::None) && role != ReplicaRole::None {
+            return Err(Status::ObjectClosed.error());
+        }
         #[cfg(test)]
         self.role_events
             .lock()
             .unwrap()
             .push(format!("start:{previous:?}->{role:?}"));
         if previous == role {
-            if self.secondary.full_copy_unfinished() {
+            if resume_removal {
+                return Err(Status::ObjectClosed.error());
+            }
+            if role == ReplicaRole::None || self.secondary.full_copy_unfinished() {
                 return Ok(());
             }
             self.logging.open_activity_gate()?;
@@ -387,27 +444,32 @@ impl TransactionalReplicator {
         } else {
             self.secondary.wait_for_drain().await?;
             self.checkpoints().stop().await;
-            if previous == ReplicaRole::Primary
-                || matches!(role, ReplicaRole::None | ReplicaRole::Unknown)
-            {
-                let event = if role == ReplicaRole::None {
-                    InformationEvent::RemovingState
-                } else if role == ReplicaRole::Unknown {
-                    InformationEvent::Closed
+            // A recovered RemovingState is already terminal. No writer was resumed.
+            if !resume_removal {
+                if previous == ReplicaRole::Primary
+                    || matches!(role, ReplicaRole::None | ReplicaRole::Unknown)
+                {
+                    let event = if role == ReplicaRole::None {
+                        InformationEvent::RemovingState
+                    } else if role == ReplicaRole::Unknown {
+                        InformationEvent::Closed
+                    } else {
+                        InformationEvent::PrimarySwap
+                    };
+                    self.runtime_lower()
+                        .finish_generation(&self.logging, event)
+                        .await?;
+                    self.logging.cleanup_pending_operations();
                 } else {
-                    InformationEvent::PrimarySwap
-                };
-                self.runtime_lower()
-                    .finish_generation(&self.logging, event)
-                    .await?;
-                self.logging.cleanup_pending_operations();
-            } else {
-                self.runtime_lower().stop().await;
+                    self.runtime_lower().stop().await;
+                }
             }
             self.secondary.retire();
             let _pause = self.logging.pause_dispatch().await?;
             self.logging.set_role(role);
-            self.checkpoints().resume();
+            if role != ReplicaRole::None {
+                self.checkpoints().resume();
+            }
             if role == ReplicaRole::Primary {
                 self.runtime_lower().become_primary(&self.logging)?;
             }
@@ -424,6 +486,9 @@ impl TransactionalReplicator {
                         .process_service_error(self.logging.role(), error.clone());
                 }
                 return Err(error);
+            }
+            if let (ReplicaRole::None, RuntimeStorage::Ktl { stream, .. }) = (role, self.storage) {
+                self.delete_local_state(stream).await?;
             }
             if matches!(
                 role,
@@ -497,6 +562,7 @@ impl TransactionalReplicator {
         self.logging.cleanup_pending_operations();
         self.state_manager.close(cancellation).await?;
         self.recovered.lock().unwrap().take();
+        self.logging.log.inner.release_removal();
         self.opened.store(false, Ordering::Release);
         Ok(())
     }
@@ -507,9 +573,7 @@ impl TransactionalReplicator {
         let drained = self.secondary.wait_for_drain().await;
         self.checkpoints().stop().await;
         // LoggingReplicatorImpl::CloseAsync leaves RemovingState as the final record.
-        let processed = if !self.opened.load(Ordering::Acquire)
-            || crate::ITransactionManager::get_role(self.logging.as_ref()) == ReplicaRole::None
-        {
+        let processed = if !self.opened.load(Ordering::Acquire) || self.removing_state() {
             Ok(())
         } else {
             self.runtime_lower()
@@ -564,6 +628,9 @@ impl IStateProvider for Adapter {
     fn update_epoch(&self, epoch: Epoch, previous: i64, _: Cancellation) -> ApiFuture<'_, ()> {
         Box::pin(async move {
             let runtime = self.runtime()?;
+            if runtime.removing_state() {
+                return Err(Status::ObjectClosed.error());
+            }
             if runtime.logging.role() == super::logging_replicator::ProcessingRole::Primary {
                 runtime.logging.wait_lsn_ordering().await;
             }

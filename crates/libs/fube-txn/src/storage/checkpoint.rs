@@ -24,6 +24,34 @@ pub struct StateManagerCheckpoint {
 }
 
 impl StateManagerCheckpoint {
+    fn open_files(directory: &Path) -> Result<CheckpointFiles> {
+        CheckpointFiles::open(
+            directory,
+            "StateManager.cpt",
+            "StateManager.tmp",
+            "StateManager.bkp",
+        )
+    }
+
+    pub(crate) fn into_files(self) -> CheckpointFiles {
+        self.files
+    }
+
+    // RemovingState skips log replay and never publishes or recreates a
+    // checkpoint. The current file may already have been removed by Clean.
+    pub(crate) fn open_for_removal(
+        directory: &Path,
+        partition: Uuid,
+        replica: i64,
+    ) -> Result<(CheckpointFiles, Vec<RegistryMetadata>)> {
+        let files = Self::open_files(directory)?;
+        let rows = match files.current()? {
+            Some(path) => Self::read_file(path, partition, replica, 0..=i64::MAX)?,
+            None => Vec::new(),
+        };
+        Ok((files, rows))
+    }
+
     /// Recover the selected registry before opening providers. Supply the
     /// authoritative marked log for this replica, never a copy or stale plan.
     /// Only the initial zero-LSN checkpoint can initialize an empty directory.
@@ -35,12 +63,7 @@ impl StateManagerCheckpoint {
     ) -> Result<Self> {
         let info = plan.info();
         let mut checkpoint = Self {
-            files: CheckpointFiles::open(
-                directory,
-                "StateManager.cpt",
-                "StateManager.tmp",
-                "StateManager.bkp",
-            )?,
+            files: Self::open_files(directory)?,
             partition,
             replica,
             begin: info.begin_checkpoint,
@@ -164,6 +187,15 @@ impl StateManagerCheckpoint {
         path: &Path,
         expected: std::ops::RangeInclusive<i64>,
     ) -> Result<Vec<RegistryMetadata>> {
+        Self::read_file(path, self.partition, self.replica, expected)
+    }
+
+    fn read_file(
+        path: &Path,
+        partition: Uuid,
+        replica: i64,
+        expected: std::ops::RangeInclusive<i64>,
+    ) -> Result<Vec<RegistryMetadata>> {
         let mut bytes = Vec::new();
         File::open(path)?
             .take(file::max_size() as u64 + 1)
@@ -171,7 +203,7 @@ impl StateManagerCheckpoint {
         if bytes.len() > file::max_size() {
             return Err(Error::ResourceLimit("State Manager checkpoint size"));
         }
-        file::decode(&bytes, self.partition, self.replica, expected)
+        file::decode(&bytes, partition, replica, expected)
     }
 
     fn read_temporary(&self, lsn: i64) -> Result<Vec<RegistryMetadata>> {

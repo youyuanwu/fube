@@ -85,7 +85,7 @@ impl IStatefulServiceFactory for Factory {
             rpc: self.rpc,
             node: self.node.clone(),
             host: self.host.clone(),
-            work: self.work.join(format!("{partition}-{id}")),
+            work: self.work.clone(),
             server: Mutex::new(None),
         }))
     }

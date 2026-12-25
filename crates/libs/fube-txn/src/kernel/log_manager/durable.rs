@@ -6,8 +6,8 @@
 //! reach dispatch, regardless of the order of lower completions.
 
 use super::{
-    Activity, Completion, Flush, Frame, InformationEvent, KLogManager, LogManager, PhysicalRecord,
-    ProgressEntry, RecordKind, Status, Writer,
+    Activity, Completion, Flush, Frame, InformationEvent, KLogManager, LogManager, PendingRemoval,
+    PhysicalRecord, ProgressEntry, RecordKind, Status, Writer,
 };
 use crate::{
     kernel::logging_replicator::LoggingReplicator,
@@ -310,9 +310,33 @@ impl LogManager {
                     }
                 }
                 if terminal(&batch[index]) {
-                    if let Err(error) = writer.take().unwrap().close().await {
-                        failure = Some(error);
-                        break;
+                    match writer.take().unwrap().close().await {
+                        Ok(container)
+                            if matches!(
+                                batch[index].node.record().kind,
+                                RecordKind::Information(InformationEvent::RemovingState)
+                            ) =>
+                        {
+                            let mut log = self.state.lock().unwrap();
+                            let disk = log.durable.as_ref().unwrap();
+                            let files = disk
+                                .registry
+                                .files
+                                .lock()
+                                .unwrap()
+                                .take()
+                                .expect("open State Manager checkpoint")
+                                .into_files();
+                            log.removal = Some(Arc::new(PendingRemoval {
+                                container,
+                                files: Some(files),
+                            }));
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            failure = Some(error);
+                            break;
+                        }
                     }
                 }
                 if let Some(position) = reclaim.take() {

@@ -26,6 +26,7 @@ struct FactoryState {
     events: Vec<(String, String)>,
     objects: BTreeMap<String, Arc<Provider>>,
     fail_recover: bool,
+    fail_remove_state: bool,
     fail_close: bool,
     prepare_gate: Option<Completion<()>>,
     fail_prepare: Option<String>,
@@ -216,7 +217,30 @@ impl IStateProvider2 for Provider {
     }
     delegate!(backup_checkpoint(path: PathBuf, cancel: Cancellation) -> ApiFuture<'_, ()>);
     delegate!(restore_checkpoint(path: PathBuf, cancel: Cancellation) -> ApiFuture<'_, ()>);
-    delegate!(remove_state(cancel: Cancellation) -> ApiFuture<'_, ()>);
+    fn remove_state(&self, cancel: Cancellation) -> ApiFuture<'_, ()> {
+        let Some(folder) = self.work.get() else {
+            return self.point.remove_state(cancel);
+        };
+        Box::pin(async move {
+            self.event("remove-state");
+            if self
+                .factory
+                .upgrade()
+                .unwrap()
+                .state
+                .lock()
+                .unwrap()
+                .fail_remove_state
+            {
+                return Err(Error::InvalidInput("controlled RemoveState failure"));
+            }
+            let current = folder.join("current");
+            if current.try_exists()? {
+                std::fs::remove_file(current)?;
+            }
+            Ok(())
+        })
+    }
     delegate!(get_current_state() -> Result<Option<Arc<dyn IOperationDataStream>>>);
     delegate!(begin_setting_current_state() -> ApiFuture<'_, ()>);
     delegate!(

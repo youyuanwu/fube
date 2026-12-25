@@ -11,6 +11,7 @@ use crate::{
     },
 };
 use fube_log::{Geometry, RvdWriter};
+use fube_runtime::IReplicator;
 use std::{fs, sync::atomic::Ordering};
 use uuid::Uuid;
 
@@ -42,22 +43,36 @@ fn point(key: i64) -> Operation {
 }
 
 impl Disk {
+    fn state(&self) -> PathBuf {
+        self.folder.join(format!("{}_1", self.partition.simple()))
+    }
+
+    fn log_path(&self) -> PathBuf {
+        self.folder.join(format!("Log_{}_1.SFLog", self.partition))
+    }
+
     fn empty(partition: Uuid) -> Self {
+        let disk = Self::paths(partition, Uuid::new_v4());
+        fs::create_dir(&disk.folder).unwrap();
+        disk
+    }
+
+    fn paths(partition: Uuid, stream: Uuid) -> Self {
         let folder = std::env::temp_dir().join(format!("txn-restart-{partition}"));
-        fs::create_dir(&folder).unwrap();
         Self {
             folder,
             partition,
-            stream: Uuid::new_v4(),
+            stream,
         }
     }
 
     fn interrupted(partition: Uuid) -> Self {
         let disk = Self::empty(partition);
-        let folder = &disk.folder;
+        let folder = disk.state();
+        fs::create_dir(&folder).unwrap();
         let stream = disk.stream;
         let mut log = RvdWriter::create_sparse(
-            &folder.join("log"),
+            &disk.log_path(),
             partition,
             "V2",
             256 << 20,
@@ -69,7 +84,7 @@ impl Disk {
         let Recovery::Replay(plan) = scan.recover().unwrap() else {
             panic!()
         };
-        let mut files = StateManagerCheckpoint::recover(folder, partition, 1, &plan).unwrap();
+        let mut files = StateManagerCheckpoint::recover(&folder, partition, 1, &plan).unwrap();
         let mut writer = PhysicalLogWriter::resume(&mut log, stream).unwrap();
         let row = Metadata {
             name: NAME.into(),
@@ -146,7 +161,7 @@ impl Disk {
     }
 
     fn log(&self) -> RvdWriter {
-        RvdWriter::resume(&self.folder.join("log"), self.partition).unwrap()
+        RvdWriter::resume(&self.log_path(), self.partition).unwrap()
     }
 
     async fn recover(
@@ -195,6 +210,204 @@ impl Disk {
             self.folder.clone(),
         )
         .await
+    }
+}
+
+async fn remove(f: &Fixture) -> Result<()> {
+    f.runtime
+        .composite()
+        .change_role(
+            f.runtime.get_current_epoch()?,
+            ReplicaRole::None,
+            Cancellation::default(),
+        )
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn role_none_removes_only_this_replica_and_allows_fresh_creation() {
+    let disk = Disk::interrupted(Uuid::new_v4());
+    let sibling = disk.folder.join(format!("{}_2", disk.partition.simple()));
+    fs::create_dir(&sibling).unwrap();
+    fs::write(sibling.join("StateManager.cpt"), b"other replica").unwrap();
+    fs::write(disk.folder.join("app"), b"untouched").unwrap();
+    let f = disk.primary(OpenMode::Existing).await;
+    until(|| f.runtime.logging.stable() >= 7).await;
+    f.providers.state.lock().unwrap().events.clear();
+    remove(&f).await.unwrap();
+    assert_eq!(
+        f.providers.state.lock().unwrap().events,
+        [
+            (NAME.into(), "role:None".into()),
+            (NAME.into(), "remove-state".into()),
+        ]
+    );
+    assert!(f.runtime.create_transaction().is_err());
+    assert!(!disk.state().exists());
+    assert!(!disk.log_path().exists());
+    f.close().await;
+    assert_eq!(
+        fs::read(sibling.join("StateManager.cpt")).unwrap(),
+        b"other replica"
+    );
+    assert_eq!(fs::read(disk.folder.join("app")).unwrap(), b"untouched");
+    let fresh = disk.primary(OpenMode::New).await;
+    assert!(fresh.runtime.state_manager.registry.rows().is_empty());
+    fresh.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_remove_keeps_the_marker_until_an_explicit_none_retry() {
+    let disk = Disk::interrupted(Uuid::new_v4());
+    let f = disk.primary(OpenMode::Existing).await;
+    until(|| f.runtime.logging.stable() >= 7).await;
+    f.providers.state.lock().unwrap().fail_remove_state = true;
+    assert!(matches!(
+        remove(&f).await,
+        Err(Error::InvalidInput("controlled RemoveState failure"))
+    ));
+    assert!(disk.state().join("StateManager.cpt").exists());
+    assert!(RvdWriter::resume(&disk.log_path(), disk.partition).is_err());
+    f.close().await;
+    let marked = {
+        let log = disk.log();
+        let reader = PhysicalLogReader::new(log.recovered_logical_stream(disk.stream).unwrap());
+        assert!(matches!(reader.recover().unwrap(), Recovery::RemovingState));
+        reader.end()
+    };
+    // The volatile host requests Primary after Open. Refuse it before V1 can
+    // query progress and issue an epoch callback against the removal-only log.
+    let rejected = rejected_primary(&disk, Factory::new()).await;
+    assert!(rejected.get_last_committed_sequence_number().is_err());
+    let host = Fixture::replica(disk.partition, 1, ReplicaRole::Primary).await;
+    let (replica, providers) = disk.recover(&host).await.unwrap();
+    assert!(replica
+        .role(ReplicaRole::Primary, Cancellation::default())
+        .await
+        .is_err());
+    assert!(replica.create_transaction().is_err());
+    assert_eq!(replica.get_role(), ReplicaRole::Unknown);
+    assert!(host.providers.state.lock().unwrap().objects[NAME]
+        .point
+        .versions(6)
+        .is_empty());
+    providers.close().await;
+    drop(replica);
+    {
+        let log = disk.log();
+        let reader = PhysicalLogReader::new(log.recovered_logical_stream(disk.stream).unwrap());
+        assert_eq!(reader.end(), marked);
+    }
+    let (replica, providers) = disk.recover(&host).await.unwrap();
+    replica
+        .role(ReplicaRole::None, Cancellation::default())
+        .await
+        .unwrap();
+    assert!(!disk.state().exists() && !disk.log_path().exists());
+    providers.close().await;
+    host.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removal_restart_does_not_follow_a_replaced_replica_directory() {
+    let disk = Disk::empty(Uuid::new_v4());
+    let f = disk.primary(OpenMode::New).await;
+    let saved = disk.folder.join("saved");
+    fs::rename(disk.state(), &saved).unwrap();
+    std::os::unix::fs::symlink(&saved, disk.state()).unwrap();
+    assert!(remove(&f).await.is_err());
+    assert!(saved.join("StateManager.cpt").is_file());
+    f.close().await;
+    let host = Fixture::replica(disk.partition, 1, ReplicaRole::Primary).await;
+    assert!(disk.recover(&host).await.is_err());
+    assert!(disk.log_path().is_file());
+    assert!(saved.join("StateManager.cpt").is_file());
+    host.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn process_exit_during_replica_removal() {
+    const CHILD: &str = "FUBE_TXN_REMOVE_CHILD";
+    if let Ok(window) = std::env::var(CHILD) {
+        let id = |name| Uuid::parse_str(&std::env::var(name).unwrap()).unwrap();
+        let disk = std::mem::ManuallyDrop::new(Disk::paths(
+            id("FUBE_REMOVE_PARTITION"),
+            id("FUBE_REMOVE_STREAM"),
+        ));
+        let mut log = disk.log();
+        let mut writer = PhysicalLogWriter::resume(&mut log, disk.stream).unwrap();
+        writer
+            .append(RecordData::Information(InformationEvent::RemovingState))
+            .unwrap();
+        writer.flush().unwrap();
+        let (files, _) =
+            StateManagerCheckpoint::open_for_removal(&disk.state(), disk.partition, 1).unwrap();
+        if window != "marker" {
+            fs::remove_file(disk.state().join("7/current")).unwrap();
+            fs::File::open(disk.state().join("7"))
+                .unwrap()
+                .sync_all()
+                .unwrap();
+        }
+        if matches!(window.as_str(), "registry" | "folder") {
+            files.clean_for_removal(&disk.state()).unwrap();
+        }
+        if window == "folder" {
+            fs::remove_dir(disk.state().join("7")).unwrap();
+            fs::remove_dir(disk.state()).unwrap();
+            fs::File::open(&disk.folder).unwrap().sync_all().unwrap();
+        }
+        std::process::exit(73);
+    }
+    for window in ["marker", "provider", "registry", "folder"] {
+        let disk = Disk::interrupted(Uuid::new_v4());
+        let f = disk.primary(OpenMode::Existing).await;
+        until(|| f.runtime.logging.stable() >= 7).await;
+        f.close().await;
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "kernel::registry::tests::durable::process_exit_during_replica_removal",
+            ])
+            .env(CHILD, window)
+            .env("FUBE_REMOVE_PARTITION", disk.partition.to_string())
+            .env("FUBE_REMOVE_STREAM", disk.stream.to_string())
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(73), "{window}");
+        let host = Fixture::replica(disk.partition, 1, ReplicaRole::Primary).await;
+        let (replica, providers) = disk.recover(&host).await.unwrap();
+        assert!(disk.log_path().is_file());
+        assert_eq!(disk.state().exists(), window != "folder");
+        assert!(replica.create_transaction().is_err());
+        replica
+            .role(ReplicaRole::None, Cancellation::default())
+            .await
+            .unwrap();
+        let events: Vec<_> = host
+            .providers
+            .state
+            .lock()
+            .unwrap()
+            .events
+            .iter()
+            .map(|(_, event)| event.clone())
+            .collect();
+        if matches!(window, "marker" | "provider") {
+            assert_eq!(
+                events,
+                ["initialize", "open", "recover", "role:None", "remove-state"]
+            );
+        } else {
+            assert!(events.is_empty());
+        }
+        assert!(
+            !disk.state().exists() && !disk.log_path().exists(),
+            "{window}"
+        );
+        providers.close().await;
+        host.close().await;
     }
 }
 
@@ -275,7 +488,7 @@ async fn runtime_recovers_interrupted_checkpoint_and_reconciles_at_v1_tail() {
         .clone();
     assert_eq!(point.versions(6).len(), 1);
     assert_eq!(
-        fs::read(disk.folder.join("7/current")).unwrap(),
+        fs::read(disk.state().join("7/current")).unwrap(),
         b"checkpoint"
     );
     until(|| owner.logging.map.pending().is_empty() && owner.logging.stable() >= 7).await;
@@ -320,7 +533,7 @@ async fn restored_owner_continues_pending_chain_and_reopens_without_duplicate_ap
     let disk = Disk::interrupted(f.runtime.identity().0);
     let (owner, providers) = disk.recover(&f).await.unwrap();
     assert_eq!(
-        fs::read(disk.folder.join("7/current")).unwrap(),
+        fs::read(disk.state().join("7/current")).unwrap(),
         b"checkpoint"
     );
     assert!(owner.get_has_persisted_state());
@@ -534,7 +747,7 @@ async fn recovered_registry_mutations_survive_reopen() {
     assert!(Status::NameDoesNotExist.matches(&owner.get(REMOVE).err().unwrap()));
     let rows = providers.metadata();
     let retained = rows.iter().find(|row| row.name == KEEP).unwrap();
-    assert!(disk.folder.join(retained.id.to_string()).is_dir());
+    assert!(disk.state().join(retained.id.to_string()).is_dir());
     assert_eq!(
         rows.iter().find(|row| row.name == REMOVE).unwrap().mode,
         ProviderMode::DelayDelete
@@ -613,12 +826,7 @@ async fn recovered_registry_mutations_survive_reopen() {
     f.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn provider_failure_aborts_opened_objects_without_marking_completion() {
-    let disk = Disk::interrupted(Uuid::new_v4());
-    let providers = Factory::new();
-    providers.state.lock().unwrap().fail_recover = true;
-    let input = providers.clone();
+async fn rejected_primary(disk: &Disk, providers: Arc<Factory>) -> Arc<TransactionalReplicator> {
     let work_folder = disk.folder.clone();
     let storage = RuntimeStorage::Ktl {
         mode: OpenMode::Existing,
@@ -638,7 +846,7 @@ async fn provider_failure_aborts_opened_objects_without_marking_completion() {
         move |native| {
             Box::new(ServiceFactory {
                 native,
-                providers: input,
+                providers,
                 created: Arc::new(Mutex::new(Some(send))),
                 storage,
                 work_folder,
@@ -649,8 +857,17 @@ async fn provider_failure_aborts_opened_objects_without_marking_completion() {
     let runtime = receive.await.unwrap();
     assert!(result.is_err());
     assert!(runtime.create_transaction().is_err());
-    assert!(runtime.get_last_committed_sequence_number().is_err());
     drop(host);
+    runtime
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn provider_failure_aborts_opened_objects_without_marking_completion() {
+    let disk = Disk::interrupted(Uuid::new_v4());
+    let providers = Factory::new();
+    providers.state.lock().unwrap().fail_recover = true;
+    let runtime = rejected_primary(&disk, providers.clone()).await;
+    assert!(runtime.get_last_committed_sequence_number().is_err());
     assert!(providers
         .state
         .lock()

@@ -8,7 +8,7 @@ use super::{Metadata, Provider, ProviderDirectory, ProviderMode, Registry, State
 use crate::{
     internal::IStateProviderManager,
     kernel::transaction::KernelTransaction,
-    storage::{RecoveryOperation, RecoveryPlan, StateManagerCheckpoint},
+    storage::{CheckpointFiles, RecoveryOperation, RecoveryPlan, StateManagerCheckpoint},
     ApplyContext, Cancellation, Error, IStateProvider2, IStateProvider2Factory,
     ITransactionalReplicator, OperationContext, Result, TransactionBase, TransactionalReplicator,
 };
@@ -34,6 +34,30 @@ pub(in crate::kernel) enum RecoveryLifetime {
 }
 
 impl RecoveredProviders {
+    pub(in crate::kernel) async fn resume_removal(
+        manager: Arc<StateManager>,
+        lifetime: RecoveryLifetime,
+    ) -> Result<(Self, Option<CheckpointFiles>)> {
+        let recovered = Self { manager, lifetime };
+        let state = &recovered.manager;
+        match state.work_folder.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((recovered, None)),
+            Err(e) => return Err(e.into()),
+            Ok(meta) if !meta.is_dir() => {
+                return Err(Error::InvalidInput("invalid replica work directory"))
+            }
+            Ok(_) => {}
+        }
+        let (files, rows) = StateManagerCheckpoint::open_for_removal(
+            &state.work_folder,
+            state.identity.0,
+            state.identity.1,
+        )?;
+        state.registry.metadata.restore(rows)?;
+        state.restore_checkpoint(false).await?;
+        Ok((recovered, Some(files)))
+    }
+
     /// Restore registry files, open providers and replay committed operations.
     /// Supply a live owner for the same replica. It is held strongly here and
     /// passed weakly to Initialize; its own role and registry are not changed.

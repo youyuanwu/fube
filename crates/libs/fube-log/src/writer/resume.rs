@@ -15,6 +15,23 @@ use crate::{
 use std::os::unix::fs::MetadataExt;
 
 impl RvdWriter {
+    /// Verify that `path` still names this locked container and that the
+    /// specified stream is its only user stream, before whole-file removal.
+    pub fn check_dedicated(&self, path: &Path, stream: Uuid) -> Result<()> {
+        self.check_writer()?;
+        let locked = self.log.file.metadata()?;
+        let current = path.symlink_metadata()?;
+        if self.streams.len() != 1
+            || self.streams[0].id != stream
+            || !current.is_file()
+            || current.nlink() != 1
+            || (current.dev(), current.ino()) != (locked.dev(), locked.ino())
+        {
+            return Err(invalid("expected the locked dedicated RVD container"));
+        }
+        Ok(())
+    }
+
     /// Exclusively lock an existing sparse container and reconstruct its writer
     /// state. This never creates, repairs or truncates a file. Only use on an
     /// offline container whose other users honor the same advisory locks.

@@ -53,9 +53,10 @@ pub struct VolatileRuntimeSettings {
     /// Default: 8 MiB. Logical and physical records share it; there are no
     /// protected End, Barrier, epoch or maintenance pools.
     pub memory_bytes: usize,
-    /// Provider Initialize work-folder root; this runtime does not persist a log.
+    /// Application work directory assigned by the runtime.
     ///
-    /// The host must provide a suitable per-replica location for its provider.
+    /// V2 derives the replica and provider subdirectories. Volatile replicas
+    /// supply the resulting path to Initialize without creating it.
     pub work_folder: PathBuf,
     /// Defaults to 1 MiB checkpoint and minimum log, with native factors 2/4.
     /// Explicit settings are not rescaled when the allocation budget changes.

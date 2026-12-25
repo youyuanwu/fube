@@ -7,7 +7,7 @@
 use super::*;
 use crate::{
     kernel::{
-        identity, state_manager::RecoveryLifetime,
+        identity, log_manager::PendingRemoval, state_manager::RecoveryLifetime,
         transactional_replicator::TransactionalReplicator, RecoveredProviders,
     },
     storage::{
@@ -32,10 +32,21 @@ impl LoggingReplicator {
             return Err(Error::InvalidInput("durable open repeated"));
         }
         let reader = PhysicalLogReader::new(container.recovered_logical_stream(stream)?);
+        let lifetime = RecoveryLifetime::Kernel(Arc::downgrade(&replicator));
         let Recovery::Replay(plan) = reader.recover()? else {
-            return Err(Error::Closed);
+            // SF RecoveryManager::OpenAsync: open the State Manager but do
+            // not redo operations, resume writes or append another marker.
+            replicator.open_for_callbacks();
+            let (providers, files) =
+                RecoveredProviders::resume_removal(state.clone(), lifetime).await?;
+            manager
+                .log
+                .inner
+                .resume_removal(PendingRemoval { container, files });
+            return Ok(providers);
         };
         let info = plan.info();
+        state.ensure_replica_folder()?;
         let files = state.recover_registry(&plan)?;
         manager.map.set_covered(info.checkpoint_lsn);
         let pending_head = manager.restore_chains(&reader, info)?;
@@ -43,12 +54,7 @@ impl LoggingReplicator {
         manager.operations.reset_progress(info.tail_lsn, 0);
         manager.operations.advance_stable(info.stable_lsn);
         replicator.open_for_callbacks();
-        let providers = RecoveredProviders::restore(
-            state.clone(),
-            RecoveryLifetime::Kernel(Arc::downgrade(&replicator)),
-            &plan,
-        )
-        .await?;
+        let providers = RecoveredProviders::restore(state.clone(), lifetime, &plan).await?;
         let vector = info.vector.clone();
         let complete = info.complete_checkpoint.is_none();
         let mut writer = AsyncPhysicalLogWriter::resume(container, stream).await?;

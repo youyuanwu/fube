@@ -53,7 +53,7 @@ let replicator = fube_txn::TransactionalReplicator::create(
     partition, self.native.clone(), endpoint, fube_data::Settings::default(),
     provider_factory, data_loss_handler,
     fube_txn::VolatileRuntimeSettings {
-        work_folder: provider_work_folder,
+        work_folder: activation.work_directory.clone().into(),
         ..Default::default()
     },
 )?;
@@ -62,7 +62,10 @@ self.replicator.lock().unwrap().replace(replicator);
 Ok(control)
 ```
 
-Use a nonempty per-replica work folder. Keep the returned
+Pass the application's assigned work directory, not a precomputed replica
+folder. As in `StateManager.cpp:2941-2980,5148-5160`, V2 derives
+`<partition without hyphens>_<replica ID>/<provider ID>` for Initialize.
+Volatile replicas do not create these directories. Keep the returned
 `Arc<TransactionalReplicator>` through Close or Abort. It implements
 `ITransactionalReplicator` directly; there is no separate transaction handle
 to obtain from it. Construction alone grants no access. Once the replica is
@@ -397,7 +400,8 @@ As in `LoggingReplicatorImpl.cpp:1279-1339`, a failed group reports the
 log error before settling flush waiters and dispatching failures. Earlier
 marked groups keep their success. Primary transactions still require Apply
 and quorum before Unlock and caller completion. Secondary flush progress
-can precede Apply. Closed and RemovingState drain and release the writer.
+can precede Apply. Closed releases the writer. RemovingState drains the
+writer and retains its exclusive container lock until deletion or Close.
 
 The memory log has byte positions at append. The durable drain instead
 stops at a threshold-crossing barrier and invokes the same checkpoint
@@ -440,8 +444,9 @@ readers and deleted-provider cleanup are not enabled.
 The [transactional replicator](../../crates/libs/fube-txn/src/kernel/transactional_replicator.rs)
 constructs its State Manager, logging replicator and V1 adapter before
 Open. The **public** service API still selects memory. Internally, a primary
-can instead use a dedicated KTL container in its replica work folder. New
-requires an empty directory and marks the initial six frames. Existing
+can instead use a dedicated KTL container in the assigned application work
+directory. New requires that this replica's directory and log do not exist;
+it marks the initial six frames. Other replicas can share the work directory. Existing
 resumes an intact container and never falls back to New. Both run discovery
 and replay on a blocking worker during composite Open, after lower Open but
 before the initial V1 progress query. Neither replaces the replicator returned at
@@ -478,6 +483,30 @@ chain on a secondary. The host still issues volatile service Open; the
 fixture selects the internal storage mode independently. Persisted secondary
 roles and Build are rejected rather than using volatile copy. Public Existing
 Open, persisted copy and cluster rejoin remain unsupported.
+
+### Persisted Role None and interrupted removal
+
+The State Manager directory and log are siblings under the application work
+directory. Native SF resolves `Log_<partition>_<replica ID>` through a shared
+logger and creates a GUID-named `.SFLog` file. This single-stream profile
+uses the alias itself as the `.SFLog` file stem. It does not use or delete
+a shared container.
+
+1. Stop checkpoint work and mark `RemovingState` before asking providers to
+   change role or remove state. Keep the container and registry locks.
+2. After all active and retained deleted providers succeed, clean the registry
+   files and provider-ID directories. Delete only this replica's directory
+   and sync the application work directory.
+3. Delete the current log **last** and sync its parent again. Ordinary Close
+   does not remove data.
+
+If Open finds the marker, it opens the remaining current registry and its
+providers, but skips transaction replay, checkpoint publication and writer
+resumption. It cannot become primary. Only another explicit Role None
+continues removal; Close leaves the marker intact. An already removed
+registry or replica folder is not recreated. The restart tests exercise
+process exit after the marker, provider removal, registry cleanup and
+directory deletion, and verify that sibling replicas survive.
 
 ### Standalone checkpoint recovery
 

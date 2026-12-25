@@ -41,6 +41,62 @@ pub(super) struct StateManager {
 }
 
 impl StateManager {
+    // StateManager::CreateReplicaFolderPath uses Guid::ToString('N').
+    pub(super) fn replica_folder(work: &Path, (partition, replica): (uuid::Uuid, i64)) -> PathBuf {
+        work.join(format!("{}_{replica}", partition.simple()))
+    }
+
+    pub(super) fn ensure_replica_folder(&self) -> Result<()> {
+        Self::ensure_directory(&self.work_folder)
+    }
+
+    fn ensure_directory(folder: &Path) -> Result<()> {
+        match fs::DirBuilder::new().mode(0o700).create(folder) {
+            Ok(()) => fs::File::open(folder.parent().ok_or(crate::Error::InvalidInput(
+                "missing application work directory",
+            ))?)?
+            .sync_all()?,
+            Err(e)
+                if e.kind() == io::ErrorKind::AlreadyExists
+                    && folder.symlink_metadata()?.is_dir() => {}
+            Err(e) => return Err(e.into()),
+        }
+        Ok(())
+    }
+
+    pub(super) fn delete_work_folder(
+        &self,
+        files: Option<&crate::storage::CheckpointFiles>,
+    ) -> Result<()> {
+        let Some(files) = files else {
+            return match self.work_folder.symlink_metadata() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e.into()),
+                Ok(_) => Err(crate::Error::InvalidInput(
+                    "unexpected replica work directory",
+                )),
+            };
+        };
+        files.clean_for_removal(&self.work_folder)?;
+        // Never recurse over the application's shared work directory. Only
+        // provider-ID subdirectories belong to this replica.
+        for entry in fs::read_dir(&self.work_folder)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let id = name.to_str().and_then(|s| s.parse::<i64>().ok());
+            if !entry.file_type()?.is_dir()
+                || !id.is_some_and(|id| {
+                    id != 0 && id != super::provider::REGISTRY_ID && name == id.to_string().as_str()
+                })
+            {
+                return Err(crate::Error::InvalidInput("unexpected replica work entry"));
+            }
+            fs::remove_dir_all(entry.path())?;
+        }
+        fs::remove_dir(&self.work_folder)?;
+        Ok(())
+    }
+
     pub(super) fn new(
         replicator: Weak<dyn ITransactionalReplicator>,
         registry: Arc<Registry>,
@@ -69,15 +125,7 @@ impl StateManager {
     }
 
     fn ensure_work_folder(root: &Path, id: StateProviderId) -> Result<()> {
-        let folder = root.join(id.to_string());
-        match fs::DirBuilder::new().mode(0o700).create(&folder) {
-            Ok(()) => fs::File::open(root)?.sync_all()?,
-            Err(e)
-                if e.kind() == io::ErrorKind::AlreadyExists
-                    && folder.symlink_metadata()?.is_dir() => {}
-            Err(e) => return Err(e.into()),
-        }
-        Ok(())
+        Self::ensure_directory(&root.join(id.to_string()))
     }
 
     pub(super) fn create_provider(&self, row: &Metadata) -> Result<Provider> {

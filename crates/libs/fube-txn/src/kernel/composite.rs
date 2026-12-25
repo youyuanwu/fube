@@ -99,6 +99,9 @@ impl IReplicator for Composite {
         self.owned(Box::pin(async move {
             runtime.ready.store(false, Ordering::Release);
             runtime.logging.fence_application();
+            if runtime.removing_state() && role != ReplicaRole::None {
+                return Err(crate::Error::Closed);
+            }
             if matches!(
                 role,
                 ReplicaRole::IdleSecondary | ReplicaRole::ActiveSecondary
