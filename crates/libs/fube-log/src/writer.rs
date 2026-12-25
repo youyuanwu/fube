@@ -2,7 +2,7 @@
 // Licensed under the MIT License.
 
 //! Serialized RVD writes (KtlLog.AsyncCreateLogStream.cpp and
-//! KtlLogStream.AsyncWriteStream.cpp). No reclamation or existing-file mutation.
+//! KtlLogStream.AsyncWriteStream.cpp). Only newly created containers are writable.
 
 use super::{
     crc64,
@@ -12,7 +12,7 @@ use super::{
     ErrorKind, FileExt, Geometry, Path, Result, RvdContainer, Uuid, BLOCK, CHECKPOINT_STREAM_ID,
     VERSION,
 };
-use std::{collections::BTreeMap, io, ops::Bound};
+use std::{collections::BTreeMap, io, ops::Bound, os::fd::AsRawFd};
 
 const NULL: u64 = u64::MAX;
 
@@ -35,6 +35,41 @@ struct Stream {
     asns: BTreeMap<u64, (u64, Location)>,
     records: Vec<Location>,
     checkpoint: Option<u64>,
+    trim: Option<Trim>,
+}
+
+#[derive(Clone, Copy)]
+struct Trim {
+    through_asn: u64,
+    low_lsn: u64,
+}
+
+impl Stream {
+    // OverlayStream::Truncate retains the record containing head + 1.
+    // Include the pending write when the head falls in that very record.
+    fn plan_trim(&self, head: u64, pending: u64) -> Option<Trim> {
+        let keep = if pending <= head + 1 {
+            pending
+        } else {
+            *self.asns.range(..=head + 1).next_back()?.0
+        };
+        let (&through_asn, _) = self.asns.range(..keep).next_back()?;
+        let minimum = self
+            .asns
+            .range(through_asn..)
+            .map(|(_, (_, location))| location.lsn)
+            .min()?;
+        Some(Trim {
+            through_asn,
+            low_lsn: minimum - 1,
+        })
+    }
+
+    fn low_lsn(&self) -> Option<u64> {
+        self.trim
+            .map(|trim| trim.low_lsn)
+            .or_else(|| self.records.first().map(|r| r.lsn))
+    }
 }
 
 struct Frame<'a> {
@@ -50,6 +85,8 @@ pub struct RvdWriter {
     log: RvdContainer,
     streams: Vec<Stream>,
     physical: Option<Location>,
+    physical_low: u64,
+    reclaimed: u64,
     last: Option<Location>,
     faulted: bool,
 }
@@ -75,6 +112,8 @@ impl RvdWriter {
             log: RvdContainer::create_sparse(path, id, log_type, size, geometry)?,
             streams: Vec::new(),
             physical: None,
+            physical_low: 0,
+            reclaimed: 0,
             last: None,
             faulted: false,
         })
@@ -106,7 +145,7 @@ impl RvdWriter {
                 "no free RVD stream slots",
             ));
         }
-        let checkpoint = self.physical_checkpoint(id, kind, None)?;
+        let checkpoint = self.physical_checkpoint(id, kind, None, None)?;
         let location = checkpoint.location;
         self.persist(vec![checkpoint])?;
         self.physical = Some(location);
@@ -116,6 +155,7 @@ impl RvdWriter {
             asns: BTreeMap::new(),
             records: Vec::new(),
             checkpoint: None,
+            trim: None,
         });
         Ok(())
     }
@@ -131,17 +171,17 @@ impl RvdWriter {
         metadata: &[u8],
         io: &[u8],
     ) -> Result<u64> {
-        self.append_record(id, DEFAULT_STREAM, asn, version, metadata, io)
+        self.append_record((id, DEFAULT_STREAM), asn, version, metadata, io, None)
     }
 
     pub(super) fn append_record(
         &mut self,
-        id: Uuid,
-        kind: Uuid,
+        (id, kind): (Uuid, Uuid),
         asn: u64,
         version: u64,
         metadata: &[u8],
         io: &[u8],
+        head: Option<u64>,
     ) -> Result<u64> {
         self.check_writer()?;
         let slot = self
@@ -187,6 +227,8 @@ impl RvdWriter {
             ));
         }
         let last_cp = self.physical.expect("stream creation forced a checkpoint");
+        let trim = head.and_then(|position| stream.plan_trim(position, asn));
+        let truncation = trim.or(stream.trim).map_or(0, |t| t.through_asn);
         let mut user = self.frame(
             self.last.unwrap().end(),
             (id, kind),
@@ -196,6 +238,7 @@ impl RvdWriter {
             io,
         )?;
         let data = &mut user.header[HEADER..];
+        data[8..16].copy_from_slice(&truncation.to_le_bytes());
         data[16..24].copy_from_slice(&NULL.to_le_bytes());
         data[24..32].copy_from_slice(&asn.to_le_bytes());
         data[32..40].copy_from_slice(&version.to_le_bytes());
@@ -216,8 +259,8 @@ impl RvdWriter {
         let location = user.location;
         let mut frames = vec![user];
         let mut physical = last_cp;
-        if location.end() - last_cp.end() >= 4 * max {
-            let checkpoint = self.physical_checkpoint(id, kind, Some(location))?;
+        if trim.is_some() || location.end() - last_cp.end() >= 4 * max {
+            let checkpoint = self.physical_checkpoint(id, kind, Some(location), trim)?;
             physical = checkpoint.location;
             frames.push(checkpoint);
         }
@@ -225,7 +268,7 @@ impl RvdWriter {
             .checkpoint
             .is_none_or(|lsn| location.lsn - lsn >= 8 * max)
         {
-            self.stream_checkpoint(stream, asn, version, physical.lsn, &mut frames)?;
+            self.stream_checkpoint(stream, asn, version, physical.lsn, truncation, &mut frames)?;
             Some(frames.last().unwrap().location)
         } else {
             None
@@ -233,11 +276,26 @@ impl RvdWriter {
         self.persist(frames)?;
         self.physical = Some(physical);
         let stream = &mut self.streams[slot];
+        if kind == LOGICAL_STREAM
+            && stream
+                .asns
+                .last_key_value()
+                .is_some_and(|(&last, _)| last > asn)
+        {
+            stream.asns.split_off(&(asn + 1));
+        }
         stream.asns.insert(asn, (version, location));
         stream.records.push(location);
         if let Some(last_segment) = checkpoint {
             stream.checkpoint = Some(last_segment.lsn);
             stream.records.push(last_segment);
+        }
+        if let Some(trim) = trim {
+            stream.asns.retain(|&key, _| key > trim.through_asn);
+            stream.records.retain(|entry| entry.lsn >= trim.low_lsn);
+            stream.trim = Some(trim);
+            self.physical_low = last_cp.lsn;
+            self.reclaim()?;
         }
         Ok(location.lsn)
     }
@@ -268,7 +326,13 @@ impl RvdWriter {
             io: io.len() as u32,
         };
         let reserve = 2 * u64::from(self.log.master.geometry.max_record_size);
-        if location.end() + reserve > self.log.ring_size() {
+        if location.end() > i64::MAX as u64 {
+            return Err(io::Error::new(
+                ErrorKind::FileTooLarge,
+                "RVD address space exhausted",
+            ));
+        }
+        if location.end() - self.reclaimed + reserve > self.log.ring_size() {
             return Err(io::Error::new(ErrorKind::StorageFull, "RVD log full"));
         }
         let mut header = Vec::new();
@@ -303,14 +367,61 @@ impl RvdWriter {
             let checked = HEADER + u32::from_le_bytes(bytes[112..116].try_into().unwrap()) as usize;
             let checksum = crc64(crc64(0, &bytes[32..checked]), &bytes[..32]);
             bytes[120..128].copy_from_slice(&checksum.to_le_bytes());
-            let offset = BLOCK as u64 + frame.location.lsn;
-            self.log.file.write_all_at(bytes, offset)?;
-            self.log
-                .file
-                .write_all_at(frame.io, offset + bytes.len() as u64)?;
+            self.write_ring(frame.location.lsn, bytes)?;
+            self.write_ring(frame.location.lsn + bytes.len() as u64, frame.io)?;
         }
         self.log.file.sync_all()?;
         self.last = Some(last);
+        self.faulted = false;
+        Ok(())
+    }
+
+    fn write_ring(&self, lsn: u64, data: &[u8]) -> Result<()> {
+        let space = self.log.ring_size();
+        let start = lsn % space;
+        let (first, wrapped) = data.split_at(data.len().min((space - start) as usize));
+        self.log.file.write_all_at(first, BLOCK as u64 + start)?;
+        self.log.file.write_all_at(wrapped, BLOCK as u64)
+    }
+
+    // Called only after the marker and the directory carrying the new limits
+    // have synced. Preserve the previous physical checkpoint and the whole
+    // final queued-write window scanned by crash recovery.
+    fn reclaim(&mut self) -> Result<()> {
+        let depth = u64::from(self.geometry().max_queued_write_depth);
+        let window = self.last.unwrap().end().saturating_sub(depth);
+        let low = self
+            .streams
+            .iter()
+            .filter_map(Stream::low_lsn)
+            .fold(self.physical_low.min(window), u64::min);
+        let target = low / BLOCK as u64 * BLOCK as u64;
+        if target <= self.reclaimed {
+            return Ok(());
+        }
+        self.faulted = true;
+        let space = self.log.ring_size();
+        let mut cursor = self.reclaimed;
+        while cursor < target {
+            let offset = cursor % space;
+            let length = (target - cursor).min(space - offset);
+            // SAFETY: this writer owns the descriptor. Each range lies in
+            // the retired prefix of the ring and excludes both masters.
+            let status = unsafe {
+                libc::fallocate(
+                    self.log.file.as_raw_fd(),
+                    libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                    (BLOCK as u64 + offset) as i64,
+                    length as i64,
+                )
+            };
+            if status != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            cursor += length;
+        }
+        self.log.file.sync_all()?;
+        self.reclaimed = target;
         self.faulted = false;
         Ok(())
     }
@@ -320,6 +431,7 @@ impl RvdWriter {
         id: Uuid,
         kind: Uuid,
         pending: Option<Location>,
+        trim: Option<Trim>,
     ) -> Result<Frame<'static>> {
         let count = self.streams.len() + 1 + usize::from(pending.is_none());
         let lsn = pending.or(self.last).map_or(0, Location::end);
@@ -348,14 +460,22 @@ impl RvdWriter {
         row(
             CHECKPOINT_STREAM_ID,
             CHECKPOINT_TYPE,
-            previous.map(|_| 0),
+            if trim.is_some() {
+                previous
+            } else {
+                previous.map(|_| self.physical_low)
+            },
             self.physical,
         );
         for stream in &self.streams {
             let update = pending.filter(|_| stream.id == id);
-            let first = stream.records.first().copied().or(update);
+            let low = trim
+                .filter(|_| stream.id == id)
+                .map(|t| t.low_lsn)
+                .or_else(|| stream.low_lsn())
+                .or_else(|| update.map(|r| r.lsn));
             let last = update.or_else(|| stream.records.last().copied());
-            row(stream.id, stream.kind, first.map(|r| r.lsn), last);
+            row(stream.id, stream.kind, low, last);
         }
         if pending.is_none() {
             row(id, kind, None, None);
@@ -369,6 +489,7 @@ impl RvdWriter {
         asn: u64,
         version: u64,
         physical: u64,
+        truncation: u64,
         frames: &mut Vec<Frame<'_>>,
     ) -> Result<()> {
         let user = frames[0].location;
@@ -418,6 +539,7 @@ impl RvdWriter {
             )?;
             let data = &mut segment.header[HEADER..];
             data[0] = 1;
+            data[8..16].copy_from_slice(&truncation.to_le_bytes());
             data[16..24].copy_from_slice(&NULL.to_le_bytes());
             data[28..32].copy_from_slice(&((frames.len() - start) as u32).to_le_bytes());
             data[32..36].copy_from_slice(&(a as u32).to_le_bytes());

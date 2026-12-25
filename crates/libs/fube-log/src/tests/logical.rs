@@ -256,3 +256,272 @@ fn outer_checksums_do_not_authorize_bad_logical_headers() {
         );
     }
 }
+
+#[test]
+fn head_waits_for_a_marker_and_retains_the_containing_record() {
+    for mark in [false, true] {
+        let path = TempFile::new();
+        let mut writer = RvdWriter::create_sparse(&path.0, ID, "", SIZE, GEOMETRY).unwrap();
+        {
+            let mut stream = writer.create_logical_stream(STREAM).unwrap();
+            stream.append(b"abcdef").unwrap();
+            stream.flush_with_marker().unwrap();
+            stream.append(b"ghijkl").unwrap();
+            stream.flush_with_marker().unwrap();
+            assert_eq!(
+                stream.truncate_head(13).unwrap_err().kind(),
+                ErrorKind::InvalidInput
+            );
+            stream.truncate_head(8).unwrap();
+            stream.truncate_head(4).unwrap();
+            assert_eq!(stream.head_truncation_position(), Some(8));
+            for offset in [0, 8, 12, 13] {
+                assert_eq!(
+                    stream.truncate_tail(offset).unwrap_err().kind(),
+                    ErrorKind::InvalidInput
+                );
+            }
+            stream.flush_with_marker().unwrap();
+            stream.append(b"mn").unwrap();
+            stream.flush().unwrap();
+            if mark {
+                stream.append(b"op").unwrap();
+                stream.flush_with_marker().unwrap();
+            }
+        }
+        drop(writer);
+        let log = RvdContainer::open(&path.0, ID).unwrap();
+        let directory = log.recover_physical_log().unwrap().unwrap().directory;
+        let reader = log.open_logical_stream(&directory, STREAM).unwrap();
+        let index = log.recover_stream_index(&directory, STREAM).unwrap();
+        let mut data = [0; 16];
+        if mark {
+            assert_eq!(index.truncation_point, 1);
+            assert_eq!(index.asns.first_key_value().unwrap().0, &7);
+            assert_eq!(reader.head_truncation_position(), Some(8));
+            assert_eq!(reader.read_at(7, &mut data).unwrap(), 0);
+            assert_eq!(reader.read_at(8, &mut data).unwrap(), 8);
+            assert_eq!(&data[..8], b"ijklmnop");
+        } else {
+            assert_eq!(index.truncation_point, 0);
+            assert_eq!(reader.head_truncation_position(), None);
+            assert_eq!(reader.read_at(0, &mut data).unwrap(), 12);
+            assert_eq!(&data[..12], b"abcdefghijkl");
+        }
+    }
+}
+
+#[test]
+fn tail_cut_flushes_pending_input_and_survives_same_asn_replacement() {
+    for (replacement, mark, expected) in [
+        (&b""[..], false, &b"abcdefg"[..]),
+        (b"XYZ", false, b"abcdefg"),
+        (b"XYZ", true, b"abcdefgXYZ"),
+    ] {
+        let path = TempFile::new();
+        let mut writer = RvdWriter::create_sparse(&path.0, ID, "", SIZE, GEOMETRY).unwrap();
+        {
+            let mut stream = writer.create_logical_stream(STREAM).unwrap();
+            stream.append(b"abcde").unwrap();
+            stream.flush_with_marker().unwrap();
+            stream.append(b"fghijkl").unwrap();
+            stream.truncate_tail(7).unwrap();
+            assert_eq!(stream.write_position(), 7);
+            assert_eq!(stream.marked_position(), 7);
+            stream.append(replacement).unwrap();
+            if mark {
+                stream.flush_with_marker().unwrap();
+            } else {
+                stream.flush().unwrap();
+            }
+        }
+        drop(writer);
+        let log = RvdContainer::open(&path.0, ID).unwrap();
+        let directory = log.recover_physical_log().unwrap().unwrap().directory;
+        let reader = log.open_logical_stream(&directory, STREAM).unwrap();
+        assert_eq!(
+            reader.highest_operation_id(),
+            if replacement.is_empty() { 3 } else { 4 }
+        );
+        let mut data = [0; 16];
+        assert_eq!(reader.read_at(0, &mut data).unwrap(), expected.len());
+        assert_eq!(&data[..expected.len()], expected);
+    }
+}
+
+#[test]
+fn tail_cut_hides_old_marked_records_and_publishes_the_requested_head() {
+    for mark in [false, true] {
+        let path = TempFile::new();
+        let mut writer = RvdWriter::create_sparse(&path.0, ID, "", SIZE, GEOMETRY).unwrap();
+        {
+            let mut stream = writer.create_logical_stream(STREAM).unwrap();
+            for bytes in [b"aaaa", b"bbbb", b"cccc", b"dddd"] {
+                stream.append(bytes).unwrap();
+                stream.flush_with_marker().unwrap();
+            }
+            stream.truncate_head(5).unwrap();
+            stream.truncate_tail(7).unwrap();
+            stream.append(b"new").unwrap();
+            if mark {
+                stream.flush_with_marker().unwrap();
+            } else {
+                stream.flush().unwrap();
+            }
+        }
+        drop(writer);
+        let log = RvdContainer::open(&path.0, ID).unwrap();
+        let directory = log.recover_physical_log().unwrap().unwrap().directory;
+        let reader = log.open_logical_stream(&directory, STREAM).unwrap();
+        assert_eq!(reader.head_truncation_position(), Some(5));
+        assert_eq!(reader.highest_operation_id(), 6);
+        let expected: &[u8] = if mark { b"bbnew" } else { b"bb" };
+        let mut bytes = [0; 16];
+        assert_eq!(reader.read_at(5, &mut bytes).unwrap(), expected.len());
+        assert_eq!(&bytes[..expected.len()], expected);
+    }
+}
+
+#[test]
+fn head_publication_failure_does_not_trim_a_previously_durable_prefix() {
+    let path = TempFile::new();
+    let mut writer = RvdWriter::create_sparse(&path.0, ID, "", SIZE, GEOMETRY).unwrap();
+    {
+        let mut stream = writer.create_logical_stream(STREAM).unwrap();
+        // 216 users, four directory blocks and three stream checkpoint blocks.
+        // The marker fits in the last available block but its directory does not.
+        for _ in 0..216 {
+            stream.append(b"a").unwrap();
+            stream.flush_with_marker().unwrap();
+        }
+        stream.truncate_head(215).unwrap();
+        stream.append(b"b").unwrap();
+        assert_eq!(
+            stream.flush_with_marker().unwrap_err().kind(),
+            ErrorKind::StorageFull
+        );
+        assert_eq!(stream.marked_position(), 216);
+    }
+    drop(writer);
+    let log = RvdContainer::open(&path.0, ID).unwrap();
+    let directory = log.recover_physical_log().unwrap().unwrap().directory;
+    assert_eq!(directory.next_lsn, 223 * 4096);
+    let reader = log.open_logical_stream(&directory, STREAM).unwrap();
+    assert_eq!(reader.head_truncation_position(), None);
+    let mut output = [0; 217];
+    assert_eq!(reader.read_at(0, &mut output).unwrap(), 216);
+    assert_eq!(output[..216], [b'a'; 216]);
+}
+
+#[test]
+fn split_payload_wraps_without_touching_the_master_blocks() {
+    let path = TempFile::new();
+    let mut writer = RvdWriter::create_sparse(&path.0, ID, "", SIZE, GEOMETRY).unwrap();
+    writer.create_stream(ID).unwrap();
+    let mut payload = [0; 9000];
+    {
+        let mut stream = writer.create_logical_stream(STREAM).unwrap();
+        for i in 0..64 {
+            if i > 1 {
+                stream.truncate_head((i - 1) * 9000).unwrap();
+            }
+            for (offset, byte) in payload.iter_mut().enumerate() {
+                *byte = ((i + offset as u64) % 251) as u8;
+            }
+            stream.append(&payload).unwrap();
+            stream.flush_with_marker().unwrap();
+        }
+    }
+    drop(writer);
+    let log = RvdContainer::open(&path.0, ID).unwrap();
+    assert_eq!(log.valid_masters(), MasterBlocks::Both);
+    let directory = log.recover_physical_log().unwrap().unwrap().directory;
+    let index = log.recover_stream_index(&directory, STREAM).unwrap();
+    assert_eq!(index.asns[&(63 * 9000 + 1)].lsn, SIZE - 8192);
+    let reader = log.open_logical_stream(&directory, STREAM).unwrap();
+    let mut bytes = [0; 9000];
+    assert_eq!(reader.read_at(63 * 9000, &mut bytes).unwrap(), bytes.len());
+    assert_eq!(bytes, payload);
+}
+
+#[test]
+fn reclamation_never_overwrites_a_different_stream() {
+    let path = TempFile::new();
+    let mut writer = RvdWriter::create_sparse(&path.0, ID, "", SIZE, GEOMETRY).unwrap();
+    writer.create_stream(ID).unwrap();
+    writer.append(ID, 9, 1, b"pinned", &[3; BLOCK]).unwrap();
+    let mut full = false;
+    {
+        let mut stream = writer.create_logical_stream(STREAM).unwrap();
+        for _ in 0..100 {
+            stream.truncate_head(stream.write_position()).unwrap();
+            stream.append(&[9; 9000]).unwrap();
+            match stream.flush_with_marker() {
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::StorageFull => {
+                    full = true;
+                    break;
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+    }
+    assert!(full);
+    drop(writer);
+    let log = RvdContainer::open(&path.0, ID).unwrap();
+    let directory = log.recover_physical_log().unwrap().unwrap().directory;
+    let record = log
+        .open_stream(&directory, ID)
+        .unwrap()
+        .read(9, ReadType::Exact)
+        .unwrap();
+    assert_eq!(record.metadata, b"pinned");
+    assert_eq!(record.io_buffer, [3; BLOCK]);
+}
+
+#[test]
+fn process_exit_after_repeated_ring_reuse_recovers_the_marked_window() {
+    const CHILD: &str = "FUBE_LOG_TRIM_WRITER_PATH";
+    const CHUNK: usize = 9000;
+    const WRITES: usize = 200;
+    if let Some(path) = std::env::var_os(CHILD) {
+        let mut writer =
+            RvdWriter::create_sparse(Path::new(&path), ID, "", SIZE, GEOMETRY).unwrap();
+        let mut stream = writer.create_logical_stream(STREAM).unwrap();
+        for i in 0..WRITES {
+            if i > 1 {
+                stream.truncate_head(((i - 1) * CHUNK + 17) as u64).unwrap();
+            }
+            stream.append(&[i as u8; CHUNK]).unwrap();
+            stream.flush_with_marker().unwrap();
+        }
+        stream.append(b"not marked").unwrap();
+        stream.flush().unwrap();
+        std::process::exit(73);
+    }
+    let path = TempFile::new();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "tests::logical::process_exit_after_repeated_ring_reuse_recovers_the_marked_window",
+        ])
+        .env(CHILD, &path.0)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(73));
+    let log = RvdContainer::open(&path.0, ID).unwrap();
+    assert_eq!(log.valid_masters(), MasterBlocks::Both);
+    assert_eq!(log.file.metadata().unwrap().len(), SIZE + 8192);
+    let directory = log.recover_physical_log().unwrap().unwrap().directory;
+    assert!(directory.next_lsn > 3 * SIZE);
+    assert!(directory.lowest_lsn > 2 * SIZE);
+    let reader = log.open_logical_stream(&directory, STREAM).unwrap();
+    let head = ((WRITES - 2) * CHUNK + 17) as u64;
+    assert_eq!(reader.head_truncation_position(), Some(head));
+    assert_eq!(reader.write_position(), (WRITES * CHUNK) as u64);
+    let mut output = vec![0; 2 * CHUNK];
+    assert_eq!(reader.read_at(head - 1, &mut output).unwrap(), 0);
+    assert_eq!(reader.read_at(head, &mut output).unwrap(), 2 * CHUNK - 17);
+    assert_eq!(output[..CHUNK - 17], [198; CHUNK - 17]);
+    assert_eq!(output[CHUNK - 17..2 * CHUNK - 17], [199; CHUNK]);
+}

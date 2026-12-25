@@ -61,9 +61,9 @@ Each accepted batch is written at explicit file offsets and synced with
 An I/O or sync failure has an **unknown outcome**, not an automatic rollback:
 the first error propagates and subsequent operations return `BrokenPipe`.
 Inspect the file offline rather than retrying the write. A batch is not an
-atomic transaction; interruption can leave a recoverable prefix. Without
-truncation the writer does not wrap or overwrite retained physical records.
-The in-memory location and version indexes grow with the retained records.
+atomic transaction; interruption can leave a recoverable prefix. The writer
+can wrap only into space freed by a published logical head change. The
+in-memory location and version indexes grow with the retained records.
 
 ## Logical byte streams
 
@@ -104,6 +104,40 @@ The writer emits inner header and data CRCs (data CRC zero for inline
 records). The reader also accepts both inner CRCs absent, as in release
 coalescing, without bypassing the outer KTL checks. This is a single-file
 logical stream, not shared-to-dedicated log reconciliation.
+
+### Truncation and ring reuse
+
+`truncate_head(position)` requests a monotonically increasing first readable
+byte. The request may reach the buffered write position but cannot exceed
+it. **The request alone neither publishes the head nor frees space.** The
+next nonempty marked write or successful tail cut carries the new head.
+An empty marked flush or an ordinary unmarked flush does not publish it.
+Leave room for that write and its checkpoints before the log fills.
+
+`truncate_tail(position)` requires a position strictly below the current
+write position and strictly above any requested head. It first flushes
+pending bytes without a marker, then writes a zero-byte marked record at
+ASN `position + 1` with a new operation ID. The next append reuses that
+ASN at a higher version. An unmarked replacement retains the zero-byte
+marker at the beginning of its data so it cannot expose the new suffix.
+Moving the logical tail does not rewind physical LSNs or reclaim space.
+
+The physical cutoff excludes the record containing the new head. The
+writer records the preceding ASN as the inclusive truncation point and
+uses the minimum physical LSN from that ASN onward minus one as the low
+bound. When that removes entries, the writer forces a physical directory
+checkpoint in the marked batch. Only after syncing that batch can it
+retire blocks below **all** streams' low bounds, preserving the prior
+physical checkpoint and the final queued-write-depth recovery window.
+An older default stream can therefore pin the ring.
+
+Retired whole blocks are punched out with Linux `FALLOC_FL_PUNCH_HOLE`
+and `FALLOC_FL_KEEP_SIZE` and synced before reuse. The filesystem must
+support hole punching. A trim or sync failure fences the writer; the
+marker may already be durable. Writes split at the ring boundary without
+touching either master. This synchronous, marker-gated policy differs
+from native background truncation and does not support default-stream
+truncation or existing-file write resumption.
 
 ## Offline record reads
 
@@ -252,6 +286,7 @@ under `src/prod/ktl/src/`:
 | `logger/src/KtlLogStreamRecovery.cpp`, `logger/src/InternalKtlLogger.cpp` | Backward stream scan, version selection, index truncation and cross-checks |
 | `logger/src/KtlLogStream.AsyncReadStream.cpp`, `logger/src/InternalKtlLogger.cpp` | Six ASN read modes, range and user identity checks |
 | `logger/src/KtlLog.AsyncCreateLogStream.cpp`, `logger/src/KtlLogStream.AsyncWriteStream.cpp` | Forced directory snapshots, write quota, checkpoint intervals, multipart spacing and final-segment tracking |
+| `logger/src/KtlLog.cpp`, `logger/src/KtlLogStream.AsyncWriteStream.cpp` | Minimum retained LSN, protected recovery window and split trim ranges |
 | `src/kchecksum.cpp` | Incremental `KChecksum::Crc64`, not CRC32 or CRC64-ECMA |
 
 Logical layout and recovery use `src/prod/src/data/logicallog/LogicalLog.cpp`,
@@ -290,8 +325,12 @@ The logical writer subprocess leaves 16,262 bytes physically present, with
 three. A Clang probe using the native `FindLogicalLogHeaders`,
 `ComputeStreamBlockHeaderCRC` and `ComputeDataBlockCRC` with buffer adapters
 verified all three Rust-generated frames, including their exact data bytes.
+Truncation tests cover a rejected marker-plus-checkpoint batch, a pinned
+second stream, a split payload at the end of the ring, and process exit
+after more than three passes through a fixed 1 MiB ring. Recovery checks
+the exact retained bytes and excludes the unmarked suffix.
 The ordinary tests require neither Clang nor an SF checkout.
 
 This checks the file format, not a mount by a running KTL logger. Existing-file
 write resumption, application-defined verification callbacks, shared/dedicated
-overlay metadata and truncation writes are not implemented.
+overlay metadata and default-stream truncation are not implemented.

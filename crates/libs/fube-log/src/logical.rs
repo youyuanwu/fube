@@ -17,7 +17,7 @@ const PREFIX: usize = METADATA_HEADER + STREAM_HEADER;
 const INLINE: usize = BLOCK - RESERVED;
 const SIGNATURE: u64 = 0xabcd_ef00_00fe_dcba;
 
-/// Buffered append-only logical stream in a new RVD file. Drop does not flush.
+/// Buffered logical stream in a new RVD file. Drop does not flush.
 pub struct LogicalLogWriter<'a> {
     writer: &'a mut RvdWriter,
     id: Uuid,
@@ -25,6 +25,9 @@ pub struct LogicalLogWriter<'a> {
     capacity: usize,
     flushed: u64,
     marked: u64,
+    head: Option<u64>,
+    published_head: Option<u64>,
+    carry_marker: bool,
     operation: u64,
     failed: bool,
 }
@@ -56,6 +59,9 @@ impl RvdWriter {
             capacity,
             flushed: 0,
             marked: 0,
+            head: None,
+            published_head: None,
+            carry_marker: false,
             operation: 1,
             failed: false,
         })
@@ -71,6 +77,37 @@ impl LogicalLogWriter<'_> {
     /// End of the last successfully marked prefix.
     pub fn marked_position(&self) -> u64 {
         self.marked
+    }
+
+    /// Requested head, including a change not yet published by a marked write.
+    pub fn head_truncation_position(&self) -> Option<u64> {
+        self.head
+    }
+
+    /// Keep bytes starting at `position`. A nonempty marked flush or explicit
+    /// tail truncation publishes the request before any ring space is reused.
+    pub fn truncate_head(&mut self, position: u64) -> Result<()> {
+        if self.failed {
+            return Err(ErrorKind::BrokenPipe.into());
+        }
+        if position > self.write_position() {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        self.head = self.head.max(Some(position));
+        Ok(())
+    }
+
+    /// Flush pending bytes without a barrier, then write the native zero-byte
+    /// marker at `position`. The next write starts at that same logical offset.
+    pub fn truncate_tail(&mut self, position: u64) -> Result<()> {
+        if self.failed {
+            return Err(ErrorKind::BrokenPipe.into());
+        }
+        if position >= self.write_position() || self.head.is_some_and(|head| position <= head) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        self.flush()?;
+        self.seal(true, Some(position))
     }
 
     /// Buffer bytes, flushing unmarked blocks only when more input remains.
@@ -94,24 +131,32 @@ impl LogicalLogWriter<'_> {
 
     /// Persist the buffered block without advancing the recovery marker.
     pub fn flush(&mut self) -> Result<()> {
-        self.seal(false)
+        self.seal(false, None)
     }
 
     /// Persist a nonempty block with an end marker. An empty flush is a no-op.
     pub fn flush_with_marker(&mut self) -> Result<()> {
-        self.seal(true)
+        self.seal(true, None)
     }
 
-    fn seal(&mut self, mark: bool) -> Result<()> {
+    fn seal(&mut self, mark: bool, truncate_at: Option<u64>) -> Result<()> {
         if self.failed {
             return Err(ErrorKind::BrokenPipe.into());
         }
         let size = self.buffer.len() - PREFIX;
-        if size == 0 {
+        if size == 0 && truncate_at.is_none() {
             return Ok(());
         }
-        let asn = self.flushed + 1;
-        let marker = if mark { size as u32 + 1 } else { 0 };
+        let start = truncate_at.unwrap_or(self.flushed);
+        let asn = start + 1;
+        // An unmarked replacement of the zero-byte record at the same ASN
+        // must preserve its marker at the beginning, not mark the new bytes.
+        let marker = if mark {
+            size as u32 + 1
+        } else {
+            u32::from(self.carry_marker)
+        };
+        let head = if mark { self.head } else { self.published_head };
         self.buffer[..4].copy_from_slice(&((RESERVED + METADATA_HEADER) as u32).to_le_bytes());
         self.buffer[4..8].copy_from_slice(&marker.to_le_bytes());
         let (prefix, data) = self.buffer.split_at_mut(PREFIX);
@@ -124,7 +169,7 @@ impl LogicalLogWriter<'_> {
             header[40..48].copy_from_slice(&crc64(0, data).to_le_bytes());
         }
         header[48..56].copy_from_slice(&self.operation.to_le_bytes());
-        header[56..64].copy_from_slice(&u64::MAX.to_le_bytes());
+        header[56..64].copy_from_slice(&head.unwrap_or(u64::MAX).to_le_bytes());
         header[64..68].copy_from_slice(&(size as u32).to_le_bytes());
         let checksum = crc64(0, header);
         header[32..40].copy_from_slice(&checksum.to_le_bytes());
@@ -134,9 +179,14 @@ impl LogicalLogWriter<'_> {
             self.buffer.resize(padded, 0);
         }
         let (metadata, io) = self.buffer.split_at(self.buffer.len().min(INLINE));
-        let result =
-            self.writer
-                .append_record(self.id, LOGICAL_STREAM, asn, self.operation, metadata, io);
+        let result = self.writer.append_record(
+            (self.id, LOGICAL_STREAM),
+            asn,
+            self.operation,
+            metadata,
+            io,
+            head.filter(|_| head != self.published_head),
+        );
         self.buffer.truncate(PREFIX + size);
         if let Err(error) = result {
             // An append can span already persisted unmarked blocks. Never
@@ -144,11 +194,13 @@ impl LogicalLogWriter<'_> {
             self.failed = true;
             return Err(error);
         }
-        self.flushed += size as u64;
+        self.flushed = start + size as u64;
+        self.carry_marker = truncate_at.is_some();
         self.operation += 1;
         self.buffer.truncate(PREFIX);
         if mark {
             self.marked = self.flushed;
+            self.published_head = head;
         }
         Ok(())
     }
