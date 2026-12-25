@@ -1,9 +1,12 @@
 """Reject incomplete or contradictory transaction observations before recording success."""
 
 import copy
+import fcntl
 import json
 from pathlib import Path
 import shutil
+import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -170,16 +173,20 @@ class TransactionBundleTests(unittest.TestCase):
 
     def test_store_restart_requires_tstore_and_changes_only_the_deployment_copy(self):
         with patch.object(bundle, "run", return_value=DYNAMIC), patch.object(runtime, "Allocation") as allocation:
-            for scenario in (txn.StoreRestart, txn.StoreSwap):
+            for scenario in (txn.StoreRestart, txn.StoreSwap, txn.StoreFailover):
                 self.args.workload = scenario
                 with self.assertRaisesRegex(RuntimeError, "TStore bundle"):
                     txn.qualify(self.args)
             allocation.assert_not_called()
         result = {"build": self.metadata, "type_name": "OwnedType"}
-        for persisted in (False, True):
-            folder = txn.package(self.args.bundle, self.root / str(persisted), result, persisted=persisted)
+        for scenario in (txn.Workload, txn.StoreRestart, txn.StoreSwap, txn.StoreFailover):
+            folder = txn.package(self.args.bundle, self.root / scenario.__name__, result,
+                                 persisted=scenario.persisted, gate_relaunch=scenario.gate_relaunch)
             manifest = folder / "RustRuntimeService/ServiceManifest.xml"
-            self.assertIn(f'HasPersistedState="{str(persisted).lower()}"', manifest.read_text())
+            self.assertIn(f'HasPersistedState="{str(scenario.persisted).lower()}"', manifest.read_text())
+            self.assertEqual("--gate-relaunch" in manifest.read_text(), scenario is txn.StoreFailover)
+            self.assertEqual("ReplicaRestartWaitDurationSeconds" in (folder / "ApplicationManifest.xml").read_text(),
+                             scenario is txn.StoreFailover)
         self.assertEqual(self.metadata["sha256"], {name: runtime.digest(self.args.bundle / name) for name in txn.FILES})
 
     def test_consumer_checks_both_native_free_executables_without_rebuilding(self):
@@ -191,6 +198,22 @@ class TransactionBundleTests(unittest.TestCase):
             self.assertEqual([call.args for call in readelf.call_args_list],
                              [("readelf", "-d", str(self.args.bundle / name)) for name in (txn.APP, txn.OBSERVER)])
             allocation.assert_not_called()
+
+    def test_failover_gate_releases_original_launcher_on_interruption(self):
+        launcher = self.args.bundle / "launch.py"
+        expected = {"native_entry_point": str(launcher), "launcher_sha256": runtime.digest(launcher)}
+        popen = subprocess.Popen
+
+        def local(command, **kwargs):
+            return popen([sys.executable, *command[command.index("-c"):]], **kwargs)
+
+        with patch.object(txn.subprocess, "Popen", side_effect=local), launcher.open("rb") as probe:
+            with self.assertRaisesRegex(RuntimeError, "failed observation"):
+                with txn.hold_relaunch(MagicMock(), expected):
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(probe, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    raise RuntimeError("failed observation")
+            fcntl.flock(probe, fcntl.LOCK_SH | fcntl.LOCK_NB)
 
     def test_source_change_during_packaging_withdraws_receipt(self):
         output = self.root / "new-bundle"
@@ -272,7 +295,7 @@ class TransactionEvidenceTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(RuntimeError):
                 txn.validate(invalid, value["service"], commits)
 
-    def test_store_restart_requires_same_replica_new_process_and_exact_recovery_prefix(self):
+    def store_snapshot(self):
         before = self.snapshot()
         commits = {"1": 7, "2": 10}
         for replica in before["replicas"]:
@@ -281,6 +304,10 @@ class TransactionEvidenceTests(unittest.TestCase):
             rpc["settings"]["storage"] = "ktl"
             rpc["provider"] = {"open": "New", "id": 8, "rows": commits}
         before["primary"]["rpc"] = copy.deepcopy(before["replicas"][0]["rpc"])
+        return before, commits
+
+    def test_store_restart_requires_same_replica_new_process_and_exact_recovery_prefix(self):
+        before, commits = self.store_snapshot()
         victim = before["replicas"][1]
         after = copy.deepcopy(before)
         restarted = after["replicas"][1]
@@ -330,6 +357,45 @@ class TransactionEvidenceTests(unittest.TestCase):
             change(invalid)
             with self.subTest(reason=reason), self.assertRaises(RuntimeError):
                 txn.StoreSwap.demoted(before, invalid)
+
+    def test_store_failover_requires_original_survivors_while_old_primary_is_down(self):
+        before, commits = self.store_snapshot()
+        victim = before["replicas"][0]
+        elected = copy.deepcopy(before)
+        old, new, peer = elected["replicas"]
+        old.update(status="Down", role="None", address="")
+        del old["rpc"]
+        new.update(role="Primary", service_http_status=200)
+        new["rpc"].update(role="Primary", writable=True, stable=13, tail=13, epoch=[1, 3 << 32])
+        elected["native_partition"]["epoch"]["configuration"] = 3 << 32
+        elected["primary"].update(endpoint=new["address"], native_pid=new["rpc"]["pid"], rpc=new["rpc"])
+
+        def check(value):
+            txn.StoreFailover.validate(value, before["service"], commits, down=victim)
+            txn.StoreFailover.promoted(before, victim, value)
+
+        check(elected)
+        with self.assertRaises(polling.NotReady):
+            txn.StoreRestart.validate(elected, before["service"], commits)
+        for reason, change in (
+            ("already up", lambda v: v["replicas"][0].update(status="Standby")),
+            ("replacement", lambda v: v["replicas"][0].update(replica=99)),
+            ("peer restarted", lambda v: v["replicas"][2]["rpc"].update(host="different")),
+            ("data loss", lambda v: v["native_partition"]["epoch"].update(data_loss=2)),
+            ("no stability", lambda v: v["primary"]["rpc"].update(stable=12)),
+        ):
+            invalid = copy.deepcopy(elected)
+            change(invalid)
+            with self.subTest(reason=reason), self.assertRaises(RuntimeError):
+                check(invalid)
+        commits["3"] = 14
+        new["rpc"]["provider"]["rows"] = commits.copy()
+        new["rpc"].update(stable=14, tail=15)
+        with self.assertRaises(polling.NotReady):
+            check(elected)
+        peer["rpc"]["provider"]["rows"] = commits.copy()
+        peer["rpc"]["tail"] = 15
+        check(elected)
 
     def test_wait_retries_lag_but_does_not_hide_changed_apply_history(self):
         initial = self.snapshot()

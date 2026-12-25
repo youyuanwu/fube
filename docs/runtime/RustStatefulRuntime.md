@@ -38,8 +38,9 @@ The package reader validates both manifest and native digested type declarations
 `HasPersistedState` must agree between them and with the RAP service description.
 Changing it is not a configuration-only update. Implicit hosting and service
 groups remain unsupported. The in-process RAP model covers persisted lifecycle
-transitions. The TStore onebox workloads also exercise [secondary restart](FubeTxn.md#persisted-secondary-restart)
-and [planned primary swap](FubeTxn.md#persisted-primary-swap) under native SF.
+transitions. The TStore onebox workloads also exercise [secondary restart](FubeTxn.md#persisted-secondary-restart),
+[planned primary swap](FubeTxn.md#persisted-primary-swap) and [primary process
+loss](FubeTxn.md#persisted-primary-loss) under native SF.
 
 ## Owned programming model
 

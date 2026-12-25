@@ -244,8 +244,9 @@ before promotion would block that barrier. Close and Role None still stop
 checkpoint work. The volatile profile retains its existing maintenance drain.
 
 The [persisted tests](FubeStore.md#verification-and-limits) exercise a planned
-three-member swap and a primary process exit. The [onebox swap](#persisted-primary-swap)
-also runs the planned move under native SF. In both cases RAP supplies
+three-member swap and a primary process exit. The onebox workloads also run
+the [planned swap](#persisted-primary-swap) and [primary loss](#persisted-primary-loss)
+under native SF. In both cases RAP supplies
 the new epoch, roles and memberships. V2 does not select a winner or trigger
 automatic recovery. After loss, the surviving quorum must reconcile inherited
 transaction chains; the old primary rejoins via standby and Idle Build.
@@ -1105,6 +1106,40 @@ N0030 handed off to N0010 at tail 22. Stability reached 23 without a client
 write. N0030 reopened with the same replica ID, rebuilt keys 1 through 6
 and replayed keys 7, 8 and 9 at LSNs 18, 20 and 24. All three read key 10
 at LSN 27. This was a planned swap, not loss of the serving primary.
+
+### Persisted primary loss
+
+`--store-failover` tests a 3/2 partition losing its serving primary. Use
+a fresh bundle with the matching [launcher](../../crates/samples/rust-txn-app/launch.py)
+and a new private report path. This is an alternative to the other persisted
+scenarios, not part of the default volatile CI run.
+
+```sh
+python3 -m tests.onebox.txn run "$run/bundle" --name "$name" \
+  --owner-file "$run/owner" --report "$run/failover.json" --store-failover
+```
+
+After eight inserts converge, the runner verifies the native primary's
+process identity and terminates it by pidfd. It does not request a move,
+remove a replica or select the winner. Only this scenario sets SF's replica
+restart wait to 120 seconds and enables a relaunch gate. The runner locks
+the failed node's deployed launcher before terminating the process. The
+next launch waits before executing the service. The lock is released on
+controller disconnect or after 90 seconds; expiry fails the run.
+
+The two original secondary processes must survive. SF must report the old
+replica `Down` both when the new primary establishes stability past the
+old tail and after key 9 commits and is readable on both survivors. The
+configuration epoch must advance without changing the data-loss number.
+Only then does the runner release the gate. The former primary must reopen
+as an active secondary with `Existing`, recover exactly keys 1 through 8
+from its own checkpoint and log, and catch up key 9. All three processes
+must then read key 10 at the caller's commit LSN.
+
+On Linux SF 11.8.121.4, N0020 exited at tail 21. N0040 established stability
+at 22 and committed key 9 at 23 while N0020 was down. N0020 rebuilt keys
+1 through 6 and replayed 7 and 8 locally. All three read key 10 at 26.
+This exercises loss of one ExeHost, not node failure or quorum loss.
 
 ### Recorded volatile deployment
 

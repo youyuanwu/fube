@@ -615,6 +615,8 @@ The [persisted onebox workloads](FubeTxn.md#persisted-secondary-restart)
 deploy three Rust TStore replicas under native SF. They verify checkpoint
 Rebuild, recovery redo and subsequent replication after a secondary exits.
 The [planned swap](FubeTxn.md#persisted-primary-swap) also checks that the
-demoted replica recovers a write from the new primary. These runs do not
+demoted replica recovers a write from the new primary. The [primary loss
+workload](FubeTxn.md#persisted-primary-loss) checks a commit by the two
+survivors before the failed primary rejoins. These runs do not
 establish mixed-native provider interoperability.
 `NoLock` and `ReadPast` hints, backup and restore are not implemented.
