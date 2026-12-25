@@ -3,7 +3,7 @@ name = "fube-data"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Owned volatile Service Fabric classic V1 replication engine"
+description = "Owned Service Fabric classic V1 replication engine"
 
 [features]
 # Fixture contracts and outbound negative paths, never membership/role setters.

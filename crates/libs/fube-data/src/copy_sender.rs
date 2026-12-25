@@ -3,8 +3,8 @@
 // Source: Reliability/Replication/CopySender.cpp and CopyAsyncOperation.cpp
 // at 3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d.
 
-//! Primary-side volatile copy. StartCopy and the copy stream have separate
-//! sequence spaces. The null item fixes both the copy EOS and replication tail.
+//! Forward copy and reverse copy context share bounded provider enumeration
+//! and reliable delivery. Only forward copy owns the Build reply.
 
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -14,6 +14,7 @@ use fube_core::hosting::{
 use tokio::time::Instant;
 
 use super::{
+    copy_context_receiver::CopyContextReceiver,
     maximum_copy_bytes,
     provider_jobs::{Completion, ProviderJobs},
     Charge, Reply, Shared,
@@ -37,12 +38,18 @@ enum Stage {
     Draining { finish: i64 },
 }
 
+enum Direction {
+    State(Option<CopyContextReceiver>),
+    Context,
+}
+
 struct PendingCopy {
     data: OperationData,
     _charge: Charge,
 }
 
 pub(super) struct CopySender {
+    direction: Direction,
     epoch: Epoch,
     pub(super) horizon: i64,
     stage: Stage,
@@ -53,6 +60,7 @@ pub(super) struct CopySender {
     job: bool,
     disposal: DisposalBatch,
     cancellation: Cancellation,
+    failed: Cancellation,
     reply: Option<Reply<()>>,
 }
 
@@ -66,21 +74,36 @@ impl CopySender {
         settings: &Settings,
         epoch: Epoch,
         horizon: i64,
+        persisted: bool,
         cancellation: Cancellation,
         reply: Reply<()>,
     ) -> Self {
         Self {
+            direction: Direction::State(persisted.then(CopyContextReceiver::default)),
             epoch,
             horizon,
             stage: Stage::Establishing,
+            cancellation,
+            reply: Some(reply),
+            ..Self::context(settings, epoch)
+        }
+    }
+
+    pub(super) fn context(settings: &Settings, epoch: Epoch) -> Self {
+        Self {
+            direction: Direction::Context,
+            epoch,
+            horizon: 0,
+            stage: Stage::Enumerating,
             sender: ReliableOperationSender::new(settings, 0),
             last: 0,
             pending: BTreeMap::new(),
             stream: None,
             job: false,
             disposal: DisposalBatch::default(),
-            cancellation,
-            reply: Some(reply),
+            cancellation: Cancellation::default(),
+            failed: Cancellation::default(),
+            reply: None,
         }
     }
 
@@ -132,6 +155,9 @@ impl CopySender {
     }
 
     pub(super) fn fail(&mut self, error: Error) {
+        // Cancel enumeration, not RAP's command token: that would suppress
+        // the failed Build reply as if the node had withdrawn the command.
+        self.failed.cancel();
         if let Some(reply) = self.reply.take() {
             let _ = reply.send(Err(error));
         }
@@ -139,6 +165,7 @@ impl CopySender {
 
     pub(super) fn publish_success(&mut self) -> bool {
         if let Some(reply) = self.reply.take() {
+            self.discard();
             if reply.send(Ok(())).is_err() {
                 return false;
             }
@@ -183,9 +210,27 @@ impl CopySender {
             Err(error) => return Err(error),
         };
         let cancellation = self.cancellation.clone();
+        let failed = self.failed.clone();
+        let reverse = matches!(self.direction, Direction::Context);
+        let complete = move |result| {
+            if reverse {
+                Completion::Context(result)
+            } else {
+                Completion::Copy {
+                    actor,
+                    session,
+                    result,
+                }
+            }
+        };
         if let Some(stream) = &self.stream {
             // Reserve the largest legal result before invoking GetNext.
-            let charge = match shared.budget.acquire(maximum_copy_bytes(settings)) {
+            let budget = if reverse {
+                &shared.context_budget
+            } else {
+                &shared.budget
+            };
+            let charge = match budget.acquire(maximum_copy_bytes(settings)) {
                 Ok(charge) => charge,
                 Err(Error::ResourceLimit(_)) => return Ok(()),
                 Err(error) => return Err(error),
@@ -194,35 +239,40 @@ impl CopySender {
             jobs.spawn(permit, deadline, async move {
                 tokio::select! {
                     biased;
+                    _ = failed.cancelled() => Err(Error::Closed),
                     _ = cancellation.cancelled() => Err(Error::Closed),
                     result = stream.get_next(cancellation.clone()) => result.map(|data| (data, charge)),
                 }
-            }, move |result| Completion::Copy {actor, session, result: CopyResult::Next(result)});
+            }, move |result| complete(CopyResult::Next(result)));
         } else {
             let provider = provider.clone();
             let horizon = self.horizon;
+            let context = match &self.direction {
+                Direction::State(Some(receiver)) => Some(receiver.stream()),
+                _ => None,
+            };
             jobs.spawn(
                 permit,
                 deadline,
                 async move {
-                    if cancellation.is_cancelled() {
+                    if cancellation.is_cancelled() || failed.is_cancelled() {
                         return Err(Error::Closed);
+                    }
+                    if reverse {
+                        return provider.construct_copy_stream(|p| p.get_copy_context());
                     }
                     // Assignment can precede local Apply. Wait for the exact snapshot
                     // horizon within this callback's deadline, never rebase it.
                     while provider.get_last_committed_sequence_number()? < horizon {
                         tokio::select! {
+                            _ = failed.cancelled() => return Err(Error::Closed),
                             _ = cancellation.cancelled() => return Err(Error::Closed),
                             _ = tokio::time::sleep(std::time::Duration::from_millis(2)) => {},
                         }
                     }
-                    provider.copy_state_constructed(horizon)
+                    provider.construct_copy_stream(|p| p.get_copy_state(horizon, context))
                 },
-                move |result| Completion::Copy {
-                    actor,
-                    session,
-                    result: CopyResult::Open(result),
-                },
+                move |result| complete(CopyResult::Open(result)),
             );
         }
         self.job = true;
@@ -300,6 +350,9 @@ impl CopySender {
     }
 
     pub(super) fn discard(&mut self) {
+        if let Direction::State(receiver) = &mut self.direction {
+            receiver.take();
+        }
         self.stream = None;
         self.pending.clear();
     }
@@ -335,14 +388,61 @@ impl CopySender {
         let eos = self.finish().map(|_| self.last);
         self.sender
             .drive(settings, now, 1..=self.last, false, |sequence| {
+                let data = self.pending[&sequence].data.to_segments();
+                let last = eos == Some(sequence);
+                if matches!(self.direction, Direction::Context) {
+                    return send(Body::CopyContext {
+                        sequence,
+                        data,
+                        last,
+                    });
+                }
                 send(Body::Copy {
                     epoch: self.epoch,
                     target,
                     sequence,
-                    data: self.pending[&sequence].data.to_segments(),
-                    last: eos == Some(sequence),
+                    data,
+                    last,
                 })
             })
+    }
+
+    pub(super) fn receive_context(
+        &mut self,
+        settings: &Settings,
+        shared: &Shared,
+        sequence: i64,
+        data: Vec<Vec<u8>>,
+        last: bool,
+    ) -> Result<Option<i64>> {
+        let Direction::State(Some(receiver)) = &self.direction else {
+            return Ok(None);
+        };
+        if !self.building() || self.cancelled() || (self.establishing() && !self.start_sent()) {
+            return Ok(None);
+        }
+        let received = receiver.receive(settings, &shared.context_budget, sequence, data, last)?;
+        if self.establishing() {
+            self.sender = ReliableOperationSender::new(settings, 0);
+            self.stage = Stage::Enumerating;
+        }
+        Ok(Some(received))
+    }
+
+    pub(super) fn acknowledge_context(&mut self, settings: &Settings, sequence: i64) {
+        if self.sender.accepts_ack(sequence, sequence) {
+            self.acknowledge(
+                settings,
+                CopyAck::Progress {
+                    received: sequence,
+                    applied: sequence,
+                },
+                0,
+            );
+            if self.snapshot_applied() {
+                self.cancel();
+            }
+        }
     }
 
     pub(super) fn validate_ack(&self, received: i64, applied: i64) -> Option<CopyAck> {
@@ -377,7 +477,10 @@ impl CopySender {
         replication_received: i64,
     ) {
         match ack {
-            CopyAck::Start if replication_received >= self.horizon => {
+            CopyAck::Start
+                if replication_received >= self.horizon
+                    && matches!(self.direction, Direction::State(None)) =>
+            {
                 self.sender = ReliableOperationSender::new(settings, 0);
                 self.stage = Stage::Enumerating;
             }

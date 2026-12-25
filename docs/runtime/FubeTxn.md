@@ -292,7 +292,10 @@ failure leaves the logical head unchanged. Reclaiming physical history
 requires successful TruncateHead flush, stability covering that record and
 release of all earlier readers.
 
-V2 opts into copy through the latest assigned LSN. The sender selects and
+Volatile V2 opts into copy through the latest assigned LSN. V1 separately
+supports persisted [copy context](FubeData.md#copy-horizon-and-build-completion),
+but KTL-backed V2 still rejects Build and secondary roles until durable
+copy installation and log reconciliation are available. The volatile sender selects and
 pins history under the checkpoint consistency lock, releasing it before
 capturing provider streams. The secondary drains copy before live replication.
 With null context, [Full copy](../../crates/libs/fube-txn/src/kernel/copy_codec.rs)

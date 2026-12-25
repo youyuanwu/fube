@@ -25,8 +25,8 @@ shares one bounded capture budget between the two service streams.
 
 ## Scope and authority
 
-The replicator supports volatile state with explicit service acknowledgments
-(ACKs). The cluster decides membership, placement, roles and epochs. The
+The replicator supports volatile and persisted providers with explicit service
+acknowledgments (ACKs). The cluster decides membership, placement, roles and epochs. The
 replicator moves operations between replicas and tracks their progress.
 The service owns application state. A quorum ACK does not guarantee disk
 durability or commit an upper-layer transaction.
@@ -118,6 +118,28 @@ snapshot and which follow through replication. Classic copy uses the greater
 of current commitment and committed progress saved at configuration changes,
 not live votes from the previous configuration alone. Only an
 explicitly capable provider can copy through the latest assigned operation.
+
+RAP supplies the validated service's `HasPersistedState` at construction,
+independently of that horizon (`ComStatefulServicePartition.cpp:164-187`).
+Volatile builds establish copy on the ordinary StartCopy ACK and pass `None`
+to `get_copy_state`. For persisted builds:
+
+1. StartCopy starts one secondary `get_copy_context` enumeration. A normal
+   replication ACK alone cannot establish the build. The first context
+   operation, even a null end marker, establishes it.
+2. The primary passes a live [ordered stream](../../crates/libs/fube-data/src/copy_context_receiver.rs)
+   to `get_copy_state`. Forward copy can start before context EOS. Empty
+   operations and empty segments remain data.
+3. The reverse sender retries until `CopyContextAck` covers the contiguous
+   prefix, including EOS. These receipts require no service ACK and cannot
+   vote for replication or complete the forward build. Secondary context
+   errors travel in the combined ACK.
+
+Reverse context has a separate per-engine queue with the same operation
+and byte limits as the forward budget. A provider waiting for context can
+already hold a full forward GetNext reservation. Unread context retains its
+charge until consumption or cleanup. The [public RAP tests](../../crates/libs/fube-runtime/tests/replication_sdk.rs)
+exercise this path between Rust providers, not a mixed-native persisted build.
 
 The service can consume replication while copy is still open. Providers that
 install a snapshot in place, such as `MemoryProvider`, read copy first.

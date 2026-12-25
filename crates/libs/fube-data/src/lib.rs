@@ -3,7 +3,7 @@
 // Source-guided algorithms: Service Fabric Reliability/Replication at
 // 3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d. See individual modules.
 
-//! Owned volatile classic V1 replication, not durable storage.
+//! Owned classic V1 replication, not durable storage.
 //!
 //! The native node remains the membership/epoch authority. Receiving or dropping
 //! an operation is not application acknowledgment. Native interoperability is a
@@ -26,6 +26,8 @@
 //! The runtime's `create_replicator` defaults to classic copy;
 //! `create_replicator_with_capabilities` explicitly selects latest-assigned
 //! copy through [`extensions::StateProviderCapabilities`], never SDK discovery.
+//! The service's persisted-state declaration independently enables reverse
+//! copy context. Volatile builds pass `None` to [`IStateProvider::get_copy_state`].
 //!
 //! [`IStateReplicator::replicate`] admits a nonzero sequence; apply that accepted sequence to
 //! local primary state **before** awaiting [`ReplicationCompletion::wait`]. Admission and
@@ -58,7 +60,7 @@
 //! pressure; [`fube_core::ErrorKind::ReplicationOperationTooLarge`] is permanent
 //! sizing rejection. They preserve distinct native HRESULTs; generic resource
 //! exhaustion and display text are not a replication retry classifier.
-//! This Linux volatile profile has no durable restart, transactional stack,
+//! This Linux replication engine does not itself provide durable restart, a transactional stack,
 //! TLS/Windows replication or rolling executable-upgrade guarantee. See
 //! `docs/runtime/FubeData.md` in the repository for the executed profile,
 //! reproducible qualification and the isolated native-only reference peer.

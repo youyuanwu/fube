@@ -272,6 +272,9 @@ impl Owner {
         if let Some(control) = &self.control {
             control.cancellation.cancel();
         }
+        if let Some(sender) = &self.context_sender {
+            sender.cancel();
+        }
         for peer in self.primary.replicas.sessions_mut() {
             if let Some(build) = &mut peer.build {
                 build.cancel();
@@ -335,6 +338,7 @@ impl Owner {
             self.provider.take(),
             self.primary.replicas.take_sessions(),
             self.shared.partition.lock().unwrap().take(),
+            self.context_sender.take(),
         );
         let partition_disposal = resources
             .2

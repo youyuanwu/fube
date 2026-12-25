@@ -537,6 +537,9 @@ impl NativeRuntimeIntegration {
         self.0.execution.clone()
     }
     pub fn validate(&self) -> Result<()> {
+        self.validated_persistence().map(|_| ())
+    }
+    pub(crate) fn validated_persistence(&self) -> Result<bool> {
         self.0.authority.check()?;
         if !self.0.valid.load(Ordering::Acquire) {
             return Err(Error::Closed);
@@ -546,7 +549,7 @@ impl NativeRuntimeIntegration {
         if state.generation != self.0.binding.generation || state.cancel.is_cancelled() {
             return Err(Error::Closed);
         }
-        Ok(())
+        Ok(state.request.service.persisted)
     }
     pub fn reserve_engine(
         &self,
