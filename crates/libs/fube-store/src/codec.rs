@@ -3,8 +3,12 @@
 
 //! data/tstore/{MetadataOperationData,RedoUndoOperationData}.cpp.
 
+use crate::checkpoint::ValueReference;
 use fube_txn::{Error, OperationData, Result};
-use std::sync::Arc;
+use std::{
+    fs::File,
+    sync::{Arc, OnceLock},
+};
 
 /// SF IStateSerializer for one key or value. All replicas must agree on the
 /// encoding. Reject malformed inputs, including trailing bytes.
@@ -70,14 +74,68 @@ impl TryFrom<u8> for Kind {
 }
 
 #[derive(Clone)]
+pub(crate) enum Value {
+    Memory(Arc<[u8]>),
+    Checkpoint(Arc<CheckpointValue>),
+}
+
+pub(crate) struct CheckpointValue {
+    file: Arc<File>,
+    reference: ValueReference,
+    cached: OnceLock<Arc<[u8]>>,
+}
+
+impl Value {
+    pub fn checkpoint(file: Arc<File>, reference: ValueReference) -> Self {
+        Self::Checkpoint(Arc::new(CheckpointValue {
+            file,
+            reference,
+            cached: OnceLock::new(),
+        }))
+    }
+
+    pub fn resident(&self) -> Option<&Arc<[u8]>> {
+        match self {
+            Self::Memory(bytes) => Some(bytes),
+            Self::Checkpoint(value) => value.cached.get(),
+        }
+    }
+
+    pub fn bytes(&self, cache: bool) -> Result<Arc<[u8]>> {
+        let Self::Checkpoint(value) = self else {
+            return Ok(self.resident().unwrap().clone());
+        };
+        if let Some(bytes) = value.cached.get() {
+            return Ok(bytes.clone());
+        }
+        let bytes = value.reference.read_bytes(&value.file)?.into();
+        if cache {
+            Ok(value.cached.get_or_init(|| bytes).clone())
+        } else {
+            Ok(bytes)
+        }
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct Item {
     pub kind: Kind,
     pub version: i64,
     pub key: Arc<[u8]>,
-    pub value: Option<Arc<[u8]>>,
+    pub value: Option<Value>,
 }
 
 impl Item {
+    pub fn memory_value(&self) -> Result<Option<&Arc<[u8]>>> {
+        match &self.value {
+            None => Ok(None),
+            Some(Value::Memory(bytes)) => Ok(Some(bytes)),
+            Some(Value::Checkpoint(_)) => Err(Error::InvalidInput(
+                "checkpoint reference in TStore operation",
+            )),
+        }
+    }
+
     pub fn encode(&self, transaction: i64) -> Result<(OperationData, OperationData)> {
         let mut header = 1u32.to_le_bytes().to_vec();
         header.extend(transaction.to_le_bytes());
@@ -86,7 +144,7 @@ impl Item {
         let mut counts = [0u8; 8];
         counts[0] = u8::from(self.value.is_some());
         let mut redo = vec![counts.to_vec()];
-        if let Some(value) = &self.value {
+        if let Some(value) = self.memory_value()? {
             redo.push(value.to_vec());
         }
 
@@ -113,7 +171,7 @@ impl Item {
         let value = match redo.segments() {
             [counts] if kind == Kind::Remove && **counts == [0; 8] => None,
             [counts, value] if kind != Kind::Remove && **counts == [1, 0, 0, 0, 0, 0, 0, 0] => {
-                Some(value.clone())
+                Some(Value::Memory(value.clone()))
             }
             _ => return Err(Error::InvalidInput("TStore redo segments")),
         };
@@ -136,7 +194,7 @@ mod tests {
             kind: Kind::Add,
             version: 0,
             key: Arc::from([7]),
-            value: Some(Arc::from([])),
+            value: Some(Value::Memory(Arc::from([]))),
         };
         let (add, empty) = item.encode(19).unwrap();
         item.kind = Kind::Remove;
@@ -146,7 +204,11 @@ mod tests {
         assert!(Item::decode(19, 42, remove.clone(), empty.clone()).is_err());
         assert!(Item::decode(20, 42, add.clone(), empty.clone()).is_err());
         assert_eq!(
-            Item::decode(19, 42, add, empty).unwrap().value.as_deref(),
+            Item::decode(19, 42, add, empty)
+                .unwrap()
+                .memory_value()
+                .unwrap()
+                .map(AsRef::as_ref),
             Some([].as_slice())
         );
         assert!(Item::decode(19, 42, remove, absent)

@@ -3,8 +3,9 @@
 [fube-store](../../crates/libs/fube-store) ports point operations and snapshot
 enumeration from Service Fabric's native `data/tstore`. It is a V2 state provider,
 not a Reliable Dictionary facade or a separate replication engine.
-The service provider is volatile. The [standalone checkpoint API](#standalone-checkpoint-files)
-reads and writes immutable files and [publishes metadata](#metadata-publication-and-recovery)
+The built-in V2 service runtime is volatile. A caller that supplies a persisted
+transactional replicator can use [provider checkpoints](#persisted-provider-callbacks).
+The [standalone checkpoint API](#standalone-checkpoint-files) also works
 independently of replica lifecycle.
 The reference checkout is `887a7e5bd2de155adab9d4a74c68faa9e691ee0f`,
 TStore tree `62adf2537bd9e918a30fec344b4154b6ab4e88e1`.
@@ -35,8 +36,8 @@ result?;
 disposal?;
 ```
 
-Use a transaction created by the same replica. Binding checks the actual V2
-transaction object, not just its ID or role. Use it serially and explicitly
+Use a transaction created by the same replica. As in SF, the caller is
+responsible for this pairing. Use the transaction serially and explicitly
 dispose it, including on failure. Dropping a pending call does not prove
 rollback. `None` is an infinite timeout; zero allows an immediate lock attempt.
 Use finite timeouts for competing upgrades or transactions taking keys in
@@ -62,8 +63,9 @@ does not deserialize the value.
 
 ## Store transaction lifetime
 
-Repeated `create_or_find_transaction` calls for the same live transaction
-share `read_isolation_level()` and `locking_hints()` properties. Their setters
+`create_or_find_transaction` looks up the store session by transaction ID.
+On first use it registers the lock context directly on the supplied transaction.
+Repeated calls share `read_isolation_level()` and `locking_hints()` properties. Their setters
 affect subsequent operations through every binding. Closing a store transaction
 with `view.close()` releases its read locks and invalidates its aliases, not
 the underlying V2 transaction. A later binding gets fresh defaults. Repeated
@@ -204,6 +206,36 @@ this is empty. Native `Store.h:2015-2070,2586-2625,4654-4697` only runs copy
 recovery for persisted stores. Volatile copy installs the snapshot without
 another Rebuild or per-row Adds. Subsequent log replay delivers item changes.
 
+## Persisted provider callbacks
+
+As in SF `Store.h:1557`, Initialize samples the owner's
+`get_has_persisted_state()` capability. A work folder alone does not opt in.
+For a persisted owner, Open locks the existing provider directory. The
+[checkpoint callbacks](../../crates/libs/fube-store/src/persistence.rs) run
+disk work on owned execution outside the store state lock. The caller must
+complete any interrupted publication before Recover, as described below.
+
+Prepare captures changed keys and tombstones at the checkpoint horizon.
+Perform stages those serialized values without re-encoding the application
+values. Complete publishes the metadata and consolidates only covered
+versions. Recovery and secondary redo below the provider checkpoint are
+skipped by **commit** LSN, not operation LSN. An equal commit LSN violates
+the native checkpoint boundary invariant (`Store.h:4031`).
+
+Recover builds a key index with file-backed value references. Count, key
+enumeration and `contains_key` do not fetch values. A point read verifies
+and caches serialized bytes; value cursors and the callback-scoped Rebuild
+iterator load only the rows they advance over without filling that cache.
+Retained versions keep the corresponding file alive. Close and Abort release
+the provider's directory ownership without publishing a pending checkpoint.
+RemoveState removes owned checkpoint files, not unrelated directory contents.
+
+This is provider persistence, not a durable V2 transaction submission path.
+Persisted copy is unsupported rather than falling back to volatile protocol 2.
+The [public provider tests](../../crates/libs/fube-store/tests/support/persistence.rs)
+use a persisted-capability adapter over real V2 transaction ownership and
+dispatch the checkpoint and recovery callbacks directly.
+
 ## Standalone checkpoint files
 
 [`CheckpointFile`](../../crates/libs/fube-store/src/checkpoint.rs) follows
@@ -313,8 +345,7 @@ priority queue of file enumerators.
 Use an exclusive work directory: after validating all current references,
 Recover trims unreferenced GUID-named `.sfk` and `.sfv` files there. It does
 not scan nested directories or delete arbitrary file names. No automatic
-file compaction is implemented. This blocking API is not wired into the
-volatile Store's provider callbacks.
+file compaction is implemented. Volatile providers do not open a metadata table.
 
 ## Verification and limits
 
@@ -358,5 +389,5 @@ cargo test --locked -j1 -p fube-store --test public_store three_replicas_reclaim
 ```
 
 This is not evidence of native binary interoperability. `NoLock` and
-`ReadPast` hints, false-progress undo, durable provider checkpoints, replica restart, backup and
+`ReadPast` hints, false-progress undo, persisted replica restart, backup and
 restore are not implemented. No onebox workload is added by this crate.

@@ -21,7 +21,7 @@ use uuid::Uuid;
 pub struct MetadataTable<K> {
     manifest: Manifest,
     index: BTreeMap<K, (u32, KeyData)>,
-    values: BTreeMap<u32, File>,
+    values: BTreeMap<u32, Arc<File>>,
 }
 
 impl<K: Ord + 'static> MetadataTable<K> {
@@ -109,13 +109,41 @@ impl<K: Ord + 'static> MetadataTable<K> {
             if deleted != row.deleted_entries {
                 return Err(invalid());
             }
-            values.insert(row.file_id, pair.values);
+            values.insert(row.file_id, Arc::new(pair.values));
         }
         Ok(Self {
             manifest,
             index,
             values,
         })
+    }
+
+    pub(crate) fn recovered_items(
+        &self,
+        keys: &dyn StateSerializer<K>,
+    ) -> Result<BTreeMap<K, crate::Item>>
+    where
+        K: Clone,
+    {
+        use crate::codec::{Item, Kind, Value};
+        let mut items = BTreeMap::new();
+        for (key, (id, row)) in &self.index {
+            let (kind, reference) = match row.record {
+                Record::Inserted(value) => (Kind::Add, value),
+                Record::Updated(value) => (Kind::Update, value),
+                Record::Deleted => continue,
+            };
+            items.insert(
+                key.clone(),
+                Item {
+                    kind,
+                    version: row.version,
+                    key: keys.write(key)?.into(),
+                    value: Some(Value::checkpoint(self.values[id].clone(), reference)),
+                },
+            );
+        }
+        Ok(items)
     }
 }
 
@@ -293,6 +321,31 @@ impl<K: Ord + 'static> MetadataManager<K> {
     }
 
     // Only native GUID-named files in this directory are owned by this store.
+    pub(crate) fn remove_state(self) -> Result<()> {
+        let mut paths = self.pair_paths()?;
+        for path in &paths {
+            let stat = path.symlink_metadata()?;
+            if !stat.is_file() || stat.nlink() != 1 {
+                return Err(Error::InvalidInput("unexpected TStore checkpoint path"));
+            }
+        }
+        for path in [
+            self.files.current()?,
+            self.files.temporary()?,
+            self.files.backup()?,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            paths.push(path.to_owned());
+        }
+        for path in paths {
+            fs::remove_file(path)?;
+        }
+        File::open(self.files.path())?.sync_all()?;
+        Ok(())
+    }
+
     fn pair_paths(&self) -> Result<Vec<std::path::PathBuf>> {
         let mut pairs = Vec::new();
         for entry in fs::read_dir(self.files.path())? {

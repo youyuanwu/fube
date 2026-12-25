@@ -145,7 +145,6 @@ impl Registry {
         if transaction.get_is_atomic_operation() || transaction.get_transaction_id() <= 0 {
             return Err(Status::NotImplemented.error());
         }
-        runtime.owner.validate_transaction(transaction)?;
         Ok(runtime)
     }
     pub(crate) fn get(&self, name: &str) -> Result<Arc<dyn IStateProvider2>> {

@@ -449,7 +449,7 @@ pub trait IDataLossHandler: Send + Sync + 'static {
 /// [Interface](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/common/ITransactionalReplicator.h#L12-L64);
 /// [open ordering](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/TransactionalReplicator.cpp#L257-L334).
 pub trait ITransactionalReplicator:
-    IStateProviderMap + ITransactionManager + IVersionManager + std::any::Any
+    IStateProviderMap + ITransactionManager + IVersionManager
 {
     /// Observe logging primary read-granted/nonprimary applied-barrier consistency.
     ///

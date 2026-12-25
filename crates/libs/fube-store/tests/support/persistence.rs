@@ -1,0 +1,310 @@
+use super::*;
+use fube_store::checkpoint::MetadataManager;
+use std::{fs, path::PathBuf, sync::Weak};
+
+// Only the provider under test has a persistent work folder.
+struct Owner {
+    inner: Arc<dyn ITransactionalReplicator>,
+    provider: Mutex<Weak<Map>>,
+    directory: PathBuf,
+}
+
+type Data = Option<OperationData>;
+type Context = Option<Arc<dyn OperationContext>>;
+type Tx = Arc<dyn Transaction>;
+type Time = Option<Duration>;
+
+macro_rules! forward {
+    ($($name:ident($($arg:ident: $ty:ty),*) -> $result:ty;)*) => {
+        $(fn $name(&self, $($arg: $ty),*) -> $result {
+            self.inner.$name($($arg),*)
+        })*
+    };
+}
+
+impl ITransactionVersionManager for Owner {
+    forward! {
+        register() -> ApiFuture<'_, i64>;
+        unregister(version: i64) -> Result<()>;
+    }
+}
+impl IVersionManager for Owner {
+    forward! {
+        try_remove_checkpoint(old: i64, next: i64) -> ApiFuture<'_, ()>;
+        try_remove_version(id: i64, old: i64, next: i64) -> Result<TryRemoveVersionResult>;
+    }
+}
+impl ITransactionManager for Owner {
+    forward! {
+        get_role() -> ReplicaRole;
+        create_transaction() -> Result<Tx>;
+        create_atomic_operation() -> Result<Arc<dyn AtomicOperation>>;
+        create_atomic_redo_operation() -> Result<Arc<dyn AtomicRedoOperation>>;
+        single_operation_transaction_abort_unlock(id: i64, context: &dyn OperationContext) -> Result<()>;
+        error_if_state_provider_is_not_registered(id: i64, tx: i64) -> Result<()>;
+        begin_transaction(tx: &dyn Transaction, m: Data, u: Data, r: Data, id: i64, c: Context) -> Result<()>;
+        begin_transaction_async(tx: Tx, m: Data, u: Data, r: Data, id: i64, c: Context) -> ApiFuture<'_, i64>;
+        add_operation(tx: &dyn Transaction, m: Data, u: Data, r: Data, id: i64, c: Context) -> Result<()>;
+        add_atomic_operation(tx: Arc<dyn AtomicOperation>, m: Data, u: Data, r: Data, id: i64, c: Context) -> ApiFuture<'_, i64>;
+        add_atomic_redo_operation(tx: Arc<dyn AtomicRedoOperation>, m: Data, r: Data, id: i64, c: Context) -> ApiFuture<'_, i64>;
+        commit_transaction(tx: Tx) -> ApiFuture<'_, i64>;
+        abort_transaction(tx: Tx) -> ApiFuture<'_, i64>;
+    }
+}
+impl IStateProviderMap for Owner {
+    fn get(&self, name: &str) -> Result<Arc<dyn IStateProvider2>> {
+        let store = self
+            .provider
+            .lock()
+            .unwrap()
+            .upgrade()
+            .ok_or(Error::Closed)?;
+        assert_eq!(name, store.get_name());
+        Ok(store)
+    }
+    forward! {
+        add(tx: Tx, name: String, ty: String, init: Data, time: Time, cancel: Cancellation) -> ApiFuture<'_, ()>;
+        remove(tx: Tx, name: String, time: Time, cancel: Cancellation) -> ApiFuture<'_, ()>;
+        create_enumerator(parents: bool) -> Result<Arc<dyn IStateProviderEnumerator>>;
+        get_or_add(tx: Tx, name: String, ty: String, init: Data, time: Time, cancel: Cancellation) -> ApiFuture<'_, GetOrAddResult>;
+    }
+}
+impl ITransactionalReplicator for Owner {
+    fn get_has_persisted_state(&self) -> bool {
+        true
+    }
+    forward! {
+        get_is_readable() -> bool;
+        get_stateful_partition() -> Arc<dyn IStatefulServicePartition>;
+        get_last_stable_sequence_number() -> Result<i64>;
+        get_last_committed_sequence_number() -> Result<i64>;
+        get_current_epoch() -> Result<Epoch>;
+        register_transaction_change_handler(handler: Arc<dyn ITransactionChangeHandler>) -> Result<()>;
+        unregister_transaction_change_handler() -> Result<()>;
+        register_state_manager_change_handler(handler: Arc<dyn IStateManagerChangeHandler>) -> Result<()>;
+        unregister_state_manager_change_handler() -> Result<()>;
+        backup(handler: Arc<dyn IBackupCallbackHandler>) -> ApiFuture<'_, BackupInfo>;
+        backup_with_options(handler: Arc<dyn IBackupCallbackHandler>, option: BackupOption, time: Time, cancel: Cancellation) -> ApiFuture<'_, BackupInfo>;
+        restore(path: PathBuf) -> ApiFuture<'_, ()>;
+        restore_with_options(path: PathBuf, policy: RestorePolicy, time: Time, cancel: Cancellation) -> ApiFuture<'_, ()>;
+    }
+}
+
+impl Owner {
+    fn new(f: &Fixture) -> Arc<Self> {
+        let directory = std::env::temp_dir().join(format!("store-provider-{}", Uuid::new_v4()));
+        fs::create_dir(&directory).unwrap();
+        Arc::new(Self {
+            inner: f.root(),
+            provider: Mutex::default(),
+            directory,
+        })
+    }
+
+    async fn open(self: &Arc<Self>, f: &Fixture) -> Arc<Map> {
+        let factory = StoreFactory::new(
+            TYPE.into(),
+            f.native.execution(),
+            Arc::new(Int32Serializer),
+            f.buffers.clone(),
+        );
+        let store = factory
+            .create_store(&FactoryArguments {
+                name: NAME.into(),
+                type_name: TYPE.into(),
+                partition_id: f.native.identity().partition_id,
+                replica_id: 1,
+                state_provider_id: 42,
+                initialization_parameters: None,
+            })
+            .unwrap();
+        let owner: Arc<dyn ITransactionalReplicator> = self.clone();
+        store
+            .initialize(Arc::downgrade(&owner), &self.directory, None)
+            .unwrap();
+        store.open(Cancellation::default()).await.unwrap();
+        *self.provider.lock().unwrap() = Arc::downgrade(&store);
+        store
+    }
+
+    async fn replay(&self, store: &Map, commit: i64, key: i32, value: Option<u8>) -> Result<()> {
+        let tx = self.create_transaction()?;
+        tx.set_commit_sequence_number(commit)?;
+        let mut header = 1_u32.to_le_bytes().to_vec();
+        header.extend(tx.get_transaction_id().to_le_bytes());
+        header.extend([u8::from(value.is_none()), 1]);
+        let metadata = OperationData::new(vec![header, key.to_le_bytes().to_vec()])?;
+        let mut redo = vec![u64::from(value.is_some()).to_le_bytes().to_vec()];
+        if let Some(byte) = value {
+            redo.push(BufferSerializer.write(&vec![byte])?);
+        }
+        let result = store
+            .apply(
+                1,
+                tx.clone(),
+                ApplyContext::RecoveryRedo,
+                Some(metadata),
+                Some(OperationData::new(redo)?),
+            )
+            .await;
+        tx.dispose()?;
+        if let Some(context) = result? {
+            store.unlock(context.as_ref())?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.directory).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lazy_restart_reads_only_requested_values() {
+    let f = Fixture::primary(Uuid::new_v4()).await;
+    let owner = Owner::new(&f);
+    let store = owner.open(&f).await;
+    store
+        .recover_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    owner.replay(&store, 1, 7, Some(70)).await.unwrap();
+    owner.replay(&store, 2, 8, Some(80)).await.unwrap();
+    store.prepare_checkpoint(3).unwrap();
+    owner.replay(&store, 4, 7, None).await.unwrap();
+    store
+        .perform_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    store
+        .complete_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    assert_eq!(store.count(), 1);
+    store.close(Cancellation::default()).await.unwrap();
+
+    let store = owner.open(&f).await;
+    let reads = || f.buffers.0.load(Ordering::Relaxed);
+    let before = reads();
+    store
+        .recover_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    assert_eq!(store.count(), 2);
+    assert!(store.get_current_state().is_err());
+    assert!(store.begin_setting_current_state().await.is_err());
+    owner.replay(&store, 2, 7, Some(99)).await.unwrap();
+    assert!(owner.replay(&store, 3, 7, Some(99)).await.is_err());
+    store
+        .change_role(ReplicaRole::Primary, Cancellation::default())
+        .await
+        .unwrap();
+    let tx = owner.create_transaction().unwrap();
+    let view = store.create_or_find_transaction(tx.clone()).unwrap();
+    assert!(view
+        .contains_key(&7, None, Cancellation::default())
+        .await
+        .unwrap());
+    view.set_read_isolation_level(ReadIsolationLevel::Snapshot);
+    let mut keys = view.create_key_enumerator(None, None).await.unwrap();
+    assert!(keys.move_next().unwrap());
+    assert_eq!(*keys.current().unwrap(), 7);
+    let mut cursor = view.create_enumerator(None, None).await.unwrap();
+    assert_eq!(reads(), before);
+    assert!(cursor.move_next(Cancellation::default()).await.unwrap());
+    assert_eq!(cursor.current().unwrap(), (&7, (1, &vec![70])));
+    assert_eq!(reads(), before + 1);
+    assert_eq!(
+        view.conditional_get(&8, None, Cancellation::default())
+            .await
+            .unwrap(),
+        Some((2, vec![80]))
+    );
+    let path = fs::read_dir(&owner.directory)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().unwrap() == "sfv")
+        .unwrap();
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[4] ^= 1;
+    bytes[9] ^= 1;
+    fs::write(&path, bytes).unwrap();
+    // Point reads cache verified bytes. Cursor reads don't retain them.
+    assert_eq!(
+        view.conditional_get(&8, None, Cancellation::default())
+            .await
+            .unwrap(),
+        Some((2, vec![80]))
+    );
+    assert!(view
+        .conditional_get(&7, None, Cancellation::default())
+        .await
+        .is_err());
+    tx.dispose().unwrap();
+    store.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cold_complete_installs_incremental_tombstones_before_rebuild() {
+    let f = Fixture::primary(Uuid::new_v4()).await;
+    let owner = Owner::new(&f);
+    let store = owner.open(&f).await;
+    store
+        .recover_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    owner.replay(&store, 1, 7, Some(1)).await.unwrap();
+    owner.replay(&store, 2, 8, Some(2)).await.unwrap();
+    store.prepare_checkpoint(3).unwrap();
+    store
+        .perform_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    store
+        .complete_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    owner.replay(&store, 4, 7, None).await.unwrap();
+    store.prepare_checkpoint(5).unwrap();
+    store
+        .perform_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    store.abort();
+
+    let store = owner.open(&f).await;
+    let changes = Arc::new(Recorder::default());
+    store.set_dictionary_change_handler(Some(changes.clone()));
+    let before = f.buffers.0.load(Ordering::Relaxed);
+    store
+        .complete_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    assert_eq!(f.buffers.0.load(Ordering::Relaxed), before);
+    store
+        .recover_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    assert_eq!(*changes.rebuilds.lock().unwrap(), [vec![(8, (2, vec![2]))]]);
+    assert_eq!(f.buffers.0.load(Ordering::Relaxed), before + 1);
+    assert!(changes.events.lock().unwrap().is_empty());
+    store.close(Cancellation::default()).await.unwrap();
+    {
+        let mut manager =
+            MetadataManager::open(&owner.directory, Arc::new(Int32Serializer)).unwrap();
+        manager.recover_checkpoint().unwrap();
+        let table = manager.current().unwrap();
+        assert_eq!(table.checkpoint_lsn(), 5);
+        assert_eq!(table.files()[&2].total_entries, 1);
+        assert_eq!(table.files()[&2].deleted_entries, 1);
+    }
+    let store = owner.open(&f).await;
+    store
+        .recover_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    store.remove_state(Cancellation::default()).await.unwrap();
+    assert_eq!(fs::read_dir(&owner.directory).unwrap().count(), 0);
+}

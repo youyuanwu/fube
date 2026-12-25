@@ -298,12 +298,16 @@ impl<K: Ord + 'static> CheckpointFile<K> {
 
 impl ValueReference {
     fn read<V: 'static>(&self, file: &File, serializer: &dyn StateSerializer<V>) -> Result<V> {
+        serializer.read(&self.read_bytes(file)?)
+    }
+
+    pub(crate) fn read_bytes(&self, file: &File) -> Result<Vec<u8>> {
         let mut bytes = vec![0; self.size as usize];
         file.read_exact_at(&mut bytes, self.offset)?;
         if crc64(&bytes) != self.checksum {
             return Err(Error::InvalidInput("TStore value checksum mismatch"));
         }
-        serializer.read(&bytes)
+        Ok(bytes)
     }
 }
 

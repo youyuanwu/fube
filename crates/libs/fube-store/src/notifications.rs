@@ -64,7 +64,7 @@ pub trait IDictionaryChangeHandler<K, V>: Send + Sync + 'static {
 }
 
 /// Ordered live (key, (commit LSN, value)) rows borrowed for one rebuild
-/// callback. Volatile state needs no asynchronous file reads.
+/// callback. Persistent rows load verified bytes only when advanced.
 pub struct RebuiltState<'a, K, V> {
     rows: std::slice::Iter<'a, Item>,
     keys: &'a dyn StateSerializer<K>,
@@ -79,10 +79,11 @@ impl<K: 'static, V: 'static> Iterator for RebuiltState<'_, K, V> {
             let bytes = row
                 .value
                 .as_ref()
-                .ok_or(Error::InvalidInput("deleted TStore rebuild row"))?;
+                .ok_or(Error::InvalidInput("deleted TStore rebuild row"))?
+                .bytes(false)?;
             Ok((
                 self.keys.read(&row.key)?,
-                (row.version, self.values.read(bytes)?),
+                (row.version, self.values.read(&bytes)?),
             ))
         })
     }

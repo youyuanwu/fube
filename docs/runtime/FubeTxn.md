@@ -200,11 +200,11 @@ map. SF's source retries failed End calls while eligible.
 ## Provider ownership
 
 `TransactionBase::AddLockContext` is independent of write admission: primary
-and secondary transactions can both register disposal work. For the volatile
-runtime, the Rust-only `extensions::add_provider_lock_context` helper checks
-the replica's transaction object before delegating to that operation. The
-registry uses the same check before accepting transactional mutations.
-No transaction-manager lookup is exposed on the native interfaces.
+and secondary transactions can both register disposal work. TStore registers
+its lock context directly on the supplied transaction (`Store.h:378-395`,
+`TransactionBase.cpp:243-247`). The caller must use the transaction with the
+replica that issued it. Neither session binding nor registry write entry
+looks up the issuing transaction manager.
 
 The registry coordinates transactions, replay and copy packets. The metadata
 manager owns provider identities, pending and deleted rows, child staging,

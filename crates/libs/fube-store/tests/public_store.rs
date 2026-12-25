@@ -24,6 +24,9 @@ use std::{
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
+#[path = "support/persistence.rs"]
+mod persistence;
+
 const NAME: &str = "fabric:/store";
 const TYPE: &str = "IntBufferStore";
 const INITIAL: Epoch = Epoch {
@@ -712,29 +715,34 @@ async fn callback_error_fails_apply_instead_of_reporting_commit_success() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn foreign_transaction_cannot_bind_to_another_primary() {
-    let local = Fixture::primary(Uuid::new_v4()).await;
-    let other = Fixture::primary(Uuid::new_v4()).await;
-    let tx = local.root().create_transaction().unwrap();
-    assert!(other
-        .store()
-        .create_or_find_transaction(tx.clone())
-        .is_err());
-    assert!(other
-        .root()
-        .remove(tx.clone(), NAME.into(), None, Cancellation::default())
-        .await
-        .is_err());
-    let view = local
+async fn supplied_transaction_releases_store_locks_without_a_replica_owner_lookup() {
+    let issuer = Fixture::primary(Uuid::new_v4()).await;
+    let target = Fixture::primary(Uuid::new_v4()).await;
+    let tx = issuer.root().create_transaction().unwrap();
+    let reader = target
         .store()
         .create_or_find_transaction(tx.clone())
         .unwrap();
-    view.add(1, vec![1], None, Cancellation::default())
+    assert!(!reader
+        .contains_key(&1, None, Cancellation::default())
+        .await
+        .unwrap());
+
+    let (writer, view) = target.begin();
+    let immediate = Some(Duration::ZERO);
+    assert_eq!(
+        view.add(1, vec![1], immediate, Cancellation::default())
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Timeout
+    );
+    tx.dispose().unwrap();
+    view.add(1, vec![1], immediate, Cancellation::default())
         .await
         .unwrap();
-    commit(&tx).await;
-    assert_eq!(local.store().count(), 1);
-    assert_eq!(other.store().count(), 0);
+    commit(&writer).await;
+    assert_eq!(target.store().count(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
