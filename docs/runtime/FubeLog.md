@@ -36,6 +36,38 @@ then the four leading LSNs. It excludes header padding and the I/O payload.
 Reads use a fixed 4 KiB buffer even for wrapped metadata. A valid header
 alone does not establish that a record is live, complete or recoverable.
 
+## Offline physical recovery
+
+`recover_physical_log()` returns `None` for a zero-filled ring. Otherwise it
+returns the highest correctly placed header found, the last accepted physical
+record and the stream directory through that record. `directory.next_lsn` is
+the first byte after the recovered prefix. The file is never truncated or
+repaired. Only use this on a quiescent file.
+
+The offline search scans the ring in 64 KiB pages, skipping sparse holes with
+Linux `SEEK_DATA` when supported. This trades the native chunk binary search
+for a linear scan of allocated space without assuming a particular allocation
+pattern. Each candidate must map to its actual file position and pass the
+common record checks. Recovery then:
+
+1. Searches the final queued-write-depth window for the first gap in a run
+   of consecutive records. Parallel writes after a gap do not extend the run.
+2. Checks the uncertain records starting at the writer's highest observed
+   completion (or zero). Default and logical KTL user streams require the
+   24-byte verification header, signature and CRC64 over the full I/O buffer,
+   including across a ring wrap. Physical and per-stream checkpoints have
+   no user I/O buffer. Unknown user verifiers return `Unsupported`.
+3. Stops before a failed payload verification, then recovers stream limits
+   from the accepted record's physical checkpoint. Earlier records outside
+   the uncertain window are not exhaustively payload-verified.
+
+This reader fails closed on ambiguous damage: a nonzero ring with no valid
+header, a malformed nonzero sparse hole, or a missing or damaged completion
+anchor is an error, not a new empty log. Even a header beyond a hole can
+carry evidence of an earlier completion. This is stricter than native paths
+that can report an empty log after an initial CRC failure. A recovered
+physical record is **not** a logical stream flush marker or a V2 commit.
+
 ## Physical stream directory
 
 `recover_stream_directory(completed_lsn)` takes the **starting byte LSN**
@@ -69,6 +101,7 @@ under `src/prod/ktl/src/`:
 | `logger/src/KtlLog.AsyncCreateLog.cpp`, `logger/src/KtlLogRecovery.cpp` | Size rounding, master placement and validation precedence |
 | `logger/src/KtlLog.cpp`, `logger/src/KtlLogStream.AsyncWriteStream.cpp` | Stream slot states and physical checkpoint capture |
 | `logger/src/KtlLogRecovery.cpp`, `logger/src/InternalKtlLogger.cpp` | Completed-prefix stream limits and inclusive truncation positions |
+| `logger/src/KtlLogRecovery.cpp`, `logger/src/KtlLog.AsyncMountLog.cpp` | Write-depth window, completed-record anchor and user verification |
 | `src/kchecksum.cpp` | Incremental `KChecksum::Crc64`, not CRC32 or CRC64-ECMA |
 
 Run `cargo test --locked -p fube-log`. The checksum vectors in the tests
@@ -78,9 +111,15 @@ CRC routines with ABI adapters and `-fshort-wchar`. The probe also validated
 both Rust-created masters and produced a wrapped record read by Rust.
 A separate native layout probe verified the two-slot initial physical
 checkpoint checksum (248 checked bytes in one 4 KiB block).
+The wrapped-payload test uses the checksum from native `KtlLogVerify`
+(`src/prod/src/ktllogger/sys/ktlshim/LLRecord.cpp`) over two 4 KiB elements
+using a buffer adapter. A subprocess test syncs a fixture prefix, writes the
+next header and only half its payload, then exits without running destructors.
+Reopening recovers the prefix and leaves the torn record untouched. This
+tests process interruption, not device power loss or an application restart.
 The ordinary tests require neither Clang nor an SF checkout.
 
-This checks the file format, not a mount by a running KTL logger. Automatic
-tail discovery, user payload verification, per-stream ASN index recovery,
+This checks the file format, not a mount by a running KTL logger. Per-stream
+ASN index recovery, application-defined verification callbacks,
 record writes, shared/dedicated overlay metadata, logical flush markers and
 truncation are not implemented.

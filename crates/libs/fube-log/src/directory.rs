@@ -72,16 +72,7 @@ impl RvdContainer {
         let header = self.read_record(lsn, |header, offset, chunk| {
             if header.stream_id != CHECKPOINT_STREAM_ID {
                 if offset == 0 {
-                    // Both user records and per-stream checkpoints extend
-                    // RvdLogRecordHeader by at least 40 bytes.
-                    if chunk.len() < 40 {
-                        return Err(invalid("short RVD user stream record"));
-                    }
-                    match u32::from_le_bytes(chunk[..4].try_into().unwrap()) {
-                        0 => {}
-                        1 if header.io_buffer_size == 0 => {}
-                        _ => return Err(invalid("invalid RVD user stream record kind or payload")),
-                    }
+                    header.user_metadata(chunk)?;
                 }
                 return Ok(());
             }

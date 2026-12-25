@@ -8,7 +8,7 @@ use std::io::{Error, ErrorKind};
 
 const FORMAT: Uuid = Uuid::from_u128(0x1f1b95f3_4563_4530_a26a_8e17436ede58);
 const CHECKSUM: usize = 1144;
-const SPARSE: u32 = 1;
+pub(super) const SPARSE: u32 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Geometry {

@@ -6,4 +6,5 @@ license = "MIT"
 description = "Service Fabric KTL physical log container format"
 
 [dependencies]
+libc.workspace = true
 uuid.workspace = true

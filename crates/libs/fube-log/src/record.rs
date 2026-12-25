@@ -25,6 +25,19 @@ impl RecordHeader {
     pub(super) fn end(&self) -> u64 {
         self.lsn + u64::from(self.header_size) + u64::from(self.io_buffer_size)
     }
+
+    // Both user record kinds have a 40-byte extension. Stream checkpoints
+    // carry no user data and do not invoke the registered verification callback.
+    pub(super) fn user_metadata<'a>(&self, first: &'a [u8]) -> Result<Option<&'a [u8]>> {
+        let user = first
+            .get(40..)
+            .ok_or_else(|| invalid("short RVD user stream record"))?;
+        match u32::from_le_bytes(first[..4].try_into().unwrap()) {
+            0 => Ok(Some(user)),
+            1 if self.io_buffer_size == 0 => Ok(None),
+            _ => Err(invalid("invalid RVD user stream record kind or payload")),
+        }
+    }
 }
 
 impl RvdContainer {

@@ -202,63 +202,83 @@ fn validates_native_two_pass_record_crc_across_ring_wrap() {
     );
 }
 
+mod recovery;
+
+const CP: (Uuid, Uuid) = (
+    Uuid::from_u128(0xc9dc46e5_b669_4a25_a9e2_0dff3d95c163),
+    Uuid::from_u128(0x4d92bfd4_169d_4cd7_8229_9e9ba0108d67),
+);
+const USER: (Uuid, Uuid) = (ID, Uuid::from_u128(0x1234));
+const NULL: u64 = u64::MAX;
+
+fn row(stream: (Uuid, Uuid), limits: [u64; 3]) -> [u8; 56] {
+    let mut bytes = [0; 56];
+    bytes[..16].copy_from_slice(&stream.0.to_bytes_le());
+    bytes[16..32].copy_from_slice(&stream.1.to_bytes_le());
+    for (slot, lsn) in bytes[32..].as_chunks_mut::<8>().0.iter_mut().zip(limits) {
+        *slot = lsn.to_le_bytes();
+    }
+    bytes
+}
+
+fn table(rows: &[[u8; 56]]) -> Vec<u8> {
+    let mut data = (rows.len() as u64).to_le_bytes().to_vec();
+    data.extend_from_slice(rows.as_flattened());
+    data
+}
+
+fn write(
+    file: &File,
+    lsn: u64,
+    stream: (Uuid, Uuid),
+    links: [u64; 2],
+    payload_size: u32,
+    metadata: &[u8],
+) {
+    write_record(
+        file,
+        lsn,
+        stream,
+        [NULL, links[0], links[1]],
+        payload_size,
+        metadata,
+    );
+}
+
+fn write_record(
+    file: &File,
+    lsn: u64,
+    stream: (Uuid, Uuid),
+    links: [u64; 3],
+    payload_size: u32,
+    metadata: &[u8],
+) {
+    let length = 128 + metadata.len();
+    let size = length.next_multiple_of(BLOCK);
+    let mut bytes = vec![0; size];
+    bytes[..8].copy_from_slice(&lsn.to_le_bytes());
+    for (slot, link) in bytes[8..32].as_chunks_mut::<8>().0.iter_mut().zip(links) {
+        *slot = link.to_le_bytes();
+    }
+    bytes[32..48].copy_from_slice(&ID.to_bytes_le());
+    bytes[48..52].copy_from_slice(&[1, 0, 1, 0]);
+    bytes[56..72].copy_from_slice(&fixture().signature);
+    bytes[72..88].copy_from_slice(&stream.0.to_bytes_le());
+    bytes[88..104].copy_from_slice(&stream.1.to_bytes_le());
+    bytes[104..108].copy_from_slice(&(size as u32).to_le_bytes());
+    bytes[108..112].copy_from_slice(&payload_size.to_le_bytes());
+    bytes[112..116].copy_from_slice(&(metadata.len() as u32).to_le_bytes());
+    bytes[128..length].copy_from_slice(metadata);
+    let checksum = crc64(crc64(0, &bytes[32..length]), &bytes[..32]);
+    bytes[120..128].copy_from_slice(&checksum.to_le_bytes());
+    for (index, block) in bytes.as_chunks::<BLOCK>().0.iter().enumerate() {
+        let offset = (lsn + (index * BLOCK) as u64) % SPACE;
+        file.write_all_at(block, BLOCK as u64 + offset).unwrap();
+    }
+}
+
 mod directory {
     use super::*;
-
-    const CP: (Uuid, Uuid) = (
-        Uuid::from_u128(0xc9dc46e5_b669_4a25_a9e2_0dff3d95c163),
-        Uuid::from_u128(0x4d92bfd4_169d_4cd7_8229_9e9ba0108d67),
-    );
-    const USER: (Uuid, Uuid) = (ID, Uuid::from_u128(0x1234));
-    const NULL: u64 = u64::MAX;
-
-    fn row(stream: (Uuid, Uuid), limits: [u64; 3]) -> [u8; 56] {
-        let mut bytes = [0; 56];
-        bytes[..16].copy_from_slice(&stream.0.to_bytes_le());
-        bytes[16..32].copy_from_slice(&stream.1.to_bytes_le());
-        for (slot, lsn) in bytes[32..].as_chunks_mut::<8>().0.iter_mut().zip(limits) {
-            *slot = lsn.to_le_bytes();
-        }
-        bytes
-    }
-
-    fn table(rows: &[[u8; 56]]) -> Vec<u8> {
-        let mut data = (rows.len() as u64).to_le_bytes().to_vec();
-        data.extend_from_slice(rows.as_flattened());
-        data
-    }
-
-    fn write(
-        file: &File,
-        lsn: u64,
-        stream: (Uuid, Uuid),
-        links: [u64; 2],
-        payload_size: u32,
-        metadata: &[u8],
-    ) {
-        let length = 128 + metadata.len();
-        let size = length.next_multiple_of(BLOCK);
-        let mut bytes = vec![0; size];
-        bytes[..8].copy_from_slice(&lsn.to_le_bytes());
-        bytes[8..16].copy_from_slice(&NULL.to_le_bytes());
-        bytes[16..24].copy_from_slice(&links[0].to_le_bytes());
-        bytes[24..32].copy_from_slice(&links[1].to_le_bytes());
-        bytes[32..48].copy_from_slice(&ID.to_bytes_le());
-        bytes[48..52].copy_from_slice(&[1, 0, 1, 0]);
-        bytes[56..72].copy_from_slice(&fixture().signature);
-        bytes[72..88].copy_from_slice(&stream.0.to_bytes_le());
-        bytes[88..104].copy_from_slice(&stream.1.to_bytes_le());
-        bytes[104..108].copy_from_slice(&(size as u32).to_le_bytes());
-        bytes[108..112].copy_from_slice(&payload_size.to_le_bytes());
-        bytes[112..116].copy_from_slice(&(metadata.len() as u32).to_le_bytes());
-        bytes[128..length].copy_from_slice(metadata);
-        let checksum = crc64(crc64(0, &bytes[32..length]), &bytes[..32]);
-        bytes[120..128].copy_from_slice(&checksum.to_le_bytes());
-        for (index, block) in bytes.as_chunks::<BLOCK>().0.iter().enumerate() {
-            let offset = (lsn + (index * BLOCK) as u64) % SPACE;
-            file.write_all_at(block, BLOCK as u64 + offset).unwrap();
-        }
-    }
 
     #[test]
     fn first_checkpoint_and_completed_prefix_with_uncheckpointed_truncation() {
