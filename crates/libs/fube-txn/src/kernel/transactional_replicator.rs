@@ -271,15 +271,17 @@ impl TransactionalReplicator {
         let previous = crate::ITransactionManager::get_role(self.logging.as_ref());
         match (self.storage, previous, role) {
             (RuntimeStorage::Memory(_), _, _)
-            | (RuntimeStorage::Ktl(OpenMode::New), Unknown | IdleSecondary, IdleSecondary)
-            | (
-                RuntimeStorage::Ktl(OpenMode::New),
-                IdleSecondary | ActiveSecondary,
-                ActiveSecondary,
-            ) => Ok(()),
-            // A reopened or demoted replica may need false-progress undo.
+            | (RuntimeStorage::Ktl(_), Unknown | IdleSecondary, IdleSecondary)
+            | (RuntimeStorage::Ktl(_), IdleSecondary | ActiveSecondary, ActiveSecondary) => Ok(()),
+            // A primary cannot bypass the standby copy negotiation on demotion.
             _ => Err(Status::NotImplemented.error()),
         }
+    }
+    pub(super) fn validate_full_copy_target(&self) -> Result<()> {
+        if matches!(self.storage, RuntimeStorage::Ktl(OpenMode::Existing)) {
+            return Err(Status::NotImplemented.error());
+        }
+        Ok(())
     }
     pub(super) fn copy_context(&self) -> Result<CopyContext> {
         if self.removing_state() {

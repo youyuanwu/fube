@@ -470,10 +470,15 @@ Both join a write quorum of two and receive live updates. After abrupt
 process exit, the parent reopens the secondary in standby, promotes it,
 checks every value and commit LSN, then commits another update.
 
+`public_ktl_standby_rejoins` removes a secondary from membership, closes it,
+and reopens the same files with a newer incarnation. It checks matching
+and lagging histories, no extra Rebuild, only missing change notifications,
+the original KTL stream identity and continued quorum writes.
+
 `public_ktl_cold_removal` starts a fresh model host with Drop or Abort as
 its first command. It covers process exit with a live primary and simulates
 interrupted deletion by marking the log and removing selected files before
-exit. It checks Rebuild, duplicate cleanup and sibling log preservation. Run all three with:
+exit. It checks Rebuild, duplicate cleanup and sibling log preservation. Run these with:
 
 ```sh
 cargo test --locked -j1 -p fube-store --test public_store public_ktl -- --test-threads=1
@@ -525,5 +530,5 @@ cargo test --locked -j1 -p fube-store --test public_store three_replicas_reclaim
 ```
 
 This is not evidence of native binary interoperability. `NoLock` and
-`ReadPast` hints, false-progress undo, persisted secondary rejoin and live failover, backup and
+`ReadPast` hints, false-progress undo, divergent rejoin and live failover, backup and
 restore are not implemented. No onebox workload is added by this crate.

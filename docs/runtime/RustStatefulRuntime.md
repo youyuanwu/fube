@@ -273,6 +273,12 @@ not reopen the participants. Both roles stay Unknown and access is denied,
 even if the request describes the old primary. `ReplicatorGetStatus` can
 sample recovered progress. A later `UpdateConfiguration` performs promotion,
 catch-up and endpoint publication; current configuration completes the transition.
+For secondary rejoin, `ReplicaOpen` with Idle for the same incarnation
+reuses the open service, replicator and replication endpoint. RAP changes
+the replicator role and then the service role without another Open or data-loss
+callback (`ReconfigurationAgentProxy.cpp:360-442`). Duplicate Idle opens
+reply without repeating those callbacks. After Build, `UpdateConfiguration`
+activates the secondary.
 
 Normal Close preserves state. For a persisted Drop or Abort without a live
 owner, RAP opens the service with `Existing`, then opens the replicator
@@ -405,7 +411,7 @@ built the deployed SF binaries.
 
 | Native reference | Scope of the Rust implementation |
 | --- | --- |
-| `ReconfigurationAgentProxy.cpp`, `ProxyActionsList.cpp` | Volatile and persisted New, persisted standby reopen, primary promotion and cold Drop/Abort. No persisted access-revocation notification. |
+| `ReconfigurationAgentProxy.cpp`, `ProxyActionsList.cpp` | Volatile and persisted New, persisted standby reopen, Idle rejoin, primary promotion and cold Drop/Abort. No persisted access-revocation notification. |
 | `ProxyActionsList.ConcurrentExecutionCompatibilityLookupTable.cpp`, `ReplicatorOperationManager.cpp` | Per-unit gates and directional callback checks, not the full native action-list scheduler. In particular the Rust planner does not admit a membership refresh while demotion still has mismatched roles. |
 | `FailoverUnitProxy.ReplicatorCatchupReplicaSetAsyncOperation.cpp` | Write quorum for promotion, All for both demotion waits. No negotiation of the native catch-up-specific-quorum extension. |
 | `FailoverUnitProxy.ReplicatorOnDataLossAsyncOperation.cpp` | Changed-state progress and transient faults are covered by [controlled callbacks](../../crates/libs/fube-runtime/src/stateful_control_tests.rs), not by the empty-state deployment. |

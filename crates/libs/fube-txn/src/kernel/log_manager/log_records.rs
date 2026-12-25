@@ -133,7 +133,7 @@ impl LogRecords {
     ) -> Result<Option<Vec<Vec<u8>>>> {
         let mut segments = Vec::new();
         let mut bytes = 0;
-        let mut append = |record: &Record| -> Result<bool> {
+        let mut append = |record: &Record, segments: &mut Vec<Vec<u8>>| -> Result<bool> {
             if record.lsn < self.starting
                 || (record.lsn == self.starting
                     && !matches!(record.kind, RecordKind::UpdateEpoch { .. }))
@@ -168,7 +168,7 @@ impl LogRecords {
                         continue;
                     }
                     if let Some(node) = &entry.logical {
-                        if !append(node.record())? {
+                        if !append(node.record(), &mut segments)? {
                             break;
                         }
                     }
@@ -178,21 +178,19 @@ impl LogRecords {
             Source::Durable(reader) => {
                 'read: while self.position < reader.end {
                     let records = reader.read(self.position).await?;
-                    let mut copied = false;
                     for frame in records {
                         if frame.data.is_logical() {
                             let record = Record {
                                 lsn: frame.lsn,
                                 kind: logical_kind(&frame.data)?,
                             };
-                            if !append(&record)? {
+                            if !append(&record, &mut segments)? {
                                 break 'read;
                             }
-                            copied = true;
                         }
                         self.position = frame.next_position;
                     }
-                    if copied {
+                    if !segments.is_empty() {
                         break;
                     }
                 }

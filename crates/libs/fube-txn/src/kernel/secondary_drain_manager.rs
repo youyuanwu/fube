@@ -173,6 +173,9 @@ impl SecondaryDrainManager {
             return Ok(());
         };
         let stage = CopyHeader::decode_operation(&header.get_data()?)?.stage;
+        if stage == Stage::State {
+            replicator.validate_full_copy_target()?;
+        }
         self.acknowledge(header, "copy")?;
         match stage {
             Stage::None => {

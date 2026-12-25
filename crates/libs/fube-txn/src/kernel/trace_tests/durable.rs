@@ -382,7 +382,7 @@ async fn head_stays_before_the_completed_checkpoints_pending_begin_even_after_co
 }
 
 #[tokio::test]
-async fn durable_partial_copy_includes_bootstrap_epoch_but_not_later_writes_or_rejoins() {
+async fn durable_partial_copy_preserves_epoch_and_only_sends_the_missing_suffix() {
     let (manager, point, _file) = durable(ProcessingRole::Primary).await;
     let log = &manager.log.inner;
     let fresh = log.copy_context(2, manager.tail()).unwrap();
@@ -395,8 +395,8 @@ async fn durable_partial_copy_includes_bootstrap_epoch_but_not_later_writes_or_r
     assert!(marker.result.wait().await.is_ok());
     let mut records = log.pin_copy(1, manager.tail(), &fresh).unwrap().unwrap();
     assert!(records.checkpoint().is_none());
-    let mut retained = log.copy_context(2, manager.tail()).unwrap();
-    pressure_bytes(&manager, &point, 1, true, 32).await;
+    let retained = log.copy_context(2, manager.tail()).unwrap();
+    pressure_bytes(&manager, &point, 1, true, 100_000).await;
     let limit = (1024, 1 << 20);
     let batch = records
         .next_batch(manager.tail(), limit)
@@ -410,13 +410,39 @@ async fn durable_partial_copy_includes_bootstrap_epoch_but_not_later_writes_or_r
         .await
         .unwrap()
         .is_none());
-    // A matching non-bootstrap prefix and a divergent longer history both
-    // need retained-target support, not a forced Full copy.
-    for tail in [1, manager.tail() + 1] {
-        retained.tail = tail;
-        let error = log.pin_copy(1, manager.tail(), &retained).err().unwrap();
-        assert!(Status::NotImplemented.matches(&error));
+    let mut suffix = log.pin_copy(1, manager.tail(), &retained).unwrap().unwrap();
+    assert!(suffix.checkpoint().is_none());
+    let mut copied = Vec::new();
+    while let Some(batch) = suffix.next_batch(manager.tail(), limit).await.unwrap() {
+        let decoded = Record::decode_batch(&OperationData::new(batch).unwrap()).unwrap();
+        copied.extend(decoded.iter().map(|r| r.lsn));
     }
+    assert_eq!(copied, [1, 2, 3]);
+    let mut retained = log.copy_context(2, manager.tail()).unwrap();
+    assert!(log
+        .pin_copy(1, manager.tail(), &retained)
+        .unwrap()
+        .is_none());
+    // The first bounded disk read contains only covered operations. It
+    // must not look like EOS or hide an epoch at the shared tail.
+    let next_epoch = crate::Epoch {
+        configuration_number: 3,
+        ..epoch
+    };
+    let next = manager.update_epoch(next_epoch, 3, 9, 43).unwrap().unwrap();
+    manager.flush(Ok(()));
+    assert!(next.result.wait().await.is_ok());
+    let mut retry = log.pin_copy(1, manager.tail(), &retained).unwrap().unwrap();
+    let batch = retry
+        .next_batch(manager.tail(), limit)
+        .await
+        .unwrap()
+        .unwrap();
+    let decoded = Record::decode_batch(&OperationData::new(batch).unwrap()).unwrap();
+    assert_eq!(decoded, [next.node.record().clone()]);
+    retained.tail += 1;
+    let error = log.pin_copy(1, manager.tail(), &retained).err().unwrap();
+    assert!(Status::NotImplemented.matches(&error));
     assert!(manager
         .information(InformationEvent::Closed)
         .unwrap()

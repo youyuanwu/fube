@@ -205,12 +205,22 @@ impl LogManager {
             CopyMode::Partial {
                 source,
                 target: target_lsn,
-            } if target.is_brand_new() => {
-                // A fresh replica needs the entire retained logical suffix,
-                // including UpdateEpoch records sharing its bootstrap LSN.
-                (disk.head.position, source.min(target_lsn), None)
+            } => {
+                let starting = source.min(target_lsn);
+                // Start strictly before the shared LSN to include same-LSN
+                // epoch changes. During a flush the worker owns the indices.
+                let start = disk
+                    .writer
+                    .as_ref()
+                    .and_then(|writer| {
+                        writer.indices().values().rev().find(|index| {
+                            index.position >= disk.head.position && index.lsn < starting
+                        })
+                    })
+                    .map_or(disk.head.position, |index| index.position);
+                (start, starting, None)
             }
-            _ => return Err(Status::NotImplemented.error()),
+            CopyMode::FalseProgress { .. } => return Err(Status::NotImplemented.error()),
         };
         disk.readers.retain(|pin| pin.strong_count() != 0);
         if disk.readers.len() >= MAX_READERS {
@@ -248,9 +258,12 @@ impl LogManager {
     }
 
     pub(super) fn durable_copy_vector(&self) -> Option<Vec<ProgressEntry>> {
-        let state = self.state.lock().unwrap();
-        let disk = state.durable.as_ref()?;
-        disk.copy.as_ref().map(|_| disk.vector.clone())
+        self.state
+            .lock()
+            .unwrap()
+            .durable
+            .as_ref()
+            .map(|disk| disk.vector.clone())
     }
 
     pub(super) fn should_throttle_secondary(&self) -> bool {

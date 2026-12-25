@@ -2,7 +2,7 @@
 
 `fube-txn` ports Service Fabric's ordinary transaction, logging and state
 provider algorithms to Rust. It runs **volatile stateful replicas**,
-[KTL primaries](#local-ktl-primary) and [fresh KTL secondaries](#durable-secondary-build)
+[KTL primaries](#local-ktl-primary) and [KTL secondaries](#durable-secondary-build)
 on the [classic V1 replicator](FubeData.md).
 The service supplies providers;
 V2 supplies the transaction decision, ordered replay and checkpoint protocol.
@@ -470,6 +470,8 @@ deleted-provider cleanup remains disabled.
 ### Durable secondary Build
 
 A persisted service can open a new idle secondary with `RuntimeStorage::Ktl(OpenMode::New)`.
+An existing replica first [reopens in standby](RustStatefulRuntime.md#persisted-open-and-standby).
+An Idle `ReplicaOpen` then starts a new drain on the recovered objects.
 The primary uses ordinary V1 Build. The target drains copy before replication
 and keeps application access fenced until the ActiveSecondary transition
 waits for copy and provider role callbacks. Each live ACK waits for the
@@ -480,13 +482,18 @@ The KTL source reports the marked progress vector, logical head epoch and
 LSN, and flushed tail. It requires a real target context; only volatile
 copy synthesizes an empty target. The [copy stream](../../crates/libs/fube-txn/src/kernel/copy_stream.rs)
 uses the shared progress-vector comparison. Equal histories need no copy.
-For a fresh target (initial progress vector and tail LSN 1), ordinary
-Partial copy pins the retained head through the selected marked end and
-sends only log records. This includes epoch changes at the starting LSN.
+For a lagging target on a shared history, Partial copy pins the latest
+available index strictly before the shared LSN, or the retained head, through
+the selected marked end. It skips covered operations, including entire disk
+read batches, but includes epoch changes at the shared LSN. The receiver
+checks those epochs against the recovered progress vector and continues its
+existing writer. Neither None nor Partial replaces the log or recopies providers.
+
+A fresh target (initial progress vector and tail LSN 1) can also use Partial.
 If the source has truncated the required history, comparison selects Full.
-Reopened secondary histories, primary demotion to secondary and false-progress
-undo are unsupported. Unsupported Partial or false-progress decisions are
-not converted to Full.
+Full installation is limited to new targets: a reopened replica rejects it
+before starting provider replacement. Primary demotion to secondary and
+false-progress undo remain unsupported.
 
 For Full copy, the source pins the last completed checkpoint's replay
 position and captures the marked byte end under the log lock. A transaction
@@ -833,7 +840,7 @@ atomic and redo-only execution, managed formats, backup/restore, public
 transaction and state-manager change handlers, and Reliable Collections.
 [Dictionary notifications](FubeStore.md#dictionary-change-notifications) are
 provider callbacks, not replicator change handlers. Persisted failover still
-requires reconciliation of existing and potentially divergent histories.
+requires reconciliation of divergent histories.
 
 ## Verification
 

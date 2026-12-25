@@ -157,7 +157,8 @@ impl Default for TransactionalReplicatorSettings {
 /// releases native retained registry locks, including after read-only commit.
 ///
 /// Persisted Build supports fresh idle secondaries through Full or ordinary
-/// Partial copy. Rejoining existing secondary histories, persisted failover,
+/// Partial copy and reopened standbys through None or Partial copy.
+/// Full replacement of an existing replica, persisted failover,
 /// atomic/redo-only execution, managed/false-progress formats, restore,
 /// backup and change-handler products are explicitly unsupported.
 /// This is source-derived offline integration, not executed native-binary,

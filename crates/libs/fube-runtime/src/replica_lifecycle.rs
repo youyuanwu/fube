@@ -6,6 +6,7 @@ use fube_core::protocol::STATE_CHANGED_ON_DATA_LOSS;
 enum OpenPlan {
     Ignore,
     Reply(Result<()>),
+    ResumeIdle,
     Install,
 }
 
@@ -90,6 +91,15 @@ impl State {
             {
                 Ok(OpenPlan::Reply(Ok(())))
             }
+            ReplicaLifecycle::Open
+                if self.request.service.persisted
+                    && role == ReplicaRole::IdleSecondary
+                    && status.service_role == ReplicaRole::Unknown
+                    && status.replicator_role == ReplicaRole::Unknown
+                    && self.can_start_exclusive() =>
+            {
+                Ok(OpenPlan::ResumeIdle)
+            }
             ReplicaLifecycle::Open => Ok(OpenPlan::Ignore),
             ReplicaLifecycle::Closed
                 if !self.open_retry
@@ -158,6 +168,33 @@ impl Registry {
             OpenPlan::Reply(result) => {
                 return self.reply(unit, reply, request, result.err(), None).await;
             }
+            OpenPlan::ResumeIdle => {
+                // StatefulServiceReopen already opened both participants. The
+                // subsequent ReplicaOpen runs only the remaining Idle actions.
+                let (generation, cancel) = {
+                    let mut state = unit.state.lock().unwrap();
+                    if !Self::admit_epoch(&mut state, &request)? {
+                        return Ok(());
+                    }
+                    let mut status = state.status.lock().unwrap();
+                    status.lifecycle = ReplicaLifecycle::Opening;
+                    status.minimum_replica_set_size = usize::try_from(request.service.minimum)
+                        .map_err(|_| Error::Protocol("invalid stateful minimum size"))?;
+                    (state.generation, state.cancel.clone())
+                };
+                let outcome = self
+                    .change_role(
+                        unit,
+                        role,
+                        api_epoch(&request.unit.current).primary(),
+                        cancel.clone(),
+                    )
+                    .await
+                    .map(|()| OpenOutcome::Opened);
+                return self
+                    .finish_open(unit, request, reply, generation, &cancel, outcome)
+                    .await;
+            }
             OpenPlan::Install => {}
         }
         #[cfg(test)]
@@ -175,7 +212,15 @@ impl Registry {
         };
         self.execution.set_current_generation(opening.generation);
         let outcome = self.open_participants(unit, &request, role, &opening).await;
-        self.finish_open(unit, request, opening, outcome).await
+        self.finish_open(
+            unit,
+            request,
+            opening.reply,
+            opening.generation,
+            &opening.cancel,
+            outcome,
+        )
+        .await
     }
 
     fn install_generation(
@@ -398,10 +443,12 @@ impl Registry {
         &self,
         unit: &Unit,
         request: w::ProxyRequest,
-        opening: Opening,
+        reply: ProxyReplyKind,
+        generation: u64,
+        cancel: &Cancellation,
         outcome: Result<OpenOutcome>,
     ) -> Result<()> {
-        let cancelled = opening.cancel.is_cancelled();
+        let cancelled = cancel.is_cancelled();
         if let Err(error) = &outcome {
             let (replicator, service, reporting) = {
                 let mut state = unit.state.lock().unwrap();
@@ -434,7 +481,7 @@ impl Registry {
         }
         let disposed = {
             let mut state = unit.state.lock().unwrap();
-            if state.generation != opening.generation {
+            if state.generation != generation {
                 return Err(Error::Protocol("stale stateful Open completion"));
             }
             state.operation = NativeServiceOperation::None;
@@ -471,7 +518,7 @@ impl Registry {
             ),
             Err(error) => (Some(error), None),
         };
-        self.reply(unit, opening.reply, request, error, api).await
+        self.reply(unit, reply, request, error, api).await
     }
 
     pub(super) async fn close(&self, unit: &Unit, request: w::ProxyRequest) -> Result<()> {
@@ -519,7 +566,16 @@ impl Registry {
                 .open_participants(unit, &request, ReplicaRole::None, &opening)
                 .await
             {
-                return self.finish_open(unit, request, opening, Err(error)).await;
+                return self
+                    .finish_open(
+                        unit,
+                        request,
+                        opening.reply,
+                        opening.generation,
+                        &opening.cancel,
+                        Err(error),
+                    )
+                    .await;
             }
             unit.state.lock().unwrap().revoke();
         }

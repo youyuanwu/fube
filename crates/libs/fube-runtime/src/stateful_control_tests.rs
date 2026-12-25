@@ -1319,6 +1319,49 @@ async fn failed_cold_drop_or_abort_is_not_acknowledged_as_removed_and_can_retry(
 }
 
 #[tokio::test]
+async fn persisted_replica_open_idle_reuses_standby_participants_and_endpoint() {
+    let mut h = Harness::new().await;
+    let calls = register(&h);
+    let mut open = request(&h, 2, 1, 20);
+    open.service.persisted = true;
+    open.local.current_role = NativeReplicaRole::Secondary;
+    open.local.state = NativeReplicaState::StandBy;
+    h.send("StatefulServiceReopen", &open).await;
+    let standby: ProxyReply =
+        from_slice(&h.receive("StatefulServiceReopenReply").await.body).unwrap();
+    assert_eq!(standby.error.error, 0);
+    open.local.current_role = NativeReplicaRole::Idle;
+    open.local.state = NativeReplicaState::InBuild;
+    open.unit.current.configuration += 1 << 32;
+    for _ in 0..2 {
+        h.send("ReplicaOpen", &open).await;
+        let reply: ProxyReply = from_slice(&h.receive("ReplicaOpenReply").await.body).unwrap();
+        assert_eq!(reply.error.error, 0);
+        assert_eq!(
+            reply.local.replication_endpoint,
+            standby.local.replication_endpoint
+        );
+    }
+    assert_eq!(*calls.open_modes.lock().unwrap(), [OpenMode::Existing]);
+    assert_eq!(
+        *calls.events.lock().unwrap(),
+        [
+            "create",
+            "serviceOpen",
+            "replicatorOpen",
+            "replicatorIdle",
+            "serviceIdle"
+        ]
+    );
+    assert_eq!(
+        calls.partitions.lock().unwrap()[0].access_status().unwrap(),
+        (N, N)
+    );
+    h.send("ReplicaClose", &open).await;
+    h.receive("ReplicaCloseReply").await;
+}
+
+#[tokio::test]
 async fn persisted_reopen_stays_on_standby_across_duplicates_status_and_close() {
     let mut h = Harness::new().await;
     let calls = register(&h);

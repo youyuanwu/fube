@@ -272,7 +272,11 @@ async fn public_ktl_new_secondary_build_replicate_and_recover() {
         let unsupported = reopened
             .owner
             .replicator()
-            .change_role(INITIAL, ReplicaRole::IdleSecondary, Cancellation::default())
+            .change_role(
+                INITIAL,
+                ReplicaRole::ActiveSecondary,
+                Cancellation::default(),
+            )
             .await
             .unwrap_err();
         assert_eq!(unsupported.native_result_code() as u32, 0x80004001);
@@ -292,6 +296,120 @@ async fn public_ktl_new_secondary_build_replicate_and_recover() {
         reopened.host.drop_replica().await.unwrap();
         assert!(!folder.join(format!("Log_{partition}_2.SFLog")).exists());
         assert!(folder.join(format!("Log_{partition}_1.SFLog")).is_file());
+        fs::remove_dir_all(folder).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_ktl_standby_rejoins_matching_and_lagging_histories() {
+    use fube_log::RvdWriter;
+    use fube_txn::storage::{InformationEvent, PhysicalLogReader, RecordData, Recovery};
+    use ReplicaRole::{ActiveSecondary, IdleSecondary};
+
+    for missing in [0, 3] {
+        let partition = Uuid::new_v4();
+        let folder = std::env::temp_dir().join(format!("store-rejoin-{partition}"));
+        fs::create_dir(&folder).unwrap();
+        let (primary, mut receipts) = checkpointed_primary(partition, &folder).await;
+        let target = Fixture::start_with_settings(
+            partition,
+            2,
+            IdleSecondary,
+            INITIAL,
+            None,
+            ReplicaStart::Persisted,
+            Some(folder.clone()),
+        )
+        .await;
+        primary.build(&target).await;
+        let joined = primary.change_membership(INITIAL, &[], &[&target]).await;
+        write_batch(&primary, &mut receipts, 7..=8).await;
+        verify_replicas([&primary, &target], INITIAL, &receipts).await;
+        let reduced = primary.change_membership(joined, &[&target], &[]).await;
+        let tail = target.owner.get_last_committed_sequence_number().unwrap();
+        drop(target);
+        let path = folder.join(format!("Log_{partition}_2.SFLog"));
+        let original = RvdWriter::resume(&path, partition)
+            .unwrap()
+            .dedicated_stream(&path)
+            .unwrap();
+        write_batch(&primary, &mut receipts, 9..=8 + missing).await;
+        let changes = Arc::new(Recorder::default());
+        let standby = Fixture::start_with_settings(
+            partition,
+            2,
+            ActiveSecondary,
+            reduced,
+            Some(changes.clone()),
+            ReplicaStart::Reopen,
+            Some(folder.clone()),
+        )
+        .await;
+        standby.host.get_status().await.unwrap();
+        assert_eq!(standby.native.status().unwrap().progress.last, tail);
+        assert_eq!(
+            primary.owner.get_last_committed_sequence_number().unwrap() == tail,
+            missing == 0
+        );
+        assert_eq!(standby.owner.get_role(), ReplicaRole::Unknown);
+        assert!(!standby.owner.get_is_readable());
+        let rebuilds = changes.rebuilds.lock().unwrap().len();
+        changes.events.lock().unwrap().clear();
+        standby.host.open_idle().await.unwrap();
+        assert_eq!(standby.owner.get_role(), IdleSecondary);
+        assert!(standby.owner.create_transaction().is_err());
+        primary.build(&standby).await;
+        primary.change_membership(reduced, &[], &[&standby]).await;
+        verify_replicas([&primary, &standby], INITIAL, &receipts).await;
+        assert_eq!(changes.rebuilds.lock().unwrap().len(), rebuilds);
+        assert_eq!(
+            changes
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, lsn, _, _)| *lsn)
+                .collect::<Vec<_>>(),
+            (9..=8 + missing)
+                .map(|marker| receipts.commits[&marker])
+                .collect::<Vec<_>>()
+        );
+        assert!(!folder
+            .join(format!("Log_{partition}_2_Backup.SFLog"))
+            .exists());
+        let live = 9 + missing;
+        write_batch(&primary, &mut receipts, live..=live).await;
+        verify_replicas([&primary, &standby], INITIAL, &receipts).await;
+        drop(standby);
+        drop(primary);
+        {
+            let log = RvdWriter::resume(&path, partition).unwrap();
+            log.check_dedicated(&path, original).unwrap();
+            let reader = PhysicalLogReader::new(log.recovered_logical_stream(original).unwrap());
+            let Recovery::Replay(plan) = reader.recover().unwrap() else {
+                panic!()
+            };
+            assert!(plan.info().tail_lsn >= receipts.commits[&live]);
+            // CopyNone has no log stage. Partial marks exactly one boundary
+            // after the recovered prefix, before accepting live replication.
+            let copied: Vec<_> = reader
+                .records()
+                .map(Result::unwrap)
+                .filter(|r| {
+                    r.lsn > tail
+                        && matches!(
+                            r.data,
+                            RecordData::Information(InformationEvent::CopyFinished)
+                        )
+                })
+                .collect();
+            assert_eq!(copied.len(), usize::from(missing != 0));
+            if let Some(record) = copied.first() {
+                assert!(
+                    (receipts.commits[&(live - 1)]..receipts.commits[&live]).contains(&record.lsn)
+                );
+            }
+        }
         fs::remove_dir_all(folder).unwrap();
     }
 }

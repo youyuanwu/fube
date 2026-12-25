@@ -213,7 +213,7 @@ impl Fixture {
         let (send, recv) = oneshot::channel();
         let source = ReplicaSource {
             replica_id: id,
-            native_incarnation: id + 10,
+            native_incarnation: id + 10 + i64::from(start == ReplicaStart::Reopen),
             node_id: [id as u8; 16],
             node_instance: 1,
         };

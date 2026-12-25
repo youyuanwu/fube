@@ -193,6 +193,7 @@ record!(ReplicaMessage {
 
 enum Action {
     Open,
+    OpenIdle,
     Close,
     RemoveReplica(NativeProxyFlags),
     Configure(NativeReplicaSetConfiguration),
@@ -343,7 +344,7 @@ impl Host {
         .await
     }
     /// Reopen retains the configuration role in the request but leaves the
-    /// participants on standby until a separate UpdateConfiguration.
+    /// participants on standby until ReplicaOpen (Idle) or UpdateConfiguration.
     pub async fn start_replica(
         partition: uuid::Uuid,
         source: ReplicaSource,
@@ -520,6 +521,10 @@ impl Host {
     }
     pub async fn change_role(&self, role: ReplicaRole) -> Result<()> {
         self.request(Action::Role(role)).await
+    }
+    /// Send ReplicaOpen for an already reopened standby, without recreating it.
+    pub async fn open_idle(&self) -> Result<()> {
+        self.request(Action::OpenIdle).await
     }
     pub async fn change_epoch(&self, epoch: fube_runtime::Epoch) -> Result<()> {
         self.request(Action::Epoch(epoch)).await
@@ -833,12 +838,17 @@ async fn serve(
                 }
                 assert!(pending.len() < 32, "model native command bound");
                 let closing = matches!(command.action, Action::Close);
-                let mut request = match command.action { Action::Open | Action::Close | Action::RemoveReplica(_) => local.as_ref().unwrap().clone(), _ => control(local.as_ref().unwrap()) };
+                let mut request = match command.action { Action::Open | Action::OpenIdle | Action::Close | Action::RemoveReplica(_) => local.as_ref().unwrap().clone(), _ => control(local.as_ref().unwrap()) };
                 let action = match command.action {
                     Action::Open => {
                         // Model startup is one final native Open attempt, even if its frame is retried.
                         request.flags = NativeProxyFlags::ABORT;
                         if start == ReplicaStart::Reopen { "StatefulServiceReopen" } else { "ReplicaOpen" }
+                    },
+                    Action::OpenIdle => {
+                        request.local.current_role = NativeReplicaRole::Idle;
+                        request.local.state = NativeReplicaState::InBuild;
+                        "ReplicaOpen"
                     },
                     Action::Close => "ReplicaClose",
                     Action::RemoveReplica(flags) => {

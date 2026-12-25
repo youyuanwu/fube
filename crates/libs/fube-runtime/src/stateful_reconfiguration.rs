@@ -152,7 +152,7 @@ impl Registry {
         }
     }
 
-    fn admit_epoch(state: &mut State, request: &w::ProxyRequest) -> Result<bool> {
+    pub(super) fn admit_epoch(state: &mut State, request: &w::ProxyRequest) -> Result<bool> {
         if stale(&state.request, request) || !state.valid.load(Ordering::Acquire) {
             return Ok(false);
         }
@@ -174,6 +174,11 @@ impl Registry {
         state.request.local.current_role = request.local.current_role;
         state.request.local.previous_role = request.local.previous_role;
         state.request.local.state = request.local.state;
+        // Only ReplicaOpen carries a service description; configuration
+        // controls deliberately leave it empty.
+        if request.service.stateful {
+            state.request.service = request.service.clone();
+        }
         if let Some(reporting) = &state.reporting {
             reporting.update(&state.request);
         }
