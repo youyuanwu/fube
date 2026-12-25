@@ -1,7 +1,6 @@
 use super::*;
 use crate::{
     kernel::{
-        checkpoint_manager::CheckpointManager,
         log_manager::DurableLog,
         log_truncation_manager::LogTruncationManager,
         point_provider::{CallbackKind, CallbackPlan},
@@ -25,14 +24,14 @@ impl Drop for File {
     }
 }
 
-async fn durable(role: ProcessingRole) -> (Arc<KernelManager>, Arc<PointProvider>, File) {
+async fn durable(role: ProcessingRole) -> (Arc<LoggingReplicator>, Arc<PointProvider>, File) {
     durable_with_size(role, 1 << 20).await
 }
 
 async fn durable_with_size(
     role: ProcessingRole,
     size: u64,
-) -> (Arc<KernelManager>, Arc<PointProvider>, File) {
+) -> (Arc<LoggingReplicator>, Arc<PointProvider>, File) {
     let id = Uuid::new_v4();
     let file = File(
         std::env::temp_dir().join(format!("kernel-{id}")),
@@ -75,30 +74,31 @@ async fn durable_with_size(
     })
     .unwrap();
     directory.set_local_callbacks(registry.clone());
-    let manager = KernelManager::established(
+    let manager = LoggingReplicator::established(
         directory,
         Arc::new(ControlledLower::new(2)),
         role,
         0,
         Arc::new(RetryRuntime::default()),
     );
+    manager.configure_checkpoints(policy);
     manager.log.install_durable(DurableLog {
         writer,
         registry,
         files,
-        checkpoints: CheckpointManager::new(&manager, policy),
+        checkpoints: manager.checkpoints().unwrap().clone(),
         vector,
         pending_head: None,
     });
     (manager, point, file)
 }
 
-async fn pressure(manager: &KernelManager, point: &PointProvider, key: i64, stabilize: bool) {
+async fn pressure(manager: &LoggingReplicator, point: &PointProvider, key: i64, stabilize: bool) {
     pressure_bytes(manager, point, key, stabilize, 530_000).await;
 }
 
 async fn pressure_bytes(
-    manager: &KernelManager,
+    manager: &LoggingReplicator,
     point: &PointProvider,
     key: i64,
     stabilize: bool,
@@ -126,7 +126,9 @@ async fn pressure_bytes(
     tx.dispose().unwrap();
 }
 
-async fn checkpoint(manager: &KernelManager) -> Arc<crate::kernel::processor::Activity> {
+async fn checkpoint(
+    manager: &LoggingReplicator,
+) -> Arc<crate::kernel::logging_replicator::Activity> {
     let tail = manager.tail();
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
@@ -153,9 +155,10 @@ async fn checkpoint(manager: &KernelManager) -> Arc<crate::kernel::processor::Ac
 #[tokio::test]
 async fn a_flush_covers_only_the_buffered_prefix_on_both_logs() {
     let (disk, _, _file) = durable(ProcessingRole::Secondary).await;
-    let memory = KernelManager::fresh(
+    let memory = LoggingReplicator::fresh(
         ProviderDirectory::preinitialized([], None).unwrap(),
         Arc::new(RetryRuntime::default()),
+        None,
     );
     memory.open_memory(512 * 1024).unwrap();
     memory.set_role(crate::ReplicaRole::ActiveSecondary);
@@ -305,7 +308,6 @@ async fn old_secondary_chain_waits_for_the_replicated_end_then_checkpoints() {
     let begin = checkpoint(&manager).await;
     assert!(manager
         .checkpoints()
-        .unwrap()
         .unwrap()
         .pending_checkpoint()
         .is_some());

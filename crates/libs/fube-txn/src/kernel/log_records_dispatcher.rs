@@ -6,7 +6,7 @@
 //! the queue; only independent transaction chains within a group overlap.
 
 use super::{
-    checkpoint::await_all, operation_processor::OperationProcessor, processor::Activity,
+    checkpoint::await_all, logging_replicator::Activity, operation_processor::OperationProcessor,
     record::RecordKind, version::Completion,
 };
 use crate::{ApiFuture, Result, TransactionId};

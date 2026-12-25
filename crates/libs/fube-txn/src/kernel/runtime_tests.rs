@@ -1,8 +1,8 @@
 //! Admission, replication and group commit through a runtime-created V1 replicator.
 use super::{
     controlled_lower::ControlledLower,
+    logging_replicator::{LoggingReplicator, ProcessingRole},
     point_provider::{PointEvent, PointProvider},
-    processor::{KernelManager, ProcessingRole},
     provider::ProviderDirectory,
     runtime_lower::RuntimeLower,
     transaction::RetryRuntime,
@@ -124,7 +124,7 @@ struct Fixture {
     lower: Arc<dyn IPrimaryReplicator>,
     state: Arc<dyn IStateReplicator>,
     native: NativeRuntimeIntegration,
-    manager: Arc<KernelManager>,
+    manager: Arc<LoggingReplicator>,
     runtime: Arc<RuntimeLower>,
     provider: Arc<PointProvider>,
 }
@@ -154,7 +154,7 @@ impl Fixture {
             None,
         )
         .unwrap();
-        let manager = KernelManager::established(
+        let manager = LoggingReplicator::established(
             directory,
             Arc::new(ControlledLower::new(2)),
             ProcessingRole::Primary,
@@ -1186,7 +1186,7 @@ async fn flush_extraction_and_dispatch_enqueue_cannot_be_overtaken() {
         None,
     )
     .unwrap();
-    let manager = KernelManager::established(
+    let manager = LoggingReplicator::established(
         directory,
         Arc::new(ControlledLower::new(2)),
         ProcessingRole::Primary,

@@ -10,7 +10,7 @@ use super::{
     ProgressEntry, RecordKind, Status, Writer,
 };
 use crate::{
-    kernel::processor::KernelManager,
+    kernel::logging_replicator::LoggingReplicator,
     storage::{AsyncPhysicalLogWriter, Operation, RecordData},
     Error, Result,
 };
@@ -98,7 +98,7 @@ impl LogManager {
     // admissions may already be in the map but cannot pass this Prepare fence.
     async fn begin_checkpoint(
         &self,
-        manager: &Arc<KernelManager>,
+        manager: &Arc<LoggingReplicator>,
         writer: &mut AsyncPhysicalLogWriter,
         position: u64,
     ) -> Result<()> {
@@ -194,7 +194,7 @@ impl LogManager {
         Ok(())
     }
 
-    pub(in crate::kernel) async fn drain_durable(&self, manager: &Arc<KernelManager>) {
+    pub(in crate::kernel) async fn drain_durable(&self, manager: &Arc<LoggingReplicator>) {
         let mut writer = self
             .state
             .lock()
@@ -349,7 +349,7 @@ impl LogManager {
         }
     }
 
-    fn publish_durable(&self, manager: &KernelManager, count: usize, result: Result<()>) {
+    fn publish_durable(&self, manager: &LoggingReplicator, count: usize, result: Result<()>) {
         let launch = self.state.lock().unwrap().publish(manager, count, result);
         self.changed.notify_waiters();
         if launch {

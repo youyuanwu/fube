@@ -6,10 +6,10 @@
 use crate::{
     kernel::{
         registry::RegistrySettings,
-        runtime::{ReplicaRuntime, RuntimeConfig, RuntimeStorage},
+        transactional_replicator::{RuntimeConfig, RuntimeStorage},
     },
-    Error, IDataLossHandler, IStateProvider2Factory, IStatefulServicePartition,
-    ITransactionalReplicator, Result,
+    Error, IDataLossHandler, IStateProvider2Factory, IStatefulServicePartition, Result,
+    TransactionalReplicator,
 };
 use fube_data::{extensions::ReplicationEndpointOptions, Settings};
 use fube_runtime::extensions::NativeRuntimeIntegration;
@@ -75,15 +75,15 @@ impl Default for VolatileRuntimeSettings {
     }
 }
 
-/// Volatile transactional service owner and its public composite.
+/// Volatile service construction and public composite.
 ///
 /// Construct during the stateful replica's `open` callback with the runtime-
-/// issued native binding. Retain this owner in that service replica through
+/// issued native binding. Retain the returned `Arc` in that service replica through
 /// native Close/Abort; return [`Self::into_service_replicator`] as the canonical
 /// `IPrimaryReplicator`. The composite delegates lower-first Open/role/Close/Abort
 /// and owns the upper lifecycle; one normally constructed lower remains authority.
 ///
-/// [`Self::transactional_replicator`] exposes ordinary transactions and primary
+/// [`crate::ITransactionalReplicator`] exposes ordinary transactions and primary
 /// Add/GetOrAdd/Get/Remove/enumeration using the supplied provider factory. The
 /// initial registry is empty; normal null-context Full Build constructs copied
 /// providers through that same factory. No test-only provider or Host is needed
@@ -100,11 +100,7 @@ impl Default for VolatileRuntimeSettings {
 /// restore, backup and change-handler products are explicitly unsupported.
 /// This is source-derived offline integration, not executed native-binary,
 /// mixed-native or collection-product qualification.
-#[derive(Clone)]
-pub struct VolatileTransactionalReplicator {
-    runtime: Arc<ReplicaRuntime>,
-}
-impl VolatileTransactionalReplicator {
+impl TransactionalReplicator {
     /// Create the callback-ready composition; application readiness awaits native
     /// Open/bootstrap/role or copy completion and native partition access.
     ///
@@ -121,7 +117,7 @@ impl VolatileTransactionalReplicator {
         factory: Arc<dyn IStateProvider2Factory>,
         data_loss: Arc<dyn IDataLossHandler>,
         config: VolatileRuntimeSettings,
-    ) -> Result<Self> {
+    ) -> Result<Arc<Self>> {
         if !(512 * 1024..=16 * 1024 * 1024).contains(&config.memory_bytes)
             || config.work_folder.as_os_str().is_empty()
         {
@@ -129,42 +125,32 @@ impl VolatileTransactionalReplicator {
                 "invalid volatile runtime allocation/work folder",
             ));
         }
-        Ok(Self {
-            runtime: ReplicaRuntime::create(
-                partition,
-                native,
-                endpoint,
-                settings,
-                RuntimeConfig {
-                    log_settings: config.log,
-                    registry: Some(RegistrySettings {
-                        factory,
-                        metadata: vec![],
-                    }),
-                    providers: vec![],
-                    work_folder: config.work_folder,
-                    storage: RuntimeStorage::Memory(config.memory_bytes),
-                    data_loss,
-                },
-            )?,
-        })
-    }
-
-    /// Obtain the existing transaction/provider registry facade.
-    ///
-    /// Retain the service owner as documented above; this handle alone does not
-    /// replace its native lifecycle ownership or grant partition access.
-    pub fn transactional_replicator(&self) -> Arc<dyn ITransactionalReplicator> {
-        self.runtime.owner.clone()
+        Self::create_with_config(
+            partition,
+            native,
+            endpoint,
+            settings,
+            RuntimeConfig {
+                log_settings: config.log,
+                registry: Some(RegistrySettings {
+                    factory,
+                    metadata: vec![],
+                }),
+                providers: vec![],
+                work_folder: config.work_folder,
+                storage: RuntimeStorage::Memory(config.memory_bytes),
+                data_loss,
+            },
+        )
     }
 
     /// Obtain the actual public composite common/primary control returned by
     /// service Open. No lower engine/data or execution accessor is exposed.
     pub fn replicator(&self) -> Arc<dyn IPrimaryReplicator> {
-        self.runtime.composite()
+        self.composite()
     }
     /// Box the same composite for the stateful service's Open return contract.
     pub fn into_service_replicator(&self) -> Box<dyn IPrimaryReplicator> {
-        Box::new((*self.runtime.composite()).clone())
+        Box::new((*self.composite()).clone())
     }
 }

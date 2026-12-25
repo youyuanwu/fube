@@ -11,10 +11,10 @@ mod durable;
 
 use super::{
     controlled_lower::ControlledLower,
+    logging_replicator::{LoggingReplicator, ProcessingRole},
     map::RecordNode,
     named,
     point_provider::{ApplyPlan, CaptureResult, PointContext, PointEvent, PointProvider},
-    processor::{KernelManager, ProcessingRole},
     provider::{NamedContext, ProviderDirectory, ProviderMode, RegistryCallbacks, REGISTRY_ID},
     record::{Record, RecordKind},
     status::Status,
@@ -40,12 +40,12 @@ fn fixture_with(
     role: ProcessingRole,
     covered: i64,
     retry: Arc<RetryRuntime>,
-) -> (Arc<KernelManager>, Arc<PointProvider>) {
+) -> (Arc<LoggingReplicator>, Arc<PointProvider>) {
     let point = PointProvider::preinitialized("fabric:/point");
     let provider: Arc<dyn IStateProvider2> = point.clone();
     let directory = ProviderDirectory::preinitialized([(7, provider)], None).unwrap();
     (
-        KernelManager::established(
+        LoggingReplicator::established(
             directory,
             Arc::new(ControlledLower::new(2)),
             role,
@@ -55,7 +55,7 @@ fn fixture_with(
         point,
     )
 }
-fn fixture() -> (Arc<KernelManager>, Arc<PointProvider>) {
+fn fixture() -> (Arc<LoggingReplicator>, Arc<PointProvider>) {
     fixture_with(
         ProcessingRole::Primary,
         0,
@@ -65,7 +65,7 @@ fn fixture() -> (Arc<KernelManager>, Arc<PointProvider>) {
 fn lsns(nodes: Vec<Arc<RecordNode>>) -> Vec<i64> {
     nodes.iter().map(|node| node.lsn()).collect()
 }
-fn log(manager: &KernelManager) -> Vec<(char, i64, Option<i64>)> {
+fn log(manager: &LoggingReplicator) -> Vec<(char, i64, Option<i64>)> {
     manager
         .records()
         .iter()
@@ -139,7 +139,7 @@ async fn settle() {
         tokio::task::yield_now().await;
     }
 }
-fn group_tick(manager: &KernelManager) {
+fn group_tick(manager: &LoggingReplicator) {
     if manager.get_role() == crate::ReplicaRole::Primary {
         manager.barrier(0).unwrap();
     } else {
@@ -154,7 +154,7 @@ fn group_tick(manager: &KernelManager) {
             .unwrap();
     }
 }
-async fn finish(manager: &KernelManager) {
+async fn finish(manager: &LoggingReplicator) {
     manager.flush(Ok(()));
     for activity in manager.records() {
         let _ = activity.apply.wait().await;
@@ -2272,7 +2272,7 @@ impl RegistryCallbacks for OpaqueRegistry {
 async fn reserved_registry_apply_unlock_routes_opaque_callbacks_without_metadata_interpretation() {
     let registry = Arc::new(OpaqueRegistry::default());
     let directory = ProviderDirectory::preinitialized([], Some(registry.clone())).unwrap();
-    let manager = KernelManager::established(
+    let manager = LoggingReplicator::established(
         directory,
         Arc::new(ControlledLower::new(2)),
         ProcessingRole::Primary,

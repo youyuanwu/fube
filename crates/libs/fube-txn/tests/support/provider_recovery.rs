@@ -164,7 +164,7 @@ fn begin(transaction_id: i64, single: bool, operation: Operation) -> RecordData 
 async fn interrupted_publication_opens_all_before_active_recovery_and_chain_apply() {
     let partition = Uuid::new_v4();
     let caller = Fixture::start(partition, 1, ReplicaRole::Primary, false).await;
-    let owner = caller.owner.transactional_replicator();
+    let owner: Arc<dyn ITransactionalReplicator> = caller.owner.clone();
     let (host, mut log) = Host::start(partition, &owner);
     let reader = PhysicalLogReader::new(log.recovered_logical_stream(STREAM).unwrap());
     let Recovery::Replay(plan) = reader.recover().unwrap() else {
@@ -304,7 +304,7 @@ async fn interrupted_publication_opens_all_before_active_recovery_and_chain_appl
 async fn replay_creates_a_provider_tree_and_unlocks_before_aborting_a_failed_reopen() {
     let partition = Uuid::new_v4();
     let caller = Fixture::start(partition, 1, ReplicaRole::Primary, false).await;
-    let owner = caller.owner.transactional_replicator();
+    let owner: Arc<dyn ITransactionalReplicator> = caller.owner.clone();
     let (host, mut log) = Host::start(partition, &owner);
     let mut writer = PhysicalLogWriter::resume(&mut log, STREAM).unwrap();
     let child = row(2, 1, CHILD);

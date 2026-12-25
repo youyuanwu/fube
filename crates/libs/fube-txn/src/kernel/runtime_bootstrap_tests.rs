@@ -1,6 +1,6 @@
 //! Actual constructor/Open/role routing, not an established-tail injection.
 use super::{
-    processor::KernelManager, provider::ProviderDirectory, record::InformationEvent,
+    logging_replicator::LoggingReplicator, provider::ProviderDirectory, record::InformationEvent,
     runtime_lower::RuntimeLower, transaction::RetryRuntime,
 };
 use crate::{ApiFuture, Cancellation, Epoch, Result};
@@ -20,7 +20,7 @@ use tokio::sync::oneshot;
 struct Core {
     partition: uuid::Uuid,
     fail_role: AtomicBool,
-    manager: Arc<KernelManager>,
+    manager: Arc<LoggingReplicator>,
     lower: std::sync::OnceLock<Arc<dyn IPrimaryReplicator>>,
     state: std::sync::OnceLock<Arc<dyn IStateReplicator>>,
     native: NativeRuntimeIntegration,
@@ -304,9 +304,10 @@ impl IStatefulServiceFactory for Factory {
             core: Arc::new(Core {
                 partition,
                 fail_role: AtomicBool::new(false),
-                manager: KernelManager::fresh(
+                manager: LoggingReplicator::fresh(
                     ProviderDirectory::preinitialized([], None)?,
                     Arc::new(RetryRuntime::default()),
+                    None,
                 ),
                 lower: std::sync::OnceLock::new(),
                 state: std::sync::OnceLock::new(),

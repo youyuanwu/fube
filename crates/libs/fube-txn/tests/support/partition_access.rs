@@ -65,7 +65,7 @@ async fn public_transaction_keeps_transient_first_cache_but_lower_denies_actual_
         .await;
         fixture.configure(vec![]).await;
         fixture.add("fabric:/access").await;
-        let root = fixture.owner.transactional_replicator();
+        let root = fixture.owner.clone();
         let provider = fixture.provider("fabric:/access");
         for (status, expected) in [
             (

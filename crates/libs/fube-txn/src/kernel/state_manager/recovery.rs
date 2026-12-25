@@ -4,19 +4,17 @@
 //! StateManager.cpp:2421-2750,2982-3060,3160-3210,3462-3482,3524-3584.
 //! The caller supplies the owner used by Initialize, not a role or a live map.
 
-use super::{
-    Metadata, Provider, ProviderDirectory, ProviderMode, ProviderOwner, Registry, StateManager,
-};
+use super::{Metadata, Provider, ProviderDirectory, ProviderMode, Registry, StateManager};
 use crate::{
     internal::IStateProviderManager,
     kernel::transaction::KernelTransaction,
     storage::{RecoveryOperation, RecoveryPlan, StateManagerCheckpoint},
     ApplyContext, Cancellation, Error, IStateProvider2, IStateProvider2Factory,
-    ITransactionalReplicator, OperationContext, Result, TransactionBase,
+    ITransactionalReplicator, OperationContext, Result, TransactionBase, TransactionalReplicator,
 };
 use std::{
     path::Path,
-    sync::{atomic::Ordering, Arc, Mutex},
+    sync::{atomic::Ordering, Arc, Weak},
 };
 use uuid::Uuid;
 
@@ -28,8 +26,11 @@ pub struct RecoveredProviders {
 }
 
 pub(in crate::kernel) enum RecoveryLifetime {
-    Standalone { _checkpoint: StateManagerCheckpoint },
-    Kernel(Arc<ProviderOwner>),
+    Standalone {
+        _checkpoint: StateManagerCheckpoint,
+        _replicator: Arc<dyn ITransactionalReplicator>,
+    },
+    Kernel(Weak<TransactionalReplicator>),
 }
 
 impl RecoveredProviders {
@@ -51,20 +52,19 @@ impl RecoveredProviders {
         let registry = Registry::new(Some(checkpoint.metadata().to_vec()), &[])?;
         let directory = ProviderDirectory::preinitialized([], Some(registry.clone()))?;
         registry.metadata.bind(&directory);
-        let manager = StateManager {
-            owner,
+        let manager = StateManager::new(
+            Arc::downgrade(&owner),
             registry,
             directory,
-            factory: Some(factory),
-            identity: (partition, replica),
+            Some(factory),
+            (partition, replica),
             work_folder,
-            opened: Mutex::new(Vec::new()),
-        }
-        .into_shared();
+        );
         Self::restore(
             manager,
             RecoveryLifetime::Standalone {
                 _checkpoint: checkpoint,
+                _replicator: owner,
             },
             plan,
         )
@@ -100,10 +100,12 @@ impl RecoveredProviders {
     }
 
     fn fence(&self) {
-        if let RecoveryLifetime::Kernel(owner) = &self.lifetime {
-            owner.manager.fence_terminal();
-            owner.ready.store(false, Ordering::Release);
-            owner.opened.store(false, Ordering::Release);
+        if let RecoveryLifetime::Kernel(weak) = &self.lifetime {
+            if let Some(replicator) = weak.upgrade() {
+                replicator.logging.fence_terminal();
+                replicator.ready.store(false, Ordering::Release);
+                replicator.opened.store(false, Ordering::Release);
+            }
         }
     }
 

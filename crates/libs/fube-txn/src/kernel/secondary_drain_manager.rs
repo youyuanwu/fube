@@ -9,12 +9,11 @@ use super::{
     checkpoint_manager::CheckpointManager,
     copy::drain_state,
     copy_codec::{CopyHeader, CopyMessage, CopyMetadata, Stage},
-    processor::KernelManager,
+    logging_replicator::LoggingReplicator,
     record::{InformationEvent, Record, RecordKind},
-    runtime::ReplicaRuntime,
-    runtime_owner::ProviderOwner,
     status::Status,
     transaction::own,
+    transactional_replicator::TransactionalReplicator,
     version::Completion,
 };
 use crate::{Cancellation, Error, Result};
@@ -30,7 +29,7 @@ pub(super) struct Generation {
 }
 
 pub(super) struct SecondaryDrainManager {
-    owner: Arc<ProviderOwner>,
+    logging: Arc<LoggingReplicator>,
     generation: Mutex<Option<Arc<Generation>>>,
     full_copy_unfinished: AtomicBool,
     #[cfg(test)]
@@ -77,9 +76,9 @@ impl FirstCheckpoint {
 }
 
 impl SecondaryDrainManager {
-    pub(super) fn new(owner: Arc<ProviderOwner>) -> Self {
+    pub(super) fn new(logging: Arc<LoggingReplicator>) -> Self {
         Self {
-            owner,
+            logging,
             generation: Mutex::new(None),
             full_copy_unfinished: AtomicBool::new(false),
             #[cfg(test)]
@@ -117,7 +116,7 @@ impl SecondaryDrainManager {
         *self.generation.lock().unwrap() = None;
     }
 
-    pub(super) fn start(runtime: Arc<ReplicaRuntime>) -> Result<()> {
+    pub(super) fn start(runtime: Arc<TransactionalReplicator>) -> Result<()> {
         let copy = runtime.state_replicator().get_copy_stream()?;
         let generation = Arc::new(Generation {
             copy_done: Completion::new(),
@@ -128,20 +127,16 @@ impl SecondaryDrainManager {
         drop(own(Box::pin(async move {
             let drain = &runtime.secondary;
             let result = async {
-                let copied = drain.drain_copy(copy, &runtime.checkpoints).await;
+                let copied = drain.drain_copy(copy, &runtime).await;
                 generation.copy_done.complete(copied.clone());
                 copied?;
                 let stream = runtime.state_replicator().get_replication_stream()?;
-                drain.drain_replication(stream, &runtime.checkpoints).await
+                drain.drain_replication(stream, runtime.checkpoints()).await
             }
             .await;
             if let Err(error) = &result {
                 if !runtime.is_closing() && error.kind() != fube_runtime::ErrorKind::ObjectClosed {
-                    drain
-                        .owner
-                        .manager
-                        .faults
-                        .report_checkpoint_fault(error.clone());
+                    drain.logging.faults.report_checkpoint_fault(error.clone());
                 }
             }
             generation.done.complete(result);
@@ -165,7 +160,7 @@ impl SecondaryDrainManager {
     }
 
     async fn boundary(&self, event: InformationEvent) -> Result<()> {
-        let boundary = self.owner.manager.information(event)?;
+        let boundary = self.logging.information(event)?;
         boundary.flush.wait().await.as_ref().clone()?;
         boundary.apply.wait().await.as_ref().clone()?;
         boundary.processing.wait().await.as_ref().clone()
@@ -174,7 +169,7 @@ impl SecondaryDrainManager {
     async fn drain_copy(
         &self,
         stream: Arc<dyn IOperationStream>,
-        checkpoints: &CheckpointManager,
+        replicator: &TransactionalReplicator,
     ) -> Result<()> {
         let Some(header) = stream.get_operation(Cancellation::default()).await? else {
             return Ok(());
@@ -192,8 +187,11 @@ impl SecondaryDrainManager {
                 }
                 Ok(())
             }
-            Stage::State => self.drain_full(stream.as_ref(), checkpoints).await,
-            Stage::Log => self.drain_log(stream.as_ref(), checkpoints, None).await,
+            Stage::State => self.drain_full(stream.as_ref(), replicator).await,
+            Stage::Log => {
+                self.drain_log(stream.as_ref(), replicator.checkpoints(), None)
+                    .await
+            }
             _ => Err(Status::NotImplemented.error()),
         }
     }
@@ -201,13 +199,14 @@ impl SecondaryDrainManager {
     async fn drain_full(
         &self,
         stream: &dyn IOperationStream,
-        checkpoints: &CheckpointManager,
+        replicator: &TransactionalReplicator,
     ) -> Result<()> {
+        let checkpoints = replicator.checkpoints();
         self.full_copy_unfinished.store(true, Ordering::Release);
-        let manager = &self.owner.manager;
+        let manager = &self.logging;
         manager.fence_application();
-        self.owner.ready.store(false, Ordering::Release);
-        self.owner.read_after.store(i64::MAX, Ordering::Release);
+        replicator.ready.store(false, Ordering::Release);
+        replicator.read_after.store(i64::MAX, Ordering::Release);
         let Some((progress, payload)) = drain_state(manager.directory.as_ref(), stream, |op| {
             self.acknowledge(op, "copy")
         })
@@ -220,7 +219,7 @@ impl SecondaryDrainManager {
         checkpoints.stop().await;
         checkpoints.resume();
         manager.reset_copy_log(&metadata)?;
-        self.owner
+        replicator
             .read_after
             .store(metadata.highest_provider, Ordering::Release);
         let mut failure = None;
@@ -271,8 +270,8 @@ impl SecondaryDrainManager {
     // Secondary streams are ordered. Unlike primary publication, waiting for
     // an LSN gap here would block the only reader capable of filling it.
     fn preflight(&self, record: &Record, tail: i64) -> Result<()> {
-        KernelManager::preflight_replay(record)?;
-        self.owner.manager.preflight_routing(record)?;
+        LoggingReplicator::preflight_replay(record)?;
+        self.logging.preflight_routing(record)?;
         if record.lsn < 0
             || (record.lsn > tail
                 && (matches!(record.kind, RecordKind::UpdateEpoch { .. })
@@ -294,7 +293,7 @@ impl SecondaryDrainManager {
         checkpoints: &CheckpointManager,
         mut first: Option<&mut FirstCheckpoint>,
     ) -> Result<()> {
-        let manager = &self.owner.manager;
+        let manager = &self.logging;
         loop {
             #[cfg(test)]
             if first.is_some() {
@@ -362,7 +361,7 @@ impl SecondaryDrainManager {
         stream: Arc<dyn IOperationStream>,
         checkpoints: &CheckpointManager,
     ) -> Result<()> {
-        let manager = &self.owner.manager;
+        let manager = &self.logging;
         while let Some(operation) = stream.get_operation(Cancellation::default()).await? {
             let mut record = Record::decode(&operation.get_data()?)?;
             record.lsn = operation.get_metadata()?.sequence_number;
@@ -402,13 +401,7 @@ impl SecondaryDrainManager {
         let mut fault = self.copy_write_failure.lock().unwrap();
         if fault.as_ref().is_some_and(|(at, _)| *at == lsn) {
             let (_, error) = fault.take().unwrap();
-            self.owner
-                .manager
-                .memory()
-                .unwrap()
-                .lock()
-                .unwrap()
-                .write_error = Some(error);
+            self.logging.memory().unwrap().lock().unwrap().write_error = Some(error);
         }
     }
 }

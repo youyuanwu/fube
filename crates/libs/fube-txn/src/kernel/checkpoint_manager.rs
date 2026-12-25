@@ -10,8 +10,8 @@ use super::{
         VoidFuture,
     },
     log_truncation_manager::LogTruncationManager,
+    logging_replicator::{Activity, LoggingReplicator, ProcessingRole},
     map::RecordNode,
-    processor::{Activity, KernelManager, ProcessingRole},
     record::{Record, RecordKind},
     status::Status,
     transaction::own,
@@ -77,7 +77,7 @@ pub(super) struct CheckpointManager {
     pub(crate) secondary_blocked: Completion<()>,
     live: Arc<Live>,
     weak: Weak<Self>,
-    kernel: Weak<KernelManager>,
+    kernel: Weak<LoggingReplicator>,
     pub(super) policy: LogTruncationManager,
     pending: Mutex<Pending>,
     #[cfg(test)]
@@ -85,7 +85,7 @@ pub(super) struct CheckpointManager {
 }
 struct Io {
     lifecycle_applied: std::sync::atomic::AtomicBool,
-    manager: Arc<KernelManager>,
+    manager: Arc<LoggingReplicator>,
     begin: Arc<Activity>,
     cancel: Cancellation,
     error: Mutex<Option<Error>>,
@@ -198,8 +198,8 @@ struct Started<T> {
 }
 
 impl CheckpointManager {
-    pub(super) fn new(kernel: &Arc<KernelManager>, policy: LogTruncationManager) -> Arc<Self> {
-        let checkpoints = Arc::new_cyclic(|weak| Self {
+    pub(super) fn new(kernel: &Arc<LoggingReplicator>, policy: LogTruncationManager) -> Arc<Self> {
+        Arc::new_cyclic(|weak| Self {
             consistency: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(test)]
             copy_selection_entered: Completion::new(),
@@ -212,11 +212,9 @@ impl CheckpointManager {
             pending: Mutex::default(),
             #[cfg(test)]
             flush_gate: Mutex::new(None),
-        });
-        kernel.bind_checkpoints(&checkpoints);
-        checkpoints
+        })
     }
-    fn manager(&self) -> Arc<KernelManager> {
+    fn manager(&self) -> Arc<LoggingReplicator> {
         self.kernel.upgrade().expect("checkpoint kernel is alive")
     }
     fn work(&self) -> Work {

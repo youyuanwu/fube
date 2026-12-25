@@ -3,10 +3,9 @@
 
 //! Volatile Service Fabric V2 transactional replication.
 //!
-//! Construct a [`VolatileTransactionalReplicator`] in the service's Open
-//! callback. Return its [composite replicator](VolatileTransactionalReplicator::into_service_replicator)
-//! to the runtime and retain the owner for the lifetime of the replica.
-//! Use [`ITransactionalReplicator`] for transactions and provider registration.
+//! Construct a [`TransactionalReplicator`] in the service's Open callback.
+//! Return its [composite replicator](TransactionalReplicator::into_service_replicator)
+//! to the runtime and keep the same `Arc` for transactions and provider registration.
 //!
 //! The private kernel handles incremental transactions, versions, Apply/Unlock,
 //! checkpoints and Full copy. Production and tests use the public V1 replicator
@@ -52,6 +51,7 @@ pub use fube_data::OperationData;
 pub use fube_runtime::{
     ApiFuture, Cancellation, Epoch, Error, IStatefulServicePartition, ReplicaRole, Result,
 };
+pub use kernel::transactional_replicator::TransactionalReplicator;
 pub use provider::{
     IOperationDataStream, IStateProvider2, IStateProvider2Factory, IStateProviderEnumerator,
 };
@@ -60,7 +60,7 @@ pub use replicator::{
     IStateManagerChangeHandler, IStateProviderMap, ITransactionChangeHandler, ITransactionManager,
     ITransactionVersionManager, ITransactionalReplicator, IVersionManager,
 };
-pub use runtime::{VolatileLogSettings, VolatileRuntimeSettings, VolatileTransactionalReplicator};
+pub use runtime::{VolatileLogSettings, VolatileRuntimeSettings};
 pub use transaction::{
     AtomicOperation, AtomicRedoOperation, ITransaction, LockContext, OperationContext, Transaction,
     TransactionBase,

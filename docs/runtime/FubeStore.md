@@ -12,13 +12,14 @@ TStore tree `62adf2537bd9e918a30fec344b4154b6ab4e88e1`.
 
 ## Service use
 
-Pass a `StoreFactory` to `VolatileTransactionalReplicator::create`. Give the
+Pass a `StoreFactory` to `TransactionalReplicator::create`. Give the
 factory the service's execution runtime and a type name identifying the
 schema. The same type name must select the same serializers and key ordering
 on every replica. Keys use Rust `Ord` instead of a separate comparer. The
 included serializers support signed 32-bit integers and non-null KBuffers.
 
-Register the store with `root.add` and commit the registration before lookup.
+Use the returned `Arc<TransactionalReplicator>` as `root`. Register the store
+with `root.add` and commit the registration before lookup.
 `Store::get` resolves the active provider through the [V2 registry](FubeTxn.md),
 then downcasts the returned provider. It does not cache an object merely
 because the factory created it. For a registered `i32` to `Vec<u8>` store:

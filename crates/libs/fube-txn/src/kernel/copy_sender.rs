@@ -7,9 +7,9 @@ use super::{
         find_copy_mode, CopyContext, CopyHeader, CopyMessage, CopyMetadata, CopyMode, Stage,
     },
     memory_log::{Checkpoint, MemoryLog},
-    runtime::ReplicaRuntime,
     status::Status,
     transaction::own,
+    transactional_replicator::TransactionalReplicator,
 };
 use crate::{
     internal::IStateProviderManager, ApiFuture, Cancellation, IOperationDataStream, OperationData,
@@ -29,7 +29,7 @@ struct Cursor {
 pub(crate) struct CopySender {
     target_replica: i64,
     weak: Weak<Self>,
-    runtime: Weak<ReplicaRuntime>,
+    runtime: Weak<TransactionalReplicator>,
     memory: Arc<Mutex<MemoryLog>>,
     reader: Mutex<Option<u64>>,
     state: Mutex<Option<Arc<dyn IOperationDataStream>>>,
@@ -41,20 +41,22 @@ pub(crate) struct CopySender {
 }
 impl CopySender {
     pub(crate) async fn create(
-        runtime: &Arc<ReplicaRuntime>,
+        runtime: &Arc<TransactionalReplicator>,
         upto: i64,
         target: Option<CopyContext>,
     ) -> Result<Arc<Self>> {
         #[cfg(test)]
-        runtime.checkpoints.copy_selection_entered.complete(Ok(()));
-        let held = runtime.checkpoints.consistency.lock().await;
+        runtime
+            .checkpoints()
+            .copy_selection_entered
+            .complete(Ok(()));
+        let held = runtime.checkpoints().consistency.lock().await;
         let selected = Self::select(runtime, upto, target);
         drop(held); // native releases descriptor/reader lock BEFORE state capture
         let selected = selected?;
         if matches!(selected.mode, CopyMode::Full(_)) {
             match runtime
-                .owner
-                .manager
+                .logging
                 .directory
                 .get_current_state(selected.target_replica)
             {
@@ -68,11 +70,11 @@ impl CopySender {
         Ok(selected)
     }
     fn select(
-        runtime: &Arc<ReplicaRuntime>,
+        runtime: &Arc<TransactionalReplicator>,
         upto: i64,
         target: Option<CopyContext>,
     ) -> Result<Arc<Self>> {
-        let manager = &runtime.owner.manager;
+        let manager = &runtime.logging;
         let tail = manager.tail();
         let memory = manager.memory().unwrap();
         let mut memory_state = memory.lock().unwrap();
@@ -172,7 +174,7 @@ impl CopySender {
             .upgrade()
             .ok_or_else(|| Status::ObjectClosed.error())?;
         if !cursor.header {
-            runtime.owner.manager.wait_flushed(cursor.upto).await?;
+            runtime.logging.wait_flushed(cursor.upto).await?;
             if self.disposed.load(Ordering::Acquire) {
                 return Err(Status::ObjectClosed.error());
             }
@@ -210,11 +212,11 @@ impl CopySender {
                 starting: self.starting,
                 checkpoint: checkpoint.lsn,
                 upto: cursor.upto,
-                highest_provider: runtime.owner.manager.tail(),
+                highest_provider: runtime.logging.tail(),
             };
             return metadata.encode().map(Some);
         }
-        runtime.owner.manager.wait_flushed(cursor.upto).await?;
+        runtime.logging.wait_flushed(cursor.upto).await?;
         if self.disposed.load(Ordering::Acquire) {
             return Err(Status::ObjectClosed.error());
         }
@@ -286,14 +288,14 @@ impl Drop for CopySender {
 
 pub(crate) struct LazyCopy {
     weak: Weak<Self>,
-    runtime: Weak<ReplicaRuntime>,
+    runtime: Weak<TransactionalReplicator>,
     upto: i64,
     context: Mutex<Option<Arc<dyn fube_data::IOperationDataStream>>>,
     sender: tokio::sync::Mutex<Option<Arc<CopySender>>>,
 }
 impl LazyCopy {
     pub(crate) fn new(
-        runtime: Weak<ReplicaRuntime>,
+        runtime: Weak<TransactionalReplicator>,
         upto: i64,
         context: Option<Arc<dyn fube_data::IOperationDataStream>>,
     ) -> Arc<Self> {
@@ -324,7 +326,7 @@ impl fube_data::IOperationDataStream for LazyCopy {
                         release.wait().await.as_ref().clone()?;
                     }
                 }
-                runtime.owner.manager.wait_flushed(owner.upto).await?;
+                runtime.logging.wait_flushed(owner.upto).await?;
                 let context = owner.context.lock().unwrap().take();
                 let target = if let Some(context) = context {
                     context

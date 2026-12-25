@@ -7,10 +7,8 @@
 use super::*;
 use crate::{
     kernel::{
-        identity,
-        runtime_owner::ProviderOwner,
-        state_manager::{RecoveryLifetime, StateManager},
-        RecoveredProviders,
+        identity, state_manager::RecoveryLifetime,
+        transactional_replicator::TransactionalReplicator, RecoveredProviders,
     },
     storage::{
         codec::logical_kind, AsyncPhysicalLogWriter, PhysicalLogReader, RecordData, Recovery,
@@ -20,17 +18,16 @@ use crate::{
 use fube_log::RvdWriter;
 use uuid::Uuid;
 
-impl KernelManager {
+impl LoggingReplicator {
     // The plan borrows the locked stream throughout redo. Run on a blocking
     // caller and keep the provider session through the replica's Close.
     pub(in crate::kernel) async fn recover_durable(
         container: RvdWriter,
         stream: Uuid,
-        owner: Arc<ProviderOwner>,
-        state: Arc<StateManager>,
-        checkpoints: Arc<CheckpointManager>,
+        replicator: Arc<TransactionalReplicator>,
     ) -> Result<RecoveredProviders> {
-        let manager = &owner.manager;
+        let manager = &replicator.logging;
+        let state = &replicator.state_manager;
         if manager.tail() != 0 {
             return Err(Error::InvalidInput("durable open repeated"));
         }
@@ -45,10 +42,13 @@ impl KernelManager {
         manager.log.restore_progress(info.tail_lsn, &info.vector);
         manager.operations.reset_progress(info.tail_lsn, 0);
         manager.operations.advance_stable(info.stable_lsn);
-        owner.open_for_callbacks();
-        let providers =
-            RecoveredProviders::restore(state, RecoveryLifetime::Kernel(owner.clone()), &plan)
-                .await?;
+        replicator.open_for_callbacks();
+        let providers = RecoveredProviders::restore(
+            state.clone(),
+            RecoveryLifetime::Kernel(Arc::downgrade(&replicator)),
+            &plan,
+        )
+        .await?;
         let vector = info.vector.clone();
         let complete = info.complete_checkpoint.is_none();
         let mut writer = AsyncPhysicalLogWriter::resume(container, stream).await?;
@@ -60,9 +60,9 @@ impl KernelManager {
         }
         manager.log.install_durable(DurableLog {
             writer,
-            registry: owner.registry.clone(),
+            registry: state.registry.clone(),
             files,
-            checkpoints,
+            checkpoints: replicator.checkpoints().clone(),
             vector,
             pending_head,
         });

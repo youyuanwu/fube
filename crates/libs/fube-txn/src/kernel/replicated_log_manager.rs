@@ -8,10 +8,10 @@
 use super::{
     copy_codec::{epoch_key, CopyMetadata},
     log_manager::{DurableLog, Flush, LogManager},
+    logging_replicator::{Activity, LoggingReplicator, ProcessingRole},
     map::{RecordNode, TransactionMap},
     memory_log::{MemoryLog, ProgressEntry},
     operation_processor::FaultState,
-    processor::{Activity, KernelManager, ProcessingRole},
     record::{InformationEvent, Record, RecordKind},
     status::Status,
 };
@@ -426,7 +426,7 @@ impl ReplicatedLogManager {
         operation(&self.inner)
     }
 
-    pub(super) fn flush(&self, manager: &KernelManager, result: Result<()>) -> Flush {
+    pub(super) fn flush(&self, manager: &LoggingReplicator, result: Result<()>) -> Flush {
         self.ordered(|inner| inner.flush(manager, result))
     }
 }

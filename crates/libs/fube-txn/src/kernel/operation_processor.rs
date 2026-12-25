@@ -6,8 +6,8 @@
 //! distinction between a visible barrier and a stable one.
 
 use super::{
+    logging_replicator::{Activity, ProcessingRole},
     map::{RecordNode, TransactionMap},
-    processor::{Activity, ProcessingRole},
     provider::ProviderDirectory,
     record::RecordKind,
     status::Status,

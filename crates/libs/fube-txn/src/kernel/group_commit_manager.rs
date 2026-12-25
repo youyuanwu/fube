@@ -4,7 +4,7 @@
 //! One primary's group barriers. SF CheckpointManager.cpp:833-861,986-1036,1144-1232.
 
 use super::{
-    processor::{KernelManager, ProcessingRole},
+    logging_replicator::{LoggingReplicator, ProcessingRole},
     record::Record,
     runtime_lower::RuntimeLower,
 };
@@ -45,7 +45,7 @@ impl GroupCommitManager {
     pub(super) async fn run(
         &self,
         runtime: &Arc<RuntimeLower>,
-        manager: &Arc<KernelManager>,
+        manager: &Arc<LoggingReplicator>,
         retired: &Cancellation,
     ) {
         loop {

@@ -41,7 +41,7 @@ type Map = Store<i32, Vec<u8>>;
 type Created = Mutex<Option<oneshot::Sender<Opened>>>;
 
 struct Opened {
-    owner: VolatileTransactionalReplicator,
+    owner: Arc<TransactionalReplicator>,
     native: NativeRuntimeIntegration,
     buffers: Arc<CountingBuffers>,
 }
@@ -112,7 +112,7 @@ impl IStatefulServiceReplica for Replica {
                 Some(handler) => Arc::new(ObservedFactory(factory, handler.clone())),
                 None => Arc::new(factory),
             };
-            let owner = VolatileTransactionalReplicator::create(
+            let owner = TransactionalReplicator::create(
                 partition,
                 self.0.clone(),
                 ReplicationEndpointOptions {
@@ -157,7 +157,7 @@ impl IStatefulServiceReplica for Replica {
 
 struct Fixture {
     host: Arc<Host>,
-    owner: VolatileTransactionalReplicator,
+    owner: Arc<TransactionalReplicator>,
     native: NativeRuntimeIntegration,
     buffers: Arc<CountingBuffers>,
 }
@@ -197,7 +197,7 @@ impl Fixture {
         }
     }
     fn root(&self) -> Arc<dyn ITransactionalReplicator> {
-        self.owner.transactional_replicator()
+        self.owner.clone()
     }
     fn descriptor(&self, role: ReplicaRole) -> NativeReplicaDescriptor {
         let identity = self.native.identity();

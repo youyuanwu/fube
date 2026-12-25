@@ -22,7 +22,7 @@ async fn full_waits_checkpoint_complete_before_selecting_state_and_log() {
             ..Default::default()
         },
     );
-    let checkpoints = source.runtime.checkpoints.clone();
+    let checkpoints = source.runtime.checkpoints().clone();
     let checkpoint = checkpoints.start_checkpoint(false).unwrap().unwrap();
     entered.wait().await.as_ref().clone().unwrap();
     assert!(!checkpoint.finished.is_completed());
@@ -64,8 +64,7 @@ async fn full_waits_checkpoint_complete_before_selecting_state_and_log() {
     assert_eq!(
         source
             .runtime
-            .owner
-            .manager
+            .logging
             .memory()
             .unwrap()
             .lock()
@@ -130,7 +129,7 @@ async fn full_snapshot_capture_blocks_deletion_checkpoint_publication_atomically
     tokio::task::spawn_blocking(move || observed.recv_timeout(Duration::from_secs(5)).unwrap())
         .await
         .unwrap();
-    let transaction = source.runtime.owner.create_transaction().unwrap();
+    let transaction = source.runtime.create_transaction().unwrap();
     transaction
         .add_operation(
             Some(
@@ -151,6 +150,7 @@ async fn full_snapshot_capture_blocks_deletion_checkpoint_publication_atomically
     transaction.commit().await.unwrap();
     let before = source
         .runtime
+        .state_manager
         .registry
         .events()
         .iter()
@@ -158,13 +158,14 @@ async fn full_snapshot_capture_blocks_deletion_checkpoint_publication_atomically
         .count();
     let checkpoint = source
         .runtime
-        .checkpoints
+        .checkpoints()
         .start_checkpoint(false)
         .unwrap()
         .unwrap();
     until(|| {
         source
             .runtime
+            .state_manager
             .registry
             .events()
             .iter()
@@ -236,7 +237,7 @@ async fn secondary_selects_checkpoint_before_reader_delayed_truncation_then_test
             ..descriptor(&target)
         }])
         .await;
-    let memory = target.runtime.owner.manager.memory().unwrap();
+    let memory = target.runtime.logging.memory().unwrap();
     let reader = memory.lock().unwrap().pin(0).unwrap();
     for key in 0..6 {
         wide_single(&source, key).await;
@@ -272,7 +273,7 @@ async fn secondary_selects_checkpoint_before_reader_delayed_truncation_then_test
     let native = source.native.clone();
     let writing = tokio::spawn(async move {
         for key in 6..27 {
-            let transaction = producer.owner.create_transaction()?;
+            let transaction = producer.create_transaction()?;
             let operation = transaction.clone();
             native
                 .execution()
@@ -293,18 +294,18 @@ async fn secondary_selects_checkpoint_before_reader_delayed_truncation_then_test
     });
     target
         .runtime
-        .checkpoints
+        .checkpoints()
         .secondary_blocked
         .wait()
         .await
         .as_ref()
         .clone()
         .unwrap();
-    let checkpoint = target.runtime.checkpoints.pending_checkpoint().unwrap();
-    let trunc = target.runtime.checkpoints.pending_truncation().unwrap();
+    let checkpoint = target.runtime.checkpoints().pending_checkpoint().unwrap();
+    let trunc = target.runtime.checkpoints().pending_truncation().unwrap();
     trunc.applied.wait().await.as_ref().clone().unwrap();
     assert!(!trunc.done.is_completed());
-    let blocked = target.runtime.owner.manager.tail();
+    let blocked = target.runtime.logging.tail();
     first.complete(Ok(()));
     checkpoint.finished.wait().await.as_ref().clone().unwrap();
     until(|| {
@@ -324,13 +325,13 @@ async fn secondary_selects_checkpoint_before_reader_delayed_truncation_then_test
     until(|| {
         target
             .runtime
-            .checkpoints
+            .checkpoints()
             .pending_checkpoint()
             .is_some_and(|c| c.lsn > checkpoint.lsn)
     })
     .await;
-    let next = target.runtime.checkpoints.pending_checkpoint().unwrap();
-    until(|| target.runtime.owner.manager.tail() > next.lsn).await;
+    let next = target.runtime.checkpoints().pending_checkpoint().unwrap();
+    until(|| target.runtime.logging.tail() > next.lsn).await;
     assert!(target.runtime.secondary.operation_events.lock().unwrap().iter().any(|(stream, lsn, ack)| *stream == "replication" && *ack && *lsn >= next.lsn),
         "new not-stable checkpoint was selected before the already-stable truncation, allowing its initiating Barrier ACK and next poll");
     memory.lock().unwrap().unpin(reader);
@@ -414,7 +415,7 @@ async fn full_registry_large_individual_rows_split_before_packet_overflow() {
         .await
         .unwrap();
     target.copied().await;
-    let copied = target.runtime.registry.rows();
+    let copied = target.runtime.state_manager.registry.rows();
     assert_eq!(copied.len(), 2);
     assert_eq!(
         copied
@@ -449,23 +450,16 @@ async fn reader_release_between_physical_boundary_insertion_and_flush_preserves_
         let source =
             Fixture::start(uuid::Uuid::new_v4(), 1, ReplicaRole::Primary, false, rows()).await;
         source.configure(vec![]).await;
-        let memory = source.runtime.owner.manager.memory().unwrap();
+        let memory = source.runtime.logging.memory().unwrap();
         let reader = memory.lock().unwrap().pin(0).unwrap();
         for key in 0..12 {
             wide_single(&source, key).await;
         }
-        until(|| source.runtime.checkpoints.pending_truncation().is_some()).await;
-        let trunc = source.runtime.checkpoints.pending_truncation().unwrap();
+        until(|| source.runtime.checkpoints().pending_truncation().is_some()).await;
+        let trunc = source.runtime.checkpoints().pending_truncation().unwrap();
         trunc.applied.wait().await.as_ref().clone().unwrap();
-        let logging = source
-            .runtime
-            .logging
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .clone();
-        let checkpoints = source.runtime.checkpoints.clone();
+        let logging = source.runtime.runtime_lower();
+        let checkpoints = source.runtime.checkpoints().clone();
         // Finish automatic checkpoint work before pausing a new manual boundary.
         logging.group_idle().await;
         if let Some(checkpoint) = checkpoints.pending_checkpoint() {
@@ -475,12 +469,11 @@ async fn reader_release_between_physical_boundary_insertion_and_flush_preserves_
         let (release, resume) = std::sync::mpsc::sync_channel(1);
         *source
             .runtime
-            .owner
-            .manager
+            .logging
             .physical_insertion_pause
             .lock()
             .unwrap() = Some((kind, entered, resume));
-        let manager = source.runtime.owner.manager.clone();
+        let manager = source.runtime.logging.clone();
         let mut work = source
             .native
             .execution()
@@ -502,7 +495,7 @@ async fn reader_release_between_physical_boundary_insertion_and_flush_preserves_
             paused = &mut observed => paused,
             result = &mut work => {
                 completed = Some(result);
-                source.runtime.owner.manager.physical_insertion_pause.lock().unwrap().take();
+                source.runtime.logging.physical_insertion_pause.lock().unwrap().take();
                 observed.await
             }
         };
@@ -538,13 +531,13 @@ async fn reader_release_between_physical_boundary_insertion_and_flush_preserves_
 async fn applied_reader_delayed_truncation_survives_healthy_role_transition() {
     let source = Fixture::start(uuid::Uuid::new_v4(), 1, ReplicaRole::Primary, true, rows()).await;
     source.configure(vec![]).await;
-    let memory = source.runtime.owner.manager.memory().unwrap();
+    let memory = source.runtime.logging.memory().unwrap();
     let reader = memory.lock().unwrap().pin(0).unwrap();
     for key in 0..12 {
         wide_single(&source, key).await;
     }
-    until(|| source.runtime.checkpoints.pending_truncation().is_some()).await;
-    let trunc = source.runtime.checkpoints.pending_truncation().unwrap();
+    until(|| source.runtime.checkpoints().pending_truncation().is_some()).await;
+    let trunc = source.runtime.checkpoints().pending_truncation().unwrap();
     trunc.applied.wait().await.as_ref().clone().unwrap();
     let before = memory.lock().unwrap().allocated_bytes();
     let changing = source.host.clone();
@@ -583,25 +576,18 @@ async fn full_eof_apply_fence_does_not_reopen_concurrent_native_role_callbacks()
         source.configure(vec![]).await;
         source.write(10, 1, 10).await;
         source.checkpoint().await;
-        let logging = source
-            .runtime
-            .logging
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .clone();
+        let logging = source.runtime.runtime_lower();
         logging.group_idle().await;
         let group = Completion::new();
         *logging.group_pause.lock().unwrap() = Some(group.clone());
-        let transaction = source.runtime.owner.create_transaction().unwrap();
+        let transaction = source.runtime.create_transaction().unwrap();
         source
             .point(10)
             .write(transaction.as_ref(), 10, 2, 20)
             .unwrap();
-        let before = source.runtime.owner.manager.tail();
+        let before = source.runtime.logging.tail();
         let commit = transaction.commit();
-        until(|| source.runtime.owner.manager.tail() > before).await;
+        until(|| source.runtime.logging.tail() > before).await;
         let target = Fixture::start(partition, 2, ReplicaRole::IdleSecondary, root, vec![]).await;
         let apply = Completion::new();
         *target.providers.apply_gate.lock().unwrap() = Some(apply.clone());
@@ -646,7 +632,10 @@ async fn full_eof_apply_fence_does_not_reopen_concurrent_native_role_callbacks()
             tokio::spawn(async move { changing.change_role(ReplicaRole::ActiveSecondary).await });
         let lower_role = tokio::time::timeout(Duration::from_secs(3), async {
             while !target.runtime.control_events.lock().unwrap().contains(
-                &super::runtime::ControlEvent::RoleResult(ReplicaRole::ActiveSecondary, true),
+                &super::transactional_replicator::ControlEvent::RoleResult(
+                    ReplicaRole::ActiveSecondary,
+                    true,
+                ),
             ) {
                 tokio::task::yield_now().await;
             }
@@ -662,7 +651,7 @@ async fn full_eof_apply_fence_does_not_reopen_concurrent_native_role_callbacks()
         };
         let changed = active.await;
         let committed = commit.await;
-        let readable = target.runtime.owner.get_is_readable();
+        let readable = target.runtime.get_is_readable();
         drop(source.host);
         drop(target.host);
         target
@@ -686,7 +675,7 @@ fn data(key: i64) -> OperationData {
     OperationData::new(vec![[key.to_le_bytes(), (key * 10).to_le_bytes()].concat()]).unwrap()
 }
 async fn wide_single(source: &Fixture, key: i64) {
-    let transaction = source.runtime.owner.create_transaction().unwrap();
+    let transaction = source.runtime.create_transaction().unwrap();
     transaction
         .add_operation(
             Some(OperationData::new(vec![vec![0; 200 * 1024]]).unwrap()),
@@ -731,11 +720,11 @@ async fn role_none_demotes_retained_providers_before_removing_either_set() {
     source.providers.events.lock().unwrap().clear();
     source
         .runtime
-        .replicator()
+        .composite()
         .change_role(epoch(), ReplicaRole::None, Cancellation::default())
         .await
         .unwrap();
-    let manager = &source.runtime.owner.manager;
+    let manager = &source.runtime.logging;
     assert!(matches!(
         manager.records().last().unwrap().node.record().kind,
         RecordKind::Information(InformationEvent::RemovingState)
@@ -793,7 +782,7 @@ async fn secondary_delete_replay_keeps_the_copied_commit_lsn_and_rejects_conflic
         initial,
     )
     .await;
-    let registry = &target.runtime.registry;
+    let registry = &target.runtime.state_manager.registry;
     let transaction = KernelTransaction::replay(1000).unwrap();
     transaction.set_commit_sequence_number(9).unwrap();
     registry
@@ -843,14 +832,7 @@ async fn native_registry_log_insert_resets_stale_retained_state_and_deleted_inse
     source.configure(vec![]).await;
     source.write(10, 1, 10).await;
     source.checkpoint().await;
-    let logging = source
-        .runtime
-        .logging
-        .lock()
-        .unwrap()
-        .as_ref()
-        .unwrap()
-        .clone();
+    let logging = source.runtime.runtime_lower();
     logging.group_idle().await;
     let create = source.runtime.admitted_lsn() + 1;
     let mut retained = rows();
@@ -935,7 +917,7 @@ async fn native_registry_log_insert_resets_stale_retained_state_and_deleted_inse
         },
     )
     .await;
-    until(|| target.runtime.owner.manager.version() >= barrier).await;
+    until(|| target.runtime.logging.version() >= barrier).await;
     assert!(point.copied().is_empty());
     assert!(target
         .providers
@@ -966,7 +948,7 @@ async fn native_registry_log_insert_resets_stale_retained_state_and_deleted_inse
         },
     )
     .await;
-    until(|| target.runtime.owner.manager.version() >= barrier).await;
+    until(|| target.runtime.logging.version() >= barrier).await;
     let before = point.events().len();
     let mut duplicate = insert();
     if let RecordKind::Begin { transaction_id, .. } = &mut duplicate.kind {
@@ -983,11 +965,12 @@ async fn native_registry_log_insert_resets_stale_retained_state_and_deleted_inse
         },
     )
     .await;
-    until(|| target.runtime.owner.manager.version() >= barrier).await;
+    until(|| target.runtime.logging.version() >= barrier).await;
     assert_eq!(point.events().len(), before);
     assert_eq!(
         target
             .runtime
+            .state_manager
             .registry
             .rows()
             .into_iter()
@@ -1016,7 +999,7 @@ async fn full_sender_pin_delays_head_crossing_old_pending_anchor_under_pressure(
     let mut pending = None;
     for key in 0..6 {
         if key == 4 {
-            let transaction = source.runtime.owner.create_transaction().unwrap();
+            let transaction = source.runtime.create_transaction().unwrap();
             source
                 .point(10)
                 .write(transaction.as_ref(), 10, 100, 1000)
@@ -1035,7 +1018,7 @@ async fn full_sender_pin_delays_head_crossing_old_pending_anchor_under_pressure(
         }
         wide_single(&source, key).await;
     }
-    let memory = source.runtime.owner.manager.memory().unwrap();
+    let memory = source.runtime.logging.memory().unwrap();
     until(|| memory.lock().unwrap().completed.as_ref().unwrap().lsn > 1).await;
     let old = memory.lock().unwrap().completed.clone().unwrap();
     assert!(old.reader_position < old.begin_position);
@@ -1055,12 +1038,12 @@ async fn full_sender_pin_delays_head_crossing_old_pending_anchor_under_pressure(
     until(|| {
         source
             .runtime
-            .checkpoints
+            .checkpoints()
             .pending_truncation()
             .is_some_and(|t| t.position > old.reader_position)
     })
     .await;
-    let trunc = source.runtime.checkpoints.pending_truncation().unwrap();
+    let trunc = source.runtime.checkpoints().pending_truncation().unwrap();
     trunc.applied.wait().await.as_ref().clone().unwrap();
     assert!(!trunc.done.is_completed());
     assert!(memory.lock().unwrap().head <= old.reader_position);
@@ -1128,14 +1111,14 @@ async fn replication_barrier_blocks_only_for_stable_maintenance_under_pressure()
     transaction.commit().await.unwrap();
     target
         .runtime
-        .checkpoints
+        .checkpoints()
         .secondary_blocked
         .wait()
         .await
         .as_ref()
         .clone()
         .unwrap();
-    let checkpoint = target.runtime.checkpoints.pending_checkpoint().unwrap();
+    let checkpoint = target.runtime.checkpoints().pending_checkpoint().unwrap();
     assert!(
         target
             .runtime
@@ -1147,9 +1130,9 @@ async fn replication_barrier_blocks_only_for_stable_maintenance_under_pressure()
             .any(|(stream, lsn, ack)| *stream == "replication" && *ack && *lsn >= checkpoint.lsn),
         "not-yet-stable initiating Barrier was ACKed so the later stable Barrier could be polled"
     );
-    assert!(target.runtime.owner.manager.tail() > checkpoint.lsn);
-    assert!(target.runtime.owner.manager.stable() >= checkpoint.lsn);
-    let held = target.runtime.owner.manager.tail();
+    assert!(target.runtime.logging.tail() > checkpoint.lsn);
+    assert!(target.runtime.logging.stable() >= checkpoint.lsn);
+    let held = target.runtime.logging.tail();
     assert!(
         !target
             .runtime
@@ -1201,16 +1184,9 @@ async fn full_copy_excludes_secondary_throttle_wait_and_reaches_first_checkpoint
     );
     let transaction = big_transaction(&source, 22).await;
     transaction.commit().await.unwrap();
-    let logging = source
-        .runtime
-        .logging
-        .lock()
-        .unwrap()
-        .as_ref()
-        .unwrap()
-        .clone();
+    let logging = source.runtime.runtime_lower();
     logging.group_idle().await;
-    let horizon = source.runtime.owner.manager.tail();
+    let horizon = source.runtime.logging.tail();
     let target = Fixture::start_profile(
         partition,
         2,
@@ -1226,10 +1202,14 @@ async fn full_copy_excludes_secondary_throttle_wait_and_reaches_first_checkpoint
     let sender = source.host.clone();
     let member = descriptor(&target);
     let building = tokio::spawn(async move { sender.build(member, Cancellation::default()).await });
-    until(|| target.runtime.owner.manager.tail() == horizon).await;
-    assert!(!target.runtime.checkpoints.secondary_blocked.is_completed());
+    until(|| target.runtime.logging.tail() == horizon).await;
+    assert!(!target
+        .runtime
+        .checkpoints()
+        .secondary_blocked
+        .is_completed());
     {
-        let memory = target.runtime.owner.manager.memory().unwrap();
+        let memory = target.runtime.logging.memory().unwrap();
         let memory = memory.lock().unwrap();
         assert!(memory.tail_position - memory.head_identity().0 > 4 * 1024 * 1024);
     }
@@ -1254,16 +1234,9 @@ async fn full_copy_excludes_secondary_throttle_wait_and_reaches_first_checkpoint
 }
 async fn big_transaction(source: &Fixture, count: i64) -> Arc<dyn Transaction> {
     source.write(10, -1, -10).await;
-    let logging = source
-        .runtime
-        .logging
-        .lock()
-        .unwrap()
-        .as_ref()
-        .unwrap()
-        .clone();
+    let logging = source.runtime.runtime_lower();
     logging.group_idle().await;
-    let transaction = source.runtime.owner.create_transaction().unwrap();
+    let transaction = source.runtime.create_transaction().unwrap();
     for key in 0..count {
         let writing = transaction.clone();
         source
@@ -1296,7 +1269,7 @@ async fn abort_failed_build(
     cancel: Cancellation,
     building: tokio::task::JoinHandle<Result<()>>,
 ) {
-    let lower = target.runtime.replicator();
+    let lower = target.runtime.composite();
     target
         .native
         .execution()
@@ -1333,14 +1306,7 @@ async fn owned_first_checkpoint_errors_ack_transition_without_checkpoint_success
         let source = Fixture::start(partition, 1, ReplicaRole::Primary, false, rows()).await;
         source.configure(vec![]).await;
         source.write(10, 1, 10).await;
-        let logging = source
-            .runtime
-            .logging
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .clone();
+        let logging = source.runtime.runtime_lower();
         logging.group_idle().await;
         let pause = Completion::new();
         *logging.group_pause.lock().unwrap() = Some(pause.clone());
@@ -1370,8 +1336,8 @@ async fn owned_first_checkpoint_errors_ack_transition_without_checkpoint_success
                 .contains(&("copy", 5, true))
         })
         .await;
-        assert!(!target.runtime.owner.get_is_readable());
-        let memory = target.runtime.owner.manager.memory().unwrap();
+        assert!(!target.runtime.get_is_readable());
+        let memory = target.runtime.logging.memory().unwrap();
         assert!(!memory
             .lock()
             .unwrap()
@@ -1391,7 +1357,7 @@ async fn full_frontier_failed_write_settles_batch_ack_without_fake_checkpoint() 
     let source = Fixture::start(partition, 1, ReplicaRole::Primary, false, rows()).await;
     source.configure(vec![]).await;
     source.write(10, 0, 0).await;
-    let transaction = source.runtime.owner.create_transaction().unwrap();
+    let transaction = source.runtime.create_transaction().unwrap();
     source
         .point(10)
         .write(transaction.as_ref(), 10, 1, 10)
@@ -1410,8 +1376,7 @@ async fn full_frontier_failed_write_settles_batch_ack_without_fake_checkpoint() 
     source.checkpoint().await;
     let checkpoint = source
         .runtime
-        .owner
-        .manager
+        .logging
         .memory()
         .unwrap()
         .lock()
@@ -1448,8 +1413,8 @@ async fn full_frontier_failed_write_settles_batch_ack_without_fake_checkpoint() 
             .any(|(stream, sequence, ack)| *stream == "copy" && *ack && *sequence >= 7)
     })
     .await;
-    assert!(!target.runtime.owner.get_is_readable());
-    let memory = target.runtime.owner.manager.memory().unwrap();
+    assert!(!target.runtime.get_is_readable());
+    let memory = target.runtime.logging.memory().unwrap();
     assert!(memory.lock().unwrap().completed.is_none());
     abort_failed_build(&source, &target, cancel, building).await;
     transaction.abort().unwrap();
@@ -1472,7 +1437,7 @@ async fn stream_error_joins_first_copy_perform_before_generation_failure() {
         },
     );
     for key in 0..7 {
-        let transaction = source.runtime.owner.create_transaction().unwrap();
+        let transaction = source.runtime.create_transaction().unwrap();
         transaction
             .add_operation(
                 Some(OperationData::new(vec![vec![0; 200 * 1024]]).unwrap()),
@@ -1493,7 +1458,7 @@ async fn stream_error_joins_first_copy_perform_before_generation_failure() {
     let sender = source.host.clone();
     let member = descriptor(&target);
     let building = tokio::spawn(async move { sender.build(member, token).await });
-    until(|| target.runtime.owner.manager.tail() > 2).await;
+    until(|| target.runtime.logging.tail() > 2).await;
     let generation = target.runtime.secondary.generation().unwrap();
     tokio::time::sleep(Duration::from_millis(10)).await;
     assert!(!generation.copy_done.is_completed());
@@ -1511,8 +1476,7 @@ async fn stream_error_joins_first_copy_perform_before_generation_failure() {
     );
     assert!(target
         .runtime
-        .owner
-        .manager
+        .logging
         .memory()
         .unwrap()
         .lock()
@@ -1551,8 +1515,7 @@ async fn new_checkpoint_extends_original_build_horizon_and_replication_overlap_i
     source.checkpoint().await;
     let checkpoint = source
         .runtime
-        .owner
-        .manager
+        .logging
         .memory()
         .unwrap()
         .lock()
@@ -1609,7 +1572,7 @@ async fn high_segment_records_build_in_distinct_native_batches_and_stage_limits_
     source.configure(vec![]).await;
     source.checkpoint().await;
     for key in [1, 2] {
-        let transaction = source.runtime.owner.create_transaction().unwrap();
+        let transaction = source.runtime.create_transaction().unwrap();
         transaction
             .add_operation(
                 Some(OperationData::new(vec![vec![]; 600]).unwrap()),
@@ -1630,7 +1593,7 @@ async fn high_segment_records_build_in_distinct_native_batches_and_stage_limits_
     target.copied().await;
     assert_eq!(target.point(10).versions(1).len(), 1);
     assert_eq!(target.point(10).versions(2).len(), 1);
-    let transaction = source.runtime.owner.create_transaction().unwrap();
+    let transaction = source.runtime.create_transaction().unwrap();
     let metadata =
         super::named::encode(10, Some(&OperationData::new(vec![vec![]]).unwrap())).unwrap();
     let base = super::record::Record {
@@ -1692,7 +1655,7 @@ async fn applied_checkpoint_survives_healthy_role_transition_without_fault() {
     );
     let checkpoint = source
         .runtime
-        .checkpoints
+        .checkpoints()
         .start_checkpoint(false)
         .unwrap()
         .unwrap();
@@ -1748,12 +1711,12 @@ async fn registry_delete_delay_copy_and_strict_cleanup_frontier() {
     source.checkpoint().await;
     let holder = super::copy_sender::CopySender::create(
         &source.runtime,
-        source.runtime.owner.manager.tail(),
+        source.runtime.logging.tail(),
         None,
     )
     .await
     .unwrap();
-    let transaction = source.runtime.owner.create_transaction().unwrap();
+    let transaction = source.runtime.create_transaction().unwrap();
     let operation = |id, name: &str| {
         RegistryOperation {
             id,
@@ -1785,6 +1748,7 @@ async fn registry_delete_delay_copy_and_strict_cleanup_frontier() {
     transaction.commit().await.unwrap();
     let deleted = source
         .runtime
+        .state_manager
         .registry
         .rows()
         .iter()
@@ -1793,17 +1757,25 @@ async fn registry_delete_delay_copy_and_strict_cleanup_frontier() {
         .delete_lsn;
     source
         .runtime
+        .state_manager
         .registry
         .cleanup_before(deleted)
         .await
         .unwrap();
     assert!(
-        source.runtime.registry.rows().iter().any(|r| r.id == 10),
+        source
+            .runtime
+            .state_manager
+            .registry
+            .rows()
+            .iter()
+            .any(|r| r.id == 10),
         "equality is retained"
     );
     source.checkpoint().await;
     assert!(source
         .runtime
+        .state_manager
         .registry
         .rows()
         .iter()
@@ -1826,7 +1798,7 @@ async fn registry_delete_delay_copy_and_strict_cleanup_frontier() {
     }
     holder.dispose().unwrap();
     source.checkpoint().await;
-    assert!(source.runtime.registry.rows().is_empty());
+    assert!(source.runtime.state_manager.registry.rows().is_empty());
     drop(source.host);
     drop(target.host);
     target
@@ -1844,7 +1816,7 @@ use super::{
     provider::ProviderMode,
     registry::RegistrySettings,
     registry_codec::Metadata,
-    runtime::{ReplicaRuntime, RuntimeConfig, RuntimeStorage},
+    transactional_replicator::{RuntimeConfig, RuntimeStorage, TransactionalReplicator},
     version::Completion,
 };
 use crate::*;
@@ -1872,7 +1844,7 @@ struct Providers {
     state_pause: Mutex<Option<(Completion<()>, Completion<()>)>>,
     perform_gate: Mutex<Option<Completion<()>>>,
     weak: Weak<Self>,
-    runtime: Mutex<Weak<ReplicaRuntime>>,
+    runtime: Mutex<Weak<TransactionalReplicator>>,
     objects: Mutex<BTreeMap<i64, Arc<Provider>>>,
     events: Mutex<Vec<(i64, String)>>,
     fail: Mutex<Option<(i64, String)>>,
@@ -2034,7 +2006,6 @@ impl IStateProvider2 for Provider {
                         .unwrap()
                         .upgrade()
                         .unwrap()
-                        .owner
                         .get_is_readable()
             );
             self.event(format!("role:{role:?}"))
@@ -2123,7 +2094,8 @@ impl IDataLossHandler for DataLoss {
         Box::pin(async { Ok(false) })
     }
 }
-type Created = Arc<Mutex<Option<oneshot::Sender<(Arc<ReplicaRuntime>, NativeRuntimeIntegration)>>>>;
+type Created =
+    Arc<Mutex<Option<oneshot::Sender<(Arc<TransactionalReplicator>, NativeRuntimeIntegration)>>>>;
 struct Factory {
     memory_bytes: usize,
     throttle: u64,
@@ -2141,7 +2113,7 @@ struct Replica {
     providers: Arc<Providers>,
     rows: Vec<Metadata>,
     root: bool,
-    runtime: Mutex<Option<Arc<ReplicaRuntime>>>,
+    runtime: Mutex<Option<Arc<TransactionalReplicator>>>,
 }
 impl IStatefulServiceFactory for Factory {
     fn create_replica(
@@ -2172,7 +2144,7 @@ impl IStatefulServiceReplica for Replica {
         _: Cancellation,
     ) -> ApiFuture<'_, Box<dyn IPrimaryReplicator>> {
         Box::pin(async move {
-            let runtime = ReplicaRuntime::create(
+            let runtime = TransactionalReplicator::create_with_config(
                 partition,
                 self.native.clone(),
                 ReplicationEndpointOptions {
@@ -2211,9 +2183,9 @@ impl IStatefulServiceReplica for Replica {
                 .unwrap()
                 .send((runtime.clone(), self.native.clone()));
             if self.root {
-                Ok(Box::new((*runtime.replicator()).clone()) as Box<dyn IPrimaryReplicator>)
+                Ok(Box::new((*runtime.composite()).clone()) as Box<dyn IPrimaryReplicator>)
             } else {
-                Ok(Box::new(rap::DelegatingPrimary(runtime.replicator()))
+                Ok(Box::new(rap::DelegatingPrimary(runtime.composite()))
                     as Box<dyn IPrimaryReplicator>)
             }
         })
@@ -2245,7 +2217,7 @@ impl IOperationDataStream for GatedState {
 }
 struct Fixture {
     host: Arc<rap::Host>,
-    runtime: Arc<ReplicaRuntime>,
+    runtime: Arc<TransactionalReplicator>,
     native: NativeRuntimeIntegration,
     providers: Arc<Providers>,
 }
@@ -2312,14 +2284,14 @@ impl Fixture {
     async fn checkpoint(&self) {
         let activity = self
             .runtime
-            .checkpoints
+            .checkpoints()
             .start_checkpoint(false)
             .unwrap()
             .unwrap();
         activity.finished.wait().await.as_ref().clone().unwrap();
     }
     async fn write(&self, id: i64, key: i64, value: i64) {
-        let tx = self.runtime.owner.create_transaction().unwrap();
+        let tx = self.runtime.create_transaction().unwrap();
         self.point(id).write(tx.as_ref(), id, key, value).unwrap();
         tx.commit().await.unwrap();
     }
@@ -2430,7 +2402,7 @@ async fn null_context_full_build_registry_hierarchy_state_log_and_epoch() {
         assert_eq!(target.point(10).copied().get(&1), Some(&10));
         assert_eq!(target.point(11).copied().get(&2), Some(&20));
         assert_eq!(target.point(10).versions(3).last().unwrap().value, 30);
-        assert!(target.runtime.owner.get_is_readable());
+        assert!(target.runtime.get_is_readable());
         let events = target.providers.events.lock().unwrap().clone();
         let at = |id, event: &str| {
             events
@@ -2443,8 +2415,8 @@ async fn null_context_full_build_registry_hierarchy_state_log_and_epoch() {
             at(10, "open") < at(10, "recover") && at(10, "recover") < at(10, "role:IdleSecondary")
         );
         assert!(at(10, "role:IdleSecondary") < at(11, "open"));
-        let source_log = source.runtime.owner.manager.memory().unwrap();
-        let target_log = target.runtime.owner.manager.memory().unwrap();
+        let source_log = source.runtime.logging.memory().unwrap();
+        let target_log = target.runtime.logging.memory().unwrap();
         assert_eq!(
             source_log.lock().unwrap().vector.last().unwrap().epoch,
             target_log.lock().unwrap().vector.last().unwrap().epoch
@@ -2556,7 +2528,7 @@ async fn full_pending_begin_pv_overlap_extended_provider_horizon() {
     let source = Fixture::start(partition, 1, ReplicaRole::Primary, false, rows()).await;
     source.configure(vec![]).await;
     source.write(10, 0, 0).await;
-    let transaction = source.runtime.owner.create_transaction().unwrap();
+    let transaction = source.runtime.create_transaction().unwrap();
     source
         .point(10)
         .write(transaction.as_ref(), 10, 1, 10)
@@ -2581,7 +2553,7 @@ async fn full_pending_begin_pv_overlap_extended_provider_horizon() {
         .unwrap();
     source.write(11, 5, 50).await;
     source.checkpoint().await;
-    let memory = source.runtime.owner.manager.memory().unwrap();
+    let memory = source.runtime.logging.memory().unwrap();
     let checkpoint = memory.lock().unwrap().completed.clone().unwrap();
     assert!(checkpoint.starting_lsn < checkpoint.lsn);
     let target = Fixture::start(partition, 2, ReplicaRole::IdleSecondary, false, vec![]).await;
@@ -2615,9 +2587,9 @@ async fn full_pending_begin_pv_overlap_extended_provider_horizon() {
             })
     })
     .await;
-    let requested = source.runtime.owner.manager.tail();
+    let requested = source.runtime.logging.tail();
     transaction.commit().await.unwrap();
-    assert!(source.runtime.owner.manager.tail() > requested);
+    assert!(source.runtime.logging.tail() > requested);
     gate.complete(Ok(()));
     build.await.unwrap().unwrap();
     target.copied().await;
@@ -2641,7 +2613,7 @@ async fn full_pending_begin_pv_overlap_extended_provider_horizon() {
     until(|| !target.point(10).versions(1).is_empty()).await;
     assert_eq!(target.point(10).versions(1).last().unwrap().value, 10);
     assert_eq!(target.point(10).versions(2).last().unwrap().value, 20);
-    let target_memory = target.runtime.owner.manager.memory().unwrap();
+    let target_memory = target.runtime.logging.memory().unwrap();
     assert_eq!(
         target_memory.lock().unwrap().vector.len(),
         memory.lock().unwrap().vector.len(),
@@ -2650,7 +2622,6 @@ async fn full_pending_begin_pv_overlap_extended_provider_horizon() {
     assert_eq!(
         target
             .runtime
-            .owner
             .get_current_epoch()
             .unwrap()
             .configuration_number,
@@ -2691,8 +2662,8 @@ async fn full_post_open_factory_failure_retains_cleanup_and_failed_state_no_end_
             .as_ref()
             .clone()
             .unwrap();
-        assert!(!target.runtime.owner.get_is_readable());
-        assert!(target.runtime.owner.create_transaction().is_err());
+        assert!(!target.runtime.get_is_readable());
+        assert!(target.runtime.create_transaction().is_err());
         let last_good_ack = if failure == "set" { 3 } else { 2 };
         until(|| {
             target
@@ -2722,7 +2693,7 @@ async fn full_post_open_factory_failure_retains_cleanup_and_failed_state_no_end_
                 completed: true
             }
         )));
-        let lower = target.runtime.replicator();
+        let lower = target.runtime.composite();
         target
             .native
             .execution()
@@ -2773,14 +2744,14 @@ async fn stable_truncation_cannot_reclaim_history_when_its_writer_fails_before_f
     for key in 0..12 {
         wide_single(&source, key).await;
     }
-    let logging = source.runtime.logging.lock().unwrap().clone().unwrap();
+    let logging = source.runtime.runtime_lower();
     logging.group_idle().await;
-    let checkpoints = source.runtime.checkpoints.clone();
+    let checkpoints = source.runtime.checkpoints().clone();
     let checkpoint = checkpoints.pending_checkpoint().unwrap();
     perform.complete(Ok(()));
     checkpoint.finished.wait().await.as_ref().clone().unwrap();
 
-    let manager = &source.runtime.owner.manager;
+    let manager = &source.runtime.logging;
     let memory = manager.memory().unwrap();
     let head = memory.lock().unwrap().head_identity();
     let occupied = memory.lock().unwrap().occupy_remaining_allocation();
@@ -2805,7 +2776,7 @@ async fn stable_truncation_cannot_reclaim_history_when_its_writer_fails_before_f
     }
     flush.complete(Ok(()));
     let result = truncation.done.wait().await;
-    let lower = source.runtime.replicator();
+    let lower = source.runtime.composite();
     source
         .native
         .execution()
@@ -2846,12 +2817,12 @@ async fn stable_truncation_cannot_reclaim_history_when_its_writer_fails_before_f
 async fn checkpoint_and_history_reclamation_waits_reader_then_retires_old_ownership() {
     let source = Fixture::start(uuid::Uuid::new_v4(), 1, ReplicaRole::Primary, false, rows()).await;
     source.configure(vec![]).await;
-    let memory = source.runtime.owner.manager.memory().unwrap();
+    let memory = source.runtime.logging.memory().unwrap();
     let reader = memory.lock().unwrap().pin(0).unwrap();
     let mut pending = None;
     for key in 0i64..10 {
         if key == 4 {
-            let tx = source.runtime.owner.create_transaction().unwrap();
+            let tx = source.runtime.create_transaction().unwrap();
             source.point(10).write(tx.as_ref(), 10, 100, 1000).unwrap();
             let point = source.point(10);
             let writing = tx.clone();
@@ -2865,7 +2836,7 @@ async fn checkpoint_and_history_reclamation_waits_reader_then_retires_old_owners
                 .unwrap();
             pending = Some(tx);
         }
-        let tx = source.runtime.owner.create_transaction().unwrap();
+        let tx = source.runtime.create_transaction().unwrap();
         tx.add_operation(
             Some(OperationData::new(vec![vec![0; 200 * 1024]]).unwrap()),
             None,
@@ -2884,8 +2855,7 @@ async fn checkpoint_and_history_reclamation_waits_reader_then_retires_old_owners
             let id = pending.as_ref().unwrap().get_transaction_id();
             let begin = source
                 .runtime
-                .owner
-                .manager
+                .logging
                 .map
                 .pending()
                 .into_iter()
@@ -2901,21 +2871,14 @@ async fn checkpoint_and_history_reclamation_waits_reader_then_retires_old_owners
             pending.take().unwrap().commit().await.unwrap();
         }
     }
-    let checkpoints = source.runtime.checkpoints.clone();
-    let logging = source
-        .runtime
-        .logging
-        .lock()
-        .unwrap()
-        .as_ref()
-        .unwrap()
-        .clone();
+    let checkpoints = source.runtime.checkpoints().clone();
+    let logging = source.runtime.runtime_lower();
     logging.group_idle().await;
     let flush = Completion::new();
     let group = Completion::new();
     *checkpoints.flush_gate.lock().unwrap() = Some(flush.clone());
     *logging.group_pause.lock().unwrap() = Some(group.clone());
-    let transaction = source.runtime.owner.create_transaction().unwrap();
+    let transaction = source.runtime.create_transaction().unwrap();
     transaction
         .add_operation(
             Some(OperationData::new(vec![vec![0; 200 * 1024]]).unwrap()),
@@ -2929,7 +2892,7 @@ async fn checkpoint_and_history_reclamation_waits_reader_then_retires_old_owners
         )
         .unwrap();
     let commit = transaction.commit(); // independently owned even before polling
-    until(|| source.runtime.checkpoints.pending_truncation().is_some()).await;
+    until(|| source.runtime.checkpoints().pending_truncation().is_some()).await;
     let trunc = checkpoints.pending_truncation().unwrap();
     assert!(!trunc.ready.is_completed() && !trunc.applied.is_completed());
     {
@@ -2988,7 +2951,7 @@ async fn runtime_checkpoint_prepare_fence_and_abort_retains_actual_perform_owner
             ..Default::default()
         },
     );
-    let transaction = source.runtime.owner.create_transaction().unwrap();
+    let transaction = source.runtime.create_transaction().unwrap();
     point.write(transaction.as_ref(), 10, 1, 10).unwrap();
     drop(transaction.commit());
     until(|| {
@@ -3000,7 +2963,7 @@ async fn runtime_checkpoint_prepare_fence_and_abort_retains_actual_perform_owner
     .await;
     let checkpoint = source
         .runtime
-        .checkpoints
+        .checkpoints()
         .start_checkpoint(false)
         .unwrap()
         .unwrap();
@@ -3023,7 +2986,7 @@ async fn runtime_checkpoint_prepare_fence_and_abort_retains_actual_perform_owner
     })
     .await;
     source.write(11, 2, 20).await; // Perform is NOT a serial root substitute.
-    let lower = source.runtime.replicator();
+    let lower = source.runtime.composite();
     source
         .native
         .execution()
@@ -3062,20 +3025,20 @@ async fn processor_fault_prevents_checkpoint_perform_while_waiting_for_stability
     use super::checkpoint::CheckpointState;
     let source = Fixture::start(uuid::Uuid::new_v4(), 1, ReplicaRole::Primary, true, rows()).await;
     source.configure(vec![]).await;
-    let logging = source.runtime.logging.lock().unwrap().clone().unwrap();
+    let logging = source.runtime.runtime_lower();
     logging.group_idle().await;
     let group = Completion::new();
     *logging.group_pause.lock().unwrap() = Some(group.clone());
-    let manager = &source.runtime.owner.manager;
+    let manager = &source.runtime.logging;
     let stable = manager.stable();
-    let tx = source.runtime.owner.create_transaction().unwrap();
+    let tx = source.runtime.create_transaction().unwrap();
     let point = source.point(10);
     point.write(tx.as_ref(), 10, 1, 10).unwrap();
     let commit = tx.commit();
     until(|| manager.tail() > stable).await;
     let checkpoint = source
         .runtime
-        .checkpoints
+        .checkpoints()
         .start_checkpoint(false)
         .unwrap()
         .unwrap();
@@ -3114,7 +3077,7 @@ async fn runtime_checkpoint_end_construction_failure_never_calls_complete_or_pub
     let source = Fixture::start(uuid::Uuid::new_v4(), 1, ReplicaRole::Primary, false, rows()).await;
     source.configure(vec![]).await;
     source.write(10, 1, 10).await;
-    let memory = source.runtime.owner.manager.memory().unwrap();
+    let memory = source.runtime.logging.memory().unwrap();
     let inject = memory.clone();
     source.point(10).inject_callback(
         CallbackKind::Perform,
@@ -3130,7 +3093,7 @@ async fn runtime_checkpoint_end_construction_failure_never_calls_complete_or_pub
     let previous = memory.lock().unwrap().completed.clone().unwrap();
     let checkpoint = source
         .runtime
-        .checkpoints
+        .checkpoints()
         .start_checkpoint(false)
         .unwrap()
         .unwrap();
@@ -3160,7 +3123,7 @@ async fn runtime_checkpoint_end_construction_failure_never_calls_complete_or_pub
             ..
         }
     )));
-    assert!(!source.runtime.owner.get_is_readable());
+    assert!(!source.runtime.get_is_readable());
     drop(source.host);
     let _ = source.runtime.terminal.wait().await;
     source
@@ -3216,7 +3179,7 @@ fn registry_native_empty_initialization_fixture_and_full_reader_range_identity()
 async fn native_old_transaction_abort_is_real_owned_end_not_forced_map_removal() {
     let source = Fixture::start(uuid::Uuid::new_v4(), 1, ReplicaRole::Primary, false, rows()).await;
     source.configure(vec![]).await;
-    let transaction = source.runtime.owner.create_transaction().unwrap();
+    let transaction = source.runtime.create_transaction().unwrap();
     source
         .point(10)
         .write(transaction.as_ref(), 10, 100, 1000)
@@ -3232,7 +3195,7 @@ async fn native_old_transaction_abort_is_real_owned_end_not_forced_map_removal()
         .await
         .unwrap();
     for key in 0i64..7 {
-        let tx = source.runtime.owner.create_transaction().unwrap();
+        let tx = source.runtime.create_transaction().unwrap();
         tx.add_operation(
             Some(OperationData::new(vec![vec![0; 200 * 1024]]).unwrap()),
             None,
@@ -3248,7 +3211,7 @@ async fn native_old_transaction_abort_is_real_owned_end_not_forced_map_removal()
     }
     until(|| transaction.get_state() == TransactionState::Aborted).await;
     assert!(!source.point(10).is_locked(100));
-    assert!(source.runtime.owner.manager.records().iter().any(|a|matches!(a.node.record().kind,super::record::RecordKind::End{transaction_id,committed:false,..} if transaction_id==transaction.get_transaction_id())));
+    assert!(source.runtime.logging.records().iter().any(|a|matches!(a.node.record().kind,super::record::RecordKind::End{transaction_id,committed:false,..} if transaction_id==transaction.get_transaction_id())));
     drop(source.host);
     source
         .runtime
@@ -3306,11 +3269,16 @@ async fn full_resurrects_retained_objects_and_checkpoint_cleans_stale_in_native_
             .unwrap()
     };
     assert!(at("role:None") < at("remove") && at("remove") < at("close"));
-    assert!(!target.runtime.registry.rows().iter().any(|r| r.id == 12));
     assert!(!target
         .runtime
-        .owner
-        .manager
+        .state_manager
+        .registry
+        .rows()
+        .iter()
+        .any(|r| r.id == 12));
+    assert!(!target
+        .runtime
+        .logging
         .directory
         .entries
         .lock()
@@ -3335,17 +3303,10 @@ async fn native_explicit_context_sender_none_partial_preserves_lsn_and_disposes_
     let source = Fixture::start(uuid::Uuid::new_v4(), 1, ReplicaRole::Primary, false, rows()).await;
     source.configure(vec![]).await;
     source.write(10, 1, 10).await;
-    let logging = source
-        .runtime
-        .logging
-        .lock()
-        .unwrap()
-        .as_ref()
-        .unwrap()
-        .clone();
+    let logging = source.runtime.runtime_lower();
     logging.group_idle().await;
-    let memory = source.runtime.owner.manager.memory().unwrap();
-    let tail = source.runtime.owner.manager.tail();
+    let memory = source.runtime.logging.memory().unwrap();
+    let tail = source.runtime.logging.tail();
     let context = {
         let memory = memory.lock().unwrap();
         let (_, _, head, head_epoch) = memory.head_identity();
@@ -3432,7 +3393,7 @@ async fn empty_full_bootstrap_seeds_real_epoch_and_finishes_checkpoint() {
     let partition = uuid::Uuid::new_v4();
     let source = Fixture::start(partition, 1, ReplicaRole::Primary, true, vec![]).await;
     source.configure(vec![]).await;
-    until(|| source.runtime.owner.manager.stable() == 2).await;
+    until(|| source.runtime.logging.stable() == 2).await;
     let target = Fixture::start(partition, 2, ReplicaRole::IdleSecondary, true, vec![]).await;
     source
         .host
@@ -3446,7 +3407,7 @@ async fn empty_full_bootstrap_seeds_real_epoch_and_finishes_checkpoint() {
         .await
         .unwrap();
     {
-        let memory = target.runtime.owner.manager.memory().unwrap();
+        let memory = target.runtime.logging.memory().unwrap();
         let memory = memory.lock().unwrap();
         assert!(
             memory
@@ -3466,13 +3427,13 @@ async fn empty_full_bootstrap_seeds_real_epoch_and_finishes_checkpoint() {
             );
         }
     }
-    let manager = &target.runtime.owner.manager;
+    let manager = &target.runtime.logging;
     assert_eq!(manager.tail(), 2);
     assert!(matches!(
         manager.activity(2).node.record().kind,
         super::record::RecordKind::Barrier { .. }
     ));
-    assert!(target.runtime.owner.get_is_readable());
+    assert!(target.runtime.get_is_readable());
     drop(source.host);
     drop(target.host);
     target

@@ -5,7 +5,7 @@ mod durable;
 use super::*;
 use crate::kernel::{
     point_provider::PointProvider,
-    runtime::{ReplicaRuntime, RuntimeConfig, RuntimeStorage},
+    transactional_replicator::{RuntimeConfig, RuntimeStorage, TransactionalReplicator},
     version::Completion,
 };
 use fube_data::extensions::ReplicationEndpointOptions;
@@ -271,7 +271,7 @@ impl IDataLossHandler for DataLoss {
         Box::pin(async { Ok(false) })
     }
 }
-type Created = Arc<Mutex<Option<oneshot::Sender<Arc<ReplicaRuntime>>>>>;
+type Created = Arc<Mutex<Option<oneshot::Sender<Arc<TransactionalReplicator>>>>>;
 struct ServiceFactory {
     native: NativeIntegrationProvider,
     providers: Arc<Factory>,
@@ -312,7 +312,7 @@ impl IStatefulServiceReplica for Service {
         _: Cancellation,
     ) -> ApiFuture<'_, Box<dyn IPrimaryReplicator>> {
         Box::pin(async move {
-            let runtime = ReplicaRuntime::create(
+            let runtime = TransactionalReplicator::create_with_config(
                 partition,
                 self.native.clone(),
                 ReplicationEndpointOptions {
@@ -338,7 +338,7 @@ impl IStatefulServiceReplica for Service {
                     data_loss: Arc::new(DataLoss),
                 },
             )?;
-            let lower = runtime.replicator();
+            let lower = runtime.composite();
             self.created
                 .lock()
                 .unwrap()
@@ -360,7 +360,7 @@ impl IStatefulServiceReplica for Service {
 }
 struct Fixture {
     host: Arc<rap::Host>,
-    runtime: Arc<ReplicaRuntime>,
+    runtime: Arc<TransactionalReplicator>,
     providers: Arc<Factory>,
 }
 impl Fixture {
@@ -436,9 +436,9 @@ async fn until(condition: impl Fn() -> bool) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cached_insert_visibility_and_dispose_lock_lifetime() {
     let fixture = Fixture::start().await;
-    let owner = &fixture.runtime.owner;
+    let owner = &fixture.runtime;
     let transaction = owner.create_transaction().unwrap();
-    let before = fixture.runtime.owner.manager.tail();
+    let before = fixture.runtime.logging.tail();
     owner
         .add(
             transaction.clone(),
@@ -451,7 +451,7 @@ async fn cached_insert_visibility_and_dispose_lock_lifetime() {
         .await
         .unwrap();
     assert_eq!(
-        owner.manager.tail(),
+        owner.logging.tail(),
         before,
         "Add uses synchronous native first cache"
     );
@@ -514,7 +514,7 @@ async fn cached_insert_visibility_and_dispose_lock_lifetime() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dropped_add_observer_continues_after_transient_abort() {
     let fixture = Fixture::start().await;
-    let owner = &fixture.runtime.owner;
+    let owner = &fixture.runtime;
     let first = owner.create_transaction().unwrap();
     owner
         .add(
@@ -527,7 +527,7 @@ async fn dropped_add_observer_continues_after_transient_abort() {
         )
         .await
         .unwrap();
-    let second = owner.manager.new_transaction().unwrap();
+    let second = owner.logging.new_transaction().unwrap();
     let observer = owner.get_or_add(
         second.clone(),
         "fabric:/drop".into(),
@@ -561,7 +561,7 @@ async fn dropped_add_observer_continues_after_transient_abort() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remove_transient_abort_and_committed_delete() {
     let fixture = Fixture::start().await;
-    let owner = &fixture.runtime.owner;
+    let owner = &fixture.runtime;
     let create = owner.create_transaction().unwrap();
     owner
         .add(
@@ -576,7 +576,7 @@ async fn remove_transient_abort_and_committed_delete() {
         .unwrap();
     create.commit().await.unwrap();
     create.dispose().unwrap();
-    let row = fixture.runtime.registry.rows().pop().unwrap();
+    let row = fixture.runtime.state_manager.registry.rows().pop().unwrap();
     let remove = owner.create_transaction().unwrap();
     owner
         .remove(
@@ -636,7 +636,7 @@ async fn remove_transient_abort_and_committed_delete() {
     recreate.commit().await.unwrap();
     recreate.dispose().unwrap();
     assert_eq!(
-        fixture.runtime.registry.rows().len(),
+        fixture.runtime.state_manager.registry.rows().len(),
         2,
         "deleted object retained independently of new active name"
     );
@@ -646,7 +646,7 @@ async fn remove_transient_abort_and_committed_delete() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hierarchy_native_flat_parent_and_enumerator() {
     let fixture = Fixture::start().await;
-    let owner = &fixture.runtime.owner;
+    let owner = &fixture.runtime;
     let transaction = owner.create_transaction().unwrap();
     owner
         .add(
@@ -661,7 +661,7 @@ async fn hierarchy_native_flat_parent_and_enumerator() {
         .unwrap();
     transaction.commit().await.unwrap();
     transaction.dispose().unwrap();
-    let rows = fixture.runtime.registry.rows();
+    let rows = fixture.runtime.state_manager.registry.rows();
     let root = rows.iter().find(|r| r.parent == 0).unwrap();
     assert!(rows
         .iter()
@@ -717,7 +717,7 @@ async fn hierarchy_native_flat_parent_and_enumerator() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remove_parent_first_and_root_failure_has_no_child_effects() {
     let fixture = Fixture::start().await;
-    let owner = &fixture.runtime.owner;
+    let owner = &fixture.runtime;
     let create = owner.create_transaction().unwrap();
     owner
         .add(
@@ -733,8 +733,8 @@ async fn remove_parent_first_and_root_failure_has_no_child_effects() {
     create.commit().await.unwrap();
     create.dispose().unwrap();
     fixture.providers.state.lock().unwrap().fail_prepare = Some("fabric:/tree".into());
-    let remove = owner.manager.new_transaction().unwrap();
-    let before = owner.manager.tail();
+    let remove = owner.logging.new_transaction().unwrap();
+    let before = owner.logging.tail();
     assert!(owner
         .remove(
             remove.clone(),
@@ -748,7 +748,7 @@ async fn remove_parent_first_and_root_failure_has_no_child_effects() {
         !remove.has_cached_first(),
         "failed root Prepare precedes first cache"
     );
-    assert_eq!(owner.manager.tail(), before);
+    assert_eq!(owner.logging.tail(), before);
     assert_eq!(
         fixture
             .providers
@@ -762,9 +762,9 @@ async fn remove_parent_first_and_root_failure_has_no_child_effects() {
             .collect::<Vec<_>>(),
         ["fabric:/tree"]
     );
-    let rows = fixture.runtime.registry.rows();
+    let rows = fixture.runtime.state_manager.registry.rows();
     {
-        let entries = owner.manager.directory.entries.lock().unwrap();
+        let entries = owner.logging.directory.entries.lock().unwrap();
         for row in rows {
             assert_eq!(
                 entries[&row.id].deleting_by.is_some(),
@@ -811,8 +811,8 @@ async fn remove_parent_first_and_root_failure_has_no_child_effects() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn add_adopts_absent_name_lock_id_and_disposes_transient_tree() {
     let fixture = Fixture::start().await;
-    let owner = &fixture.runtime.owner;
-    let registry = &fixture.runtime.registry;
+    let owner = &fixture.runtime;
+    let registry = &fixture.runtime.state_manager.registry;
     let transaction = owner.create_transaction().unwrap();
     let id = registry.metadata.next_id().unwrap();
     let held = registry
@@ -822,7 +822,7 @@ async fn add_adopts_absent_name_lock_id_and_disposes_transient_tree() {
         .unwrap();
     let cancel = Cancellation::default();
     cancel.cancel();
-    let before = owner.manager.tail();
+    let before = owner.logging.tail();
     let adding = owner.add(
         transaction.clone(),
         "fabric:/cancel-id".into(),
@@ -838,7 +838,7 @@ async fn add_adopts_absent_name_lock_id_and_disposes_transient_tree() {
     transaction.dispose().unwrap();
     assert!(registry.metadata.pending_ids().is_empty());
     assert!(!registry.metadata.locks().contains_key("fabric:/cancel-id"));
-    assert_eq!(owner.manager.tail(), before);
+    assert_eq!(owner.logging.tail(), before);
     let transaction = owner.create_transaction().unwrap();
     owner
         .add(
@@ -907,8 +907,8 @@ async fn add_adopts_absent_name_lock_id_and_disposes_transient_tree() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn waiting_remove_refreshes_replacement_metadata_and_provider() {
     let fixture = Fixture::start().await;
-    let owner = &fixture.runtime.owner;
-    let registry = &fixture.runtime.registry;
+    let owner = &fixture.runtime;
+    let registry = &fixture.runtime.state_manager.registry;
     let create = owner.create_transaction().unwrap();
     owner
         .add(
@@ -991,7 +991,7 @@ async fn waiting_remove_refreshes_replacement_metadata_and_provider() {
         Some(current_pointer)
     );
     {
-        let entries = owner.manager.directory.entries.lock().unwrap();
+        let entries = owner.logging.directory.entries.lock().unwrap();
         assert_eq!(
             entries[&new_row.id].deleting_by,
             Some(waiting.get_transaction_id())
@@ -1015,7 +1015,7 @@ async fn waiting_remove_refreshes_replacement_metadata_and_provider() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn initial_remove_metadata_disappearance_returns_not_found_without_panic() {
     let fixture = Fixture::start().await;
-    let owner = &fixture.runtime.owner;
+    let owner = &fixture.runtime;
     let create = owner.create_transaction().unwrap();
     owner
         .add(
@@ -1034,6 +1034,7 @@ async fn initial_remove_metadata_disappearance_returns_not_found_without_panic()
     let release = Completion::new();
     *fixture
         .runtime
+        .state_manager
         .registry
         .remove_discovery_pause
         .lock()
@@ -1068,9 +1069,9 @@ async fn initial_remove_metadata_disappearance_returns_not_found_without_panic()
 async fn wide_discovery_bounds_factory_captures_before_transient_or_lsn() {
     let fixture = Fixture::start().await;
     fixture.providers.state.lock().unwrap().fanout = 10_000;
-    let owner = &fixture.runtime.owner;
+    let owner = &fixture.runtime;
     let transaction = owner.create_transaction().unwrap();
-    let before = owner.manager.tail();
+    let before = owner.logging.tail();
     assert!(Status::InsufficientResources.matches(
         &owner
             .add(
@@ -1089,9 +1090,21 @@ async fn wide_discovery_bounds_factory_captures_before_transient_or_lsn() {
         64,
         "root plus children are bounded before next factory capture"
     );
-    assert!(fixture.runtime.registry.metadata.pending_ids().is_empty());
-    assert!(fixture.runtime.registry.metadata.locks().is_empty());
-    assert_eq!(owner.manager.tail(), before);
+    assert!(fixture
+        .runtime
+        .state_manager
+        .registry
+        .metadata
+        .pending_ids()
+        .is_empty());
+    assert!(fixture
+        .runtime
+        .state_manager
+        .registry
+        .metadata
+        .locks()
+        .is_empty());
+    assert_eq!(owner.logging.tail(), before);
     transaction.dispose().unwrap();
     fixture.close().await;
 }
@@ -1127,8 +1140,7 @@ async fn replay_registry(
     };
     fixture
         .runtime
-        .owner
-        .manager
+        .logging
         .directory
         .apply(
             lsn,
@@ -1144,7 +1156,7 @@ async fn replay_registry(
 async fn secondary_registry_apply_holds_name_until_unlock_but_duplicates_are_noops() {
     use crate::internal::IStateProviderManager;
     let fixture = Fixture::replica(uuid::Uuid::new_v4(), 2, ReplicaRole::IdleSecondary).await;
-    let registry = &fixture.runtime.registry;
+    let registry = &fixture.runtime.state_manager.registry;
     for (kind, lsn) in [(ApplyType::Insert, 2), (ApplyType::Delete, 3)] {
         let context = replay_registry(&fixture, kind, lsn)
             .await
@@ -1163,8 +1175,7 @@ async fn secondary_registry_apply_holds_name_until_unlock_but_duplicates_are_noo
         assert!(matches!(blocked, Err(error) if Status::Timeout.matches(&error)));
         fixture
             .runtime
-            .owner
-            .manager
+            .logging
             .directory
             .unlock(context.as_ref())
             .unwrap();
@@ -1193,7 +1204,7 @@ async fn secondary_insert_recovery_failure_closes_before_return_without_publishi
     let fixture = Fixture::replica(uuid::Uuid::new_v4(), 2, ReplicaRole::IdleSecondary).await;
     let providers = fixture.providers.clone();
     providers.state.lock().unwrap().fail_recover = true;
-    let registry = &fixture.runtime.registry;
+    let registry = &fixture.runtime.state_manager.registry;
     let error = replay_registry(&fixture, ApplyType::Insert, 2)
         .await
         .err()
@@ -1222,10 +1233,9 @@ async fn post_open_failure_closes_once_and_abort_fallback() {
     let fixture = Fixture::start().await;
     fixture.providers.state.lock().unwrap().fail_recover = true;
     fixture.providers.state.lock().unwrap().fail_close = true;
-    let transaction = fixture.runtime.owner.create_transaction().unwrap();
+    let transaction = fixture.runtime.create_transaction().unwrap();
     fixture
         .runtime
-        .owner
         .add(
             transaction.clone(),
             "fabric:/fail".into(),
@@ -1238,8 +1248,14 @@ async fn post_open_failure_closes_once_and_abort_fallback() {
         .unwrap();
     assert!(Status::TransactionAborted.matches(&transaction.commit().await.unwrap_err()));
     transaction.dispose().unwrap();
-    assert!(fixture.runtime.registry.rows().is_empty());
-    assert!(fixture.runtime.registry.metadata.pending_ids().is_empty());
+    assert!(fixture.runtime.state_manager.registry.rows().is_empty());
+    assert!(fixture
+        .runtime
+        .state_manager
+        .registry
+        .metadata
+        .pending_ids()
+        .is_empty());
     let events = fixture.providers.state.lock().unwrap().events.clone();
     assert_eq!(
         events.iter().map(|(_, e)| e.as_str()).collect::<Vec<_>>(),
@@ -1263,9 +1279,9 @@ async fn post_open_failure_closes_once_and_abort_fallback() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_add_retains_transient_until_dispose_and_invalid_no_mutation() {
     let fixture = Fixture::start().await;
-    let owner = &fixture.runtime.owner;
+    let owner = &fixture.runtime;
     let transaction = owner.create_transaction().unwrap();
-    let before = owner.manager.tail();
+    let before = owner.logging.tail();
     let cancel = Cancellation::default();
     cancel.cancel();
     assert!(Status::Cancelled.matches(
@@ -1281,14 +1297,26 @@ async fn cancelled_add_retains_transient_until_dispose_and_invalid_no_mutation()
             .await
             .unwrap_err()
     ));
-    assert_eq!(owner.manager.tail(), before);
+    assert_eq!(owner.logging.tail(), before);
     assert_eq!(
-        fixture.runtime.registry.metadata.pending_ids().len(),
+        fixture
+            .runtime
+            .state_manager
+            .registry
+            .metadata
+            .pending_ids()
+            .len(),
         1,
         "native cancellation happens at ReplicateAsync after transient mutation"
     );
     transaction.dispose().unwrap();
-    assert!(fixture.runtime.registry.metadata.pending_ids().is_empty());
+    assert!(fixture
+        .runtime
+        .state_manager
+        .registry
+        .metadata
+        .pending_ids()
+        .is_empty());
     let invalid = owner.create_transaction().unwrap();
     assert!(owner
         .add(
@@ -1301,8 +1329,14 @@ async fn cancelled_add_retains_transient_until_dispose_and_invalid_no_mutation()
         )
         .await
         .is_err());
-    assert_eq!(owner.manager.tail(), before);
-    assert!(fixture.runtime.registry.metadata.pending_ids().is_empty());
+    assert_eq!(owner.logging.tail(), before);
+    assert!(fixture
+        .runtime
+        .state_manager
+        .registry
+        .metadata
+        .pending_ids()
+        .is_empty());
     let metadata = RegistryOperation {
         id: 999,
         name: "fabric:/raw".into(),
@@ -1320,6 +1354,7 @@ async fn cancelled_add_retains_transient_until_dispose_and_invalid_no_mutation()
     assert!(Status::InvalidParameter.matches(
         &fixture
             .runtime
+            .state_manager
             .registry
             .preflight(Some(&metadata), Some(&redo))
             .unwrap_err()
@@ -1331,11 +1366,11 @@ async fn cancelled_add_retains_transient_until_dispose_and_invalid_no_mutation()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_retry_timeout_and_existing_get_ignores_cancelled_lock_token() {
     let fixture = Fixture::start().await;
-    let owner = &fixture.runtime.owner;
+    let owner = &fixture.runtime;
     let transaction = owner.create_transaction().unwrap();
-    let before = owner.manager.tail();
+    let before = owner.logging.tail();
     owner
-        .manager
+        .logging
         .script_throttle([Err(Status::ServiceTooBusy.error())]);
     let error = owner
         .add(
@@ -1349,10 +1384,25 @@ async fn native_retry_timeout_and_existing_get_ignores_cancelled_lock_token() {
         .await
         .unwrap_err();
     assert!(Status::Timeout.matches(&error), "timeout is checked after classified AddOperation failure, not before successful first cache");
-    assert_eq!(owner.manager.tail(), before);
-    assert_eq!(fixture.runtime.registry.metadata.pending_ids().len(), 2);
+    assert_eq!(owner.logging.tail(), before);
+    assert_eq!(
+        fixture
+            .runtime
+            .state_manager
+            .registry
+            .metadata
+            .pending_ids()
+            .len(),
+        2
+    );
     transaction.dispose().unwrap();
-    assert!(fixture.runtime.registry.metadata.pending_ids().is_empty());
+    assert!(fixture
+        .runtime
+        .state_manager
+        .registry
+        .metadata
+        .pending_ids()
+        .is_empty());
     let create = owner.create_transaction().unwrap();
     owner
         .add(
@@ -1387,9 +1437,8 @@ async fn native_retry_timeout_and_existing_get_ignores_cancelled_lock_token() {
 async fn close_waits_owned_prepare_for_remove_callback() {
     let fixture = Fixture::start().await;
     let runtime = fixture.runtime.clone();
-    let create = runtime.owner.create_transaction().unwrap();
+    let create = runtime.create_transaction().unwrap();
     runtime
-        .owner
         .add(
             create.clone(),
             "fabric:/closing".into(),
@@ -1404,8 +1453,8 @@ async fn close_waits_owned_prepare_for_remove_callback() {
     create.dispose().unwrap();
     let gate = Completion::new();
     fixture.providers.state.lock().unwrap().prepare_gate = Some(gate.clone());
-    let remove = runtime.owner.create_transaction().unwrap();
-    let observer = runtime.owner.remove(
+    let remove = runtime.create_transaction().unwrap();
+    let observer = runtime.remove(
         remove.clone(),
         "fabric:/closing".into(),
         None,
@@ -1420,7 +1469,7 @@ async fn close_waits_owned_prepare_for_remove_callback() {
         .iter()
         .any(|(_, e)| e == "prepare-remove"));
     let shutdown = tokio::task::spawn_blocking(move || drop(fixture.host));
-    until(|| runtime.owner.manager.gate().is_err()).await;
+    until(|| runtime.logging.gate().is_err()).await;
     assert!(!runtime.cleanup_done.is_completed());
     assert!(!fixture
         .providers
@@ -1455,7 +1504,7 @@ async fn close_waits_owned_prepare_for_remove_callback() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn waiting_writer_precedes_later_readers() {
     let fixture = Fixture::start().await;
-    let owner = &fixture.runtime.owner;
+    let owner = &fixture.runtime;
     let create = owner.create_transaction().unwrap();
     owner
         .add(
@@ -1498,7 +1547,7 @@ async fn waiting_writer_precedes_later_readers() {
         None,
         Cancellation::default(),
     );
-    let lock = fixture.runtime.registry.metadata.locks()["fabric:/queue"].clone();
+    let lock = fixture.runtime.state_manager.registry.metadata.locks()["fabric:/queue"].clone();
     assert_eq!(lock.grants.lock().unwrap().writers.len(), 1);
     assert_eq!(lock.grants.lock().unwrap().waiting_readers.len(), 1);
     read.dispose().unwrap();
@@ -1526,10 +1575,9 @@ async fn waiting_writer_precedes_later_readers() {
 async fn primary_created_hierarchy_full_copies_then_promoted_id_advances() {
     let partition = uuid::Uuid::new_v4();
     let source = Fixture::replica(partition, 1, ReplicaRole::Primary).await;
-    let create = source.runtime.owner.create_transaction().unwrap();
+    let create = source.runtime.create_transaction().unwrap();
     source
         .runtime
-        .owner
         .add(
             create.clone(),
             "fabric:/copied/tree".into(),
@@ -1544,7 +1592,7 @@ async fn primary_created_hierarchy_full_copies_then_promoted_id_advances() {
     create.dispose().unwrap();
     let checkpoint = source
         .runtime
-        .checkpoints
+        .checkpoints()
         .start_checkpoint(false)
         .unwrap()
         .unwrap();
@@ -1572,8 +1620,8 @@ async fn primary_created_hierarchy_full_copies_then_promoted_id_advances() {
         .unwrap();
     let generation = target.runtime.secondary.generation().unwrap();
     generation.copy_done.wait().await.as_ref().clone().unwrap();
-    let original = source.runtime.registry.rows();
-    let copied = target.runtime.registry.rows();
+    let original = source.runtime.state_manager.registry.rows();
+    let copied = target.runtime.state_manager.registry.rows();
     assert_eq!(original.len(), 3);
     assert_eq!(
         copied
@@ -1600,10 +1648,9 @@ async fn primary_created_hierarchy_full_copies_then_promoted_id_advances() {
         })
         .await
         .unwrap();
-    let create = target.runtime.owner.create_transaction().unwrap();
+    let create = target.runtime.create_transaction().unwrap();
     target
         .runtime
-        .owner
         .add(
             create.clone(),
             "fabric:/promoted".into(),
@@ -1618,6 +1665,7 @@ async fn primary_created_hierarchy_full_copies_then_promoted_id_advances() {
     create.dispose().unwrap();
     let next = target
         .runtime
+        .state_manager
         .registry
         .rows()
         .into_iter()

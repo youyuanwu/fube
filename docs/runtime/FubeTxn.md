@@ -14,11 +14,12 @@ storage APIs, not a persisted replica profile.
 
 ```text
 Stateful service
-  |-- ITransactionalReplicator  application transactions and named providers
-  `-- IPrimaryReplicator        composite returned to SF by Open
-        |-- V1                  transport, membership execution, quorum, streams
-        `-- V2                  transaction log, dispatch, checkpoints and copy
-              `-- IStateProvider2 instances created by the service factory
+  |-- Arc<TransactionalReplicator>  application and provider APIs
+  |     |-- StateManager           registry, metadata and provider lifecycle
+  |     `-- LoggingReplicator      transactions, versions, checkpoints and log
+  `-- IPrimaryReplicator           composite returned to SF by Open
+        |-- V1                     transport, membership, quorum and streams
+        `-- V2                     the same TransactionalReplicator
 ```
 
 SF chooses membership, epochs and roles. `fube-runtime` validates commands
@@ -30,7 +31,8 @@ and normal construction, never private engine hooks or queue resets.
 
 | Responsibility | Rust implementation |
 |---|---|
-| Service lifetime, access and role changes | [Replica runtime](../../crates/libs/fube-txn/src/kernel/runtime.rs), [provider owner](../../crates/libs/fube-txn/src/kernel/runtime_owner.rs) |
+| Service lifetime, access and role changes | [Transactional replicator](../../crates/libs/fube-txn/src/kernel/transactional_replicator.rs), [transactional APIs](../../crates/libs/fube-txn/src/kernel/transactional_replicator/api.rs) |
+| Log and processing coordination | [Logging replicator](../../crates/libs/fube-txn/src/kernel/logging_replicator.rs) |
 | Transaction decisions and pending chains | [Transaction](../../crates/libs/fube-txn/src/kernel/transaction.rs), [transaction manager](../../crates/libs/fube-txn/src/kernel/transaction_manager.rs), [transaction map](../../crates/libs/fube-txn/src/kernel/map.rs) |
 | V1 admission and ordered publication | [Lower adapter](../../crates/libs/fube-txn/src/kernel/runtime_lower.rs), [publication gate](../../crates/libs/fube-txn/src/kernel/publication_gate.rs), [replicated log](../../crates/libs/fube-txn/src/kernel/replicated_log_manager.rs) |
 | Physical buffering and flush completion | [Log manager](../../crates/libs/fube-txn/src/kernel/log_manager.rs), [memory log](../../crates/libs/fube-txn/src/kernel/memory_log.rs), [KTL drain](../../crates/libs/fube-txn/src/kernel/log_manager/durable.rs) |
@@ -43,11 +45,11 @@ and normal construction, never private engine hooks or queue resets.
 
 Capture `NativeRuntimeIntegration` for the issued partition and replica in
 the service factory. In replica Open, validate the open mode and create the
-[volatile owner](../../crates/libs/fube-txn/src/runtime.rs):
+[transactional replicator](../../crates/libs/fube-txn/src/runtime.rs):
 
 ```rust,ignore
 mode.validate()?;
-let owner = fube_txn::VolatileTransactionalReplicator::create(
+let replicator = fube_txn::TransactionalReplicator::create(
     partition, self.native.clone(), endpoint, fube_data::Settings::default(),
     provider_factory, data_loss_handler,
     fube_txn::VolatileRuntimeSettings {
@@ -55,20 +57,23 @@ let owner = fube_txn::VolatileTransactionalReplicator::create(
         ..Default::default()
     },
 )?;
-let control = owner.into_service_replicator();
-self.owner.lock().unwrap().replace(owner);
+let control = replicator.into_service_replicator();
+self.replicator.lock().unwrap().replace(replicator);
 Ok(control)
 ```
 
-Use a nonempty per-replica work folder. Retain the owner through Close or
-Abort. Return the composite, not a second replicator, and let SF drive its
-lifecycle. Construction alone grants no access. Once the replica is ready,
-use `owner.transactional_replicator()` to create transactions:
+Use a nonempty per-replica work folder. Keep the returned
+`Arc<TransactionalReplicator>` through Close or Abort. It implements
+`ITransactionalReplicator` directly; there is no separate transaction handle
+to obtain from it. Construction alone grants no access. Once the replica is
+ready, call the transaction and registry traits on the same instance:
 
 ```rust,ignore
-let tx = transactions.create_transaction()?;
+use fube_txn::{IStateProviderMap, ITransactionManager};
+
+let tx = replicator.create_transaction()?;
 let result = async {
-    transactions.add(
+    replicator.add(
         tx.clone(), "fabric:/example".into(), "MyProvider".into(),
         None, None, fube_txn::Cancellation::default(),
     ).await?;
@@ -169,7 +174,9 @@ A returned context replaces the original; a null result preserves it.
 Unlock takes each context before calling the provider. Failure stops the
 traversal and faults the processor without rewriting an already determined
 transaction result. **Commit does not dispose the transaction.** Dispose
-releases retained name locks and reader registrations. Dropping an observer
+releases retained name locks and reader registrations. During a role change,
+new application work is fenced but Dispose can still unregister readers.
+Dropping an observer
 or timing out does not cancel accepted work or establish rollback.
 
 Primary history retains the transaction through terminal processing and
@@ -188,8 +195,9 @@ change fences admission and reports a fault. Data loss reports whether state
 actually changed. Close and Abort retain ownership until cleanup finishes.
 
 - **Idle to active:** keep the stream generation and wait for copy, not
-  replication end. Pause the next transaction group while changing provider
-  roles. Wait for the previous group's boundary Apply, not quorum.
+  replication end. Publish the logging role before the provider callbacks,
+  keeping application access fenced. Pause the next transaction group while
+  changing provider roles. Wait for the previous group's boundary Apply, not quorum.
 - **Promotion:** drain both streams and quiesce processing. The
   [primary election](../../crates/libs/fube-txn/src/kernel/primary_election.rs)
   starts reconciliation before provider role callbacks, without blocking
@@ -212,9 +220,10 @@ its lock context directly on the supplied transaction (`Store.h:378-395`,
 replica that issued it. Neither session binding nor registry write entry
 looks up the issuing transaction manager.
 
-The registry uses the replica's transaction owner for access checks and
-the State Manager for provider creation and lifecycle. These bindings are
-shared by the volatile runtime and the recovered kernel. Apply selects
+The State Manager passes `Weak<dyn ITransactionalReplicator>` to Initialize.
+Transactions refer back to the same instance through `Weak<dyn ITransactionManager>`.
+Neither reference keeps a closed replica alive. The registry uses the State
+Manager for provider creation and lifecycle on both storage paths. Apply selects
 primary, secondary or recovery insertion by context, not by how the
 replica opened. Recovery opens without assigning a role; a later secondary
 insert must still receive its normal role callbacks. Persisted providers
@@ -428,17 +437,17 @@ readers and deleted-provider cleanup are not enabled.
 
 ### Internal durable replica Open
 
-The [replica runtime](../../crates/libs/fube-txn/src/kernel/runtime.rs) constructs
-one provider owner, State Manager, checkpoint scheduler and V1 adapter before
+The [transactional replicator](../../crates/libs/fube-txn/src/kernel/transactional_replicator.rs)
+constructs its State Manager, logging replicator and V1 adapter before
 Open. The **public** service API still selects memory. Internally, a primary
 can instead use a dedicated KTL container in its replica work folder. New
 requires an empty directory and marks the initial six frames. Existing
 resumes an intact container and never falls back to New. Both run discovery
 and replay on a blocking worker during composite Open, after lower Open but
-before the initial V1 progress query. Neither replaces the owner returned at
+before the initial V1 progress query. Neither replaces the replicator returned at
 construction nor opens recovered providers a second time.
 
-The [internal recovery path](../../crates/libs/fube-txn/src/kernel/processor/recovery.rs)
+The [internal recovery path](../../crates/libs/fube-txn/src/kernel/logging_replicator/recovery.rs)
 starts with an exclusively owned KTL container. Like SF
 `RecoveryManager.cpp:524-649`, it restores the selected checkpoint, epoch,
 progress vector, tail and stable frontier before continuing the log. It
@@ -447,19 +456,19 @@ records as new writes. The resumed writer retains pending Begin positions
 for the next checkpoint. A selected but not yet reclaimed head still waits
 for stability and a marker.
 
-Providers initialize against the recovered kernel's own persisted owner.
+Providers initialize against the same transactional replicator during recovery.
 They share its registry, transaction manager and version manager. Recovery
 uses the same Complete, Recover, redo and Unlock sequence as standalone
 provider recovery. Only after success does it mark a missing CompleteCheckpoint
 and append Recovered. A provider failure aborts opened objects and leaves the
 log available for retry. RemovingState is not reopened for writes.
 
-The owner starts in Unknown with application access fenced. Provider callbacks
+The replicator starts in Unknown with application access fenced. Provider callbacks
 can use version APIs during recovery. V1 reads the recovered tail through
 its normal state-provider callback and assigns the next LSN on promotion.
 The runtime retains the recovery session through provider Close. Terminal
 cleanup releases the writer and registry directory lock even if a caller
-retains the closed transaction facade.
+retains the closed replicator.
 
 The [restart tests](../../crates/libs/fube-txn/src/kernel/registry_tests/durable.rs)
 use the in-process RAP host and real V1 primary to verify registry writes

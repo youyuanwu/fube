@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-//! Coordinates transaction, log, dispatcher and operation processing lifetimes.
+//! LoggingReplicatorImpl: coordinates transactions, log ordering and dispatch.
 //! Lower sequence assignment/completions and an established role are explicit
 //! offline seams, not a transport, persistence or role-authority implementation.
 
@@ -26,9 +26,9 @@ use super::{
 use super::{controlled_lower::ControlledLower, record::PhysicalRecordType};
 use crate::{
     internal::ITransactionStateManager, ApiFuture, AtomicOperation, AtomicRedoOperation, Epoch,
-    Error, ITransactionManager, ITransactionVersionManager, IVersionManager, OperationContext,
-    OperationData, ReplicaRole, Result, SequenceNumber, StateProviderId, Transaction,
-    TransactionBase, TransactionId, TryRemoveVersionResult,
+    Error, ITransactionManager, ITransactionVersionManager, ITransactionalReplicator,
+    IVersionManager, OperationContext, OperationData, ReplicaRole, Result, SequenceNumber,
+    StateProviderId, Transaction, TransactionBase, TransactionId, TryRemoveVersionResult,
 };
 use std::sync::{
     atomic::{AtomicI64, AtomicU64, Ordering},
@@ -41,7 +41,7 @@ pub(crate) enum ProcessingRole {
     Secondary,
     Recovery,
 }
-impl KernelManager {
+impl LoggingReplicator {
     pub(crate) async fn stable_permission(&self, lsn: i64) -> Result<()> {
         self.operations.stable_permission(lsn).await
     }
@@ -62,17 +62,19 @@ impl KernelManager {
         self.flush(Ok(()));
         Ok(Some(result))
     }
-    pub(super) fn bind_checkpoints(&self, checkpoints: &Arc<CheckpointManager>) {
+    pub(super) fn configure_checkpoints(
+        self: &Arc<Self>,
+        policy: super::log_truncation_manager::LogTruncationManager,
+    ) {
         assert!(
-            self.checkpoints.set(Arc::downgrade(checkpoints)).is_ok(),
+            self.checkpoints
+                .set(CheckpointManager::new(self, policy))
+                .is_ok(),
             "checkpoint manager already bound"
         );
     }
-    pub(super) fn checkpoints(&self) -> Result<Option<Arc<CheckpointManager>>> {
-        self.checkpoints
-            .get()
-            .map(|weak| weak.upgrade().ok_or_else(|| Status::ObjectClosed.error()))
-            .transpose()
+    pub(super) fn checkpoints(&self) -> Option<&Arc<CheckpointManager>> {
+        self.checkpoints.get()
     }
     #[cfg(test)]
     fn pause_physical_insertion(&self, kind: PhysicalRecordType) {
@@ -104,7 +106,6 @@ impl KernelManager {
         Ok(())
     }
 }
-type WriteAccessCheck = Arc<dyn Fn() -> Result<()> + Send + Sync>;
 
 pub(crate) struct Activity {
     pub(crate) physical_position: AtomicU64,
@@ -169,7 +170,7 @@ type PhysicalInsertionPause = (
     std::sync::mpsc::SyncSender<()>,
     std::sync::mpsc::Receiver<()>,
 );
-pub(crate) struct KernelManager {
+pub(crate) struct LoggingReplicator {
     #[cfg(test)]
     pub(crate) physical_insertion_pause: Mutex<Option<PhysicalInsertionPause>>,
     #[cfg(test)]
@@ -183,7 +184,7 @@ pub(crate) struct KernelManager {
     #[cfg(test)]
     pub(crate) lower: Arc<ControlledLower>,
     runtime: OnceLock<Arc<RuntimeLower>>,
-    checkpoints: OnceLock<Weak<CheckpointManager>>,
+    checkpoints: OnceLock<Arc<CheckpointManager>>,
     pub(super) transactions: TransactionManager,
     pub(crate) directory: Arc<ProviderDirectory>,
     pub(crate) map: Arc<TransactionMap>,
@@ -195,12 +196,12 @@ pub(crate) struct KernelManager {
     dispatcher: LogRecordsDispatcher,
     access: Mutex<AccessState>,
     cleanup: Arc<CleanupState>,
-    write_access: Mutex<Option<WriteAccessCheck>>,
+    replicator: Option<Weak<dyn ITransactionalReplicator>>,
     #[cfg(test)]
     unregister_error: Mutex<Option<Error>>,
 }
 
-impl KernelManager {
+impl LoggingReplicator {
     /// Already-established bootstrap has logical tail/version1 (LogManager.cpp:
     /// 286–336). Physical bootstrap and primary election are not synthesized here.
     #[cfg(test)]
@@ -211,16 +212,17 @@ impl KernelManager {
         covered_prefix: SequenceNumber,
         retry: Arc<RetryRuntime>,
     ) -> Arc<Self> {
-        Self::with_tail(directory, lower, role, covered_prefix, retry, 1)
+        Self::with_tail(directory, lower, role, covered_prefix, retry, 1, None)
     }
 
-    pub(super) fn with_tail(
+    fn with_tail(
         directory: Arc<ProviderDirectory>,
         #[cfg(test)] lower: Arc<ControlledLower>,
         role: ProcessingRole,
         covered_prefix: SequenceNumber,
         retry: Arc<RetryRuntime>,
         tail: SequenceNumber,
+        replicator: Option<Weak<dyn ITransactionalReplicator>>,
     ) -> Arc<Self> {
         let map = Arc::new(TransactionMap::new(covered_prefix));
         let operations = Arc::new(OperationProcessor::new(
@@ -262,7 +264,7 @@ impl KernelManager {
                 state: Mutex::new((true, 0)),
                 changed: tokio::sync::Notify::new(),
             }),
-            write_access: Mutex::new(None),
+            replicator,
             #[cfg(test)]
             unregister_error: Mutex::new(None),
         });
@@ -316,7 +318,11 @@ impl KernelManager {
     pub(crate) fn physical_truncate(&self, position: u64) -> Result<bool> {
         self.log.physical_truncate(position)
     }
-    pub(crate) fn fresh(directory: Arc<ProviderDirectory>, retry: Arc<RetryRuntime>) -> Arc<Self> {
+    pub(super) fn fresh(
+        directory: Arc<ProviderDirectory>,
+        retry: Arc<RetryRuntime>,
+        replicator: Option<Weak<dyn ITransactionalReplicator>>,
+    ) -> Arc<Self> {
         let manager = Self::with_tail(
             directory,
             #[cfg(test)]
@@ -325,6 +331,7 @@ impl KernelManager {
             0,
             retry,
             0,
+            replicator,
         );
         manager.set_role(ReplicaRole::Unknown);
         manager.transactions.enable_limits();
@@ -424,15 +431,22 @@ impl KernelManager {
         }
         self.log.wait_for_ordering().await;
     }
-    pub(crate) fn set_write_access(&self, access: Arc<dyn Fn() -> Result<()> + Send + Sync>) {
-        *self.write_access.lock().unwrap() = Some(access);
-    }
-    fn writable(&self) -> Result<()> {
+    pub(super) fn writable(&self) -> Result<()> {
+        use fube_runtime::ServicePartitionAccessStatus as Access;
         self.gate()?;
-        if let Some(check) = self.write_access.lock().unwrap().clone() {
-            check()?;
+        let Some(weak) = &self.replicator else {
+            return Ok(());
+        };
+        let replicator = weak.upgrade().ok_or_else(|| Status::ObjectClosed.error())?;
+        if self.faults.is_closing() {
+            return Err(Status::ObjectClosed.error());
         }
-        Ok(())
+        // StateManager.cpp:4715-4754 permits transient access revocations.
+        match replicator.get_stateful_partition().get_write_status()? {
+            Access::Invalid => Err(Error::InvalidInput("invalid native write status")),
+            Access::NotPrimary => Err(Status::NotPrimary.error()),
+            _ => Ok(()),
+        }
     }
     pub(crate) async fn pause_dispatch(&self) -> Result<impl Drop + '_> {
         self.dispatcher.drain_and_pause().await
@@ -455,7 +469,11 @@ impl KernelManager {
         self.transactions.script_throttle(outcomes);
     }
     pub(crate) fn new_transaction(&self) -> Result<Arc<KernelTransaction>> {
-        self.transactions.create()
+        let manager: Weak<dyn ITransactionManager> = match &self.replicator {
+            Some(replicator) => replicator.clone(),
+            None => self.self_weak.clone(),
+        };
+        self.transactions.create(manager)
     }
     pub(crate) fn tail(&self) -> SequenceNumber {
         self.log.tail()
@@ -547,7 +565,7 @@ impl KernelManager {
 
     pub(crate) fn append(&self, activity: Arc<Activity>) -> Result<()> {
         self.log.append(activity, &self.map, &self.faults, |lsn| {
-            self.checkpoints()?
+            self.checkpoints()
                 .map_or(Ok(None), |manager| manager.checkpoint_on_barrier(lsn))
         })
     }
@@ -863,7 +881,7 @@ impl KernelManager {
     }
 }
 
-impl ITransactionVersionManager for KernelManager {
+impl ITransactionVersionManager for LoggingReplicator {
     fn register(&self) -> ApiFuture<'_, SequenceNumber> {
         if let Err(error) = self.gate() {
             return Box::pin(async move { Err(error) });
@@ -871,7 +889,8 @@ impl ITransactionVersionManager for KernelManager {
         self.versions.register()
     }
     fn unregister(&self, version: SequenceNumber) -> Result<()> {
-        self.gate()?;
+        // Dispose must release a registered reader while role changes fence new work.
+        let _activity = self.cleanup_entry()?;
         #[cfg(test)]
         if let Some(error) = self
             .unregister_error
@@ -885,7 +904,7 @@ impl ITransactionVersionManager for KernelManager {
     }
 }
 
-impl IVersionManager for KernelManager {
+impl IVersionManager for LoggingReplicator {
     fn try_remove_checkpoint(
         &self,
         old: SequenceNumber,
@@ -903,7 +922,7 @@ impl IVersionManager for KernelManager {
     }
 }
 
-impl ITransactionManager for KernelManager {
+impl ITransactionManager for LoggingReplicator {
     fn get_role(&self) -> ReplicaRole {
         *self.replica_role.lock().unwrap()
     }

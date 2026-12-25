@@ -1,7 +1,7 @@
 //! Native ComTransactionalReplicator.cpp:482–600,654–886: the returned
 //! composite delegates to ONE lower public control and owns upper lifecycle.
 //! Retained callback scope/owned continuation is a Rust hosting adapter.
-use super::{runtime::ReplicaRuntime, transaction::own};
+use super::{transaction::own, transactional_replicator::TransactionalReplicator};
 use crate::{ApiFuture, Cancellation, Epoch, ReplicaRole, Result};
 use fube_runtime::{
     extensions::{CallLane, CallOrigin, CommandCleanup},
@@ -16,7 +16,7 @@ use std::{
 };
 
 #[derive(Clone)]
-pub(crate) struct Composite(pub(crate) Arc<ReplicaRuntime>);
+pub(crate) struct Composite(pub(crate) Arc<TransactionalReplicator>);
 struct Scoped<T> {
     work: ApiFuture<'static, T>,
     cleanup: Option<CommandCleanup>,
@@ -55,11 +55,9 @@ impl IReplicator for Composite {
         self.owned(Box::pin(async move {
             let address = runtime.lower_control().open(cancellation.clone()).await?;
             #[cfg(test)]
-            runtime
-                .control_events
-                .lock()
-                .unwrap()
-                .push(super::runtime::ControlEvent::Opened(address.clone()));
+            runtime.control_events.lock().unwrap().push(
+                super::transactional_replicator::ControlEvent::Opened(address.clone()),
+            );
             if let Err(error) = runtime.open(cancellation).await {
                 let lower = runtime.lower_control().clone();
                 // Abort is synchronous owned disposal, not cleanup-entry
@@ -99,8 +97,8 @@ impl IReplicator for Composite {
     ) -> ApiFuture<'_, ()> {
         let runtime = self.0.clone();
         self.owned(Box::pin(async move {
-            runtime.owner.ready.store(false, Ordering::Release);
-            runtime.owner.manager.fence_application();
+            runtime.ready.store(false, Ordering::Release);
+            runtime.logging.fence_application();
             if matches!(
                 role,
                 ReplicaRole::IdleSecondary | ReplicaRole::ActiveSecondary
@@ -108,31 +106,27 @@ impl IReplicator for Composite {
                 runtime.require_copy_support()?;
             }
             #[cfg(test)]
-            runtime
-                .control_events
-                .lock()
-                .unwrap()
-                .push(super::runtime::ControlEvent::RoleEntry(role));
+            runtime.control_events.lock().unwrap().push(
+                super::transactional_replicator::ControlEvent::RoleEntry(role),
+            );
             let lower_result = runtime
                 .lower_control()
                 .change_role(epoch, role, cancellation.clone())
                 .await;
             #[cfg(test)]
-            runtime
-                .control_events
-                .lock()
-                .unwrap()
-                .push(super::runtime::ControlEvent::RoleResult(
+            runtime.control_events.lock().unwrap().push(
+                super::transactional_replicator::ControlEvent::RoleResult(
                     role,
                     lower_result.is_ok(),
-                ));
+                ),
+            );
             lower_result?;
             #[cfg(test)]
             runtime
                 .control_events
                 .lock()
                 .unwrap()
-                .push(super::runtime::ControlEvent::Role(role));
+                .push(super::transactional_replicator::ControlEvent::Role(role));
             if let Err(error) = runtime.role(role, cancellation).await {
                 runtime.report_fault();
                 return Err(error);
@@ -156,15 +150,15 @@ impl IReplicator for Composite {
         let runtime = self.0.clone();
         self.owned(Box::pin(async move {
             runtime.closing_lower.store(true, Ordering::Release);
-            runtime.owner.ready.store(false, Ordering::Release);
-            runtime.owner.manager.fence_application();
+            runtime.ready.store(false, Ordering::Release);
+            runtime.logging.fence_application();
             runtime.lower_control().close(cancellation.clone()).await?;
             #[cfg(test)]
             runtime
                 .control_events
                 .lock()
                 .unwrap()
-                .push(super::runtime::ControlEvent::Closed);
+                .push(super::transactional_replicator::ControlEvent::Closed);
             runtime.close(cancellation).await
         }))
     }
@@ -176,7 +170,7 @@ impl IReplicator for Composite {
             .control_events
             .lock()
             .unwrap()
-            .push(super::runtime::ControlEvent::Aborted);
+            .push(super::transactional_replicator::ControlEvent::Aborted);
         self.0.abort();
     }
 }

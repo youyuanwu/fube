@@ -10,9 +10,9 @@
 use super::{
     checkpoint::await_all,
     copy::NamedStateStream,
+    logging_replicator::{LoggingReplicator, ProcessingRole},
     named,
     operation_processor::FaultState,
-    processor::{KernelManager, ProcessingRole},
     status::Status,
     transaction::own,
     transaction_manager::{Operation, Write},
@@ -123,7 +123,7 @@ pub(crate) struct ProviderDirectory {
     self_weak: Weak<Self>,
     pub(crate) entries: Mutex<BTreeMap<StateProviderId, ProviderEntry>>,
     pub(crate) faults: Arc<FaultState>,
-    manager: Mutex<Option<Weak<KernelManager>>>,
+    manager: Mutex<Option<Weak<LoggingReplicator>>>,
     role: Mutex<ProcessingRole>,
     registry: Option<Arc<dyn RegistryCallbacks>>,
     local: Mutex<Option<Arc<dyn LocalStateCallbacks>>>,
@@ -213,11 +213,11 @@ impl ProviderDirectory {
             .published
             .clone()
     }
-    pub(crate) fn bind(&self, manager: Weak<KernelManager>, role: ProcessingRole) {
+    pub(crate) fn bind(&self, manager: Weak<LoggingReplicator>, role: ProcessingRole) {
         *self.manager.lock().expect("directory binding poisoned") = Some(manager);
         *self.role.lock().expect("directory role poisoned") = role;
     }
-    fn manager(&self) -> Result<Arc<KernelManager>> {
+    pub(super) fn manager(&self) -> Result<Arc<LoggingReplicator>> {
         self.manager
             .lock()
             .expect("directory binding poisoned")

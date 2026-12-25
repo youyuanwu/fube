@@ -57,7 +57,7 @@ struct Route {
     host: String,
     base: String,
     settings: Value,
-    owner: VolatileTransactionalReplicator,
+    replicator: Arc<TransactionalReplicator>,
     providers: Arc<provider::Factory>,
     pending: Mutex<Option<Arc<dyn Transaction>>>,
     stopped: Cancellation,
@@ -120,7 +120,7 @@ impl IStatefulServiceReplica for Replica {
                 "min_log_mb":upper.log.min_log_mb, "truncate_factor":upper.log.truncate_factor,
                 "throttle_factor":upper.log.throttle_factor,
             });
-            let owner = VolatileTransactionalReplicator::create(
+            let replicator = TransactionalReplicator::create(
                 partition,
                 self.native.clone(),
                 ReplicationEndpointOptions {
@@ -133,14 +133,14 @@ impl IStatefulServiceReplica for Replica {
                 Arc::new(DataLoss),
                 upper,
             )?;
-            let control = owner.into_service_replicator();
+            let control = replicator.into_service_replicator();
             let route = Arc::new(Route {
                 native: self.native.clone(),
                 node: self.node.clone(),
                 host: self.host.clone(),
                 base: format!("http://{}/txn/{incarnation}", listener.local_addr()?),
                 settings,
-                owner,
+                replicator,
                 providers,
                 pending: Mutex::new(None),
                 stopped: Cancellation::default(),
@@ -206,7 +206,7 @@ impl Route {
 
     fn writable(&self) -> Result<bool> {
         let status = self.native.status()?;
-        let root = self.owner.transactional_replicator();
+        let root = &self.replicator;
         Ok(!self.stopped.is_cancelled()
             && status.lifecycle == ReplicaLifecycle::Open
             && status.replicator_open
@@ -219,7 +219,7 @@ impl Route {
     }
 
     fn diagnostics(&self) -> Result<Value> {
-        let root = self.owner.transactional_replicator();
+        let root = &self.replicator;
         let id = self.native.identity();
         let epoch = root.get_current_epoch()?;
         Ok(json!({
@@ -236,7 +236,7 @@ impl Route {
     }
 
     async fn command(&self, path: &str) -> Result<Value> {
-        let root = self.owner.transactional_replicator();
+        let root = &self.replicator;
         if path == "commit" {
             let tx = self
                 .pending

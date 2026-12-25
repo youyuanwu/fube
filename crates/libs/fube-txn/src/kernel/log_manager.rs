@@ -11,9 +11,9 @@ mod durable;
 use super::{
     checkpoint::PhysicalRecord,
     checkpoint_manager::CheckpointManager,
+    logging_replicator::{Activity, LoggingReplicator},
     memory_log::{MemoryLog, ProgressEntry},
     operation_processor::FaultState,
-    processor::{Activity, KernelManager},
     record::{InformationEvent, RecordKind},
     registry::{DurableRegistry, Registry},
     status::Status,
@@ -89,7 +89,7 @@ impl Writer {
         }
     }
 
-    fn publish(&mut self, manager: &KernelManager, count: usize, result: Result<()>) -> bool {
+    fn publish(&mut self, manager: &LoggingReplicator, count: usize, result: Result<()>) -> bool {
         let end = self.flushed + count;
         assert!(end <= self.requested);
         let batch = self.ordered[self.flushed..end].to_vec();
@@ -265,7 +265,7 @@ impl LogManager {
         }
     }
 
-    pub(super) fn flush(&self, manager: &KernelManager, result: Result<()>) -> Flush {
+    pub(super) fn flush(&self, manager: &LoggingReplicator, result: Result<()>) -> Flush {
         let mut state = self.state.lock().unwrap();
         let start = state.requested;
         state.requested = state.ordered.len();

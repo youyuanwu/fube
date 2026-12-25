@@ -7,7 +7,7 @@
 
 use super::{
     limits::Limits,
-    processor::{Activity, KernelManager, ProcessingRole},
+    logging_replicator::{Activity, LoggingReplicator, ProcessingRole},
     record::{Record, RecordKind},
     status::Status,
     transaction::{own, KernelTransaction, RetryRuntime},
@@ -22,7 +22,7 @@ use std::{
 };
 
 pub(super) struct TransactionManager {
-    kernel: Weak<KernelManager>,
+    kernel: Weak<LoggingReplicator>,
     // Borrowed SDK calls need the original shared transaction. The log,
     // not this index, keeps an admitted transaction alive.
     owners: Mutex<BTreeMap<TransactionId, Weak<KernelTransaction>>>,
@@ -62,7 +62,7 @@ impl Operation {
 }
 
 impl TransactionManager {
-    pub(super) fn new(kernel: Weak<KernelManager>, retry: Arc<RetryRuntime>) -> Self {
+    pub(super) fn new(kernel: Weak<LoggingReplicator>, retry: Arc<RetryRuntime>) -> Self {
         Self {
             kernel,
             owners: Mutex::new(BTreeMap::new()),
@@ -73,7 +73,7 @@ impl TransactionManager {
         }
     }
 
-    fn kernel(&self) -> Arc<KernelManager> {
+    fn kernel(&self) -> Arc<LoggingReplicator> {
         self.kernel
             .upgrade()
             .expect("transaction manager is owned by the kernel")
@@ -83,10 +83,12 @@ impl TransactionManager {
         self.limits.get_or_init(Limits::new);
     }
 
-    pub(super) fn create(&self) -> Result<Arc<KernelTransaction>> {
+    pub(super) fn create(
+        &self,
+        manager: Weak<dyn ITransactionManager>,
+    ) -> Result<Arc<KernelTransaction>> {
         let kernel = self.kernel();
         kernel.gate()?;
-        let manager: Weak<dyn ITransactionManager> = self.kernel.clone();
         let transaction = KernelTransaction::create(
             manager,
             kernel.role() == ProcessingRole::Primary,
@@ -216,7 +218,7 @@ impl TransactionManager {
             record.kind,
             RecordKind::Begin { .. } | RecordKind::Operation { .. }
         ) {
-            if let Some(checkpoints) = kernel.checkpoints()? {
+            if let Some(checkpoints) = kernel.checkpoints() {
                 checkpoints.throttle()?;
             }
             #[cfg(test)]
@@ -235,9 +237,10 @@ impl TransactionManager {
 
     pub(super) fn needs_group_commit(&self, record: &Record) -> bool {
         let kernel = self.kernel();
-        let truncate_head = match kernel.checkpoints().and_then(|checkpoints| {
-            checkpoints.map_or(Ok(false), |manager| manager.after_record(record))
-        }) {
+        let truncate_head = match kernel
+            .checkpoints()
+            .map_or(Ok(false), |manager| manager.after_record(record))
+        {
             Ok(inserted) => inserted,
             Err(error) => {
                 kernel.faults.report_checkpoint_fault(error);

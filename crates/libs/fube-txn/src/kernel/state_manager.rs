@@ -10,7 +10,6 @@ use super::{
     provider::{CopiedMetadata, ProviderDirectory, ProviderEntry, ProviderMode},
     registry::Registry,
     registry_codec::Metadata,
-    runtime_owner::ProviderOwner,
     status::Status,
 };
 use crate::{
@@ -22,7 +21,7 @@ use std::{
     fs, io,
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
 };
 
 type Provider = Arc<dyn IStateProvider2>;
@@ -32,9 +31,9 @@ pub use recovery::RecoveredProviders;
 pub(super) use recovery::RecoveryLifetime;
 
 pub(super) struct StateManager {
-    owner: Arc<dyn ITransactionalReplicator>,
-    registry: Arc<Registry>,
-    directory: Arc<ProviderDirectory>,
+    replicator: Weak<dyn ITransactionalReplicator>,
+    pub(super) registry: Arc<Registry>,
+    pub(super) directory: Arc<ProviderDirectory>,
     factory: Option<Arc<dyn IStateProvider2Factory>>,
     identity: (uuid::Uuid, i64),
     pub(super) work_folder: PathBuf,
@@ -43,27 +42,30 @@ pub(super) struct StateManager {
 
 impl StateManager {
     pub(super) fn new(
-        owner: Arc<ProviderOwner>,
+        replicator: Weak<dyn ITransactionalReplicator>,
+        registry: Arc<Registry>,
+        directory: Arc<ProviderDirectory>,
         factory: Option<Arc<dyn IStateProvider2Factory>>,
         identity: (uuid::Uuid, i64),
         work_folder: PathBuf,
     ) -> Arc<Self> {
-        Self {
-            registry: owner.registry.clone(),
-            directory: owner.manager.directory.clone(),
-            owner,
+        let manager = Arc::new(Self {
+            registry,
+            directory,
+            replicator,
             factory,
             identity,
             work_folder,
             opened: Mutex::new(Vec::new()),
-        }
-        .into_shared()
-    }
-
-    fn into_shared(self) -> Arc<Self> {
-        let manager = Arc::new(self);
+        });
         manager.registry.bind_state_manager(&manager);
         manager
+    }
+
+    pub(super) fn replicator(&self) -> Result<Arc<dyn ITransactionalReplicator>> {
+        self.replicator
+            .upgrade()
+            .ok_or_else(|| Status::ObjectClosed.error())
     }
 
     fn ensure_work_folder(root: &Path, id: StateProviderId) -> Result<()> {
@@ -99,7 +101,7 @@ impl StateManager {
         children: &[Provider],
     ) -> Result<()> {
         provider.initialize(
-            Arc::downgrade(&self.owner),
+            self.replicator.clone(),
             &self.work_folder.join(id.to_string()),
             (!children.is_empty()).then_some(children),
         )
@@ -212,7 +214,7 @@ impl StateManager {
         provider.open(Cancellation::default()).await?;
         let ready = async {
             provider.recover_checkpoint(Cancellation::default()).await?;
-            let role = self.owner.get_role();
+            let role = self.replicator()?.get_role();
             match role {
                 ReplicaRole::ActiveSecondary => {
                     provider
@@ -238,7 +240,7 @@ impl StateManager {
         provider: Provider,
         copy: bool,
     ) -> Result<Vec<CopiedMetadata>> {
-        if self.owner.get_has_persisted_state() {
+        if self.replicator()?.get_has_persisted_state() {
             let root = self.work_folder.clone();
             let id = row.id;
             tokio::task::spawn_blocking(move || Self::ensure_work_folder(&root, id))
@@ -284,7 +286,7 @@ impl StateManager {
         provider
             .end_setting_current_state(Cancellation::default())
             .await?;
-        if self.owner.get_role() == ReplicaRole::ActiveSecondary {
+        if self.replicator()?.get_role() == ReplicaRole::ActiveSecondary {
             provider
                 .change_role(ReplicaRole::ActiveSecondary, Cancellation::default())
                 .await?;

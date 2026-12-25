@@ -13,13 +13,7 @@ async fn initial_state_eos_before_first_data_keeps_native_success_without_begin_
         .unwrap();
     let generation = target.runtime.secondary.generation().unwrap();
     generation.copy_done.wait().await.as_ref().clone().unwrap();
-    assert!(target
-        .runtime
-        .owner
-        .manager
-        .directory
-        .copy_progress()
-        .is_none());
+    assert!(target.runtime.logging.directory.copy_progress().is_none());
     assert!(!target.spy.point.events().iter().any(|e| matches!(
         e,
         super::point_provider::PointEvent::Callback {
@@ -70,16 +64,10 @@ async fn interrupted_after_begin_state_eos_is_cancelled_without_replication_end_
         .unwrap_err();
     assert!(super::status::Status::Cancelled.matches(&error));
     assert!(generation.done.wait().await.is_err());
-    assert!(!target.runtime.owner.ready.load(Ordering::Acquire));
-    assert!(!target.runtime.owner.get_is_readable());
-    assert!(target.runtime.owner.create_transaction().is_err());
-    assert!(target
-        .runtime
-        .owner
-        .manager
-        .directory
-        .copy_progress()
-        .is_some());
+    assert!(!target.runtime.ready.load(Ordering::Acquire));
+    assert!(!target.runtime.get_is_readable());
+    assert!(target.runtime.create_transaction().is_err());
+    assert!(target.runtime.logging.directory.copy_progress().is_some());
     assert!(!target.spy.point.events().iter().any(|e| matches!(
         e,
         super::point_provider::PointEvent::Callback {
@@ -87,7 +75,7 @@ async fn interrupted_after_begin_state_eos_is_cancelled_without_replication_end_
             ..
         }
     )));
-    let lower = target.runtime.replicator();
+    let lower = target.runtime.composite();
     target
         .native
         .execution()
@@ -141,7 +129,7 @@ async fn secondary_successful_prefix_processing_outlives_failed_copy_and_info() 
         let apply = Completion::new();
         *target.spy.apply_gate.lock().unwrap() = Some(apply.clone());
         {
-            let memory = target.runtime.owner.manager.memory().unwrap();
+            let memory = target.runtime.logging.memory().unwrap();
             let mut memory = memory.lock().unwrap();
             memory.write_error = Some(Error::InvalidInput("failed copied suffix"));
             memory.write_error_after = 2;
@@ -160,7 +148,7 @@ async fn secondary_successful_prefix_processing_outlives_failed_copy_and_info() 
             .as_ref()
             .clone()
             .unwrap();
-        let lower = target.runtime.replicator();
+        let lower = target.runtime.composite();
         target
             .native
             .execution()
@@ -191,8 +179,7 @@ async fn secondary_successful_prefix_processing_outlives_failed_copy_and_info() 
         assert!(
             target
                 .runtime
-                .owner
-                .manager
+                .logging
                 .activity(2)
                 .result
                 .wait()
@@ -245,7 +232,7 @@ async fn copied_epoch_after_failed_record_retains_failed_flush_and_batch_ack() {
         *source.provider.records.lock().unwrap() =
             vec![header(7), OperationData::new(buffers).unwrap()];
         {
-            let memory = target.runtime.owner.manager.memory().unwrap();
+            let memory = target.runtime.logging.memory().unwrap();
             let mut memory = memory.lock().unwrap();
             memory.write_error = Some(Error::InvalidInput("failed copy before UE"));
             memory.write_error_after = 1;
@@ -273,13 +260,13 @@ async fn copied_epoch_after_failed_record_retains_failed_flush_and_batch_ack() {
                 .contains(&("copy", 2, true))
         })
         .await;
-        let records = target.runtime.owner.manager.records();
+        let records = target.runtime.logging.records();
         let epoch_record=records.iter().find(|a|matches!(a.node.record().kind,RecordKind::UpdateEpoch {epoch,..} if epoch==next)).unwrap();
         assert!(epoch_record.flush.wait().await.is_err());
         assert!(epoch_record.apply.wait().await.is_err());
-        assert_eq!(target.runtime.owner.manager.tail(), 2);
+        assert_eq!(target.runtime.logging.tail(), 2);
         assert!(!target.spy.has("apply-start"));
-        let lower = target.runtime.replicator();
+        let lower = target.runtime.composite();
         target
             .native
             .execution()
@@ -309,7 +296,7 @@ async fn copied_epoch_after_failed_record_retains_failed_flush_and_batch_ack() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cached_abort_uses_service_cleanup_while_application_role_is_fenced() {
+async fn cached_abort_and_reader_disposal_use_service_cleanup_while_role_is_fenced() {
     for root in [false, true] {
         let f = Fixture::start(
             uuid::Uuid::new_v4(),
@@ -320,7 +307,12 @@ async fn cached_abort_uses_service_cleanup_while_application_role_is_fenced() {
         )
         .await;
         f.configure().await;
-        let transaction = f.runtime.owner.create_transaction().unwrap();
+        let transaction = f.runtime.create_transaction().unwrap();
+        let visibility = transaction.get_visibility_sequence_number().await.unwrap();
+        assert_eq!(
+            f.runtime.logging.versions.registered_versions(),
+            [visibility]
+        );
         f.spy.point.write(transaction.as_ref(), 10, 1, 10).unwrap();
         let gate = Completion::new();
         *f.spy.role_gate.lock().unwrap() = Some((ReplicaRole::ActiveSecondary, gate.clone()));
@@ -328,13 +320,15 @@ async fn cached_abort_uses_service_cleanup_while_application_role_is_fenced() {
         let role =
             tokio::spawn(async move { changing.change_role(ReplicaRole::ActiveSecondary).await });
         until(|| f.spy.has("role-start")).await;
-        assert!(f.runtime.owner.create_transaction().is_err());
-        let before = f.runtime.owner.manager.tail();
+        assert!(f.runtime.create_transaction().is_err());
+        let before = f.runtime.logging.tail();
         transaction.abort().unwrap();
         assert_eq!(transaction.get_state(), TransactionState::Aborted);
+        transaction.dispose().unwrap();
+        assert!(f.runtime.logging.versions.registered_versions().is_empty());
         assert!(f.spy.has("unlock"));
         assert_eq!(
-            f.runtime.owner.manager.tail(),
+            f.runtime.logging.tail(),
             before,
             "cached abort has no replicated End"
         );
@@ -342,6 +336,9 @@ async fn cached_abort_uses_service_cleanup_while_application_role_is_fenced() {
         role.await.unwrap().unwrap();
         drop(f.host);
         f.runtime.terminal.wait().await.as_ref().clone().unwrap();
+        let callback = f.spy.owner.lock().unwrap().clone().unwrap();
+        drop(f.runtime);
+        until(|| callback.upgrade().is_none()).await;
     }
 }
 
@@ -357,7 +354,7 @@ async fn cached_unlock_error_directly_notifies_native_without_processor_latch() 
         )
         .await;
         f.configure().await;
-        let transaction = f.runtime.owner.create_transaction().unwrap();
+        let transaction = f.runtime.create_transaction().unwrap();
         f.spy.point.write(transaction.as_ref(), 10, 1, 10).unwrap();
         *f.spy.fail.lock().unwrap() = Some("unlock".into());
         transaction.abort().unwrap(); // wrapper masks inner callback failure
@@ -371,9 +368,9 @@ async fn cached_unlock_error_directly_notifies_native_without_processor_latch() 
         assert_eq!(transaction.get_state(), TransactionState::Aborted);
         assert_eq!(f.runtime.provider_fault_reports.load(Ordering::Acquire), 1);
         assert_eq!(f.runtime.fault_reports.load(Ordering::Acquire), 0);
-        assert!(!f.runtime.owner.manager.faults.is_closing());
-        assert!(f.runtime.owner.manager.faults.service_error().is_none());
-        assert!(f.runtime.replicator().get_current_progress().is_ok());
+        assert!(!f.runtime.logging.faults.is_closing());
+        assert!(f.runtime.logging.faults.service_error().is_none());
+        assert!(f.runtime.composite().get_current_progress().is_ok());
         drop(f.host);
         f.runtime.terminal.wait().await.as_ref().clone().unwrap();
     }
@@ -391,11 +388,11 @@ async fn epoch_waits_accepted_unpublished_primary_prefix() {
         )
         .await;
         f.configure().await;
-        let warm = f.runtime.owner.create_transaction().unwrap();
+        let warm = f.runtime.create_transaction().unwrap();
         warm.add_operation(None, None, Some(payload(0)), 10, None)
             .unwrap();
         warm.commit().await.unwrap();
-        let logging = f.runtime.logging.lock().unwrap().as_ref().unwrap().clone();
+        let logging = f.runtime.runtime_lower();
         logging.group_idle().await;
         let timer = Completion::new();
         *logging.group_pause.lock().unwrap() = Some(timer.clone());
@@ -403,7 +400,7 @@ async fn epoch_waits_accepted_unpublished_primary_prefix() {
         let (entered, observed) = std::sync::mpsc::sync_channel(1);
         let (release, resume) = std::sync::mpsc::sync_channel(1);
         *logging.publication_pause.lock().unwrap() = Some((next, entered, resume));
-        let transaction = f.runtime.owner.create_transaction().unwrap();
+        let transaction = f.runtime.create_transaction().unwrap();
         transaction
             .add_operation(None, None, Some(payload(1)), 10, None)
             .unwrap();
@@ -422,15 +419,11 @@ async fn epoch_waits_accepted_unpublished_primary_prefix() {
         });
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(!updated.is_finished());
-        assert_eq!(f.runtime.owner.manager.tail(), next - 1);
+        assert_eq!(f.runtime.logging.tail(), next - 1);
         release.send(()).unwrap();
         updated.await.unwrap().unwrap();
         assert_eq!(
-            f.runtime
-                .owner
-                .get_current_epoch()
-                .unwrap()
-                .configuration_number,
+            f.runtime.get_current_epoch().unwrap().configuration_number,
             2 << 32
         );
         timer.complete(Ok(()));
@@ -456,7 +449,7 @@ async fn abort_dominates_inflight_provider_role_readiness_publication() {
         *f.spy.role_gate.lock().unwrap() = Some((ReplicaRole::ActiveSecondary, gate.clone()));
         let mut role = f.host.begin_role(ReplicaRole::ActiveSecondary).await;
         until(|| f.spy.has("role-start")).await;
-        let lower = f.runtime.replicator();
+        let lower = f.runtime.composite();
         f.native
             .execution()
             .try_reserve()
@@ -486,10 +479,10 @@ async fn abort_dominates_inflight_provider_role_readiness_publication() {
         // An unacknowledged RAP caller is not an owned callback-cleanup barrier.
         assert!(!matches!(role.try_recv(), Ok(Ok(()))));
         drop(role);
-        assert!(!f.runtime.owner.get_is_readable());
-        assert!(f.runtime.owner.create_transaction().is_err());
-        assert!(f.runtime.owner.try_remove_checkpoint(0, 2).await.is_err());
-        assert!(f.runtime.owner.try_remove_version(10, 0, 2).is_err());
+        assert!(!f.runtime.get_is_readable());
+        assert!(f.runtime.create_transaction().is_err());
+        assert!(f.runtime.try_remove_checkpoint(0, 2).await.is_err());
+        assert!(f.runtime.try_remove_version(10, 0, 2).is_err());
         drop(f.host);
     }
 }
@@ -506,24 +499,24 @@ async fn information_allocation_failure_reports_error_retains_real_cleanup() {
         )
         .await;
         f.configure().await;
-        let warm = f.runtime.owner.create_transaction().unwrap();
+        let warm = f.runtime.create_transaction().unwrap();
         warm.add_operation(None, None, Some(payload(0)), 10, None)
             .unwrap();
         warm.commit().await.unwrap();
-        let logging = f.runtime.logging.lock().unwrap().as_ref().unwrap().clone();
+        let logging = f.runtime.runtime_lower();
         logging.group_idle().await;
         let timer = Completion::new();
         *logging.group_pause.lock().unwrap() = Some(timer.clone());
-        let transaction = f.runtime.owner.create_transaction().unwrap();
+        let transaction = f.runtime.create_transaction().unwrap();
         transaction
             .add_operation(None, None, Some(payload(1)), 10, None)
             .unwrap();
-        let before = f.runtime.owner.manager.tail();
+        let before = f.runtime.logging.tail();
         drop(transaction.commit());
-        until(|| f.runtime.owner.manager.tail() > before).await;
-        let memory = f.runtime.owner.manager.memory().unwrap();
+        until(|| f.runtime.logging.tail() > before).await;
+        let memory = f.runtime.logging.memory().unwrap();
         let pressure = memory.lock().unwrap().occupy_remaining_allocation();
-        let lower = f.runtime.replicator();
+        let lower = f.runtime.composite();
         let native = f.native.clone();
         let close = native
             .execution()
@@ -544,8 +537,7 @@ async fn information_allocation_failure_reports_error_retains_real_cleanup() {
         drop(pressure);
         let actual = f
             .runtime
-            .owner
-            .manager
+            .logging
             .information(InformationEvent::Closed)
             .unwrap();
         actual.processing.wait().await.as_ref().clone().unwrap();
@@ -601,14 +593,13 @@ async fn provider_roles_start_all_peers_wait_all_and_preserve_first_array_failur
         gate.complete(Ok(()));
         let role_result = changed.await.unwrap();
         let first_error = runtime
-            .owner
-            .manager
+            .logging
             .faults
             .service_error()
             .unwrap()
             .to_string()
             .contains("fabric:/first");
-        let lower_live = runtime.replicator().get_current_progress().is_ok();
+        let lower_live = runtime.composite().get_current_progress().is_ok();
         // The same native upper-role failure rule applies to peer fan-out:
         // ReportFault fences admission; only the actual later Close cleans up.
         drop(host);
@@ -660,11 +651,11 @@ async fn native_transient_write_revocation_allows_cache_then_original_lower_retr
             .await
             .unwrap();
         assert_eq!(
-            f.runtime.owner.partition.get_write_status().unwrap(),
+            f.runtime.partition.get_write_status().unwrap(),
             fube_runtime::ServicePartitionAccessStatus::NoWriteQuorum
         );
-        let before = f.runtime.replicator().get_current_progress().unwrap();
-        let transaction = f.runtime.owner.create_transaction().unwrap();
+        let before = f.runtime.composite().get_current_progress().unwrap();
+        let transaction = f.runtime.create_transaction().unwrap();
         transaction
             .add_operation(None, None, Some(payload(1)), 10, None)
             .unwrap();
@@ -679,10 +670,10 @@ async fn native_transient_write_revocation_allows_cache_then_original_lower_retr
             .unwrap_err();
         assert!(super::status::Status::NoWriteQuorum.matches(&failure));
         assert_eq!(
-            f.runtime.replicator().get_current_progress().unwrap(),
+            f.runtime.composite().get_current_progress().unwrap(),
             before
         );
-        assert!(!f.runtime.owner.manager.faults.is_closing());
+        assert!(!f.runtime.logging.faults.is_closing());
         transaction.abort().unwrap();
         drop(f.host);
         f.runtime.terminal.wait().await.as_ref().clone().unwrap();
@@ -691,7 +682,7 @@ async fn native_transient_write_revocation_allows_cache_then_original_lower_retr
 use super::{
     point_provider::PointProvider,
     record::{InformationEvent, Record, RecordKind},
-    runtime::{ReplicaRuntime, RuntimeConfig, RuntimeStorage},
+    transactional_replicator::{RuntimeConfig, RuntimeStorage, TransactionalReplicator},
     version::Completion,
 };
 use crate::*;
@@ -728,7 +719,7 @@ impl IDataLossHandler for DataLoss {
 struct Spy {
     point: Arc<PointProvider>,
     owner: Mutex<Option<Weak<dyn ITransactionalReplicator>>>,
-    runtime: Mutex<Weak<ReplicaRuntime>>,
+    runtime: Mutex<Weak<TransactionalReplicator>>,
     events: Mutex<Vec<String>>,
     fail: Mutex<Option<String>>,
     apply_gate: Mutex<Option<Completion<()>>>,
@@ -785,6 +776,9 @@ impl IStateProvider2 for Spy {
     ) -> Result<()> {
         assert!(children.is_none());
         let callback = owner.upgrade().unwrap();
+        let service: Arc<dyn ITransactionalReplicator> =
+            self.runtime.lock().unwrap().upgrade().unwrap();
+        assert!(Arc::ptr_eq(&callback, &service));
         assert_eq!(callback.get_last_committed_sequence_number().unwrap(), 1);
         assert!(!callback.get_is_readable());
         assert!(callback.create_transaction().is_err());
@@ -800,7 +794,8 @@ impl IStateProvider2 for Spy {
             .iter()
             .any(|event| matches!(
                 event,
-                super::runtime::ControlEvent::Closed | super::runtime::ControlEvent::Aborted
+                super::transactional_replicator::ControlEvent::Closed
+                    | super::transactional_replicator::ControlEvent::Aborted
             )));
         *self.owner.lock().unwrap() = Some(owner);
         self.event("initialize")
@@ -832,7 +827,7 @@ impl IStateProvider2 for Spy {
                 .iter()
                 .rev()
                 .find_map(|event| match event {
-                    super::runtime::ControlEvent::Role(role) => Some(*role),
+                    super::transactional_replicator::ControlEvent::Role(role) => Some(*role),
                     _ => None,
                 })
                 .unwrap();
@@ -841,7 +836,7 @@ impl IStateProvider2 for Spy {
                     || (role == ReplicaRole::IdleSecondary
                         && actual == ReplicaRole::ActiveSecondary)
             );
-            assert!(!runtime.owner.ready.load(Ordering::Acquire));
+            assert!(!runtime.ready.load(Ordering::Acquire));
             let gate = self.role_gate.lock().unwrap().clone();
             if let Some((expected, gate)) = gate {
                 if expected == role {
@@ -913,7 +908,8 @@ impl IStateProvider2 for Spy {
         ) -> ApiFuture<'_, ()>
     );
 }
-type Created = Arc<Mutex<Option<oneshot::Sender<(Arc<ReplicaRuntime>, NativeRuntimeIntegration)>>>>;
+type Created =
+    Arc<Mutex<Option<oneshot::Sender<(Arc<TransactionalReplicator>, NativeRuntimeIntegration)>>>>;
 struct Factory {
     native: NativeIntegrationProvider,
     created: Created,
@@ -929,7 +925,7 @@ struct Replica {
     extra: Option<Arc<Spy>>,
     root: bool,
     settings: fube_data::Settings,
-    runtime: Mutex<Option<Arc<ReplicaRuntime>>>,
+    runtime: Mutex<Option<Arc<TransactionalReplicator>>>,
 }
 impl IStatefulServiceFactory for Factory {
     fn create_replica(
@@ -964,7 +960,7 @@ impl IStatefulServiceReplica for Replica {
             if let Some(extra) = &self.extra {
                 providers.push((11, extra.clone()));
             }
-            let runtime = ReplicaRuntime::create(
+            let runtime = TransactionalReplicator::create_with_config(
                 partition,
                 self.native.clone(),
                 ReplicationEndpointOptions {
@@ -995,9 +991,9 @@ impl IStatefulServiceReplica for Replica {
                 .send((runtime.clone(), self.native.clone()))
                 .ok();
             if self.root {
-                Ok(Box::new((*runtime.replicator()).clone()) as Box<dyn IPrimaryReplicator>)
+                Ok(Box::new((*runtime.composite()).clone()) as Box<dyn IPrimaryReplicator>)
             } else {
-                Ok(Box::new(rap::DelegatingPrimary(runtime.replicator()))
+                Ok(Box::new(rap::DelegatingPrimary(runtime.composite()))
                     as Box<dyn IPrimaryReplicator>)
             }
         })
@@ -1010,13 +1006,13 @@ impl IStatefulServiceReplica for Replica {
     }
     fn abort(&self) {
         if let Some(runtime) = self.runtime.lock().unwrap().as_ref() {
-            runtime.owner.manager.close_activity_gate();
+            runtime.logging.close_activity_gate();
         }
     }
 }
 struct Fixture {
     host: Arc<rap::Host>,
-    runtime: Arc<ReplicaRuntime>,
+    runtime: Arc<TransactionalReplicator>,
     native: NativeRuntimeIntegration,
     spy: Arc<Spy>,
 }
@@ -1370,17 +1366,11 @@ async fn typed_copy_stage_admission_preserves_header_and_exact_log_trailer_rejec
             .lock()
             .unwrap()
             .clone();
-        let began = target
-            .runtime
-            .owner
-            .manager
-            .directory
-            .copy_progress()
-            .is_some();
+        let began = target.runtime.logging.directory.copy_progress().is_some();
         cancel.cancel();
         let _ = building.await.unwrap();
         source.host.remove(descriptor(&target)).await.unwrap();
-        let lower = target.runtime.replicator();
+        let lower = target.runtime.composite();
         target
             .native
             .execution()
@@ -1461,7 +1451,10 @@ async fn copy_wait_idle_active_keeps_live_replication_and_single_capture_reaches
             tokio::spawn(async move { changing.change_role(ReplicaRole::ActiveSecondary).await });
         let entered = tokio::time::timeout(Duration::from_secs(3), async {
             while !target.runtime.control_events.lock().unwrap().contains(
-                &super::runtime::ControlEvent::RoleResult(ReplicaRole::ActiveSecondary, true),
+                &super::transactional_replicator::ControlEvent::RoleResult(
+                    ReplicaRole::ActiveSecondary,
+                    true,
+                ),
             ) {
                 tokio::task::yield_now().await;
             }
@@ -1475,7 +1468,7 @@ async fn copy_wait_idle_active_keeps_live_replication_and_single_capture_reaches
         let changed = active.await.unwrap();
         eprintln!("PUBLIC after source EOS release: Build={built:?} role={changed:?} controls={:?} provider={:?}", target.runtime.control_events.lock().unwrap(), target.spy.events.lock().unwrap());
         if entered.is_err() || built.is_err() || changed.is_err() {
-            let control = target.runtime.replicator();
+            let control = target.runtime.composite();
             let _ = target
                 .native
                 .execution()
@@ -1503,7 +1496,7 @@ async fn copy_wait_idle_active_keeps_live_replication_and_single_capture_reaches
             .unwrap()
             .done
             .is_completed();
-        let readable = target.runtime.owner.get_is_readable();
+        let readable = target.runtime.get_is_readable();
         let mut node = descriptor(&target);
         node.role = ReplicaRole::ActiveSecondary;
         source
@@ -1537,8 +1530,7 @@ async fn copy_wait_idle_active_keeps_live_replication_and_single_capture_reaches
                 kind: RecordKind::Barrier { last_stable_lsn: 1 },
             })
             .await;
-        until(|| target.spy.has("apply-end") && target.runtime.owner.manager.version() >= barrier)
-            .await;
+        until(|| target.spy.has("apply-end") && target.runtime.logging.version() >= barrier).await;
         assert!(
             target
                 .runtime
@@ -1626,10 +1618,10 @@ async fn promotion_aborts_interleaved_inherited_chains_without_a_client_write() 
             .await;
         parents.insert(id, lsn);
     }
-    let manager = &target.runtime.owner.manager;
+    let manager = &target.runtime.logging;
     let last = manager.tail();
     assert_eq!(manager.map.pending().len(), 2);
-    let logging = target.runtime.logging.lock().unwrap().clone().unwrap();
+    let logging = target.runtime.runtime_lower();
     let pause = Completion::new();
     *logging.group_pause.lock().unwrap() = Some(pause.clone());
     let promoted = tokio::time::timeout(
@@ -1666,7 +1658,7 @@ async fn promotion_aborts_interleaved_inherited_chains_without_a_client_write() 
     }
     assert!(parents.is_empty());
     assert!(!target.spy.has("apply-start"));
-    let tx = target.runtime.owner.create_transaction().unwrap();
+    let tx = target.runtime.create_transaction().unwrap();
     target.spy.point.write(tx.as_ref(), 10, 1, 10).unwrap();
     tx.commit().await.unwrap();
     tx.dispose().unwrap();
@@ -1717,23 +1709,17 @@ async fn promotion_waits_real_replication_eof_information_apply_before_provider_
                 < events.iter().position(|e| e == "role:Primary").unwrap()
         );
         target.configure().await;
-        let manager = &target.runtime.owner.manager;
+        let manager = &target.runtime.logging;
         until(|| manager.stable() > sequence).await;
         assert_eq!(manager.tail(), sequence + 1);
         assert!(matches!(
             manager.activity(sequence + 1).node.record().kind,
             RecordKind::Barrier { .. }
         ));
-        assert!(target
-            .runtime
-            .owner
-            .manager
-            .records()
-            .iter()
-            .any(|a| matches!(
-                a.node.record().kind,
-                RecordKind::Information(InformationEvent::ReplicationFinished)
-            ) && a.node.lsn() == sequence));
+        assert!(target.runtime.logging.records().iter().any(|a| matches!(
+            a.node.record().kind,
+            RecordKind::Information(InformationEvent::ReplicationFinished)
+        ) && a.node.lsn() == sequence));
         drop(source.host);
         drop(target.host);
         target
@@ -1809,7 +1795,7 @@ async fn log_batch_copy_preserves_lsns_and_copy_processing_fence_before_active_r
             target.spy.has("apply-start"),
             "overlapping log copy faulted"
         );
-        assert_eq!(target.runtime.owner.manager.tail(), 4);
+        assert_eq!(target.runtime.logging.tail(), 4);
         assert!(!target
             .runtime
             .secondary
@@ -1867,30 +1853,30 @@ async fn demotion_information_drains_apply_then_fresh_generation_old_eos_never_r
         )
         .await;
         f.configure().await;
-        let warm = f.runtime.owner.create_transaction().unwrap();
+        let warm = f.runtime.create_transaction().unwrap();
         warm.add_operation(None, None, Some(payload(0)), 10, None)
             .unwrap();
         warm.commit().await.unwrap();
-        let logging = f.runtime.logging.lock().unwrap().as_ref().unwrap().clone();
+        let logging = f.runtime.runtime_lower();
         logging.group_idle().await;
         let timer = Completion::new();
         *logging.group_pause.lock().unwrap() = Some(timer.clone());
         let apply = Completion::new();
         *f.spy.apply_gate.lock().unwrap() = Some(apply.clone());
-        let transaction = f.runtime.owner.create_transaction().unwrap();
+        let transaction = f.runtime.create_transaction().unwrap();
         transaction
             .add_operation(None, None, Some(payload(1)), 10, None)
             .unwrap();
-        let before = f.runtime.owner.manager.tail();
+        let before = f.runtime.logging.tail();
         drop(transaction.commit());
-        until(|| f.runtime.owner.manager.tail() > before).await;
+        until(|| f.runtime.logging.tail() > before).await;
         let assigned = f.runtime.admitted_lsn();
         let changing = f.host.clone();
         let demoted =
             tokio::spawn(async move { changing.change_role(ReplicaRole::ActiveSecondary).await });
         until(|| {
             f.spy.has("apply-start")
-                && f.runtime.owner.manager.records().iter().any(|a| {
+                && f.runtime.logging.records().iter().any(|a| {
                     matches!(
                         a.node.record().kind,
                         RecordKind::Information(InformationEvent::PrimarySwap)
@@ -1962,24 +1948,24 @@ async fn close_drop_and_sync_abort_retain_owned_apply_before_provider_close() {
             )
             .await;
             f.configure().await;
-            let warm = f.runtime.owner.create_transaction().unwrap();
+            let warm = f.runtime.create_transaction().unwrap();
             warm.add_operation(None, None, Some(payload(0)), 10, None)
                 .unwrap();
             warm.commit().await.unwrap();
-            let logging = f.runtime.logging.lock().unwrap().as_ref().unwrap().clone();
+            let logging = f.runtime.runtime_lower();
             logging.group_idle().await;
             let timer = Completion::new();
             *logging.group_pause.lock().unwrap() = Some(timer.clone());
             let apply = Completion::new();
             *f.spy.apply_gate.lock().unwrap() = Some(apply.clone());
-            let transaction = f.runtime.owner.create_transaction().unwrap();
+            let transaction = f.runtime.create_transaction().unwrap();
             transaction
                 .add_operation(None, None, Some(payload(1)), 10, None)
                 .unwrap();
-            let tail = f.runtime.owner.manager.tail();
+            let tail = f.runtime.logging.tail();
             drop(transaction.commit());
-            until(|| f.runtime.owner.manager.tail() > tail).await;
-            let lower = f.runtime.replicator();
+            until(|| f.runtime.logging.tail() > tail).await;
+            let lower = f.runtime.composite();
             let permit = f.native.execution().try_reserve().unwrap();
             if abort {
                 permit
@@ -1994,7 +1980,7 @@ async fn close_drop_and_sync_abort_retain_owned_apply_before_provider_close() {
                     permit.run_future(async move { lower.close(Cancellation::default()).await });
                 until(|| {
                     f.runtime
-                        .replicator()
+                        .composite()
                         .get_current_progress()
                         .is_err_and(|error| error.kind() == fube_runtime::ErrorKind::ObjectClosed)
                 })
@@ -2002,7 +1988,7 @@ async fn close_drop_and_sync_abort_retain_owned_apply_before_provider_close() {
                 drop(observed); // observer abandonment is NOT lifecycle cancellation
             }
             until(|| {
-                f.runtime.owner.manager.records().iter().any(|a| {
+                f.runtime.logging.records().iter().any(|a| {
                     matches!(
                         a.node.record().kind,
                         RecordKind::Information(InformationEvent::Closed)
@@ -2015,7 +2001,7 @@ async fn close_drop_and_sync_abort_retain_owned_apply_before_provider_close() {
                 "syncAbort is not completed upper drain"
             );
             assert!(!f.spy.has("close-start"));
-            assert!(!f.runtime.owner.get_is_readable());
+            assert!(!f.runtime.get_is_readable());
             apply.complete(Ok(()));
             timer.complete(Ok(()));
             f.runtime.terminal.wait().await.as_ref().clone().unwrap();
@@ -2057,7 +2043,7 @@ async fn recovery_failure_closes_only_opened_providers_and_aborts_on_close_failu
             .await;
             let (runtime, _) = recv.await.unwrap();
             assert!(result.is_err());
-            assert!(!runtime.owner.get_is_readable());
+            assert!(!runtime.get_is_readable());
             assert!(!spy.has("role:Primary"));
             assert_eq!(
                 spy.has("close"),
@@ -2100,9 +2086,8 @@ async fn role_failure_fences_same_owner_and_reports_first_processor_fault_once()
         *f.spy.fail.lock().unwrap() = Some("role:ActiveSecondary".into());
         let failed_role = f.host.change_role(ReplicaRole::ActiveSecondary).await;
         f.runtime.fault_done.wait().await.as_ref().clone().unwrap();
-        let lower_live = f.runtime.replicator().get_current_progress().is_ok();
-        let fenced =
-            !f.runtime.owner.get_is_readable() && f.runtime.owner.create_transaction().is_err();
+        let lower_live = f.runtime.composite().get_current_progress().is_ok();
+        let fenced = !f.runtime.get_is_readable() && f.runtime.create_transaction().is_err();
         let before_terminal = f.runtime.control_events.lock().unwrap().clone();
         let premature_cleanup = f.runtime.terminal.is_completed() || f.spy.has("close");
         eprintln!("PUBLIC failed upper role: result={failed_role:?} lower_live={lower_live} fenced={fenced} controls={before_terminal:?} provider={:?}", f.spy.events.lock().unwrap());
@@ -2119,14 +2104,14 @@ async fn role_failure_fences_same_owner_and_reports_first_processor_fault_once()
             .unwrap();
         assert!(failed_role.is_err());
         assert!(lower_live && fenced && !premature_cleanup);
-        assert!(!before_terminal.contains(&super::runtime::ControlEvent::Aborted));
+        assert!(!before_terminal.contains(&super::transactional_replicator::ControlEvent::Aborted));
         assert!(
             terminal.is_err(),
             "provider role error remains terminally observable"
         );
         assert_eq!(f.runtime.fault_reports.load(Ordering::Acquire), 1);
-        assert_eq!(f.runtime.owner.manager.faults.reported().len(), 1);
-        assert!(!f.runtime.owner.get_is_readable());
+        assert_eq!(f.runtime.logging.faults.reported().len(), 1);
+        assert!(!f.runtime.get_is_readable());
         assert!(f.spy.has("close"));
     }
 }
@@ -2146,8 +2131,8 @@ async fn lower_role_precedes_provider_callbacks_and_controls_partition_access() 
             ["initialize", "open", "recover", "role:Primary"]
         );
         f.configure().await;
-        assert!(f.runtime.owner.get_is_readable());
-        let transaction = f.runtime.owner.create_transaction().unwrap();
+        assert!(f.runtime.get_is_readable());
+        let transaction = f.runtime.create_transaction().unwrap();
         transaction
             .add_operation(None, None, Some(payload(1)), 10, None)
             .unwrap();
@@ -2157,7 +2142,7 @@ async fn lower_role_precedes_provider_callbacks_and_controls_partition_access() 
         drop(f.host);
         f.runtime.terminal.wait().await.as_ref().clone().unwrap();
         assert!(f.spy.has("close"));
-        assert!(!f.runtime.owner.get_is_readable());
+        assert!(!f.runtime.get_is_readable());
     }
 }
 
@@ -2173,11 +2158,11 @@ async fn first_apply_fault_reports_once_without_inventing_lower_abort_or_quorum_
         )
         .await;
         f.configure().await;
-        let warm = f.runtime.owner.create_transaction().unwrap();
+        let warm = f.runtime.create_transaction().unwrap();
         warm.add_operation(None, None, Some(payload(0)), 10, None)
             .unwrap();
         warm.commit().await.unwrap();
-        let logging = f.runtime.logging.lock().unwrap().as_ref().unwrap().clone();
+        let logging = f.runtime.runtime_lower();
         logging.group_idle().await;
         let previous = f
             .spy
@@ -2209,26 +2194,26 @@ async fn first_apply_fault_reports_once_without_inventing_lower_abort_or_quorum_
                     address: peer.host.replication_address().unwrap(),
                     progress: fube_runtime::extensions::ReplicationProgress {
                         first: 1,
-                        last: f.runtime.replicator().get_current_progress().unwrap(),
+                        last: f.runtime.composite().get_current_progress().unwrap(),
                     },
                 }],
             })
             .await
             .unwrap();
-        let transaction = f.runtime.owner.create_transaction().unwrap();
+        let transaction = f.runtime.create_transaction().unwrap();
         f.spy.point.write(transaction.as_ref(), 10, 1, 10).unwrap();
-        let cached = f.runtime.owner.create_transaction().unwrap();
+        let cached = f.runtime.create_transaction().unwrap();
         f.spy.point.write(cached.as_ref(), 10, 3, 30).unwrap();
         drop(transaction.commit());
         f.runtime.fault_done.wait().await.as_ref().clone().unwrap();
         assert!(
-            f.runtime.replicator().get_current_progress().is_ok(),
+            f.runtime.composite().get_current_progress().is_ok(),
             "native ReportFault does NOT issue V1 Abort"
         );
         assert_eq!(transaction.get_state(), TransactionState::Committing);
         assert_eq!(f.runtime.fault_reports.load(Ordering::Acquire), 1);
-        assert!(!f.runtime.owner.get_is_readable());
-        assert!(f.runtime.owner.create_transaction().is_err());
+        assert!(!f.runtime.get_is_readable());
+        assert!(f.runtime.create_transaction().is_err());
         assert_eq!(
             f.spy
                 .events
@@ -2243,7 +2228,7 @@ async fn first_apply_fault_reports_once_without_inventing_lower_abort_or_quorum_
         cached.abort().unwrap(); // live service cleanup survives first-fault app fencing
         assert_eq!(cached.get_state(), TransactionState::Aborted);
         // Actual native control, representing RA's later terminal decision.
-        let lower = f.runtime.replicator();
+        let lower = f.runtime.composite();
         f.native
             .execution()
             .try_reserve()
@@ -2296,8 +2281,9 @@ async fn provider_role_callback_readiness_fence_and_native_transient_write_acces
         let active =
             tokio::spawn(async move { changing.change_role(ReplicaRole::ActiveSecondary).await });
         until(|| target.spy.has("role-start")).await;
-        assert!(!target.runtime.owner.get_is_readable());
-        assert!(target.runtime.owner.create_transaction().is_err());
+        assert_eq!(target.runtime.get_role(), ReplicaRole::ActiveSecondary);
+        assert!(!target.runtime.get_is_readable());
+        assert!(target.runtime.create_transaction().is_err());
         let mut member = descriptor(&target);
         member.role = ReplicaRole::ActiveSecondary;
         source
@@ -2324,8 +2310,8 @@ async fn provider_role_callback_readiness_fence_and_native_transient_write_acces
         role.complete(Ok(()));
         active.await.unwrap().unwrap();
         until(|| target.spy.has("apply-end")).await;
-        assert!(target.runtime.owner.get_is_readable());
-        assert!(target.runtime.owner.get("fabric:/lifecycle").is_ok());
+        assert!(target.runtime.get_is_readable());
+        assert!(target.runtime.get("fabric:/lifecycle").is_ok());
         drop(source.host);
         drop(target.host);
         target
@@ -2394,7 +2380,7 @@ async fn failed_replication_flush_never_acks_and_invalid_copy_batch_preflights_a
                     .clone()
                     .unwrap();
                 assert_eq!(
-                    target.runtime.owner.manager.tail(),
+                    target.runtime.logging.tail(),
                     1,
                     "invalid later record rejects BEFORE valid earlier batch append"
                 );
@@ -2402,7 +2388,7 @@ async fn failed_replication_flush_never_acks_and_invalid_copy_batch_preflights_a
                     *target.runtime.secondary.operation_events.lock().unwrap(),
                     [("copy", 1, true)]
                 );
-                assert!(target.runtime.owner.manager.map.latest_records().is_empty());
+                assert!(target.runtime.logging.map.latest_records().is_empty());
                 assert!(!target.spy.has("apply-start"));
                 cancel.cancel();
                 let _ = building.await.unwrap();
@@ -2432,8 +2418,7 @@ async fn failed_replication_flush_never_acks_and_invalid_copy_batch_preflights_a
                     .unwrap();
                 target
                     .runtime
-                    .owner
-                    .manager
+                    .logging
                     .memory()
                     .unwrap()
                     .lock()
@@ -2470,8 +2455,7 @@ async fn failed_replication_flush_never_acks_and_invalid_copy_batch_preflights_a
                 assert!(!target.spy.has("apply-start"));
                 assert!(target
                     .runtime
-                    .owner
-                    .manager
+                    .logging
                     .activity(2)
                     .flush
                     .wait()
@@ -2479,7 +2463,7 @@ async fn failed_replication_flush_never_acks_and_invalid_copy_batch_preflights_a
                     .is_err());
             }
 
-            let lower = target.runtime.replicator();
+            let lower = target.runtime.composite();
             target
                 .native
                 .execution()
@@ -2533,8 +2517,7 @@ async fn copied_log_flush_failure_settles_then_acks_batch_but_never_ends_state_o
         // existing-owned logical write fails. Fail N, not bootstrap/metadata.
         target
             .runtime
-            .owner
-            .manager
+            .logging
             .memory()
             .unwrap()
             .lock()
@@ -2542,8 +2525,7 @@ async fn copied_log_flush_failure_settles_then_acks_batch_but_never_ends_state_o
             .write_error = Some(Error::InvalidInput("copied batch flush failure"));
         target
             .runtime
-            .owner
-            .manager
+            .logging
             .memory()
             .unwrap()
             .lock()
@@ -2587,7 +2569,7 @@ async fn copied_log_flush_failure_settles_then_acks_batch_but_never_ends_state_o
         cancel.cancel();
         let _ = building.await.unwrap();
         source.host.remove(descriptor(&target)).await.unwrap();
-        let lower = target.runtime.replicator();
+        let lower = target.runtime.composite();
         target
             .native
             .execution()
