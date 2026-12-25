@@ -195,8 +195,9 @@ last-committed getter can lead quorum. Cancellation after admission is ambiguous
 not rollback. Both destination copy and replication operations need explicit
 once-only service ACK; provider enumeration has no ACK. These are coordinated
 contract migrations, **not replication-algorithm changes or new durability**.
-Historical native runs below and in runtime guides qualify only their old exact
-source/profile; current alignment deployed validation is **NOT RUN**.
+Native results qualify only their recorded source/profile. See the
+[RAP and stateless deployment](runtime/RustStatefulRuntime.md#rap-refactor-2026-12-25)
+and [separate V1 evidence](runtime/FubeData.md#executed-qualification).
 
 ### Peer ingress receivers
 

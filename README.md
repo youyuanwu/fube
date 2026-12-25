@@ -22,9 +22,10 @@ and standalone test host in Rust.
 
 The node-side `fube-test-host` is not an application runtime or a full SF node.
 `fube-runtime` is a separate application-side component. The supported profile is
-Linux x86-64, SF 11.8.121.4, trusted clear IPC, without TLS. Historical native
-qualification covers its recorded source/profile only; the current breaking
-SDK alignment has offline verification, **no new deployed qualification**. See the
+Linux x86-64, SF 11.8.121.4, trusted clear IPC, without TLS. The
+[stateful RAP and stateless deployment](docs/runtime/RustStatefulRuntime.md#rap-refactor-2026-12-25)
+passed on native nodes. [V1 replication](docs/runtime/FubeData.md#executed-qualification)
+has separate source-bound evidence. See the
 [application runtime profile](docs/runtime/RustStatelessRuntime.md) and
 [standalone host profile](docs/runtime/ManifestTestHost.md).
 

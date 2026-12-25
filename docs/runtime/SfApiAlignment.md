@@ -15,8 +15,8 @@ responsibility matches; **R** is a Rust representation/shape departure; **L** is
 an explicit behavior/profile limit; **E** is a fube-specific extension; **U**
 means unavailable, not a successful stub. Mixed classifications describe distinct
 aspects, not a family-wide parity score. Supported means implemented in the
-selected Linux x86-64 volatile trusted-clear profile, **not deployed-qualified
-for this migration**. Qualification and source identity are recorded separately
+selected Linux x86-64 volatile trusted-clear profile, not necessarily
+exercised in a deployment. Qualification and source identity are recorded separately
 [below](#verification-provenance).
 
 Public source links below lead to declarations **and their Rustdoc**. The
@@ -258,7 +258,7 @@ and ignored workflow files are not durable public prerequisites; reproduce
 commands in [Development](../Development.md#native-free-checks), inspect the
 linked public tests, and record new immutable source/bundle identities for
 future native qualification. No live/deployed qualification was run in the
-original API-alignment workflow; the later furpc native-data run is scoped below.
+original API-alignment workflow; subsequent data and RAP deployments are scoped below.
 
 | Source covered | Actual recorded validation | What it does not prove |
 |---|---|---|
@@ -269,7 +269,7 @@ original API-alignment workflow; the later furpc native-data run is scoped below
 | `29005d09ff63d26831ef993ca08244bbd260f8b6` (historical Phase 5 documentation/Rustdoc changes based on `6b397e3`, 2026-10-30) | Required format, workspace all-target/all-feature check and strict clippy, workspace bins/examples build, warning-denied workspace docs, diff check **PASS**; **33 workspace doctests PASS** (6 client +9 data +14 runtime +4 transport), including the added public reservation/registration example. Local/source/pinned reference links checked separately; [commands](../Development.md#api-alignment-documentation-gates). | No fresh archive/native outcome inferred from documentation checks; all Rust edits are comments, no executable algorithm/fixture changes; historical archive still belongs to6b397e3 |
 | `154b4f13902263a5ef61876cf88276c48fc35a07` (furpc replication migration, 2026-11-20) | Fresh exact-source bundle; all17 `native-data` scenarios **PASS** against SF 11.8.121.4, both replication directions, copy/ACK/quorum and independent owned-workload cleanup; [pinned record](FubeData.md#furpc-native-data-qualification-2026-11-20) | Not Rust-only14, the separate full legacy/runtime three-replica suite, every semantic capability, TLS or different listen/publish addresses |
 | `73f29f9e522c73e93b86ec44acba17fc7d5eb470` (V1 component refactor, 2026-12-24) | Local SF 11.8.121.4 `native-data` **17/17 PASS** on a complete rerun, including both directions and verified teardown. [Result and first-run failure](FubeData.md#component-refactor-2026-12-24) | Not CI, Rust-only, full legacy or general SF parity |
-| Current API alignment on deployed SF, separate full legacy/runtime three-replica profile | **NOT RUN** | Must separately execute this profile with fresh immutable source-bound inputs; the native-data run and model/RAP/source/ABI tests do not substitute |
+| `4b009306d35e245e2771d31adde189960e9d4dc4` (RAP refactor, 2026-12-25) | Local SF 11.8.121.4 **PASS** for the [full three-replica empty-state and stateless profile](RustStatefulRuntime.md#rap-refactor-2026-12-25), with hardened deployment, receipt validation and verified teardown | Not CI, V1/V2 data qualification, every failure path or general SDK parity |
 
 Earlier native qualifications remain historical at the **exact old source and
 profile** recorded in [stateless evidence](RustStatelessRuntime.md#recorded-package-update-outcome-2026-10-27),

@@ -9,11 +9,10 @@ The native SF node, deployment tools and OS libraries are still expected.
 Current contracts are a [breaking SF/mssf alignment](SfApiAlignment.md).
 The native outcomes later in this page are **dated historical evidence at their
 recorded source/profile**, not qualification of the changed whole implementation.
-The broad alignment profile below has not been rerun as a whole. The initiating
-furpc IPC slice passed the existing upload/provision/contact/hash journey on
-SF 11.8.121.4: native host/runtime/type registration, stateless activation and
-independent application RPC succeeded. This does not requalify the full native
-reporting, configuration-upgrade, stateful or recovery profiles.
+The [RAP refactor deployment](RustStatefulRuntime.md#rap-refactor-2026-12-25)
+ran the full preserved stateless suite alongside the three-replica empty-state
+profile on SF 11.8.121.4, including reporting, configuration-only upgrade,
+authority fencing and recovery. It does not establish whole-SDK parity.
 The separate [owned local Hosting profile](../cluster/HostingLocalActivation.md)
 now runs a minimal native-free stateless package through actual process/IPC
 registration and H2 teardown. It does not replace the native deployment profile
