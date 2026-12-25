@@ -103,6 +103,21 @@ impl SecondaryDrainManager {
         Ok(())
     }
 
+    // SecondaryDrainManager.cpp:1202-1329. Do not admit a wire request
+    // until persisted providers support undo as well.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "divergent Build is not enabled")
+    )]
+    pub(super) async fn truncate_tail(
+        replicator: &TransactionalReplicator,
+        target: i64,
+    ) -> Result<()> {
+        replicator.logging.truncate_tail(target).await?;
+        replicator.read_after.store(target, Ordering::Release);
+        Ok(())
+    }
+
     pub(super) async fn wait_for_drain(&self) -> Result<()> {
         if let Some(generation) = self.generation() {
             generation.done.wait().await.as_ref().clone()?;

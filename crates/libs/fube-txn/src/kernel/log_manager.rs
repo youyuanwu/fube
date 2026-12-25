@@ -266,6 +266,55 @@ impl LogManager {
             .map(|disk| disk.vector.clone())
     }
 
+    pub(super) fn validate_tail_cut(&self, tail: i64, target: i64) -> Result<()> {
+        let state = self.state.lock().unwrap();
+        let disk = state
+            .durable
+            .as_ref()
+            .ok_or_else(|| Status::InvalidOperation.error())?;
+        if state.flushed_lsn != tail
+            || state.ordered.iter().any(|a| !a.processing.is_completed())
+            || disk.copy.is_some()
+            || disk.preparing.is_some()
+            || disk.completed.as_ref().is_none_or(|cp| target < cp.lsn)
+        {
+            return Err(Status::InvalidOperation.error());
+        }
+        Ok(())
+    }
+
+    pub(super) fn install_truncated(
+        &self,
+        writer: AsyncPhysicalLogWriter,
+        info: &crate::storage::RecoveryInfo,
+        pending_head: Option<(i64, u64)>,
+    ) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let disk = state.durable.as_mut().ok_or(Error::Closed)?;
+        // The cut may reissue End and Complete, but never changes the
+        // completed Begin or its State Manager checkpoint.
+        if disk
+            .completed
+            .as_ref()
+            .is_none_or(|cp| cp.begin_position != info.begin_checkpoint)
+        {
+            return Err(Error::InvalidInput("V2 checkpoint changed during rollback").uncertain());
+        }
+        disk.head = writer.head();
+        disk.marked_end = writer.tail_position();
+        disk.reader = writer.reader();
+        disk.writer = Some(writer);
+        disk.pending_head = pending_head;
+        disk.vector = info.vector.clone();
+        *state = Writer {
+            flushed_lsn: info.tail_lsn,
+            durable: state.durable.take(),
+            ..Writer::default()
+        };
+        self.changed.notify_waiters();
+        Ok(())
+    }
+
     pub(super) fn should_throttle_secondary(&self) -> bool {
         self.state
             .lock()

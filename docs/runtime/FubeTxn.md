@@ -438,6 +438,26 @@ replicated or replayed as provider data. An interruption between writes can
 leave only the shorter prefix. Recovery does not invent a missing checkpoint
 or silently pair an older checkpoint with newer State Manager metadata.
 
+The [internal idle-secondary rollback](../../crates/libs/fube-txn/src/kernel/logging_replicator/truncate_tail.rs)
+requires settled dispatch, no active checkpoint and no pinned readers.
+It preflights the cut under the same exclusive container lock, then walks
+discarded decisions newest first. A single Begin undoes itself. A committed
+End follows its physical parent links back through the Begin, including
+operations before the cut or checkpoint. Aborted and pending transactions
+do not drive undo. `SecondaryFalseProgress` receives the original metadata,
+undo buffers, operation LSN and commit LSN. Unlock follows the same reverse
+order after the last Apply for that commit. A callback failure drains returned
+contexts, faults the replica and leaves the marked log uncut; the provider
+may already have changed and must be recovered before reuse.
+
+Undoing a registry insert retains the provider as stale. Undoing a delete
+restores the same instance and changes its role to IdleSecondary without
+resetting its contents. After the marked cut, V2 rebuilds pending chains and
+the progress vector from the retained log, not by replaying providers again.
+The tail, stable LSN, visibility and read-consistency boundary move to the
+target. The checkpoint and stream identity are unchanged. This path is
+exercised internally only; TStore undo and divergent Build are not enabled.
+
 ### Durable kernel dispatch
 
 The [internal durable drain](../../crates/libs/fube-txn/src/kernel/log_manager/durable.rs)
@@ -518,7 +538,7 @@ A fresh target (initial progress vector and tail LSN 1) can also use Partial.
 If the source has truncated the required history, comparison selects Full.
 Full installation is limited to new targets: a reopened replica rejects it
 before starting provider replacement. Primary demotion to secondary and
-false-progress undo remain unsupported.
+false-progress copy remain unsupported.
 
 For Full copy, the source pins the last completed checkpoint's replay
 position and captures the marked byte end under the log lock. A transaction
@@ -860,7 +880,7 @@ sentinel (`TRConfigMacros.h`, `TransactionalReplicatorSettings::GetMinLogSizeInM
 Rust does not rescale explicit settings or guarantee progress at exhaustion:
 pending transactions and pinned readers can still prevent reclamation.
 
-Unsupported in the runtime: persisted multi-replica failover, false-progress undo,
+Unsupported in the runtime: persisted multi-replica failover, false-progress copy,
 atomic and redo-only execution, managed formats, backup/restore, public
 transaction and state-manager change handlers, and Reliable Collections.
 [Dictionary notifications](FubeStore.md#dictionary-change-notifications) are
@@ -884,6 +904,7 @@ replicator and exercise repeated checkpoint and truncation with default settings
 | Who owns admission, Apply and completion? | [Admission](../../crates/libs/fube-txn/src/kernel/runtime_tests.rs), [transaction traces](../../crates/libs/fube-txn/src/kernel/trace_tests.rs) |
 | Does promotion close every inherited chain? | [Replica lifecycle](../../crates/libs/fube-txn/src/kernel/replica_lifecycle_tests.rs) checks actual abort Ends, not just absent markers. |
 | When can history be released? | [Log and limits](../../crates/libs/fube-txn/src/kernel/log_and_limits_tests.rs), [checkpoint and copy](../../crates/libs/fube-txn/src/kernel/checkpoint_copy_tests.rs) |
+| Can an idle replica undo discarded commits and continue writing? | [Durable rollback traces](../../crates/libs/fube-txn/src/kernel/trace_tests/durable.rs), [registry recovery](../../crates/libs/fube-txn/src/kernel/registry_tests/durable.rs) |
 | Are provider callbacks and locks released correctly? | [Callbacks](../../crates/libs/fube-txn/src/kernel/callback_tests.rs), [registry](../../crates/libs/fube-txn/src/kernel/registry_tests.rs) |
 | Can a service use the public contracts alone? | [Public runtime consumer](../../crates/libs/fube-txn/tests/public_runtime.rs), [architecture checks](../../tests/offline/test_runtime_replication_boundary.py) |
 

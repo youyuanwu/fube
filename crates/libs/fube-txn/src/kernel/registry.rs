@@ -731,6 +731,7 @@ impl RegistryCallbacks for Registry {
                 ApplyContext::PrimaryRedo
                     | ApplyContext::SecondaryRedo
                     | ApplyContext::RecoveryRedo
+                    | ApplyContext::SecondaryFalseProgress
             ) || transaction.get_is_atomic_operation()
             {
                 return Err(Status::NotImplemented.error());
@@ -740,6 +741,18 @@ impl RegistryCallbacks for Registry {
                     .as_ref()
                     .ok_or_else(|| Status::InvalidParameter.error())?,
             )?;
+            if context == ApplyContext::SecondaryFalseProgress {
+                if data.is_some() {
+                    return Err(Status::InvalidParameter.error());
+                }
+                let commit = transaction.get_commit_sequence_number();
+                if let Some(provider) = self.metadata.undo(&op, lsn, commit)? {
+                    provider
+                        .change_role(ReplicaRole::IdleSecondary, Cancellation::default())
+                        .await?;
+                }
+                return Ok(None);
+            }
             let change = Change::decode(op, data.as_ref(), lsn)?;
             let id = transaction.get_transaction_id();
             if context == ApplyContext::PrimaryRedo {

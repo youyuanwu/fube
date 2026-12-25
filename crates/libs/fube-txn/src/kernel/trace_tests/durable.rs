@@ -452,6 +452,224 @@ async fn durable_partial_copy_preserves_epoch_and_only_sends_the_missing_suffix(
         .is_ok());
 }
 
+async fn divergent_secondary() -> (Arc<LoggingReplicator>, Arc<PointProvider>, File) {
+    let (manager, point, file) = durable(ProcessingRole::Secondary).await;
+    let kinds = [
+        begin_kind(10, false, 1, 20),
+        op_kind(10, 1, 30),
+        begin_kind(11, false, 2, 40),
+        begin_kind(12, true, 3, 50),
+        RecordKind::End {
+            transaction_id: 10,
+            committed: true,
+        },
+        RecordKind::End {
+            transaction_id: 11,
+            committed: false,
+        },
+        begin_kind(13, false, 4, 80),
+        RecordKind::Barrier { last_stable_lsn: 3 },
+    ];
+    for mut kind in kinds {
+        let lsn = manager.tail() + 1;
+        if let RecordKind::Begin { undo, metadata, .. }
+        | RecordKind::Operation { undo, metadata, .. } = &mut kind
+        {
+            *undo = Some(PointProvider::payload(if lsn == 5 { 3 } else { 1 }, -lsn));
+            *metadata = Some(named::encode(7, Some(&PointProvider::payload(0, lsn))).unwrap());
+        }
+        manager.replay_decoded(Record { lsn, kind }).unwrap();
+    }
+    let epoch = crate::Epoch {
+        data_loss_number: 1,
+        configuration_number: 2,
+    };
+    let last = manager.update_epoch(epoch, 9, 2, 42).unwrap().unwrap();
+    manager.flush(Ok(()));
+    last.result.wait().await.as_ref().clone().unwrap();
+    assert_eq!(manager.epoch(), epoch);
+    assert_eq!(point.versions(1).len(), 2);
+    assert_eq!(point.versions(3).len(), 1);
+    (manager, point, file)
+}
+
+#[tokio::test]
+async fn durable_rollback_reverses_decisions_and_continues_both_reopened_chains() {
+    let (manager, point, file) = divergent_secondary().await;
+    let before = point.events().len();
+    manager.truncate_tail(4).await.unwrap();
+    assert_eq!(
+        (manager.tail(), manager.stable(), manager.version()),
+        (4, 4, 4)
+    );
+    assert_eq!(lsns(manager.map.pending()), [2, 4]);
+    assert!(manager.map.unstable().is_empty());
+    let context = manager.log.inner.copy_context(2, 4).unwrap();
+    assert_eq!(context.tail, 4);
+    assert_eq!(context.vector, crate::kernel::memory_log::zero_vector());
+    assert_eq!(manager.epoch(), context.vector[0].epoch);
+    assert!(point.versions(1).is_empty() && point.versions(3).is_empty());
+    let events = point.events();
+    let undo = &events[before..];
+    assert_eq!(undo.len(), 6);
+    for (index, operation, commit, transaction, key) in
+        [(0, 3, 6, 10, 1), (1, 2, 6, 10, 1), (4, 5, 5, 12, 3)]
+    {
+        assert_eq!(
+            undo[index],
+            PointEvent::Apply {
+                operation,
+                commit,
+                transaction,
+                key,
+                role: ApplyContext::SecondaryFalseProgress,
+                metadata: Some(PointProvider::payload(0, operation)),
+                value: -operation,
+            }
+        );
+    }
+    for (index, capture, transaction) in [(2, 4, 10), (3, 5, 10), (5, 6, 12)] {
+        assert_eq!(
+            undo[index],
+            PointEvent::Unlock {
+                capture,
+                transaction
+            }
+        );
+    }
+    for (transaction_id, committed) in [(10, true), (11, false)] {
+        manager
+            .replay_decoded(Record {
+                lsn: manager.tail() + 1,
+                kind: RecordKind::End {
+                    transaction_id,
+                    committed,
+                },
+            })
+            .unwrap();
+    }
+    manager
+        .information(InformationEvent::Closed)
+        .unwrap()
+        .result
+        .wait()
+        .await
+        .as_ref()
+        .clone()
+        .unwrap();
+    assert!(manager.map.pending().is_empty());
+    assert_eq!(point.versions(1).last().unwrap().value, 30);
+    assert_eq!(point.versions(1).last().unwrap().commit, 5);
+    assert!(manager.lower.attempts().is_empty());
+    let log = RvdWriter::resume(&file.0.join("log"), file.1).unwrap();
+    let reader = PhysicalLogReader::new(log.recovered_logical_stream(file.2).unwrap());
+    let Recovery::Replay(plan) = reader.recover().unwrap() else {
+        panic!()
+    };
+    assert_eq!(plan.info().tail_lsn, 6);
+    assert!(plan.info().pending.is_empty());
+    let mut redo = Vec::new();
+    plan.replay(|op| {
+        redo.push((op.lsn, op.commit_lsn));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(redo, [(2, 5), (3, 5)]);
+    assert_eq!(
+        reader
+            .records()
+            .filter(|r| matches!(
+                r.as_ref().unwrap().data,
+                crate::storage::RecordData::TruncateTail
+            ))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn durable_rollback_failure_drains_captures_and_never_cuts_the_log() {
+    for fail_apply in [true, false] {
+        let (manager, point, file) = divergent_secondary().await;
+        let before = point.events().len();
+        if fail_apply {
+            point.inject_apply(ApplyPlan::default());
+            point.inject_apply(ApplyPlan {
+                result: Err(Status::InvalidOperation.error()),
+                ..ApplyPlan::default()
+            });
+        } else {
+            point.inject_unlock(Err(Status::InvalidOperation.error()));
+        }
+        point.inject_unlock(Err(Status::InvalidParameter.error()));
+        code(manager.truncate_tail(4).await, Status::InvalidOperation);
+        let events = point.events();
+        let suffix = &events[before..];
+        assert_eq!(suffix.len(), if fail_apply { 3 } else { 4 });
+        assert!(suffix[2..].iter().all(|event| matches!(
+            event,
+            PointEvent::Unlock {
+                transaction: 10,
+                ..
+            }
+        )));
+        assert_eq!(point.versions(3).len(), 1);
+        assert_eq!(manager.faults.reported().len(), 1);
+        assert!(manager.faults.log_error().is_none());
+        assert!(manager.open_activity_gate().is_err());
+        let log = RvdWriter::resume(&file.0.join("log"), file.1).unwrap();
+        let reader = PhysicalLogReader::new(log.recovered_logical_stream(file.2).unwrap());
+        let Recovery::Replay(plan) = reader.recover().unwrap() else {
+            panic!()
+        };
+        assert_eq!(plan.info().tail_lsn, 9);
+        assert_eq!(plan.info().vector.len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn durable_rollback_rejects_unsettled_pinned_and_stable_history_before_apply() {
+    let (manager, point, _file) = divergent_secondary().await;
+    let before = point.events();
+    for target in [2, 9, 10] {
+        code(
+            manager.truncate_tail(target).await,
+            Status::InvalidOperation,
+        );
+    }
+    manager.set_role(crate::ReplicaRole::ActiveSecondary);
+    code(manager.truncate_tail(4).await, Status::InvalidOperation);
+    manager.set_role(crate::ReplicaRole::IdleSecondary);
+    let pin = manager
+        .log
+        .inner
+        .select_durable_copy(2, &crate::kernel::copy_codec::CopyContext::volatile_null(1))
+        .unwrap()
+        .unwrap();
+    assert!(manager.truncate_tail(4).await.is_err());
+    assert_eq!(point.events(), before);
+    assert!(!pin.read(pin.start).await.unwrap().is_empty());
+    drop(pin);
+    assert!(!manager.faults.is_closing());
+    manager
+        .replay_decoded(Record {
+            lsn: 10,
+            kind: begin_kind(14, true, 5, 100),
+        })
+        .unwrap();
+    code(manager.truncate_tail(4).await, Status::InvalidOperation);
+    assert_eq!(point.events(), before);
+    manager
+        .information(InformationEvent::Closed)
+        .unwrap()
+        .result
+        .wait()
+        .await
+        .as_ref()
+        .clone()
+        .unwrap();
+}
+
 #[tokio::test]
 async fn durable_reader_pins_marked_history_until_release_without_stopping_writes() {
     use crate::kernel::copy_codec::CopyContext;

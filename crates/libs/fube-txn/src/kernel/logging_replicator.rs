@@ -6,6 +6,7 @@
 //! offline seams, not a transport, persistence or role-authority implementation.
 
 mod recovery;
+mod truncate_tail;
 
 use super::{
     checkpoint_manager::CheckpointManager,

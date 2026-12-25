@@ -60,7 +60,7 @@ pub struct RecoveryPlan<'a> {
     info: RecoveryInfo,
 }
 
-/// One redo input. A multi-operation transaction shares one commit LSN.
+/// One committed operation. A multi-operation transaction shares one commit LSN.
 #[derive(Debug, PartialEq, Eq)]
 pub struct RecoveryOperation {
     /// Original ordinary transaction identity.
@@ -162,6 +162,32 @@ impl PhysicalLogReader<'_> {
     pub(super) fn required(&self, position: u64) -> Result<PhysicalRecord> {
         self.read_at(position)?.ok_or_else(invalid)
     }
+
+    pub(crate) fn undo_batch(&self, record: PhysicalRecord) -> Result<Option<ReplayBatch<'_>>> {
+        let (transaction_id, single, positions) = match record.data {
+            RecordData::Begin {
+                transaction_id,
+                single: true,
+                operation,
+            } => (transaction_id, Some(operation), Positions::Undo(None)),
+            RecordData::End {
+                transaction_id,
+                committed: true,
+            } => (
+                transaction_id,
+                None,
+                Positions::Undo(Some(record.parent.ok_or_else(invalid)?)),
+            ),
+            _ => return Ok(None),
+        };
+        Ok(Some(ReplayBatch {
+            reader: self,
+            transaction_id,
+            commit_lsn: record.lsn,
+            single,
+            positions,
+        }))
+    }
 }
 
 impl RecoveryInfo {
@@ -222,6 +248,10 @@ impl RecoveryPlan<'_> {
     /// Inspect the recovery frontiers before deciding how to open providers.
     pub fn info(&self) -> &RecoveryInfo {
         &self.info
+    }
+
+    pub(crate) fn into_info(self) -> RecoveryInfo {
+        self.info
     }
 
     pub(super) fn completing_first_checkpoint(&self) -> Result<bool> {
@@ -298,19 +328,25 @@ impl RecoveryPlan<'_> {
                     transaction_id,
                     commit_lsn: record.lsn,
                     single,
-                    positions: positions.into_iter(),
+                    positions: Positions::Redo(positions.into_iter()),
                 }))
             })
     }
 }
 
-// Keep only positions for multi-operation chains. A commit is the Unlock boundary.
+// Forward replay collects positions until End; undo follows parent links
+// directly, including any constituents before the retained tail.
+enum Positions {
+    Redo(std::vec::IntoIter<u64>),
+    Undo(Option<u64>),
+}
+
 pub(crate) struct ReplayBatch<'a> {
     reader: &'a PhysicalLogReader<'a>,
     transaction_id: TransactionId,
     commit_lsn: i64,
     single: Option<Operation>,
-    positions: std::vec::IntoIter<u64>,
+    positions: Positions,
 }
 
 impl Iterator for ReplayBatch<'_> {
@@ -320,13 +356,27 @@ impl Iterator for ReplayBatch<'_> {
         let part = if let Some(operation) = self.single.take() {
             Ok((self.commit_lsn, operation))
         } else {
-            self.reader
-                .required(self.positions.next()?)
-                .and_then(|part| match part.data {
-                    RecordData::Begin { operation, .. }
-                    | RecordData::Operation { operation, .. } => Ok((part.lsn, operation)),
+            let position = match &mut self.positions {
+                Positions::Redo(chain) => chain.next()?,
+                Positions::Undo(parent) => parent.take()?,
+            };
+            self.reader.required(position).and_then(|part| {
+                if let Positions::Undo(parent) = &mut self.positions {
+                    *parent = part.parent;
+                }
+                match part.data {
+                    RecordData::Begin {
+                        transaction_id,
+                        single: false,
+                        operation,
+                    }
+                    | RecordData::Operation {
+                        transaction_id,
+                        operation,
+                    } if transaction_id == self.transaction_id => Ok((part.lsn, operation)),
                     _ => Err(invalid()),
-                })
+                }
+            })
         };
         Some(part.map(|(lsn, operation)| RecoveryOperation {
             transaction_id: self.transaction_id,

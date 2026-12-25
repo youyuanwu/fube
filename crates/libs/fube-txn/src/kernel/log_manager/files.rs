@@ -47,9 +47,9 @@ impl LogFiles {
 }
 
 impl LogManager {
-    // The secondary drain is the only producer during Full copy. A marked
+    // The secondary drain is the only producer during copy. A marked
     // receipt can wake it before the writer has returned from maintenance.
-    pub(super) async fn take_idle_writer(&self) -> Result<AsyncPhysicalLogWriter> {
+    pub(in crate::kernel) async fn take_idle_writer(&self) -> Result<AsyncPhysicalLogWriter> {
         loop {
             let idle = self.changed.notified();
             tokio::pin!(idle);

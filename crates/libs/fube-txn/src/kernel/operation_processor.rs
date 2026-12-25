@@ -159,10 +159,11 @@ pub(super) struct OperationProcessor {
     commit_callback: Mutex<Option<CommitCallback>>,
 }
 
-// Recovery streams redo one operation at a time. Keep transaction locks, not
-// the decoded payloads, through the commit's last Unlock.
-struct RecoveryContexts<'a> {
+// Recovery and rollback stream one operation at a time. Keep transaction
+// locks, not the decoded payloads, through the commit's last Unlock.
+struct StreamedContexts<'a> {
     directory: &'a ProviderDirectory,
+    role: ProcessingRole,
     pending: Vec<Applied>,
 }
 
@@ -171,7 +172,7 @@ struct Applied {
     context: Option<Arc<dyn OperationContext>>,
 }
 
-impl RecoveryContexts<'_> {
+impl StreamedContexts<'_> {
     fn unlock(&mut self) -> Result<()> {
         let contexts = self
             .pending
@@ -182,14 +183,14 @@ impl RecoveryContexts<'_> {
         result.map_err(|error| {
             self.directory
                 .faults
-                .process_service_error(ProcessingRole::Recovery, error)
+                .process_service_error(self.role, error)
         })
     }
 }
 
-impl Drop for RecoveryContexts<'_> {
+impl Drop for StreamedContexts<'_> {
     fn drop(&mut self) {
-        // Failed Apply, failed reads and abandoned recovery still owe Unlock.
+        // Failed Apply, failed reads and abandoned batches still owe Unlock.
         let _ = self.unlock();
     }
 }
@@ -313,12 +314,19 @@ impl OperationProcessor {
         }
     }
 
-    pub(super) async fn process_recovery_batch(
+    pub(super) async fn process_streamed_batch(
         directory: &ProviderDirectory,
+        context: ApplyContext,
         batch: impl Iterator<Item = Result<RecoveryOperation>>,
     ) -> Result<()> {
-        let mut contexts = RecoveryContexts {
+        let role = match context {
+            ApplyContext::RecoveryRedo => ProcessingRole::Recovery,
+            ApplyContext::SecondaryFalseProgress => ProcessingRole::Secondary,
+            _ => return Err(Status::InvalidOperation.error()),
+        };
+        let mut contexts = StreamedContexts {
             directory,
+            role,
             pending: Vec::new(),
         };
         for item in batch {
@@ -326,19 +334,19 @@ impl OperationProcessor {
             let transaction = KernelTransaction::replay_object(item.transaction_id);
             let returned = Self::apply_operation(
                 directory,
-                ApplyContext::RecoveryRedo,
+                context,
                 item.commit_lsn,
                 item.lsn,
                 transaction.clone(),
                 item.operation.metadata,
-                item.operation.redo,
+                if context == ApplyContext::SecondaryFalseProgress {
+                    item.operation.undo
+                } else {
+                    item.operation.redo
+                },
             )
             .await
-            .map_err(|error| {
-                directory
-                    .faults
-                    .process_service_error(ProcessingRole::Recovery, error)
-            })?;
+            .map_err(|error| directory.faults.process_service_error(role, error))?;
             contexts.pending.push(Applied {
                 _transaction: transaction,
                 context: returned,
@@ -394,7 +402,7 @@ impl OperationProcessor {
         operation_lsn: SequenceNumber,
         transaction: Arc<dyn TransactionBase>,
         metadata: Option<OperationData>,
-        redo: Option<OperationData>,
+        data: Option<OperationData>,
     ) -> Result<Option<Arc<dyn OperationContext>>> {
         // A primary shares its decision transaction; decoded operations each
         // carry their own transaction and must receive the decision LSN.
@@ -406,7 +414,7 @@ impl OperationProcessor {
             ));
         }
         directory
-            .apply(operation_lsn, transaction, context, metadata, redo)
+            .apply(operation_lsn, transaction, context, metadata, data)
             .await
     }
 
@@ -455,7 +463,7 @@ impl OperationProcessor {
         let mut result = Ok(());
         for context in contexts {
             result = result.and(directory.unlock(context.as_ref()));
-            // Live records retain untouched slots. A streamed recovery batch
+            // Live records retain untouched slots. A streamed batch
             // has no other owner to release later contexts on failure.
             if result.is_err() && !drain_on_error {
                 break;

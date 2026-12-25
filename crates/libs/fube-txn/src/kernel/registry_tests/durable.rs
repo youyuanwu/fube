@@ -60,6 +60,10 @@ impl Disk {
     }
 
     fn interrupted(partition: Uuid) -> Self {
+        Self::interrupted_with_points(partition, point)
+    }
+
+    fn interrupted_with_points(partition: Uuid, point: impl Fn(i64) -> Operation) -> Self {
         let disk = Self::empty(partition);
         let folder = disk.state();
         fs::create_dir(&folder).unwrap();
@@ -1412,6 +1416,139 @@ async fn recovered_registry_mutations_survive_reopen() {
     );
     close_recovered(&owner).await;
     drop(owner);
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn durable_rollback_restores_registry_before_undoing_checkpoint_spanning_redo() {
+    use crate::kernel::{
+        point_provider::PointEvent, secondary_drain_manager::SecondaryDrainManager,
+    };
+    let f = Fixture::start().await;
+    let disk = Disk::interrupted_with_points(f.runtime.identity().0, |key| Operation {
+        undo: Some(PointProvider::payload(key, -key)),
+        ..point(key)
+    });
+    let original = Registry::new_row(7, NAME.into(), "fixture".into(), None, 0);
+    let inserted = Registry::new_row(8, "fabric:/discard".into(), "fixture".into(), None, 0);
+    let stream = {
+        let mut log = disk.log();
+        let stream = log.dedicated_stream(&disk.log_path()).unwrap();
+        let mut writer = PhysicalLogWriter::resume(&mut log, stream).unwrap();
+        writer
+            .append(RecordData::End {
+                transaction_id: 12,
+                committed: true,
+            })
+            .unwrap();
+        writer
+            .append(RecordData::Begin {
+                transaction_id: 14,
+                single: true,
+                operation: Operation::remove_provider(&original).unwrap(),
+            })
+            .unwrap();
+        writer
+            .append(RecordData::Begin {
+                transaction_id: 15,
+                single: true,
+                operation: Operation::insert_provider(&inserted).unwrap(),
+            })
+            .unwrap();
+        writer.flush().unwrap();
+        stream
+    };
+    let replica = disk.recover(&f).await.unwrap();
+    let manager = &replica.logging;
+    manager.set_role(ReplicaRole::IdleSecondary);
+    let registry = &replica.state_manager.registry;
+    assert!(registry.lookup(NAME).is_err());
+    assert!(registry.lookup(&inserted.name).is_ok());
+    let provider = f.providers.state.lock().unwrap().objects[NAME].clone();
+    let before = f.providers.state.lock().unwrap().events.len();
+    SecondaryDrainManager::truncate_tail(&replica, 5)
+        .await
+        .unwrap();
+    assert_eq!(replica.read_after.load(Ordering::Acquire), 5);
+    assert_eq!(manager.map.covered_prefix(), 4);
+    assert_eq!(manager.map.pending()[0].lsn(), 3);
+    assert_eq!(manager.map.pending()[0].transaction_id(), Some(12));
+    let restored: Arc<dyn IStateProvider2> = provider.clone();
+    assert!(Arc::ptr_eq(&registry.lookup(NAME).unwrap(), &restored));
+    assert!(registry.lookup(&inserted.name).is_err());
+    let rows = registry.rows();
+    assert_eq!(rows.iter().find(|r| r.id == 7).unwrap().delete_lsn, -1);
+    assert_eq!(
+        rows.iter().find(|r| r.id == 8).unwrap().mode,
+        ProviderMode::Stale
+    );
+    assert_eq!(
+        &f.providers.state.lock().unwrap().events[before..],
+        &[(NAME.into(), "role:IdleSecondary".into())]
+    );
+    let undo: Vec<_> = provider
+        .point
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            PointEvent::Apply {
+                operation,
+                commit,
+                role: ApplyContext::SecondaryFalseProgress,
+                value,
+                ..
+            } => Some((operation, commit, value)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(undo, [(5, 7, -5), (3, 7, -3), (6, 6, -6)]);
+    manager
+        .replay_decoded(Record {
+            lsn: 6,
+            kind: RecordKind::End {
+                transaction_id: 12,
+                committed: true,
+            },
+        })
+        .unwrap();
+    manager
+        .information(InformationEvent::Closed)
+        .unwrap()
+        .result
+        .wait()
+        .await
+        .as_ref()
+        .clone()
+        .unwrap();
+    assert_eq!(provider.point.versions(3)[0].commit, 6);
+    assert!(provider.point.versions(6).is_empty());
+    close_recovered(&replica).await;
+    drop(replica);
+
+    let replica = disk.recover(&f).await.unwrap();
+    assert_eq!(replica.state_manager.registry.rows().len(), 1);
+    assert!(replica.state_manager.registry.lookup(NAME).is_ok());
+    let point = f.providers.state.lock().unwrap().objects[NAME]
+        .point
+        .clone();
+    assert_eq!(point.versions(3)[0].commit, 6);
+    assert_eq!(point.versions(5)[0].commit, 6);
+    assert!(point.versions(6).is_empty());
+    replica
+        .logging
+        .information(InformationEvent::Closed)
+        .unwrap()
+        .result
+        .wait()
+        .await
+        .as_ref()
+        .clone()
+        .unwrap();
+    close_recovered(&replica).await;
+    assert_eq!(
+        disk.log().dedicated_stream(&disk.log_path()).unwrap(),
+        stream
+    );
     f.close().await;
 }
 

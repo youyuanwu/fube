@@ -8,8 +8,8 @@ use super::{Metadata, Provider, ProviderDirectory, ProviderMode, Registry, State
 use crate::{
     kernel::operation_processor::OperationProcessor,
     storage::{CheckpointFiles, RecoveryPlan, StateManagerCheckpoint},
-    Cancellation, Error, IStateProvider2, IStateProvider2Factory, ITransactionalReplicator,
-    ProviderWorker, Result,
+    ApplyContext, Cancellation, Error, IStateProvider2, IStateProvider2Factory,
+    ITransactionalReplicator, ProviderWorker, Result,
 };
 use std::{path::Path, sync::Arc};
 use uuid::Uuid;
@@ -115,7 +115,12 @@ impl StateManager {
         self.restore_checkpoint(plan.info().complete_checkpoint.is_none(), &self.worker)
             .await?;
         for batch in plan.commits() {
-            OperationProcessor::process_recovery_batch(&self.directory, batch?).await?;
+            OperationProcessor::process_streamed_batch(
+                &self.directory,
+                ApplyContext::RecoveryRedo,
+                batch?,
+            )
+            .await?;
             if self.registry.metadata.has_staged() {
                 return Err(Error::InvalidInput(
                     "incomplete recovered provider hierarchy",

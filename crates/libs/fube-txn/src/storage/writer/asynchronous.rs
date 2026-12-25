@@ -54,6 +54,7 @@ impl LogReader {
 /// Drop drains accepted writes in the background. Use [`Self::close`] to
 /// observe the final result and regain exclusive ownership of the container.
 pub struct AsyncPhysicalLogWriter {
+    pub(crate) id: Uuid,
     state: State,
     sender: mpsc::Sender<Request>,
     reader: LogReader,
@@ -126,6 +127,7 @@ impl AsyncPhysicalLogWriter {
             })?;
         let state = opened.await.map_err(|_| Error::Closed.uncertain())??;
         Ok(Self {
+            id,
             state,
             sender,
             reader: LogReader(reads),
@@ -280,6 +282,7 @@ mod tests {
         let (reads, requests) = mpsc::channel(1);
         let (_, finished) = oneshot::channel();
         let mut writer = AsyncPhysicalLogWriter {
+            id: stream_id,
             state: opened.state,
             sender,
             reader: LogReader(reads),

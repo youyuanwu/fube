@@ -1918,7 +1918,7 @@ async fn abandoned_recovery_apply_drains_prior_contexts_and_latches_the_first_un
     });
     tokio::select! {
         biased;
-        result = OperationProcessor::process_recovery_batch(&manager.directory, batch) =>
+        result = OperationProcessor::process_streamed_batch(&manager.directory, ApplyContext::RecoveryRedo, batch) =>
             panic!("third Apply should be pending: {result:?}"),
         () = std::future::ready(()) => {}
     }
@@ -1973,7 +1973,7 @@ async fn recovery_service_apply_unlock_and_log_failures_surface_exact_status_wit
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn only_delaydelete_apply_skips_and_stale_falseprogress_is_excluded() {
+async fn only_delaydelete_apply_skips_and_primary_cannot_undo_false_progress() {
     for mode in [ProviderMode::DelayDelete, ProviderMode::Stale] {
         let (manager, point) = fixture();
         let transaction = manager.new_transaction().unwrap();
@@ -2016,7 +2016,7 @@ async fn only_delaydelete_apply_skips_and_stale_falseprogress_is_excluded() {
             Some(PointProvider::payload(10, 100)),
         ))
         .await,
-        Status::NotImplemented,
+        Status::InvalidOperation,
     );
     assert!(point.events().is_empty());
     let (manager, _) = fixture();

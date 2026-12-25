@@ -555,21 +555,22 @@ impl<'a> PhysicalLogWriter<'a> {
     /// operation does not roll back providers or coordinate a live replica.
     /// An uncertain error requires recovery, not retry on the old cursor.
     pub fn truncate_tail(container: &'a mut RvdWriter, id: Uuid, target_lsn: i64) -> Result<Self> {
+        Self::prepare_tail_cut(container, id, target_lsn)?.apply()
+    }
+
+    pub(crate) fn prepare_tail_cut(
+        container: &'a mut RvdWriter,
+        id: Uuid,
+        target_lsn: i64,
+    ) -> Result<TailCut<'a>> {
         let reader = PhysicalLogReader::new(container.recovered_logical_stream(id)?);
         let (state, cut, bytes) = State::plan_tail_cut(&reader, target_lsn)?;
-        let mut stream = container.resume_logical_stream(id)?;
-        stream
-            .truncate_tail(cut)
-            .and_then(|()| stream.append(&bytes))
-            .and_then(|()| stream.flush_with_marker())
-            .map_err(|error| Error::from(error).uncertain())?;
-        if stream.marked_position() != state.layout.position {
-            return Err(Error::InvalidInput("invalid V2 tail truncation marker").uncertain());
-        }
-        Ok(Self {
-            stream,
+        Ok(TailCut {
+            container,
+            id,
             state,
-            failed: false,
+            cut,
+            bytes,
         })
     }
 
@@ -609,5 +610,38 @@ impl<'a> PhysicalLogWriter<'a> {
             return Err(Error::from(error).uncertain());
         }
         Ok(self.flushed_position())
+    }
+}
+
+// Keep the verified history exclusively borrowed across provider undo.
+pub(crate) struct TailCut<'a> {
+    container: &'a mut RvdWriter,
+    id: Uuid,
+    state: State,
+    cut: u64,
+    bytes: Vec<u8>,
+}
+
+impl<'a> TailCut<'a> {
+    pub(crate) fn suffix(&self) -> Result<(PhysicalLogReader<'_>, u64)> {
+        let stream = self.container.recovered_logical_stream(self.id)?;
+        Ok((PhysicalLogReader::new(stream), self.cut))
+    }
+
+    pub(crate) fn apply(self) -> Result<PhysicalLogWriter<'a>> {
+        let mut stream = self.container.resume_logical_stream(self.id)?;
+        stream
+            .truncate_tail(self.cut)
+            .and_then(|()| stream.append(&self.bytes))
+            .and_then(|()| stream.flush_with_marker())
+            .map_err(|error| Error::from(error).uncertain())?;
+        if stream.marked_position() != self.state.layout.position {
+            return Err(Error::InvalidInput("invalid V2 tail truncation marker").uncertain());
+        }
+        Ok(PhysicalLogWriter {
+            stream,
+            state: self.state,
+            failed: false,
+        })
     }
 }

@@ -6,7 +6,7 @@
 
 use super::{
     provider::{ProviderDirectory, ProviderMode, RegistryMetadata},
-    registry_codec::{Metadata, RegistryOperation},
+    registry_codec::{ApplyType, Metadata, RegistryOperation},
     status::Status,
 };
 use crate::{Error, IStateProvider2, LockContext, OperationContext, Result, Transaction};
@@ -780,6 +780,54 @@ impl MetadataManager {
         directory.set_mode(op.id, ProviderMode::DelayDelete, None);
         Ok(())
     }
+
+    // StateManager.cpp:1957-2042. Undoing a delete restores the same instance,
+    // not the empty state installed when redoing an insert over a stale row.
+    pub(super) fn undo(
+        &self,
+        op: &RegistryOperation,
+        lsn: i64,
+        commit: i64,
+    ) -> Result<Option<Arc<dyn IStateProvider2>>> {
+        let directory = self.directory()?;
+        let mut state = self.state.lock().unwrap();
+        if state
+            .rows
+            .values()
+            .any(|row| row.mode == ProviderMode::Active && row.name == op.name && row.id != op.id)
+        {
+            return Err(Status::InvalidParameter.error());
+        }
+        let row = state
+            .rows
+            .get_mut(&op.id)
+            .filter(|row| row.name == op.name)
+            .ok_or_else(|| Status::InvalidParameter.error())?;
+        let entry = directory.entry(op.id)?;
+        if entry.mode != row.mode {
+            return Err(Status::InvalidOperation.error());
+        }
+        let restored = match op.kind {
+            ApplyType::Insert
+                if row.mode == ProviderMode::Active && [lsn, commit].contains(&row.create_lsn) =>
+            {
+                row.mode = ProviderMode::Stale;
+                None
+            }
+            ApplyType::Delete
+                if row.mode == ProviderMode::DelayDelete
+                    && [lsn, commit].contains(&row.delete_lsn) =>
+            {
+                row.mode = ProviderMode::Active;
+                row.delete_lsn = -1;
+                Some(entry.provider)
+            }
+            _ => return Err(Status::InvalidParameter.error()),
+        };
+        directory.set_mode(op.id, row.mode, None);
+        Ok(restored)
+    }
+
     pub(super) fn pending_provider(
         &self,
         row: &Metadata,

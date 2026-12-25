@@ -1,0 +1,99 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+//! TruncateTailManager.cpp:82-499,752-789. Only the idle copy drain may
+//! replace a settled suffix. No provider callback runs under a log mutex.
+
+use super::*;
+use crate::{
+    storage::{AsyncPhysicalLogWriter, PhysicalLogReader, PhysicalLogWriter, Recovery},
+    ApplyContext,
+};
+
+impl LoggingReplicator {
+    pub(in crate::kernel) async fn truncate_tail(&self, target: i64) -> Result<()> {
+        let checkpoints = self.checkpoints().ok_or(Error::Closed)?;
+        if self.get_role() != ReplicaRole::IdleSecondary
+            || self.faults.is_closing()
+            || target < self.stable()
+            || checkpoints.checkpoint_active()
+        {
+            return Err(Status::InvalidOperation.error());
+        }
+        self.log.validate_tail_cut(target)?;
+        self.fence_application();
+        checkpoints.stop().await;
+        let _consistent = checkpoints.consistency.lock().await;
+        let _pause = self.pause_dispatch().await?;
+        let writer = self
+            .log
+            .inner
+            .take_idle_writer()
+            .await
+            .inspect_err(|_| checkpoints.resume())?;
+        let manager = self.shared();
+        let result = tokio::task::spawn_blocking(move || {
+            tokio::runtime::Handle::current().block_on(manager.rollback(writer, target))
+        })
+        .await
+        .map_err(|_| Error::Closed.uncertain())
+        .and_then(|result| result);
+        if let Err(error) = &result {
+            self.fence_fault();
+            if self.faults.service_error().is_none() {
+                self.faults.process_log_error(self.role(), error.clone());
+            }
+        } else {
+            checkpoints.resume();
+        }
+        result
+    }
+
+    async fn rollback(&self, writer: AsyncPhysicalLogWriter, target: i64) -> Result<()> {
+        let id = writer.id;
+        let mut container = writer.close().await?;
+        let plan = PhysicalLogWriter::prepare_tail_cut(&mut container, id, target)?;
+        {
+            let (reader, cut) = plan.suffix()?;
+            self.undo_suffix(&reader, cut).await?;
+        }
+        plan.apply()?;
+
+        let reader = PhysicalLogReader::new(container.recovered_logical_stream(id)?);
+        let Recovery::Replay(plan) = reader.recover()? else {
+            return Err(Error::Closed.uncertain());
+        };
+        let info = plan.into_info();
+        if info.tail_lsn != target || info.complete_checkpoint.is_none() {
+            return Err(Error::InvalidInput("invalid V2 rollback boundary").uncertain());
+        }
+        self.map.reuse();
+        self.dispatcher.reset();
+        let pending_head = self.restore_log(&reader, &info)?;
+        self.operations.advance_stable(target);
+        let writer = AsyncPhysicalLogWriter::resume(container, id).await?;
+        self.log
+            .inner
+            .install_truncated(writer, &info, pending_head)
+    }
+
+    async fn undo_suffix(&self, reader: &PhysicalLogReader<'_>, cut: u64) -> Result<()> {
+        let mut cursor = reader.end();
+        while cursor > cut {
+            let record = reader
+                .read_previous(cursor)?
+                .ok_or(Error::InvalidInput("missing V2 rollback record"))?;
+            cursor = record.position;
+            let Some(batch) = reader.undo_batch(record)? else {
+                continue;
+            };
+            OperationProcessor::process_streamed_batch(
+                &self.directory,
+                ApplyContext::SecondaryFalseProgress,
+                batch,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+}

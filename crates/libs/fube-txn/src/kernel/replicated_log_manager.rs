@@ -65,6 +65,14 @@ impl ReplicatedLogManager {
         *state = LogState::new(tail, last.epoch, last.lsn);
     }
 
+    pub(super) fn validate_tail_cut(&self, target: i64) -> Result<()> {
+        let log = self.state.lock().unwrap();
+        if !log.queue.is_empty() || target >= log.tail {
+            return Err(Status::InvalidOperation.error());
+        }
+        self.inner.validate_tail_cut(log.tail, target)
+    }
+
     pub(super) fn install_durable(&self, storage: DurableLog) {
         let state = self.state.lock().unwrap();
         self.inner.install_durable(storage, state.tail);

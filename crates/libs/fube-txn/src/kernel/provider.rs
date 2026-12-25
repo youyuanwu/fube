@@ -45,7 +45,7 @@ pub enum ProviderMode {
     Active,
     /// Removed but retained until safe cleanup.
     DelayDelete,
-    /// Local replacement-copy state, not a checkpoint row.
+    /// Retained after replacement copy or false progress, not a checkpoint row.
     Stale,
 }
 
@@ -432,13 +432,22 @@ impl IStateProviderManager for ProviderDirectory {
     ) -> ApiFuture<'_, Option<Arc<dyn OperationContext>>> {
         if !matches!(
             context,
-            ApplyContext::PrimaryRedo | ApplyContext::SecondaryRedo | ApplyContext::RecoveryRedo
+            ApplyContext::PrimaryRedo
+                | ApplyContext::SecondaryRedo
+                | ApplyContext::RecoveryRedo
+                | ApplyContext::SecondaryFalseProgress
         ) {
             return Box::pin(async { Err(Status::NotImplemented.error()) });
         }
         // Native primed metadata has the same fields as this checked envelope;
         // provider contents never enter the record/processor interpretation.
         let routed = (|| {
+            if context == ApplyContext::SecondaryFalseProgress
+                && crate::ITransactionManager::get_role(self.manager()?.as_ref())
+                    != ReplicaRole::IdleSecondary
+            {
+                return Err(Status::InvalidOperation.error());
+            }
             let metadata = metadata.ok_or(Error::InvalidInput("missing named Apply metadata"))?;
             let (provider, metadata) = named::decode(&metadata)?;
             if provider == 0 {
