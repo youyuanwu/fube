@@ -9,6 +9,7 @@
 
 mod directory;
 mod master;
+mod read;
 mod record;
 mod recovery;
 mod stream;
@@ -16,6 +17,7 @@ mod writer;
 
 pub use directory::{StreamDirectory, StreamInformation, CHECKPOINT_STREAM_ID};
 pub use master::{Geometry, MasterBlock, MasterBlocks};
+pub use read::{ReadType, RvdStream, UserRecord};
 pub use record::RecordHeader;
 pub use recovery::RecoveredLog;
 pub use stream::{AsnEntry, LsnEntry, StreamIndex};

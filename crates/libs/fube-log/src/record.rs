@@ -3,9 +3,20 @@
 
 //! Common RvdLogRecordHeader validation, independent of the stream record type.
 
-use super::{crc64, invalid, ErrorKind, FileExt, Result, RvdContainer, Uuid, BLOCK, VERSION};
+use super::{crc64, invalid, io, ErrorKind, FileExt, Result, RvdContainer, Uuid, BLOCK, VERSION};
 
 pub(super) const HEADER: usize = 128;
+pub(super) const PREFIX: usize = 40;
+pub(super) const VERIFICATION_SIZE: usize = 24;
+pub(super) const DEFAULT_STREAM: Uuid = Uuid::from_u128(0xb81bf9ba_cda3_45ae_adbb_09cac3b11c01);
+const LOGICAL_STREAM: Uuid = Uuid::from_u128(0x99847eb8_b2ca_47c5_8919_62d16f3694a8);
+pub(super) const VERIFICATION_SIGNATURE: u64 = 0xabbadaba;
+pub(super) const RESERVED: usize = HEADER + PREFIX + VERIFICATION_SIZE;
+
+pub(super) struct Verification {
+    pub checksum: u64,
+    pub actual_size: usize,
+}
 
 /// RVD LSNs are absolute byte addresses in the physical ring, not V2 sequence numbers.
 #[derive(Debug, PartialEq, Eq)]
@@ -30,7 +41,7 @@ impl RecordHeader {
     // carry no user data and do not invoke the registered verification callback.
     pub(super) fn user_metadata<'a>(&self, first: &'a [u8]) -> Result<Option<&'a [u8]>> {
         let user = first
-            .get(40..)
+            .get(PREFIX..)
             .ok_or_else(|| invalid("short RVD user stream record"))?;
         match u32::from_le_bytes(first[..4].try_into().unwrap()) {
             0 => Ok(Some(user)),
@@ -38,9 +49,48 @@ impl RecordHeader {
             _ => Err(invalid("invalid RVD user stream record kind or payload")),
         }
     }
+
+    // KtlLogVerify::VerifyRecordCallback checks the signature and payload
+    // independently of the metadata length returned by the stream shim.
+    pub(super) fn verification(&self, user: &[u8]) -> Result<Option<Verification>> {
+        if !matches!(self.stream_type, DEFAULT_STREAM | LOGICAL_STREAM) {
+            return Err(io::Error::new(
+                ErrorKind::Unsupported,
+                "unknown KTL record verifier",
+            ));
+        }
+        if user.len() < VERIFICATION_SIZE || user[..8] != VERIFICATION_SIGNATURE.to_le_bytes() {
+            return Ok(None);
+        }
+        Ok(Some(Verification {
+            checksum: u64::from_le_bytes(user[8..16].try_into().unwrap()),
+            actual_size: u32::from_le_bytes(user[16..20].try_into().unwrap()) as usize,
+        }))
+    }
 }
 
 impl RvdContainer {
+    pub(super) fn verify_payload(
+        &self,
+        record: &RecordHeader,
+        expected: u64,
+        mut consume: impl FnMut(&[u8]),
+    ) -> Result<bool> {
+        let mut block = [0; BLOCK];
+        let mut sum = 0;
+        for position in (record.lsn + u64::from(record.header_size)..record.end()).step_by(BLOCK) {
+            self.file
+                .read_exact_at(&mut block, BLOCK as u64 + position % self.ring_size())?;
+            sum = crc64(sum, &block);
+            consume(&block);
+        }
+        Ok(sum == expected)
+    }
+
+    pub(super) fn ring_size(&self) -> u64 {
+        self.master.file_size - 2 * BLOCK as u64
+    }
+
     /// Validate the common header and metadata at an exact physical LSN.
     /// Does not verify stream-specific payloads or establish that a record is live.
     pub fn read_record_header(&self, lsn: u64) -> Result<RecordHeader> {
@@ -57,7 +107,7 @@ impl RvdContainer {
         if !lsn.is_multiple_of(BLOCK as u64) || lsn >= i64::MAX as u64 {
             return Err(ErrorKind::InvalidInput.into());
         }
-        let space = self.master.file_size - 2 * BLOCK as u64;
+        let space = self.ring_size();
         let mut block = [0; BLOCK];
         self.file
             .read_exact_at(&mut block, BLOCK as u64 + lsn % space)?;

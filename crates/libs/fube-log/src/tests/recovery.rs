@@ -10,6 +10,7 @@ fn metadata(payload: &[u8]) -> [u8; 64] {
     let mut bytes = [0; 64];
     bytes[40..48].copy_from_slice(&0xabbadaba_u64.to_le_bytes());
     bytes[48..56].copy_from_slice(&crc64(0, payload).to_le_bytes());
+    bytes[56..60].copy_from_slice(&192_u32.to_le_bytes());
     bytes
 }
 
@@ -106,9 +107,10 @@ fn process_exit_with_incomplete_payload_recovers_only_verified_prefix() {
     assert_eq!(recovered.highest_completed_lsn, 4096);
     assert_eq!(recovered.directory.next_lsn, 8192);
     assert_eq!(recovered.directory.streams[&ID].highest_lsn, Some(4096));
-    let index = log.recover_stream_index(&recovered.directory, ID).unwrap();
-    assert_eq!(index.asns[&1].version, 5);
-    assert_eq!(index.asns[&1].lsn, 4096);
+    let stream = log.open_stream(&recovered.directory, ID).unwrap();
+    let record = stream.read(1, ReadType::Exact).unwrap();
+    assert_eq!((record.version, record.lsn), (5, 4096));
+    assert!(record.metadata.is_empty() && record.io_buffer.is_empty());
     assert!(log.read_record_header(8192).is_ok());
 }
 
@@ -123,6 +125,7 @@ fn verifies_wrapped_io_and_rejects_a_damaged_completion_anchor() {
     payload[BLOCK..].fill(13);
     // KtlLogVerify::ComputeRecordVerification over two KIoBuffer elements.
     let mut verification = metadata(&[]);
+    verification[24..32].copy_from_slice(&15_u64.to_le_bytes());
     verification[48..56].copy_from_slice(&0xc0ea_ae68_a46e_61fb_u64.to_le_bytes());
     let user = cp + 4096;
     write_record(&file, user, LOGICAL, [cp, cp, NULL], 8192, &verification);
@@ -131,8 +134,15 @@ fn verifies_wrapped_io_and_rejects_a_damaged_completion_anchor() {
     let log = RvdContainer::open(&path.0, ID).unwrap();
     let recover = || log.recover_physical_log().unwrap().unwrap();
     write_record(&file, 4096, LOGICAL, [0, 0, NULL], 0, &metadata(&[]));
-    assert_eq!(recover().directory.next_lsn, SPACE + 4096);
+    let directory = recover().directory;
+    assert_eq!(directory.next_lsn, SPACE + 4096);
+    let stream = log.open_stream(&directory, ID).unwrap();
+    assert_eq!(stream.read(15, ReadType::Exact).unwrap().io_buffer, payload);
     file.write_all_at(&[0], 4096).unwrap();
+    assert_eq!(
+        stream.read(15, ReadType::Exact).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
     assert_eq!(recover().highest_completed_lsn, cp);
     write_record(
         &file,

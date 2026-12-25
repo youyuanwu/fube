@@ -7,15 +7,13 @@
 use super::{
     crc64,
     directory::{checkpoint_size, CHECKPOINT_TYPE, INVALID_ID},
-    record::HEADER,
-    recovery::{DEFAULT_STREAM, VERIFICATION_SIGNATURE, VERIFICATION_SIZE},
-    stream::{ASN_SIZE, LSN_SIZE, PREFIX},
+    record::{DEFAULT_STREAM, HEADER, PREFIX, RESERVED, VERIFICATION_SIGNATURE},
+    stream::{ASN_SIZE, LSN_SIZE},
     ErrorKind, FileExt, Geometry, Path, Result, RvdContainer, Uuid, BLOCK, CHECKPOINT_STREAM_ID,
     VERSION,
 };
 use std::{collections::BTreeMap, io, ops::Bound};
 
-const RESERVED: usize = HEADER + PREFIX + VERIFICATION_SIZE;
 const NULL: u64 = u64::MAX;
 
 #[derive(Clone, Copy)]

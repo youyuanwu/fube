@@ -4,15 +4,10 @@
 //! RvdLogRecovery::SearchFinalHighLsnReadComplete and ValidateLogHeadRecords.
 
 use super::{
-    crc64, invalid, master::SPARSE, ErrorKind, FileExt, RecordHeader, Result, RvdContainer,
-    StreamDirectory, Uuid, BLOCK, CHECKPOINT_STREAM_ID,
+    invalid, master::SPARSE, ErrorKind, FileExt, RecordHeader, Result, RvdContainer,
+    StreamDirectory, BLOCK, CHECKPOINT_STREAM_ID,
 };
 use std::{io, os::fd::AsRawFd};
-
-pub(super) const DEFAULT_STREAM: Uuid = Uuid::from_u128(0xb81bf9ba_cda3_45ae_adbb_09cac3b11c01);
-const LOGICAL_STREAM: Uuid = Uuid::from_u128(0x99847eb8_b2ca_47c5_8919_62d16f3694a8);
-pub(super) const VERIFICATION_SIGNATURE: u64 = 0xabbadaba;
-pub(super) const VERIFICATION_SIZE: usize = 24;
 
 /// Read-only RVD recovery result. Neither position is a logical flush marker.
 #[derive(Debug)]
@@ -68,10 +63,6 @@ impl RvdContainer {
             highest_completed_lsn,
             directory,
         }))
-    }
-
-    pub(super) fn ring_size(&self) -> u64 {
-        self.master.file_size - 2 * BLOCK as u64
     }
 
     // Offline inspection scans allocated blocks rather than binary searching
@@ -203,18 +194,9 @@ impl RvdContainer {
             let Some(user) = header.user_metadata(chunk)? else {
                 return Ok(());
             };
-            if !matches!(header.stream_type, DEFAULT_STREAM | LOGICAL_STREAM) {
-                return Err(io::Error::new(
-                    ErrorKind::Unsupported,
-                    "unknown KTL record verifier",
-                ));
-            }
-            verification = if user.len() >= VERIFICATION_SIZE
-                && user[..8] == VERIFICATION_SIGNATURE.to_le_bytes()
-            {
-                Verification::Expected(u64::from_le_bytes(user[8..16].try_into().unwrap()))
-            } else {
-                Verification::Torn
+            verification = match header.verification(user)? {
+                Some(info) => Verification::Expected(info.checksum),
+                None => Verification::Torn,
             };
             Ok(())
         })?;
@@ -223,13 +205,8 @@ impl RvdContainer {
             Verification::Torn => return Ok(None),
             Verification::Expected(crc) => crc,
         };
-        let mut block = [0; BLOCK];
-        let mut sum = 0;
-        for position in (record.lsn + u64::from(record.header_size)..record.end()).step_by(BLOCK) {
-            self.file
-                .read_exact_at(&mut block, BLOCK as u64 + position % self.ring_size())?;
-            sum = crc64(sum, &block);
-        }
-        Ok((sum == expected).then_some(record))
+        Ok(self
+            .verify_payload(&record, expected, |_| {})?
+            .then_some(record))
     }
 }

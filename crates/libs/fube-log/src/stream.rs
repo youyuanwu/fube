@@ -4,12 +4,13 @@
 //! Per-stream recovery from KtlLogStreamRecovery.cpp and InternalKtlLogger.cpp.
 
 use super::{
-    invalid, record::HEADER, ErrorKind, RecordHeader, Result, RvdContainer, StreamDirectory, Uuid,
-    BLOCK, CHECKPOINT_STREAM_ID,
+    invalid,
+    record::{HEADER, PREFIX},
+    ErrorKind, RecordHeader, Result, RvdContainer, StreamDirectory, Uuid, BLOCK,
+    CHECKPOINT_STREAM_ID,
 };
 use std::collections::{btree_map::Entry, BTreeMap};
 
-pub(super) const PREFIX: usize = 40;
 pub(super) const ASN_SIZE: usize = 32;
 pub(super) const LSN_SIZE: usize = 16;
 

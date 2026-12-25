@@ -75,6 +75,45 @@ then the four leading LSNs. It excludes header padding and the I/O payload.
 Reads use a fixed 4 KiB buffer even for wrapped metadata. A valid header
 alone does not establish that a record is live, complete or recoverable.
 
+For verified reads, use the recovered directory to open a user stream.
+The handle recovers its index once, borrows the offline container and
+exposes the index read-only through `index()`.
+
+```rust
+use fube_log::{ReadType, RvdContainer};
+use std::io;
+use std::path::Path;
+use uuid::Uuid;
+
+fn read_value(path: &Path, log_id: Uuid, stream_id: Uuid, asn: u64)
+    -> io::Result<Vec<u8>>
+{
+    let log = RvdContainer::open(path, log_id)?;
+    let recovered = log.recover_physical_log()?.ok_or(io::ErrorKind::NotFound)?;
+    let stream = log.open_stream(&recovered.directory, stream_id)?;
+    Ok(stream.read(asn, ReadType::Exact)?.io_buffer)
+}
+```
+
+| `ReadType` | Selection among retained ASNs |
+| --- | --- |
+| `Exact` | Requested ASN only |
+| `Next` / `Previous` | Strict neighbor of an **existing** ASN |
+| `NextFromSpecificAsn` / `PreviousFromSpecificAsn` | Strict neighbor even if the requested ASN is absent |
+| `Containing` | Greatest ASN at or below the request, not a payload length check |
+
+A missing selection returns `NotFound`. For example, with ASNs 10 and 30,
+`Next` from 20 fails, `NextFromSpecificAsn` returns 30 and `Containing`
+returns 10. Selection uses ASN order, not physical write order.
+
+`UserRecord` returns the selected ASN, version, physical LSN, application
+metadata and complete I/O buffer. Each read checks the recovered mapping
+against the on-disk identity and extent, verifies both CRCs, and strips the
+reserved headers and padding using KTL's actual metadata length. Embedded
+and trailing zero bytes are preserved. A corrupt selected version fails
+instead of falling back to an older version. This is a physical record
+read, not logical stream reassembly.
+
 ## Offline physical recovery
 
 `recover_physical_log()` returns `None` for a zero-filled ring. Otherwise it
@@ -171,6 +210,7 @@ under `src/prod/ktl/src/`:
 | `logger/src/KtlLogRecovery.cpp`, `logger/src/InternalKtlLogger.cpp` | Completed-prefix stream limits and inclusive truncation positions |
 | `logger/src/KtlLogRecovery.cpp`, `logger/src/KtlLog.AsyncMountLog.cpp` | Write-depth window, completed-record anchor and user verification |
 | `logger/src/KtlLogStreamRecovery.cpp`, `logger/src/InternalKtlLogger.cpp` | Backward stream scan, version selection, index truncation and cross-checks |
+| `logger/src/KtlLogStream.AsyncReadStream.cpp`, `logger/src/InternalKtlLogger.cpp` | Six ASN read modes, range and user identity checks |
 | `logger/src/KtlLog.AsyncCreateLogStream.cpp`, `logger/src/KtlLogStream.AsyncWriteStream.cpp` | Forced directory snapshots, write quota, checkpoint intervals, multipart spacing and final-segment tracking |
 | `src/kchecksum.cpp` | Incremental `KChecksum::Crc64`, not CRC32 or CRC64-ECMA |
 
@@ -197,6 +237,10 @@ two streams. A local Clang probe with ABI and I/O buffer adapters ran the native
 `IsBasicallyValid` and `ChecksumIsValid` methods over all seven resulting
 records and `KtlLogVerify::VerifyRecordCallback` over all three user records.
 It also checked the metadata, ASN versions and both types of checkpoint.
+The Rust read tests verify both subprocess results, historical payload
+corruption outside the recovery window, wrapped I/O, metadata padding,
+truncation and navigation across gaps. The metadata-length convention
+follows `src/prod/src/ktllogger/sys/ktlshim/StreamShimKernel.cpp`.
 The ordinary tests require neither Clang nor an SF checkout.
 
 This checks the file format, not a mount by a running KTL logger. Existing-file
