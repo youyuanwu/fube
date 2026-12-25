@@ -1,10 +1,10 @@
 use super::*;
 use crate::{
     kernel::{
+        log_manager::DurableLog,
         log_truncation_manager::LogTruncationManager,
         point_provider::{CallbackKind, CallbackPlan},
         registry::Registry,
-        replicated_log_manager::DurableLog,
     },
     storage::{
         AsyncPhysicalLogWriter, InformationEvent, PhysicalLogReader, PhysicalLogWriter, Recovery,
@@ -147,6 +147,42 @@ async fn checkpoint(manager: &KernelManager) -> Arc<crate::kernel::processor::Ac
     })
     .await
     .expect("checkpoint did not enter dispatch")
+}
+
+#[tokio::test]
+async fn a_flush_covers_only_the_buffered_prefix_on_both_logs() {
+    let (disk, _, _file) = durable(ProcessingRole::Secondary).await;
+    let memory = KernelManager::fresh(
+        ProviderDirectory::preinitialized([], None).unwrap(),
+        Arc::new(RetryRuntime::default()),
+    );
+    memory.open_memory(512 * 1024).unwrap();
+    memory.set_role(crate::ReplicaRole::ActiveSecondary);
+    for manager in [memory, disk] {
+        group_tick(&manager);
+        let first = manager.activity(2);
+        assert!(!first.flush.is_completed());
+        manager.flush(Ok(()));
+        // On the current-thread executor the disk drain hasn't run yet.
+        // The next insert must still require its own flush request.
+        group_tick(&manager);
+        let second = manager.activity(3);
+        assert!(first.result.wait().await.is_ok());
+        manager.wait_flushed(2).await.unwrap();
+        assert!(!second.flush.is_completed());
+        assert_eq!(manager.version(), 2);
+        manager.flush(Ok(()));
+        assert!(second.result.wait().await.is_ok());
+        manager.wait_flushed(3).await.unwrap();
+        assert_eq!(manager.version(), 3);
+        assert!(manager
+            .information(InformationEvent::Closed)
+            .unwrap()
+            .result
+            .wait()
+            .await
+            .is_ok());
+    }
 }
 
 #[tokio::test]

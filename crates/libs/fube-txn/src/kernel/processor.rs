@@ -9,12 +9,13 @@ mod recovery;
 
 use super::{
     checkpoint_manager::CheckpointManager,
+    log_manager::{DurableLog, Flush},
     log_records_dispatcher::LogRecordsDispatcher,
     map::{RecordNode, TransactionMap},
     operation_processor::{FaultState, OperationProcessor},
     provider::ProviderDirectory,
     record::{InformationEvent, Record, RecordKind},
-    replicated_log_manager::{DurableLog, Flush, ReplicatedLogManager},
+    replicated_log_manager::ReplicatedLogManager,
     runtime_lower::RuntimeLower,
     status::{self, Status},
     transaction::{own, KernelTransaction, RetryRuntime},
@@ -41,15 +42,6 @@ pub(crate) enum ProcessingRole {
     Recovery,
 }
 impl KernelManager {
-    pub(super) fn checkpoint_frame(
-        &self,
-        kind: super::checkpoint::PhysicalRecord,
-        begin: u64,
-    ) -> Result<Completion<()>> {
-        let completion = self.log.checkpoint_frame(kind, begin, self.stable())?;
-        self.flush(Ok(()));
-        Ok(completion)
-    }
     pub(crate) async fn stable_permission(&self, lsn: i64) -> Result<()> {
         self.operations.stable_permission(lsn).await
     }
@@ -203,7 +195,7 @@ pub(crate) struct KernelManager {
     pub(crate) faults: Arc<FaultState>,
     pub(super) operations: Arc<OperationProcessor>,
     replica_role: Mutex<ReplicaRole>,
-    log: ReplicatedLogManager,
+    pub(super) log: ReplicatedLogManager,
     dispatcher: LogRecordsDispatcher,
     access: Mutex<AccessState>,
     cleanup: Arc<CleanupState>,
@@ -320,7 +312,7 @@ impl KernelManager {
             .bind(Arc::downgrade(&self.shared()), processing);
     }
     pub(crate) fn memory(&self) -> Option<Arc<Mutex<super::memory_log::MemoryLog>>> {
-        self.log.memory()
+        self.log.inner.memory()
     }
     pub(crate) fn reserve_memory(
         &self,
@@ -365,12 +357,15 @@ impl KernelManager {
                     .as_ref()
                     .is_some_and(|node| node.record() == activity.node.record())
                 {
+                    activity
+                        .physical_position
+                        .store(entry.position, Ordering::Release);
                     entry.logical = Some(activity.node.clone());
                 }
             }
         }
         self.flush(Ok(()));
-        self.log.install_memory(memory);
+        self.log.inner.install_memory(memory);
         Ok(())
     }
     pub(crate) fn gate(&self) -> Result<()> {
@@ -456,7 +451,7 @@ impl KernelManager {
         self.log.epoch()
     }
     pub(crate) async fn wait_flushed(&self, upto: i64) -> Result<()> {
-        self.log.wait_flushed(upto, &self.faults).await
+        self.log.inner.wait_flushed(upto, &self.faults).await
     }
     #[cfg(test)]
     pub(crate) fn inject_unregister_error(&self, error: Error) {
@@ -483,7 +478,7 @@ impl KernelManager {
     }
     #[cfg(test)]
     pub(crate) fn records(&self) -> Vec<Arc<Activity>> {
-        self.log.records()
+        self.log.ordered(|inner| inner.records())
     }
     #[cfg(test)]
     pub(crate) fn queued_lsns(&self) -> Vec<SequenceNumber> {
@@ -812,7 +807,7 @@ impl KernelManager {
             Flush::Drain => {
                 let manager = self.shared();
                 drop(tokio::spawn(async move {
-                    manager.log.drain_durable(&manager).await;
+                    manager.log.inner.drain_durable(&manager).await;
                 }));
             }
         }

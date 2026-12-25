@@ -160,27 +160,20 @@ impl CheckpointIo for Io {
         self.manager.tail()
     }
     fn append(&self, record: PhysicalRecord) -> Result<()> {
-        let Some(memory) = self.manager.memory() else {
-            let position = self.begin.physical_position.load(Ordering::Acquire);
-            let completion = self.manager.checkpoint_frame(record, position)?;
-            *self.physical.lock().unwrap() = Some(completion);
-            return Ok(());
-        };
-        let mut memory = memory.lock().unwrap();
-        let result = match record {
-            PhysicalRecord::EndCheckpoint => memory.end_checkpoint(),
-            PhysicalRecord::CompleteCheckpoint => memory.complete_checkpoint(),
-        };
-        if let Err(error) = &result {
-            self.error.lock().unwrap().get_or_insert(error.clone());
-        }
-        result
+        let position = self.begin.physical_position.load(Ordering::Acquire);
+        let receipt = self
+            .manager
+            .log
+            .ordered(|inner| inner.insert_checkpoint(record, position, self.manager.stable()))?;
+        *self.physical.lock().unwrap() = receipt;
+        Ok(())
     }
     fn status(&self) -> Result<()> {
         self.status_value()
     }
     fn flush(&self, reason: FlushReason) -> VoidFuture<'_> {
         Box::pin(async move {
+            self.manager.flush(Ok(()));
             let physical = self.physical.lock().unwrap().take();
             if let Some(completion) = physical {
                 if let Err(error) = completion.wait().await.as_ref() {
@@ -188,16 +181,8 @@ impl CheckpointIo for Io {
                 }
                 return;
             }
-            let status = self.status_value();
-            if let Some(memory) = self.manager.memory() {
-                let mut memory = memory.lock().unwrap();
-                memory.flush();
-                if reason == FlushReason::EndCheckpoint
-                    && status.is_ok()
-                    && memory.writer_error().is_none()
-                {
-                    memory.publish_ended_checkpoint();
-                }
+            if reason == FlushReason::EndCheckpoint && self.status_value().is_ok() {
+                self.manager.log.inner.publish_ended_checkpoint();
             }
         })
     }

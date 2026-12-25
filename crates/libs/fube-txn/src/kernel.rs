@@ -16,6 +16,7 @@ pub(crate) mod copy_sender;
 mod group_commit_manager;
 pub(crate) mod identity;
 pub(crate) mod limits;
+mod log_manager;
 mod log_records_dispatcher;
 mod log_truncation_manager;
 pub(crate) mod map;

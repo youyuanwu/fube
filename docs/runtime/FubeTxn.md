@@ -32,7 +32,8 @@ and normal construction, never private engine hooks or queue resets.
 |---|---|
 | Service lifetime, access and role changes | [Volatile runtime](../../crates/libs/fube-txn/src/kernel/runtime.rs), [provider owner](../../crates/libs/fube-txn/src/kernel/runtime_owner.rs) |
 | Transaction decisions and pending chains | [Transaction](../../crates/libs/fube-txn/src/kernel/transaction.rs), [transaction manager](../../crates/libs/fube-txn/src/kernel/transaction_manager.rs), [transaction map](../../crates/libs/fube-txn/src/kernel/map.rs) |
-| V1 admission, ordered publication and storage | [Lower adapter](../../crates/libs/fube-txn/src/kernel/runtime_lower.rs), [publication gate](../../crates/libs/fube-txn/src/kernel/publication_gate.rs), [replicated log](../../crates/libs/fube-txn/src/kernel/replicated_log_manager.rs), [memory log](../../crates/libs/fube-txn/src/kernel/memory_log.rs) |
+| V1 admission and ordered publication | [Lower adapter](../../crates/libs/fube-txn/src/kernel/runtime_lower.rs), [publication gate](../../crates/libs/fube-txn/src/kernel/publication_gate.rs), [replicated log](../../crates/libs/fube-txn/src/kernel/replicated_log_manager.rs) |
+| Physical buffering and flush completion | [Log manager](../../crates/libs/fube-txn/src/kernel/log_manager.rs), [memory log](../../crates/libs/fube-txn/src/kernel/memory_log.rs), [KTL drain](../../crates/libs/fube-txn/src/kernel/log_manager/durable.rs) |
 | Primary establishment and barrier scheduling | [Primary election](../../crates/libs/fube-txn/src/kernel/primary_election.rs), [group commit](../../crates/libs/fube-txn/src/kernel/group_commit_manager.rs) |
 | Dispatch, Apply, Unlock and visibility | [Dispatcher](../../crates/libs/fube-txn/src/kernel/log_records_dispatcher.rs), [operation processor](../../crates/libs/fube-txn/src/kernel/operation_processor.rs), [version manager](../../crates/libs/fube-txn/src/kernel/version.rs) |
 | Provider lifetime, name locks and routing | [State manager](../../crates/libs/fube-txn/src/kernel/state_manager.rs), [registry](../../crates/libs/fube-txn/src/kernel/registry.rs), [metadata manager](../../crates/libs/fube-txn/src/kernel/metadata_manager.rs), [provider directory](../../crates/libs/fube-txn/src/kernel/provider.rs) |
@@ -111,7 +112,12 @@ applies to Begin and Operation; End and Barrier still use the ordinary queue.
 The map links records at admission. The writer takes only the contiguous
 prefix, inserting a selected checkpoint at its barrier before draining later
 records. A record beyond a gap may finish replication before it can flush.
-Flush publication and dispatcher enqueue share the ordering lock; Apply runs outside it.
+Like SF `LogManager.h:151-189`, insertion buffers a record without requesting
+disk I/O. A flush request captures the current end of the ordered buffer.
+Later inserts need another request even if the first flush is still running.
+The log manager publishes completed prefixes and enqueues them for dispatch
+under the same writer lock. Apply runs outside it. Memory completes inline;
+KTL waits for a marker without holding either the ordering or writer lock.
 An accepted writer failure remains owned work, not a rejected submission.
 
 Role retirement fences new submissions and waits for outstanding publication
@@ -369,7 +375,7 @@ fails `close`. Reopen the log to establish the recoverable prefix.
 
 ### Durable kernel dispatch
 
-The [internal durable drain](../../crates/libs/fube-txn/src/kernel/replicated_log_manager/durable.rs)
+The [internal durable drain](../../crates/libs/fube-txn/src/kernel/log_manager/durable.rs)
 connects this writer to the ordinary V2 transaction map, dispatcher and
 operation processor. One task takes bounded batches from the ordered log.
 It checks each assigned LSN before submitting the frame, waits for disk

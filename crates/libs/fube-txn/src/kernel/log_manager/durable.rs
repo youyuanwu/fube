@@ -6,8 +6,8 @@
 //! reach dispatch, regardless of the order of lower completions.
 
 use super::{
-    Activity, Completion, Flush, Frame, InformationEvent, LogState, PhysicalRecord, ProgressEntry,
-    RecordKind, ReplicatedLogManager, Status,
+    Activity, Completion, Flush, Frame, InformationEvent, KLogManager, LogManager, PhysicalRecord,
+    ProgressEntry, RecordKind, Status, Writer,
 };
 use crate::{
     kernel::processor::KernelManager,
@@ -16,33 +16,17 @@ use crate::{
 };
 use std::sync::{atomic::Ordering, Arc};
 
-impl LogState {
-    fn release_durable_prefix(&mut self, position: u64) {
-        let old = self.ordered.len();
-        self.ordered.retain(|activity| {
-            activity.physical_position.load(Ordering::Acquire) >= position
-                || !activity.flush.is_completed()
-                || !activity.processing.is_completed()
-        });
-        let removed = old - self.ordered.len();
-        self.flushed -= removed;
-        let disk = self.durable.as_mut().unwrap();
-        disk.requested -= removed;
-        if let Some(frame) = &mut disk.frame {
-            frame.after -= removed;
-        }
-        disk.pending_head = None;
-    }
-
-    pub(super) fn request_durable_flush(&mut self, result: Result<()>) -> Flush {
+impl Writer {
+    pub(super) fn request_durable_flush(&mut self, start: usize, result: Result<()>) -> Flush {
         let durable = self.durable.as_mut().unwrap();
-        if durable.requested == self.ordered.len() && durable.frame.is_none() {
+        if let Some(frame) = &mut durable.frame {
+            frame.requested = true;
+        } else if start == self.requested {
             return Flush::Idle;
         }
-        if let (Err(error), Some(first)) = (result, self.ordered.get(durable.requested)) {
+        if let (Err(error), Some(first)) = (result, self.ordered.get(start)) {
             first.io_error.lock().unwrap().get_or_insert(error);
         }
-        durable.requested = self.ordered.len();
         if durable.running {
             return Flush::Idle;
         }
@@ -51,8 +35,8 @@ impl LogState {
     }
 }
 
-impl ReplicatedLogManager {
-    pub(in crate::kernel) fn checkpoint_frame(
+impl LogManager {
+    pub(super) fn buffer_checkpoint_frame(
         &self,
         kind: PhysicalRecord,
         begin: u64,
@@ -68,9 +52,9 @@ impl ReplicatedLogManager {
             return Err(Status::InvalidOperation.error());
         }
         let completion = Completion::new();
-        disk.requested = after;
         disk.frame = Some(Frame {
             after,
+            requested: false,
             kind,
             begin,
             stable,
@@ -100,7 +84,7 @@ impl ReplicatedLogManager {
         }
         let mut log = self.state.lock().unwrap();
         if let Some(position) = reclaim {
-            log.release_durable_prefix(position);
+            log.release_before(position);
         }
         let disk = log.durable.as_mut().unwrap();
         match frame.kind {
@@ -118,8 +102,8 @@ impl ReplicatedLogManager {
         writer: &mut AsyncPhysicalLogWriter,
         position: u64,
     ) -> Result<()> {
-        let (begin, data, registry) = {
-            let mut log = self.state.lock().unwrap();
+        let selected = manager.log.ordered(|inner| -> Result<_> {
+            let mut log = inner.state.lock().unwrap();
             let index = log.flushed;
             let lsn = log.ordered[index - 1].node.lsn();
             let disk = log.durable.as_ref().unwrap();
@@ -130,14 +114,20 @@ impl ReplicatedLogManager {
                 &disk.vector,
             )?
             else {
-                return Ok(());
+                return Ok(None);
             };
             manager.map.admit(begin.node.clone())?;
             begin.replication.complete(Ok(()));
             log.ordered.insert(index, begin.clone());
-            let disk = log.durable.as_mut().unwrap();
-            disk.requested += 1;
-            (begin, data, disk.registry.clone())
+            log.requested += 1;
+            Ok(Some((
+                begin,
+                data,
+                log.durable.as_ref().unwrap().registry.clone(),
+            )))
+        })?;
+        let Some((begin, data, registry)) = selected else {
+            return Ok(());
         };
         let result = async {
             let (record, receipt) = writer.submit_ordered(data, Some(begin.node.lsn()), None)?;
@@ -148,7 +138,7 @@ impl ReplicatedLogManager {
             Ok(())
         }
         .await;
-        self.publish_durable(manager, vec![begin], result.clone());
+        self.publish_durable(manager, 1, result.clone());
         result
     }
 
@@ -218,6 +208,7 @@ impl ReplicatedLogManager {
             let (batch, frame, mut reclaim) = {
                 let mut log = self.state.lock().unwrap();
                 let start = log.flushed;
+                let requested = log.requested;
                 let durable = log.durable.as_mut().unwrap();
                 // Waiting here for stability could block the very barrier
                 // needed to make the selected head eligible for reclamation.
@@ -225,18 +216,21 @@ impl ReplicatedLogManager {
                     .pending_head
                     .filter(|(lsn, _)| manager.stable() >= *lsn && !manager.faults.is_closing())
                     .map(|(_, position)| position);
-                let end = durable
+                let boundary = durable
                     .frame
                     .as_ref()
-                    .map_or(durable.requested, |frame| frame.after);
-                if start == end && durable.frame.is_some() {
+                    .filter(|frame| frame.requested)
+                    .map(|frame| frame.after);
+                if boundary == Some(start) {
                     (Vec::new(), durable.frame.take(), reclaim)
-                } else if start == durable.requested {
+                } else if start == requested {
                     durable.writer = writer;
                     durable.running = false;
                     return;
                 } else {
-                    let end = end.min(start + AsyncPhysicalLogWriter::MAX_BATCH);
+                    let end = boundary
+                        .unwrap_or(requested)
+                        .min(start + AsyncPhysicalLogWriter::MAX_BATCH);
                     (log.ordered[start..end].to_vec(), None, reclaim)
                 }
             };
@@ -322,14 +316,14 @@ impl ReplicatedLogManager {
                     }
                 }
                 if let Some(position) = reclaim.take() {
-                    self.state.lock().unwrap().release_durable_prefix(position);
+                    self.state.lock().unwrap().release_before(position);
                 }
-                self.publish_durable(manager, batch[completed..=index].to_vec(), Ok(()));
+                self.publish_durable(manager, index + 1 - completed, Ok(()));
                 completed = index + 1;
             }
             if let Some(error) = failure {
                 writer = None;
-                self.publish_durable(manager, batch[completed..].to_vec(), Err(error));
+                self.publish_durable(manager, batch.len() - completed, Err(error));
                 continue;
             }
             let Some(active) = writer.as_mut() else {
@@ -355,38 +349,31 @@ impl ReplicatedLogManager {
         }
     }
 
-    fn publish_durable(
-        &self,
-        manager: &KernelManager,
-        batch: Vec<Arc<Activity>>,
-        result: Result<()>,
-    ) {
-        let mut log = self.state.lock().unwrap();
-        log.flushed += batch.len();
-        if result.is_ok() {
-            let disk = log.durable.as_mut().unwrap();
-            disk.flushed_lsn = batch.last().unwrap().node.lsn();
-            for activity in &batch {
-                if let RecordKind::UpdateEpoch {
-                    epoch,
-                    primary_replica_id,
-                    timestamp_ticks,
-                } = activity.node.record().kind
-                {
-                    disk.vector.push(ProgressEntry {
-                        epoch,
-                        lsn: activity.node.lsn(),
-                        primary: primary_replica_id,
-                        ticks: timestamp_ticks,
-                    });
-                }
-            }
-        }
-        let launch = manager.enqueue_flushed(batch, result);
-        drop(log);
+    fn publish_durable(&self, manager: &KernelManager, count: usize, result: Result<()>) {
+        let launch = self.state.lock().unwrap().publish(manager, count, result);
         self.changed.notify_waiters();
         if launch {
             manager.start_dispatch();
+        }
+    }
+}
+
+impl KLogManager {
+    pub(super) fn observe_epochs(&mut self, batch: &[Arc<Activity>]) {
+        for activity in batch {
+            if let RecordKind::UpdateEpoch {
+                epoch,
+                primary_replica_id,
+                timestamp_ticks,
+            } = activity.node.record().kind
+            {
+                self.vector.push(ProgressEntry {
+                    epoch,
+                    lsn: activity.node.lsn(),
+                    primary: primary_replica_id,
+                    ticks: timestamp_ticks,
+                });
+            }
         }
     }
 }
