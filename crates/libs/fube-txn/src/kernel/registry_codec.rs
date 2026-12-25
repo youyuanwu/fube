@@ -6,16 +6,25 @@ use super::{
     record::check_size,
 };
 use crate::{OperationData, Result};
-#[derive(Clone)]
-pub(crate) struct Metadata {
-    pub(crate) id: i64,
-    pub(crate) parent: i64,
-    pub(crate) name: String,
-    pub(crate) type_name: String,
-    pub(crate) create_lsn: i64,
-    pub(crate) delete_lsn: i64,
-    pub(crate) initialization: Option<OperationData>,
-    pub(crate) mode: ProviderMode,
+/// Native State Manager metadata shared by copy and checkpoint files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Metadata {
+    /// State provider identity.
+    pub id: i64,
+    /// Parent provider identity, or zero for a root.
+    pub parent: i64,
+    /// Provider URI.
+    pub name: String,
+    /// Factory type name.
+    pub type_name: String,
+    /// Creation LSN.
+    pub create_lsn: i64,
+    /// Deletion LSN, or -1 for an active provider.
+    pub delete_lsn: i64,
+    /// Nullable factory initialization buffers.
+    pub initialization: Option<OperationData>,
+    /// Registry lifecycle state.
+    pub mode: ProviderMode,
 }
 impl Metadata {
     pub(crate) fn validate(&self) -> Result<()> {
@@ -68,7 +77,7 @@ impl Metadata {
         bytes[..4].copy_from_slice(&size.to_le_bytes());
         Ok(bytes)
     }
-    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+    pub(crate) fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         let size = reader.i32()?;
         if size <= 44 {
             return Err(invalid());

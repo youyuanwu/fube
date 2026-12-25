@@ -6,8 +6,9 @@ the [classic V1 replicator](FubeData.md). The service supplies providers;
 V2 supplies the transaction decision, ordered replay and checkpoint protocol.
 The [deployed workload](#onebox-workload) runs three Rust replicas under
 native Service Fabric (SF), not a mix of Rust and native V2 engines.
-The [standalone physical log](#standalone-physical-log) is a separate blocking
-storage API, not a persisted replica profile.
+The [standalone physical log](#standalone-physical-log) and [State Manager
+checkpoint files](#standalone-state-manager-checkpoints) are separate blocking
+storage APIs, not a persisted replica profile.
 
 ## Ownership
 
@@ -359,6 +360,56 @@ publication, continuation after KTL truncation, damaged links inside valid KTL
 data, log exhaustion and abrupt process exit during prepare or an unmarked
 frame. These are Rust storage checks, not a native V2 mount or crash recovery
 of a running replica.
+
+### Standalone State Manager checkpoints
+
+[`StateManagerCheckpoint`](../../crates/libs/fube-txn/src/storage/checkpoint.rs)
+stores the registry separately from KTL and from provider-owned data. Use one
+trusted, existing directory per replica and the authoritative V2 log for that
+replica. The log does not encode the registry's partition and replica IDs.
+The handle takes an exclusive advisory directory lock, not a lock shared with
+native SF. Run these blocking calls outside the service reactor.
+
+1. Open the marked log and call `reader.recover()`. Only for `Recovery::Replay`
+   call `StateManagerCheckpoint::recover(directory, partition, replica, &plan)`.
+   The first zero-LSN checkpoint can initialize an empty registry. A missing
+   noninitial checkpoint is not treated as empty.
+2. `metadata()` exposes the published provider IDs, parents, names, types,
+   initialization buffers and creation/deletion LSNs. The caller still has to
+   instantiate providers, finish interrupted provider publication and recover
+   their data **before** replay. Registry recovery does not write to the V2 log.
+3. For a new checkpoint, capture these rows at BeginCheckpoint and call
+   `perform_checkpoint(&begin, &rows)`. It syncs `StateManager.tmp` without
+   changing the published snapshot. Mark EndCheckpoint only after both
+   registry and provider file preparation succeed.
+4. In normal operation complete providers first. Obtain a fresh reader and
+   plan under the same KTL writer lock, then call `complete_checkpoint(&plan)`.
+   The staged Begin position and LSN must match the marked EndCheckpoint.
+   Move `StateManager.cpt` to `StateManager.bkp`, move the temporary file to
+   current and remove the backup, syncing the directory after each change.
+   Only then may the caller append and mark CompleteCheckpoint.
+
+On restart, a completed checkpoint selects current and discards a later
+uncommitted prepare. An EndCheckpoint without CompleteCheckpoint instead
+authorizes finishing the registry moves **before** provider recovery.
+If temporary is gone, current must already match the selected LSN. A damaged
+staged file is not a reason to fall back to an older snapshot. After an
+uncertain write or publication failure, drop the handle and recover again.
+
+The [file codec](../../crates/libs/fube-txn/src/storage/checkpoint/file.rs)
+follows SF `statemanager/CheckpointFile.cpp`, `CheckpointFileProperties.cpp`
+and `utilities/FileBlock.h`. It shares native copy row encoding, groups
+whole checksummed rows at 32 KiB and writes a block-size table, named
+properties and version-1 footer. SF Utilities CRC64 is MSB-first, **not** the
+KTL checksum. This profile accepts up to 64 active and delay-deleted rows in
+total, requires `checkpointlsn`, and excludes stale and managed-format rows.
+
+The [checkpoint tests](../../crates/libs/fube-txn/tests/storage/checkpoint.rs)
+cover multiple blocks, hierarchy, soft deletes, identity checks, corruption
+and reopen at each move boundary. A local C++ probe using native metadata,
+properties, footer and CRC routines with ABI and memory-writer adapters
+matched all 277 bytes of the single-provider file. The tests retain its four
+checksum vectors. This is not a native State Manager mount or power-loss test.
 
 ## Failures and limits
 

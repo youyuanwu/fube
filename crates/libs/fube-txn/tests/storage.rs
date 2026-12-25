@@ -13,6 +13,9 @@ use std::{
 };
 use uuid::Uuid;
 
+#[path = "storage/checkpoint.rs"]
+mod registry_checkpoint;
+
 const LOG: Uuid = Uuid::from_u128(101);
 const STREAM: Uuid = Uuid::from_u128(102);
 const ZERO: Epoch = Epoch {

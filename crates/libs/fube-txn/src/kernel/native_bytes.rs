@@ -49,9 +49,8 @@ impl<'a> Reader<'a> {
             configuration_number: self.i64()?,
         })
     }
-    pub(crate) fn string(&mut self) -> Result<String> {
+    pub(crate) fn varint(&mut self) -> Result<u32> {
         let mut length = 0u32;
-        let mut terminated = false;
         for shift in [0, 7, 14, 21, 28] {
             let byte = self.byte()?;
             if shift == 28 && byte > 15 {
@@ -59,11 +58,14 @@ impl<'a> Reader<'a> {
             }
             length |= u32::from(byte & 127) << shift;
             if byte & 128 == 0 {
-                terminated = true;
-                break;
+                return Ok(length);
             }
         }
-        if !terminated || length > 4096 {
+        Err(invalid())
+    }
+    pub(crate) fn string(&mut self) -> Result<String> {
+        let length = self.varint()?;
+        if length > 4096 {
             return Err(invalid());
         }
         let value = std::str::from_utf8(self.take(length as usize)?).map_err(|_| invalid())?;

@@ -38,10 +38,14 @@ pub(crate) struct NamedContext {
 }
 impl OperationContext for NamedContext {}
 
+/// State Manager provider lifecycle mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ProviderMode {
+pub enum ProviderMode {
+    /// Registered provider.
     Active,
+    /// Removed but retained until safe cleanup.
     DelayDelete,
+    /// Local replacement-copy state, not a checkpoint row.
     Stale,
 }
 

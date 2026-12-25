@@ -107,7 +107,7 @@ impl Registry {
     pub(crate) fn rows(&self) -> Vec<Metadata> {
         self.metadata.rows()
     }
-    fn validate_name(name: &str) -> Result<()> {
+    pub(crate) fn validate_name(name: &str) -> Result<()> {
         let Some((scheme, rest)) = name.split_once(':') else {
             return Err(Self::invalid_name());
         };

@@ -1,19 +1,25 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-//! Standalone, blocking V2 physical log over KTL logical streams.
+//! Standalone, blocking V2 physical log and State Manager registry checkpoints.
 //!
 //! These APIs do not construct a replica, replay providers or establish quorum.
-//! The runtime's volatile profile is unchanged. Positions are zero-based logical
+//! The runtime's volatile profile is unchanged. [`StateManagerCheckpoint`]
+//! publishes registry files separately from the KTL log. Log positions are zero-based logical
 //! stream bytes, not RVD addresses. Only an explicit [`PhysicalLogWriter::flush`]
 //! marks a batch for recovery.
 
+mod checkpoint;
 pub(crate) mod codec;
 mod reader;
 mod recovery;
 mod writer;
 
-pub use crate::kernel::{memory_log::ProgressEntry, record::InformationEvent};
+pub use crate::kernel::{
+    memory_log::ProgressEntry, provider::ProviderMode, record::InformationEvent,
+    registry_codec::Metadata as RegistryMetadata,
+};
+pub use checkpoint::StateManagerCheckpoint;
 pub use reader::PhysicalLogReader;
 pub use recovery::{Recovery, RecoveryInfo, RecoveryOperation, RecoveryPlan};
 pub use writer::PhysicalLogWriter;
