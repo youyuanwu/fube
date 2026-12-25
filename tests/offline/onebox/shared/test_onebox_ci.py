@@ -79,6 +79,7 @@ class ProofFiles(fixtures.ProjectFiles):
             "bundle_manifest_sha256": self.built["inputs"]["manifest"]["sha256"],
             "ci_head": self.current["head"], "ci_merge": self.current["merge"], "ci_run_id": "100",
             "qualification_script_sha256": self.built["inputs"]["qualification_script"]["sha256"],
+            "deployment_script_sha256": self.built["inputs"]["deployment_script"]["sha256"],
         }
 
     @staticmethod
@@ -803,7 +804,7 @@ class InputTests(ProofFiles):
         self.assertEqual(set(self.built["inputs"]), {
             "bundle_tar", "manifest", "nested_manifest", "app", "observer",
             "native_oracle", "native_archive", "qualification_script", "runtime_script", "suite_manifest",
-            "standalone_bundle"})
+            "deployment_script", "standalone_bundle"})
         self.assertEqual(ci.data.load_bundle(self.directory).source_revision, self.current["source"])
 
     def test_tamper_tar_archive_and_source_rejected_before_allocation(self):

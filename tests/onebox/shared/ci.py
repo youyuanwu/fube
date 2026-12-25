@@ -380,6 +380,7 @@ def bundle_identity(tar, directory, archive=None):
         "observer": identity(bundle.directory / "bin/runtime_observer"),
         "native_oracle": identity(bundle.directory / "bin/native-replicator-oracle"),
         "qualification_script": identity(ROOT / "tests/onebox/shared/data.py"),
+        "deployment_script": identity(ROOT / "tests/onebox/shared/deployment.py"),
         "runtime_script": identity(ROOT / "tests/onebox/shared/runtime.py"),
         "suite_manifest": identity(suites.PATH),
     }
@@ -411,7 +412,7 @@ def producer(path, current):
           "producer receipt schema")
     exact(value["inputs"], {"bundle_tar", "manifest", "nested_manifest", "app", "observer",
                            "native_oracle", "native_archive", "qualification_script", "runtime_script",
-                           "suite_manifest", "standalone_bundle"},
+                           "deployment_script", "suite_manifest", "standalone_bundle"},
           "producer input inventory")
     for item in value["inputs"].values():
         exact(item, {"sha256", "bytes"}, "input identity schema")
@@ -587,7 +588,8 @@ def source_provenance(value, built):
             and value.get("ci_run_id") == current["run_id"]
             and value.get("ci_head") == (os.environ.get("FUBE_CI_HEAD") or None)
             and value.get("ci_merge") == current["merge"]
-            and value.get("qualification_script_sha256") == inputs["qualification_script"]["sha256"],
+            and value.get("qualification_script_sha256") == inputs["qualification_script"]["sha256"]
+            and value.get("deployment_script_sha256") == inputs["deployment_script"]["sha256"],
             "suite executable/source/CI provenance binding")
 
 

@@ -15,7 +15,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import contextlib
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 import hashlib
 import http.client
 import json
@@ -35,14 +35,14 @@ import uuid
 from urllib.parse import quote, urlencode, urlsplit
 import xml.etree.ElementTree as ET
 
-from tests.onebox.shared import runtime, staging
+from tests.onebox.shared import deployment, runtime
+from tests.onebox.shared.deployment import MAX_RESPONSE, require, strict_json
 from tests.suites import MANIFEST
 
 ROOT = runtime.ROOT
 PKG = ROOT / "crates/samples/native-replicator-oracle/pkg"
 BUNDLE_VERSION = 2
 BUNDLE_PROFILE = "linux-x86_64-sf-11.8.121.4-volatile-fube-data-v1-native-classic-v1"
-MAX_RESPONSE = 4 * 1024 * 1024
 ENGINES = ("rust-runtime-app", "runtime_observer", "native-replicator-oracle")
 CLASSIFICATIONS = {
     "rust-runtime-app": "native-free",
@@ -58,11 +58,6 @@ COMMON_SCENARIOS = tuple(MANIFEST.groups["common"])
 MIXED_SCENARIOS = tuple(MANIFEST.groups["mixed"])
 
 
-def require(condition, message: str) -> None:
-    if not condition:
-        raise RuntimeError(message)
-
-
 def expected_files() -> dict[str, int]:
     files = {f"bin/{name}": 0o755 for name in ENGINES}
     files.update({f"launchers/launch-{name}.py": 0o755 for name in ("rust", "mixed")})
@@ -73,16 +68,6 @@ def expected_files() -> dict[str, int]:
                   for version in (1, 2) for name in runtime.PACKAGE_FILES})
     files["legacy/build-info.json"] = 0o644
     return files
-
-
-def strict_json(text: str):
-    def unique(pairs):
-        result = {}
-        for key, value in pairs:
-            require(key not in result, "duplicate JSON metadata key")
-            result[key] = value
-        return result
-    return json.loads(text, object_pairs_hook=unique)
 
 
 def native_free_graph(graph: str) -> None:
@@ -309,9 +294,6 @@ def package(bundle: Bundle, run_id: str, mixed: bool) -> tuple[Path, str, str]:
     manifest = ET.parse(path)
     name = f"FubeData{run_id}Type"
     manifest.getroot().set("ApplicationTypeName", name)
-    marker = manifest.find(f"{{{runtime.NS}}}Parameters/{{{runtime.NS}}}Parameter[@Name='FubeDataTypeCapability']")
-    require(marker is not None, "missing type creation capability parameter")
-    marker.set("DefaultValue", secrets.token_hex(32))
     manifest.write(path, encoding="utf-8", xml_declaration=True)
     return destination, name, manifest.getroot().attrib["ApplicationTypeVersion"]
 
@@ -2147,8 +2129,8 @@ class Qualification:
         original = self.original_application
         require(original is not None and original.name == self.result["application"],
                 "auxiliary mutation requires the originally captured native application/capability")
-        require(native_application_identity(self.allocation, original.name, original.type_identity,
-                                            original.capability) == original,
+        require(deployment.native_application_identity(self.allocation, original.name, original.type_identity,
+                                                       original.capability) == original,
                 "original native application instance/capability drift; no auxiliary mutation authorized")
 
     def auxiliary_partition(self, auxiliary: dict, *, allow_absent: bool = False) -> str | None:
@@ -2157,7 +2139,7 @@ class Qualification:
                 and service != self.service, "data loss is restricted to this run's auxiliary service")
         if allow_absent:
             description = native_management(self.allocation, "GET",
-                application_path(self.result["application"]) + "/$/GetServices/"
+                deployment.application_path(self.result["application"]) + "/$/GetServices/"
                 + quote(service.removeprefix("fabric:/").replace("/", "~"), safe="")
                 + "?api-version=6.0")
             if description["http_status"] == 204 and description["body"] is None:
@@ -2678,475 +2660,19 @@ def provenance(bundle: Bundle) -> dict:
         "ci_merge": sha_env("FUBE_CI_MERGE"),
         "ci_run_id": os.environ.get("FUBE_CI_RUN_ID") or os.environ.get("GITHUB_RUN_ID"),
         "qualification_script_sha256": runtime.digest(Path(__file__)),
+        "deployment_script_sha256": runtime.digest(Path(deployment.__file__)),
         "note": "Review/CI revisions are caller labels, not executable or successful CI evidence.",
     }
 
 
-UPLOAD_SECONDS = 180
-STAGING_PROGRAM = Path(staging.__file__).read_text()
-
-
-@dataclass(frozen=True)
-class UploadOwnership:
-    path: str
-    container_id: str
-    parent: tuple[int, int]
-    directory: tuple[int, int]
-    owner_file: tuple[int, int]
-    capability: str
-
-    def evidence(self) -> dict:
-        return {"parent": self.parent, "directory": self.directory,
-                "owner_file": self.owner_file, "capability": self.capability}
-
-
-def reserve_upload(allocation, run_id: str) -> UploadOwnership:
-    require(re.fullmatch(r"[a-f0-9]{32}", run_id), "invalid upload run ID")
-    path = str(staging.PARENT / ("fube-data-" + run_id))
-    capability = secrets.token_hex(32)
-    cid = allocation.verify()
-    value = strict_json(allocation.execute("python3", "-c", STAGING_PROGRAM, str(staging.PARENT),
-        path, "reserve", json.dumps({"capability": capability})))
-    require(type(value) is dict and set(value) == {"parent", "directory", "owner_file", "capability"}
-            and value["capability"] == capability
-            and all(type(value[key]) is list and len(value[key]) == 2
-                    and all(type(number) is int and number >= 0 for number in value[key])
-                    for key in ("parent", "directory", "owner_file")), "invalid upload creation receipt")
-    return UploadOwnership(path, cid, tuple(value["parent"]), tuple(value["directory"]),
-                           tuple(value["owner_file"]), capability)
-
-
-def check_upload(allocation, proof: UploadOwnership, action: str = "verify", *, timeout: float = 120) -> None:
-    require(allocation.verify() == proof.container_id, "original upload allocation changed")
-    value = strict_json(allocation.execute("python3", "-c", STAGING_PROGRAM, str(staging.PARENT),
-        proof.path, action, json.dumps(proof.evidence()), timeout=timeout))
-    require(value == json.loads(json.dumps(proof.evidence())), "upload reservation receipt changed")
-
-
-def transfer_upload(allocation, proof: UploadOwnership, source: Path) -> dict:
-    deadline = time.monotonic() + UPLOAD_SECONDS
-    def remaining():
-        left = deadline - time.monotonic()
-        require(left > 0, "package upload deadline expired")
-        return left
-    def staged_inventory():
-        require(allocation.verify() == proof.container_id, "original upload allocation changed")
-        return strict_json(allocation.execute("python3", "-c", STAGING_PROGRAM, str(staging.PARENT),
-            proof.path, "inventory", json.dumps(proof.evidence()), timeout=remaining()))
-    try:
-        inventory = staging.inventory(source)
-        check_upload(allocation, proof, timeout=remaining())
-        name = Path(proof.path).name
-        remote = proof.path + "/" + name
-        runtime.run("docker", "cp", str(source), f"{proof.container_id}:{remote}", timeout=remaining())
-        require(staged_inventory() == inventory and staging.inventory(source) == inventory,
-                "copied package inventory/hash changed")
-        seconds = remaining()
-        allocation.execute("timeout", "--signal=TERM", "--kill-after=5s", f"{seconds}s",
-            "sfctl", "application", "upload", "--path", remote, "--timeout", str(max(1, int(seconds))),
-            timeout=seconds + 10)
-        require(staged_inventory() == inventory and staging.inventory(source) == inventory,
-                "uploaded package inventory/hash changed")
-        return {"ownership": json.loads(json.dumps(proof.evidence())), "container_id": proof.container_id,
-                "source": str(source), "staging_path": remote, "image_store_path": name,
-                "inventory": inventory, "copy_api": "docker cp", "upload_api": "sfctl application upload",
-                "note": "Trusted immutable package transfer, not inode-pinned or qualification evidence."}
-    except (Exception, KeyboardInterrupt) as error:
-        error.add_note("original upload reservation retained for cleanup/recovery: " + json.dumps({
-            "path": proof.path, "container_id": proof.container_id, **proof.evidence()}))
-        raise
-
-
-OWNERSHIP_READ = r"""
-import json,sys,urllib.error,urllib.request
-try:
-    response=urllib.request.urlopen("http://127.0.0.1:19080"+sys.argv[1],timeout=10)
-except urllib.error.HTTPError as error:
-    response=error
-with response:
-    body=response.read(4194305)
-    if len(body)>4194304: raise RuntimeError("native ownership response bound")
-    print(json.dumps({"status":response.code,"body":json.loads(body) if body else None}))
-"""
-
-
-def ownership_read(allocation, path: str) -> dict | None:
-    value = strict_json(allocation.execute("python3", "-c", OWNERSHIP_READ, path, timeout=15))
-    require(type(value) is dict and set(value) == {"status", "body"}
-            and type(value["status"]) is int, "invalid native ownership response")
-    if value["status"] == 204:
-        require(value["body"] is None, "native no-content response has a body")
-        return None
-    if value["status"] == 404:
-        body = value["body"]
-        # Native ImageStoreHandler::HandleListContentResult (h:129-183)
-        # deliberately emits an empty 404 for a nonexistent nonempty path.
-        # Executed against SF11.8.121.4; do NOT generalize to other routes.
-        # A later provision still must yield positive native FileVersion proof.
-        if body is None and re.fullmatch(
-            r"/ImageStore/Store%2F[A-Za-z0-9][A-Za-z0-9_.-]{0,255}%2FApplicationManifest\."
-            r"[A-Za-z0-9][A-Za-z0-9_.-]{0,255}\.xml\?api-version=6\.2", path
-        ):
-            return None
-        require(type(body) is dict and type(body.get("Error")) is dict
-                and body["Error"].get("Code") in {
-                    "FABRIC_E_APPLICATION_NOT_FOUND", "FABRIC_E_APPLICATION_TYPE_NOT_FOUND"},
-                "unrecognized native 404; absence is not established")
-        return None
-    require(value["status"] == 200 and type(value["body"]) is dict,
-            f"native ownership query failed: HTTP {value['status']}")
-    return value["body"]
-
-
-@dataclass(frozen=True)
-class TypeIdentity:
-    name: str
-    version: str
-    capability: str
-    manifest_sha256: str
-    native_generation: tuple[int, int, int] | None = None
-
-
-TYPE_IDENTITY_METHOD = {
-    "api": "GET /ImageStore/{contentPath}?api-version=6.2",
-    "content_path": "Store/{type}/ApplicationManifest.{version}.xml (provisioned, not upload staging)",
-    "native_generation_fields": ["EpochDataLossNumber", "VersionNumber", "EpochConfigurationNumber"],
-    "content_identity": "GetApplicationManifest canonical SHA-256 and run-minted type capability",
-    "limitation": "Native file generation, not a ProvisionTimestamp or conditional lifecycle lock. "
-                  "Actual native qualification remains pending; source/offline tests are not live evidence.",
-}
-
-
-@dataclass(frozen=True)
-class ApplicationIdentity:
-    name: str
-    type_identity: TypeIdentity
-    capability: str
-    native_application_id: str
-
-
-def manifest_identity(text: str) -> TypeIdentity:
-    require(type(text) is str and len(text.encode()) <= MAX_RESPONSE, "native application manifest bound")
-    root = ET.fromstring(text)
-    require(root.tag == f"{{{runtime.NS}}}ApplicationManifest", "native application manifest schema")
-    marker = root.find(f"{{{runtime.NS}}}Parameters/{{{runtime.NS}}}Parameter[@Name='FubeDataTypeCapability']")
-    require(marker is not None and re.fullmatch(r"[a-f0-9]{64}", marker.get("DefaultValue", "")),
-            "native type has no run-created immutable manifest capability")
-    def canonical(element):
-        children=list(element)
-        # Native XSD defaults (ServiceFabricServiceModel.xsd:1449,1620,
-        # 1634-1643) are omitted by the executed native XML serializer.
-        defaults={
-            f"{{{runtime.NS}}}Service":{"ServicePackageActivationMode":"SharedProcess"},
-            f"{{{runtime.NS}}}StatelessService":{"InstanceCount":"1"},
-            f"{{{runtime.NS}}}StatefulService":{"TargetReplicaSetSize":"1","MinReplicaSetSize":"1"},
-        }.get(element.tag,{})
-        attributes=[(name,value) for name,value in element.attrib.items() if defaults.get(name)!=value]
-        if element.tag==f"{{{runtime.NS}}}Parameters":
-            # Native GetApplicationManifest serializes this name-keyed map in
-            # lexical order. The executed 11.8.121.4 response reverses our two
-            # inserted capability declarations without changing either value.
-            require(all(child.tag==f"{{{runtime.NS}}}Parameter" and child.get("Name") for child in children)
-                    and len({child.get("Name") for child in children})==len(children),
-                    "ambiguous native manifest parameter map")
-            children.sort(key=lambda child:child.attrib["Name"])
-        return [element.tag, sorted(attributes), (element.text or "").strip(),
-                [canonical(child) for child in children]]
-    fingerprint = hashlib.sha256(json.dumps(canonical(root), separators=(",", ":")).encode()).hexdigest()
-    return TypeIdentity(root.attrib["ApplicationTypeName"], root.attrib["ApplicationTypeVersion"],
-                        marker.attrib["DefaultValue"], fingerprint)
-
-
-def type_store_path(expected: TypeIdentity) -> str:
-    require(all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,255}", value)
-                for value in (expected.name, expected.version)), "invalid native manifest store identity")
-    return f"Store/{expected.name}/ApplicationManifest.{expected.version}.xml"
-
-
-def native_type_generation(allocation, expected: TypeIdentity, *,
-                           allow_absent: bool = False) -> tuple[int, int, int] | None:
-    path = type_store_path(expected)
-    value = ownership_read(allocation, "/ImageStore/" + quote(path, safe="") + "?api-version=6.2")
-    if value is None:
-        require(allow_absent, "positive native manifest generation unavailable; retain type")
-        return None
-    require(type(value) is dict and value.get("ContinuationToken") in (None, "")
-            and type(value.get("StoreFiles")) is list
-            and value.get("StoreFolders") in (None, []),
-            "native provisioned manifest generation unavailable/ambiguous; retain type")
-    if allow_absent and not value["StoreFiles"]:
-        return None
-    require(len(value["StoreFiles"]) == 1,
-            "native provisioned manifest generation unavailable/ambiguous; retain type")
-    item = value["StoreFiles"][0]
-    require(type(item) is dict and type(item.get("StoreRelativePath")) is str
-            and item["StoreRelativePath"].replace("\\", "/") == path,
-            "native generation is not the actual provisioned application manifest; retain type")
-    version = item.get("FileVersion")
-    fields = TYPE_IDENTITY_METHOD["native_generation_fields"]
-    require(type(version) is dict and set(version) == set(fields),
-            "native provisioned manifest FileVersion unavailable/ambiguous; retain type")
-    numbers = []
-    for field in fields:
-        number = version[field]
-        require(type(number) is int or type(number) is str
-                and re.fullmatch(r"-?(0|[1-9][0-9]{0,19})", number),
-                "invalid native provisioned manifest generation; retain type")
-        number = int(number)
-        minimum, maximum = ((1, 2**64 - 1) if field == "VersionNumber" else
-                            (0, 2**63 - 1) if field == "EpochDataLossNumber" else (-1, 2**63 - 1))
-        require(minimum <= number <= maximum,
-                "invalid native provisioned manifest generation range; retain type")
-        numbers.append(number)
-    return tuple(numbers)
-
-
-def native_type_identity(allocation, expected: TypeIdentity, *, capture: bool = False) -> TypeIdentity | None:
-    require(capture or expected.native_generation is not None,
-            "no captured original native provision generation; refuse manifest-only adoption")
-    require(not capture or expected.native_generation is None, "original type generation cannot be recaptured")
-    path = (f"/ApplicationTypes/{quote(expected.name, safe='')}/$/GetApplicationManifest?"
-            + urlencode({"api-version": "6.0", "ApplicationTypeVersion": expected.version}))
-    generation = native_type_generation(allocation, expected) if capture else None
-    value = ownership_read(allocation, path)
-    if value is None:
-        require(not capture, "native type absent during original generation capture; retain")
-        return None
-    actual = manifest_identity(value["Manifest"])
-    require(actual == replace(expected, native_generation=None),
-            "original native type manifest/capability changed; refuse unprovision; "
-            + json.dumps({"expected":vars(replace(expected,native_generation=None)),
-                          "actual":vars(actual),"observed_generation":generation,
-                          "native_manifest":value["Manifest"][:16384]}))
-    if not capture:
-        generation = native_type_generation(allocation, expected)
-    require(expected.native_generation in (None, generation),
-            "original native type provisioning generation changed; refuse unprovision (even with identical manifest)")
-    # Do not combine a manifest from one lifetime with a version observed
-    # during replacement. Both native observations must remain stable.
-    confirmed = ownership_read(allocation, path)
-    require(confirmed is not None and manifest_identity(confirmed["Manifest"]) == actual
-            and native_type_generation(allocation, expected) == generation,
-            "native type manifest/provisioning generation changed during capture; retain type")
-    return replace(actual, native_generation=generation)
-
-
-APPLICATION_PACKAGE_ID = r"""
-import json,os,stat,sys,xml.etree.ElementTree as ET
-from pathlib import Path
-work,application,type_name=sys.argv[1:]
-def require(value,message):
-    if not value: raise RuntimeError(message)
-work=Path(work)
-require(work.is_absolute() and not work.is_symlink() and work.is_dir(),
-        "native deployed application work directory unavailable")
-base=work.parent
-require(not base.is_symlink(),"native application root is a symlink")
-packages=[]
-for path in base.glob("App.*.xml"):
-    require(len(packages)<16,"native application package inventory bound")
-    require(not path.is_symlink() and path.is_file() and stat.S_ISREG(path.stat().st_mode)
-            and path.stat().st_size<=1048576,"native application package file bound")
-    root=ET.fromstring(path.read_text())
-    require(root.tag=="{http://schemas.microsoft.com/2011/01/fabric}ApplicationPackage",
-            "native application package schema")
-    require(root.get("NameUri")==application and root.get("ApplicationTypeName")==type_name,
-            "native application package name/type drift")
-    native_id=root.get("ApplicationId")
-    require(type(native_id) is str and native_id and native_id==base.name,
-            "native application instance ID/path mismatch")
-    packages.append(native_id)
-require(packages and len(set(packages))==1,"native original application instance not established")
-print(json.dumps({"native_application_id":packages[0]}))
-"""
-
-
-def application_path(application: str) -> str:
-    return "/Applications/" + quote(application.removeprefix("fabric:/").replace("/", "~"), safe="")
-
-
-def native_application_identity(allocation, application: str, expected: TypeIdentity,
-                                capability: str) -> ApplicationIdentity | None:
-    value = ownership_read(allocation, application_path(application)
-                           + "?api-version=6.0&ExcludeApplicationParameters=false")
-    if value is None:
-        return None
-    require(value.get("Name") == application and value.get("TypeName") == expected.name
-            and value.get("TypeVersion") == expected.version and value.get("Status") == "Ready",
-            "native application type identity/status drift")
-    parameters = value.get("Parameters")
-    require(type(parameters) is list, "native application creation parameters unavailable")
-    markers = [item["Value"] for item in parameters if item.get("Key") == "FubeDataCreationCapability"]
-    require(markers == [capability], "native application creation capability mismatch")
-    require(native_type_identity(allocation, expected) == expected, "native application type absent")
-    ids = set()
-    sid = application_path(application).removeprefix("/Applications/")
-    for node in NODE_ENGINES:
-        deployed = ownership_read(allocation,
-            f"/Nodes/{node}/$/GetApplications/{sid}?api-version=6.0")
-        if deployed is None:
-            continue
-        # Native DeployedApplicationQueryResult exposes no TypeVersion. Version
-        # is established by the application query and immutable type manifest.
-        require(deployed.get("Name") == application and deployed.get("TypeName") == expected.name
-                and deployed.get("Status") == "Active",
-                "native deployed application identity/status ambiguous")
-        captured = strict_json(allocation.execute("python3", "-c", APPLICATION_PACKAGE_ID,
-            deployed["WorkDirectory"], application, expected.name, timeout=15))
-        require(type(captured) is dict and set(captured) == {"native_application_id"}
-                and type(captured["native_application_id"]) is str and captured["native_application_id"],
-                "native application instance ID missing")
-        ids.add(captured["native_application_id"])
-    require(len(ids) == 1, "original native application instance is unavailable/ambiguous; retain")
-    return ApplicationIdentity(application, expected, capability, ids.pop())
-
-
-def deployment_mutation(allocation, outcomes: dict, stage: str, *args: str) -> None:
-    outcomes[stage] = "ambiguous"
-    try:
-        allocation.sf("application", *args)
-    except Exception as error:
-        # Only explicit definitive rejection is classified here. Neither this
-        # classification nor a possibly accepted timeout creates a capability.
-        if re.search(r"Application(?:Type)?AlreadyExists|FABRIC_E_APPLICATION(?:_TYPE)?_ALREADY_EXISTS"
-                     r"|already[ _-]+exists|collision", str(error), re.IGNORECASE):
-            outcomes[stage] = "rejected"
-        raise
-    outcomes[stage] = "accepted"
-
-
-def verify_image_store_upload_absent(allocation, upload: UploadOwnership) -> dict:
-    """Read-only proof for the native upload, separately from local staging."""
-    require(allocation.verify()==upload.container_id,"original upload allocation changed")
-    name=upload.path.rsplit("/",1)[1]
-    require(re.fullmatch(r"fube-data-[a-f0-9]{32}",name),"invalid original ImageStore upload path")
-    path="/ImageStore/"+name+"?api-version=6.2"
-    response=strict_json(allocation.execute("python3","-c",OWNERSHIP_READ,path,timeout=15))
-    require(response=={"status":404,"body":None},
-            "native ImageStore upload absence not proven; retain recovery path, never delete by name")
-    return {"path":name,"native_response":response,"absence_verified":True}
-
-
-def cleanup_data_deployment(allocation, result: dict, outcomes: dict,
-                            original_type: TypeIdentity | None,
-                            original_application: ApplicationIdentity | None,
-                            upload: UploadOwnership | None) -> None:
-    cleanup = result["cleanup"]
-    application_clear = outcomes["create"] == "not_requested"
-    def retain(kind, reason):
-        cleanup[kind] = "retained: " + reason
-        result["errors"].append(f"{kind} cleanup: {reason}")
-        cleanup["retained_for_recovery"] = {
-            "application": result["application"], "type": result["type_name"], "version": result["version"],
-            "local_package_path": result.get("local_package_path"),
-            "request_correlation_only": result.get("deployment_requests"),
-            "outcomes": dict(outcomes), "original_native_application_id":
-                original_application.native_application_id if original_application else None,
-            "original_type_manifest_sha256": original_type.manifest_sha256 if original_type else None,
-            "original_native_type_generation": original_type.native_generation if original_type else None,
-            "native_type_identity_method": TYPE_IDENTITY_METHOD,
-            "original_upload": ({"path": upload.path, "container_id": upload.container_id,
-                                 **upload.evidence()} if upload else None),
-            "reason": "No name/token/content-only adoption. Inspect original native generation/instance "
-                      "and request outcomes before manual recovery; missing metadata grants no authority.",
-        }
-    try:
-        require(original_type is None or outcomes["provision"] == "accepted",
-                "rejected/unconfirmed provision cannot grant original type cleanup authority")
-        require(original_application is None or outcomes["create"] == "accepted",
-                "rejected/unconfirmed create cannot grant original application cleanup authority")
-        require(original_type is None or original_type.native_generation is not None,
-                "original native type provisioning generation unavailable; refuse manifest-only cleanup")
-        if original_application is not None:
-            current = native_application_identity(allocation, original_application.name,
-                original_application.type_identity, original_application.capability)
-            require(current is None or current == original_application,
-                    "original native application instance changed; refuse deletion (even with a copied capability)")
-            if current is not None:
-                allocation.sf("application", "delete", "--application-id",
-                              original_application.name.removeprefix("fabric:/"))
-                runtime.wait_condition(lambda: ownership_read(allocation,
-                    application_path(original_application.name) + "?api-version=6.0") is None,
-                    "original application deletion/absence (no retry against replacements)", timeout=60)
-                cleanup["application"] = "deleted; absence confirmed"
-            else:
-                cleanup["application"] = "absence confirmed"
-            application_clear = True
-        elif not application_clear:
-            retain("application", f"{outcomes['create']} create has no captured original native instance; "
-                   "a matching name/type/parameter is not creation proof; late completion possible")
-        if original_type is not None:
-            if not application_clear:
-                retain("type", "application identity unresolved; original type retained")
-            else:
-                current = native_type_identity(allocation, original_type)
-                if current is not None:
-                    allocation.sf("application", "unprovision", "--application-type-name", original_type.name,
-                                  "--application-type-version", original_type.version)
-                    runtime.wait_condition(lambda: native_type_identity(allocation, original_type) is None,
-                                           "original type manifest absence", timeout=60)
-                    cleanup["type"] = "unprovisioned; absence confirmed"
-                else:
-                    cleanup["type"] = "absence confirmed"
-        elif outcomes["provision"] != "not_requested":
-            retain("type", f"{outcomes['provision']} provision has no captured original native manifest/generation; "
-                   "matching names/versions/content/parameters grant no unprovision authority; late completion possible")
-    except Exception as error:
-        retain("deployment", str(error))
-    finally:
-        if upload is not None:
-            try:
-                cleanup["image_store_upload"]=verify_image_store_upload_absent(allocation,upload)
-            except Exception as error:
-                retain("image_store_upload",str(error))
-            try:
-                check_upload(allocation, upload, "remove")
-                cleanup["upload"] = "original reservation removed"
-            except Exception as error:
-                retain("upload", str(error))
-
-
-@dataclass
-class DeploymentVersion:
-    source: Path
-    expected: TypeIdentity
-    outcomes: dict
-    original: TypeIdentity | None = None
-    upload: UploadOwnership | None = None
-
-    def evidence(self) -> dict:
-        return {
-            "local_package_path": str(self.source), "requested_type": vars(self.expected),
-            "original_type": vars(self.original) if self.original else None,
-            "outcomes": dict(self.outcomes),
-            "upload": ({"path": self.upload.path, "container_id": self.upload.container_id,
-                        **self.upload.evidence()} if self.upload else None),
-        }
-
-
-class NativeDataDeploymentPolicy:
-    """Original native identities and owned sfctl uploads for the preserved runtime suite."""
+class NativeDataDeploymentPolicy(deployment.Deployment):
+    """Adapt the verified nested runtime packages to the two-version deployment."""
 
     def __init__(self, bundle: Bundle):
+        super().__init__("1.1", "1.2")
         self.bundle = bundle
-        self.type_capability = secrets.token_hex(32)
-        self.creation_capability = secrets.token_hex(32)
-        self.versions: dict[str, DeploymentVersion] = {}
-        self.outcomes = {"create": "not_requested"}
-        self.original_application: ApplicationIdentity | None = None
-        self.allocation_identity: tuple[str, str, str] | None = None
-        self.cleanup_complete = False
 
-    def verify_allocation(self, allocation) -> None:
-        require(self.allocation_identity == (allocation.name, allocation.owner, allocation.container_id)
-                and allocation.verify() == self.allocation_identity[2],
-                "legacy deployment original allocation changed; retain all capabilities")
-
-    def parameters(self) -> str:
-        return json.dumps({"FubeDataTypeCapability": self.type_capability,
-                           "FubeDataCreationCapability": self.creation_capability})
-
-    def prepare(self, binaries: runtime.Binaries, result: dict, *, upgrade: bool) -> DeploymentVersion:
+    def package(self, binaries: runtime.Binaries, result: dict, *, upgrade: bool) -> Path:
         require(binaries == self.bundle.legacy and binaries.template_root is not None,
                 "legacy deployment requires the verified nested v3 bundle; no build fallback")
         number = 2 if upgrade else 1
@@ -3159,195 +2685,21 @@ class NativeDataDeploymentPolicy:
         require(type_name == result["type_name"] and version == ("1.2" if upgrade else "1.1")
                 and version not in self.versions, "legacy minted package version/type drift")
         self.bundle.artifact("legacy/rust-runtime-app", source / "RustRuntimeService/Code/rust-runtime-app")
-        path = source / "ApplicationManifest.xml"
-        manifest = ET.parse(path)
-        root = manifest.getroot()
-        containers = root.findall(f"{{{runtime.NS}}}Parameters")
-        require(len(containers) <= 1, "ambiguous legacy ownership parameter container")
-        if containers:
-            parameters = containers[0]
-        else:
-            parameters = ET.Element(f"{{{runtime.NS}}}Parameters")
-            root.insert(0, parameters)
-        for name, capability in json.loads(self.parameters()).items():
-            matches = parameters.findall(f"{{{runtime.NS}}}Parameter[@Name='{name}']")
-            require(len(matches) <= 1 and (not matches or matches[0].get("DefaultValue") == ""),
-                    "legacy ownership templates must be empty; never reuse stored capabilities")
-            marker = matches[0] if matches else ET.SubElement(
-                parameters, f"{{{runtime.NS}}}Parameter", Name=name)
-            marker.set("DefaultValue", capability)
-        manifest.write(path, encoding="utf-8", xml_declaration=True)
-        record = DeploymentVersion(source, manifest_identity(path.read_text()),
-                                   {"provision": "not_requested"})
-        self.versions[version] = record
-        result.setdefault("local_package_paths", {})[version] = str(source)
-        return record
-
-    def provision(self, allocation, record: DeploymentVersion, result: dict) -> None:
-        self.verify_allocation(allocation)
-        require(native_type_generation(allocation, record.expected, allow_absent=True) is None,
-                "provisioned ImageStore manifest path collision; no unprovision authority")
-        record.upload = reserve_upload(allocation, uuid.uuid4().hex)
-        result.setdefault("upload_paths", []).append(record.upload.path)
-        check_upload(allocation, record.upload)
-        result.setdefault("upload_transfers", {})[record.expected.version] = transfer_upload(
-            allocation, record.upload, record.source)
-        deployment_mutation(allocation, record.outcomes, "provision", "provision",
-                            "--application-type-build-path", record.upload.path.rsplit("/", 1)[1])
-        record.original = native_type_identity(allocation, record.expected, capture=True)
-        require(record.original is not None, "accepted legacy provision has no original native manifest/generation")
-        result["deployment_versions"] = {version: value.evidence() for version, value in self.versions.items()}
+        return source
 
     def deploy_initial(self, allocation, binaries: runtime.Binaries, result: dict) -> None:
-        require(self.allocation_identity is None, "legacy deployment policy cannot be reused")
-        self.allocation_identity = (allocation.name, allocation.owner, allocation.container_id)
-        self.verify_allocation(allocation)
-        result["native_type_identity_method"] = TYPE_IDENTITY_METHOD
-        record = self.prepare(binaries, result, upgrade=False)
-        allocation.sf("cluster", "select", "--endpoint", "http://127.0.0.1:19080")
-        require(not any(item["name"] == result["application"] for item in
-                        runtime.items(allocation.sf("application", "list", timeout=10))),
-                "minted legacy application collision; no adoption/deletion capability granted")
-        require(not any(item["name"] == record.expected.name for item in
-                        runtime.items(allocation.sf("application", "type-list", timeout=10))),
-                "minted legacy type collision; no adoption/unprovision capability granted")
-        self.provision(allocation, record, result)
-        deployment_mutation(allocation, self.outcomes, "create", "create",
-                            "--app-name", result["application"], "--app-type", record.expected.name,
-                            "--app-version", record.expected.version, "--parameters", self.parameters())
-        self.original_application = runtime.wait_condition(lambda: native_application_identity(
-            allocation, result["application"], record.original, self.creation_capability),
-            "initial legacy native application instance/capability", timeout=60)
-        result["original_application_identity"] = {
-            "native_application_id": self.original_application.native_application_id,
-            "creation_capability": self.original_application.capability,
-        }
-
-    def current_application(self, allocation) -> ApplicationIdentity | None:
-        original = self.original_application
-        require(original is not None and self.outcomes["create"] == "accepted",
-                "legacy create has no captured original native application; never adopt at cleanup")
-        value = ownership_read(allocation, application_path(original.name) + "?api-version=6.0")
-        if value is None:
-            return None
-        record = self.versions.get(value.get("TypeVersion"))
-        require(record is not None and record.original is not None
-                and record.outcomes["provision"] == "accepted",
-                "legacy application version drift/unconfirmed provisioning; retain application and types")
-        current = native_application_identity(allocation, original.name, record.original, original.capability)
-        require(current is not None and current == replace(original, type_identity=record.original),
-                "original legacy native application instance changed; refuse copied-capability replacement")
-        return current
+        self.install(allocation, self.package(binaries, result, upgrade=False), result)
 
     def provision_upgrade(self, allocation, binaries: runtime.Binaries, result: dict) -> tuple[str, str]:
         self.verify_allocation(allocation)
         require(self.current_application(allocation) == self.original_application,
                 "legacy application changed before config-only upgrade")
-        record = self.prepare(binaries, result, upgrade=True)
+        record = self.prepare(self.package(binaries, result, upgrade=True), result, "1.2")
         require(not any(item["name"] == record.expected.name and item["version"] == record.expected.version
                         for item in runtime.items(allocation.sf("application", "type-list", timeout=10))),
                 "legacy upgrade type collision; no adoption/unprovision capability granted")
         self.provision(allocation, record, result)
-        return record.expected.version, self.parameters()
-
-    def confirm_upgrade(self, allocation, result: dict, version: str) -> None:
-        self.verify_allocation(allocation)
-        current = self.current_application(allocation)
-        require(current is not None and current.type_identity.version == version,
-                "native config-only upgrade did not retain the original application at the requested version")
-        result["configuration_upgrade"]["native_application_identity"] = {
-            "native_application_id": current.native_application_id, "version": version,
-            "creation_capability": current.capability,
-        }
-
-    def require_type_absent(self, allocation, record: DeploymentVersion) -> bool:
-        expected = record.original
-        require(expected is not None, "no original native type generation; retain")
-        require(native_type_identity(allocation, expected) is None
-                and native_type_generation(allocation, expected, allow_absent=True) is None
-                and not any(item["name"] == expected.name and item["version"] == expected.version for item in
-                            runtime.items(allocation.sf("application", "type-list", timeout=10))),
-                "legacy original type absence not independently confirmed")
-        return True
-
-    def cleanup(self, allocation, result: dict) -> None:
-        cleanup = result["cleanup"]
-        absence = {"application": False, "types": {}, "uploads": {}}
-        cleanup["independent_absence"] = absence
-        def retain(kind, reason):
-            cleanup.setdefault("retained", {})[kind] = str(reason)
-            result["errors"].append(f"legacy {kind} cleanup: {reason}")
-        try:
-            if self.allocation_identity is not None:
-                self.verify_allocation(allocation)
-            for record in self.versions.values():
-                if record.original is not None:
-                    require(record.outcomes["provision"] == "accepted",
-                            "unconfirmed/rejected provision cannot grant legacy cleanup authority")
-                    if native_type_identity(allocation, record.original) is None:
-                        self.require_type_absent(allocation, record)
-            application_clear = self.outcomes["create"] == "not_requested"
-            if self.original_application is not None:
-                current = self.current_application(allocation)
-                if current is not None:
-                    allocation.sf("application", "delete", "--application-id",
-                                  current.name.removeprefix("fabric:/"))
-                    runtime.wait_condition(lambda: ownership_read(allocation,
-                        application_path(current.name) + "?api-version=6.0") is None,
-                        "original legacy application absence (no replacement retries)", timeout=60)
-                cleanup["application"] = "deleted; absence confirmed" if current else "absence confirmed"
-                absence["application"] = application_clear = True
-            elif not application_clear:
-                retain("application", f"{self.outcomes['create']} create has no captured original native instance; "
-                       "late completion possible; matching names/parameters grant no deletion authority")
-            for version, record in self.versions.items():
-                try:
-                    if record.outcomes["provision"] == "not_requested":
-                        continue
-                    require(record.original is not None,
-                            f"{record.outcomes['provision']} provision has no captured original manifest/generation; "
-                            "late completion possible; no adoption from later queries")
-                    require(application_clear, "legacy application identity unresolved; original type retained")
-                    if native_type_identity(allocation, record.original) is not None:
-                        allocation.sf("application", "unprovision", "--application-type-name", record.original.name,
-                                      "--application-type-version", version)
-                    runtime.wait_condition(lambda: self.require_type_absent(allocation, record),
-                                           "original legacy type absence in independent native queries", timeout=60)
-                    cleanup.setdefault("types", {})[version] = "unprovisioned; absence confirmed"
-                    absence["types"][version] = True
-                except Exception as error:
-                    retain("type " + version, error)
-        except Exception as error:
-            retain("deployment", error)
-        finally:
-            for version, record in self.versions.items():
-                if record.upload is not None:
-                    try:
-                        cleanup.setdefault("image_store_uploads",{})[version]=verify_image_store_upload_absent(
-                            allocation,record.upload)
-                    except Exception as error:
-                        retain("image_store_upload "+version,error)
-                    try:
-                        check_upload(allocation, record.upload, "remove")
-                        cleanup.setdefault("uploads", {})[version] = "original reservation removed; absence confirmed"
-                        absence["uploads"][version] = True
-                    except Exception as error:
-                        retain("upload " + version, error)
-            result["deployment_outcomes"] = dict(self.outcomes)
-            result["deployment_versions"] = {version: record.evidence() for version, record in self.versions.items()}
-            if cleanup.get("retained"):
-                cleanup["retained_for_recovery"] = {
-                    "application": result["application"], "original_allocation": self.allocation_identity,
-                    "original_native_application_id": (self.original_application.native_application_id
-                                                       if self.original_application else None),
-                    "application_creation_capability": self.creation_capability,
-                    "versions": result["deployment_versions"], "outcomes": dict(self.outcomes),
-                    "native_type_identity_method": TYPE_IDENTITY_METHOD, "reasons": dict(cleanup["retained"]),
-                    "note": "No name/token/content-only adoption; missing original native proof grants no authority.",
-                }
-            self.cleanup_complete = (not cleanup.get("retained") and absence["application"]
-                and set(absence["types"]) == set(absence["uploads"]) == set(self.versions) == {"1.1", "1.2"})
-            cleanup["safe_owner_cleanup"] = self.cleanup_complete
+        return record.expected.version, json.dumps(self.parameters)
 
 
 def legacy_full(allocation, bundle: Bundle, result: dict) -> None:
@@ -3371,6 +2723,42 @@ def legacy_full(allocation, bundle: Bundle, result: dict) -> None:
         evidence["finished_at"] = time.time()
 
 
+def data_deployment_receipt(installed: deployment.Deployment, result: dict) -> None:
+    """Keep the V1 report's single-version fields for existing consumers."""
+    version = result["version"]
+    record = installed.versions.get(version)
+    if record is None:
+        return
+    result["deployment_outcomes"] = {**record.outcomes, **installed.outcomes}
+    result["deployment_requests"] = {
+        "type": vars(record.expected),
+        "application_creation_capability": installed.parameters["FubeDataCreationCapability"],
+        "note": "Requested values are recovery/correlation labels, never original-instance cleanup proof.",
+    }
+    if record.original:
+        result["original_type_identity"] = vars(record.original)
+    if record.upload:
+        result["upload_reservation"] = record.evidence()["upload"]
+    if version in result.get("upload_transfers", {}):
+        result["upload_transfer"] = result["upload_transfers"][version]
+    cleanup = result["cleanup"]
+    if version in cleanup.get("types", {}):
+        cleanup["type"] = cleanup["types"][version]
+    if version in cleanup.get("uploads", {}):
+        cleanup["upload"] = "original reservation removed"
+    if version in cleanup.get("image_store_uploads", {}):
+        cleanup["image_store_upload"] = cleanup["image_store_uploads"][version]
+    if "retained_for_recovery" in cleanup:
+        cleanup["retained_for_recovery"].update(
+            type=result["type_name"], version=version, local_package_path=str(record.source),
+            request_correlation_only=result["deployment_requests"], outcomes=result["deployment_outcomes"],
+            original_type_manifest_sha256=record.original.manifest_sha256 if record.original else None,
+            original_native_type_generation=record.original.native_generation if record.original else None,
+            original_upload=result.get("upload_reservation"))
+        for key, reason in cleanup["retained"].items():
+            cleanup[key.removesuffix(" " + version)] = "retained: " + reason
+
+
 def qualify(allocation, bundle: Bundle, profile: str) -> dict:
     run_id = uuid.uuid4().hex
     result = {
@@ -3378,63 +2766,23 @@ def qualify(allocation, bundle: Bundle, profile: str) -> dict:
         "type_name": f"FubeData{run_id}Type", "version": "1.1",
         "onebox": allocation.name, "owner": allocation.owner, "container_id": allocation.container_id,
         "sf_version": "11.8.121.4", "profile": profile, "status": "FAIL", "errors": [], "cleanup": {},
-        "native_type_identity_method": TYPE_IDENTITY_METHOD,
         "scenarios": {name: {"status": "MISSING", "reason": "not executed"} for name in required_scenarios(profile)},
     }
-    outcomes = {"provision": "not_requested", "create": "not_requested"}
-    original_type, original_application, upload = None, None, None
+    installed = deployment.Deployment(result["version"])
     qualification = None
     try:
         result["provenance"] = provenance(bundle)
         result["bundle"] = bundle.metadata
         source, type_name, version = package(bundle, run_id, profile != "rust")
-        result.update(type_name=type_name, version=version)
+        require((type_name, version) == (result["type_name"], result["version"]), "data package identity drift")
         result["local_package_path"] = str(source)
-        expected_type = manifest_identity((source / "ApplicationManifest.xml").read_text())
-        require(expected_type.name == type_name and expected_type.version == version, "local type identity drift")
-        creation_capability = secrets.token_hex(32)
-        result["deployment_requests"] = {
-            "type": vars(expected_type), "application_creation_capability": creation_capability,
-            "note": "Requested values are recovery/correlation labels, never original-instance cleanup proof.",
-        }
-        allocation.sf("cluster", "select", "--endpoint", "http://127.0.0.1:19080")
-        require(not any(item["name"] == result["application"] for item in
-                        runtime.items(allocation.sf("application", "list", timeout=10))),
-                "minted application collision; no adoption/deletion capability granted")
-        require(not any(item["name"] == type_name for item in
-                        runtime.items(allocation.sf("application", "type-list", timeout=10))),
-                "minted application type collision; no adoption/deletion capability granted")
-        require(native_type_generation(allocation, expected_type, allow_absent=True) is None,
-                "provisioned ImageStore manifest path collision; no adoption/unprovision capability granted")
-        result["upload_reservation_request"] = {
-            "path": "/var/lib/sf-node/fube-data-" + run_id,
-            "status": "no cleanup authority until exclusive creation receipt is captured",
-        }
-        upload = reserve_upload(allocation, run_id)
-        result["upload_paths"] = [upload.path]
-        result["upload_reservation"] = {"path": upload.path, "container_id": upload.container_id,
-                                       **upload.evidence()}
-        check_upload(allocation, upload)
-        result["upload_transfer"] = transfer_upload(allocation, upload, source)
-        deployment_mutation(allocation, outcomes, "provision", "provision",
-                            "--application-type-build-path", upload.path.rsplit("/", 1)[1])
-        original_type = native_type_identity(allocation, expected_type, capture=True)
-        require(original_type is not None, "accepted provision has no original native manifest/generation identity")
-        result["original_type_identity"] = vars(original_type)
-        deployment_mutation(allocation, outcomes, "create", "create", "--app-name", result["application"],
-                            "--app-type", type_name, "--app-version", version, "--parameters",
-                            json.dumps({"FubeDataCreationCapability": creation_capability}))
-        nodes = MIXED_NODES if profile != "rust" else tuple(NODE_ENGINES)
-        result["data_service_create"] = create_data_service(
-            allocation, result["application"], result["application"] + "/Data", nodes)
-        original_application = runtime.wait_condition(lambda: native_application_identity(
-            allocation, result["application"], original_type, creation_capability),
-            "initial native application instance/capability", timeout=60)
-        result["original_application_identity"] = {
-            "native_application_id": original_application.native_application_id,
-            "creation_capability": original_application.capability,
-            "note": "Captured after accepted creation, before scenarios; the REST Id is only an encoded name.",
-        }
+
+        def create_service():
+            nodes = MIXED_NODES if profile != "rust" else tuple(NODE_ENGINES)
+            result["data_service_create"] = create_data_service(
+                allocation, result["application"], result["application"] + "/Data", nodes)
+
+        original_application = installed.install(allocation, source, result, after_create=create_service)
         qualification = Qualification(allocation, bundle, result, profile != "rust", original_application)
         qualification.run()
     except (Exception, KeyboardInterrupt) as error:
@@ -3473,19 +2821,19 @@ def qualify(allocation, bundle: Bundle, profile: str) -> dict:
                 result["failure_artifacts"] = runtime.failure_artifacts(allocation, result["type_name"])
             except Exception as error:
                 result["diagnostic_error"] = str(error)
-        result["deployment_outcomes"] = outcomes
         pending_fas = [auxiliary["fas"] for auxiliary in qualification.auxiliaries
                        if auxiliary.get("fas") and not auxiliary["fas"].get("native_cleanup_terminal")] if qualification else []
         if pending_fas:
             result["errors"].append("owned native FAS operation/transport rollback remains unconfirmed; original deployment retained")
             result["cleanup"]["pending_native_fas"] = pending_fas
         else:
-            cleanup_data_deployment(allocation, result, outcomes, original_type, original_application, upload)
+            installed.cleanup(allocation, result)
             if qualification is not None:
                 try:
                     qualification.confirm_auxiliaries_absent()
                 except Exception as error:
                     result["errors"].append("auxiliary native absence/original-route retirement: " + str(error))
+        data_deployment_receipt(installed, result)
         if profile == "full":
             legacy_full(allocation, bundle, result)
     return finalize(result)

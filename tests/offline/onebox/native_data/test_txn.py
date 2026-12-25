@@ -1,13 +1,62 @@
 """Reject incomplete or contradictory transaction observations before recording success."""
 
 import copy
+import json
+from pathlib import Path
+import shutil
+import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import MagicMock, patch
 
 from tests.onebox import txn
+from tests.onebox.shared import deployment, runtime
 from tests.offline.onebox.native_data.test_fube_data_test import observation
 
 
 class TransactionEvidenceTests(unittest.TestCase):
+    def test_lost_create_response_cannot_authorize_cleanup_by_name(self):
+        allocation = MagicMock(owner="a" * 32, container_id="cid")
+        allocation.name = "owned"
+        allocation.verify.return_value = "cid"
+        upload = deployment.UploadOwnership("/var/lib/sf-node/fube-data-" + "c" * 32,
+                                            "cid", (1, 2), (1, 3), (1, 4), "d" * 64)
+
+        def sf(*args, **kwargs):
+            if args[:2] == ("application", "create"):
+                raise TimeoutError("lost create response")
+            return '{"items":[]}'
+
+        allocation.sf.side_effect = sf
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            args = SimpleNamespace(name="owned", owner_file=root / "owner", report=root / "report",
+                                   bundle=root / "bundle")
+            args.owner_file.write_text("a" * 32)
+            shutil.copytree(txn.PKG, args.bundle / "pkg")
+            for name in (txn.APP, txn.OBSERVER, "launch.py"):
+                (args.bundle / name).write_text(name)
+            hashes = {name: runtime.digest(args.bundle / name) for name in txn.FILES}
+            (args.bundle / "receipt.json").write_text(json.dumps({"sha256": hashes}))
+            with patch.object(runtime, "Allocation", return_value=allocation), \
+                 patch.object(deployment, "reserve_upload", return_value=upload), \
+                 patch.object(deployment, "check_upload") as check, \
+                 patch.object(deployment, "transfer_upload", return_value={}), \
+                 patch.object(deployment, "verify_image_store_upload_absent", return_value={}), \
+                 patch.object(deployment, "native_type_generation", return_value=None), \
+                 patch.object(deployment, "native_type_identity", side_effect=lambda _, expected, **kw:
+                              deployment.replace(expected, native_generation=(1, 2, 3))), \
+                 self.assertRaisesRegex(TimeoutError, "lost create response"):
+                txn.qualify(args)
+            report = json.loads(args.report.read_text())
+            self.assertEqual(report["status"], "FAIL")
+            self.assertEqual(report["deployment_outcomes"]["create"], "ambiguous")
+            self.assertIsNone(report["cleanup"]["retained_for_recovery"]["original_native_application_id"])
+            self.assertFalse(any(call.args[:2] in {("application", "delete"), ("application", "unprovision")}
+                                 for call in allocation.sf.call_args_list))
+            check.assert_called_with(allocation, upload, "remove")
+            self.assertEqual(hashes, {name: runtime.digest(args.bundle / name) for name in txn.FILES})
+
     def snapshot(self):
         value = observation(False)
         for replica in value["replicas"]:

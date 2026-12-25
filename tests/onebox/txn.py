@@ -17,8 +17,8 @@ from urllib.parse import urlsplit
 import uuid
 import xml.etree.ElementTree as ET
 
-from tests.onebox.shared import data, runtime
-from tests.onebox.shared.data import require
+from tests.onebox.shared import data, deployment, runtime
+from tests.onebox.shared.deployment import require
 
 
 APP = "rust-txn-app"
@@ -61,38 +61,22 @@ def build(bundle):
     (bundle / "receipt.json").write_text(json.dumps(receipt, indent=2))
 
 
-def deploy(allocation, bundle, result, attempts):
-    run_id, app, name = result["run_id"], result["application"], result["type_name"]
-    remote = "/var/lib/sf-node/fube-rust-runtime-" + run_id
-    allocation.sf("cluster", "select", "--endpoint", "http://127.0.0.1:19080")
-    for kind, expected in (("list", app), ("type-list", name)):
-        require(not any(v["name"] == expected for v in runtime.items(allocation.sf("application", kind))),
-                "minted transaction identity collision")
-    with tempfile.TemporaryDirectory() as tmp:
-        package = Path(tmp) / "pkg"
-        for filename in FILES:
-            if filename == OBSERVER:
-                continue
-            executable = filename in {APP, "launch.py"}
-            target = (package / "RustRuntimeService/Code" / filename if executable else Path(tmp) / filename)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(bundle / filename, target)
-            target.chmod(0o755 if executable else 0o644)
-            require(runtime.digest(target) == result["build"]["sha256"][filename], "transaction package drift")
-        manifest = package / "ApplicationManifest.xml"
-        tree = ET.parse(manifest)
-        tree.getroot().set("ApplicationTypeName", name)
-        tree.write(manifest, encoding="utf-8", xml_declaration=True)
-        result["upload_paths"] = [remote]
-        runtime.run("docker", "cp", str(package), f"{allocation.verify()}:{remote}")
-    allocation.sf("application", "upload", "--path", remote)
-    attempts["provision"] = True
-    allocation.sf("application", "provision", "--application-type-build-path", remote.rsplit("/", 1)[1])
-    attempts["provision_completed"] = True
-    attempts["create"] = True
-    allocation.sf("application", "create", "--app-name", app, "--app-type", name,
-                  "--app-version", result["version"])
-    attempts["create_completed"] = True
+def package(bundle, directory, result):
+    source = directory / "pkg"
+    for filename in FILES:
+        if filename == OBSERVER:
+            continue
+        executable = filename in {APP, "launch.py"}
+        target = source / "RustRuntimeService/Code" / filename if executable else directory / filename
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(bundle / filename, target)
+        target.chmod(0o755 if executable else 0o644)
+        require(runtime.digest(target) == result["build"]["sha256"][filename], "transaction package drift")
+    manifest = source / "ApplicationManifest.xml"
+    tree = ET.parse(manifest)
+    tree.getroot().set("ApplicationTypeName", result["type_name"])
+    tree.write(manifest, encoding="utf-8", xml_declaration=True)
+    return source
 
 
 def post(endpoint, action, expected=200):
@@ -395,19 +379,22 @@ def qualify(args):
               "application": "fabric:/FubeTxn" + token, "type_name": "FubeTxn" + token + "Type",
               "version": "1.0", "container": allocation.container_id, "started": time.time(),
               "harness_sha256": runtime.digest(Path(__file__)),
+              "deployment_script_sha256": runtime.digest(Path(deployment.__file__)),
               "observations": {}, "processes": [], "calls": [], "errors": [], "cleanup": {}}
-    attempts = dict.fromkeys(("provision", "provision_completed", "create", "create_completed"), False)
-    with args.report.open("x") as report:
+    installed = deployment.Deployment(result["version"])
+    with args.report.open("x") as report, tempfile.TemporaryDirectory() as tmp:
         try:
-            deploy(allocation, args.bundle, result, attempts)
+            installed.install(allocation, package(args.bundle, Path(tmp), result), result)
             Workload(allocation, args.bundle, result).run()
-        except Exception as error:
-            result["errors"].append(str(error))
+        except (Exception, KeyboardInterrupt) as error:
+            result["errors"].append(f"{type(error).__name__}: {error}")
+            if getattr(error, "__notes__", None):
+                result["qualification_recovery_notes"] = list(error.__notes__)
             raise
         finally:
-            runtime.cleanup_deployment(allocation, result, attempts)
+            installed.cleanup(allocation, result)
             result["finished"] = time.time()
-            if not result["errors"] and "post_failover" in result["observations"]:
+            if installed.cleanup_complete and not result["errors"] and "post_failover" in result["observations"]:
                 result["status"] = "PASS"
             json.dump(result, report, indent=2)
     require(result["status"] == "PASS", str(result["errors"]))

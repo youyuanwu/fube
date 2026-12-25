@@ -21,7 +21,7 @@ import uuid
 from unittest.mock import MagicMock, patch
 import xml.etree.ElementTree as ET
 
-from tests.onebox.shared import data
+from tests.onebox.shared import data, deployment
 
 
 GRAPHS = {
@@ -41,8 +41,8 @@ def executable(name):
 
 
 def store_generation(expected, generation=(131510254310497004, 23, 25769803776)):
-    return {"StoreFiles": [{"StoreRelativePath": data.type_store_path(expected),
-                           "FileVersion": dict(zip(data.TYPE_IDENTITY_METHOD["native_generation_fields"],
+    return {"StoreFiles": [{"StoreRelativePath": deployment.type_store_path(expected),
+                           "FileVersion": dict(zip(deployment.TYPE_IDENTITY_METHOD["native_generation_fields"],
                                                    map(str, generation)))}], "StoreFolders": []}
 
 
@@ -1352,13 +1352,10 @@ class OwnershipTests(ProjectFiles):
         source.mkdir()
         manifest = ET.parse(data.PKG / "rust/ApplicationManifest.xml")
         manifest.getroot().set("ApplicationTypeName", type_name)
-        manifest.find(f"{{{data.runtime.NS}}}Parameters/{{{data.runtime.NS}}}Parameter"
-                      "[@Name='FubeDataTypeCapability']").set("DefaultValue", "c" * 64)
         manifest.write(source / "ApplicationManifest.xml", encoding="utf-8")
-        text = (source / "ApplicationManifest.xml").read_text()
         present = {"app": collision, "type": False, "native_id": type_name + "_App1",
-                   "capability": None, "manifest": text, "generation": (131510254310497004, 23, 25769803776)}
-        reservation = data.UploadOwnership("/var/lib/sf-node/fube-data-" + run_id,
+                   "capability": None, "generation": (131510254310497004, 23, 25769803776)}
+        reservation = deployment.UploadOwnership("/var/lib/sf-node/fube-data-" + run_id,
             "cid", (1, 2), (1, 3), (1, 4), "d" * 64)
         def sf(*args, **kwargs):
             if args[:2] == ("application", "list"):
@@ -1368,6 +1365,7 @@ class OwnershipTests(ProjectFiles):
                 return json.dumps({"items": [{"name": type_name, "version": "1.1"}] if present["type"] else []})
             if args[:2] == ("application", "provision"):
                 present["type"] = visible
+                present["manifest"] = (source / "ApplicationManifest.xml").read_text()
                 if stage == "provision-rejected":
                     raise RuntimeError("ApplicationTypeAlreadyExists: foreign resource won race")
                 if stage in ("provision", "provision-lost-response"):
@@ -1385,8 +1383,12 @@ class OwnershipTests(ProjectFiles):
                 present["type"] = False
             return "{}"
         allocation.sf.side_effect = sf
-        allocation.execute.side_effect = lambda *args, **kwargs: json.dumps({
-            "native_application_id": present["native_id"]})
+        def execute(*args, **kwargs):
+            if args[2] == deployment.OWNERSHIP_READ:
+                return json.dumps({"status": 404, "body": None})
+            self.assertEqual(args[2], deployment.APPLICATION_PACKAGE_ID)
+            return json.dumps({"native_application_id": present["native_id"]})
+        allocation.execute.side_effect = execute
         def native(_, path):
             if "/GetApplicationManifest?" in path:
                 return {"Manifest": present["manifest"]} if present["type"] else None
@@ -1395,7 +1397,8 @@ class OwnershipTests(ProjectFiles):
                     return {"StoreFiles": [], "StoreFolders": []}
                 if stage == "generation-unavailable":
                     raise RuntimeError("native ImageStore metadata unavailable")
-                value = store_generation(data.manifest_identity(text), present["generation"])
+                expected = deployment.manifest_identity((source / "ApplicationManifest.xml").read_text())
+                value = store_generation(expected, present["generation"])
                 if stage == "generation-missing":
                     value["StoreFiles"][0].pop("FileVersion")
                 elif stage == "generation-ambiguous":
@@ -1417,7 +1420,8 @@ class OwnershipTests(ProjectFiles):
                 # is not the captured, server-assigned native application ID.
                 present["native_id"] = type_name + "_App2"
             elif replacement == "type":
-                present["manifest"] = text.replace("c" * 64, "e" * 64)
+                marker = deployment.manifest_identity(present["manifest"]).capability
+                present["manifest"] = present["manifest"].replace(marker, "e" * 64)
             elif replacement == "type-generation":
                 present["generation"] = (131510254310497004, 24, 25769803776)
             if stage == "scenario-timeout":
@@ -1434,19 +1438,19 @@ class OwnershipTests(ProjectFiles):
         with patch.object(data.uuid, "uuid4", return_value=MagicMock(hex=run_id)), \
              patch.object(data, "provenance", return_value={}), \
              patch.object(data, "package", return_value=(source, type_name, "1.1")), \
-             patch.object(data, "ownership_read", side_effect=native), \
+             patch.object(deployment, "ownership_read", side_effect=native), \
              patch.object(data, "create_data_service", return_value={}), \
-             patch.object(data, "reserve_upload", side_effect=(
+             patch.object(deployment, "reserve_upload", side_effect=(
                  FileExistsError("foreign upload path") if stage == "reserve" else None),
                  return_value=reservation) as reserve, \
-             patch.object(data, "check_upload") as upload, \
+             patch.object(deployment, "check_upload") as upload, \
              patch.object(data.Qualification, "run", side_effect=run), \
              patch.object(data.runtime, "cleanup_deployment", side_effect=AssertionError(
                  "name/attempt-only shared cleanup must not run")), \
              patch.object(data.runtime, "qualify", side_effect=RuntimeError(
                  "modeled preserved legacy runtime failure")) as legacy, \
              patch.object(data.runtime, "wait_condition", side_effect=wait), \
-             patch.object(data, "transfer_upload", side_effect=(
+             patch.object(deployment, "transfer_upload", side_effect=(
                  copy_error if stage == "copy" else None),
                  return_value={"copy_api": "docker cp", "upload_api": "sfctl application upload"}) as copy, \
              patch.object(data.runtime, "failure_artifacts", return_value={"diagnostic": "bounded"}):
@@ -1488,6 +1492,9 @@ class OwnershipTests(ProjectFiles):
             self.assertEqual(result["cleanup"]["application"], "deleted; absence confirmed")
             self.assertEqual(result["cleanup"]["type"], "unprovisioned; absence confirmed")
             self.assertEqual(result["cleanup"]["upload"], "original reservation removed")
+            self.assertTrue(result["cleanup"]["safe_owner_cleanup"])
+            self.assertEqual(result["cleanup"]["independent_absence"],
+                             {"application": True, "types": {"1.1": True}, "uploads": {"1.1": True}})
             allocation.copy.assert_called_once()
             self.assertEqual(str(allocation.copy.call_args.args[2]), result["local_package_path"])
             self.assertFalse(any(call.args[:2] == ("application", "upload")
@@ -1597,7 +1604,7 @@ class LegacyDeploymentTests(ProjectFiles):
         def reserve(owned, run_id):
             self.assertIs(owned, allocation)
             self.assertRegex(run_id, r"^[a-f0-9]{32}$")
-            proof = data.UploadOwnership("/var/lib/sf-node/fube-data-" + run_id,
+            proof = deployment.UploadOwnership("/var/lib/sf-node/fube-data-" + run_id,
                 allocation.container_id, (1, 2), (1, len(state["uploads"]) + 3),
                 (1, len(state["uploads"]) + 30), run_id * 2)
             state["uploads"][proof.path] = proof
@@ -1614,7 +1621,7 @@ class LegacyDeploymentTests(ProjectFiles):
         def transfer(owned, proof, source):
             self.assertIs(owned, allocation)
             text = (source / "ApplicationManifest.xml").read_text()
-            expected = data.manifest_identity(text)
+            expected = deployment.manifest_identity(text)
             state["transfers"][proof.path] = expected.version, text
             state["type_name"] = expected.name
             if stage == ("initial-copy" if expected.version == "1.1" else "v2-copy"):
@@ -1674,7 +1681,7 @@ class LegacyDeploymentTests(ProjectFiles):
                     return {"StoreFiles": [], "StoreFolders": []}
                 if stage == ("initial-generation-unavailable" if version == "1.1" else "v2-generation-unavailable"):
                     raise RuntimeError("native FileVersion unavailable")
-                return store_generation(data.manifest_identity(record["text"]), record["generation"])
+                return store_generation(deployment.manifest_identity(record["text"]), record["generation"])
             if "/GetApplicationManifest?" in path:
                 version = "1.2" if "ApplicationTypeVersion=1.2" in path else "1.1"
                 record = state["types"].get(version)
@@ -1690,10 +1697,10 @@ class LegacyDeploymentTests(ProjectFiles):
             self.fail(path)
 
         def execute(*args, **kwargs):
-            if args[2] == data.OWNERSHIP_READ:
+            if args[2] == deployment.OWNERSHIP_READ:
                 self.assertRegex(args[3],r"^/ImageStore/fube-data-[a-f0-9]{32}\?api-version=6\.2$")
                 return json.dumps({"status":404,"body":None})
-            if args[2] == data.APPLICATION_PACKAGE_ID:
+            if args[2] == deployment.APPLICATION_PACKAGE_ID:
                 if stage == "initial-native-id-unavailable":
                     raise RuntimeError("actual native ApplicationId unavailable")
                 return json.dumps({"native_application_id": state["native_id"]})
@@ -1740,10 +1747,10 @@ class LegacyDeploymentTests(ProjectFiles):
         outer = {"scenarios": {"legacy_full": {"status": "MISSING", "reason": "not executed"}}, "errors": []}
         with contextlib.ExitStack() as stack:
             stack.enter_context(patch.object(data.runtime, "ROOT", self.root))
-            stack.enter_context(patch.object(data, "reserve_upload", side_effect=reserve))
-            stack.enter_context(patch.object(data, "check_upload", side_effect=check))
-            stack.enter_context(patch.object(data, "transfer_upload", side_effect=transfer))
-            stack.enter_context(patch.object(data, "ownership_read", side_effect=native))
+            stack.enter_context(patch.object(deployment, "reserve_upload", side_effect=reserve))
+            stack.enter_context(patch.object(deployment, "check_upload", side_effect=check))
+            stack.enter_context(patch.object(deployment, "transfer_upload", side_effect=transfer))
+            stack.enter_context(patch.object(deployment, "ownership_read", side_effect=native))
             stack.enter_context(patch.object(data.runtime, "wait_condition", side_effect=wait))
             stack.enter_context(patch.object(data.runtime, "wait_observe", side_effect=observe))
             stack.enter_context(patch.object(data.runtime, "observe", side_effect=observe))
@@ -1877,7 +1884,7 @@ class LegacyDeploymentTests(ProjectFiles):
 class UploadTests(ProjectFiles):
     def setUp(self):
         super().setUp()
-        parent = patch.object(data.staging, "PARENT", self.root)
+        parent = patch.object(deployment.staging, "PARENT", self.root)
         parent.start()
         self.addCleanup(parent.stop)
         self.source = self.root / "source"
@@ -1891,7 +1898,7 @@ class UploadTests(ProjectFiles):
         self.allocation.execute.side_effect = self.execute
         self.uploads = []
         self.on_upload = None
-        self.proof = data.reserve_upload(self.allocation, "1" * 32)
+        self.proof = deployment.reserve_upload(self.allocation, "1" * 32)
         self.path = Path(self.proof.path)
         self.remote = self.path / self.path.name
         copier = patch.object(data.runtime, "run", side_effect=self.copy)
@@ -1899,33 +1906,33 @@ class UploadTests(ProjectFiles):
         self.addCleanup(copier.stop)
 
     def execute(self, *args, **kwargs):
-        if args[:3] == ("python3", "-c", data.STAGING_PROGRAM):
+        if args[:3] == ("python3", "-c", deployment.STAGING_PROGRAM):
             with patch.object(sys, "argv", ["staging", *args[3:]]), \
                  contextlib.redirect_stdout(io.StringIO()) as output:
-                data.staging.main()
+                deployment.staging.main()
             return output.getvalue()
         self.assertEqual(args[:3], ("timeout", "--signal=TERM", "--kill-after=5s"))
         self.assertEqual(args[4:7], ("sfctl", "application", "upload"))
         self.assertEqual(args[7:9], ("--path", str(self.remote)))
         self.assertEqual(args[9], "--timeout")
         self.assertGreater(int(args[10]), 0)
-        self.assertLessEqual(int(args[10]), data.UPLOAD_SECONDS)
+        self.assertLessEqual(int(args[10]), deployment.UPLOAD_SECONDS)
         self.assertGreater(float(args[3].removesuffix("s")), 0)
-        self.assertLessEqual(float(args[3].removesuffix("s")), data.UPLOAD_SECONDS)
-        self.assertLessEqual(kwargs["timeout"], data.UPLOAD_SECONDS + 10)
-        self.uploads.append(data.staging.inventory(self.remote))
+        self.assertLessEqual(float(args[3].removesuffix("s")), deployment.UPLOAD_SECONDS)
+        self.assertLessEqual(kwargs["timeout"], deployment.UPLOAD_SECONDS + 10)
+        self.uploads.append(deployment.staging.inventory(self.remote))
         if self.on_upload is not None:
             self.on_upload()
         return ""
 
     def copy(self, *args, **kwargs):
         self.assertEqual(args, ("docker", "cp", str(self.source), f"original-cid:{self.remote}"))
-        self.assertLessEqual(kwargs["timeout"], data.UPLOAD_SECONDS)
+        self.assertLessEqual(kwargs["timeout"], deployment.UPLOAD_SECONDS)
         shutil.copytree(self.source, self.remote)
         return ""
 
     def test_sfctl_uploads_only_exact_package_and_owned_staging_is_removed(self):
-        result = data.transfer_upload(self.allocation, self.proof, self.source)
+        result = deployment.transfer_upload(self.allocation, self.proof, self.source)
         expected = {
             "ApplicationManifest.xml": {"kind": "file", "mode": 0o644, "bytes": 8,
                                        "sha256": hashlib.sha256(b"manifest").hexdigest()},
@@ -1939,17 +1946,17 @@ class UploadTests(ProjectFiles):
         self.assertEqual(result["container_id"], "original-cid")
         self.assertEqual(result["upload_api"], "sfctl application upload")
         self.assertEqual(result["copy_api"], "docker cp")
-        self.assertFalse((self.remote / data.staging.OWNER).exists())
-        self.assertTrue((self.path / data.staging.OWNER).is_file())
+        self.assertFalse((self.remote / deployment.staging.OWNER).exists())
+        self.assertTrue((self.path / deployment.staging.OWNER).is_file())
         self.copier.assert_called_once()
-        data.check_upload(self.allocation, self.proof, "remove")
+        deployment.check_upload(self.allocation, self.proof, "remove")
         self.assertFalse(self.path.exists())
 
     def test_staging_program_runs_unchanged_in_real_child(self):
         path = self.root / ("fube-data-" + "2" * 32)
         proof = {"capability": "a" * 64}
         for action in ("reserve", "verify", "remove"):
-            result = subprocess.run([sys.executable, "-c", data.STAGING_PROGRAM, str(self.root),
+            result = subprocess.run([sys.executable, "-c", deployment.STAGING_PROGRAM, str(self.root),
                 str(path), action, json.dumps(proof)], capture_output=True, text=True, timeout=5)
             self.assertEqual(result.returncode, 0, result.stderr)
             captured = json.loads(result.stdout)
@@ -1971,10 +1978,10 @@ class UploadTests(ProjectFiles):
                 else:
                     path.symlink_to(self.source)
                 with self.assertRaises(FileExistsError):
-                    data.reserve_upload(self.allocation, run_id)
+                    deployment.reserve_upload(self.allocation, run_id)
                 if kind == "directory":
                     self.assertEqual((path / "sentinel").read_text(), "foreign")
-                    self.assertFalse((path / data.staging.OWNER).exists())
+                    self.assertFalse((path / deployment.staging.OWNER).exists())
                 elif kind == "file":
                     self.assertEqual(path.read_text(), "foreign")
                 else:
@@ -1984,19 +1991,19 @@ class UploadTests(ProjectFiles):
         original = self.root / "original"
         self.path.rename(original)
         self.path.mkdir()
-        shutil.copyfile(original / data.staging.OWNER, self.path / data.staging.OWNER)
+        shutil.copyfile(original / deployment.staging.OWNER, self.path / deployment.staging.OWNER)
         (self.path / "sentinel").write_text("foreign")
         with self.assertRaisesRegex(RuntimeError, "capability changed|incarnation changed"):
-            data.check_upload(self.allocation, self.proof, "remove")
+            deployment.check_upload(self.allocation, self.proof, "remove")
         self.assertEqual((self.path / "sentinel").read_text(), "foreign")
         self.assertTrue(original.is_dir())
 
     def test_replaced_owner_file_does_not_authorize_cleanup(self):
-        owner = self.path / data.staging.OWNER
+        owner = self.path / deployment.staging.OWNER
         owner.rename(self.path / "original-owner")
         owner.write_text(self.proof.capability)
         with self.assertRaisesRegex(RuntimeError, "capability changed"):
-            data.check_upload(self.allocation, self.proof, "remove")
+            deployment.check_upload(self.allocation, self.proof, "remove")
         self.assertTrue(self.path.is_dir())
 
     def test_invalid_packages_fail_before_copy_or_upload(self):
@@ -2011,12 +2018,12 @@ class UploadTests(ProjectFiles):
                     path.write_bytes(b"invalid")
                     path.chmod(0o664 if kind == "mode" else 0o644)
                 with self.assertRaisesRegex(RuntimeError, "regular files|invalid package path"):
-                    data.transfer_upload(self.allocation, self.proof, self.source)
+                    deployment.transfer_upload(self.allocation, self.proof, self.source)
                 path.unlink()
         for limit in ("MAX_ENTRIES", "MAX_BYTES"):
-            with self.subTest(limit=limit), patch.object(data.staging, limit, 1):
+            with self.subTest(limit=limit), patch.object(deployment.staging, limit, 1):
                 with self.assertRaisesRegex(RuntimeError, "package (entry|byte) bound"):
-                    data.transfer_upload(self.allocation, self.proof, self.source)
+                    deployment.transfer_upload(self.allocation, self.proof, self.source)
         self.copier.assert_not_called()
         self.assertEqual(self.uploads, [])
 
@@ -2027,11 +2034,11 @@ class UploadTests(ProjectFiles):
             raise error
         self.copier.side_effect = partial
         with self.assertRaises(subprocess.TimeoutExpired) as raised:
-            data.transfer_upload(self.allocation, self.proof, self.source)
+            deployment.transfer_upload(self.allocation, self.proof, self.source)
         self.assertIs(raised.exception, error)
         self.assertIn(self.proof.capability, "\n".join(error.__notes__))
         self.assertEqual(self.uploads, [])
-        data.check_upload(self.allocation, self.proof, "remove")
+        deployment.check_upload(self.allocation, self.proof, "remove")
         self.assertFalse(self.path.exists())
 
     def test_sfctl_failure_preserves_original_cleanup_and_error(self):
@@ -2040,22 +2047,22 @@ class UploadTests(ProjectFiles):
             raise error
         self.on_upload = fail
         with self.assertRaisesRegex(RuntimeError, "sfctl upload failed") as raised:
-            data.transfer_upload(self.allocation, self.proof, self.source)
+            deployment.transfer_upload(self.allocation, self.proof, self.source)
         self.assertIs(raised.exception, error)
         self.assertIn(self.proof.capability, "\n".join(error.__notes__))
         self.assertTrue(self.remote.is_dir())
-        data.check_upload(self.allocation, self.proof, "remove")
+        deployment.check_upload(self.allocation, self.proof, "remove")
         self.assertFalse(self.path.exists())
 
     def test_allocation_drift_prevents_copy_or_upload_into_replacement(self):
         self.allocation.verify.return_value = "replacement-cid"
         with self.assertRaisesRegex(RuntimeError, "allocation changed"):
-            data.transfer_upload(self.allocation, self.proof, self.source)
+            deployment.transfer_upload(self.allocation, self.proof, self.source)
         self.copier.assert_not_called()
         self.assertEqual(self.uploads, [])
         self.allocation.verify.side_effect = ["original-cid", "replacement-cid"]
         with self.assertRaisesRegex(RuntimeError, "allocation changed"):
-            data.transfer_upload(self.allocation, self.proof, self.source)
+            deployment.transfer_upload(self.allocation, self.proof, self.source)
         self.assertEqual(self.uploads, [])
 
     def test_changed_staged_hash_prevents_sfctl_upload(self):
@@ -2064,7 +2071,7 @@ class UploadTests(ProjectFiles):
             (self.remote / "Code/app").write_bytes(b"wrong executable")
         self.copier.side_effect = changed
         with self.assertRaisesRegex(RuntimeError, "copied package inventory/hash changed"):
-            data.transfer_upload(self.allocation, self.proof, self.source)
+            deployment.transfer_upload(self.allocation, self.proof, self.source)
         self.assertEqual(self.uploads, [])
 
     def test_local_or_staged_drift_during_upload_cannot_report_success(self):
@@ -2072,25 +2079,36 @@ class UploadTests(ProjectFiles):
             with self.subTest(target=target):
                 self.on_upload = lambda: (target / "Code/app").write_bytes(b"changed")
                 with self.assertRaisesRegex(RuntimeError, "uploaded package inventory/hash changed"):
-                    data.transfer_upload(self.allocation, self.proof, self.source)
+                    deployment.transfer_upload(self.allocation, self.proof, self.source)
                 shutil.rmtree(self.remote)
                 (self.source / "Code/app").write_bytes(b"executable")
 
     def test_expired_deadline_never_starts_copy_or_upload(self):
-        with patch.object(data.time, "monotonic", side_effect=[0, data.UPLOAD_SECONDS + 1]):
+        with patch.object(data.time, "monotonic", side_effect=[0, deployment.UPLOAD_SECONDS + 1]):
             with self.assertRaisesRegex(RuntimeError, "upload deadline expired"):
-                data.transfer_upload(self.allocation, self.proof, self.source)
+                deployment.transfer_upload(self.allocation, self.proof, self.source)
         self.copier.assert_not_called()
         self.assertEqual(self.uploads, [])
 
     def test_fractional_deadline_never_disables_container_timeout_by_rounding_to_zero(self):
         clock = [0, .1, .2, 179.99999, 179.999991, 179.999992]
         with patch.object(data.time, "monotonic", side_effect=clock):
-            data.transfer_upload(self.allocation, self.proof, self.source)
+            deployment.transfer_upload(self.allocation, self.proof, self.source)
         self.assertEqual(len(self.uploads), 1)
 
 
 class NativeOwnershipIdentityTests(ProjectFiles):
+    def cleanup_original(self, allocation, result, outcomes, original, application=None):
+        version = original.version
+        installed = deployment.Deployment(version)
+        installed.outcomes["create"] = outcomes["create"]
+        installed.original_application = application
+        installed.versions[version] = deployment.DeploymentVersion(
+            self.root, deployment.replace(original, native_generation=None),
+            {"provision": outcomes["provision"]}, original)
+        installed.cleanup(allocation, result)
+        data.data_deployment_receipt(installed, result)
+
     def test_application_instance_id_comes_from_native_package_not_the_rest_encoded_name(self):
         native_id = "MintedType_App412"
         base = self.root / native_id
@@ -2103,7 +2121,7 @@ class NativeOwnershipIdentityTests(ProjectFiles):
         def run():
             with patch("sys.argv", ["native", str(work), "fabric:/Owned", "MintedType"]), \
                  contextlib.redirect_stdout(io.StringIO()) as output:
-                exec(data.APPLICATION_PACKAGE_ID, {})
+                exec(deployment.APPLICATION_PACKAGE_ID, {})
             return json.loads(output.getvalue())
         self.assertEqual(run(), {"native_application_id": native_id})
         manifest.write_text(manifest.read_text().replace(native_id, "OtherType_App413"))
@@ -2114,46 +2132,50 @@ class NativeOwnershipIdentityTests(ProjectFiles):
         text = (data.PKG / "rust/ApplicationManifest.xml").read_text().replace(
             'Name="FubeDataTypeCapability" DefaultValue=""',
             'Name="FubeDataTypeCapability" DefaultValue="' + "a" * 64 + '"')
-        original = data.replace(data.manifest_identity(text), native_generation=(131510254310497004, 23, 25769803776))
+        original = deployment.replace(deployment.manifest_identity(text), native_generation=(131510254310497004, 23, 25769803776))
         allocation = MagicMock()
         for replacement in (text.replace("a" * 64, "b" * 64),
                             text.replace('ApplicationTypeVersion="1.1"', 'ApplicationTypeVersion="1.2"'),
                             text.replace("native-override", "foreign-override")):
-            with patch.object(data, "ownership_read", return_value={"Manifest": replacement}):
+            with patch.object(deployment, "ownership_read", return_value={"Manifest": replacement}):
                 with self.assertRaisesRegex(RuntimeError, "manifest/capability changed"):
-                    data.native_type_identity(allocation, original)
-        with patch.object(data, "ownership_read", side_effect=lambda _, path:
+                    deployment.native_type_identity(allocation, original)
+        with patch.object(deployment, "ownership_read", side_effect=lambda _, path:
                           store_generation(original) if path.startswith("/ImageStore/") else
                           {"Manifest": text.replace("  <", "    <") + "\n"}):
-            self.assertEqual(data.native_type_identity(allocation, original), original)
+            self.assertEqual(deployment.native_type_identity(allocation, original), original)
 
     def test_original_type_can_be_cleaned_without_an_application_but_replaced_manifest_is_retained(self):
         text = (data.PKG / "rust/ApplicationManifest.xml").read_text().replace(
             'Name="FubeDataTypeCapability" DefaultValue=""',
             'Name="FubeDataTypeCapability" DefaultValue="' + "a" * 64 + '"')
-        requested = data.manifest_identity(text)
+        requested = deployment.manifest_identity(text)
         for replacement in (False, True):
             result = {"application": "fabric:/Owned", "type_name": requested.name, "version": requested.version,
                       "errors": [], "cleanup": {}}
             allocation = MagicMock()
             present = {"manifest": text}
-            def sf(*args):
+            def sf(*args, **kwargs):
+                if args[:2] == ("application", "type-list"):
+                    return '{"items":[]}'
                 self.assertEqual(args[:2], ("application", "unprovision"))
                 present["manifest"] = None
             allocation.sf.side_effect = sf
-            with patch.object(data, "ownership_read", side_effect=lambda _, path:
+            with patch.object(deployment, "ownership_read", side_effect=lambda _, path:
+                              None if not present["manifest"] else
                               store_generation(requested) if path.startswith("/ImageStore/") else
-                              {"Manifest": present["manifest"]} if present["manifest"] else None):
-                original = data.native_type_identity(allocation, requested, capture=True)
+                              {"Manifest": present["manifest"]}):
+                original = deployment.native_type_identity(allocation, requested, capture=True)
                 if replacement:
                     present["manifest"] = text.replace("native-override", "foreign-override")
-                data.cleanup_data_deployment(allocation, result,
-                    {"provision": "accepted", "create": "not_requested"}, original, None, None)
+                self.cleanup_original(allocation, result,
+                    {"provision": "accepted", "create": "not_requested"}, original)
             if replacement:
                 allocation.sf.assert_not_called()
                 self.assertIn("changed", result["cleanup"]["deployment"])
             else:
-                allocation.sf.assert_called_once()
+                allocation.sf.assert_any_call("application", "unprovision", "--application-type-name", requested.name,
+                                              "--application-type-version", requested.version)
                 self.assertEqual(result["cleanup"]["type"], "unprovisioned; absence confirmed")
 
     def type_manifest(self):
@@ -2163,7 +2185,7 @@ class NativeOwnershipIdentityTests(ProjectFiles):
 
     def test_identical_manifest_reprovision_with_different_native_generation_is_never_unprovisioned(self):
         text = self.type_manifest()
-        requested = data.manifest_identity(text)
+        requested = deployment.manifest_identity(text)
         for field in range(3):
             with self.subTest(field=field):
                 allocation = MagicMock()
@@ -2173,11 +2195,11 @@ class NativeOwnershipIdentityTests(ProjectFiles):
                 def native(_, path):
                     return (store_generation(requested, generation) if path.startswith("/ImageStore/")
                             else {"Manifest": text})
-                with patch.object(data, "ownership_read", side_effect=native):
-                    original = data.native_type_identity(allocation, requested, capture=True)
+                with patch.object(deployment, "ownership_read", side_effect=native):
+                    original = deployment.native_type_identity(allocation, requested, capture=True)
                     generation[field] += 1
-                    data.cleanup_data_deployment(allocation, result,
-                        {"provision": "accepted", "create": "not_requested"}, original, None, None)
+                    self.cleanup_original(allocation, result,
+                        {"provision": "accepted", "create": "not_requested"}, original)
                 allocation.sf.assert_not_called()
                 self.assertIn("generation changed", result["cleanup"]["deployment"])
                 self.assertTrue(result["errors"])
@@ -2186,21 +2208,21 @@ class NativeOwnershipIdentityTests(ProjectFiles):
 
     def test_replacement_during_native_generation_capture_is_not_pinned_as_original(self):
         text = self.type_manifest()
-        requested = data.manifest_identity(text)
+        requested = deployment.manifest_identity(text)
         generation_reads = []
         def native(_, path):
             if not path.startswith("/ImageStore/"):
                 return {"Manifest": text}
             generation_reads.append(path)
             return store_generation(requested, (131510254310497004, 22 + len(generation_reads), 25769803776))
-        with patch.object(data, "ownership_read", side_effect=native):
+        with patch.object(deployment, "ownership_read", side_effect=native):
             with self.assertRaisesRegex(RuntimeError, "generation changed during capture"):
-                data.native_type_identity(MagicMock(), requested, capture=True)
+                deployment.native_type_identity(MagicMock(), requested, capture=True)
         self.assertEqual(len(generation_reads), 2)
 
     def test_replacement_between_initial_manifest_and_generation_queries_cannot_be_adopted(self):
         text = self.type_manifest()
-        requested = data.manifest_identity(text)
+        requested = deployment.manifest_identity(text)
         generation = [131510254310497004, 23, 25769803776]
         manifests = []
         def native(_, path):
@@ -2212,13 +2234,13 @@ class NativeOwnershipIdentityTests(ProjectFiles):
                 generation[1] += 1
             manifests.append(path)
             return {"Manifest": text}
-        with patch.object(data, "ownership_read", side_effect=native):
+        with patch.object(deployment, "ownership_read", side_effect=native):
             with self.assertRaisesRegex(RuntimeError, "generation changed during capture"):
-                data.native_type_identity(MagicMock(), requested, capture=True)
+                deployment.native_type_identity(MagicMock(), requested, capture=True)
 
     def test_missing_ambiguous_malformed_and_staging_generations_grant_no_type_authority(self):
         text = self.type_manifest()
-        requested = data.manifest_identity(text)
+        requested = deployment.manifest_identity(text)
         valid = store_generation(requested)
         invalid = [None, {}, {"StoreFiles": []}, {**valid, "StoreFiles": valid["StoreFiles"] * 2},
                    {**valid, "ContinuationToken": "more"}]
@@ -2233,14 +2255,14 @@ class NativeOwnershipIdentityTests(ProjectFiles):
             item["StoreFiles"][0]["FileVersion"] = version
             invalid.append(item)
         for value in invalid:
-            with self.subTest(value=value), patch.object(data, "ownership_read", side_effect=lambda _, path:
+            with self.subTest(value=value), patch.object(deployment, "ownership_read", side_effect=lambda _, path:
                             value if path.startswith("/ImageStore/") else {"Manifest": text}):
                 with self.assertRaisesRegex(RuntimeError, "generation|FileVersion"):
-                    data.native_type_identity(MagicMock(), requested, capture=True)
+                    deployment.native_type_identity(MagicMock(), requested, capture=True)
 
     def test_loss_of_generation_metadata_at_teardown_retains_the_original_type(self):
         text = self.type_manifest()
-        requested = data.manifest_identity(text)
+        requested = deployment.manifest_identity(text)
         valid = store_generation(requested)
         for unavailable in ({"StoreFiles": []}, {**valid, "StoreFiles": valid["StoreFiles"] * 2}):
             with self.subTest(unavailable=unavailable):
@@ -2248,57 +2270,56 @@ class NativeOwnershipIdentityTests(ProjectFiles):
                 allocation = MagicMock()
                 result = {"application": "fabric:/Owned", "type_name": requested.name,
                           "version": requested.version, "errors": [], "cleanup": {}}
-                with patch.object(data, "ownership_read", side_effect=lambda _, path:
+                with patch.object(deployment, "ownership_read", side_effect=lambda _, path:
                                   current if path.startswith("/ImageStore/") else {"Manifest": text}):
-                    original = data.native_type_identity(allocation, requested, capture=True)
+                    original = deployment.native_type_identity(allocation, requested, capture=True)
                     current = unavailable
-                    data.cleanup_data_deployment(allocation, result,
-                        {"provision": "accepted", "create": "not_requested"}, original, None, None)
+                    self.cleanup_original(allocation, result,
+                        {"provision": "accepted", "create": "not_requested"}, original)
                 allocation.sf.assert_not_called()
                 self.assertIn("generation unavailable/ambiguous", result["cleanup"]["deployment"])
                 self.assertEqual(result["cleanup"]["retained_for_recovery"]["original_native_type_generation"],
                                  original.native_generation)
 
     def test_content_only_identity_cannot_be_promoted_into_cleanup_authority(self):
-        requested = data.manifest_identity(self.type_manifest())
+        requested = deployment.manifest_identity(self.type_manifest())
         allocation = MagicMock()
         result = {"application": "fabric:/Owned", "type_name": requested.name, "version": requested.version,
                   "errors": [], "cleanup": {}}
-        with patch.object(data, "ownership_read") as read:
+        with patch.object(deployment, "ownership_read") as read:
             with self.assertRaisesRegex(RuntimeError, "manifest-only adoption"):
-                data.native_type_identity(allocation, requested)
-            data.cleanup_data_deployment(allocation, result,
-                {"provision": "accepted", "create": "not_requested"}, requested, None, None)
+                deployment.native_type_identity(allocation, requested)
+            self.cleanup_original(allocation, result,
+                {"provision": "accepted", "create": "not_requested"}, requested)
         read.assert_not_called()
         allocation.sf.assert_not_called()
         self.assertIn("refuse manifest-only cleanup", result["cleanup"]["deployment"])
 
     def test_explicit_rejection_revokes_authority_even_if_a_matching_identity_was_supplied(self):
-        original_type = data.TypeIdentity("Type", "1.1", "a" * 64, "b" * 64)
-        original_app = data.ApplicationIdentity("fabric:/Owned", original_type, "c" * 64, "Type_App1")
+        original_type = deployment.TypeIdentity("Type", "1.1", "a" * 64, "b" * 64)
+        original_app = deployment.ApplicationIdentity("fabric:/Owned", original_type, "c" * 64, "Type_App1")
         for stage in ("provision", "create"):
             result = {"application": "fabric:/Owned", "type_name": "Type", "version": "1.1",
                       "errors": [], "cleanup": {}}
             allocation = MagicMock()
             outcomes = {"provision": "accepted", "create": "accepted"}
             outcomes[stage] = "rejected"
-            with patch.object(data, "ownership_read") as read:
-                data.cleanup_data_deployment(allocation, result, outcomes,
-                                             original_type, original_app, None)
+            with patch.object(deployment, "ownership_read") as read:
+                self.cleanup_original(allocation, result, outcomes, original_type, original_app)
             allocation.sf.assert_not_called()
             read.assert_not_called()
             self.assertIn("cannot grant original", result["cleanup"]["deployment"])
 
     def test_missing_native_instance_cannot_be_substituted_by_a_copied_application_parameter(self):
-        expected = data.TypeIdentity("Type", "1.1", "a" * 64, "b" * 64)
+        expected = deployment.TypeIdentity("Type", "1.1", "a" * 64, "b" * 64)
         allocation = MagicMock()
         app = {"Id": "Owned", "Name": "fabric:/Owned", "TypeName": "Type", "TypeVersion": "1.1", "Status": "Ready",
                "Parameters": [{"Key": "FubeDataCreationCapability", "Value": "c" * 64}]}
-        with patch.object(data, "ownership_read", side_effect=lambda _, path:
+        with patch.object(deployment, "ownership_read", side_effect=lambda _, path:
                           None if path.startswith("/Nodes/") else app), \
-             patch.object(data, "native_type_identity", return_value=expected):
+             patch.object(deployment, "native_type_identity", return_value=expected):
             with self.assertRaisesRegex(RuntimeError, "unavailable/ambiguous"):
-                data.native_application_identity(allocation, "fabric:/Owned", expected, "c" * 64)
+                deployment.native_application_identity(allocation, "fabric:/Owned", expected, "c" * 64)
 
     def test_native_ownership_reader_distinguishes_404_absence_from_unavailable_queries(self):
         allocation = MagicMock()
@@ -2307,14 +2328,14 @@ class NativeOwnershipIdentityTests(ProjectFiles):
                     if status == 404 else {"Name": "Owned"})
             allocation.execute.return_value = json.dumps({"status": status, "body": body})
             if status in (200, 204, 404):
-                self.assertEqual(data.ownership_read(allocation, "/Applications/Owned"),
+                self.assertEqual(deployment.ownership_read(allocation, "/Applications/Owned"),
                                  {"Name": "Owned"} if status == 200 else None)
             else:
                 with self.assertRaisesRegex(RuntimeError, "query failed"):
-                    data.ownership_read(allocation, "/Applications/Owned")
+                    deployment.ownership_read(allocation, "/Applications/Owned")
         allocation.execute.return_value = json.dumps({"status": 404, "body": {"Name": "not-an-error"}})
         with self.assertRaisesRegex(RuntimeError, "absence is not established"):
-            data.ownership_read(allocation, "/Applications/Owned")
+            deployment.ownership_read(allocation, "/Applications/Owned")
 
 
 class WireDeliveryTests(unittest.TestCase):
@@ -2781,18 +2802,18 @@ class ExecutedImageStoreContractTests(unittest.TestCase):
         prefix=f'<ApplicationManifest xmlns="{data.runtime.NS}" ApplicationTypeName="TestType" ApplicationTypeVersion="1.1"><Parameters><Parameter Name="FubeDataTypeCapability" DefaultValue="{"a"*64}"/></Parameters>'
         explicit=prefix+'<DefaultServices><Service Name="Bootstrap" ServicePackageActivationMode="SharedProcess"><StatefulService ServiceTypeName="Type" TargetReplicaSetSize="1" MinReplicaSetSize="1"><SingletonPartition/></StatefulService></Service></DefaultServices></ApplicationManifest>'
         omitted=explicit.replace(' ServicePackageActivationMode="SharedProcess"','').replace(' TargetReplicaSetSize="1"','').replace(' MinReplicaSetSize="1"','')
-        self.assertEqual(data.manifest_identity(explicit),data.manifest_identity(omitted))
+        self.assertEqual(deployment.manifest_identity(explicit),deployment.manifest_identity(omitted))
         for changed in [explicit.replace('MinReplicaSetSize="1"','MinReplicaSetSize="2"'),
                         explicit.replace('SharedProcess','ExclusiveProcess'),
                         explicit.replace('ServiceTypeName="Type"','ServiceTypeName="Other"')]:
-            self.assertNotEqual(data.manifest_identity(explicit),data.manifest_identity(changed))
+            self.assertNotEqual(deployment.manifest_identity(explicit),deployment.manifest_identity(changed))
 
     def test_native_upload_absence_is_independent_read_only_and_exact_container_bound(self):
         allocation=MagicMock()
         allocation.verify.return_value="cid"
-        upload=data.UploadOwnership("/var/lib/sf-node/fube-data-"+"1"*32,"cid",(1,2),(1,3),(1,4),"a"*64)
+        upload=deployment.UploadOwnership("/var/lib/sf-node/fube-data-"+"1"*32,"cid",(1,2),(1,3),(1,4),"a"*64)
         allocation.execute.return_value=json.dumps({"status":404,"body":None})
-        proof=data.verify_image_store_upload_absent(allocation,upload)
+        proof=deployment.verify_image_store_upload_absent(allocation,upload)
         self.assertTrue(proof["absence_verified"])
         self.assertEqual(proof["path"],"fube-data-"+"1"*32)
         allocation.sf.assert_not_called()
@@ -2800,10 +2821,10 @@ class ExecutedImageStoreContractTests(unittest.TestCase):
                       {"status":204,"body":None},{"status":503,"body":None}]:
             allocation.execute.return_value=json.dumps(reply)
             with self.assertRaises(RuntimeError):
-                data.verify_image_store_upload_absent(allocation,upload)
+                deployment.verify_image_store_upload_absent(allocation,upload)
         allocation.verify.return_value="replacement"
         with self.assertRaises(RuntimeError):
-            data.verify_image_store_upload_absent(allocation,upload)
+            deployment.verify_image_store_upload_absent(allocation,upload)
 
     def test_non_pull_request_ci_has_no_fabricated_merge_commit(self):
         bundle=MagicMock(source_revision="a"*40,manifest_sha256="b"*64)
@@ -2820,28 +2841,28 @@ class ExecutedImageStoreContractTests(unittest.TestCase):
         root=ET.fromstring(text)
         parameters=root.find(f"{{{data.runtime.NS}}}Parameters")
         parameters[:]=list(reversed(list(parameters)))
-        self.assertEqual(data.manifest_identity(text),data.manifest_identity(ET.tostring(root,encoding="unicode")))
+        self.assertEqual(deployment.manifest_identity(text),deployment.manifest_identity(ET.tostring(root,encoding="unicode")))
         parameters[0].set("DefaultValue","different")
-        self.assertNotEqual(data.manifest_identity(text),data.manifest_identity(ET.tostring(root,encoding="unicode")))
+        self.assertNotEqual(deployment.manifest_identity(text),deployment.manifest_identity(ET.tostring(root,encoding="unicode")))
 
     def test_native_empty_404_is_scoped_to_the_pinned_manifest_query(self):
         allocation=MagicMock()
         allocation.execute.return_value=json.dumps({"status":404,"body":None})
         path="/ImageStore/Store%2FFubeDataExampleType%2FApplicationManifest.1.1.xml?api-version=6.2"
-        self.assertIsNone(data.ownership_read(allocation,path))
+        self.assertIsNone(deployment.ownership_read(allocation,path))
         for invalid in ["/Applications/FubeDataExample?api-version=6.0",
                         "/ImageStore/Store?api-version=6.2",
                         "/ImageStore/Store%2FFubeDataExampleType%2FApplicationManifest.1.1.xml?api-version=6.0"]:
             with self.assertRaises(RuntimeError):
-                data.ownership_read(allocation,invalid)
+                deployment.ownership_read(allocation,invalid)
 
     def test_empty_404_never_becomes_positive_original_generation_proof(self):
         allocation=MagicMock()
         allocation.execute.return_value=json.dumps({"status":404,"body":None})
-        expected=data.TypeIdentity("FubeDataExampleType","1.1","a"*64,"b"*64)
-        self.assertIsNone(data.native_type_generation(allocation,expected,allow_absent=True))
+        expected=deployment.TypeIdentity("FubeDataExampleType","1.1","a"*64,"b"*64)
+        self.assertIsNone(deployment.native_type_generation(allocation,expected,allow_absent=True))
         with self.assertRaisesRegex(RuntimeError,"positive native"):
-            data.native_type_generation(allocation,expected)
+            deployment.native_type_generation(allocation,expected)
 
 
 if __name__ == "__main__":

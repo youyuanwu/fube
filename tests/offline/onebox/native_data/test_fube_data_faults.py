@@ -12,7 +12,7 @@ import uuid
 from unittest.mock import MagicMock, patch
 from urllib.parse import parse_qs, urlsplit
 
-from tests.onebox.shared import data
+from tests.onebox.shared import data, deployment
 from tests.offline.onebox.native_data.test_fube_data_test import observation
 
 
@@ -553,8 +553,8 @@ class DataLossInvariantModels(unittest.TestCase):
 
 class AuxiliaryOwnershipModels(unittest.TestCase):
     def qualification(self, mixed=False, profile="rust"):
-        expected = data.TypeIdentity("OwnedType", "1.1", "c" * 64, "d" * 64, (1, 2, 3))
-        original = data.ApplicationIdentity("fabric:/Owned", expected, "e" * 64, "OwnedType_App1")
+        expected = deployment.TypeIdentity("OwnedType", "1.1", "c" * 64, "d" * 64, (1, 2, 3))
+        original = deployment.ApplicationIdentity("fabric:/Owned", expected, "e" * 64, "OwnedType_App1")
         allocation = MagicMock()
         allocation.sf.return_value = "[]"
         qualification = data.Qualification(allocation, MagicMock(),
@@ -568,8 +568,8 @@ class AuxiliaryOwnershipModels(unittest.TestCase):
 
     def test_same_capability_on_recreated_application_does_not_authorize_auxiliary_mutation(self):
         qualification, original = self.qualification()
-        replacement = data.replace(original, native_application_id="OwnedType_App2")
-        with patch.object(data, "native_application_identity", return_value=replacement), \
+        replacement = deployment.replace(original, native_application_id="OwnedType_App2")
+        with patch.object(deployment, "native_application_identity", return_value=replacement), \
              patch.object(data, "create_data_service") as create:
             with self.assertRaisesRegex(RuntimeError, "instance/capability drift"):
                 qualification.create_auxiliary(False, {})
@@ -589,12 +589,12 @@ class AuxiliaryOwnershipModels(unittest.TestCase):
             self.assertTrue(record["service"].startswith("fabric:/Owned/DataLossChanged"))
             self.assertEqual(args[2], record["service"])
             raise TimeoutError("modeled lost native create reply")
-        with patch.object(data, "native_application_identity", return_value=original), \
+        with patch.object(deployment, "native_application_identity", return_value=original), \
              patch.object(data, "create_data_service", side_effect=lose_response):
             with self.assertRaisesRegex(TimeoutError, "lost native create"):
                 qualification.create_auxiliary(True, evidence)
         record = qualification.auxiliaries[0]
-        with patch.object(data, "native_application_identity", return_value=original):
+        with patch.object(deployment, "native_application_identity", return_value=original):
             with self.assertRaisesRegex(RuntimeError, "no captured partition"):
                 qualification.cleanup_auxiliary(record)
         self.assertFalse(any(call.args[:2] == ("service", "delete")
@@ -613,7 +613,7 @@ class AuxiliaryOwnershipModels(unittest.TestCase):
                 value = observation(False)
                 value.update(service=record["service"], partition=PARTITION)
                 return value
-            with patch.object(data, "native_application_identity", return_value=original), \
+            with patch.object(deployment, "native_application_identity", return_value=original), \
                  patch.object(data, "create_data_service", return_value={}) as create, \
                  patch.object(qualification, "wait", side_effect=observe) as wait, \
                  patch.object(qualification, "auxiliary_partition", return_value=PARTITION):
@@ -629,7 +629,7 @@ class AuxiliaryOwnershipModels(unittest.TestCase):
         description = {"http_status": 200, "body": {"Name": SERVICE, "ServiceKind": "Stateful"}}
         partitions = {"http_status": 200, "body": {"Items": [
             {"ServiceKind": "Stateful", "PartitionInformation": {"Id": OPERATION}}]}}
-        with patch.object(data, "native_application_identity", return_value=original), \
+        with patch.object(deployment, "native_application_identity", return_value=original), \
              patch.object(data, "native_management", side_effect=[description, partitions]) as native:
             with self.assertRaisesRegex(RuntimeError, "name reused"):
                 qualification.cleanup_auxiliary(auxiliary)
@@ -655,7 +655,7 @@ class AuxiliaryOwnershipModels(unittest.TestCase):
             order.append("absence")
             return True
         with patch.object(data, "cancel_fas", side_effect=cancel), \
-             patch.object(data, "native_application_identity", return_value=original), \
+             patch.object(deployment, "native_application_identity", return_value=original), \
              patch.object(qualification, "auxiliary_partition", side_effect=check), \
              patch.object(data.runtime, "wait_condition", side_effect=wait), \
              patch.object(data, "request", return_value=(404, {})):

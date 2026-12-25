@@ -332,8 +332,12 @@ python3 -m tests.onebox.txn run "$run/bundle" --name "$name" \
   --owner-file "$run/owner" --report "$run/report.json"
 ```
 
-Use a new report path on each attempt. The runner removes its application
-and type, **not the onebox**. After verifying ownership, including on failure:
+Use a new private report path on each attempt. The runner uses the same
+[owned deployment](../../tests/onebox/shared/deployment.py) as V1 and the
+hardened runtime suite. A pass requires original application, type, staging
+and ImageStore upload absence. An unconfirmed identity fails cleanup rather
+than authorizing deletion by name. The runner does **not** destroy the
+onebox. After verifying ownership, including on failure:
 
 ```sh
 python3 scripts/onebox_ctl.py destroy "$name" --confirm "$name"

@@ -726,8 +726,16 @@ container/volume/network absence during teardown. Missing/failed/skipped work
 or cleanup cannot become green. The final gate checks job outcomes, including
 all independent Rust/Python checks and standalone native acceptance.
 
-Legacy dispatch reuses the strict outer/nested loaders and
-`NativeDataDeploymentPolicy`, including both package versions. The direct
+V1, the hardened legacy runtime and the standalone V2 workload share
+[application deployment](../tests/onebox/shared/deployment.py). Each install
+checks the original allocation, reserves and verifies upload staging, then
+captures the provisioned manifest generation and native application instance.
+Cleanup requires those original identities, not just matching names or
+parameters. Ambiguous mutations without original proof retain resources for
+recovery and fail the run. Keep deployment reports private.
+
+Legacy dispatch uses the strict outer/nested loaders and
+`NativeDataDeploymentPolicy` to supply both package versions. The direct
 nested-bundle `tests.onebox.shared.runtime` CLI is not a substitute for this hardened
 CI adapter. Use `--profile full` above for local combined qualification.
 `python3 -m tests.onebox.shared.ci --help` describes input verification, legacy
