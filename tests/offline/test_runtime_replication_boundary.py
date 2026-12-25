@@ -60,6 +60,10 @@ class RuntimeReplicationBoundary(unittest.TestCase):
             self.assertNotRegex(source.read_text(), r"\bfube_data\b", str(source))
 
     def test_transaction_consumers_have_no_lower_implementation_hooks(self):
+        log = self.ids["fube-log"]
+        self.assertIn(log, self.normal_dependencies(self.ids["fube-txn"]))
+        for package in ("fube-data", "fube-runtime", "fube-txn", "fube-store"):
+            self.assertNotIn(self.ids[package], self.production_closure("fube-log"))
         store = self.normal_dependencies(self.ids["fube-store"])
         self.assertIn(self.ids["fube-txn"], store)
         self.assertNotIn(self.ids["fube-data"], store)

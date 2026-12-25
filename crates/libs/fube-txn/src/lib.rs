@@ -44,6 +44,7 @@ mod kernel;
 mod provider;
 mod replicator;
 mod runtime;
+pub mod storage;
 mod transaction;
 mod types;
 

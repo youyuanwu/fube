@@ -2,8 +2,9 @@
 
 [`fube-log`](../../crates/libs/fube-log) implements the Linux x86-64 KTL RVD
 1.1 file layout, not an alternative application log format. Its blocking APIs
-operate on single offline physical files. Neither the [V2 replicator](FubeTxn.md)
-nor [TStore](FubeStore.md) uses disk storage yet.
+operate on single offline physical files. The [standalone V2 physical
+log](FubeTxn.md#standalone-physical-log) stores frames in KTL logical streams.
+The V2 replica runtime and [TStore](FubeStore.md) remain volatile.
 
 ## Container boundaries
 
@@ -85,6 +86,9 @@ does not prove that a hole punch finished. Successful open syncs the verified
 file before naming the recovered records as completed in a subsequent write.
 
 For default streams, `append` continues with the recovered ASN versions.
+`recovered_logical_stream(id)` borrows a marked stream for inspection under
+the exclusive lock. Writes are blocked by the borrow, so a higher layer can
+validate its own frames before asking for a mutable stream.
 For an existing logical stream, call `writer.resume_logical_stream(id)`.
 The starting position is the last marker (zero without a marker), and the
 next operation ID is one greater than the highest recovered operation,

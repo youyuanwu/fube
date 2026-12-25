@@ -6,6 +6,8 @@ the [classic V1 replicator](FubeData.md). The service supplies providers;
 V2 supplies the transaction decision, ordered replay and checkpoint protocol.
 The [deployed workload](#onebox-workload) runs three Rust replicas under
 native Service Fabric (SF), not a mix of Rust and native V2 engines.
+The [standalone physical log](#standalone-physical-log) is a separate blocking
+storage API, not a persisted replica profile.
 
 ## Ownership
 
@@ -258,6 +260,73 @@ failure. A failed live flush is **not** acknowledged. Live ACK does not
 require transaction commit or Apply. The volatile writer settles contiguous
 flushes inline and releases each V1 capture before polling again. Native
 asynchronous storage can overlap outstanding acknowledgments.
+
+## Standalone physical log
+
+[`fube_txn::storage`](../../crates/libs/fube-txn/src/storage.rs) writes and
+reads V2 frames over [KTL logical streams](FubeLog.md). It is independent of
+the service runtime. Run it off the service reactor. Use the container and
+stream UUIDs consistently across opens.
+
+```rust
+use fube_log::{Geometry, RvdContainer, RvdWriter};
+use fube_txn::{storage::{PhysicalLogReader, PhysicalLogWriter, RecordData}, Result};
+use std::path::Path;
+use uuid::Uuid;
+
+fn example(path: &Path, log_id: Uuid, stream_id: Uuid) -> Result<()> {
+    let mut file = RvdWriter::create_sparse(path, log_id, "V2", 256 << 20, Geometry::default())?;
+    let mut writer = PhysicalLogWriter::create(&mut file, stream_id)?;
+    let barrier = writer.append(RecordData::Barrier(1))?;
+    let end = writer.flush()?;
+    drop(file);
+
+    let log = RvdContainer::open(path, log_id)?;
+    let recovered = log.recover_physical_log()?.expect("marked bootstrap");
+    let reader = PhysicalLogReader::new(log.open_logical_stream(&recovered.directory, stream_id)?);
+    reader.validate()?;
+    assert_eq!(reader.read_previous(end)?, Some(barrier));
+    Ok(())
+}
+```
+
+`create` writes Indexing, UpdateEpoch, BeginCheckpoint, Barrier, EndCheckpoint
+and CompleteCheckpoint at the first marker, then marks Recovered separately.
+The resulting seven frames occupy 700 bytes. The memory log and standalone
+writer share the [physical frame codec](../../crates/libs/fube-txn/src/storage/codec.rs).
+V2 byte positions are offsets in the logical stream, **not** RVD physical
+addresses or ASNs. Every frame advances its PSN. Ordinary transaction records
+and barriers advance the LSN; UpdateEpoch and physical records reuse it.
+`append` returns the assigned record, not a commit receipt. `flush` returns
+the exclusive **byte** boundary of the marked batch. Dropping does not flush.
+An admitted I/O failure is uncertain and fences that writer.
+
+`read_at` and `read_previous` check the leading and trailing little-endian
+length words, bounded inherited sections, nullable segmented operation data
+and backward offsets. The reader returns absolute positions. `records()`
+scans forward with bounded read-ahead. `validate()` additionally checks the
+sequence and link history, including transaction parents, the earliest
+pending Begin and the checkpoint and truncation anchors. Inspecting a log
+does not advance the process transaction-ID generator.
+
+For continuation, use `RvdWriter::resume` followed by
+`PhysicalLogWriter::resume(&mut file, stream_id)`. V2 validates the marked
+history while holding the KTL writer lock. It reconstructs physical links,
+open transaction positions and checkpoint stages, not service transactions
+or provider objects. An EndCheckpoint without CompleteCheckpoint remains
+pending; the writer never claims to have published provider state. A
+RemovingState history cannot resume. The standalone writer requires the
+untrimmed prefix. A TruncateHead record advances the V2 head identity, not
+the KTL storage boundary. Atomic operations, backup history, false-progress
+undo and persisted service Open are outside this API.
+
+The layout follows SF `logrecordlib/LogRecord.cpp` and its derived record
+classes, and `loggingreplicator/LogManager.cpp` and `PhysicalLogWriter.cpp`.
+The [storage tests](../../crates/libs/fube-txn/tests/storage.rs) exercise
+forward and reverse reads, restarts with pending transactions and checkpoint
+publication, damaged frames inside valid KTL data, log exhaustion and abrupt
+process exit partway through an unmarked frame. These are Rust storage
+checks, not a native V2 mount or crash recovery of a running replica.
 
 ## Failures and limits
 

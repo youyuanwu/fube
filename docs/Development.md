@@ -275,6 +275,7 @@ CARGO_BUILD_JOBS=1 cargo test --locked -p fube-core -p fube-runtime -- --test-th
 CARGO_BUILD_JOBS=1 cargo test --locked -p fube-data -p fube-txn -p fube-rap-test-support -p rust-runtime-app -- --test-threads=1
 CARGO_BUILD_JOBS=1 cargo test --locked -p fube-txn --test public_runtime -- --test-threads=1
 CARGO_BUILD_JOBS=1 cargo test --locked -p fube-log -- --test-threads=1
+CARGO_BUILD_JOBS=1 cargo test --locked -p fube-txn --test storage -- --test-threads=1
 CARGO_BUILD_JOBS=1 cargo test --locked -p fube-store -- --test-threads=1
 python3 -m unittest tests.offline.test_runtime_replication_boundary -v
 ```

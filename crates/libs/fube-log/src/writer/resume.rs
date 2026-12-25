@@ -83,7 +83,9 @@ impl RvdWriter {
         Ok(writer)
     }
 
-    pub(crate) fn recovered_logical_stream(&self, id: Uuid) -> Result<LogicalLogReader<'_>> {
+    /// Inspect a stream's marked prefix without releasing exclusive ownership.
+    /// The borrow prevents writes until inspection finishes.
+    pub fn recovered_logical_stream(&self, id: Uuid) -> Result<LogicalLogReader<'_>> {
         self.check_writer()?;
         let last = self.last.ok_or(ErrorKind::NotFound)?;
         let directory = self.log.recover_stream_directory(last.lsn)?;
