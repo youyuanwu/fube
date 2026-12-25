@@ -58,6 +58,7 @@ async fn durable_with_size(
     };
     let files = StateManagerCheckpoint::recover(&file.0, id, 1, &plan).unwrap();
     let vector = plan.info().vector.clone();
+    let completed = crate::kernel::memory_log::Checkpoint::recovered(&reader, plan.info()).unwrap();
     let writer = AsyncPhysicalLogWriter::resume(container, file.2)
         .await
         .unwrap();
@@ -84,6 +85,7 @@ async fn durable_with_size(
     manager.configure_checkpoints(policy);
     manager.log.install_durable(DurableLog {
         writer,
+        completed,
         registry,
         files,
         checkpoints: manager.checkpoints().unwrap().clone(),
@@ -377,6 +379,52 @@ async fn head_stays_before_the_completed_checkpoints_pending_begin_even_after_co
     })
     .unwrap();
     assert_eq!(redo, [(8, 12), (9, 12), (14, 14)]);
+}
+
+#[tokio::test]
+async fn durable_reader_pins_marked_history_until_release_without_stopping_writes() {
+    use crate::kernel::copy_codec::{CopyContext, CopyMode};
+    let (manager, point, file) = durable_with_size(ProcessingRole::Primary, 8 << 20).await;
+    let log = &manager.log.inner;
+    let target = CopyContext::volatile_null(1);
+    let (mode, pin) = log.select_durable_copy(1, &target).unwrap();
+    assert!(matches!(mode, CopyMode::Full(_)));
+    let pin = pin.unwrap();
+    let position = pin.checkpoint.reader_position;
+    for key in 1..=6 {
+        pressure(&manager, &point, key, true).await;
+        if key % 2 == 0 {
+            checkpoint(&manager).await.processing.wait().await;
+        }
+    }
+    assert!(log.durable_context(1).unwrap().head > 0);
+    let records = pin.read(position).await.unwrap();
+    assert_eq!(records[0].position, position);
+    assert_eq!(records.last().unwrap().next_position, pin.end);
+    assert!(records.iter().all(|r| r.lsn <= 1));
+    let (_, latest) = log.select_durable_copy(1, &target).unwrap();
+    let latest = latest.unwrap();
+    assert_eq!(latest.checkpoint.lsn, manager.tail());
+    assert!(latest.checkpoint.reader_position > position);
+    drop(pin);
+    pressure(&manager, &point, 7, true).await;
+    assert!(latest.read(position).await.is_err());
+    assert!(latest.read(latest.checkpoint.reader_position).await.is_ok());
+    assert!(manager
+        .information(InformationEvent::Closed)
+        .unwrap()
+        .result
+        .wait()
+        .await
+        .is_ok());
+    assert!(latest
+        .read(latest.checkpoint.reader_position)
+        .await
+        .is_err());
+    let container = RvdWriter::resume(&file.0.join("log"), file.1).unwrap();
+    let reader = PhysicalLogReader::new(container.recovered_logical_stream(file.2).unwrap());
+    assert!(reader.start() > position && reader.start() <= latest.checkpoint.reader_position);
+    reader.validate().unwrap();
 }
 
 #[tokio::test]

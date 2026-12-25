@@ -87,9 +87,15 @@ impl LogManager {
             log.release_before(position);
         }
         let disk = log.durable.as_mut().unwrap();
+        disk.marked_end = record.next_position;
         match frame.kind {
-            PhysicalRecord::EndCheckpoint => *disk.registry.marked.lock().unwrap() = Some(record),
-            PhysicalRecord::CompleteCheckpoint => disk.last_begin = frame.begin,
+            PhysicalRecord::EndCheckpoint => {
+                disk.preparing.as_mut().ok_or(Error::Closed)?.stable = frame.stable;
+                *disk.registry.marked.lock().unwrap() = Some(record);
+            }
+            PhysicalRecord::CompleteCheckpoint => {
+                disk.completed = disk.preparing.take().ok_or(Error::Closed)?;
+            }
         }
         Ok(())
     }
@@ -107,10 +113,10 @@ impl LogManager {
             let index = log.flushed;
             let lsn = log.ordered[index - 1].node.lsn();
             let disk = log.durable.as_ref().unwrap();
-            let Some((begin, data)) = disk.checkpoints.durable_checkpoint_on_barrier(
+            let Some((begin, checkpoint)) = disk.checkpoints.durable_checkpoint_on_barrier(
                 lsn,
                 writer,
-                disk.last_begin,
+                disk.completed.begin_position,
                 &disk.vector,
             )?
             else {
@@ -122,24 +128,38 @@ impl LogManager {
             log.requested += 1;
             Ok(Some((
                 begin,
-                data,
+                checkpoint,
                 log.durable.as_ref().unwrap().registry.clone(),
             )))
         })?;
-        let Some((begin, data, registry)) = selected else {
+        let Some((begin, checkpoint, registry)) = selected else {
             return Ok(());
         };
         let result = async {
+            let data = RecordData::BeginCheckpoint {
+                vector: checkpoint.vector.clone(),
+                earliest_pending: (checkpoint.reader_position != position)
+                    .then_some(checkpoint.reader_position),
+                epoch: checkpoint.starting_epoch,
+                periodic_times: (0, 0),
+            };
             let (record, receipt) = writer.submit_ordered(data, Some(begin.node.lsn()), None)?;
             if record.position != position || receipt.await? != record.next_position {
                 return Err(Error::InvalidInput("invalid BeginCheckpoint marker").uncertain());
             }
             *registry.marked.lock().unwrap() = Some(record);
-            Ok(())
+            self.state
+                .lock()
+                .unwrap()
+                .durable
+                .as_mut()
+                .unwrap()
+                .preparing = Some(checkpoint);
+            Ok(writer.tail_position())
         }
         .await;
         self.publish_durable(manager, 1, result.clone());
-        result
+        result.map(|_| ())
     }
 
     // Only called between fully settled batches. Thus every index visible
@@ -183,13 +203,10 @@ impl LogManager {
             if receipt.await? != trim.next_position {
                 return Err(Error::InvalidInput("invalid TruncateHead marker").uncertain());
             }
-            self.state
-                .lock()
-                .unwrap()
-                .durable
-                .as_mut()
-                .unwrap()
-                .pending_head = Some((trim.lsn, position));
+            let mut state = self.state.lock().unwrap();
+            let disk = state.durable.as_mut().unwrap();
+            disk.head = writer.head();
+            disk.pending_head = Some((trim.lsn, position));
         }
         Ok(())
     }
@@ -215,6 +232,13 @@ impl LogManager {
                 let reclaim = durable
                     .pending_head
                     .filter(|(lsn, _)| manager.stable() >= *lsn && !manager.faults.is_closing())
+                    .filter(|(_, position)| {
+                        durable
+                            .readers
+                            .iter()
+                            .filter_map(|r| r.upgrade())
+                            .all(|r| r.checkpoint.reader_position >= *position)
+                    })
                     .map(|(_, position)| position);
                 let boundary = durable
                     .frame
@@ -279,7 +303,7 @@ impl LogManager {
                             if disk
                                 .checkpoints
                                 .policy
-                                .checkpoint_due(record.next_position, disk.last_begin)
+                                .checkpoint_due(record.next_position, disk.completed.begin_position)
                             {
                                 checkpoint = Some(record.next_position);
                                 break;
@@ -342,7 +366,7 @@ impl LogManager {
                 if let Some(position) = reclaim.take() {
                     self.state.lock().unwrap().release_before(position);
                 }
-                self.publish_durable(manager, index + 1 - completed, Ok(()));
+                self.publish_durable(manager, index + 1 - completed, Ok(end));
                 completed = index + 1;
             }
             if let Some(error) = failure {
@@ -373,8 +397,12 @@ impl LogManager {
         }
     }
 
-    fn publish_durable(&self, manager: &LoggingReplicator, count: usize, result: Result<()>) {
-        let launch = self.state.lock().unwrap().publish(manager, count, result);
+    fn publish_durable(&self, manager: &LoggingReplicator, count: usize, result: Result<u64>) {
+        let launch = {
+            let mut log = self.state.lock().unwrap();
+            let result = result.map(|end| log.durable.as_mut().unwrap().marked_end = end);
+            log.publish(manager, count, result)
+        };
         self.changed.notify_waiters();
         if launch {
             manager.start_dispatch();

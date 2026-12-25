@@ -7,8 +7,9 @@
 use super::*;
 use crate::{
     kernel::{
-        identity, log_manager::PendingRemoval, state_manager::RecoveryLifetime,
-        transactional_replicator::TransactionalReplicator, RecoveredProviders,
+        identity, log_manager::PendingRemoval, memory_log::Checkpoint,
+        state_manager::RecoveryLifetime, transactional_replicator::TransactionalReplicator,
+        RecoveredProviders,
     },
     storage::{
         codec::logical_kind, AsyncPhysicalLogWriter, PhysicalLogReader, RecordData, Recovery,
@@ -17,6 +18,46 @@ use crate::{
 };
 use fube_log::RvdWriter;
 use uuid::Uuid;
+
+impl Checkpoint {
+    pub(in crate::kernel) fn recovered(
+        reader: &PhysicalLogReader<'_>,
+        info: &RecoveryInfo,
+    ) -> Result<Self> {
+        let begin = reader
+            .read_at(info.begin_checkpoint)?
+            .ok_or(Error::InvalidInput("missing copy BeginCheckpoint"))?;
+        let end = reader
+            .read_at(info.end_checkpoint)?
+            .ok_or(Error::InvalidInput("missing copy EndCheckpoint"))?;
+        let (RecordData::BeginCheckpoint { vector, .. }, RecordData::EndCheckpoint { stable, .. }) =
+            (begin.data, end.data)
+        else {
+            return Err(Error::InvalidInput("invalid copy checkpoint anchors"));
+        };
+        let starting_lsn = if info.replay_start == info.begin_checkpoint {
+            info.checkpoint_lsn
+        } else {
+            let pending = reader
+                .read_at(info.replay_start)?
+                .ok_or(Error::InvalidInput("missing copy replay anchor"))?;
+            if pending.lsn <= 0 || !matches!(pending.data, RecordData::Begin { single: false, .. })
+            {
+                return Err(Error::InvalidInput("invalid copy replay anchor"));
+            }
+            pending.lsn - 1
+        };
+        Ok(Self {
+            lsn: info.checkpoint_lsn,
+            starting_lsn,
+            starting_epoch: info.replay_epoch,
+            vector,
+            begin_position: info.begin_checkpoint,
+            reader_position: info.replay_start,
+            stable,
+        })
+    }
+}
 
 impl LoggingReplicator {
     // The plan borrows the locked stream throughout redo. Run on a blocking
@@ -56,6 +97,7 @@ impl LoggingReplicator {
         replicator.open_for_callbacks();
         let providers = RecoveredProviders::restore(state.clone(), lifetime, &plan).await?;
         let vector = info.vector.clone();
+        let completed = Checkpoint::recovered(&reader, info)?;
         let complete = info.complete_checkpoint.is_none();
         let mut writer = AsyncPhysicalLogWriter::resume(container, stream).await?;
         if complete {
@@ -66,6 +108,7 @@ impl LoggingReplicator {
         }
         manager.log.install_durable(DurableLog {
             writer,
+            completed,
             registry: state.registry.clone(),
             files,
             checkpoints: replicator.checkpoints().clone(),

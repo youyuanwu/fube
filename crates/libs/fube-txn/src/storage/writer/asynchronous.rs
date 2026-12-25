@@ -18,6 +18,30 @@ struct Request {
     receipt: oneshot::Sender<Result<u64>>,
 }
 
+struct Read {
+    position: u64,
+    end: u64,
+    reply: oneshot::Sender<Result<Vec<PhysicalRecord>>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct LogReader(mpsc::Sender<Read>);
+
+impl LogReader {
+    pub(crate) async fn read(&self, position: u64, end: u64) -> Result<Vec<PhysicalRecord>> {
+        let (reply, result) = oneshot::channel();
+        self.0
+            .send(Read {
+                position,
+                end,
+                reply,
+            })
+            .await
+            .map_err(|_| Error::Closed)?;
+        result.await.map_err(|_| Error::Closed)?
+    }
+}
+
 /// Ordered local submission to a single KTL logical stream. The caller
 /// assigns positions by submitting records; one worker owns all disk I/O.
 /// Drop drains accepted writes in the background. Use [`Self::close`] to
@@ -25,6 +49,7 @@ struct Request {
 pub struct AsyncPhysicalLogWriter {
     state: State,
     sender: mpsc::Sender<Request>,
+    reader: LogReader,
     finished: oneshot::Receiver<Result<RvdWriter>>,
 }
 
@@ -43,11 +68,20 @@ impl AsyncPhysicalLogWriter {
 
     async fn start(mut container: RvdWriter, id: Uuid, create: bool) -> Result<Self> {
         let (sender, receiver) = mpsc::channel(QUEUE_DEPTH);
+        let (reads, requests) = mpsc::channel(QUEUE_DEPTH);
         let (ready, opened) = oneshot::channel();
         let (done, finished) = oneshot::channel();
         std::thread::Builder::new()
             .name("v2-log-writer".into())
             .spawn(move || {
+                let runtime = match tokio::runtime::Builder::new_current_thread().build() {
+                    Ok(runtime) => runtime,
+                    Err(error) => {
+                        drop(container);
+                        let _ = ready.send(Err(Error::from(error)));
+                        return;
+                    }
+                };
                 let open = if create {
                     PhysicalLogWriter::create(&mut container, id)
                 } else {
@@ -64,13 +98,14 @@ impl AsyncPhysicalLogWriter {
                 if ready.send(Ok(writer.state)).is_err() {
                     return;
                 }
-                let result = run(writer.stream, receiver);
+                let result = runtime.block_on(run(writer.stream, receiver, requests));
                 let _ = done.send(result.map(|()| container));
             })?;
         let state = opened.await.map_err(|_| Error::Closed.uncertain())??;
         Ok(Self {
             state,
             sender,
+            reader: LogReader(reads),
             finished,
         })
     }
@@ -82,6 +117,10 @@ impl AsyncPhysicalLogWriter {
 
     pub(crate) fn tail_position(&self) -> u64 {
         self.state.layout.position
+    }
+
+    pub(crate) fn reader(&self) -> LogReader {
+        self.reader.clone()
     }
 
     pub(crate) fn completed_anchor(&self) -> Option<u64> {
@@ -147,9 +186,27 @@ impl AsyncPhysicalLogWriter {
     }
 }
 
-fn run(mut stream: LogicalLogWriter<'_>, mut receiver: mpsc::Receiver<Request>) -> Result<()> {
+async fn run(
+    mut stream: LogicalLogWriter<'_>,
+    mut receiver: mpsc::Receiver<Request>,
+    mut reads: mpsc::Receiver<Read>,
+) -> Result<()> {
     let mut batch = Vec::with_capacity(QUEUE_DEPTH);
-    while let Some(first) = receiver.blocking_recv() {
+    loop {
+        // Separate bounded admission keeps copy reads out of the writer's
+        // eight submission slots. Readers cannot prolong writer shutdown.
+        let first = tokio::select! {
+            request = receiver.recv() => match request {
+                Some(request) => request,
+                None => break,
+            },
+            Some(read) = reads.recv() => {
+                if !read.reply.is_closed() {
+                    let _ = read.reply.send(crate::storage::reader::read_marked_batch(&stream, read.position, read.end));
+                }
+                continue;
+            }
+        };
         batch.push(first);
         while batch.len() < QUEUE_DEPTH {
             let Ok(next) = receiver.try_recv() else { break };
@@ -173,7 +230,7 @@ fn run(mut stream: LogicalLogWriter<'_>, mut receiver: mpsc::Receiver<Request>) 
             let _ = request.receipt.send(result.clone());
         }
         if let Err(error) = result {
-            while let Some(request) = receiver.blocking_recv() {
+            while let Some(request) = receiver.recv().await {
                 let _ = request.receipt.send(Err(error.clone()));
             }
             return Err(error);
@@ -197,10 +254,12 @@ mod tests {
         let stream_id = Uuid::new_v4();
         let opened = PhysicalLogWriter::create(&mut container, stream_id).unwrap();
         let (sender, receiver) = mpsc::channel(2);
+        let (reads, requests) = mpsc::channel(1);
         let (_, finished) = oneshot::channel();
         let mut writer = AsyncPhysicalLogWriter {
             state: opened.state,
             sender,
+            reader: LogReader(reads),
             finished,
         };
 
@@ -213,9 +272,7 @@ mod tests {
             Err(Error::ResourceLimit(_))
         ));
         drop(writer);
-        std::thread::scope(|scope| {
-            scope.spawn(move || run(opened.stream, receiver).unwrap());
-        });
+        run(opened.stream, receiver, requests).await.unwrap();
         assert_eq!(first.await.unwrap(), tail.next_position);
         assert_eq!(last.await.unwrap(), tail.next_position);
         let stream = container.recovered_logical_stream(stream_id).unwrap();

@@ -18,6 +18,28 @@ fn payload() -> Vec<u8> {
 }
 
 #[test]
+fn live_reads_follow_only_marked_head_and_tail_across_blocks() {
+    let path = TempFile::new();
+    let mut writer = RvdWriter::create_sparse(&path.0, ID, "live", SIZE, GEOMETRY).unwrap();
+    let mut stream = writer.create_logical_stream(STREAM).unwrap();
+    let bytes = payload();
+    let mut output = vec![0; bytes.len() + 1];
+    stream.append(&bytes).unwrap();
+    assert_eq!(stream.read_at(0, &mut output).unwrap(), 0);
+    stream.flush_with_marker().unwrap();
+    stream.truncate_head(5).unwrap();
+    stream.append(b"x").unwrap();
+    stream.flush().unwrap();
+    assert_eq!(stream.read_at(0, &mut output).unwrap(), bytes.len());
+    assert_eq!(&output[..bytes.len()], bytes.as_slice());
+    stream.append(b"y").unwrap();
+    stream.flush_with_marker().unwrap();
+    assert_eq!(stream.read_at(4, &mut output).unwrap(), 0);
+    assert_eq!(stream.read_at(5, &mut output).unwrap(), bytes.len() - 3);
+    assert_eq!(&output[..bytes.len() - 3], [&bytes[5..], b"xy"].concat());
+}
+
+#[test]
 fn exit_after_unmarked_flush_keeps_operation_id_but_not_suffix() {
     const CHILD: &str = "FUBE_LOG_LOGICAL_WRITER_PATH";
     if let Some(path) = std::env::var_os(CHILD) {

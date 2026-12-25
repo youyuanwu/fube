@@ -295,7 +295,7 @@ release of all earlier readers.
 Volatile V2 opts into copy through the latest assigned LSN. V1 separately
 supports persisted [copy context](FubeData.md#copy-horizon-and-build-completion),
 but KTL-backed V2 still rejects Build and secondary roles until durable
-copy installation and log reconciliation are available. The volatile sender selects and
+copy installation and log reconciliation are available. The sender selects and
 pins history under the checkpoint consistency lock, releasing it before
 capturing provider streams. The secondary drains copy before live replication.
 With null context, [Full copy](../../crates/libs/fube-txn/src/kernel/copy_codec.rs)
@@ -461,8 +461,37 @@ file and a real registry checkpoint. They verify that a terminal boundary
 can abort an unstable prepare and that provider completion failure leaves
 the marked End for restart. Once Perform starts, the caller must drain
 the checkpoint before closing. The tests also advance the retained head
-beyond a 6 MiB ring, reopen, replay and continue writing. Durable copy
-readers and deleted-provider cleanup are not enabled.
+beyond a 6 MiB ring, reopen, replay and continue writing. Durable
+deleted-provider cleanup remains disabled.
+
+### Durable Full-copy source
+
+The KTL source reports the marked progress vector, logical head epoch and
+LSN, and flushed tail. It requires a real target context; only volatile
+copy synthesizes an empty target. The [sender](../../crates/libs/fube-txn/src/kernel/copy_sender.rs)
+uses the shared progress-vector comparison. Equal histories need no copy.
+Durable Partial and false-progress modes are rejected, not converted to Full.
+
+For Full copy, the source pins the last completed checkpoint's replay
+position and captures the marked byte end under the log lock. A transaction
+spanning the checkpoint moves the first byte back to its Begin and the
+starting LSN to one before that Begin (`CheckpointManager.cpp:544-710`).
+Recovery restores the checkpoint's own vector, stable boundary and provider
+registry separately from later epoch updates and registry redo. The stream
+sends provider state, progress metadata and logical records in that order.
+It skips physical-only frames and includes UpdateEpoch at the starting LSN.
+
+Up to 16 readers may retain ranges. The writer thread serves bounded reads
+between marked writes through a separate eight-slot queue, without consuming
+write admission slots. A reader can defer KTL reclamation past its start,
+but does not block logical head selection or wait for a new checkpoint.
+EOS, disposal or dropping the stream releases the pin. The next eligible
+marked write can publish the deferred head. Reader handles do not keep the
+writer open after Close.
+
+The [restart tests](../../crates/libs/fube-txn/src/kernel/registry_tests/durable.rs)
+exercise the source directly, including spanning transactions, multi-batch
+copy and later writes. This is not a hosted secondary Build or failover test.
 
 ### Local KTL primary
 

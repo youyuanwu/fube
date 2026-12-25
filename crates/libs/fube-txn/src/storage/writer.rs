@@ -5,6 +5,7 @@
 
 mod asynchronous;
 pub use asynchronous::AsyncPhysicalLogWriter;
+pub(crate) use asynchronous::LogReader;
 
 use super::{
     codec::{self, Layout},
@@ -341,7 +342,7 @@ impl State {
 }
 
 impl RecordData {
-    pub(super) fn is_logical(&self) -> bool {
+    pub(crate) fn is_logical(&self) -> bool {
         matches!(
             self,
             Self::Begin { .. }

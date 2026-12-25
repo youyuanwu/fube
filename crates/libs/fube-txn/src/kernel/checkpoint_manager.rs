@@ -12,13 +12,14 @@ use super::{
     log_truncation_manager::LogTruncationManager,
     logging_replicator::{Activity, LoggingReplicator, ProcessingRole},
     map::RecordNode,
+    memory_log::Checkpoint,
     record::{Record, RecordKind},
     status::Status,
     transaction::own,
     version::Completion,
 };
 use crate::{
-    storage::{AsyncPhysicalLogWriter, ProgressEntry, RecordData},
+    storage::{AsyncPhysicalLogWriter, ProgressEntry},
     ApiFuture, Cancellation, Error, Result,
 };
 use std::sync::{
@@ -548,7 +549,7 @@ impl CheckpointManager {
         writer: &AsyncPhysicalLogWriter,
         last_begin: u64,
         vector: &[ProgressEntry],
-    ) -> Result<Option<(Arc<Activity>, RecordData)>> {
+    ) -> Result<Option<(Arc<Activity>, Checkpoint)>> {
         let pending = self.pending.lock().unwrap();
         let position = |node: &Arc<RecordNode>| {
             node.transaction_id()
@@ -564,13 +565,17 @@ impl CheckpointManager {
                     position(node).ok_or(Error::InvalidInput("missing durable pending Begin"))
                 })
                 .transpose()?;
-            let data = RecordData::BeginCheckpoint {
+            let checkpoint = Checkpoint {
+                lsn,
+                begin_position: tail,
+                reader_position: earliest_pending.unwrap_or(tail),
+                starting_lsn: earliest.map_or(lsn, |node| node.lsn() - 1),
+                starting_epoch: earliest
+                    .map_or_else(|| vector.last().unwrap().epoch, |node| node.epoch()),
                 vector: vector.to_vec(),
-                earliest_pending,
-                epoch: earliest.map_or_else(|| vector.last().unwrap().epoch, |node| node.epoch()),
-                periodic_times: (0, 0),
+                stable: lsn,
             };
-            Ok((tail, data))
+            Ok((tail, checkpoint))
         })?;
         Ok(started.map(|cp| (cp.begin, cp.frame)))
     }

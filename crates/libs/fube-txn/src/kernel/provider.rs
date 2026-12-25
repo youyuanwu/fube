@@ -213,6 +213,9 @@ impl ProviderDirectory {
             .published
             .clone()
     }
+    pub(super) fn restore_checkpoint_metadata(&self, metadata: Vec<RegistryMetadata>) {
+        self.checkpoint.lock().unwrap().published = metadata;
+    }
     pub(crate) fn bind(&self, manager: Weak<LoggingReplicator>, role: ProcessingRole) {
         *self.manager.lock().expect("directory binding poisoned") = Some(manager);
         *self.role.lock().expect("directory role poisoned") = role;

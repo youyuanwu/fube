@@ -92,25 +92,45 @@ impl RvdStream<'_> {
             }
         }
         .ok_or(ErrorKind::NotFound)?;
-        let extent = &self.index.lsns[&entry.lsn];
+        self.log.read_indexed(
+            (self.id, self.stream_type),
+            asn,
+            entry.version,
+            entry.lsn,
+            &self.index.lsns[&entry.lsn],
+            fixed_metadata,
+        )
+    }
+}
+
+impl RvdContainer {
+    pub(super) fn read_indexed(
+        &self,
+        (id, stream_type): (Uuid, Uuid),
+        asn: u64,
+        version: u64,
+        lsn: u64,
+        extent: &super::LsnEntry,
+        fixed_metadata: bool,
+    ) -> Result<UserRecord> {
         let mut metadata = Vec::new();
         let mut remaining = 0;
         let mut expected = None;
-        let header = self.log.read_record(entry.lsn, |record, offset, chunk| {
+        let header = self.read_record(lsn, |record, offset, chunk| {
             let data = if offset == 0 {
                 let user = record
                     .user_metadata(chunk)?
                     .ok_or_else(|| invalid("RVD ASN points to a checkpoint"))?;
-                if record.stream_id != self.id
-                    || record.stream_type != self.stream_type
+                if record.stream_id != id
+                    || record.stream_type != stream_type
                     || chunk[4..8] != [0; 4]
                     || chunk[24..32] != asn.to_le_bytes()
-                    || chunk[32..40] != entry.version.to_le_bytes()
+                    || chunk[32..40] != version.to_le_bytes()
                 {
                     return Err(invalid("RVD user record identity mismatch"));
                 }
                 let stored = HEADER + record.metadata_size as usize;
-                if record.metadata_size > self.log.master.geometry.max_record_size / 4
+                if record.metadata_size > self.master.geometry.max_record_size / 4
                     || stored.next_multiple_of(BLOCK) != record.header_size as usize
                     || (extent.header_and_metadata_size as usize).next_multiple_of(BLOCK)
                         != record.header_size as usize
@@ -150,14 +170,14 @@ impl RvdStream<'_> {
         io_buffer
             .try_reserve_exact(header.io_buffer_size as usize)
             .map_err(|_| ErrorKind::OutOfMemory)?;
-        if !self.log.verify_payload(&header, expected, |block| {
+        if !self.verify_payload(&header, expected, |block| {
             io_buffer.extend_from_slice(block)
         })? {
             return Err(invalid("KTL user payload checksum mismatch"));
         }
         Ok(UserRecord {
             asn,
-            version: entry.version,
+            version,
             lsn: header.lsn,
             metadata,
             io_buffer,

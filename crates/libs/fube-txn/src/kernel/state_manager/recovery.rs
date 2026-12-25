@@ -219,6 +219,24 @@ impl StateManager {
             self.open_tracked(row, provider, Cancellation::default())
                 .await?;
         }
+        // A restart can be a Full-copy source before its first new checkpoint.
+        // Capture the recovered registry, never providers inserted by later redo.
+        if !worker.is_removing_state() {
+            let metadata = tree
+                .iter()
+                .map(
+                    |(row, provider)| crate::kernel::provider::RegistryMetadata {
+                        id: row.id,
+                        name: row.name.clone(),
+                        mode: row.mode,
+                        provider: provider.clone(),
+                    },
+                )
+                .collect::<Vec<_>>();
+            self.registry.metadata.prepare(&metadata)?;
+            self.registry.metadata.publish();
+            self.directory.restore_checkpoint_metadata(metadata);
+        }
         tree.retain(|(row, _)| row.mode == ProviderMode::Active);
         if complete {
             for (_, provider) in &tree {

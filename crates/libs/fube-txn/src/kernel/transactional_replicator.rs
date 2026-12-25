@@ -308,6 +308,26 @@ impl TransactionalReplicator {
             RuntimeStorage::Ktl(_) => Err(Status::NotImplemented.error()),
         }
     }
+    pub(super) fn copy_context(&self) -> Result<CopyContext> {
+        if self.removing_state() {
+            return Err(Status::ObjectClosed.error());
+        }
+        let replica = self.identity().1;
+        let Some(memory) = self.logging.memory() else {
+            return self.logging.log.inner.durable_context(replica);
+        };
+        let tail = self.logging.tail();
+        let memory = memory.lock().unwrap();
+        let (_, _, head, head_epoch) = memory.head_identity();
+        Ok(CopyContext {
+            replica,
+            vector: memory.vector.clone(),
+            head_epoch,
+            head,
+            tail,
+            atomic_redo: 0,
+        })
+    }
     pub(crate) fn identity(&self) -> (uuid::Uuid, i64) {
         let identity = self.native.identity();
         (identity.partition_id, identity.replica_id)
@@ -665,22 +685,7 @@ impl IStateProvider for Adapter {
     }
     fn get_copy_context(&self) -> Result<Arc<dyn fube_data::IOperationDataStream>> {
         let runtime = self.runtime()?;
-        let manager = &runtime.logging;
-        let tail = manager.tail();
-        let memory = manager
-            .memory()
-            .ok_or_else(|| Status::NotImplemented.error())?;
-        let memory = memory.lock().unwrap();
-        let (_, _, head, head_epoch) = memory.head_identity();
-        let data = CopyContext {
-            replica: runtime.identity().1,
-            vector: memory.vector.clone(),
-            head_epoch,
-            head,
-            tail,
-            atomic_redo: 0,
-        }
-        .encode()?;
+        let data = runtime.copy_context()?.encode()?;
         Ok(Arc::new(ContextStream(Mutex::new(Some(data)))))
     }
     fn get_copy_state(
@@ -689,7 +694,9 @@ impl IStateProvider for Adapter {
         context: Option<Arc<dyn fube_data::IOperationDataStream>>,
     ) -> Result<Arc<dyn fube_data::IOperationDataStream>> {
         let runtime = self.runtime()?;
-        runtime.require_copy_support()?;
+        if runtime.removing_state() {
+            return Err(Status::ObjectClosed.error());
+        }
         Ok(LazyCopy::new(Arc::downgrade(&runtime), upto, context))
     }
 }

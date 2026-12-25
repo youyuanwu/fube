@@ -132,6 +132,11 @@ Use a geometry with a block-aligned logical block size of at least 4 KiB
   cannot retroactively mark a previous block. Dropping the writer does not
   flush. A failed block write fences this logical handle because earlier
   blocks of the same append may already have reached disk.
+- `LogicalLogWriter::read_at(position, output)` reads the marked prefix
+  through the live ASN index, using the same record and payload checks as
+  offline reads. Pending head changes, buffered bytes and unmarked writes
+  do not change the readable interval. The caller serializes access with
+  writes; no second container handle or disk recovery scan is needed.
 - After physical recovery, `open_logical_stream(&directory, id)` filters
   obsolete higher ASNs left by tail overwrites and walks backward to the
   last marker. `highest_operation_id()` includes unmarked writes, while

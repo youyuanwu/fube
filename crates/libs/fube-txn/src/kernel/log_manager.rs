@@ -11,8 +11,9 @@ mod durable;
 use super::{
     checkpoint::PhysicalRecord,
     checkpoint_manager::CheckpointManager,
+    copy_codec::{find_copy_mode, CopyContext, CopyMode},
     logging_replicator::{Activity, LoggingReplicator},
-    memory_log::{MemoryLog, ProgressEntry},
+    memory_log::{Checkpoint, MemoryLog, ProgressEntry, MAX_READERS},
     operation_processor::FaultState,
     record::{InformationEvent, RecordKind},
     registry::{DurableRegistry, Registry},
@@ -20,10 +21,12 @@ use super::{
     version::Completion,
 };
 use crate::{
-    storage::{AsyncPhysicalLogWriter, CheckpointFiles, StateManagerCheckpoint},
+    storage::{
+        AsyncPhysicalLogWriter, CheckpointFiles, LogHead, LogReader, StateManagerCheckpoint,
+    },
     Result,
 };
-use std::sync::{atomic::Ordering, Arc, Mutex};
+use std::sync::{atomic::Ordering, Arc, Mutex, Weak};
 use tokio::sync::Notify;
 
 pub(super) enum Flush {
@@ -34,6 +37,7 @@ pub(super) enum Flush {
 
 pub(super) struct DurableLog {
     pub(super) writer: AsyncPhysicalLogWriter,
+    pub(super) completed: Checkpoint,
     pub(super) registry: Arc<Registry>,
     pub(super) files: StateManagerCheckpoint,
     pub(super) checkpoints: Arc<CheckpointManager>,
@@ -61,10 +65,50 @@ struct KLogManager {
     running: bool,
     checkpoints: Arc<CheckpointManager>,
     registry: Arc<DurableRegistry>,
-    last_begin: u64,
+    completed: Checkpoint,
+    preparing: Option<Checkpoint>,
+    head: LogHead,
+    marked_end: u64,
+    reader: LogReader,
+    readers: Vec<Weak<DurableReader>>,
     vector: Vec<ProgressEntry>,
     pending_head: Option<(i64, u64)>,
     frame: Option<Frame>,
+}
+
+pub(super) struct DurableReader {
+    pub(super) checkpoint: Checkpoint,
+    pub(super) end: u64,
+    reader: LogReader,
+}
+
+impl DurableReader {
+    pub(super) async fn read(&self, position: u64) -> Result<Vec<crate::storage::PhysicalRecord>> {
+        if position < self.checkpoint.reader_position || position > self.end {
+            return Err(crate::Error::InvalidInput("read outside pinned copy range"));
+        }
+        self.reader.read(position, self.end).await
+    }
+}
+
+impl Writer {
+    fn durable_context(&self, replica: i64) -> Result<CopyContext> {
+        let disk = self
+            .durable
+            .as_ref()
+            .ok_or_else(|| Status::ObjectClosed.error())?;
+        if self.removal.is_some() || (disk.writer.is_none() && !disk.running) {
+            return Err(Status::ObjectClosed.error());
+        }
+        Ok(CopyContext {
+            replica,
+            vector: disk.vector.clone(),
+            head_epoch: disk.head.epoch,
+            head: disk.head.lsn,
+            tail: self.flushed_lsn,
+            atomic_redo: 0,
+        })
+    }
 }
 
 #[derive(Default)]
@@ -123,6 +167,36 @@ pub(super) struct LogManager {
 }
 
 impl LogManager {
+    pub(super) fn durable_context(&self, replica: i64) -> Result<CopyContext> {
+        self.state.lock().unwrap().durable_context(replica)
+    }
+
+    pub(super) fn select_durable_copy(
+        &self,
+        replica: i64,
+        target: &CopyContext,
+    ) -> Result<(CopyMode, Option<Arc<DurableReader>>)> {
+        let mut state = self.state.lock().unwrap();
+        let mode = find_copy_mode(&state.durable_context(replica)?, target)?;
+        match mode {
+            CopyMode::None => return Ok((mode, None)),
+            CopyMode::Full(_) => {}
+            _ => return Err(Status::NotImplemented.error()),
+        }
+        let disk = state.durable.as_mut().unwrap();
+        disk.readers.retain(|pin| pin.strong_count() != 0);
+        if disk.readers.len() >= MAX_READERS {
+            return Err(Status::InsufficientResources.error());
+        }
+        let reader = Arc::new(DurableReader {
+            checkpoint: disk.completed.clone(),
+            end: disk.marked_end,
+            reader: disk.reader.clone(),
+        });
+        disk.readers.push(Arc::downgrade(&reader));
+        Ok((mode, Some(reader)))
+    }
+
     pub(super) fn resume_removal(&self, pending: PendingRemoval) {
         self.state.lock().unwrap().removal = Some(Arc::new(pending));
     }
@@ -156,7 +230,10 @@ impl LogManager {
     pub(super) fn install_durable(&self, storage: DurableLog, tail: i64) {
         let mut state = self.state.lock().unwrap();
         assert!(state.durable.is_none() && self.memory().is_none());
-        let last_begin = storage.files.begin_position();
+        debug_assert_eq!(
+            storage.completed.begin_position,
+            storage.files.begin_position()
+        );
         let registry = Arc::new(DurableRegistry {
             files: Mutex::new(Some(storage.files)),
             marked: Mutex::new(None),
@@ -167,11 +244,16 @@ impl LogManager {
         );
         state.flushed_lsn = tail;
         state.durable = Some(Box::new(KLogManager {
+            head: storage.writer.head(),
+            marked_end: storage.writer.tail_position(),
+            reader: storage.writer.reader(),
+            readers: Vec::new(),
+            completed: storage.completed,
+            preparing: None,
             writer: Some(storage.writer),
             running: false,
             registry,
             checkpoints: storage.checkpoints,
-            last_begin,
             vector: storage.vector,
             pending_head: storage.pending_head,
             frame: None,

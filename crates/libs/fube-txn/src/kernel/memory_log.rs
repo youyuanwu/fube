@@ -21,6 +21,7 @@ use std::{
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub(crate) const CHUNK: usize = 64 * 1024;
+pub(super) const MAX_READERS: usize = 16;
 
 /// One checkpoint progress-vector entry, in epoch order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -481,7 +482,7 @@ impl MemoryLog {
         self.next_reader = id
             .checked_add(1)
             .ok_or(Error::ResourceLimit("reader IDs"))?;
-        if self.readers.len() >= 16 {
+        if self.readers.len() >= MAX_READERS {
             return Err(Status::InsufficientResources.error());
         }
         self.readers.insert(id, position);

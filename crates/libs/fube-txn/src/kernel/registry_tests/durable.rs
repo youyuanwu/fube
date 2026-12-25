@@ -517,6 +517,186 @@ async fn restart_rejects_retained_primary_with_progress_after_the_last_epoch() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn durable_full_copy_after_restart_includes_checkpoint_providers_and_spanning_log() {
+    use crate::kernel::{
+        copy_codec::{CopyContext, CopyHeader, CopyMessage, CopyMetadata, CopyMode, Stage},
+        copy_sender::CopySender,
+        named,
+        provider::REGISTRY_ID,
+        registry_codec,
+    };
+    use fube_data::IOperationDataStream as _;
+    let disk = Disk::interrupted(Uuid::new_v4());
+    let f = disk.primary(OpenMode::Existing, 2).await;
+    let owner = &f.runtime;
+    until(|| owner.logging.stable() >= 7).await;
+    owner.runtime_lower().group_idle().await;
+    let context = CopyContext::decode(&owner.copy_context().unwrap().encode().unwrap()).unwrap();
+    assert_eq!(
+        (context.replica, context.head, context.tail),
+        (1, 0, owner.logging.tail())
+    );
+    assert_eq!(context.vector.last().unwrap().epoch, epoch(2));
+    let same = CopySender::create(owner, context.tail, Some(context.clone()))
+        .await
+        .unwrap();
+    assert_eq!(same.mode(), CopyMode::None);
+    same.dispose().unwrap();
+
+    let point = f.providers.state.lock().unwrap().objects[NAME]
+        .point
+        .clone();
+    let payload = PointProvider::payload(99, 42);
+    point.set_copy_stream(Some(vec![payload.clone()]));
+    let mut target = context;
+    target.replica = 2;
+    target.vector.truncate(1);
+    target.tail = 2;
+    let copy = CopySender::create(owner, 6, Some(target)).await.unwrap();
+    assert!(matches!(copy.mode(), CopyMode::Full(_)));
+    let header = copy
+        .get_next(Cancellation::default())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(CopyHeader::decode(&header).unwrap().stage, Stage::State);
+    let mut ids = Vec::new();
+    let mut progress = None;
+    let mut records = Vec::new();
+    while let Some(frame) = copy.get_next(Cancellation::default()).await.unwrap() {
+        match CopyMessage::decode(&frame).unwrap() {
+            CopyMessage::State(data) => {
+                assert!(progress.is_none());
+                let (id, data) = named::decode_copy(&data).unwrap();
+                ids.push(id);
+                if id == REGISTRY_ID {
+                    if let registry_codec::RegistryPacket::Metadata(rows) =
+                        registry_codec::decode_copy(&data).unwrap()
+                    {
+                        assert_eq!(rows[0].name, NAME);
+                    }
+                } else {
+                    assert_eq!(data, payload);
+                }
+            }
+            CopyMessage::Progress(data) => {
+                assert!(progress.is_none());
+                progress = Some(CopyMetadata::decode_payload(&data).unwrap());
+            }
+            CopyMessage::Log(data) => {
+                assert!(progress.is_some());
+                records.extend(Record::decode_batch(&data).unwrap());
+            }
+            _ => panic!("unexpected durable copy stage"),
+        }
+    }
+    assert_eq!(ids, [REGISTRY_ID, REGISTRY_ID, 7]);
+    let progress = progress.unwrap();
+    assert_eq!(
+        (progress.starting, progress.checkpoint, progress.upto),
+        (2, 4, 6)
+    );
+    assert_eq!(progress.vector.last().unwrap().epoch, EPOCH);
+    assert_eq!(
+        records.iter().map(|r| r.lsn).collect::<Vec<_>>(),
+        [3, 3, 4, 5, 6, 6]
+    );
+    assert!(matches!(
+        records[0].kind,
+        RecordKind::Begin {
+            transaction_id: 12,
+            single: false,
+            ..
+        }
+    ));
+    assert!(matches!(
+        records[3].kind,
+        RecordKind::Operation {
+            transaction_id: 12,
+            ..
+        }
+    ));
+    assert!(
+        matches!(records[5].kind, RecordKind::UpdateEpoch { epoch: current, .. } if current == epoch(2))
+    );
+    copy.dispose().unwrap();
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn durable_copy_stops_at_selected_tail_and_releases_bounded_readers() {
+    use crate::kernel::{copy_codec::CopyMessage, copy_sender::CopySender};
+    use fube_data::IOperationDataStream as _;
+    let disk = Disk::interrupted(Uuid::new_v4());
+    let f = disk.primary(OpenMode::Existing, 2).await;
+    let owner = &f.runtime;
+    let point = f.providers.state.lock().unwrap().objects[NAME]
+        .point
+        .clone();
+    let write = async |key: i64| {
+        let tx = owner.create_transaction().unwrap();
+        let context = point.stage(tx.as_ref(), key, key * 10).unwrap();
+        tx.add_operation(
+            None,
+            Some(OperationData::new(vec![vec![key as u8; 150_000]]).unwrap()),
+            Some(PointProvider::payload(key, key * 10)),
+            7,
+            Some(context),
+        )
+        .unwrap();
+        tx.commit().await.unwrap();
+        let commit = tx.get_commit_sequence_number();
+        tx.dispose().unwrap();
+        commit
+    };
+    let first = write(20).await;
+    let upto = write(21).await;
+    let mut target = owner.copy_context().unwrap();
+    target.replica = 2;
+    target.vector.truncate(1);
+    target.tail = 2;
+    assert!(CopySender::create(owner, upto, None).await.is_err());
+    let select = || CopySender::create(owner, upto, Some(target.clone()));
+    let copy = select().await.unwrap();
+    let mut holders = Vec::new();
+    for _ in 1..16 {
+        holders.push(select().await.unwrap());
+    }
+    assert!(Status::InsufficientResources.matches(&select().await.err().unwrap()));
+    holders[0].dispose().unwrap();
+    let extra = select().await.unwrap();
+    assert!(write(22).await > upto);
+    copy.get_next(Cancellation::default())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut commits = Vec::new();
+    while let Some(frame) = copy.get_next(Cancellation::default()).await.unwrap() {
+        if let CopyMessage::Log(data) = CopyMessage::decode(&frame).unwrap() {
+            for record in Record::decode_batch(&data).unwrap() {
+                assert!(record.lsn <= upto);
+                if let RecordKind::Begin {
+                    undo: Some(undo), ..
+                } = record.kind
+                {
+                    commits.push(record.lsn);
+                    assert_eq!(
+                        undo.segments()[0].as_ref(),
+                        vec![19 + commits.len() as u8; 150_000]
+                    );
+                }
+            }
+        }
+    }
+    assert_eq!(commits, [first, upto]);
+    // EOS releases the range even while the stream object is retained.
+    select().await.unwrap().dispose().unwrap();
+    drop(extra);
+    drop(holders);
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn runtime_recovers_interrupted_checkpoint_and_reconciles_at_v1_tail() {
     let disk = Disk::interrupted(Uuid::new_v4());
     let f = disk.primary(OpenMode::Existing, 2).await;

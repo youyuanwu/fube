@@ -6,7 +6,9 @@ use super::{
     copy_codec::{
         find_copy_mode, CopyContext, CopyHeader, CopyMessage, CopyMetadata, CopyMode, Stage,
     },
+    log_manager::DurableReader,
     memory_log::{Checkpoint, MemoryLog},
+    record::{Record, RecordKind},
     status::Status,
     transaction::own,
     transactional_replicator::TransactionalReplicator,
@@ -26,12 +28,32 @@ struct Cursor {
     upto: i64,
     ended: bool,
 }
+
+enum Reader {
+    Memory(Arc<Mutex<MemoryLog>>, u64),
+    Durable(Arc<DurableReader>),
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        if let Self::Memory(memory, id) = self {
+            memory.lock().unwrap().unpin(*id);
+        }
+    }
+}
+
+struct Selection {
+    mode: CopyMode,
+    checkpoint: Option<Checkpoint>,
+    reader: Option<Reader>,
+    position: u64,
+}
+
 pub(crate) struct CopySender {
     target_replica: i64,
     weak: Weak<Self>,
     runtime: Weak<TransactionalReplicator>,
-    memory: Arc<Mutex<MemoryLog>>,
-    reader: Mutex<Option<u64>>,
+    reader: Mutex<Option<Arc<Reader>>>,
     state: Mutex<Option<Arc<dyn IOperationDataStream>>>,
     checkpoint: Option<Checkpoint>,
     starting: i64,
@@ -45,6 +67,12 @@ impl CopySender {
         upto: i64,
         target: Option<CopyContext>,
     ) -> Result<Arc<Self>> {
+        if runtime.logging.memory().is_none() {
+            if runtime.removing_state() || upto > runtime.logging.tail() {
+                return Err(Status::InvalidOperation.error());
+            }
+            runtime.logging.wait_flushed(upto).await?;
+        }
         #[cfg(test)]
         runtime
             .checkpoints()
@@ -74,63 +102,48 @@ impl CopySender {
         upto: i64,
         target: Option<CopyContext>,
     ) -> Result<Arc<Self>> {
-        let manager = &runtime.logging;
-        let tail = manager.tail();
-        let memory = manager.memory().unwrap();
-        let mut memory_state = memory.lock().unwrap();
-        let (head_position, _, head, head_epoch) = memory_state.head_identity();
-        let source = CopyContext {
-            replica: runtime.identity().1,
-            vector: memory_state.vector.clone(),
-            head_epoch,
-            head,
-            tail,
-            atomic_redo: 0,
-        };
         let target = match target {
             Some(target) => target,
-            None => CopyContext::volatile_null(super::identity::native_system_time()?),
-        };
-        let mode = find_copy_mode(&source, &target)?;
-        if matches!(mode, CopyMode::FalseProgress { .. }) {
-            return Err(Status::NotImplemented.error());
-        }
-        let checkpoint = memory_state.completed.clone();
-        let (starting, position, stage) = match mode {
-            CopyMode::None => (source.tail, head_position, Stage::None),
-            CopyMode::Full(_) => {
-                let checkpoint = checkpoint
-                    .as_ref()
-                    .ok_or_else(|| Status::InvalidOperation.error())?;
-                (
-                    checkpoint.starting_lsn,
-                    checkpoint.reader_position,
-                    Stage::State,
-                )
+            None if runtime.logging.memory().is_some() => {
+                CopyContext::volatile_null(super::identity::native_system_time()?)
             }
-            CopyMode::Partial { source, target } => {
-                let starting = source.min(target);
-                let position = memory_state
-                    .entries
-                    .iter()
-                    .rfind(|e| e.logical.is_none() && e.lsn < starting)
-                    .map_or(head_position, |e| e.position);
-                (starting, position, Stage::Log)
+            None => {
+                return Err(crate::Error::InvalidInput(
+                    "persisted copy requires target context",
+                ))
             }
-            _ => unreachable!(),
         };
-        let reader = if stage == Stage::None {
-            None
+        let manager = &runtime.logging;
+        let Selection {
+            mode,
+            checkpoint,
+            reader,
+            position,
+        } = if let Some(memory) = manager.memory() {
+            Self::select_memory(runtime, memory, &target)?
         } else {
-            Some(memory_state.pin_copy(position, stage == Stage::State)?)
+            let (mode, reader) = manager
+                .log
+                .inner
+                .select_durable_copy(runtime.identity().1, &target)?;
+            Selection {
+                mode,
+                position: reader.as_ref().map_or(0, |r| r.checkpoint.reader_position),
+                checkpoint: reader.as_ref().map(|r| r.checkpoint.clone()),
+                reader: reader.map(Reader::Durable),
+            }
         };
-        drop(memory_state);
+        let (starting, stage) = match mode {
+            CopyMode::None => (target.tail, Stage::None),
+            CopyMode::Full(_) => (checkpoint.as_ref().unwrap().starting_lsn, Stage::State),
+            CopyMode::Partial { source, target } => (source.min(target), Stage::Log),
+            CopyMode::FalseProgress { .. } => return Err(Status::NotImplemented.error()),
+        };
         Ok(Arc::new_cyclic(|weak| Self {
             target_replica: target.replica,
             weak: weak.clone(),
             runtime: Arc::downgrade(runtime),
-            memory,
-            reader: Mutex::new(reader),
+            reader: Mutex::new(reader.map(Arc::new)),
             state: Mutex::new(None),
             checkpoint,
             starting,
@@ -145,15 +158,63 @@ impl CopySender {
             disposed: AtomicBool::new(false),
         }))
     }
+
+    fn select_memory(
+        runtime: &TransactionalReplicator,
+        memory: Arc<Mutex<MemoryLog>>,
+        target: &CopyContext,
+    ) -> Result<Selection> {
+        let tail = runtime.logging.tail();
+        let mut memory_state = memory.lock().unwrap();
+        let (head_position, _, head, head_epoch) = memory_state.head_identity();
+        let source = CopyContext {
+            replica: runtime.identity().1,
+            vector: memory_state.vector.clone(),
+            head_epoch,
+            head,
+            tail,
+            atomic_redo: 0,
+        };
+        let mode = find_copy_mode(&source, target)?;
+        let checkpoint = memory_state.completed.clone();
+        let position = match mode {
+            CopyMode::None => head_position,
+            CopyMode::Full(_) => {
+                let checkpoint = checkpoint
+                    .as_ref()
+                    .ok_or_else(|| Status::InvalidOperation.error())?;
+                checkpoint.reader_position
+            }
+            CopyMode::Partial { source, target } => {
+                let starting = source.min(target);
+                memory_state
+                    .entries
+                    .iter()
+                    .rfind(|e| e.logical.is_none() && e.lsn < starting)
+                    .map_or(head_position, |e| e.position)
+            }
+            CopyMode::FalseProgress { .. } => return Err(Status::NotImplemented.error()),
+        };
+        let reader = if mode == CopyMode::None {
+            None
+        } else {
+            Some(memory_state.pin_copy(position, matches!(mode, CopyMode::Full(_)))?)
+        };
+        drop(memory_state);
+        Ok(Selection {
+            mode,
+            checkpoint,
+            reader: reader.map(|id| Reader::Memory(memory, id)),
+            position,
+        })
+    }
     #[cfg(test)]
     pub(crate) fn mode(&self) -> CopyMode {
         self.mode
     }
     pub(crate) fn dispose(&self) -> Result<()> {
         if !self.disposed.swap(true, Ordering::AcqRel) {
-            if let Some(reader) = self.reader.lock().unwrap().take() {
-                self.memory.lock().unwrap().unpin(reader);
-            }
+            self.reader.lock().unwrap().take();
             let state = self.state.lock().unwrap().take();
             if let Some(state) = state {
                 state.dispose()?;
@@ -191,7 +252,12 @@ impl CopySender {
             return Ok(None);
         }
         if cursor.stage == Stage::State {
-            let state = self.state.lock().unwrap().as_ref().unwrap().clone();
+            let state = self
+                .state
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or_else(|| Status::ObjectClosed.error())?;
             let next = state.get_next(cancellation).await?;
             if self.disposed.load(Ordering::Acquire) {
                 return Err(Status::ObjectClosed.error());
@@ -220,28 +286,25 @@ impl CopySender {
         if self.disposed.load(Ordering::Acquire) {
             return Err(Status::ObjectClosed.error());
         }
-        let memory = self.memory.lock().unwrap();
+        let reader = self
+            .reader
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| Status::ObjectClosed.error())?;
         let mut segments = Vec::new();
         let mut bytes = 0;
         let (max_segments, max_bytes) = runtime.copy_limits();
-        for entry in &memory.entries {
-            if entry.position < cursor.position {
-                continue;
-            }
-            let Some(node) = &entry.logical else {
-                cursor.position = entry.position + 1;
-                continue;
-            };
-            let record = node.record();
+        let upto = cursor.upto;
+        let mut append = |record: &Record| -> Result<bool> {
             if record.lsn < self.starting
                 || (record.lsn == self.starting
-                    && !matches!(record.kind, super::record::RecordKind::UpdateEpoch { .. }))
+                    && !matches!(record.kind, RecordKind::UpdateEpoch { .. }))
             {
-                cursor.position = entry.position + 1;
-                continue;
+                return Ok(true);
             }
-            if record.lsn > cursor.upto {
-                break;
+            if record.lsn > upto || bytes > 64 * 1024 {
+                return Ok(false);
             }
             let data = record.encode()?;
             if data.segments().len() + 1 > max_segments || data.bytes() + 4 > max_bytes {
@@ -254,21 +317,56 @@ impl CopySender {
                 && (segments.len() + data.segments().len() + 1 > max_segments
                     || bytes + data.bytes() + 4 > max_bytes)
             {
-                break;
+                return Ok(false);
             }
-            cursor.position = entry.position + 1;
             bytes += data.bytes();
             segments.extend(data.to_segments());
-            if bytes > 64 * 1024 {
-                break;
+            Ok(true)
+        };
+        match reader.as_ref() {
+            Reader::Memory(memory, _) => {
+                let memory = memory.lock().unwrap();
+                for entry in &memory.entries {
+                    if entry.position < cursor.position {
+                        continue;
+                    }
+                    if let Some(node) = &entry.logical {
+                        if !append(node.record())? {
+                            break;
+                        }
+                    }
+                    cursor.position = entry.position + 1;
+                }
+            }
+            Reader::Durable(pin) => {
+                'read: while cursor.position < pin.end {
+                    let records = pin.read(cursor.position).await?;
+                    if self.disposed.load(Ordering::Acquire) {
+                        return Err(Status::ObjectClosed.error());
+                    }
+                    let mut copied = false;
+                    for frame in records {
+                        if frame.data.is_logical() {
+                            let record = Record {
+                                lsn: frame.lsn,
+                                kind: crate::storage::codec::logical_kind(&frame.data)?,
+                            };
+                            if !append(&record)? {
+                                break 'read;
+                            }
+                            copied = true;
+                        }
+                        cursor.position = frame.next_position;
+                    }
+                    if copied {
+                        break;
+                    }
+                }
             }
         }
-        drop(memory);
         if segments.is_empty() {
             cursor.ended = true;
-            if let Some(reader) = self.reader.lock().unwrap().take() {
-                self.memory.lock().unwrap().unpin(reader);
-            }
+            self.reader.lock().unwrap().take();
             return Ok(None);
         }
         CopyMessage::Log(segments).encode().map(Some)
