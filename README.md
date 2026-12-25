@@ -12,7 +12,7 @@ and standalone test host in Rust.
 | [`fube-test-host`](crates/libs/fube-test-host) | Node-side stateless test-host subset, including manifest-based SharedProcess activation. |
 | [`fube-runtime`](crates/libs/fube-runtime) | Owned async stateless/stateful application runtime; real SF placement/reconfiguration without native SF libraries in the application. Linux x86-64 only. |
 | [`fube-data`](crates/libs/fube-data) | Owned volatile classic V1 replication, explicit acknowledgments, copy streams and native Fabric TCP peers. |
-| [`fube-log`](crates/libs/fube-log) | [KTL physical log format](docs/runtime/FubeLog.md): sparse RVD containers, offline physical tail discovery and stream-directory recovery. |
+| [`fube-log`](crates/libs/fube-log) | [KTL physical log format](docs/runtime/FubeLog.md): sparse RVD containers, offline physical tail discovery, stream directories and per-stream ASN/LSN index recovery. |
 | [`fube-txn`](crates/libs/fube-txn) | [Volatile V2 transactional replicator](docs/runtime/FubeTxn.md) over the public classic replicator. |
 | [`fube-store`](crates/libs/fube-store) | [Volatile TStore](docs/runtime/FubeStore.md) point operations, transaction locks, snapshot enumeration and replica copy over V2. |
 | [`fube-ra-store`](crates/libs/fube-ra-store) | Bounded typed-record RA store seam with memory and bundled SQLite; no RA runtime/recovery integration. |

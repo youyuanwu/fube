@@ -203,6 +203,7 @@ fn validates_native_two_pass_record_crc_across_ring_wrap() {
 }
 
 mod recovery;
+mod stream;
 
 const CP: (Uuid, Uuid) = (
     Uuid::from_u128(0xc9dc46e5_b669_4a25_a9e2_0dff3d95c163),

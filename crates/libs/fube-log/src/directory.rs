@@ -3,7 +3,10 @@
 
 //! Physical checkpoint and completed-record scan (KtlLogRecovery.cpp:1981-2279).
 
-use super::{invalid, record::HEADER, ErrorKind, RecordHeader, Result, RvdContainer, Uuid, BLOCK};
+use super::{
+    invalid, record::HEADER, ErrorKind, MasterBlock, RecordHeader, Result, RvdContainer, Uuid,
+    BLOCK,
+};
 use std::collections::BTreeMap;
 
 pub const CHECKPOINT_STREAM_ID: Uuid = Uuid::from_u128(0xc9dc46e5_b669_4a25_a9e2_0dff3d95c163);
@@ -30,6 +33,7 @@ pub struct StreamInformation {
 /// bound remains conservative across truncations not captured by a checkpoint.
 #[derive(Debug, PartialEq, Eq)]
 pub struct StreamDirectory {
+    pub(super) source: (Uuid, [u8; 16]),
     pub checkpoint_lsn: u64,
     pub lowest_lsn: u64,
     pub next_lsn: u64,
@@ -44,7 +48,7 @@ impl RvdContainer {
         let (last, table) = self.directory_record(completed_lsn)?;
         let space = self.master.file_size - 2 * BLOCK as u64;
         let directory = if last.stream_id == CHECKPOINT_STREAM_ID {
-            StreamDirectory::from_checkpoint(&last, &table)?
+            StreamDirectory::from_checkpoint(&self.master, &last, &table)?
         } else {
             let checkpoint = last
                 .last_checkpoint_lsn
@@ -53,7 +57,7 @@ impl RvdContainer {
                 return Err(invalid("RVD checkpoint outside retained ring"));
             }
             let (header, table) = self.directory_record(checkpoint)?;
-            let mut directory = StreamDirectory::from_checkpoint(&header, &table)?;
+            let mut directory = StreamDirectory::from_checkpoint(&self.master, &header, &table)?;
             while directory.next_lsn < completed_lsn {
                 let (record, _) = self.directory_record(directory.next_lsn)?;
                 directory.advance(&record)?;
@@ -107,7 +111,7 @@ impl RvdContainer {
 }
 
 impl StreamDirectory {
-    fn from_checkpoint(header: &RecordHeader, table: &[u8]) -> Result<Self> {
+    fn from_checkpoint(master: &MasterBlock, header: &RecordHeader, table: &[u8]) -> Result<Self> {
         if header.stream_id != CHECKPOINT_STREAM_ID {
             return Err(invalid("RVD link does not identify a physical checkpoint"));
         }
@@ -168,6 +172,7 @@ impl StreamDirectory {
         cp.highest_lsn = Some(header.lsn);
         cp.next_lsn = Some(header.end());
         Ok(Self {
+            source: (master.id, master.signature),
             checkpoint_lsn: header.lsn,
             lowest_lsn: lowest.unwrap_or(0),
             next_lsn: header.end(),

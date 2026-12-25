@@ -10,11 +10,13 @@ mod directory;
 mod master;
 mod record;
 mod recovery;
+mod stream;
 
 pub use directory::{StreamDirectory, StreamInformation, CHECKPOINT_STREAM_ID};
 pub use master::{Geometry, MasterBlock, MasterBlocks};
 pub use record::RecordHeader;
 pub use recovery::RecoveredLog;
+pub use stream::{AsnEntry, LsnEntry, StreamIndex};
 
 use std::{
     fs::{self, File, OpenOptions},

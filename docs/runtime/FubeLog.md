@@ -90,6 +90,35 @@ low bound without advancing the checkpoint's conservative global low bound.
 The low bound is not necessarily a record address: native ASN truncation
 can retain the byte just before a record.
 
+## Per-stream index recovery
+
+Pass the recovered directory and a stream UUID to
+`recover_stream_index(&directory, stream_id)`. The directory is bound to
+the container's UUID and creation signature. An absent stream returns
+`NotFound`; an empty stream or the internal physical checkpoint stream has
+no user index. The same directory can serve multiple stream opens without
+repeating physical tail discovery.
+
+Recovery starts at that stream's highest accepted record, not the highest
+header on disk. It follows decreasing same-stream links to the low bound or
+the newest **stream** checkpoint. Unlike a physical checkpoint, this record
+contains 32-byte ASN mappings and 16-byte LSN entries. Recovery consumes
+segments in descending order. Nonfinal segments have a fixed size of one
+eighth of the configured maximum record size. Earlier segments may be absent
+only when they fall below the stream's retained range. Only the last segment
+is added to the physical index; `checkpoint_lsn` identifies the lowest
+segment read. Older user records represented by the tables are not reread.
+
+`StreamIndex::asns` maps application sequence numbers to the highest
+observed version and its physical address. An equal version colliding with
+the selected entry is a structure error. `StreamIndex::lsns` tracks physical
+extents, including superseded versions still retained. The largest recorded
+ASN truncation point is inclusive. Because ASN order can differ from write
+order, the physical cutoff uses the minimum LSN of the last removed ASN
+and all higher ASNs. Every surviving mapping must have a physical index
+entry. Reconstructing the index does not verify historical payloads or
+recover the KTL logical stream's flush marker.
+
 ## Source and verification
 
 Source baseline: Service Fabric `887a7e5bd2de155adab9d4a74c68faa9e691ee0f`,
@@ -102,6 +131,8 @@ under `src/prod/ktl/src/`:
 | `logger/src/KtlLog.cpp`, `logger/src/KtlLogStream.AsyncWriteStream.cpp` | Stream slot states and physical checkpoint capture |
 | `logger/src/KtlLogRecovery.cpp`, `logger/src/InternalKtlLogger.cpp` | Completed-prefix stream limits and inclusive truncation positions |
 | `logger/src/KtlLogRecovery.cpp`, `logger/src/KtlLog.AsyncMountLog.cpp` | Write-depth window, completed-record anchor and user verification |
+| `logger/src/KtlLogStreamRecovery.cpp`, `logger/src/InternalKtlLogger.cpp` | Backward stream scan, version selection, index truncation and cross-checks |
+| `logger/src/KtlLogStream.AsyncWriteStream.cpp` | Multipart checkpoint spacing and final-segment LSN tracking |
 | `src/kchecksum.cpp` | Incremental `KChecksum::Crc64`, not CRC32 or CRC64-ECMA |
 
 Run `cargo test --locked -p fube-log`. The checksum vectors in the tests
@@ -111,15 +142,19 @@ CRC routines with ABI adapters and `-fshort-wchar`. The probe also validated
 both Rust-created masters and produced a wrapped record read by Rust.
 A separate native layout probe verified the two-slot initial physical
 checkpoint checksum (248 checked bytes in one 4 KiB block).
+The per-stream fixture matches the CRC of a native
+`RvdLogUserStreamCheckPointRecordHeader` with three entries in each table
+(312 checked bytes). Tests also cover a three-segment checkpoint, a trimmed
+prefix, duplicate versions, malformed tables and cross-container rejection.
 The wrapped-payload test uses the checksum from native `KtlLogVerify`
 (`src/prod/src/ktllogger/sys/ktlshim/LLRecord.cpp`) over two 4 KiB elements
 using a buffer adapter. A subprocess test syncs a fixture prefix, writes the
 next header and only half its payload, then exits without running destructors.
-Reopening recovers the prefix and leaves the torn record untouched. This
+Reopening recovers the prefix, indexes the prior version of the overwritten
+ASN and leaves the torn record untouched. This
 tests process interruption, not device power loss or an application restart.
 The ordinary tests require neither Clang nor an SF checkout.
 
-This checks the file format, not a mount by a running KTL logger. Per-stream
-ASN index recovery, application-defined verification callbacks,
+This checks the file format, not a mount by a running KTL logger. Application-defined verification callbacks,
 record writes, shared/dedicated overlay metadata, logical flush markers and
 truncation are not implemented.

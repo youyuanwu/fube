@@ -75,16 +75,15 @@ fn process_exit_with_incomplete_payload_recovers_only_verified_prefix() {
     if std::env::var_os(CHILD).is_some() {
         let file = File::from(io::stdin().as_fd().try_clone_to_owned().unwrap());
         initial(&file);
-        write_record(&file, 4096, LOGICAL, [0, 0, NULL], 0, &metadata(&[]));
+        let mut first = metadata(&[]);
+        first[24..32].copy_from_slice(&1_u64.to_le_bytes());
+        first[32..40].copy_from_slice(&5_u64.to_le_bytes());
+        write_record(&file, 4096, LOGICAL, [0, 0, NULL], 0, &first);
         file.sync_all().unwrap();
-        write_record(
-            &file,
-            8192,
-            LOGICAL,
-            [4096, 0, 4096],
-            4096,
-            &metadata(&[7; BLOCK]),
-        );
+        let mut torn = metadata(&[7; BLOCK]);
+        torn[24..32].copy_from_slice(&1_u64.to_le_bytes());
+        torn[32..40].copy_from_slice(&6_u64.to_le_bytes());
+        write_record(&file, 8192, LOGICAL, [4096, 0, 4096], 4096, &torn);
         file.write_all_at(&[7; BLOCK / 2], 16384).unwrap();
         // Bypass destructors with the header intact and only half the I/O buffer written.
         std::process::exit(73);
@@ -107,6 +106,9 @@ fn process_exit_with_incomplete_payload_recovers_only_verified_prefix() {
     assert_eq!(recovered.highest_completed_lsn, 4096);
     assert_eq!(recovered.directory.next_lsn, 8192);
     assert_eq!(recovered.directory.streams[&ID].highest_lsn, Some(4096));
+    let index = log.recover_stream_index(&recovered.directory, ID).unwrap();
+    assert_eq!(index.asns[&1].version, 5);
+    assert_eq!(index.asns[&1].lsn, 4096);
     assert!(log.read_record_header(8192).is_ok());
 }
 
