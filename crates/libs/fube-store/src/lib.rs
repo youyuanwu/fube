@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-//! Volatile point operations from Service Fabric `data/tstore/IStore.h`.
+//! Volatile point operations and snapshot enumeration from Service Fabric `data/tstore/IStore.h`.
 //! Register a [`StoreFactory`] with V2, add a provider with its configured
 //! type name, then resolve the committed provider with [`Store::get`].
 //! Transactions are V2-owned: commit or abort and explicitly dispose them.
@@ -12,7 +12,7 @@ mod provider;
 mod transaction;
 
 pub use codec::{BufferSerializer, Int32Serializer, StateSerializer};
-pub use transaction::{ReadIsolationLevel, StoreTransaction};
+pub use transaction::{KeyEnumerator, ReadIsolationLevel, StoreEnumerator, StoreTransaction};
 
 use codec::Item;
 use fube_runtime::extensions::ExecutionRuntime;

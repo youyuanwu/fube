@@ -320,6 +320,121 @@ async fn removal_waits_for_store_reader_then_rejects_stale_handles() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn snapshot_enumeration_merges_write_set_with_inclusive_ordered_ranges() {
+    let f = Fixture::primary(Uuid::new_v4()).await;
+    let (seed, writes) = f.begin();
+    for k in [8, 2, 6, 4] {
+        writes
+            .add(k, vec![k as u8], None, Cancellation::default())
+            .await
+            .unwrap();
+    }
+    let version = commit(&seed).await;
+    let (tx, mut view) = f.begin();
+    assert!(view.create_key_enumerator(None, None).await.is_err());
+    assert!(view.create_enumerator(None, None).await.is_err());
+    view.read_isolation_level = ReadIsolationLevel::Snapshot;
+    assert!(view.create_key_enumerator(Some(8), Some(2)).await.is_err());
+    view.add(5, vec![5], None, Cancellation::default())
+        .await
+        .unwrap();
+    view.add(0, vec![0], None, Cancellation::default())
+        .await
+        .unwrap();
+    assert!(view
+        .conditional_update(4, vec![44], None, None, Cancellation::default())
+        .await
+        .unwrap());
+    assert!(view
+        .conditional_remove(6, None, None, Cancellation::default())
+        .await
+        .unwrap());
+
+    for (first, last, expected) in [
+        (None, None, vec![0, 2, 4, 5, 8]),
+        (Some(1), Some(7), vec![2, 4, 5]),
+        (Some(5), None, vec![5, 8]),
+        (None, Some(2), vec![0, 2]),
+        (Some(4), Some(4), vec![4]),
+        (Some(6), Some(6), vec![]),
+    ] {
+        let mut cursor = view.create_key_enumerator(first, last).await.unwrap();
+        assert!(cursor.current().is_err());
+        let mut actual = Vec::new();
+        while cursor.move_next().unwrap() {
+            actual.push(*cursor.current().unwrap());
+        }
+        assert_eq!(actual, expected);
+        assert!(!cursor.move_next().unwrap());
+        assert!(cursor.current().is_err());
+    }
+    let mut cursor = view.create_enumerator(Some(2), Some(6)).await.unwrap();
+    let cancel = Cancellation::default();
+    cancel.cancel();
+    assert_eq!(
+        cursor.move_next(cancel).await.unwrap_err().kind(),
+        ErrorKind::Canceled
+    );
+    for (k, lsn, byte) in [(2, version, 2), (4, 0, 44), (5, 0, 5)] {
+        assert!(cursor.move_next(Cancellation::default()).await.unwrap());
+        assert_eq!(cursor.current().unwrap(), (&k, (lsn, &vec![byte])));
+    }
+    assert!(!cursor.move_next(Cancellation::default()).await.unwrap());
+    assert!(cursor.current().is_err());
+    tx.dispose().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn key_cursor_does_not_hold_the_point_read_lock_against_removal() {
+    let f = Fixture::primary(Uuid::new_v4()).await;
+    let (reader, mut view) = f.begin();
+    view.read_isolation_level = ReadIsolationLevel::Snapshot;
+    let mut keys = view.create_key_enumerator(None, None).await.unwrap();
+    let root = f.root();
+    let remove = root.create_transaction().unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        root.remove(remove.clone(), NAME.into(), None, Cancellation::default()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    commit(&remove).await;
+    assert!(keys.move_next().is_err());
+    reader.dispose().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn enumeration_pins_visibility_at_creation_and_rejects_disposed_transactions() {
+    let f = Fixture::primary(Uuid::new_v4()).await;
+    let (seed, writes) = f.begin();
+    writes
+        .add(1, vec![1], None, Cancellation::default())
+        .await
+        .unwrap();
+    let version = commit(&seed).await;
+    let (reader, mut view) = f.begin();
+    view.read_isolation_level = ReadIsolationLevel::Snapshot;
+    let mut cursor = view.create_enumerator(None, None).await.unwrap();
+    let (tx, writes) = f.begin();
+    assert!(writes
+        .conditional_remove(1, None, None, Cancellation::default())
+        .await
+        .unwrap());
+    writes
+        .add(2, vec![2], None, Cancellation::default())
+        .await
+        .unwrap();
+    commit(&tx).await;
+    assert!(cursor.move_next(Cancellation::default()).await.unwrap());
+    assert_eq!(cursor.current().unwrap(), (&1, (version, &vec![1])));
+    assert!(!cursor.move_next(Cancellation::default()).await.unwrap());
+    let mut keys = view.create_key_enumerator(None, None).await.unwrap();
+    reader.dispose().unwrap();
+    assert!(keys.move_next().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn snapshot_survives_checkpoint_and_secondary_receives_copy_and_redo() {
     let partition = Uuid::new_v4();
     let source = Fixture::primary(partition).await;
@@ -360,6 +475,10 @@ async fn snapshot_survives_checkpoint_and_secondary_receives_copy_and_redo() {
             .unwrap(),
         Some((first, vec![1]))
     );
+    let mut cursor = reads.create_enumerator(None, None).await.unwrap();
+    assert!(cursor.move_next(Cancellation::default()).await.unwrap());
+    assert_eq!(cursor.current().unwrap(), (&1, (first, &vec![1])));
+    assert!(!cursor.move_next(Cancellation::default()).await.unwrap());
     snapshot.dispose().unwrap();
 
     // A successful build alone could have replayed the entire log. Check
@@ -431,6 +550,10 @@ async fn snapshot_survives_checkpoint_and_secondary_receives_copy_and_redo() {
         .await
         .unwrap());
     let end = commit(&tx).await;
+    let mut keys = view.create_key_enumerator(None, None).await.unwrap();
+    assert!(keys.move_next().unwrap());
+    assert_eq!(*keys.current().unwrap(), 1);
+    assert!(!keys.move_next().unwrap());
     assert!(view
         .contains_key(&1, None, Cancellation::default())
         .await

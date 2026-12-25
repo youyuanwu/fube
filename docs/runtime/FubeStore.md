@@ -1,7 +1,7 @@
 # Volatile TStore
 
-[fube-store](../../crates/libs/fube-store) is a Rust port of the point-operation
-subset of Service Fabric's native `data/tstore`. It is a V2 state provider,
+[fube-store](../../crates/libs/fube-store) ports point operations and snapshot
+enumeration from Service Fabric's native `data/tstore`. It is a V2 state provider,
 not a Reliable Dictionary facade or a separate replication engine.
 The reference checkout is `887a7e5bd2de155adab9d4a74c68faa9e691ee0f`,
 TStore tree `62adf2537bd9e918a30fec344b4154b6ab4e88e1`.
@@ -61,14 +61,41 @@ readers and rechecks them at subsequent checkpoints. The volatile ordered
 version chains replace native disk-backed consolidation and file sweeping.
 Live keys and pinned versions consume memory independently of the V2 log.
 
+## Snapshot enumeration
+
+Set `view.read_isolation_level = ReadIsolationLevel::Snapshot` before creating
+a cursor. Both `create_key_enumerator(first, last)` and
+`create_enumerator(first, last)` use inclusive bounds in key comparison order.
+`None` leaves that end unbounded. Reversed bounds and repeatable-read views
+are rejected, matching the default in `Store.h:1252-1354`.
+
+```rust
+let mut cursor = view.create_enumerator(Some(7), Some(12)).await?;
+while cursor.move_next(Cancellation::default()).await? {
+    let (key, (version, value)) = cursor.current()?;
+    // Use the borrowed key and value before advancing again.
+}
+```
+
+The [cursors](../../crates/libs/fube-store/src/transaction/enumeration.rs)
+follow `Store.h:4708-4855`, `StoreKeysEnumerator.h` and
+`StoreKeyValueEnumerator.h`. Creation registers or reuses the transaction's
+visibility LSN and captures the in-range write-set keys. Each advance merges
+these with the ordered version index, resolving duplicates and deletions in
+favor of local writes. Key-only advancement is synchronous and does not decode
+values. Value advancement reads through the transaction as needed. `current`
+is valid only after a successful advance. Dropping a cursor does not release
+the transaction's snapshot; dispose the transaction when finished.
+
 ## Verification and limits
 
 Run `cargo test --locked -j1 -p fube-store -- --test-threads=1`.
 The [public-consumer tests](../../crates/libs/fube-store/tests/public_store.rs)
 use real V2 and classic replication with an in-process RAP host. They cover
-contention, abort, conditional writes, removal, a snapshot across checkpoints,
-nonempty provider copy and subsequent secondary replication.
+contention, abort, conditional writes, removal, bounded and unbounded scans,
+snapshots across checkpoints, nonempty provider copy and subsequent secondary
+replication.
 
-This is not evidence of native binary interoperability. Enumeration, update-lock
+This is not evidence of native binary interoperability. Update-lock
 hints, notifications, false-progress undo, durable storage, restart, backup and
 restore are not implemented. No onebox workload is added by this crate.

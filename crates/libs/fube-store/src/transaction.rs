@@ -4,6 +4,9 @@
 //! Store.h: CreateOrFindTransaction, conditional point operations and
 //! ReplicateOperationAsync. StoreTransaction.h owns locks through Unlock.
 
+mod enumeration;
+pub use enumeration::{KeyEnumerator, StoreEnumerator};
+
 use crate::{
     codec::{Item, Kind},
     Store,
@@ -259,16 +262,27 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreTransaction<K, V> 
             .transpose()
     }
 
-    fn pending(&self, key: &K) -> Result<Option<Item>> {
+    fn writes<'a>(&self, state: &'a crate::State<K, V>) -> Result<Option<&'a BTreeMap<K, Item>>> {
         let Some(lease) = &self.lease else {
             return Ok(None);
         };
-        let state = self.store.state.lock().unwrap();
         let session = state.sessions.get(&lease.id).ok_or(Error::Closed)?;
         if !Arc::ptr_eq(&session.lease, lease) || session.prime == Some(Mode::Exclusive) {
             return Err(Error::Closed);
         }
-        Ok(session.writes.get(key).cloned())
+        Ok(Some(&session.writes))
+    }
+
+    fn pending(&self, key: &K) -> Result<Option<Item>> {
+        let state = self.store.state.lock().unwrap();
+        Ok(self
+            .writes(&state)?
+            .and_then(|writes| writes.get(key))
+            .cloned())
+    }
+
+    fn visible(rows: &[Item], visibility: i64) -> Option<&Item> {
+        rows.iter().rev().find(|r| r.version <= visibility)
     }
 
     /// Returns (commit LSN, value). Pending writes have version zero.
@@ -308,19 +322,11 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreTransaction<K, V> 
             active(self.tx.as_ref())?;
             self.store.check_access(false)?;
             let state = self.store.state.lock().unwrap();
-            if let Some(lease) = &self.lease {
-                if !state
-                    .sessions
-                    .get(&lease.id)
-                    .is_some_and(|s| Arc::ptr_eq(&s.lease, lease))
-                {
-                    return Err(Error::Closed);
-                }
-            }
+            self.writes(&state)?;
             state
                 .versions
                 .get(key)
-                .and_then(|rows| rows.iter().rev().find(|r| r.version <= visibility))
+                .and_then(|rows| Self::visible(rows, visibility))
                 .cloned()
         };
         match item {
