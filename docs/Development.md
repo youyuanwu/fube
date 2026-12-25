@@ -33,6 +33,7 @@ tests/
   onebox/
     client_runtime/                partition alias, client and runtime validators
     native_data/                   partition alias, V1 workload and validator
+    txn.py, txn_validation.py      volatile V2 workload and receipt validator
     shared/
       bundle.py                    shared artifact checks
       data.py                      replication runner and bundle producer
@@ -129,8 +130,12 @@ The [Rust producer](../.github/workflows/rust-build.yaml) builds all workspace
 binaries/examples and a workspace-wide, all-target/all-feature nextest archive.
 It uses Ubuntu 22.04 x86-64 so its native executables also run on the oldest
 acceptance runner, rather than depending on Ubuntu 24.04's newer glibc.
-It publishes `rust-tests`, `fube-data-binaries`, `rust-runtime-binaries` and
-`native-runtime-binaries`. Tar bundles preserve executable permissions.
+It publishes `rust-tests`, `onebox-binaries` and `native-runtime-binaries`.
+The single `onebox-binaries.tar` contains `data/` (V1, including the runtime
+bundle in `data/legacy/`) and `txn/` (V2). V1 and the standalone native
+runtime are packaged first. V2 is built separately without workspace-wide
+features so the service does not inherit qualification hooks. Each subtree
+keeps its own observer executable and hashes. Tar bundles preserve executable permissions.
 These stable artifact names are overwritten only when the producer rebuilds;
 consumers verify their bytes against the selected producer receipt.
 
@@ -725,14 +730,15 @@ on **different hosted runners**. They never share a mutable cluster, daemon,
 application or port namespace:
 
 - **client-runtime**: all five archived native-client tests, complete Rust14
-  data, then the existing hardened full legacy empty-state/stateless suite.
+  data, the hardened full legacy empty-state/stateless suite, then the
+  [V2 transactional workload](runtime/FubeTxn.md#onebox-workload) on the same allocation.
 - **native-data**: the complete baseline 17-case mixed-native data chain,
   including both replication directions, held copy-ACK negatives, no-write
   moves, stale-frame ingress, failures and the original full-data auxiliary
   policy. No dependent scenario is sliced across workers.
 
 The existing **Linux onebox native client** check requires every build/test job
-to succeed: **Rust14 + native-data17 + hardened legacy1 =32 namespaced profile
+to succeed: **Rust14 + native-data17 + hardened legacy1 + txn1 = 33 namespaced profile
 assertions**, plus five archived native tests. A partial report cannot label
 itself full. Native-client reports retain their actual heterogeneous schemas;
 seven internal clear-client cases are not seven native tests.
@@ -747,10 +753,16 @@ container/volume/network absence during teardown. Missing/failed/skipped work
 or cleanup cannot become green. The final gate checks job outcomes, including
 all independent Rust/Python checks and standalone native acceptance.
 
+For `tests.run --partition`, pass the extracted onebox root as `--prebuilt`
+and the combined archive as `--bundle-tar`. The single-suite commands still
+take the individual `data/` or `txn/` directory. Both workers verify the
+combined archive; neither compiles Rust.
+
 The [CI adapter](../tests/onebox/shared/ci.py) dispatches the
 [native client](../tests/onebox/client_runtime/client_validation.py),
-[runtime](../tests/onebox/client_runtime/runtime_validation.py) and
-[V1](../tests/onebox/native_data/validation.py) validators. To recheck saved
+[runtime](../tests/onebox/client_runtime/runtime_validation.py),
+[V1](../tests/onebox/native_data/validation.py) and
+[V2](../tests/onebox/txn_validation.py) validators. To recheck saved
 runtime or V1 reports, use [evidence.read](../tests/onebox/shared/evidence.py)
 with `REPORT` and the validator's `LEGACY_SPEC` or `DATA_SPEC`, then pass the
 projected report and its original producer inputs to `validate_legacy` or
@@ -759,7 +771,7 @@ recorded head against those inputs, not the replay shell's environment.
 Replaying a receipt is not a new deployment or a replacement for the
 worker's allocation and execution-window checks.
 
-V1, the hardened legacy runtime and the standalone V2 workload share
+V1, the hardened legacy runtime and the V2 workload share
 [application deployment](../tests/onebox/shared/deployment.py). Each install
 checks the original allocation, reserves and verifies upload staging, then
 captures the provisioned manifest generation and native application instance.
@@ -779,8 +791,9 @@ resume against the same process, never a replacement.
 Legacy dispatch uses the strict outer/nested loaders and
 `NativeDataDeploymentPolicy` to supply both package versions. The direct
 nested-bundle `tests.onebox.shared.runtime` CLI is not a substitute for this hardened
-CI adapter. Use `--profile full` above for local combined qualification.
-`python3 -m tests.onebox.shared.ci --help` describes input verification, legacy
+CI adapter. Use `--profile full` above for local V1 plus legacy qualification;
+it does not run V2.
+`python3 -m tests.onebox.shared.ci --help` describes input verification, legacy and V2
 execution and cleanup commands. The old `seal` and `aggregate` commands have
 been removed.
 

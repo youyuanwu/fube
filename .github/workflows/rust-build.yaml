@@ -58,17 +58,28 @@ jobs:
         MATRIX="$(python3 -m tests.run --matrix)"
         echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
 
-    - name: Build and archive strict data and legacy runtime bundles
+    - name: Package V1 and its nested legacy runtime before building V2
       run: |
-        python3 -m tests.onebox.shared.data --build-bundle "$RUNNER_TEMP/fube-data-binaries"
-        tar -cf "$RUNNER_TEMP/fube-data-binaries.tar" -C "$RUNNER_TEMP/fube-data-binaries" .
-        # Preserve the v3 artifact contract without rebuilding its app/observer.
-        tar -cf "$RUNNER_TEMP/rust-runtime-binaries.tar" -C "$RUNNER_TEMP/fube-data-binaries/legacy" .
+        python3 -m tests.onebox.shared.data --build-bundle "$RUNNER_TEMP/onebox-binaries/data"
 
     - name: Package standalone native runtime executables
       run: |
         python3 -m tests.native_runtime.runner package --output "$RUNNER_TEMP/native-runtime-binaries"
         tar -cf "$RUNNER_TEMP/native-runtime-binaries.tar" -C "$RUNNER_TEMP/native-runtime-binaries" .
+
+    - name: Build V2 without workspace qualification features and archive onebox binaries
+      run: |
+        python3 -m tests.onebox.txn build "$RUNNER_TEMP/onebox-binaries/txn"
+        tar -cf "$RUNNER_TEMP/onebox-binaries.tar" -C "$RUNNER_TEMP/onebox-binaries" .
+
+    - name: Upload onebox binaries
+      uses: actions/upload-artifact@v7
+      with:
+        name: onebox-binaries
+        overwrite: true
+        path: ${{ runner.temp }}/onebox-binaries.tar
+        if-no-files-found: error
+        retention-days: 7
 
     - name: Upload standalone native runtime bundle
       uses: actions/upload-artifact@v7
@@ -76,24 +87,6 @@ jobs:
         name: native-runtime-binaries
         overwrite: true
         path: ${{ runner.temp }}/native-runtime-binaries.tar
-        if-no-files-found: error
-        retention-days: 7
-
-    - name: Upload strict data binary bundle
-      uses: actions/upload-artifact@v7
-      with:
-        name: fube-data-binaries
-        overwrite: true
-        path: ${{ runner.temp }}/fube-data-binaries.tar
-        if-no-files-found: error
-        retention-days: 7
-
-    - name: Upload Rust runtime binary bundle
-      uses: actions/upload-artifact@v7
-      with:
-        name: rust-runtime-binaries
-        overwrite: true
-        path: ${{ runner.temp }}/rust-runtime-binaries.tar
         if-no-files-found: error
         retention-days: 7
 
@@ -122,8 +115,8 @@ jobs:
       id: producer
       run: |
         python3 -m tests.onebox.shared.ci produce \
-          --bundle-tar "$RUNNER_TEMP/fube-data-binaries.tar" \
-          --bundle-dir "$RUNNER_TEMP/fube-data-binaries" \
+          --bundle-tar "$RUNNER_TEMP/onebox-binaries.tar" \
+          --bundle-dir "$RUNNER_TEMP/onebox-binaries" \
           --archive "$RUNNER_TEMP/rust-tests.tar.zst" \
           --standalone-bundle "$RUNNER_TEMP/native-runtime-binaries.tar" \
           --out "$RUNNER_TEMP/onebox-input-receipt.json"

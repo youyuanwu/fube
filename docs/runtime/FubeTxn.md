@@ -322,6 +322,15 @@ allocation. It needs `readelf`, not Cargo or the native replicator oracle.
 The receipt records local source dirtiness; use a clean checkout for
 revision-bound results.
 
+In [onebox CI](../Development.md#parallel-onebox-ci), the `client-runtime`
+worker runs this workload after the legacy suite. The producer puts the
+separately built V2 bundle under `txn/` in `onebox-binaries.tar`. The
+[receipt validator](../../tests/onebox/txn_validation.py) checks the caller
+commits against all three replicas, the no-write move and old-primary HTTP
+503, checkpoints, interrupted copy, quorum interruption and pending-work
+failover. The CI receipt excludes deployment capabilities; the local raw
+report below must stay private.
+
 Use only a disposable, unauthenticated [Linux onebox](../UbuntuOnebox.md)
 with the pinned image. Allow about 16 GiB for SF log preallocation plus
 build and application space. Both SF accounts must be able to traverse

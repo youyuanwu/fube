@@ -70,13 +70,16 @@ class PartitionTests(unittest.TestCase):
     def test_client_runtime_runs_complete_rust_profile(self):
         status, receipt, calls, _ = self.invoke(client_runtime)
         self.assertEqual(status, 0)
-        self.assertEqual(list(receipt["suites"]), ["native_clients", "rust_data", "legacy"])
+        self.assertEqual(list(receipt["suites"]), ["native_clients", "rust_data", "legacy", "txn"])
         commands = [call.args[0] for call in calls]
         self.assertEqual(commands[0][commands[0].index("-E") + 1], "group(onebox)")
         self.assertEqual(commands[0][-2:], ["--run-ignored", "all"])
         self.assertEqual(commands[1][commands[1].index("--profile") + 1], "rust")
         self.assertEqual(commands[2][2:4], ["tests.onebox.shared.ci", "legacy"])
         self.assertIn("--producer", commands[2])
+        self.assertEqual(commands[3][2:4], ["tests.onebox.shared.ci", "txn"])
+        for command, directory in zip(commands[1:], ("data", "data", "txn"), strict=True):
+            self.assertEqual(Path(command[command.index("--prebuilt") + 1]).name, directory)
         self.assertEqual(calls[0].kwargs["env"]["MSSF_TEST_ARCHIVE_SHA256"],
                          receipt["suites"]["native_clients"]["archive_sha256"])
         self.assertEqual(receipt["manifest_sha256"], suites.digest())
@@ -128,15 +131,23 @@ class PartitionTests(unittest.TestCase):
     def test_legacy_keeps_strict_adapter_and_failure_exit(self):
         status, receipt, calls, output = self.invoke(client_runtime, [
             subprocess.CompletedProcess([], 3), subprocess.TimeoutExpired(["child"], 1),
-            subprocess.CompletedProcess([], 0)])
+            subprocess.CompletedProcess([], 0), subprocess.CompletedProcess([], 0)])
         self.assertEqual(status, 1)
-        self.assertEqual(len(calls), 3, "a failed suite must not skip the following whole suites")
+        self.assertEqual(len(calls), 4, "a failed suite must not skip the following whole suites")
         self.assertEqual(receipt["status"], "FAIL")
         self.assertEqual(receipt["suites"]["native_clients"]["outcome"], "failure")
         self.assertEqual(receipt["suites"]["rust_data"], "failure")
         self.assertEqual(receipt["suites"]["legacy"], "success")
+        self.assertEqual(receipt["suites"]["txn"], "success")
         self.assertEqual(len(receipt["errors"]), 2)
         self.assertNotIn("a" * 32, output)
+
+    def test_failed_transaction_suite_fails_the_worker(self):
+        status, receipt, _, _ = self.invoke(client_runtime, [
+            subprocess.CompletedProcess([], code) for code in (0, 0, 0, 1)])
+        self.assertEqual(status, 1)
+        self.assertEqual(receipt["suites"]["txn"], "failure")
+        self.assertEqual(receipt["status"], "FAIL")
 
     def test_partition_cannot_select_another_profile(self):
         for runner, other in ((client_runtime, "native-data"), (native_data, "client-runtime")):
@@ -199,6 +210,7 @@ class ManifestTests(unittest.TestCase):
             lambda v: v["partitions"]["native-data"]["suites"].append("missing"),
             lambda v: v["partitions"]["native-data"]["suites"].append("rust_data"),
             lambda v: v["partitions"]["client-runtime"]["suites"].remove("legacy"),
+            lambda v: v["partitions"]["client-runtime"]["suites"].remove("txn"),
             lambda v: v["suites"]["native_data"].update(command="echo success"),
             lambda v: v["suites"]["rust_data"].update(profile="missing"),
             lambda v: v["suites"]["rust_data"].update(profile="mixed"),

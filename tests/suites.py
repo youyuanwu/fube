@@ -13,6 +13,7 @@ FIELDS = {
     "nextest": {"filter", "ignored", "reports"},
     "data": {"profile", "report"},
     "legacy": {"report"},
+    "txn": {"report"},
     "native-runtime": {"action"},
 }
 
@@ -78,7 +79,7 @@ class Manifest:
                         or (resource == "none" and suite["reports"] == [] and not suite["ignored"]),
                         name + ": native report/ignored policy")
                 reports.extend(suite["reports"])
-            elif kind in ("data", "legacy"):
+            elif kind in ("data", "legacy", "txn"):
                 require(resource == "onebox" and relative(suite["report"])
                         and suite["report"].endswith("-report.json"), name + ": report/resource")
                 reports.append(suite["report"])
@@ -90,6 +91,8 @@ class Manifest:
                     "bootstrap", "close", "abort", "manifest-close", "manifest-abort"), name + ": native action")
         require(sum(suite["kind"] == "nextest" and suite["resource"] == "onebox"
                     for suite in self.suites.values()) == 1, "exactly one native-client report suite is supported")
+        require(sum(suite["kind"] == "txn" for suite in self.suites.values()) == 1,
+                "exactly one transactional workload is required")
         require(len(reports) == len(set(reports)), "duplicate suite report path")
         require(not set(reports) & {"cleanup.json", "validated-input.json", "worker-proof.json",
                                    "suite-outcomes.json", "diagnostics.json"}, "reserved report path")
@@ -134,6 +137,8 @@ class Manifest:
                     assertions.extend(suite["profile"] + "/" + name for name in self.scenarios(suite["profile"]))
                 elif suite["kind"] == "legacy":
                     assertions.extend("legacy/" + name for name in self.groups["legacy"])
+                elif suite["kind"] == "txn":
+                    assertions.append("txn/volatile")
                 else:
                     native.extend("native-client/" + PurePosixPath(path).name.removesuffix("-report.json")
                                   for path in suite["reports"])

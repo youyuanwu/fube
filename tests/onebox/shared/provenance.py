@@ -11,6 +11,7 @@ import tarfile
 import time
 
 from tests import ROOT, suites
+from tests.onebox import txn
 from tests.onebox.shared import data, runtime
 from tests.onebox.shared.evidence import (
     INPUT, SMALL, exact, identity, integer, number, read, regular, require, safe_path, same, sha, text,
@@ -43,8 +44,8 @@ def context():
             "merge": merge, "run_id": run, "attempt": attempt, "clean": True}
 
 
-def tar_matches(path, directory):
-    expected = {name: identity(directory / name) for name in (*data.expected_files(), "build-info.json")}
+def tar_matches(path, directory, names):
+    expected = {name: identity(directory / name) for name in names}
     directories = {parent.as_posix() for name in expected for parent in Path(name).parents
                    if parent != Path(".")}
     seen, seen_dirs, total = set(), set(), 0
@@ -77,9 +78,15 @@ def tar_matches(path, directory):
 
 
 def bundle_identity(tar, directory, archive=None):
-    bundle = data.load_bundle(safe_path(directory))
-    tar_matches(tar, bundle.directory)
+    directory = safe_path(directory)
+    require({entry.name for entry in directory.iterdir()} == {"data", "txn"}, "onebox bundle inventory")
+    bundle = data.load_bundle(directory / "data")
+    _, transaction = txn_inputs(directory / "txn", bundle.source_revision)
+    names = {f"data/{name}" for name in (*data.expected_files(), "build-info.json")}
+    names.update(f"txn/{name}" for name in (*txn.FILES, "receipt.json"))
+    tar_matches(tar, directory, names)
     inputs = {
+        **transaction,
         "bundle_tar": identity(tar), "manifest": identity(bundle.directory / "build-info.json"),
         "nested_manifest": identity(bundle.directory / "legacy/build-info.json"),
         "app": identity(bundle.directory / "bin/rust-runtime-app"),
@@ -91,6 +98,21 @@ def bundle_identity(tar, directory, archive=None):
     if archive is not None:
         inputs["native_archive"] = identity(archive)
     return bundle, inputs
+
+
+TXN_FILES = {"txn_manifest": "receipt.json", "txn_app": txn.APP,
+             "txn_observer": txn.OBSERVER, "txn_launcher": "launch.py"}
+
+
+def txn_inputs(directory, revision):
+    directory = safe_path(directory)
+    receipt = txn.load_bundle(directory)
+    require(receipt["head"] == revision and not receipt["dirty"]
+            and txn.source() == {key: receipt[key] for key in ("head", "dirty", "source_sha256")},
+            "transaction bundle source mismatch")
+    inputs = {key: identity(directory / filename) for key, filename in TXN_FILES.items()}
+    inputs["txn_harness"] = identity(Path(txn.__file__))
+    return receipt, inputs
 
 
 def receipt(path, kind, current):
@@ -116,6 +138,7 @@ def producer(path, current):
           "producer receipt schema")
     exact(value["inputs"], {"bundle_tar", "manifest", "nested_manifest", "app", "observer",
                            "native_oracle", "native_archive", *data.SCRIPT_PATHS,
+                           *TXN_FILES, "txn_harness",
                            "suite_manifest", "standalone_bundle"},
           "producer input inventory")
     for item in value["inputs"].values():
@@ -166,8 +189,8 @@ def verify_artifact(args):
 def validate(args):
     current = context()
     built = producer(args.receipt, current)
-    require(not any(suite["kind"] == "nextest" for suite in suites.MANIFEST.selected(args.route).values())
-            or args.archive is not None, "native-client suite requires archive")
+    kinds = {suite["kind"] for suite in suites.MANIFEST.selected(args.route).values()}
+    require("nextest" not in kinds or args.archive is not None, "native-client suite requires archive")
     bundle, inputs = bundle_identity(args.bundle_tar, args.bundle_dir, args.archive)
     require(bundle.source_revision == current["source"], "bundle source mismatch")
     require(all(same(built["inputs"][key], value) for key, value in inputs.items()), "producer/input mismatch")

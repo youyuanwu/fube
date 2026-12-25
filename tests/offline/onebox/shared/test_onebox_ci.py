@@ -11,10 +11,12 @@ import unittest
 from unittest.mock import patch
 
 from tests import ROOT, suites
+from tests.onebox import txn
 from tests.onebox.client_runtime import client_validation, runtime_validation
 from tests.onebox.native_data import validation as data_validation
 from tests.onebox.shared import ci, data, evidence as proof, fixture, provenance, runtime
 from tests.offline.onebox.native_data import test_fube_data_test as fixtures
+from tests.offline.onebox.native_data import test_txn as txn_fixtures
 
 
 class ProofFiles(fixtures.ProjectFiles):
@@ -33,7 +35,15 @@ class ProofFiles(fixtures.ProjectFiles):
         self.context = patch.object(provenance, "context", side_effect=lambda: copy.deepcopy(self.current))
         self.context.start()
         self.addCleanup(self.context.stop)
-        self.directory = self.bundle()
+        self.directory = self.root / "onebox"
+        self.directory.mkdir()
+        self.data_dir = self.bundle("onebox/data")
+        self.txn_dir = self.directory / "txn"
+        self.txn_build = txn_fixtures.make_bundle(self.txn_dir, self.current["source"])
+        source = patch.object(txn, "source", return_value={
+            key: self.txn_build[key] for key in ("head", "dirty", "source_sha256")})
+        source.start()
+        self.addCleanup(source.stop)
         self.tar = self.root / "bundle.tar.gz"
         with tarfile.open(self.tar, "w:gz") as archive:
             archive.add(self.directory, arcname=".")
@@ -762,6 +772,12 @@ class ProofFiles(fixtures.ProjectFiles):
             self.emit(directory / "rust-report.json", self.data_report("rust", name, owner, container, start))
             preserved = self.real_policy_report()
             self.emit(directory / "legacy-report.json", preserved)
+            with patch.object(runtime, "Allocation") as allocation, \
+                 patch.object(txn, "execute", return_value=txn_fixtures.workload_result(self.txn_build, start)):
+                allocation.return_value.container_id = container
+                self.assertEqual(self.cli("txn", "--name", name, "--owner", owner, "--prebuilt", self.txn_dir,
+                                          "--producer", self.producer, "--report", directory / "txn-report.json"),
+                                 0, self.last_stdout)
             for file, value in self.native_reports(name, start).items():
                 self.emit(directory / "client" / file, value)
         else:
@@ -795,7 +811,7 @@ class InputTests(ProofFiles):
 
     def test_checkout_is_the_default_head_without_a_separate_review_revision(self):
         with patch.dict(os.environ, {"GITHUB_SHA": self.current["checkout"]}, clear=True):
-            report = data.provenance(data.load_bundle(self.directory))
+            report = data.provenance(data.load_bundle(self.data_dir))
         self.assertEqual(report["ci_head"], self.current["checkout"])
         self.assertIsNone(report["ci_merge"])
 
@@ -819,20 +835,22 @@ class InputTests(ProofFiles):
                 self.assertEqual(value["context"], self.current)
         self.assertEqual(set(self.built["inputs"]), {
             "bundle_tar", "manifest", "nested_manifest", "app", "observer",
+            "txn_manifest", "txn_app", "txn_observer", "txn_launcher", "txn_harness",
             "native_oracle", "native_archive", "qualification_script", "runtime_script", "suite_manifest",
             "deployment_script", "staging_script", "bundle_script", "commands_script", "observer_script", "polling_script",
             "process_script", "standalone_bundle", "v1_client_script", "v1_copy_script",
             "v1_data_loss_script", "v1_wire_script", "v1_workload_script"})
-        self.assertEqual(data.load_bundle(self.directory).source_revision, self.current["source"])
+        self.assertEqual(data.load_bundle(self.data_dir).source_revision, self.current["source"])
+        self.assertNotEqual(self.built["inputs"]["observer"], self.built["inputs"]["txn_observer"])
 
     def test_tamper_tar_archive_and_source_rejected_before_allocation(self):
-        for target in ("tar", "archive", "manifest", "source", "tree", "head", "merge", "attempt", "run_id"):
+        for target in ("tar", "archive", "manifest", "txn", "source", "tree", "head", "merge", "attempt", "run_id"):
             with self.subTest(target=target), patch.object(runtime, "Allocation") as allocation, \
                     patch.object(runtime, "create_owned") as create:
                 originals = {}
-                if target in ("tar", "archive", "manifest"):
+                if target in ("tar", "archive", "manifest", "txn"):
                     path = {"tar": self.tar, "archive": self.archive,
-                            "manifest": self.directory / "build-info.json"}[target]
+                            "manifest": self.data_dir / "build-info.json", "txn": self.txn_dir / txn.APP}[target]
                     originals[path] = path.read_bytes()
                     path.write_bytes(originals[path] + b"tamper")
                 else:
@@ -907,7 +925,7 @@ class InputTests(ProofFiles):
             path = self.root / (case + ".tar")
             with tarfile.open(path, "w") as archive:
                 archive.add(self.directory, arcname=".")
-                member = tarfile.TarInfo("unexpected" if case == "extra" else "bin/rust-runtime-app")
+                member = tarfile.TarInfo("unexpected" if case == "extra" else "data/bin/rust-runtime-app")
                 if case == "link":
                     member.type = tarfile.SYMTYPE
                     member.linkname = "build-info.json"
@@ -1171,7 +1189,7 @@ class CleanupLegacyTests(ProofFiles):
             dispatch.side_effect = execute
             report = self.root / "legacy.json"
             self.assertEqual(self.cli("legacy", "--name", "owned", "--owner", "a" * 32,
-                                      "--prebuilt", self.directory, "--producer", self.producer,
+                                      "--prebuilt", self.data_dir, "--producer", self.producer,
                                       "--report", report), 0)
             self.assertTrue(proof.same(proof.read(report)["scenarios"], preserved["scenarios"]))
             dispatch.assert_called_once()
@@ -1192,7 +1210,7 @@ class CleanupLegacyTests(ProofFiles):
         self.current["source"] = "f" * 40
         with patch.object(runtime, "Allocation") as allocation, patch.object(data, "legacy_full") as dispatch:
             self.assertEqual(self.cli("legacy", "--name", "owned", "--owner", "a" * 32,
-                                      "--prebuilt", self.directory, "--producer", self.producer,
+                                      "--prebuilt", self.data_dir, "--producer", self.producer,
                                       "--report", self.root / "legacy-failed.json"), 1)
             allocation.assert_not_called()
             dispatch.assert_not_called()
@@ -1206,7 +1224,7 @@ class CleanupLegacyTests(ProofFiles):
             allocation.return_value.container_id = "original-cid"
             path = self.root / "fake-legacy.json"
             self.assertEqual(self.cli("legacy", "--name", "owned", "--owner", "a" * 32,
-                                      "--prebuilt", self.directory, "--producer", self.producer, "--report", path), 1)
+                                      "--prebuilt", self.data_dir, "--producer", self.producer, "--report", path), 1)
             report = proof.read(path)
             self.assertEqual(report["status"], "FAIL")
             self.assertEqual(report["scenarios"]["legacy_full"]["status"], "FAIL")
@@ -1217,6 +1235,40 @@ class CleanupLegacyTests(ProofFiles):
 
 
 class WorkerTests(ProofFiles):
+    def test_transaction_receipt_requires_actual_behavior_original_inputs_and_cleanup(self):
+        directory = self.worker("client-runtime")
+        path = directory / "txn-report.json"
+        self.assertNotIn("creation_capability", path.read_text())
+        original = proof.read(path)
+        self.assertEqual(self.checking("client-runtime", directory), 0, self.last_stdout)
+        for field, mutate in (
+            ("process", lambda v: v["processes"][0]["captured"].update(executable_sha256="f" * 64)),
+            ("observer", lambda v: v["binaries"].update(runtime_observer="f" * 64)),
+            ("held copy", lambda v: v["held_destination"]["rpc"].update(readable=True)),
+            ("promotion", lambda v: v["move"].update(target="1")),
+            ("caller", lambda v: v.update(pending_without_quorum_seconds=0.49)),
+            ("resume", lambda v: v["quorum_actions"][-1].update(start_ticks=42)),
+            ("pending", lambda v: v["calls"][-2]["reply"].update(tail=999)),
+            ("missing final", lambda v: v["observations"].pop("post_failover")),
+            ("cleanup", lambda v: v["cleanup"]["independent_absence"]["uploads"].update({"1.0": False})),
+        ):
+            with self.subTest(field=field):
+                changed = copy.deepcopy(original)
+                mutate(changed["qualification"])
+                self.emit(path, changed)
+                self.assertEqual(self.checking("client-runtime", directory), 1)
+        path.unlink()
+        self.assertEqual(self.checking("client-runtime", directory), 1)
+
+    def test_changed_transaction_bundle_cannot_attach_after_worker_preflight(self):
+        self.validated("client-runtime")
+        (self.txn_dir / txn.OBSERVER).write_bytes(b"replaced")
+        with patch.object(runtime, "Allocation") as allocation, patch.object(txn, "execute") as execute:
+            self.assertEqual(self.cli("txn", "--name", "owned", "--owner", "a" * 32, "--prebuilt", self.txn_dir,
+                                      "--producer", self.producer, "--report", self.root / "txn.json"), 1)
+            allocation.assert_not_called()
+            execute.assert_not_called()
+
     def test_native_client_receipt_inventory_rejects_unexpected_reports(self):
         reports = self.native_reports("owned", 1)
         allocation = proof.binding("owned", "a" * 32, "original-cid")

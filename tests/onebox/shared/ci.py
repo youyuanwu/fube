@@ -11,6 +11,7 @@ from pathlib import Path
 import time
 
 from tests import suites
+from tests.onebox import txn, txn_validation
 from tests.onebox.client_runtime.client_validation import validate_native
 from tests.onebox.client_runtime.runtime_validation import LEGACY_SPEC, validate_legacy
 from tests.onebox.native_data.validation import DATA_SPEC, validate_data
@@ -47,6 +48,25 @@ def legacy(args):
             result["status"] = "PASS"
         except Exception:
             result["errors"].append("actual hardened legacy policy proof validation failed")
+    return result
+
+
+def transactional(args):
+    current = provenance.context()
+    built = provenance.producer(args.producer, current)
+    receipt, inputs = provenance.txn_inputs(args.prebuilt, current["source"])
+    require(all(same(built["inputs"][key], value) for key, value in inputs.items()),
+            "transaction producer binding")
+    require(same(provenance.context(), current), "source changed before transaction execution")
+    allocation = runtime.Allocation(args.name, args.owner)
+    raw = txn.execute(allocation, args.prebuilt, receipt)
+    require(raw["status"] == "PASS" and raw["errors"] == [], "transaction execution failed")
+    result = {"version": 1, "kind": "txn", "status": "PASS", "errors": [], "context": current,
+              "allocation": binding(args.name, args.owner, allocation.container_id),
+              "producer_sha256": identity(args.producer, SMALL)["sha256"],
+              "manifest_sha256": inputs["txn_manifest"]["sha256"],
+              "qualification": txn_validation.public_result(raw)}
+    txn_validation.validate_txn(result, built)
     return result
 
 
@@ -113,11 +133,12 @@ def check_suites(selected, args, allocation, started_at, finished_at):
             if kind == "data":
                 report = read(args.report_dir / suite["report"], REPORT, DATA_SPEC)
                 summary = validate_data(report, suite["profile"], built)
-            elif kind == "legacy":
-                report = read(args.report_dir / suite["report"], REPORT, LEGACY_SPEC)
+            elif kind in ("legacy", "txn"):
+                report = read(args.report_dir / suite["report"], REPORT, LEGACY_SPEC if kind == "legacy" else True)
                 require(report.get("status") == "PASS" and same(report.get("context"), current)
-                        and report.get("producer_sha256") == producer_digest, "legacy input binding")
-                summary = validate_legacy(report, built)
+                        and report.get("producer_sha256") == producer_digest, f"{kind} input binding")
+                summary = (validate_legacy(report, built) if kind == "legacy"
+                           else txn_validation.validate_txn(report, built))
             else:
                 raise ProofError("unsupported onebox suite kind")
             require(same(summary["allocation"], allocation), "suite original allocation binding")
@@ -133,6 +154,7 @@ COMMANDS = {
     "verify-artifact": provenance.verify_artifact,
     "validate": provenance.validate,
     "legacy": legacy,
+    "txn": transactional,
     "cleanup": cleanup,
 }
 
@@ -153,9 +175,9 @@ def parser():
             sub.add_argument("--file", required=True, type=Path)
         if command == "validate":
             sub.add_argument("--receipt", required=True, type=Path)
-        if command in ("verify-artifact", "legacy", "cleanup"):
+        if command in ("verify-artifact", "legacy", "txn", "cleanup"):
             sub.add_argument("--producer", required=True, type=Path)
-        if command in ("legacy", "cleanup"):
+        if command in ("legacy", "txn", "cleanup"):
             sub.add_argument("--name", required=True)
             sub.add_argument("--owner", required=True)
             sub.add_argument("--report", required=True, type=Path)
@@ -163,7 +185,7 @@ def parser():
             sub.add_argument("--out", required=True, type=Path)
         if command in ("validate", "cleanup"):
             sub.add_argument("--route", choices=ROUTES, required=True)
-        if command == "legacy":
+        if command in ("legacy", "txn"):
             sub.add_argument("--prebuilt", required=True, type=Path)
     return result
 
@@ -172,7 +194,7 @@ def main(argv=None):
     args = parser().parse_args(argv)
     kind = {"produce": "producer", "validate": "validated-input"}.get(args.command, args.command)
     result = {"version": 1, "kind": kind, "status": "FAIL", "errors": []}
-    destination = args.report if args.command in ("legacy", "cleanup") else args.out
+    destination = args.report if args.command in ("legacy", "txn", "cleanup") else args.out
     file, reservation_error = None, False
     try:
         file = reserve(destination, getattr(args, "prebuilt", getattr(args, "bundle_dir", None)))

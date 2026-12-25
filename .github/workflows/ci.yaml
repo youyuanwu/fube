@@ -143,11 +143,11 @@ jobs:
       with:
         python-version: "3.12"
 
-    - name: Download strict data binary bundle
+    - name: Download onebox binaries
       uses: actions/download-artifact@v8
       with:
-        name: fube-data-binaries
-        path: ${{ runner.temp }}/fube-data-artifact
+        name: onebox-binaries
+        path: ${{ runner.temp }}/onebox-artifact
 
     - name: Download selected producer receipt
       uses: actions/download-artifact@v8
@@ -164,7 +164,15 @@ jobs:
 
     - name: Extract strict inputs into a new directory
       run: |
-        python3 -c 'import os,tarfile; from pathlib import Path; root=Path(os.environ["RUNNER_TEMP"]); target=root/"fube-data-binaries"; target.mkdir(); tarfile.open(root/"fube-data-artifact/fube-data-binaries.tar").extractall(target,filter="data")'
+        python3 - <<'PY'
+        import os, tarfile
+        from pathlib import Path
+        root = Path(os.environ["RUNNER_TEMP"])
+        target = root / "onebox-binaries"
+        target.mkdir()
+        with tarfile.open(root / "onebox-artifact/onebox-binaries.tar") as archive:
+            archive.extractall(target, filter="data")
+        PY
 
     - name: Install pinned nextest
       id: install_nextest
@@ -190,8 +198,8 @@ jobs:
       id: partition
       run: |
         ARGS=(--partition "$WORKER_ROUTE" --name "$CLUSTER_NAME"
-          --bundle-tar "$RUNNER_TEMP/fube-data-artifact/fube-data-binaries.tar"
-          --prebuilt "$RUNNER_TEMP/fube-data-binaries"
+          --bundle-tar "$RUNNER_TEMP/onebox-artifact/onebox-binaries.tar"
+          --prebuilt "$RUNNER_TEMP/onebox-binaries"
           --producer "$RUNNER_TEMP/onebox-inputs/onebox-input-receipt.json"
           --github-output "$GITHUB_OUTPUT"
           --report-dir "$RUNNER_TEMP/onebox-proof/$WORKER_ROUTE")

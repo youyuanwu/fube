@@ -95,6 +95,12 @@ resource = "onebox"
 timeout = 4500
 report = "legacy-report.json"
 
+[suites.txn]
+kind = "txn"
+resource = "onebox"
+timeout = 1800
+report = "txn-report.json"
+
 [suites.native_data]
 kind = "data"
 resource = "onebox"
@@ -135,7 +141,7 @@ action = "manifest-abort"
 [partitions.client-runtime]
 id = "cr"
 timeout_minutes = 180
-suites = ["native_clients", "rust_data", "legacy"]
+suites = ["native_clients", "rust_data", "legacy", "txn"]
 
 [partitions.native-data]
 id = "nd"

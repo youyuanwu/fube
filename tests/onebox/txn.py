@@ -74,6 +74,8 @@ def build(bundle: Path) -> None:
         **{binary.name: binary for binary in binaries},
         **{name: PKG.parent / name for name in FILES if name not in (APP, OBSERVER)},
     })
+    for name in FILES:
+        (bundle / name).chmod(0o755 if name in (APP, OBSERVER) else 0o644)
     receipt = dict(before, graph=graph, sha256={name: runtime.digest(bundle / name) for name in FILES})
     with bundles.publish(bundle / "receipt.json", receipt):
         load_bundle(bundle)
@@ -111,6 +113,8 @@ def post(endpoint, action, expected=200):
         require(len(body) <= 16384, "oversized transaction reply")
         reply = strict_json(body.decode())
         require(response.status == expected, f"{action}: HTTP {response.status}: {reply}")
+        if expected != 200:
+            reply["http_status"] = response.status
         return reply
     finally:
         connection.close()
@@ -264,7 +268,7 @@ class Workload:
                 "former primary was replaced rather than demoted")
         rejected = post(old, "write/250", expected=503)
         require(rejected["outcome"] == "not-writable", "former primary did not fence writes")
-        self.result["access_loss"] = rejected
+        self.result["access_loss"] = {**rejected, "endpoint": old}
         return after
 
     def interrupted_copy(self, before):
@@ -323,8 +327,10 @@ class Workload:
                     status, rpc = observer.request(endpoint, "diagnostics")
                     return rpc if status == 200 and "210" in rpc["provider"]["markers"] else False
                 rpc = wait_condition(applied, "Apply without quorum", 5)
+                started = time.monotonic()
                 done, _ = concurrent.futures.wait([future], timeout=0.5)
                 require(not done, "write completed without quorum")
+                self.result["pending_without_quorum_seconds"] = time.monotonic() - started
                 validate_held_apply(before["primary"]["rpc"], rpc)
                 self.result["without_quorum"] = rpc
             finally:
@@ -390,6 +396,11 @@ def qualify(args):
     owner = args.owner_file.read_text().strip().removeprefix("owner=")
     require(re.fullmatch(r"[a-f0-9]{32}", owner), "invalid allocation capability")
     allocation = runtime.Allocation(args.name, owner)
+    with args.report.open("x") as report:
+        execute(allocation, args.bundle, receipt, report=report)
+
+
+def execute(allocation, directory: Path, receipt: dict, *, report=None) -> dict:
     token = uuid.uuid4().hex
     result = {"status": "FAIL", "build": receipt, "run_id": token, "sf_version": "11.8.121.4",
               "application": "fabric:/FubeTxn" + token, "type_name": "FubeTxn" + token + "Type",
@@ -398,10 +409,10 @@ def qualify(args):
               **bundles.script_digests(bundles.SHARED_SCRIPTS),
               "observations": {}, "processes": [], "calls": [], "errors": [], "cleanup": {}}
     installed = deployment.Deployment(result["version"])
-    with args.report.open("x") as report, tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory() as tmp:
         try:
-            installed.install(allocation, package(args.bundle, Path(tmp), result), result)
-            Workload(allocation, args.bundle, result).run()
+            installed.install(allocation, package(directory, Path(tmp), result), result)
+            Workload(allocation, directory, result).run()
         except (Exception, KeyboardInterrupt) as error:
             result["errors"].append(f"{type(error).__name__}: {error}")
             if getattr(error, "__notes__", None):
@@ -412,8 +423,10 @@ def qualify(args):
             result["finished"] = time.time()
             if installed.cleanup_complete and not result["errors"] and "post_failover" in result["observations"]:
                 result["status"] = "PASS"
-            json.dump(result, report, indent=2)
+            if report is not None:
+                json.dump(result, report, indent=2)
     require(result["status"] == "PASS", str(result["errors"]))
+    return result
 
 
 def main():

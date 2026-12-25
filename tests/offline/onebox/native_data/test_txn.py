@@ -15,6 +15,124 @@ from tests.onebox.shared.commands import CommandError
 from tests.offline.onebox.native_data.test_fube_data_test import DYNAMIC, executable, observation
 
 
+def make_bundle(directory, head):
+    shutil.copytree(txn.PKG, directory / "pkg")
+    shutil.copyfile(txn.PKG.parent / "launch.py", directory / "launch.py")
+    for name in (txn.APP, txn.OBSERVER):
+        binary = directory / name
+        binary.write_bytes(executable("txn-" + name))
+        binary.chmod(0o755)
+    metadata = {"head": head, "dirty": False, "source_sha256": "c" * 64,
+                "graph": "rust-txn-app v0.1.0\n fube-txn v0.1.0",
+                "sha256": {name: runtime.digest(directory / name) for name in txn.FILES}}
+    (directory / "receipt.json").write_text(json.dumps(metadata))
+    return metadata
+
+
+def workload_result(build, start):
+    """Model a complete transaction execution for the independent CI receipt tests."""
+    application = "fabric:/Owned"
+    service = application + "/Transactions"
+    stages, calls, markers = {}, [], {}
+    processes, actions = [], []
+    nodes = [1, 2, 3]
+
+    def observe(label, epoch, tail, unlocks, pending=None):
+        replicas = []
+        for index, node in enumerate(nodes):
+            role = "Primary" if not index else "ActiveSecondary"
+            address = f"http://127.0.0.1:{2000 + node}/txn/{node}/service"
+            rpc = {"profile": "fube-txn-v2", "service": service, "partition": "partition",
+                   "node": str(node), "replica": node, "role": role, "host": f"host-{node}", "pid": 100 + node,
+                   "service_address": address, "readable": True, "writable": not index, "pending": pending,
+                   "settings": {"provider_operations": 1, "memory_bytes": 8 * 1024 * 1024,
+                                "checkpoint_mb": 1, "min_log_mb": 1},
+                   "epoch": [1, epoch << 32], "stable": tail - 2 if pending else tail, "tail": tail,
+                   "provider": {"id": 7, "markers": copy.deepcopy(markers), "unlocks": unlocks,
+                                "checkpoints": 2, "copies": int(node >= 5), "streams": int(label == "held_copy")}}
+            replicas.append({"node": str(node), "replica": node, "role": role, "status": "Ready",
+                             "address": address, "rpc": rpc, "service_http_status": 503 if index else 200,
+                             "deployed": {"service_type_name": "RustTxnType", "host_process_id": rpc["pid"]}})
+        stages[label] = {"observer": "fube-client", "service": service, "partition": "partition",
+                         "native_partition": {"target": 3, "minimum": 2, "status": "Ready",
+                                              "epoch": {"data_loss": 1, "configuration": epoch << 32}},
+                         "replicas": replicas, "primary": {"resolver": "fube-client", "endpoint": replicas[0]["address"],
+                                                          "native_pid": replicas[0]["rpc"]["pid"],
+                                                          "rpc": copy.deepcopy(replicas[0]["rpc"])}}
+        if label in ("deployment", "replacement_copy", "post_failover"):
+            for r in replicas[1:] if label == "replacement_copy" else replicas:
+                rpc = r["rpc"]
+                captured = {"pid": rpc["pid"], "host": rpc["host"], "start_ticks": 1000 + rpc["pid"],
+                            "action": "inspect", "classification": "native-free",
+                            "executable_sha256": build["sha256"][txn.APP], "launcher_sha256": build["sha256"]["launch.py"],
+                            "native_libraries": dict.fromkeys(("fabricruntime", "fabriccommon", "fabricclient"), False)}
+                processes.append({"native_pid": rpc["pid"], "host": rpc["host"], "node": r["node"],
+                                  "application": application, "kind": "rust", "engine_name": txn.APP,
+                                  "launcher_name": "launch.py", "engine_sha256": captured["executable_sha256"],
+                                  "launcher_sha256": captured["launcher_sha256"], "captured": captured})
+        return replicas
+
+    def call(action, reply, *writes):
+        calls.append({"action": action, "reply": reply, "time": start + 0.5,
+                      "endpoint": stages[next(reversed(stages))]["primary"]["endpoint"],
+                      "outcome": "committed" if writes else "accepted"})
+        for key, lsn in writes:
+            markers[str(key)] = [lsn, reply["commit"]]
+
+    observe("deployment", 2, 2, 0)
+    call("register", {"commit": 3, "transaction": 1})
+    call("write/1", {"commit": 5, "transaction": 2}, (1, 5))
+    call("begin/2", {"pending": 3, "tail": 8})
+    call("write/4", {"commit": 10, "transaction": 4}, (4, 10))
+    call("commit", {"commit": 12, "transaction": 3}, (2, 7), (3, 8))
+    observe("interleaved", 2, 14, 4)
+    nodes[:] = [2, 1, 3]
+    observe("no_write_promotion", 3, 15, 4)
+    for key in range(5, 21):
+        call(f"large/{key}", {"transaction": key, "commit": key + 12}, (key, key + 12))
+    observe("pressure", 3, 48, 20)
+    call("hold-copy", {"command": "hold-copy"})
+    nodes[-1] = 4
+    destination = observe("held_copy", 3, 48, 20)[-1]
+    destination.update(status="InBuild", role="IdleSecondary")
+    idle = destination["rpc"]
+    idle.update(readable=False, writable=False, role="IdleSecondary")
+    call("release-copy", {"command": "release-copy"})
+    nodes[-1] = 5
+    observe("replacement_copy", 3, 48, 20)
+    for action in ("pause", "resume"):
+        for item in processes[3:5]:
+            actions.append({"action": action, "pid": item["native_pid"], "start_ticks": item["captured"]["start_ticks"]})
+    call("write/210", {"transaction": 21, "commit": 50}, (210, 50))
+    observe("quorum_restored", 3, 51, 21)
+    held = copy.deepcopy(stages["quorum_restored"]["primary"]["rpc"])
+    held["stable"], held["provider"]["unlocks"] = 49, 20
+    call("begin/220", {"pending": 22, "tail": 53})
+    observe("pending", 3, 53, 21, 22)
+    nodes[:] = [5, 1, 6]
+    observe("pending_failover", 4, 56, 21)
+    call("write/222", {"transaction": 23, "commit": 59}, (222, 59))
+    observe("post_failover", 4, 60, 22)
+    return {"application": application, "container": "original-cid", "started": start, "finished": start + 1,
+            "status": "PASS", "errors": [], "sf_version": "11.8.121.4", "observations": stages, "calls": calls,
+            "move": {"request": "MovePrimary", "partition": "partition", "target": "2", "constraints": "enforced",
+                     "native_request_completed": True},
+            "access_loss": {"outcome": "not-writable", "http_status": 503,
+                            "endpoint": stages["interleaved"]["primary"]["endpoint"]},
+            "held_destination": {"rpc": idle, "deployed": {"partition_id": "partition", "replica_id": 4,
+                                                         "host_process_id": idle["pid"], "address": idle["service_address"]}},
+            "processes": processes, "quorum_actions": actions, "without_quorum": held,
+            "pending_without_quorum_seconds": 0.5, "harness_sha256": bundle.digest(Path(txn.__file__)),
+            **bundle.script_digests(bundle.SHARED_SCRIPTS), "build": build, "deployment_outcomes": {"create": "accepted"},
+            "original_application_identity": {"native_application_id": "Owned_App1", "creation_capability": "private"},
+            "deployment_versions": {"1.0": {"outcomes": {"provision": "accepted"},
+                                             "original_type": {"native_generation": [1, 2, 3]}}},
+            "cleanup": {"safe_owner_cleanup": True, "independent_absence": {
+                "application": True, "types": {"1.0": True}, "uploads": {"1.0": True}},
+                "image_store_uploads": {"1.0": {"path": "upload", "absence_verified": True,
+                                                "native_response": {"status": 404, "body": None}}}}}
+
+
 class TransactionBundleTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -23,17 +141,8 @@ class TransactionBundleTests(unittest.TestCase):
         self.args = SimpleNamespace(name="owned", owner_file=self.root / "owner", report=self.root / "report",
                                     bundle=self.root / "bundle")
         self.args.owner_file.write_text("a" * 32)
-        shutil.copytree(txn.PKG, self.args.bundle / "pkg")
-        shutil.copyfile(txn.PKG.parent / "launch.py", self.args.bundle / "launch.py")
-        for name in (txn.APP, txn.OBSERVER):
-            binary = self.args.bundle / name
-            binary.write_bytes(executable(name))
-            binary.chmod(0o755)
-        self.metadata = {"head": "b" * 40, "dirty": False, "source_sha256": "c" * 64,
-                         "graph": "rust-txn-app v0.1.0\n fube-txn v0.1.0",
-                         "sha256": {name: runtime.digest(self.args.bundle / name) for name in txn.FILES}}
+        self.metadata = make_bundle(self.args.bundle, "b" * 40)
         self.manifest = self.args.bundle / "receipt.json"
-        self.manifest.write_text(json.dumps(self.metadata))
 
     def test_invalid_receipt_or_extra_file_rejected_before_allocation(self):
         for case in ({"head": "dirty"}, {"dirty": 0}, {"source_sha256": "bad"},
