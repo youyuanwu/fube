@@ -405,10 +405,84 @@ async fn failed_configuration_observation_is_not_a_cached_success_receipt() {
 }
 
 #[tokio::test]
-async fn same_epoch_demotion_retry_never_regrants_revoked_write_access() {
+async fn failed_current_configuration_rejects_late_catchup_and_retries_current() {
     let mut h = Harness::new().await;
-    let calls = register(&h);
-    let open = request(&h, 2, 1, 34);
+    let (calls, _, mut update) = caught_up_with_built_peer(&mut h, 36, true).await;
+    let before = calls.events.lock().unwrap().len();
+    update.flags = NativeProxyFlags::END_RECONFIGURATION;
+    calls.configuration_failure.store(true, Ordering::Release);
+    h.send("UpdateConfiguration", &update).await;
+    let failed: ProxyReply = from_slice(&h.receive("UpdateConfigurationReply").await.body).unwrap();
+    assert_eq!(failed.error.error, -994);
+    assert_eq!(
+        failed.error.api.api,
+        NativeApiName::UpdateCurrentConfiguration
+    );
+    h.engine.shared.stateful.wait_idle([2; 16]).await;
+
+    calls.configuration_failure.store(false, Ordering::Release);
+    update.flags = NativeProxyFlags::CATCH_UP;
+    h.engine
+        .shared
+        .stateful
+        .dispatch(RapAction::UpdateConfiguration, update.clone())
+        .await
+        .unwrap();
+    h.no_reply().await;
+    update.flags = NativeProxyFlags::NONE;
+    h.send("UpdateConfiguration", &update).await;
+    let retried: ProxyReply =
+        from_slice(&h.receive("UpdateConfigurationReply").await.body).unwrap();
+    assert_eq!(retried.error.error, 0);
+    h.engine.shared.stateful.wait_idle([2; 16]).await;
+
+    update.flags = NativeProxyFlags::CATCH_UP;
+    update.unit.current.configuration += 1;
+    h.send("UpdateConfiguration", &update).await;
+    let next: ProxyReply = from_slice(&h.receive("UpdateConfigurationReply").await.body).unwrap();
+    assert_eq!(next.error.error, 0);
+    assert_eq!(
+        &calls.events.lock().unwrap()[before..],
+        [
+            "currentConfiguration",
+            "currentConfiguration",
+            "catchupConfiguration",
+            "waitQuorum"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn membership_update_in_new_epoch_cannot_reuse_previous_catchup() {
+    let mut h = Harness::new().await;
+    let (calls, _, mut update) = caught_up_with_built_peer(&mut h, 20, true).await;
+    update.unit.current.configuration += 1;
+    update.flags = NativeProxyFlags::NONE;
+    h.send("UpdateConfiguration", &update).await;
+    h.receive("UpdateConfigurationReply").await;
+    h.engine.shared.stateful.wait_idle([2; 16]).await;
+    update.flags = NativeProxyFlags::CATCH_UP;
+    h.send("UpdateConfiguration", &update).await;
+    let reply: ProxyReply = from_slice(&h.receive("UpdateConfigurationReply").await.body).unwrap();
+    assert_eq!(reply.error.error, 0);
+    assert_eq!(
+        calls
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| **e == "waitQuorum")
+            .count(),
+        2
+    );
+}
+
+async fn failed_demotion(
+    h: &mut Harness,
+    mode: u8,
+) -> (Arc<StatefulCalls>, ProxyRequest, ProxyReply) {
+    let calls = register(h);
+    let open = request(h, 2, 1, mode);
     h.send("ReplicaOpen", &open).await;
     h.receive("ReplicaOpenReply").await;
     h.engine.shared.stateful.wait_idle([2; 16]).await;
@@ -424,6 +498,55 @@ async fn same_epoch_demotion_retry_never_regrants_revoked_write_access() {
     demote.flags = NativeProxyFlags::CATCH_UP;
     h.send("UpdateConfiguration", &demote).await;
     let failed: ProxyReply = from_slice(&h.receive("UpdateConfigurationReply").await.body).unwrap();
+    h.engine.shared.stateful.wait_idle([2; 16]).await;
+    (calls, demote, failed)
+}
+
+#[tokio::test]
+async fn partial_demotion_retries_only_service_role_and_progress() {
+    let mut h = Harness::new().await;
+    let (calls, mut demote, failed) = failed_demotion(&mut h, 38).await;
+    assert_eq!(failed.error.error, -992);
+    assert_eq!(
+        failed.error.api.interface,
+        NativeInterfaceName::StatefulServiceReplica
+    );
+    let before = calls.events.lock().unwrap().len();
+    demote.flags = NativeProxyFlags::NONE;
+    h.send("UpdateConfiguration", &demote).await;
+    let reply: ProxyReply = from_slice(&h.receive("UpdateConfigurationReply").await.body).unwrap();
+    assert_eq!(reply.error.error, 0);
+    assert_eq!(
+        &calls.events.lock().unwrap()[before..],
+        ["serviceSecondary", "progress"]
+    );
+    assert_eq!((reply.local.first_lsn, reply.local.last_lsn), (0, 0));
+}
+
+#[tokio::test]
+async fn aborted_swap_updates_primary_epoch_without_repeating_role_callbacks() {
+    let mut h = Harness::new().await;
+    let (calls, mut restore, failed) = failed_demotion(&mut h, 34).await;
+    assert_eq!(failed.error.error, -996);
+    let before = calls.events.lock().unwrap().len();
+    restore.unit.current.configuration += 1 << 32;
+    restore.local.current_role = NativeReplicaRole::Primary;
+    restore.remote.0[0] = restore.local.clone();
+    restore.remote.0[1].current_role = NativeReplicaRole::Secondary;
+    h.send("UpdateConfiguration", &restore).await;
+    let reply: ProxyReply = from_slice(&h.receive("UpdateConfigurationReply").await.body).unwrap();
+    assert_eq!(reply.error.error, 0);
+    assert_eq!(
+        &calls.events.lock().unwrap()[before..],
+        ["epoch", "catchupConfiguration", "waitQuorum"]
+    );
+    assert!(!h.engine.shared.stateful.endpoint_is_pending([2; 16]));
+}
+
+#[tokio::test]
+async fn same_epoch_demotion_retry_never_regrants_revoked_write_access() {
+    let mut h = Harness::new().await;
+    let (calls, demote, failed) = failed_demotion(&mut h, 34).await;
     assert_eq!(failed.error.error, -996);
     assert_eq!(
         (failed.error.api.api, failed.error.api.interface),
@@ -432,7 +555,6 @@ async fn same_epoch_demotion_retry_never_regrants_revoked_write_access() {
     let partition = calls.partitions.lock().unwrap()[0].clone();
     assert_eq!(partition.access_status().unwrap(), (G, T));
     let before = calls.access_events.lock().unwrap().len();
-    h.engine.shared.stateful.wait_idle([2; 16]).await;
     h.send("UpdateConfiguration", &demote).await;
     let retried: ProxyReply =
         from_slice(&h.receive("UpdateConfigurationReply").await.body).unwrap();

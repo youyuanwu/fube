@@ -1,19 +1,21 @@
-# Rust volatile empty-state runtime
+# Rust stateful runtime: RAP and the volatile empty-state profile
 
 `fube-runtime` hosts owned stateful replicas with custom replicators, beside
 stateless instances in the **same executable, code package and Runtime**.
-This document describes the **default empty-state lifecycle/control-plane
-profile, not replicated storage**. That profile has no application write API
-or data copy/replication stream. The separate opt-in
-[`fube-data-v1` profile](FubeData.md) now implements volatile classic V1 data
-replication in the same mixed executable; it does not change the default empty
-policy or add persistence/durability.
+This is the design guide for the application-side
+[Reconfiguration Agent Proxy (RAP)](#rap-access-and-endpoint-semantics).
+RAP executes local service and replicator callbacks; it does not choose
+placement, elect a primary or move application data. The same control path
+serves the [empty-state sample](#what-empty-proves), [classic V1](FubeData.md)
+and the [V2 composite](FubeTxn.md#replica-lifecycle-and-promotion). The
+deployment profile on this page exercises the first of these. It has no
+application write API or copy/replication stream.
 
 The [current SF/mssf alignment matrix](SfApiAlignment.md) is authoritative for
-signature, accepted values, completion and supported capabilities. Native
-qualification later in this page is **historical at its exact old source and
-empty-state profile**, not evidence for the changed whole implementation.
-Current API-alignment deployed qualification is **NOT RUN**.
+signature, accepted values, completion and supported capabilities. Each
+[native result](#executed-evidence-and-limits) applies only to its recorded
+executable source and profile. The [RAP refactor qualification](#rap-refactor-2026-12-25)
+passed the full empty-state and stateless profile on SF 11.8.121.4.
 
 ## Supported profile and ownership
 
@@ -68,6 +70,8 @@ acceptance. Async lifecycle/build/catch-up remain distinct. Unknown async
 contexts get typed `InvalidExecutionContext`. Registration rejected for context
 retains the original boxed factory for once-only typed recovery.
 
+### Native binding and reporting
+
 Native integration/binding/cleanup types are newly written fube infrastructure,
 not ported SDK APIs. Functional root and invocation-bound **canonical** controls
 share the same owner. Private issued proofs preserve native node/replica/actor
@@ -120,6 +124,8 @@ connection state for retries, not service/replicator participants. Standalone
 out-of-host construction has no native reporting authority. These fault-delivery paths
 have source-contract tests; native recovery validation remains pending.
 
+### Replication boundary
+
 Supported lower construction is
 `native.create_replicator(partition, provider, replay, endpoint, settings)` in
 the owning service Open callback
@@ -144,15 +150,11 @@ failure/replacement, copy and per-unit isolation; see [its exact evidence and
 limits](FubeData.md#executed-qualification). These results do not turn every
 internal fault-report race into an independently observed native scenario.
 
-`IPrimaryReplicator::remove_replica(replica_id)` synchronously completes exact
-captured removal/disposal. Private issued invocation retains `ReplicaRemoval`
-purpose: `Idle` for native idle-owner removal, or `BuildRetryCleanup` for disposal of
-partial/previous resources before another node-authorized Build. Cleanup
-success is never Build success. Failed Build/Remove retains a cleanup obligation
-even for equal-incarnation retries; final native removal remains a distinct
-terminal tombstone. The sample fences pre-cleanup network receipts with per-peer
-build tokens, permits a verified retry after cleanup, and still rejects a
-genuinely removed incarnation.
+`IPrimaryReplicator::remove_replica(replica_id)` synchronously completes the
+captured [removal or retry cleanup](#remote-replicas). The sample uses
+per-peer build tokens to reject pre-cleanup network receipts.
+
+### Callback ownership and disposal
 
 Callbacks execute outside protocol locks/readers. Cancellation is advisory,
 **not proof that work or callback destruction completed**. Owned operations are
@@ -207,14 +209,116 @@ This is empty-state readiness, **not an acknowledgment of replicated writes**.
 
 ## RAP, access and endpoint semantics
 
-The adapter implements ordered Open/ChangeRole/Close/Abort, UpdateConfiguration,
-build/remove, quorum/ALL catch-up/cancel, progress/update-epoch/data-loss,
-endpoint notification/retry and stateful RAP query observations. Applied
-configuration receipts are separate from mere native observations, retaining
-down/Dropped descriptors in proof keys. Stale epochs/incarnations, removed peer
-receipts and canceled overlap cannot reinstall success
-([adapter](../../crates/libs/fube-runtime/src/stateful_reconfiguration.rs),
-[review regressions](../../crates/libs/fube-runtime/src/stateful_review_tests.rs)).
+The node's RA sends commands to the application host. Both directions use
+actor **12**. Lifecycle replies are one-way messages; `RAPQuery` uses a
+correlated reply. `UpdateConfiguration`, Build and Remove have default
+service/runtime fields and must bind an existing owner. They cannot create
+a replica. See [native message routing](FabricRuntime.md#61-rap-is-application-side-control-execution).
+
+The [host dispatcher](../../crates/libs/fube-runtime/src/lifecycle.rs) fixes
+the service kind for each partition. The [stateful registry](../../crates/libs/fube-runtime/src/stateful.rs)
+keeps one unit per partition, including closed incarnations. The unit lock
+protects admission and publication, not user execution. The main gate
+serializes incompatible commands. A second gate permits membership updates
+during a quorum wait. Both gates cover the whole dispatch, including queued
+replies. Other partitions can progress independently.
+
+| Question | Owner |
+| --- | --- |
+| Can this incarnation open, retry or close? | [Replica lifecycle](../../crates/libs/fube-runtime/src/replica_lifecycle.rs) |
+| What does this configuration request require? | [Action planner](../../crates/libs/fube-runtime/src/reconfiguration_plan.rs) |
+| Which callbacks run, and what does RA receive? | [Reconfiguration executor](../../crates/libs/fube-runtime/src/stateful_reconfiguration.rs) |
+| May these callbacks overlap? Is the result still current? | [Replicator operations](../../crates/libs/fube-runtime/src/replicator_operations.rs) |
+| Who owns a build or its cleanup? | [Remote replicas](../../crates/libs/fube-runtime/src/remote_replicas.rs) |
+| Is publication owed, awaiting acknowledgment, or retired? | [Endpoint publisher](../../crates/libs/fube-runtime/src/endpoint_publisher.rs) |
+| What access can this snapshot support? | [Read/write status](../../crates/libs/fube-runtime/src/read_write_status.rs) |
+
+### Replica lifetime
+
+The [replica lifecycle](../../crates/libs/fube-runtime/src/replica_lifecycle.rs)
+installs a fresh volatile generation, partition, reporting handle and native
+binding under one lock. Close revokes that generation before waiting for gates
+and records the highest closed incarnation. A retryable Open failure permits
+another attempt at the same native incarnation, never reuse of the old local
+handles. On both Open and promotion, `OnDataLoss` returning true requires
+`GetStatus` to supply valid progress before RAP records `DataLossReported`.
+Success returns the changed-state control result with progress rather than
+entering failed-Open cleanup. If either callback fails, RAP reports a transient
+fault. Failed progress cannot grant post-catch-up reads or supply a cached
+changed-state reply.
+
+Graceful Close calls the replicator before the service. If replicator Close
+fails, RAP aborts both. If only service Close fails, RAP aborts the service
+without calling the already closed replicator again. A duplicate Close or
+Abort with no participants acknowledges the tombstone without callbacks.
+If cancellation races service Open and it returns a control, Fube still
+supervises its Abort before service Abort, even if replicator Open never ran.
+
+### Selecting and executing reconfiguration
+
+The [reconfiguration planner](../../crates/libs/fube-runtime/src/reconfiguration_plan.rs)
+selects work from the requested role, previous target, actual service and
+replicator roles, epoch and catch-up state. Selection, gate admission and
+epoch publication share the unit lock. A new epoch
+clears the previous catch-up outcome even if the first message only updates
+membership. A same-epoch update may refresh membership during a quorum wait
+without starting another wait or acknowledging catch-up.
+
+| Plan | Ordered local work |
+| --- | --- |
+| Promote | Change replicator role, update primary epoch if needed, change service role, schedule endpoint publication, check data loss, install catch-up configuration, wait for write quorum. Changed state ends the plan with progress instead of a quorum wait. |
+| Demote | Install pre-revocation configuration, wait for all, revoke writes, update epoch, install catch-up configuration, wait for all, change replicator then service role, query progress. |
+| Activate idle | Change replicator then service role. No primary catch-up or promotion endpoint notification. |
+| Retain primary | Update epoch, install catch-up configuration and wait for write quorum when requested. End reconfiguration applies the current set alone. |
+| Retry | Skip completed role callbacks. Retry a failed final progress query without another demotion. A completed wait can be reused only within its epoch; changed membership still needs application. |
+
+RAP tracks the requested configuration separately from the last successful
+application. Down and Dropped observations matter even if they do not appear
+in the SDK's Ready replica arrays. A matching applied receipt, not just
+matching observations, is required to skip a completed catch-up update.
+
+The pending configuration target is private. Once a current-configuration
+update starts, late catch-up for that full configuration epoch is ignored, even after a
+callback error. An ordinary same-epoch membership retry invokes the current
+configuration API again. Pending work does not count as an applied receipt or
+advance the public stage from CatchUp to Current. If only the service failed
+to demote, retry finishes its role change and queries progress without repeating
+the replicator transition or quorum waits. An aborted swap can instead require
+a new primary epoch without another service role callback or endpoint notification.
+
+### Overlap, cancellation and replies
+
+The [replicator operation manager](../../crates/libs/fube-runtime/src/replicator_operations.rs)
+controls callback admission under the same unit lock. The compatibility rules
+are directional: a configuration callback may start while a build or removal
+runs, but not vice versa. Independent builds can overlap each other and a
+quorum wait. RAPQuery combines their active operation flags. CancelCatchup
+blocks new waits for that epoch and requests cancellation of a running wait;
+neither cancellation nor a callback flag alone proves dispatcher retirement.
+
+Issued callbacks and queued semantic replies use the same revision checks.
+Configuration work follows the full epoch, while remote builds follow the
+primary epoch and the individual peer's ownership. Removing a peer revokes
+its queued build success without canceling unrelated builds.
+
+Stale or incompatible work can be dropped without a semantic reply so RA
+can retry. The [furpc client](../../crates/libs/fube-runtime/src/ipc_client.rs)
+checks runtime authority before submission and after observed completion,
+not at every transport write. Already-admitted output can still reach the
+node. Load, fault and endpoint messages carry the host/PID identity; query
+workers return reply data to the original furpc runner.
+
+### Remote replicas
+
+The [remote replica manager](../../crates/libs/fube-runtime/src/remote_replicas.rs)
+tracks one idle owner per node. A newer build cancels an outstanding build and
+waits for an explicit retry. Replacement cleanup requires the same serving
+primary and readiness checks as Build, then revalidates the captured operation
+sequence before removing the old resource. Failed Build or Remove retains a
+cleanup obligation even for a retry of the same incarnation. `BuildRetryCleanup`
+permits a later build; it never acknowledges one. An explicit `Idle` removal before Build records a
+terminal tombstone. Later removals can advance that tombstone without invoking
+the replicator for a resource that does not exist.
 
 Successful still-current configuration application transfers matching Ready
 idle-build records to retired bookkeeping according to native CC/applicable PC
@@ -223,31 +327,31 @@ calling custom removal or invalidating the live member's readiness; it does not
 silently remove that configured member. A newer native incarnation still
 requires cleanup of its older owned resources before Build retry.
 
-The native RA envelope is actor **12 in both directions**. Lifecycle semantic
-replies are one-way, not ordinary correlated replies. UC/build/remove use native
-default service/runtime fields; admission binds the existing replica owner,
-not stateless-era defaults. Endpoint notifications retain the original body
-until an exact incarnation/role/location acknowledgment or disposal. Volatile
-access revokes locally; persisted-only read/write-revoked notifications are not
-invented.
+### Endpoint publication and access
 
-Initiating Hosting/RAP IPC now uses the
-[furpc client](../../crates/libs/fube-runtime/src/ipc_client.rs), not a parallel
-legacy Connection. Runtime retains host/PID identity, actor/action metadata,
-generation/revision/cancellation checks, execution-owned binding and disposal.
-Furpc supplies correlation, bounded ingress and original-source reply writes.
-Domain checks run before submission and after observed completion, not at every
-first-write attempt; already-admitted obsolete output can still reach the node.
-Load/fault/endpoint traffic remains semantic one-way with host/PID identity.
-RAPQuery workers return only reply data to furpc's original runner.
-These changes do not constitute a fresh deployed stateful qualification.
+The [endpoint publisher](../../crates/libs/fube-runtime/src/endpoint_publisher.rs)
+distinguishes a service location still owed to RA from a notification awaiting
+acknowledgment. If preparation or worker admission fails, a promotion retry
+publishes the location before data-loss processing and catch-up without
+repeating the successful service role callback. A running worker resends the
+original body until an accepted acknowledgment matches the replica ID,
+incarnation, role and service location, or the owner retires. Demotion and
+Close cancel publication. Volatile access revokes locally; persisted-only
+read/write-revoked notifications are not invented.
 
 `extensions::ReplicaDiagnostics` retains full RAP current/previous epochs and service versus
 replicator roles. Access uses native role/stage/minimum/PC/CC availability rules,
 then the partition overlays lifetime and host authority. Pre-write revocation
 cannot be undone by a same-epoch retry. Granted diagnostics **do not introduce
 an application write operation**; canonical `ReplicaStatus` is only Invalid/Down/Up
-([access state machine](../../crates/libs/fube-runtime/src/stateful_api.rs#L168-L276)).
+([access calculator](../../crates/libs/fube-runtime/src/read_write_status.rs)).
+The calculator uses the full configured current set for minimum size and
+counts only up, Ready votes for the majority. During an unchanged-primary
+reconfiguration, the previous set must also have a majority until Current.
+Native `GetReconfigurationStateForPrimary` treats `CurrentPending` as completed
+after catch-up. Fube deliberately keeps the public CatchUp stage until the
+current-configuration callback succeeds: a failed promotion finalization
+does not grant write access or publish a stable singleton to the replicator.
 
 The sample's service route requires live authority, matching desired/service/
 replicator Primary roles and granted read access; its diagnostic route is
@@ -255,14 +359,28 @@ lifetime-only. Secondary service requests return 503. Addresses include a local
 generation token so reopened native identities/new processes cannot revive old
 routes. Stateless route policy is unchanged.
 
+### Source alignment and limits
+
+The comparison used `src/prod/src/Reliability/Failover/ra` in the local SF
+fork at `887a7e5bd2de155adab9d4a74c68faa9e691ee0f` (tree
+`c50815d2a33e34956a1a25d4b8bcc50c875ca464`). The historical reference used by
+the [native architecture guide](FabricRuntime.md) was not available as a
+commit in this shallow checkout. Neither reference establishes which source
+built the deployed SF binaries.
+
+| Native reference | Scope of the Rust implementation |
+| --- | --- |
+| `ReconfigurationAgentProxy.cpp`, `ProxyActionsList.cpp` | Volatile New opens and supported role changes. No persisted reopen, standby recovery or persisted access-revocation notification. |
+| `ProxyActionsList.ConcurrentExecutionCompatibilityLookupTable.cpp`, `ReplicatorOperationManager.cpp` | Per-unit gates and directional callback checks, not the full native action-list scheduler. In particular the Rust planner does not admit a membership refresh while demotion still has mismatched roles. |
+| `FailoverUnitProxy.ReplicatorCatchupReplicaSetAsyncOperation.cpp` | Write quorum for promotion, All for both demotion waits. No negotiation of the native catch-up-specific-quorum extension. |
+| `FailoverUnitProxy.ReplicatorOnDataLossAsyncOperation.cpp` | Changed-state progress and transient faults are covered by [controlled callbacks](../../crates/libs/fube-runtime/src/stateful_control_tests.rs), not by the empty-state deployment. |
+| `FailoverUnitProxy.ReadWriteStatusCalculator.cpp` | Lifecycle and quorum checks with the conservative pending-current rule above. |
+
 **Epoch observation caveat:** the native FM partition-list query returns
 `ToPrimaryEpoch()`, not the complete RAP epoch: mask the low 32 configuration
 bits when correlating them. The observer retains both, not false full equality.
-Native source evidence is read-only baseline
-`3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d`:
-`Reliability/Failover/fm/QueryHelper.cpp:1075-1085`,
-`ra/ProxyActionsList.cpp:130-142`. This is not a claim that the deployed binaries
-were built from that revision; see [native architecture](FabricRuntime.md).
+See `Reliability/Failover/fm/QueryHelper.cpp` and
+`ra/FailoverUnitProxy.ReplicatorUpdateEpochAsyncOperation.cpp`.
 
 Public `Epoch::INVALID` is (-1,-1), ZERO is valid (0,0), whereas RAP invalidzero
 is contextual native absence. Unknown remote LSN -1 is not initialized local0.
@@ -311,10 +429,51 @@ fallible startup/readiness; both the harness and CI retain it for teardown on
 partial creation failure. Rejected pre-existing/colliding names grant no
 capability, and owner drift never authorizes destroying a replacement.
 
+The [hardened legacy worker](../../tests/onebox/shared/data.py) runs the same
+`--full --stateful three` workload with the runtime bundle nested inside the
+[data producer bundle](../Development.md#volatile-classic-v1-replication).
+It additionally tracks the original application, native type generations and
+both upload reservations. The [receipt validator](../../tests/onebox/shared/ci.py)
+checks source, binary identities and independent absence. Running that worker
+alone is not a run of the V1 `full` or `native-data` profiles.
+
 ## Executed evidence and limits
 
-The records below identify pre-remediation executables precisely. They are not
-silently relabeled as qualification of subsequent final-review semantic fixes.
+### RAP refactor (2026-12-25)
+
+**Local PASS** on SF 11.8.121.4, Linux x86-64, five logical nodes. The
+`legacy_full` worker used a clean build of
+`4b009306d35e245e2771d31adde189960e9d4dc4`. The full empty-state stateful and
+stateless profile passed with no runner or nested qualification errors.
+The stored report passed `validate_legacy` with local build identities, not
+CI labels. This is not a GitHub Actions result.
+
+| Observation | Result |
+| --- | --- |
+| Singleton and scale-out | Target/minimum 1/1 then 3/2; one Primary and two ActiveSecondaries. |
+| Planned swap | N0030 to N0040, primary configuration epoch 8589934592 to 12884901888. The former primary stayed in process as a secondary and returned HTTP 503 on the service route. |
+| Nonforce replica removal | Abort observed, replacement primary N0030 at 17179869184. Both old routes returned 404, native RA inventory was empty on the removed node and the stateless sibling kept its PID. |
+| Auxiliary singleton deletion | Graceful Close with no fallback Abort. Both routes returned 404, RA inventory was empty and the stateless sibling kept its PID. |
+| Shared process replacement | Confirmed exit via pidfd, PID 20611 to 23160. Both service kinds recovered; N0010 was primary at 21474836480. The final observation still had one primary and two active secondaries. |
+| Preserved stateless checks | Configuration-only upgrade, reporting, query/update, callback failures, authority fencing and restart passed. |
+| Cleanup | Application, type versions 1.1 and 1.2, both ImageStore uploads, original container, volume and network independently verified absent. Private bind storage removed. |
+
+| Evidence | SHA256 |
+| --- | --- |
+| Outer build metadata | `40613f5f82915cc302b4fa1407809fe86e29acc3e4c6cded063cbb9479d17500` |
+| Runtime build metadata | `00ddcb903ff4040e0318b95490c17a5a640a549f4b6fc27e99771d5b4e618e17` |
+| Application | `a15f671355848fe18c17d423bb43dc598a2f1c0470ef413f210b33aff83e27b0` |
+| Observer | `b7fb063a0ffbe304e05d54ee116fb6bdb0fbe8871e04b0c7a302da9bc56e9775` |
+| Private report | `b207c040c7fee8346d894216adc2a6acf71f16afb856fea9aa44e0091affc3db` |
+| Teardown receipt | `2571d95ea1d788b290e80b0ca15e9d4ced0c640887b4cde836ea510f3fea0699` |
+
+The controlled failure and overlap tests are separate offline evidence.
+This deployment does not prove every race, storage durability, V1/V2 data
+interoperability, or parity outside the supported host and security profile.
+
+### Earlier empty-state qualifications
+
+These records apply to their original executables, not later semantic fixes.
 
 Local ignored evidence `build/stateful-empty-native-three6.json` records actual
 SF 11.8.121.4 **PASS_FULL_EMPTY_STATEFUL_CONTROL_PLANE_AND_STATELESS_PROFILE**,

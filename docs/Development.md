@@ -360,10 +360,11 @@ This repository uses plain Markdown and Rustdoc, not a Markdown-site build.
 Repeat affected safety/Python tests if executable examples/fixtures/logic
 change; prose-only changes do not require another full offline suite.
 Doctests are separate from nextest. Local RAP model hosts and oracle ABI doubles
-are **offline evidence**, not deployed SF. Current alignment native qualification
-is **NOT RUN**: future authorization must create fresh immutable bundles from
-clean exact source, then separately run runtime `--full --stateful three` and
-the selected complete data profile below. Never relabel an old archive as
+are **offline evidence**, not deployed SF. See the [full RAP runtime result](runtime/RustStatefulRuntime.md#rap-refactor-2026-12-25)
+and [separate data evidence](runtime/FubeData.md#executed-qualification).
+For a new qualification, create fresh immutable bundles from clean exact
+source, then separately run runtime `--full --stateful three` and the selected
+complete data profile below. Never relabel an old archive as
 built from a later documentation tree or add overlapping suite counts as unique
 scenario totals. Historical CI/native outcomes retain their old source identity.
 

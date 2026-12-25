@@ -27,9 +27,10 @@ configuration-only application upgrade. Rolling code upgrade/rollback remains
 outside that evidence; retained package objects do not pin native directories.
 
 The subsequent coordinated breaking API cleanup is described by the
-[current SF/mssf alignment matrix](SfApiAlignment.md). Dated native records
-qualify their exact old source/profile, not this changed whole implementation;
-current alignment deployed validation is **NOT RUN**. The design tiers below
+[current SF/mssf alignment matrix](SfApiAlignment.md). The
+[stateful RAP design](RustStatefulRuntime.md#rap-access-and-endpoint-semantics)
+and [full runtime deployment](RustStatefulRuntime.md#rap-refactor-2026-12-25)
+describe the implemented subset and its exact source. The design tiers below
 do not override current per-method signature/value/completion/support limits.
 
 **Original research status:** proposed design, not an implementation or interoperability claim.

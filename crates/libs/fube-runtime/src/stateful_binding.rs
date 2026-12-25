@@ -179,8 +179,7 @@ struct Issued {
     current: Option<NativeReplicaSet>,
     previous: Option<NativeReplicaSet>,
     replica: Option<NativeReplica>,
-    revision: Arc<AtomicU64>,
-    expected: u64,
+    revision: RevisionFence,
     remote: Option<([u8; 16], u64)>,
     lifetime: Cancellation,
     cancellation: Cancellation,
@@ -200,9 +199,7 @@ impl NativeInvocation {
     #[cfg(test)]
     pub(crate) fn invalidate_for_queue_test(&self, cause: &str) {
         match cause {
-            "revision" => {
-                self.issued.revision.fetch_add(1, Ordering::AcqRel);
-            }
+            "revision" => self.issued.revision.invalidate(),
             "generation" => {
                 self.unit
                     .state
@@ -226,9 +223,7 @@ impl NativeInvocation {
                     .lock()
                     .unwrap()
                     .remotes
-                    .get_mut(&node)
-                    .unwrap()
-                    .sequence += 1;
+                    .invalidate(node);
             }
             "authority" => self
                 .unit
@@ -243,8 +238,7 @@ impl NativeInvocation {
     }
     #[cfg(test)]
     pub(crate) fn same_revision(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.issued.revision, &other.issued.revision)
-            && self.issued.expected == other.issued.expected
+        self.issued.revision.same_revision(&other.issued.revision)
     }
     pub(crate) fn in_own_execution(&self) -> bool {
         self.unit.execution.is_current_entry()
@@ -297,7 +291,7 @@ impl NativeInvocation {
             || !self.unit.valid.load(Ordering::Acquire)
             || self.issued.lifetime.is_cancelled()
             || self.issued.cancellation.is_cancelled()
-            || self.issued.revision.load(Ordering::Acquire) != self.issued.expected
+            || !self.issued.revision.is_current()
         {
             return Err(Error::Closed);
         }
@@ -310,11 +304,7 @@ impl NativeInvocation {
             return Err(Error::Closed);
         }
         if let Some((node, sequence)) = self.issued.remote {
-            if !state
-                .remotes
-                .get(&node)
-                .is_some_and(|remote| remote.sequence == sequence)
-            {
+            if !state.remotes.owns(node, sequence) {
                 return Err(Error::Closed);
             }
         }
@@ -686,7 +676,7 @@ pub(super) struct IssueInput {
     pub current: Option<NativeReplicaSetConfiguration>,
     pub previous: Option<NativeReplicaSetConfiguration>,
     pub replica: Option<NativeReplicaDescriptor>,
-    pub revision: (Arc<AtomicU64>, u64),
+    pub revision: RevisionFence,
     pub remote: Option<([u8; 16], u64)>,
     pub cancellation: Cancellation,
 }
@@ -729,8 +719,7 @@ pub(super) fn issue(
         current: current.as_ref().map(NativeReplicaSet::from),
         previous: previous.as_ref().map(NativeReplicaSet::from),
         replica: replica.as_ref().map(NativeReplica::from),
-        revision: revision.0,
-        expected: revision.1,
+        revision,
         remote,
         lifetime: state.cancel.clone(),
         cancellation,

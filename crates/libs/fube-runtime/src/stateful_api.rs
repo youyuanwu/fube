@@ -4,7 +4,8 @@
 //! application-write API. A custom replicator must justify its build/catch-up
 //! results; returning success merely because the application is empty is not a
 //! replication policy. The native node, not these objects, chooses membership.
-use crate::extensions::EpochDomains;
+#[path = "read_write_status.rs"]
+mod read_write_status;
 use crate::{Error, PartitionKind, Result, ServicePartitionInformation};
 pub use fube_core::sdk::{
     Epoch, IPrimaryReplicator, IReplicator, IStatefulServiceFactory, IStatefulServicePartition,
@@ -166,95 +167,7 @@ impl ReplicaDiagnostics {
     /// independently overlays its lifetime and process authority; these values
     /// are diagnostic and never enable application writes.
     pub fn access(&self) -> (ServicePartitionAccessStatus, ServicePartitionAccessStatus) {
-        use ReplicaRole::{ActiveSecondary as Secondary, IdleSecondary as Idle, Primary};
-        use ServicePartitionAccessStatus::{
-            Granted as G, NotPrimary as N, ReconfigurationPending as T,
-        };
-        let current =
-            self.service_role == self.current_role && self.replicator_role == self.current_role;
-        match self.lifecycle {
-            ReplicaLifecycle::Closing | ReplicaLifecycle::Closed => return (N, N),
-            ReplicaLifecycle::Opening => {
-                return if self.current_role != Primary {
-                    (N, N)
-                } else if !current {
-                    (T, T)
-                } else {
-                    (G, self.quorum_status(false))
-                }
-            }
-            ReplicaLifecycle::Open => {}
-        }
-        if self.current_role == Idle {
-            return (N, N);
-        }
-        if self.previous_epoch == Epoch::INVALID {
-            return if self.service_role == Primary {
-                (G, self.quorum_status(false))
-            } else {
-                (N, N)
-            };
-        }
-        if self.configuration.is_empty() && self.current_role == Secondary {
-            return (N, N);
-        }
-        let primary_change = self.previous_epoch.primary() != self.current_epoch.primary();
-        let not_started = self.catch_up == CatchUpResult::NotStarted;
-        if primary_change && self.current_role == Secondary {
-            return if !not_started {
-                (N, N)
-            } else if self.configuration_stage == ConfigurationStage::PreWriteRevoke {
-                (G, self.quorum_status(true))
-            } else {
-                (G, T)
-            };
-        }
-        if primary_change && self.current_role == Primary {
-            if !current || not_started {
-                return (T, T);
-            }
-            return if self.configuration_stage == ConfigurationStage::CatchUp {
-                (G, T)
-            } else {
-                (G, self.quorum_status(false))
-            };
-        }
-        if !primary_change {
-            return (
-                G,
-                self.quorum_status(
-                    not_started || self.configuration_stage == ConfigurationStage::CatchUp,
-                ),
-            );
-        }
-        (N, N)
-    }
-
-    fn quorum_status(&self, include_previous: bool) -> ServicePartitionAccessStatus {
-        let (mut cc, mut cc_ready, mut pc, mut pc_ready) = (1, 1, 1, 1);
-        for replica in &self.configuration {
-            let ready = usize::from(replica.up && replica.ready);
-            if matches!(
-                replica.role,
-                ReplicaRole::Primary | ReplicaRole::ActiveSecondary
-            ) {
-                cc += 1;
-                cc_ready += ready;
-            }
-            if replica.previous_role == ReplicaRole::ActiveSecondary {
-                pc += 1;
-                pc_ready += ready;
-            }
-        }
-        if self.replicator_open
-            && cc >= self.minimum_replica_set_size
-            && cc_ready > cc / 2
-            && (!include_previous || pc_ready > pc / 2)
-        {
-            ServicePartitionAccessStatus::Granted
-        } else {
-            ServicePartitionAccessStatus::NoWriteQuorum
-        }
+        read_write_status::calculate(self)
     }
 }
 
