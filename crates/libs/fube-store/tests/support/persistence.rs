@@ -300,6 +300,31 @@ async fn public_ktl_new_secondary_build_replicate_and_recover() {
     }
 }
 
+async fn detached_secondary(
+    partition: Uuid,
+    folder: &std::path::Path,
+) -> (Fixture, Receipts, Epoch, i64) {
+    let (primary, mut receipts) = checkpointed_primary(partition, folder).await;
+    let target = Fixture::start_with_settings(
+        partition,
+        2,
+        ReplicaRole::IdleSecondary,
+        INITIAL,
+        None,
+        ReplicaStart::Persisted,
+        Some(folder.to_owned()),
+    )
+    .await;
+    primary.build(&target).await;
+    let joined = primary.change_membership(INITIAL, &[], &[&target]).await;
+    write_batch(&primary, &mut receipts, 7..=8).await;
+    verify_replicas([&primary, &target], INITIAL, &receipts).await;
+    let reduced = primary.change_membership(joined, &[&target], &[]).await;
+    let tail = target.owner.get_last_committed_sequence_number().unwrap();
+    drop(target);
+    (primary, receipts, reduced, tail)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn public_ktl_standby_rejoins_matching_and_lagging_histories() {
     use fube_log::RvdWriter;
@@ -310,24 +335,7 @@ async fn public_ktl_standby_rejoins_matching_and_lagging_histories() {
         let partition = Uuid::new_v4();
         let folder = std::env::temp_dir().join(format!("store-rejoin-{partition}"));
         fs::create_dir(&folder).unwrap();
-        let (primary, mut receipts) = checkpointed_primary(partition, &folder).await;
-        let target = Fixture::start_with_settings(
-            partition,
-            2,
-            IdleSecondary,
-            INITIAL,
-            None,
-            ReplicaStart::Persisted,
-            Some(folder.clone()),
-        )
-        .await;
-        primary.build(&target).await;
-        let joined = primary.change_membership(INITIAL, &[], &[&target]).await;
-        write_batch(&primary, &mut receipts, 7..=8).await;
-        verify_replicas([&primary, &target], INITIAL, &receipts).await;
-        let reduced = primary.change_membership(joined, &[&target], &[]).await;
-        let tail = target.owner.get_last_committed_sequence_number().unwrap();
-        drop(target);
+        let (primary, mut receipts, reduced, tail) = detached_secondary(partition, &folder).await;
         let path = folder.join(format!("Log_{partition}_2.SFLog"));
         let original = RvdWriter::resume(&path, partition)
             .unwrap()
@@ -410,6 +418,186 @@ async fn public_ktl_standby_rejoins_matching_and_lagging_histories() {
                 );
             }
         }
+        fs::remove_dir_all(folder).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_ktl_standby_rejoins_after_false_progress() {
+    use fube_log::RvdWriter;
+    use fube_txn::storage::{
+        InformationEvent, PhysicalLogReader, PhysicalLogWriter, RecordData, Recovery,
+        StateManagerCheckpoint,
+    };
+
+    for replace in [false, true] {
+        let partition = Uuid::new_v4();
+        let folder = std::env::temp_dir().join(format!("store-divergent-{partition}"));
+        fs::create_dir(&folder).unwrap();
+        let (mut primary, mut receipts, reduced, shared) =
+            detached_secondary(partition, &folder).await;
+        let path = folder.join(format!("Log_{partition}_2.SFLog"));
+        let state = folder.join(format!("{}_2", partition.simple()));
+        let transaction_id = 101;
+        // A locally marked decision which was never stable at the source.
+        let (stream, discarded) = {
+            let mut log = RvdWriter::resume(&path, partition).unwrap();
+            let stream = log.dedicated_stream(&path).unwrap();
+            let reader = PhysicalLogReader::new(log.recovered_logical_stream(stream).unwrap());
+            let Recovery::Replay(plan) = reader.recover().unwrap() else {
+                panic!()
+            };
+            assert_eq!(plan.info().tail_lsn, shared);
+            let registry = StateManagerCheckpoint::recover(&state, partition, 2, &plan).unwrap();
+            let provider = registry
+                .metadata()
+                .iter()
+                .find(|row| row.name == NAME)
+                .unwrap()
+                .id;
+            let op = |change| {
+                operation(transaction_id, change)
+                    .unwrap()
+                    .named(provider)
+                    .unwrap()
+            };
+            let mut writer = PhysicalLogWriter::resume(&mut log, stream).unwrap();
+            writer
+                .append(RecordData::Begin {
+                    transaction_id,
+                    single: false,
+                    operation: op(Change::Update(3, vec![93])),
+                })
+                .unwrap();
+            for change in [Change::Remove(4), Change::Add(99, vec![99])] {
+                writer
+                    .append(RecordData::Operation {
+                        transaction_id,
+                        operation: op(change),
+                    })
+                    .unwrap();
+            }
+            let end = writer
+                .append(RecordData::End {
+                    transaction_id,
+                    committed: true,
+                })
+                .unwrap();
+            writer.flush().unwrap();
+            (stream, end.lsn)
+        };
+        let (epoch, membership_epoch, live) = if replace {
+            drop(primary);
+            // Membership-only changes did not write an UpdateEpoch to V2.
+            primary = persisted_primary(partition, &folder, Some(INITIAL), SWAP).await;
+            write_batch(&primary, &mut receipts, 9..=10).await;
+            (SWAP, SWAP, 11)
+        } else {
+            (INITIAL, reduced, 9)
+        };
+        let changes = Arc::new(Recorder::default());
+        let standby = Fixture::start_with_settings(
+            partition,
+            2,
+            ReplicaRole::ActiveSecondary,
+            membership_epoch,
+            Some(changes.clone()),
+            ReplicaStart::Reopen,
+            Some(folder.clone()),
+        )
+        .await;
+        assert_eq!(
+            standby.owner.get_last_committed_sequence_number().unwrap(),
+            discarded
+        );
+        assert_eq!(
+            changes
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|event| event.0 == transaction_id)
+                .count(),
+            3
+        );
+        let rebuilds = changes.rebuilds.lock().unwrap().len();
+        changes.events.lock().unwrap().clear();
+        standby.host.open_idle().await.unwrap();
+        assert!(!standby.owner.get_is_readable());
+        tokio::time::timeout(Duration::from_secs(15), primary.build(&standby))
+            .await
+            .expect("false-progress Build stalled");
+        let joined = primary
+            .change_membership(membership_epoch, &[], &[&standby])
+            .await;
+        verify_replicas([&primary, &standby], epoch, &receipts).await;
+        assert_eq!(changes.rebuilds.lock().unwrap().len(), rebuilds);
+        {
+            let events = changes.events.lock().unwrap();
+            assert_eq!(events.len(), if replace { 5 } else { 3 });
+            assert!(events[..3]
+                .iter()
+                .all(|(id, lsn, primary, _)| (*id, *lsn, *primary)
+                    == (transaction_id, discarded, false)));
+            assert_eq!(events[0].3, Change::Remove(99));
+            assert_eq!(events[1].3, Change::Add(4, vec![4; PAYLOAD]));
+            assert_eq!(events[2].3, Change::Update(3, vec![3; PAYLOAD]));
+            for (event, marker) in events[3..].iter().zip(9..=10) {
+                assert_eq!(event.1, receipts.commits[&marker]);
+            }
+        }
+        write_batch(&primary, &mut receipts, live..=live).await;
+        verify_replicas([&primary, &standby], epoch, &receipts).await;
+        drop(standby);
+        drop(primary);
+        {
+            let log = RvdWriter::resume(&path, partition).unwrap();
+            log.check_dedicated(&path, stream).unwrap();
+            let reader = PhysicalLogReader::new(log.recovered_logical_stream(stream).unwrap());
+            let Recovery::Replay(plan) = reader.recover().unwrap() else {
+                panic!()
+            };
+            let mut cut = None;
+            let mut copied = None;
+            for record in reader.records().map(Result::unwrap) {
+                match record.data {
+                    RecordData::TruncateTail => assert_eq!(cut.replace(record.lsn), None),
+                    RecordData::Information(InformationEvent::CopyFinished) if cut.is_some() => {
+                        copied = Some(record.lsn)
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(cut, Some(shared));
+            assert!((shared..receipts.commits[&live]).contains(&copied.unwrap()));
+            plan.replay(|op| {
+                assert_ne!(op.transaction_id, transaction_id);
+                Ok(())
+            })
+            .unwrap();
+        }
+        let recovered = Fixture::start_with_settings(
+            partition,
+            2,
+            ReplicaRole::Primary,
+            joined,
+            None,
+            ReplicaStart::Reopen,
+            Some(folder.clone()),
+        )
+        .await;
+        let next = Epoch {
+            configuration_number: 3 << 32,
+            ..epoch
+        };
+        recovered
+            .host
+            .catch_up(membership(next, &[]), membership(joined, &[]))
+            .await
+            .unwrap();
+        recovered.configure(next, &[]).await;
+        verify_replicas([&recovered], next, &receipts).await;
+        drop(recovered);
         fs::remove_dir_all(folder).unwrap();
     }
 }

@@ -994,6 +994,59 @@ async fn durable_full_copy_after_restart_includes_checkpoint_providers_and_spann
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn durable_false_progress_stream_sends_the_source_cut_then_the_bounded_suffix() {
+    use crate::kernel::{copy_codec::CopyMessage, copy_stream::CopyStream};
+    let disk = Disk::interrupted(Uuid::new_v4());
+    let f = disk.primary(OpenMode::Existing, 2).await;
+    until(|| f.runtime.logging.stable() >= 7).await;
+    for cut in [6i64, 5] {
+        let mut target = f.runtime.copy_context().unwrap();
+        target.replica = 2;
+        target.tail = 9;
+        let next = target.vector.pop().unwrap();
+        assert_eq!((next.epoch, next.lsn), (epoch(2), 6));
+        if cut == 5 {
+            // The target made progress in an epoch unknown at the source.
+            target.vector.push(ProgressEntry {
+                epoch: Epoch {
+                    configuration_number: EPOCH.configuration_number + 1,
+                    ..EPOCH
+                },
+                lsn: cut,
+                primary: 2,
+                ticks: 51,
+            });
+        }
+        let copy = CopyStream::new(&f.runtime, 7, Some(target.into_stream().unwrap()));
+        let next = || copy.get_next(Cancellation::default());
+        let mut header = 1u32.to_le_bytes().to_vec();
+        header.extend(5u32.to_le_bytes());
+        header.extend(1i64.to_le_bytes());
+        assert_eq!(next().await.unwrap().unwrap().to_segments(), [header]);
+        assert_eq!(
+            next().await.unwrap().unwrap().to_segments(),
+            [cut.to_le_bytes().to_vec(), 5u32.to_le_bytes().to_vec()]
+        );
+        let mut suffix = Vec::new();
+        while let Some(data) = next().await.unwrap() {
+            let CopyMessage::Log(payload) = CopyMessage::decode(&data).unwrap() else {
+                panic!("expected only log packets after false progress")
+            };
+            suffix.extend(Record::decode_batch(&payload).unwrap());
+        }
+        assert_eq!(
+            suffix.iter().map(|r| r.lsn).collect::<Vec<_>>(),
+            if cut == 6 { vec![6, 7] } else { vec![6, 6, 7] }
+        );
+        assert!(
+            matches!(suffix[suffix.len()-2].kind, RecordKind::UpdateEpoch { epoch: e, .. } if e == epoch(2))
+        );
+        assert!(next().await.unwrap().is_none());
+    }
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn durable_copy_stops_at_selected_tail_and_releases_bounded_readers() {
     use crate::kernel::{copy_codec::CopyMessage, copy_stream::CopyStream};
     let disk = Disk::interrupted(Uuid::new_v4());
@@ -1422,7 +1475,9 @@ async fn recovered_registry_mutations_survive_reopen() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn durable_rollback_restores_registry_before_undoing_checkpoint_spanning_redo() {
     use crate::kernel::{
-        point_provider::PointEvent, secondary_drain_manager::SecondaryDrainManager,
+        callback_tests::operation,
+        point_provider::{ApplyPlan, PointEvent},
+        secondary_drain_manager::SecondaryDrainManager,
     };
     let f = Fixture::start().await;
     let disk = Disk::interrupted_with_points(f.runtime.identity().0, |key| Operation {
@@ -1466,7 +1521,29 @@ async fn durable_rollback_restores_registry_before_undoing_checkpoint_spanning_r
     assert!(registry.lookup(&inserted.name).is_ok());
     let provider = f.providers.state.lock().unwrap().objects[NAME].clone();
     let before = f.providers.state.lock().unwrap().events.len();
-    SecondaryDrainManager::truncate_tail(&replica, 5)
+    let journal = Arc::new(Mutex::new(Vec::new()));
+    let packet = |lsn: i64| {
+        operation(
+            &journal,
+            2,
+            OperationData::new(vec![lsn.to_le_bytes().to_vec()]).unwrap(),
+            5,
+        )
+    };
+    assert!(
+        SecondaryDrainManager::truncate_tail(&replica, packet(manager.tail()))
+            .await
+            .is_err()
+    );
+    assert!(journal.lock().unwrap().is_empty());
+    let observed = journal.clone();
+    provider.point.inject_apply(ApplyPlan {
+        on_enter: Some(Arc::new(move || {
+            assert_eq!(*observed.lock().unwrap(), ["ACK:2"])
+        })),
+        ..ApplyPlan::default()
+    });
+    SecondaryDrainManager::truncate_tail(&replica, packet(5))
         .await
         .unwrap();
     assert_eq!(replica.read_after.load(Ordering::Acquire), 5);

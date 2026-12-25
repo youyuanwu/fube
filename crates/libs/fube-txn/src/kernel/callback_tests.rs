@@ -1015,7 +1015,12 @@ fn drain_state(
         Ok(transition.map(|(operation, _)| operation))
     }))
 }
-fn operation(journal: &Journal, id: usize, data: OperationData, stage: u32) -> Arc<dyn IOperation> {
+pub(super) fn operation(
+    journal: &Journal,
+    id: usize,
+    data: OperationData,
+    stage: u32,
+) -> Arc<dyn IOperation> {
     let mut segments = data.to_segments();
     segments.push(stage.to_le_bytes().to_vec());
     Arc::new(Operation {

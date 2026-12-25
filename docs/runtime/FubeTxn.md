@@ -420,7 +420,8 @@ quiescent stream and returns a writer at the new tail. For asynchronous
 writers, first drain the old writer with `close`, then pass its still-locked
 container to `AsyncPhysicalLogWriter::truncate_tail(file, stream_id, target_lsn)`.
 These are **storage operations only**. Callers must exclude readers and undo
-discarded provider changes first. Divergent replica Build remains disabled.
+discarded provider changes first. [Secondary Build](#durable-secondary-build)
+coordinates both steps for reopened replicas.
 
 Like `TruncateTailManager.cpp:82-138,537-789`, the writer walks backwards
 to the last frame at the target LSN, preserving same-LSN epoch and physical
@@ -455,9 +456,8 @@ restores the same instance and changes its role to IdleSecondary without
 resetting its contents. After the marked cut, V2 rebuilds pending chains and
 the progress vector from the retained log, not by replaying providers again.
 The tail, stable LSN, visibility and read-consistency boundary move to the
-target. The checkpoint and stream identity are unchanged. This path is
-exercised internally only. [TStore undo](FubeStore.md#false-progress-undo)
-is implemented at the provider boundary; divergent Build is not enabled.
+target. The checkpoint and stream identity are unchanged. Providers must
+support the undo callbacks, including [TStore's metadata-only undo](FubeStore.md#false-progress-undo).
 
 ### Durable kernel dispatch
 
@@ -535,11 +535,24 @@ read batches, but includes epoch changes at the shared LSN. The receiver
 checks those epochs against the recovered progress vector and continues its
 existing writer. Neither None nor Partial replaces the log or recopies providers.
 
+If the target advanced beyond the source's branch point, or made progress
+in an epoch unknown to the source, the source selects FalseProgress. It pins
+the same range as Partial, starting at the earlier branch point. The native
+version-1 header uses stage **5**, followed by a separate operation containing
+the source starting LSN (little-endian i64) and a four-byte stage-5 trailer
+(`CopyStream.cpp:284-294,353-405`). Only a reopened KTL idle secondary accepts
+this header. It checks the packet shape and that the LSN is below its tail,
+then acknowledges the packet **before** [undo and truncation](#durable-tail-truncation).
+This ACK is not evidence that rollback succeeded. The receiver waits for the
+marked cut before reading any stage-7 suffix, including same-LSN epochs, or
+EOS. It marks CopyFinished even when there is no replacement suffix. A failed
+rollback prevents activation and requires recovery.
+
 A fresh target (initial progress vector and tail LSN 1) can also use Partial.
 If the source has truncated the required history, comparison selects Full.
 Full installation is limited to new targets: a reopened replica rejects it
-before starting provider replacement. Primary demotion to secondary and
-false-progress copy remain unsupported.
+before starting provider replacement. Live persisted primary demotion to
+secondary remains unsupported.
 
 For Full copy, the source pins the last completed checkpoint's replay
 position and captures the marked byte end under the log lock. A transaction
@@ -595,7 +608,7 @@ The previous log stays on disk until another replacement or Role None.
 Controlled tests cover nonzero starts, an epoch change, a spanning commit
 and restart. Process-exit tests cover the first index, staged End, both
 alias moves and registry publication. The [public TStore tests](FubeStore.md#verification-and-limits)
-exercise both Build modes and live replication through the in-process RAP host.
+exercise fresh Build, standby rejoin and live replication through the in-process RAP host.
 
 ### Local KTL primary
 
@@ -881,12 +894,12 @@ sentinel (`TRConfigMacros.h`, `TransactionalReplicatorSettings::GetMinLogSizeInM
 Rust does not rescale explicit settings or guarantee progress at exhaustion:
 pending transactions and pinned readers can still prevent reclamation.
 
-Unsupported in the runtime: persisted multi-replica failover, false-progress copy,
+Unsupported in the runtime: live persisted multi-replica failover,
 atomic and redo-only execution, managed formats, backup/restore, public
 transaction and state-manager change handlers, and Reliable Collections.
 [Dictionary notifications](FubeStore.md#dictionary-change-notifications) are
-provider callbacks, not replicator change handlers. Persisted failover still
-requires reconciliation of divergent histories.
+provider callbacks, not replicator change handlers. Standby rejoin does not
+implement live primary demotion or Full replacement of a reopened replica.
 
 ## Verification
 

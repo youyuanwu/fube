@@ -119,6 +119,13 @@ impl LogManager {
 }
 
 impl LogRecords {
+    pub(in crate::kernel) fn false_progress(&self) -> Option<i64> {
+        match &self.source {
+            Source::Durable(reader) if reader.false_progress => Some(reader.starting_lsn),
+            _ => None,
+        }
+    }
+
     pub(in crate::kernel) fn checkpoint(&self) -> Option<&Checkpoint> {
         match &self.source {
             Source::Memory { checkpoint, .. } => checkpoint.as_ref(),

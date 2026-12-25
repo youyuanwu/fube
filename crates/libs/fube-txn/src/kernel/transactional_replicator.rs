@@ -283,6 +283,15 @@ impl TransactionalReplicator {
         }
         Ok(())
     }
+    pub(super) fn validate_false_progress_target(&self) -> Result<()> {
+        if !matches!(self.storage, RuntimeStorage::Ktl(OpenMode::Existing))
+            || crate::ITransactionManager::get_role(self.logging.as_ref())
+                != ReplicaRole::IdleSecondary
+        {
+            return Err(Status::NotImplemented.error());
+        }
+        Ok(())
+    }
     pub(super) fn copy_context(&self) -> Result<CopyContext> {
         if self.removing_state() {
             return Err(Status::ObjectClosed.error());

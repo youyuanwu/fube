@@ -441,8 +441,15 @@ async fn durable_partial_copy_preserves_epoch_and_only_sends_the_missing_suffix(
     let decoded = Record::decode_batch(&OperationData::new(batch).unwrap()).unwrap();
     assert_eq!(decoded, [next.node.record().clone()]);
     retained.tail += 1;
-    let error = log.pin_copy(1, manager.tail(), &retained).err().unwrap();
-    assert!(Status::NotImplemented.matches(&error));
+    let mut rollback = log.pin_copy(1, manager.tail(), &retained).unwrap().unwrap();
+    assert_eq!(rollback.false_progress(), Some(3));
+    let batch = rollback
+        .next_batch(manager.tail(), limit)
+        .await
+        .unwrap()
+        .unwrap();
+    let decoded = Record::decode_batch(&OperationData::new(batch).unwrap()).unwrap();
+    assert_eq!(decoded, [next.node.record().clone()]);
     assert!(manager
         .information(InformationEvent::Closed)
         .unwrap()

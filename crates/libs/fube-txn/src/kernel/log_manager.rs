@@ -92,6 +92,7 @@ pub(super) struct DurableReader {
     pub(super) checkpoint: Option<Checkpoint>,
     pub(super) start: u64,
     pub(super) starting_lsn: i64,
+    false_progress: bool,
     pub(super) end: u64,
     reader: LogReader,
 }
@@ -205,8 +206,15 @@ impl LogManager {
             CopyMode::Partial {
                 source,
                 target: target_lsn,
+            }
+            | CopyMode::FalseProgress {
+                source,
+                target: target_lsn,
             } => {
                 let starting = source.min(target_lsn);
+                if starting < disk.head.lsn {
+                    return Err(Error::InvalidInput("copy start precedes retained history"));
+                }
                 // Start strictly before the shared LSN to include same-LSN
                 // epoch changes. During a flush the worker owns the indices.
                 let start = disk
@@ -220,7 +228,6 @@ impl LogManager {
                     .map_or(disk.head.position, |index| index.position);
                 (start, starting, None)
             }
-            CopyMode::FalseProgress { .. } => return Err(Status::NotImplemented.error()),
         };
         disk.readers.retain(|pin| pin.strong_count() != 0);
         if disk.readers.len() >= MAX_READERS {
@@ -230,6 +237,7 @@ impl LogManager {
             checkpoint,
             start,
             starting_lsn,
+            false_progress: matches!(mode, CopyMode::FalseProgress { .. }),
             end: disk.marked_end,
             reader: disk.reader.clone(),
         });

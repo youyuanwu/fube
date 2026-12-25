@@ -103,16 +103,16 @@ impl SecondaryDrainManager {
         Ok(())
     }
 
-    // SecondaryDrainManager.cpp:1202-1329. Do not admit a wire request
-    // until persisted providers support undo as well.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "divergent Build is not enabled")
-    )]
+    // SecondaryDrainManager.cpp:1202-1329.
     pub(super) async fn truncate_tail(
         replicator: &TransactionalReplicator,
-        target: i64,
+        operation: Arc<dyn IOperation>,
     ) -> Result<()> {
+        let target =
+            CopyMessage::decode_false_progress(&operation.get_data()?, replicator.logging.tail())?;
+        // Release the packet before undo. Do not read the next log batch
+        // until truncation and the replacement marker have both settled.
+        replicator.secondary.acknowledge(operation, "copy")?;
         replicator.logging.truncate_tail(target).await?;
         replicator.read_after.store(target, Ordering::Release);
         Ok(())
@@ -188,8 +188,10 @@ impl SecondaryDrainManager {
             return Ok(());
         };
         let stage = CopyHeader::decode_operation(&header.get_data()?)?.stage;
-        if stage == Stage::State {
-            replicator.validate_full_copy_target()?;
+        match stage {
+            Stage::State => replicator.validate_full_copy_target()?,
+            Stage::FalseProgress => replicator.validate_false_progress_target()?,
+            _ => {}
         }
         self.acknowledge(header, "copy")?;
         match stage {
@@ -204,7 +206,14 @@ impl SecondaryDrainManager {
                 Ok(())
             }
             Stage::State => self.drain_full(stream.as_ref(), replicator).await,
-            Stage::Log => {
+            Stage::Log | Stage::FalseProgress => {
+                if stage == Stage::FalseProgress {
+                    let operation = stream
+                        .get_operation(Cancellation::default())
+                        .await?
+                        .ok_or(Error::InvalidInput("missing false-progress copy operation"))?;
+                    Self::truncate_tail(replicator, operation).await?;
+                }
                 self.drain_log(stream.as_ref(), replicator.checkpoints(), None)
                     .await
             }

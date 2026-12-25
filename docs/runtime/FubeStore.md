@@ -505,6 +505,17 @@ and reopens the same files with a newer incarnation. It checks matching
 and lagging histories, no extra Rebuild, only missing change notifications,
 the original KTL stream identity and continued quorum writes.
 
+`public_ktl_standby_rejoins_after_false_progress` appends a marked but
+unstable multi-operation transaction to the stopped secondary using the
+public storage writer. It then runs standby Open and Build through RAP and
+V1. It covers both rollback to the primary's tail and rollback followed by
+a newer epoch and replacement writes. The test checks the exact inverse
+events before redo, no extra Rebuild, a physical TruncateTail on the same
+stream, continued quorum writes and the recovered state after promotion.
+The fixture creates the divergent suffix offline; it does not simulate a
+live primary failure. Like SF, undo relies on the retained differential and
+checkpoint versions, not arbitrary historical rollback.
+
 `public_ktl_cold_removal` starts a fresh model host with Drop or Abort as
 its first command. It covers process exit with a live primary and simulates
 interrupted deletion by marking the log and removing selected files before
@@ -560,5 +571,5 @@ cargo test --locked -j1 -p fube-store --test public_store three_replicas_reclaim
 ```
 
 This is not evidence of native binary interoperability. `NoLock` and
-`ReadPast` hints, divergent rejoin and live failover, backup and
+`ReadPast` hints, live persisted failover, backup and
 restore are not implemented. No onebox workload is added by this crate.

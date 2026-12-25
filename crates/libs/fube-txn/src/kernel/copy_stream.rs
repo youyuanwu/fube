@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-//! Native CopyStream.cpp:122-351,381-510. GetNext advances one stream from
+//! Native CopyStream.cpp:122-510. GetNext advances one stream from
 //! context negotiation through provider state, progress metadata and log.
 
 use super::{
@@ -47,6 +47,7 @@ struct Cursor {
 enum Phase {
     Metadata(Option<Arc<dyn fube_data::IOperationDataStream>>),
     State(Arc<dyn IOperationDataStream>, LogRecords),
+    FalseProgress(i64, LogRecords),
     Log(LogRecords),
     End,
     Closed,
@@ -166,6 +167,18 @@ impl Cursor {
                 self.phase = Phase::Log(records);
                 Ok(Some(metadata))
             }
+            Phase::FalseProgress(..) => {
+                replicator()?;
+                let Phase::FalseProgress(start, records) =
+                    std::mem::replace(&mut self.phase, Phase::Closed)
+                else {
+                    unreachable!()
+                };
+                self.phase = Phase::Log(records);
+                CopyMessage::FalseProgress(vec![start.to_le_bytes().to_vec()])
+                    .encode()
+                    .map(Some)
+            }
             Phase::Log(records) => {
                 let replicator = replicator()?;
                 replicator.logging.wait_flushed(self.upto).await?;
@@ -208,8 +221,13 @@ impl Cursor {
                 Stage::State
             }
             Some(records) => {
-                self.phase = Phase::Log(records);
-                Stage::Log
+                if let Some(start) = records.false_progress() {
+                    self.phase = Phase::FalseProgress(start, records);
+                    Stage::FalseProgress
+                } else {
+                    self.phase = Phase::Log(records);
+                    Stage::Log
+                }
             }
         };
         CopyHeader { stage, primary }.encode()
