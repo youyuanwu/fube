@@ -10,9 +10,7 @@ use super::{
     ProgressEntry, RecordKind, ReplicatedLogManager, Status,
 };
 use crate::{
-    kernel::{
-        checkpoint_manager::start_coordinator, memory_log::zero_vector, processor::KernelManager,
-    },
+    kernel::{checkpoint_manager::start_coordinator, processor::KernelManager},
     storage::{AsyncPhysicalLogWriter, Operation, RecordData},
     Error, Result,
 };
@@ -27,6 +25,23 @@ impl Durable {
 }
 
 impl LogState {
+    fn release_durable_prefix(&mut self, position: u64) {
+        let old = self.ordered.len();
+        self.ordered.retain(|activity| {
+            activity.physical_position.load(Ordering::Acquire) >= position
+                || !activity.flush.is_completed()
+                || !activity.processing.is_completed()
+        });
+        let removed = old - self.ordered.len();
+        self.flushed -= removed;
+        let disk = self.durable.as_mut().unwrap();
+        disk.requested -= removed;
+        if let Some(frame) = &mut disk.frame {
+            frame.after -= removed;
+        }
+        disk.pending_head = None;
+    }
+
     pub(super) fn request_durable_flush(&mut self, result: Result<()>) -> Flush {
         let durable = self.durable.as_mut().unwrap();
         if durable.requested == self.ordered.len() && durable.frame.is_none() {
@@ -76,6 +91,7 @@ impl ReplicatedLogManager {
         &self,
         writer: Option<&mut AsyncPhysicalLogWriter>,
         frame: &Frame,
+        reclaim: Option<u64>,
     ) -> Result<()> {
         let writer = writer.ok_or(Error::Closed)?;
         let data = match frame.kind {
@@ -86,11 +102,14 @@ impl ReplicatedLogManager {
             },
             PhysicalRecord::CompleteCheckpoint => RecordData::CompleteCheckpoint(writer.head()),
         };
-        let (record, receipt) = writer.submit(data)?;
+        let (record, receipt) = writer.submit_ordered(data, None, reclaim)?;
         if receipt.await? != record.next_position {
             return Err(Error::InvalidInput("invalid checkpoint marker").uncertain());
         }
         let mut log = self.state.lock().unwrap();
+        if let Some(position) = reclaim {
+            log.release_durable_prefix(position);
+        }
         let disk = log.durable.as_mut().unwrap();
         match frame.kind {
             PhysicalRecord::EndCheckpoint => *disk.registry.marked.lock().unwrap() = Some(record),
@@ -118,30 +137,18 @@ impl ReplicatedLogManager {
             if earliest.failed_barrier_check {
                 return Ok(());
             }
-            let mut vector = zero_vector();
-            let mut earliest_pending = None;
-            for activity in &log.ordered[..index] {
-                if earliest
-                    .record
-                    .as_ref()
-                    .is_some_and(|node| Arc::ptr_eq(node, &activity.node))
-                {
-                    earliest_pending = Some(activity.physical_position.load(Ordering::Acquire));
-                }
-                if let RecordKind::UpdateEpoch {
-                    epoch,
-                    primary_replica_id,
-                    timestamp_ticks,
-                } = activity.node.record().kind
-                {
-                    vector.push(ProgressEntry {
-                        epoch,
-                        lsn: activity.node.lsn(),
-                        primary: primary_replica_id,
-                        ticks: timestamp_ticks,
-                    });
-                }
-            }
+            let vector = log.durable.as_ref().unwrap().vector.clone();
+            let earliest_pending = earliest
+                .record
+                .as_ref()
+                .map(|node| {
+                    log.ordered[..index]
+                        .iter()
+                        .find(|activity| Arc::ptr_eq(node, &activity.node))
+                        .map(|activity| activity.physical_position.load(Ordering::Acquire))
+                        .ok_or(Error::InvalidInput("missing durable pending Begin"))
+                })
+                .transpose()?;
             let epoch = earliest
                 .record
                 .map_or_else(|| vector.last().unwrap().epoch, |node| node.epoch());
@@ -168,7 +175,7 @@ impl ReplicatedLogManager {
             (begin, data, disk.registry.clone())
         };
         let result = async {
-            let (record, receipt) = writer.submit_ordered(data, Some(begin.node.lsn()))?;
+            let (record, receipt) = writer.submit_ordered(data, Some(begin.node.lsn()), None)?;
             if record.position != position || receipt.await? != record.next_position {
                 return Err(Error::InvalidInput("invalid BeginCheckpoint marker").uncertain());
             }
@@ -178,6 +185,58 @@ impl ReplicatedLogManager {
         .await;
         self.publish_durable(manager, vec![begin], result.clone());
         result
+    }
+
+    // Only called between fully settled batches. Thus every index visible
+    // here has a byte receipt, including one inserted in this call.
+    async fn maintain_head(&self, writer: &mut AsyncPhysicalLogWriter) -> Result<()> {
+        let epoch = {
+            let log = self.state.lock().unwrap();
+            let disk = log.durable.as_ref().unwrap();
+            let latest = writer.indices().last_key_value().unwrap().0;
+            (writer.tail_position() - latest >= disk.policy.index_interval())
+                .then(|| disk.vector.last().unwrap().epoch)
+        };
+        if let Some(epoch) = epoch {
+            let (index, receipt) = writer.submit(RecordData::Indexing(epoch))?;
+            if receipt.await? != index.next_position {
+                return Err(Error::InvalidInput("invalid indexing marker").uncertain());
+            }
+        }
+        let Some(anchor) = writer.completed_anchor() else {
+            return Ok(());
+        };
+        let candidate = {
+            let log = self.state.lock().unwrap();
+            let disk = log.durable.as_ref().unwrap();
+            if disk.pending_head.is_some() {
+                return Ok(());
+            }
+            disk.policy.select_head(
+                writer.head().position,
+                writer.tail_position(),
+                anchor,
+                writer.indices().keys().rev().copied(),
+            )
+        };
+        if let Some(position) = candidate {
+            let (trim, receipt) = writer.submit(RecordData::TruncateHead {
+                head: writer.indices()[&position],
+                stable: false,
+                ticks: 0,
+            })?;
+            if receipt.await? != trim.next_position {
+                return Err(Error::InvalidInput("invalid TruncateHead marker").uncertain());
+            }
+            self.state
+                .lock()
+                .unwrap()
+                .durable
+                .as_mut()
+                .unwrap()
+                .pending_head = Some((trim.lsn, position));
+        }
+        Ok(())
     }
 
     pub(in crate::kernel) async fn drain_durable(&self, manager: &Arc<KernelManager>) {
@@ -191,27 +250,33 @@ impl ReplicatedLogManager {
             .writer
             .take();
         loop {
-            let (batch, frame) = {
+            let (batch, frame, mut reclaim) = {
                 let mut log = self.state.lock().unwrap();
                 let start = log.flushed;
                 let durable = log.durable.as_mut().unwrap();
+                // Waiting here for stability could block the very barrier
+                // needed to make the selected head eligible for reclamation.
+                let reclaim = durable
+                    .pending_head
+                    .filter(|(lsn, _)| manager.stable() >= *lsn && !manager.faults.is_closing())
+                    .map(|(_, position)| position);
                 let end = durable
                     .frame
                     .as_ref()
                     .map_or(durable.requested, |frame| frame.after);
                 if start == end && durable.frame.is_some() {
-                    (Vec::new(), durable.frame.take())
+                    (Vec::new(), durable.frame.take(), reclaim)
                 } else if start == durable.requested {
                     durable.writer = writer;
                     durable.running = false;
                     return;
                 } else {
                     let end = end.min(start + AsyncPhysicalLogWriter::MAX_BATCH);
-                    (log.ordered[start..end].to_vec(), None)
+                    (log.ordered[start..end].to_vec(), None, reclaim)
                 }
             };
             if let Some(frame) = frame {
-                let result = self.write_frame(writer.as_mut(), &frame).await;
+                let result = self.write_frame(writer.as_mut(), &frame, reclaim).await;
                 if let Err(error) = &result {
                     writer = None;
                     manager
@@ -234,7 +299,11 @@ impl ReplicatedLogManager {
                     if let Some(error) = activity.io_error.lock().unwrap().clone() {
                         return Err(error);
                     }
-                    writer.submit_ordered(data(&record.kind)?, Some(record.lsn))
+                    writer.submit_ordered(
+                        data(&record.kind)?,
+                        Some(record.lsn),
+                        reclaim.filter(|_| receipts.is_empty()),
+                    )
                 });
                 match submitted {
                     Ok((record, receipt)) => {
@@ -287,22 +356,35 @@ impl ReplicatedLogManager {
                         break;
                     }
                 }
+                if let Some(position) = reclaim.take() {
+                    self.state.lock().unwrap().release_durable_prefix(position);
+                }
                 self.publish_durable(manager, batch[completed..=index].to_vec(), Ok(()));
                 completed = index + 1;
             }
             if let Some(error) = failure {
                 writer = None;
                 self.publish_durable(manager, batch[completed..].to_vec(), Err(error));
-            } else if let Some(position) = checkpoint {
-                if let Err(error) = self
-                    .begin_checkpoint(manager, writer.as_mut().unwrap(), position)
-                    .await
-                {
-                    writer = None;
-                    if manager.faults.log_error().is_none() {
-                        manager.faults.process_log_error(manager.role(), error);
-                        self.changed.notify_waiters();
-                    }
+                continue;
+            }
+            let Some(active) = writer.as_mut() else {
+                continue;
+            };
+            let result = async {
+                if let Some(position) = checkpoint {
+                    self.begin_checkpoint(manager, active, position).await?;
+                }
+                if !manager.faults.is_closing() {
+                    self.maintain_head(active).await?;
+                }
+                Ok(())
+            }
+            .await;
+            if let Err(error) = result {
+                writer = None;
+                if manager.faults.log_error().is_none() {
+                    manager.faults.process_log_error(manager.role(), error);
+                    self.changed.notify_waiters();
                 }
             }
         }
@@ -317,7 +399,23 @@ impl ReplicatedLogManager {
         let mut log = self.state.lock().unwrap();
         log.flushed += batch.len();
         if result.is_ok() {
-            log.durable.as_mut().unwrap().flushed_lsn = batch.last().unwrap().node.lsn();
+            let disk = log.durable.as_mut().unwrap();
+            disk.flushed_lsn = batch.last().unwrap().node.lsn();
+            for activity in &batch {
+                if let RecordKind::UpdateEpoch {
+                    epoch,
+                    primary_replica_id,
+                    timestamp_ticks,
+                } = activity.node.record().kind
+                {
+                    disk.vector.push(ProgressEntry {
+                        epoch,
+                        lsn: activity.node.lsn(),
+                        primary: primary_replica_id,
+                        ticks: timestamp_ticks,
+                    });
+                }
+            }
         }
         let launch = manager.enqueue_flushed(batch, result);
         drop(log);

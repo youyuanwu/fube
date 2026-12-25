@@ -14,6 +14,7 @@ const QUEUE_DEPTH: usize = 8;
 
 struct Request {
     bytes: Vec<u8>,
+    truncate_head: Option<u64>,
     receipt: oneshot::Sender<Result<u64>>,
 }
 
@@ -79,6 +80,18 @@ impl AsyncPhysicalLogWriter {
         self.state.head.expect("bootstrapped V2 log")
     }
 
+    pub(crate) fn tail_position(&self) -> u64 {
+        self.state.layout.position
+    }
+
+    pub(crate) fn completed_anchor(&self) -> Option<u64> {
+        self.state.completed
+    }
+
+    pub(crate) fn indices(&self) -> &std::collections::BTreeMap<u64, LogHead> {
+        &self.state.indices
+    }
+
     /// Admit one record without waiting for disk. A full queue rejects the
     /// record before advancing any sequence number. The independent receipt
     /// yields the marked exclusive byte position covering this record, which
@@ -87,13 +100,14 @@ impl AsyncPhysicalLogWriter {
         &mut self,
         data: RecordData,
     ) -> Result<(PhysicalRecord, ApiFuture<'static, u64>)> {
-        self.submit_ordered(data, None)
+        self.submit_ordered(data, None, None)
     }
 
     pub(crate) fn submit_ordered(
         &mut self,
         data: RecordData,
         assigned: Option<i64>,
+        truncate_head: Option<u64>,
     ) -> Result<(PhysicalRecord, ApiFuture<'static, u64>)> {
         let slot = self.sender.try_reserve().map_err(|error| match error {
             mpsc::error::TrySendError::Full(_) => Error::ResourceLimit("V2 flush queue full"),
@@ -105,8 +119,15 @@ impl AsyncPhysicalLogWriter {
                 "V2 writer and replication tails differ",
             ));
         }
+        if truncate_head.is_some_and(|p| p != self.head().position) {
+            return Err(Error::InvalidInput("unselected V2 head"));
+        }
         let (receipt, result) = oneshot::channel();
-        slot.send(Request { bytes, receipt });
+        slot.send(Request {
+            bytes,
+            truncate_head,
+            receipt,
+        });
         self.state.advance(&record);
         Ok((
             record,
@@ -132,7 +153,12 @@ fn run(mut stream: LogicalLogWriter<'_>, mut receiver: mpsc::Receiver<Request>) 
         }
         let result = batch
             .iter()
-            .try_for_each(|r| stream.append(&r.bytes))
+            .try_for_each(|r| {
+                if let Some(position) = r.truncate_head {
+                    stream.truncate_head(position)?;
+                }
+                stream.append(&r.bytes)
+            })
             .and_then(|()| stream.flush_with_marker())
             .map(|()| stream.marked_position())
             .map_err(|error| Error::from(error).uncertain());

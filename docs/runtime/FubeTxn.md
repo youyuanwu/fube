@@ -381,13 +381,29 @@ are staged before the writer marks EndCheckpoint. Only then may providers
 complete and the registry replace `StateManager.cpt`. The writer marks
 CompleteCheckpoint last. Later writes can flush during provider callbacks.
 
+Between marked batches, the durable drain writes an Indexing record when
+the byte interval has elapsed. It uses the same head-selection policy as
+the memory log: choose the newest flushed index strictly before the last
+completed checkpoint's replay start, subject to both the minimum retained
+size and the minimum amount to reclaim. A later commit does not move the
+checkpoint's replay start. The progress vector survives retirement of the
+original UpdateEpoch records.
+
+The marked TruncateHead changes the V2 head, not the KTL storage boundary.
+The drain keeps writing while it waits for stability to cover that record's
+LSN. Only then can the next nonempty batch publish the head through
+[KTL](FubeLog.md). After its marker succeeds, processed activities before
+the new head can be released. The standalone writer never initiates this
+policy on its own.
+
 The [kernel tests](../../crates/libs/fube-txn/src/kernel/trace_tests/durable.rs)
 start at the marked bootstrap with controlled lower admission, a real KTL
 file and a real registry checkpoint. They verify that a terminal boundary
 can abort an unstable prepare and that provider completion failure leaves
 the marked End for restart. Once Perform starts, the caller must drain
-the checkpoint before closing. Durable log truncation and deleted-provider
-cleanup are not enabled. The public runtime still selects the memory log;
+the checkpoint before closing. The tests also advance the retained head
+beyond a 6 MiB ring, reopen, replay and continue writing. Durable copy
+readers and deleted-provider cleanup are not enabled. The public runtime still selects the memory log;
 persisted replica construction, copy and rejoin remain unsupported.
 
 ### Standalone checkpoint recovery

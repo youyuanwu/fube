@@ -1,8 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-//! SF LogTruncationManager.cpp:106-462. The volatile log assigns positions
-//! on append, so its tail already includes buffered and unflushed bytes.
+//! SF LogTruncationManager.cpp:106-462. Use byte positions, not logical LSNs.
 
 use super::{map::TransactionMap, memory_log::MemoryLog, status::Status};
 use crate::{Result, TransactionId, VolatileLogSettings};
@@ -74,18 +73,32 @@ impl LogTruncationManager {
     }
 
     pub(super) fn truncation_candidate(&self, log: &MemoryLog) -> Option<u64> {
-        let head = log.head_identity().0;
-        let anchor = log.completed.as_ref()?.reader_position;
-        if log.tail_position - head < self.truncate {
+        self.select_head(
+            log.head_identity().0,
+            log.tail_position,
+            log.completed.as_ref()?.reader_position,
+            log.index_positions()
+                .rev()
+                .filter(|&p| p < log.flushed_position),
+        )
+    }
+
+    pub(super) fn select_head(
+        &self,
+        head: u64,
+        tail: u64,
+        anchor: u64,
+        mut newest_first: impl Iterator<Item = u64>,
+    ) -> Option<u64> {
+        if tail - head < self.truncate {
             return None;
         }
         // Preserve the completed checkpoint's earliest pending Begin. Live
         // readers delay physical reclamation, not this logical selection.
-        log.index_positions().rev().find(|&position| {
+        newest_first.find(|&position| {
             position < anchor
-                && position < log.flushed_position
                 && position.saturating_sub(head) >= self.checkpoint / 2
-                && log.tail_position - position >= self.minimum
+                && tail - position >= self.minimum
         })
     }
 }

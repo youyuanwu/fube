@@ -68,6 +68,7 @@ async fn durable_with_size(
     registry.metadata.bind(&directory);
     let policy = LogTruncationManager::new(&VolatileLogSettings {
         checkpoint_mb: 1,
+        min_log_mb: 1,
         ..Default::default()
     })
     .unwrap();
@@ -112,13 +113,13 @@ async fn pressure(manager: &KernelManager, point: &PointProvider, key: i64, stab
 }
 
 async fn checkpoint(manager: &KernelManager) -> Arc<crate::kernel::processor::Activity> {
+    let tail = manager.tail();
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            if let Some(begin) = manager
-                .records()
-                .into_iter()
-                .find(|activity| matches!(activity.node.record().kind, RecordKind::BeginCheckpoint))
-            {
+            if let Some(begin) = manager.records().into_iter().find(|activity| {
+                activity.node.lsn() == tail
+                    && matches!(activity.node.record().kind, RecordKind::BeginCheckpoint)
+            }) {
                 begin
                     .checkpoint_entered
                     .wait()
@@ -133,6 +134,142 @@ async fn checkpoint(manager: &KernelManager) -> Arc<crate::kernel::processor::Ac
     })
     .await
     .expect("checkpoint did not enter dispatch")
+}
+
+#[tokio::test]
+async fn unstable_truncate_head_keeps_the_old_ktl_prefix() {
+    let (manager, point, file) = durable_with_size(ProcessingRole::Primary, 6 << 20).await;
+    for key in 1..=4 {
+        pressure(&manager, &point, key, key != 4).await;
+        if key == 2 {
+            checkpoint(&manager).await.processing.wait().await;
+        }
+    }
+    let begin = checkpoint(&manager).await;
+    assert_eq!(manager.stable(), 7);
+    let close = manager.information(InformationEvent::Closed).unwrap();
+    assert!(close.result.wait().await.is_ok());
+    begin.processing.wait().await;
+    manager.replication(9, Ok(()));
+    manager.activity(9).processing.wait().await;
+    let log = RvdContainer::open(&file.0.join("log"), file.1).unwrap();
+    let directory = log.recover_physical_log().unwrap().unwrap().directory;
+    let reader = PhysicalLogReader::new(log.open_logical_stream(&directory, file.2).unwrap());
+    let Recovery::Replay(plan) = reader.recover().unwrap() else {
+        panic!()
+    };
+    assert_eq!(plan.info().checkpoint_lsn, 5);
+    assert!(plan.info().head.position > 0);
+    assert_eq!(reader.start(), 0);
+    assert!(reader.read_at(0).unwrap().is_some());
+}
+
+#[tokio::test]
+async fn head_stays_before_the_completed_checkpoints_pending_begin_even_after_commit() {
+    let (manager, point, file) = durable_with_size(ProcessingRole::Primary, 8 << 20).await;
+    pressure(&manager, &point, 1, true).await;
+    let tx = manager.new_transaction().unwrap();
+    add(&point, &tx, 10, 100);
+    add(&point, &tx, 11, 110);
+    manager.replication(4, Ok(()));
+    manager.replication(5, Ok(()));
+    for key in 2..=4 {
+        pressure(&manager, &point, key, true).await;
+        if key % 2 == 0 {
+            checkpoint(&manager).await.processing.wait().await;
+        }
+    }
+    let commit = tx.commit();
+    manager.replication(12, Ok(()));
+    let barrier = manager.barrier(0).unwrap();
+    manager.replication(13, Ok(()));
+    manager.flush(Ok(()));
+    observe(commit).await.unwrap();
+    barrier.processing.wait().await;
+    tx.dispose().unwrap();
+    pressure(&manager, &point, 5, true).await;
+    assert!(manager
+        .information(InformationEvent::Closed)
+        .unwrap()
+        .result
+        .wait()
+        .await
+        .is_ok());
+
+    let log = RvdContainer::open(&file.0.join("log"), file.1).unwrap();
+    let directory = log.recover_physical_log().unwrap().unwrap().directory;
+    let reader = PhysicalLogReader::new(log.open_logical_stream(&directory, file.2).unwrap());
+    let Recovery::Replay(plan) = reader.recover().unwrap() else {
+        panic!()
+    };
+    assert_eq!(plan.info().checkpoint_lsn, 11);
+    assert!(reader.start() > 0 && reader.start() < plan.info().replay_start);
+    assert_eq!(plan.info().head.position, reader.start());
+    let mut redo = Vec::new();
+    plan.replay(|op| {
+        redo.push((op.lsn, op.commit_lsn));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(redo, [(4, 12), (5, 12), (14, 14)]);
+}
+
+#[tokio::test]
+async fn checkpoints_reuse_the_ring_and_recover_from_a_retained_index() {
+    const SIZE: u64 = 6 << 20;
+    let (manager, point, file) = durable_with_size(ProcessingRole::Primary, SIZE).await;
+    let epoch = crate::Epoch {
+        data_loss_number: 1,
+        configuration_number: 2,
+    };
+    let marker = manager.update_epoch(epoch, 1, 9, 42).unwrap().unwrap();
+    manager.flush(Ok(()));
+    assert!(marker.result.wait().await.is_ok());
+    for key in 1..=17 {
+        pressure(&manager, &point, key, true).await;
+        if key % 2 == 0 {
+            checkpoint(&manager).await.processing.wait().await;
+            assert!(manager.faults.log_error().is_none());
+        }
+    }
+    assert!(manager
+        .information(InformationEvent::Closed)
+        .unwrap()
+        .result
+        .wait()
+        .await
+        .is_ok());
+    assert!(manager
+        .records()
+        .iter()
+        .all(|activity| activity.node.lsn() > 5));
+    drop(manager);
+    let mut container = RvdWriter::resume(&file.0.join("log"), file.1).unwrap();
+    let reader = PhysicalLogReader::new(container.recovered_logical_stream(file.2).unwrap());
+    assert!(reader.end() > SIZE);
+    assert!(reader.start() > SIZE);
+    assert!(reader.read_at(0).is_err());
+    reader.validate().unwrap();
+    let Recovery::Replay(plan) = reader.recover().unwrap() else {
+        panic!()
+    };
+    assert_eq!(plan.info().head.position, reader.start());
+    assert_eq!(plan.info().head.epoch, epoch);
+    assert_eq!(plan.info().vector.last().unwrap().epoch, epoch);
+    assert_eq!(plan.info().checkpoint_lsn, 33);
+    let mut redo = Vec::new();
+    plan.replay(|op| {
+        redo.push((op.lsn, op.commit_lsn));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(redo, [(34, 34)]);
+    let mut writer = PhysicalLogWriter::resume(&mut container, file.2).unwrap();
+    let next = writer
+        .append(crate::storage::RecordData::Barrier(35))
+        .unwrap();
+    assert_eq!(next.lsn, 36);
+    assert_eq!(writer.flush().unwrap(), next.next_position);
 }
 
 #[tokio::test]
