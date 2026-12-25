@@ -611,8 +611,10 @@ copied state and a further replicated update. Run just this check with:
 cargo test --locked -j1 -p fube-store --test public_store three_replicas_reclaim
 ```
 
-The separate [persisted onebox workload](FubeTxn.md#persisted-secondary-restart)
-deploys three Rust TStore replicas under native SF. It verifies checkpoint
-Rebuild, recovery redo and a subsequent replicated write after a secondary
-process exits. This does not establish mixed-native provider interoperability.
+The [persisted onebox workloads](FubeTxn.md#persisted-secondary-restart)
+deploy three Rust TStore replicas under native SF. They verify checkpoint
+Rebuild, recovery redo and subsequent replication after a secondary exits.
+The [planned swap](FubeTxn.md#persisted-primary-swap) also checks that the
+demoted replica recovers a write from the new primary. These runs do not
+establish mixed-native provider interoperability.
 `NoLock` and `ReadPast` hints, backup and restore are not implemented.

@@ -139,7 +139,7 @@ class TransactionBundleTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.args = SimpleNamespace(name="owned", owner_file=self.root / "owner", report=self.root / "report",
-                                    bundle=self.root / "bundle", store_restart=False)
+                                    bundle=self.root / "bundle", workload=txn.Workload)
         self.args.owner_file.write_text("a" * 32)
         self.metadata = make_bundle(self.args.bundle, "b" * 40)
         self.manifest = self.args.bundle / "receipt.json"
@@ -169,14 +169,15 @@ class TransactionBundleTests(unittest.TestCase):
         allocation.assert_not_called()
 
     def test_store_restart_requires_tstore_and_changes_only_the_deployment_copy(self):
-        self.args.store_restart = True
         with patch.object(bundle, "run", return_value=DYNAMIC), patch.object(runtime, "Allocation") as allocation:
-            with self.assertRaisesRegex(RuntimeError, "TStore bundle"):
-                txn.qualify(self.args)
+            for scenario in (txn.StoreRestart, txn.StoreSwap):
+                self.args.workload = scenario
+                with self.assertRaisesRegex(RuntimeError, "TStore bundle"):
+                    txn.qualify(self.args)
             allocation.assert_not_called()
         result = {"build": self.metadata, "type_name": "OwnedType"}
         for persisted in (False, True):
-            folder = txn.package(self.args.bundle, self.root / str(persisted), result, store_restart=persisted)
+            folder = txn.package(self.args.bundle, self.root / str(persisted), result, persisted=persisted)
             manifest = folder / "RustRuntimeService/ServiceManifest.xml"
             self.assertIn(f'HasPersistedState="{str(persisted).lower()}"', manifest.read_text())
         self.assertEqual(self.metadata["sha256"], {name: runtime.digest(self.args.bundle / name) for name in txn.FILES})
@@ -302,6 +303,33 @@ class TransactionEvidenceTests(unittest.TestCase):
         restarted["replica"] += 100
         with self.assertRaisesRegex(RuntimeError, "original persisted secondary"):
             txn.StoreRestart.reopened(before, victim, after, commits)
+
+    def test_store_swap_requires_live_demotion_without_rebuild_or_data_loss(self):
+        before = self.snapshot()
+        for replica in before["replicas"]:
+            replica["rpc"]["provider"] = {"id": 8, "open": "New", "rows": {"1": 7}, "rebuilds": 1}
+        before["primary"]["rpc"] = copy.deepcopy(before["replicas"][0]["rpc"])
+        moved = copy.deepcopy(before)
+        old, new = moved["replicas"][:2]
+        old.update(role="ActiveSecondary", service_http_status=503)
+        old["rpc"].update(role="ActiveSecondary", writable=False)
+        new.update(role="Primary", service_http_status=200)
+        new["rpc"].update(role="Primary", writable=True, stable=13, tail=13, epoch=[1, 3 << 32])
+        moved["native_partition"]["epoch"]["configuration"] = 3 << 32
+        moved["primary"].update(endpoint=new["address"], native_pid=new["rpc"]["pid"], rpc=new["rpc"])
+        self.assertIs(txn.StoreSwap.demoted(before, moved), old)
+        for reason, change in (
+            ("replacement", lambda v: v["replicas"][2]["rpc"].update(pid=900)),
+            ("rebuild", lambda v: v["replicas"][0]["rpc"]["provider"].update(rebuilds=2)),
+            ("writable", lambda v: v["replicas"][0]["rpc"].update(writable=True)),
+            ("data loss", lambda v: v["native_partition"]["epoch"].update(data_loss=2)),
+            ("same epoch", lambda v: v["native_partition"]["epoch"].update(configuration=2 << 32)),
+            ("no barrier", lambda v: v["primary"]["rpc"].update(stable=12)),
+        ):
+            invalid = copy.deepcopy(moved)
+            change(invalid)
+            with self.subTest(reason=reason), self.assertRaises(RuntimeError):
+                txn.StoreSwap.demoted(before, invalid)
 
     def test_wait_retries_lag_but_does_not_hide_changed_apply_history(self):
         initial = self.snapshot()

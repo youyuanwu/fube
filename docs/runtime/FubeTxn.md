@@ -244,7 +244,8 @@ before promotion would block that barrier. Close and Role None still stop
 checkpoint work. The volatile profile retains its existing maintenance drain.
 
 The [persisted tests](FubeStore.md#verification-and-limits) exercise a planned
-three-member swap and a primary process exit. In both cases RAP supplies
+three-member swap and a primary process exit. The [onebox swap](#persisted-primary-swap)
+also runs the planned move under native SF. In both cases RAP supplies
 the new epoch, roles and memberships. V2 does not select a winner or trigger
 automatic recovery. After loss, the surviving quorum must reconcile inherited
 transaction chains; the old primary rejoins via standby and Idle Build.
@@ -1072,8 +1073,38 @@ On Linux SF 11.8.121.4 with five nodes and a 3/2 replica set, the N0040
 secondary reopened with the same provider ID. It rebuilt keys 1 through 6 at LSNs
 6, 8, 10, 12, 14 and 16 and replayed keys 7 and 8 at 18 and 20. All replicas
 read key 9 at LSN 24. These are observations, not fixed LSN requirements.
-This verifies a Rust secondary restart under native SF, not a persisted
-primary swap, mixed-engine replication or a native KTL mount.
+This verifies a Rust secondary restart under native SF, not mixed-engine
+replication or a native KTL mount.
+
+### Persisted primary swap
+
+Use `--store-swap` instead of `--store-restart` to move the primary before
+restarting the demoted replica. The two options are mutually exclusive;
+neither changes the default volatile CI run.
+
+```sh
+python3 -m tests.onebox.txn run "$run/bundle" --name "$name" \
+  --owner-file "$run/owner" --report "$run/swap.json" --store-swap
+```
+
+After the first eight inserts converge, the observer requests `MovePrimary`
+to a ready secondary. Before the next application write, the new primary
+must advance stability past the old tail in a higher configuration epoch
+without changing the data-loss number. All three processes, replica
+incarnations, endpoints, TStore IDs, Rebuild counts and rows must survive
+the move. The former primary must reject an insert with HTTP 503 and
+`not-writable`.
+
+The new primary commits key 9. Only after all replicas read that commit does
+the runner terminate the former primary's ExeHost. The [restart checks](#persisted-secondary-restart)
+now require recovery redo to include key 9. All three replicas must read
+key 10 after the demoted replica rejoins.
+
+On Linux SF 11.8.121.4 with the service and observer built from `0c46d16`,
+N0030 handed off to N0010 at tail 22. Stability reached 23 without a client
+write. N0030 reopened with the same replica ID, rebuilt keys 1 through 6
+and replayed keys 7, 8 and 9 at LSNs 18, 20 and 24. All three read key 10
+at LSN 27. This was a planned swap, not loss of the serving primary.
 
 ### Recorded volatile deployment
 

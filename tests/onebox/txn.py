@@ -82,7 +82,7 @@ def build(bundle: Path) -> None:
         require(before == source(), "source changed during transaction packaging")
 
 
-def package(bundle, directory, result, *, store_restart=False):
+def package(bundle, directory, result, *, persisted=False):
     source = directory / "pkg"
     for filename in FILES:
         if filename == OBSERVER:
@@ -97,7 +97,7 @@ def package(bundle, directory, result, *, store_restart=False):
     tree = ET.parse(manifest)
     tree.getroot().set("ApplicationTypeName", result["type_name"])
     tree.write(manifest, encoding="utf-8", xml_declaration=True)
-    if store_restart:
+    if persisted:
         manifest = source / "RustRuntimeService/ServiceManifest.xml"
         tree = ET.parse(manifest)
         types = tree.findall(f".//{{{bundles.NS}}}StatefulServiceType")
@@ -220,6 +220,8 @@ def validate(value, service, commits, previous=None):
 
 class Workload:
     validate = staticmethod(validate)
+    persisted = False
+    final_stage = "post_failover"
 
     def __init__(self, allocation, bundle, result):
         self.allocation = allocation
@@ -283,7 +285,7 @@ class Workload:
                           and v["primary"]["rpc"]["stable"] > before["primary"]["rpc"]["tail"])
         require(any(r["address"] == old and r["role"] == "ActiveSecondary" for r in after["replicas"]),
                 "former primary was replaced rather than demoted")
-        rejected = post(old, "write/250", expected=503)
+        rejected = post(old, "large/250" if self.persisted else "write/250", expected=503)
         require(rejected["outcome"] == "not-writable", "former primary did not fence writes")
         self.result["access_loss"] = {**rejected, "endpoint": old}
         return after
@@ -408,9 +410,13 @@ class Workload:
 
 
 class StoreRestart(Workload):
+    persisted = True
+    final_stage = "post_restart"
+
     @staticmethod
-    def identities(value, exclude=None):
-        return {(r["node"], r["replica"], r["role"], r["rpc"]["incarnation"], r["rpc"]["host"], r["rpc"]["pid"])
+    def identities(value, exclude=None, *, include_roles=True):
+        return {(r["node"], r["replica"], r["address"], r["role"] if include_roles else None,
+                 r["rpc"]["incarnation"], r["rpc"]["host"], r["rpc"]["pid"])
                 for r in value["replicas"] if r["replica"] != exclude}
 
     @staticmethod
@@ -419,6 +425,10 @@ class StoreRestart(Workload):
         require(settings.get("storage") == "ktl" and "memory_bytes" not in settings,
                 "expected persisted KTL service")
         primary = value["primary"]["rpc"]["provider"]
+        placed = next(r["rpc"] for r in value["replicas"] if r["role"] == "Primary")
+        require(all(placed[k] == value["primary"]["rpc"][k]
+                    for k in ("node", "replica", "incarnation", "host", "pid", "partition", "role")),
+                "resolved TStore primary differs from native placement")
         for replica in value["replicas"]:
             rpc = replica["rpc"]
             store = rpc["provider"]
@@ -461,7 +471,7 @@ class StoreRestart(Workload):
                 "checkpoint Rebuild and recovery redo do not match caller receipts")
         return current
 
-    def run(self):
+    def seed(self, label):
         initial = self.wait("deployment")
         for replica in initial["replicas"]:
             self.process(replica)
@@ -470,10 +480,14 @@ class StoreRestart(Workload):
         self.commits = {}
         for marker in range(1, 9):
             self.command(endpoint, f"large/{marker}", [marker])
-        before = self.wait("before_restart")
+        before = self.wait(label)
         require(before["partition"] == initial["partition"] and self.identities(before) == self.identities(initial),
-                "initial deployment changed before secondary restart")
-        victim = next(r for r in before["replicas"] if r["role"] == "ActiveSecondary")
+                "initial deployment changed during TStore writes")
+        return before
+
+    def restart(self, before, victim):
+        require(victim in before["replicas"] and victim["role"] == "ActiveSecondary"
+                and not victim["rpc"]["writable"], "restart requires an observed secondary")
         expected = self.process(victim)
         killed = process.inspect_process(self.allocation, expected, "kill")
         require(killed["old_process_exit_confirmed"] is True, "secondary process exit not confirmed")
@@ -481,25 +495,66 @@ class StoreRestart(Workload):
         after = self.wait("secondary_reopen")
         restarted = self.reopened(before, victim, after, self.commits)
         self.process(restarted)
-        self.command(endpoint, "large/9", [9])
+        marker = len(self.commits) + 1
+        self.command(after["primary"]["endpoint"], f"large/{marker}", [marker])
         final = self.wait("post_restart")
         require(final["partition"] == after["partition"] and self.identities(final) == self.identities(after),
                 "reopened secondary did not retain the live write")
+        return restarted
+
+    def run(self):
+        before = self.seed("before_restart")
+        self.restart(before, next(r for r in before["replicas"] if r["role"] == "ActiveSecondary"))
+
+
+class StoreSwap(StoreRestart):
+    @classmethod
+    def demoted(cls, before, moved):
+        require(before["partition"] == moved["partition"]
+                and cls.identities(before, include_roles=False) == cls.identities(moved, include_roles=False),
+                "planned swap replaced a TStore replica or process")
+        old = before["primary"]["endpoint"]
+        require(observer.epoch_of(moved)[0] == observer.epoch_of(before)[0]
+                and observer.epoch_of(moved) > observer.epoch_of(before)
+                and moved["primary"]["rpc"]["stable"] > before["primary"]["rpc"]["tail"],
+                "planned swap did not establish a new primary without data loss")
+        for replica in moved["replicas"]:
+            store = replica["rpc"]["provider"]
+            previous = next(r["rpc"]["provider"] for r in before["replicas"] if r["replica"] == replica["replica"])
+            require(store == previous, "planned swap rebuilt or changed TStore state")
+        former = next(r for r in moved["replicas"] if r["address"] == old)
+        require(former["role"] == "ActiveSecondary" and not former["rpc"]["writable"],
+                "former TStore primary was not demoted")
+        return former
+
+    def run(self):
+        before = self.seed("before_swap")
+        moved = self.move(before)
+        former = self.demoted(before, moved)
+        receipt = self.command(moved["primary"]["endpoint"], "large/9", [9])
+        require(receipt["commit"] > moved["primary"]["rpc"]["stable"], "write predates the promotion barrier")
+        replicated = self.wait("before_restart")
+        require(replicated["partition"] == moved["partition"] and self.identities(replicated) == self.identities(moved),
+                "replica changed after the TStore swap")
+        victim = next(r for r in replicated["replicas"] if r["replica"] == former["replica"])
+        restarted = self.restart(replicated, victim)
+        require(restarted["rpc"]["provider"]["replayed"].get("9") == receipt["commit"],
+                "demoted replica did not replay the new primary's write")
 
 
 def qualify(args):
     require(re.fullmatch(r"[a-z][a-z0-9-]{0,39}", args.name), "invalid onebox name")
     receipt = load_bundle(args.bundle)
-    if args.store_restart:
+    if args.workload.persisted:
         require("fube-store " in receipt["graph"], "persisted workload needs a TStore bundle")
     owner = args.owner_file.read_text().strip().removeprefix("owner=")
     require(re.fullmatch(r"[a-f0-9]{32}", owner), "invalid allocation capability")
     allocation = runtime.Allocation(args.name, owner)
     with args.report.open("x") as report:
-        execute(allocation, args.bundle, receipt, report=report, store_restart=args.store_restart)
+        execute(allocation, args.bundle, receipt, report=report, workload=args.workload)
 
 
-def execute(allocation, directory: Path, receipt: dict, *, report=None, store_restart=False) -> dict:
+def execute(allocation, directory: Path, receipt: dict, *, report=None, workload=Workload) -> dict:
     token = uuid.uuid4().hex
     result = {"status": "FAIL", "build": receipt, "run_id": token, "sf_version": "11.8.121.4",
               "application": "fabric:/FubeTxn" + token, "type_name": "FubeTxn" + token + "Type",
@@ -508,11 +563,9 @@ def execute(allocation, directory: Path, receipt: dict, *, report=None, store_re
               **bundles.script_digests(bundles.SHARED_SCRIPTS),
               "observations": {}, "processes": [], "calls": [], "errors": [], "cleanup": {}}
     installed = deployment.Deployment(result["version"])
-    workload = StoreRestart if store_restart else Workload
-    final = "post_restart" if store_restart else "post_failover"
     with tempfile.TemporaryDirectory() as tmp:
         try:
-            installed.install(allocation, package(directory, Path(tmp), result, store_restart=store_restart), result)
+            installed.install(allocation, package(directory, Path(tmp), result, persisted=workload.persisted), result)
             workload(allocation, directory, result).run()
         except (Exception, KeyboardInterrupt) as error:
             result["errors"].append(f"{type(error).__name__}: {error}")
@@ -522,7 +575,7 @@ def execute(allocation, directory: Path, receipt: dict, *, report=None, store_re
         finally:
             installed.cleanup(allocation, result)
             result["finished"] = time.time()
-            if installed.cleanup_complete and not result["errors"] and final in result["observations"]:
+            if installed.cleanup_complete and not result["errors"] and workload.final_stage in result["observations"]:
                 result["status"] = "PASS"
             if report is not None:
                 json.dump(result, report, indent=2)
@@ -540,8 +593,12 @@ def main():
     run.add_argument("--name", required=True)
     run.add_argument("--owner-file", type=Path, required=True)
     run.add_argument("--report", type=Path, required=True)
-    run.add_argument("--store-restart", action="store_true",
-                     help="restart a persisted TStore secondary instead of running the volatile scenarios")
+    run.set_defaults(workload=Workload)
+    scenarios = run.add_mutually_exclusive_group()
+    scenarios.add_argument("--store-restart", dest="workload", action="store_const", const=StoreRestart,
+                           help="restart a persisted TStore secondary instead of running the volatile scenarios")
+    scenarios.add_argument("--store-swap", dest="workload", action="store_const", const=StoreSwap,
+                           help="move a persisted TStore primary and restart the demoted replica")
     args = parser.parse_args()
     os.umask(0o077)
     if args.command == "build":
