@@ -235,7 +235,7 @@ def provenance(bundle: Bundle) -> dict:
         "executable_source_revision": bundle.source_revision,
         "bundle_manifest_sha256": bundle.manifest_sha256,
         "review_head": sha_env("FUBE_REVIEW_HEAD"),
-        "ci_head": sha_env("FUBE_CI_HEAD"),
+        "ci_head": sha_env("FUBE_CI_HEAD") or sha_env("GITHUB_SHA"),
         "ci_merge": sha_env("FUBE_CI_MERGE"),
         "ci_run_id": os.environ.get("FUBE_CI_RUN_ID") or os.environ.get("GITHUB_RUN_ID"),
         **bundles.script_digests(SCRIPT_PATHS),

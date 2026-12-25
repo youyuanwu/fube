@@ -828,8 +828,8 @@ Future cluster consumers must:
 - Verify binary SHA256, executable mode, archive members and extracted bytes;
   reject symlinks, wrong-source/stale artifacts and missing files. Existing
   patterns are [runner.py:46–89](../../tests/native_runtime/runner.py#L46-L89)
-  and [ci.py:332–381](../../tests/onebox/shared/ci.py#L332-L381),
-  [411–431](../../tests/onebox/shared/ci.py#L411-L431).
+  and the onebox [archive checks](../../tests/onebox/shared/provenance.py#L46)
+  and [producer receipt checks](../../tests/onebox/shared/provenance.py#L111).
 - Require prebuilt inputs even for local acceptance. Missing artifacts fail with
   upstream producer guidance; the test does not compile Rust.
 - Record executable hashes, identities, command/reply phases, actual endpoints,

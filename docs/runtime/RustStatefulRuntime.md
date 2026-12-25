@@ -433,7 +433,7 @@ The [hardened legacy worker](../../tests/onebox/shared/data.py) runs the same
 `--full --stateful three` workload with the runtime bundle nested inside the
 [data producer bundle](../Development.md#volatile-classic-v1-replication).
 It additionally tracks the original application, native type generations and
-both upload reservations. The [receipt validator](../../tests/onebox/shared/ci.py)
+both upload reservations. The [receipt validator](../../tests/onebox/client_runtime/runtime_validation.py)
 checks source, binary identities and independent absence. Running that worker
 alone is not a run of the V1 `full` or `native-data` profiles.
 

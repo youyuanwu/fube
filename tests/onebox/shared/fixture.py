@@ -7,29 +7,29 @@ import shutil
 import sys
 import time
 
-from tests.onebox.shared import ci
+from tests import suites
+from tests.onebox.shared import ci, evidence, runtime
 
-runtime = ci.runtime
-PHASES = ci.FIXTURE_PHASES
+PHASES = ("validate", "create", "ready", "suites", "diagnostics", "destroy")
 
 
 def validate_inputs(args):
     for path in (args.report_dir, args.config_dir, args.github_output):
         if path is not None:
-            ci.outside_bundle(path, args.prebuilt)
+            evidence.outside_bundle(path, args.prebuilt)
     for private in (args.config_dir, args.github_output):
         if private is not None:
-            ci.require(private != args.report_dir and args.report_dir not in private.parents,
+            evidence.require(private != args.report_dir and args.report_dir not in private.parents,
                        "private config/output must be outside uploaded evidence")
     if args.config_dir is not None:
-        ci.require(not args.config_dir.exists(), "NEW private fixture config directory required")
+        evidence.require(not args.config_dir.exists(), "NEW private fixture config directory required")
     command = ["validate", "--route", args.partition, "--receipt", str(args.producer),
                "--bundle-tar", str(args.bundle_tar), "--bundle-dir", str(args.prebuilt),
                "--out", str(args.report_dir / "validated-input.json")]
     if args.archive is not None:
         command.extend(["--archive", str(args.archive)])
-    ci.require(ci.main(command) == 0, "partition input validation failed")
-    return ci.read(args.report_dir / "validated-input.json")
+    evidence.require(ci.main(command) == 0, "partition input validation failed")
+    return evidence.read(args.report_dir / "validated-input.json")
 
 
 def diagnostics(args, owner):
@@ -39,9 +39,9 @@ def diagnostics(args, owner):
         cluster.resources(require_volumes=False)
         report = linux_cluster_diagnostics.collect(
             args.name, runtime.onebox_ctl.STATE_ROOT, project_prefix=cluster.project_prefix)
-    with ci.reserve(args.report_dir / "diagnostics.json", args.prebuilt) as output:
-        ci.write(output, report)
-    ci.require(report["errors"] == [], "owned onebox diagnostics failed")
+    with evidence.reserve(args.report_dir / "diagnostics.json", args.prebuilt) as output:
+        evidence.write(output, report)
+    evidence.require(report["errors"] == [], "owned onebox diagnostics failed")
 
 
 def cleanup_owned(args, owner):
@@ -50,20 +50,20 @@ def cleanup_owned(args, owner):
 
 
 def run(selected, args, execute):
-    ci.require(re.fullmatch(r"[a-z][a-z0-9-]{0,39}", args.name) is not None, "allocation name")
+    evidence.require(re.fullmatch(r"[a-z][a-z0-9-]{0,39}", args.name) is not None, "allocation name")
     if args.owner is not None:
-        ci.binding(args.name, args.owner)
+        evidence.binding(args.name, args.owner)
     for suite in selected.values():
         if suite["kind"] == "nextest":
-            ci.require(all(value is not None for value in (args.archive, args.config_dir, args.fixture_owner)),
+            evidence.require(all(value is not None for value in (args.archive, args.config_dir, args.fixture_owner)),
                        "native-client archive, private config directory and fixture owner required")
     # Normalize before enforcing private/public path separation.
     for name in ("prebuilt", "bundle_tar", "producer", "archive", "report_dir", "config_dir", "github_output"):
         path = getattr(args, name)
         if path is not None:
-            setattr(args, name, ci.safe_path(path))
+            setattr(args, name, evidence.safe_path(path))
     scope = copy(args)
-    ci.outside_bundle(scope.report_dir, scope.prebuilt)
+    evidence.outside_bundle(scope.report_dir, scope.prebuilt)
     scope.report_dir.mkdir(parents=True, exist_ok=False)
     reused, original = scope.owner is not None, scope.owner
     result = {
@@ -75,18 +75,18 @@ def run(selected, args, execute):
 
     def failed(phase, error):
         result["outcomes"][phase] = "failure"
-        detail = str(error) if isinstance(error, ci.ProofError) else type(error).__name__
+        detail = str(error) if isinstance(error, evidence.ProofError) else type(error).__name__
         message = phase + " failed: " + detail
         result["errors"].append(message)
         print("onebox fixture: " + message, file=sys.stderr)
 
     def allocated(owner):
         nonlocal original
-        ci.require(not reused and original is None and ci.sha(owner, 32),
+        evidence.require(not reused and original is None and evidence.sha(owner, 32),
                    "immutable original creation capability")
         original, args.owner = owner, owner
         result["ownership"] = "created"
-        result["allocation"] = ci.binding(scope.name, owner)
+        result["allocation"] = evidence.binding(scope.name, owner)
         if scope.github_output is not None:
             runtime.onebox_ctl.ctl.publish_owner(scope.github_output, owner)
 
@@ -98,19 +98,19 @@ def run(selected, args, execute):
             result["outcomes"]["validate"] = "success"
             phase = "create"
             if reused:
-                result["allocation"] = ci.binding(scope.name, original)
+                result["allocation"] = evidence.binding(scope.name, original)
                 result["outcomes"]["create"] = "reused"
             else:
                 returned = runtime.create_owned(scope.name, on_allocated=allocated)
-                ci.require(original is not None and returned == original, "create returned a different owner")
+                evidence.require(original is not None and returned == original, "create returned a different owner")
                 result["outcomes"]["create"] = "success"
             phase = "ready"
             allocation = runtime.Allocation(scope.name, original)
-            result["allocation"] = ci.binding(scope.name, original, allocation.container_id)
+            result["allocation"] = evidence.binding(scope.name, original, allocation.container_id)
             result["ready_at"] = time.time()
             result["outcomes"]["ready"] = "success"
             phase = "suites"
-            ci.require(execute(selected, args, ci.suites.digest()) == 0, "partition suites failed")
+            evidence.require(execute(selected, args, suites.digest()) == 0, "partition suites failed")
             ci.check_suites(selected, scope, result["allocation"], result["ready_at"], time.time())
             result["outcomes"]["suites"] = "success"
         except (Exception, KeyboardInterrupt) as error:
@@ -127,11 +127,11 @@ def run(selected, args, execute):
                     result["outcomes"]["destroy"] = "retained"
                 else:
                     try:
-                        ci.require(cleanup_owned(scope, original) == 0, "original allocation cleanup failed")
-                        cleanup = ci.read(scope.report_dir / "cleanup.json")
+                        evidence.require(cleanup_owned(scope, original) == 0, "original allocation cleanup failed")
+                        cleanup = evidence.read(scope.report_dir / "cleanup.json")
                         resources = ci.validate_destroy(cleanup, successful=result["ready_at"] is not None)
                         if result["ready_at"] is not None:
-                            ci.require(resources["container"] == [result["allocation"]["container_id"]],
+                            evidence.require(resources["container"] == [result["allocation"]["container_id"]],
                                        "cleanup must remove the original container")
                         result["outcomes"]["destroy"] = "success"
                         if scope.github_output is not None:
@@ -155,8 +155,8 @@ def run(selected, args, execute):
                 result["status"] = "PASS"
             result["finished_at"] = time.time()
             if result["status"] != "PASS":
-                with ci.reserve(scope.report_dir / "fixture.json", scope.prebuilt) as output:
-                    ci.write(output, result)
+                with evidence.reserve(scope.report_dir / "fixture.json", scope.prebuilt) as output:
+                    evidence.write(output, result)
     finally:
         if result["status"] == "PASS":
             shutil.rmtree(scope.report_dir)

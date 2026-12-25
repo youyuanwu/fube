@@ -31,13 +31,16 @@ tests/
       shared/                      CI receipts, aggregation, partition routing
   native_runtime/runner.py         clusterless native acceptance
   onebox/
-    client_runtime/__main__.py     client-runtime partition alias
-    native_data/__main__.py        native-data partition alias
+    client_runtime/                partition alias, client and runtime validators
+    native_data/                   partition alias, V1 workload and validator
     shared/
-      data.py                     replication harness and bundle producer
-      runtime.py                  runtime harness and bundle producer
-      ci.py                       input validation, local behavioral checks, cleanup
-      fixture.py                  partition-owned onebox startup and finalization
+      bundle.py                    shared artifact checks
+      data.py                      replication runner and bundle producer
+      runtime.py                   runtime harness and bundle producer
+      evidence.py                  bounded receipt I/O and JSON projection
+      provenance.py                checkout, producer and artifact verification
+      ci.py                        CLI, suite dispatch and emergency cleanup
+      fixture.py                   partition-owned onebox startup and finalization
 ```
 
 The two onebox directory names map to the existing `client-runtime` and
@@ -735,7 +738,7 @@ itself full. Native-client reports retain their actual heterogeneous schemas;
 seven internal clear-client cases are not seven native tests.
 
 The upstream producer publishes its attempt-bound receipt outside the immutable
-bundle. [`shared/ci.py`](../tests/onebox/shared/ci.py) verifies actual checkout/tree,
+bundle. [Producer verification](../tests/onebox/shared/provenance.py) checks actual checkout/tree,
 PR head versus nullable merge, run/attempt, tar/archive/manifests and executable
 hashes before allocation. Each worker retains its immutable original creation
 capability through partial failure, checks behavioral results locally, verifies
@@ -743,6 +746,18 @@ logical app/type/upload absence, then independently verifies original
 container/volume/network absence during teardown. Missing/failed/skipped work
 or cleanup cannot become green. The final gate checks job outcomes, including
 all independent Rust/Python checks and standalone native acceptance.
+
+The [CI adapter](../tests/onebox/shared/ci.py) dispatches the
+[native client](../tests/onebox/client_runtime/client_validation.py),
+[runtime](../tests/onebox/client_runtime/runtime_validation.py) and
+[V1](../tests/onebox/native_data/validation.py) validators. To recheck saved
+runtime or V1 reports, use [evidence.read](../tests/onebox/shared/evidence.py)
+with `REPORT` and the validator's `LEGACY_SPEC` or `DATA_SPEC`, then pass the
+projected report and its original producer inputs to `validate_legacy` or
+`validate_data` (also supplying the V1 profile). The validators check the
+recorded head against those inputs, not the replay shell's environment.
+Replaying a receipt is not a new deployment or a replacement for the
+worker's allocation and execution-window checks.
 
 V1, the hardened legacy runtime and the standalone V2 workload share
 [application deployment](../tests/onebox/shared/deployment.py). Each install
