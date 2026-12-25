@@ -6,6 +6,123 @@ use std::{fs, path::PathBuf, sync::Weak};
 #[path = "cold_recovery.rs"]
 mod cold_recovery;
 
+async fn local_primary(
+    partition: Uuid,
+    folder: &std::path::Path,
+    mode: OpenMode,
+    epoch: Epoch,
+) -> Fixture {
+    let fixture = Fixture::start_with_settings(
+        partition,
+        1,
+        ReplicaRole::Primary,
+        epoch,
+        None,
+        TransactionalReplicatorSettings {
+            work_folder: folder.to_owned(),
+            storage: RuntimeStorage::Ktl(mode),
+            ..Default::default()
+        },
+    )
+    .await;
+    fixture.configure(epoch, &[]).await;
+    assert!(fixture.owner.get_has_persisted_state());
+    assert_eq!(fixture.owner.get_current_epoch().unwrap(), epoch);
+    fixture
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_ktl_primary_recovers_checkpoint_and_redo_after_process_exit() {
+    const CHILD: &str = "FUBE_STORE_KTL_PRIMARY";
+    if let Ok(id) = std::env::var(CHILD) {
+        let partition = Uuid::parse_str(&id).unwrap();
+        let folder = std::env::temp_dir().join(format!("store-ktl-{partition}"));
+        let primary = local_primary(partition, &folder, OpenMode::New, INITIAL).await;
+        primary.add_store().await;
+        let registry = folder.join(format!("{}_1/StateManager.cpt", partition.simple()));
+        let empty = fs::metadata(&registry).unwrap().len();
+        let mut receipts = Receipts::default();
+        write_batch(&primary, &mut receipts, 1..=6).await;
+        // Provider Complete precedes publication of the nonempty registry.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !fs::metadata(&registry).is_ok_and(|m| m.len() > empty) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("automatic TStore checkpoint did not publish");
+        write_batch(&primary, &mut receipts, 7..=7).await;
+        fs::write(folder.join("receipt"), receipts.commits[&7].to_le_bytes()).unwrap();
+        std::process::exit(73);
+    }
+
+    let partition = Uuid::new_v4();
+    let folder = std::env::temp_dir().join(format!("store-ktl-{partition}"));
+    fs::create_dir(&folder).unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "persistence::public_ktl_primary_recovers_checkpoint_and_redo_after_process_exit",
+        ])
+        .env(CHILD, partition.to_string())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(73), "{output:?}");
+    let receipt = folder.join("receipt");
+    let commit_lsn = i64::from_le_bytes(fs::read(&receipt).unwrap().try_into().unwrap());
+    let primary = local_primary(partition, &folder, OpenMode::Existing, SWAP).await;
+    assert_eq!(primary.store().count(), 6);
+    assert_eq!(
+        primary.buffers.0.load(Ordering::Relaxed),
+        1,
+        "only redo decodes a value"
+    );
+    let (tx, view) = primary.begin();
+    assert_eq!(
+        view.conditional_get(&1, None, Cancellation::default())
+            .await
+            .unwrap(),
+        Some((commit_lsn, vec![7; PAYLOAD]))
+    );
+    let (version, value) = view
+        .conditional_get(&2, None, Cancellation::default())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(value, vec![2; PAYLOAD]);
+    assert!(version < commit_lsn);
+    assert!(view
+        .conditional_update(2, vec![8], Some(version), None, Cancellation::default())
+        .await
+        .unwrap());
+    let next = commit(&tx).await;
+    assert!(next > commit_lsn);
+    drop(primary);
+
+    let epoch = Epoch {
+        configuration_number: 3 << 32,
+        ..SWAP
+    };
+    let primary = local_primary(partition, &folder, OpenMode::Existing, epoch).await;
+    let (tx, view) = primary.begin();
+    assert_eq!(
+        view.conditional_get(&2, None, Cancellation::default())
+            .await
+            .unwrap(),
+        Some((next, vec![8]))
+    );
+    tx.dispose().unwrap();
+    primary
+        .owner
+        .replicator()
+        .change_role(epoch, ReplicaRole::None, Cancellation::default())
+        .await
+        .unwrap();
+    drop(primary);
+    fs::remove_file(receipt).unwrap();
+    fs::remove_dir(folder).unwrap();
+}
+
 // Only the provider under test has a persistent work folder.
 struct Owner {
     inner: Arc<dyn ITransactionalReplicator>,

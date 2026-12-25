@@ -22,8 +22,8 @@ use super::{
 };
 use crate::{
     ApiFuture, Cancellation, Epoch, Error, FaultType, IDataLossHandler, IStateProvider2,
-    IStatefulPartition, OperationData, ReplicaRole, Result, ServicePartitionAccessStatus,
-    ServicePartitionInformation, VolatileLogSettings,
+    IStatefulPartition, LogSettings, OperationData, ReplicaRole, Result, RuntimeStorage,
+    ServicePartitionAccessStatus, ServicePartitionInformation,
 };
 use fube_data::{
     extensions::{ReplicationEndpointOptions, StateProviderCapabilities},
@@ -43,26 +43,11 @@ use std::{
 };
 use uuid::Uuid;
 
-#[derive(Clone, Copy)]
-pub(crate) enum RuntimeStorage {
-    Memory(usize),
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "public runtime remains volatile")
-    )]
-    Ktl {
-        mode: OpenMode,
-        container: Uuid,
-        stream: Uuid,
-    },
-}
-
 fn open_container(
     path: &Path,
     replica_folder: &Path,
     mode: OpenMode,
     container: Uuid,
-    stream: Uuid,
 ) -> Result<RvdWriter> {
     match mode {
         OpenMode::New => {
@@ -74,12 +59,21 @@ fn open_container(
             let mut log =
                 RvdWriter::create_sparse(path, container, "V2", 256 << 20, Geometry::default())?;
             // Recovery appends the single Recovered marker after provider Open.
-            crate::storage::PhysicalLogWriter::bootstrap(&mut log, stream)?;
+            crate::storage::PhysicalLogWriter::bootstrap(&mut log, Uuid::new_v4())?;
             Ok(log)
         }
         OpenMode::Existing => {
             let log = RvdWriter::resume(path, container)?;
-            log.check_dedicated(path, stream)?;
+            // Sibling replicas share a partition ID. Reject a renamed sibling
+            // before opening providers; never use the on-disk path for I/O.
+            let master = log.master();
+            let created = String::from_utf16(&master.creation_directory)
+                .map_err(|_| Error::InvalidInput("invalid KTL creation path"))?;
+            if !master.log_type.iter().copied().eq("V2".encode_utf16())
+                || Path::new(&created).file_name() != path.file_name()
+            {
+                return Err(Error::InvalidInput("KTL replica log identity mismatch"));
+            }
             Ok(log)
         }
         OpenMode::Invalid => Err(Error::InvalidInput("invalid open mode")),
@@ -87,7 +81,7 @@ fn open_container(
 }
 
 pub(crate) struct RuntimeConfig {
-    pub(crate) log_settings: VolatileLogSettings,
+    pub(crate) log_settings: LogSettings,
     pub(crate) registry: Option<RegistrySettings>,
     pub(crate) providers: Vec<(i64, Arc<dyn IStateProvider2>)>,
     pub(crate) work_folder: PathBuf,
@@ -181,7 +175,7 @@ impl TransactionalReplicator {
             Some(settings) => (Some(settings.factory), Some(settings.metadata)),
             None => (None, None),
         };
-        let persisted = matches!(config.storage, RuntimeStorage::Ktl { .. });
+        let persisted = matches!(config.storage, RuntimeStorage::Ktl(_));
         if persisted
             && (factory.is_none()
                 || !config.providers.is_empty()
@@ -307,7 +301,7 @@ impl TransactionalReplicator {
     pub(super) fn require_copy_support(&self) -> Result<()> {
         match self.storage {
             RuntimeStorage::Memory(_) => Ok(()),
-            RuntimeStorage::Ktl { .. } => Err(Status::NotImplemented.error()),
+            RuntimeStorage::Ktl(_) => Err(Status::NotImplemented.error()),
         }
     }
     pub(crate) fn identity(&self) -> (uuid::Uuid, i64) {
@@ -360,7 +354,7 @@ impl TransactionalReplicator {
             || crate::ITransactionManager::get_role(self.logging.as_ref()) == ReplicaRole::None
     }
 
-    async fn delete_local_state(&self, stream: Uuid) -> Result<()> {
+    async fn delete_local_state(&self) -> Result<()> {
         let pending = self
             .logging
             .log
@@ -374,7 +368,7 @@ impl TransactionalReplicator {
                 path.parent()
                     .ok_or(Error::InvalidInput("missing application work directory"))?,
             )?;
-            pending.container.check_dedicated(&path, stream)?;
+            let stream = pending.container.dedicated_stream(&path)?;
             state.delete_work_folder(pending.files.as_ref())?;
             parent.sync_all()?;
             // KLogManager::DeleteLogAsync: the current log carries the
@@ -393,20 +387,17 @@ impl TransactionalReplicator {
         let _life = self.life.lock().await;
         match self.storage {
             RuntimeStorage::Memory(bytes) => self.logging.open_memory(bytes)?,
-            RuntimeStorage::Ktl {
-                mode,
-                container,
-                stream,
-            } => {
+            RuntimeStorage::Ktl(mode) => {
                 let replicator = self.shared();
                 let recovered = tokio::task::spawn_blocking(move || {
+                    let path = replicator.log_path();
                     let log = open_container(
-                        &replicator.log_path(),
+                        &path,
                         &replicator.state_manager.work_folder,
                         mode,
-                        container,
-                        stream,
+                        replicator.identity().0,
                     )?;
+                    let stream = log.dedicated_stream(&path)?;
                     tokio::runtime::Handle::current()
                         .block_on(LoggingReplicator::recover_durable(log, stream, replicator))
                 })
@@ -439,7 +430,7 @@ impl TransactionalReplicator {
         }
         if previous == ReplicaRole::Unknown
             && role == ReplicaRole::Primary
-            && matches!(self.storage, RuntimeStorage::Ktl { .. })
+            && matches!(self.storage, RuntimeStorage::Ktl(_))
         {
             self.logging.log.validate_recovered_primary()?;
         }
@@ -515,8 +506,8 @@ impl TransactionalReplicator {
                 }
                 return Err(error);
             }
-            if let (ReplicaRole::None, RuntimeStorage::Ktl { stream, .. }) = (role, self.storage) {
-                self.delete_local_state(stream).await?;
+            if role == ReplicaRole::None && matches!(self.storage, RuntimeStorage::Ktl(_)) {
+                self.delete_local_state().await?;
             }
             if matches!(
                 role,

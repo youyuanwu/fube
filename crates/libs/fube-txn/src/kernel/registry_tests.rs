@@ -5,7 +5,7 @@ mod durable;
 use super::*;
 use crate::kernel::{
     point_provider::PointProvider,
-    transactional_replicator::{RuntimeConfig, RuntimeStorage, TransactionalReplicator},
+    transactional_replicator::{RuntimeConfig, TransactionalReplicator},
     version::Completion,
 };
 use fube_data::extensions::ReplicationEndpointOptions;
@@ -336,7 +336,7 @@ impl IStatefulServiceReplica for Service {
         _: Cancellation,
     ) -> ApiFuture<'_, Box<dyn IPrimaryReplicator>> {
         Box::pin(async move {
-            let runtime = TransactionalReplicator::create_with_config(
+            let runtime = TransactionalReplicator::create(
                 partition,
                 self.native.clone(),
                 ReplicationEndpointOptions {
@@ -345,21 +345,12 @@ impl IStatefulServiceReplica for Service {
                     actor_incarnation: uuid::Uuid::new_v4(),
                 },
                 fube_data::Settings::default(),
-                RuntimeConfig {
-                    log_settings: crate::VolatileLogSettings {
-                        checkpoint_mb: 1,
-                        min_log_mb: 1,
-                        truncate_factor: 2,
-                        throttle_factor: 4,
-                    },
-                    registry: Some(RegistrySettings {
-                        factory: self.providers.clone(),
-                        metadata: vec![],
-                    }),
-                    providers: vec![],
+                self.providers.clone(),
+                Arc::new(DataLoss),
+                TransactionalReplicatorSettings {
                     work_folder: self.work_folder.clone(),
                     storage: self.storage,
-                    data_loss: Arc::new(DataLoss),
+                    ..Default::default()
                 },
             )?;
             let lower = runtime.composite();

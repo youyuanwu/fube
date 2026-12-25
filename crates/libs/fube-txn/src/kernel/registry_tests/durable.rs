@@ -21,7 +21,6 @@ const EPOCH: Epoch = epoch(1);
 struct Disk {
     folder: PathBuf,
     partition: Uuid,
-    stream: Uuid,
 }
 
 impl Drop for Disk {
@@ -49,25 +48,21 @@ impl Disk {
     }
 
     fn empty(partition: Uuid) -> Self {
-        let disk = Self::paths(partition, Uuid::new_v4());
+        let disk = Self::paths(partition);
         fs::create_dir(&disk.folder).unwrap();
         disk
     }
 
-    fn paths(partition: Uuid, stream: Uuid) -> Self {
+    fn paths(partition: Uuid) -> Self {
         let folder = std::env::temp_dir().join(format!("txn-restart-{partition}"));
-        Self {
-            folder,
-            partition,
-            stream,
-        }
+        Self { folder, partition }
     }
 
     fn interrupted(partition: Uuid) -> Self {
         let disk = Self::empty(partition);
         let folder = disk.state();
         fs::create_dir(&folder).unwrap();
-        let stream = disk.stream;
+        let stream = Uuid::new_v4();
         let mut log = RvdWriter::create_sparse(
             &disk.log_path(),
             partition,
@@ -161,6 +156,11 @@ impl Disk {
         RvdWriter::resume(&self.log_path(), self.partition).unwrap()
     }
 
+    fn reader<'a>(&self, log: &'a RvdWriter) -> PhysicalLogReader<'a> {
+        let stream = log.dedicated_stream(&self.log_path()).unwrap();
+        PhysicalLogReader::new(log.recovered_logical_stream(stream).unwrap())
+    }
+
     async fn recover(
         &self,
         f: &Fixture,
@@ -169,24 +169,21 @@ impl Disk {
             f.runtime.get_stateful_partition(),
             f.runtime.native.clone(),
             RuntimeConfig {
-                log_settings: VolatileLogSettings::default(),
+                log_settings: LogSettings::default(),
                 registry: Some(RegistrySettings {
                     factory: f.providers.clone(),
                     metadata: vec![],
                 }),
                 providers: vec![],
                 work_folder: self.folder.clone(),
-                storage: RuntimeStorage::Ktl {
-                    mode: OpenMode::Existing,
-                    container: self.partition,
-                    stream: self.stream,
-                },
+                storage: RuntimeStorage::Ktl(OpenMode::Existing),
                 data_loss: Arc::new(DataLoss),
             },
         )?;
         let manager = &replicator.logging;
-        let providers =
-            LoggingReplicator::recover_durable(self.log(), self.stream, replicator.clone()).await?;
+        let log = self.log();
+        let stream = log.dedicated_stream(&self.log_path())?;
+        let providers = LoggingReplicator::recover_durable(log, stream, replicator.clone()).await?;
         manager.lower.script([manager
             .tail()
             .checked_add(1)
@@ -200,11 +197,7 @@ impl Disk {
             1,
             ReplicaRole::Primary,
             epoch(generation),
-            RuntimeStorage::Ktl {
-                mode,
-                container: self.partition,
-                stream: self.stream,
-            },
+            RuntimeStorage::Ktl(mode),
             self.folder.clone(),
         )
         .await
@@ -269,13 +262,13 @@ async fn failed_remove_keeps_the_marker_until_an_explicit_none_retry() {
     f.close().await;
     let marked = {
         let log = disk.log();
-        let reader = PhysicalLogReader::new(log.recovered_logical_stream(disk.stream).unwrap());
+        let reader = disk.reader(&log);
         assert!(matches!(reader.recover().unwrap(), Recovery::RemovingState));
         reader.end()
     };
     // The volatile host requests Primary after Open. Refuse it before V1 can
     // query progress and issue an epoch callback against the removal-only log.
-    let rejected = rejected_primary(&disk, Factory::new(), 3).await;
+    let rejected = rejected_primary(&disk, Factory::new(), OpenMode::Existing, 3).await;
     assert!(rejected.get_last_committed_sequence_number().is_err());
     let host = Fixture::replica(disk.partition, 1, ReplicaRole::Primary).await;
     let (replica, providers) = disk.recover(&host).await.unwrap();
@@ -293,7 +286,7 @@ async fn failed_remove_keeps_the_marker_until_an_explicit_none_retry() {
     drop(replica);
     {
         let log = disk.log();
-        let reader = PhysicalLogReader::new(log.recovered_logical_stream(disk.stream).unwrap());
+        let reader = disk.reader(&log);
         assert_eq!(reader.end(), marked);
     }
     let (replica, providers) = disk.recover(&host).await.unwrap();
@@ -327,13 +320,11 @@ async fn removal_restart_does_not_follow_a_replaced_replica_directory() {
 async fn process_exit_during_replica_removal() {
     const CHILD: &str = "FUBE_TXN_REMOVE_CHILD";
     if let Ok(window) = std::env::var(CHILD) {
-        let id = |name| Uuid::parse_str(&std::env::var(name).unwrap()).unwrap();
-        let disk = std::mem::ManuallyDrop::new(Disk::paths(
-            id("FUBE_REMOVE_PARTITION"),
-            id("FUBE_REMOVE_STREAM"),
-        ));
+        let id = Uuid::parse_str(&std::env::var("FUBE_REMOVE_PARTITION").unwrap()).unwrap();
+        let disk = std::mem::ManuallyDrop::new(Disk::paths(id));
         let mut log = disk.log();
-        let mut writer = PhysicalLogWriter::resume(&mut log, disk.stream).unwrap();
+        let stream = log.dedicated_stream(&disk.log_path()).unwrap();
+        let mut writer = PhysicalLogWriter::resume(&mut log, stream).unwrap();
         writer
             .append(RecordData::Information(InformationEvent::RemovingState))
             .unwrap();
@@ -369,7 +360,6 @@ async fn process_exit_during_replica_removal() {
             ])
             .env(CHILD, window)
             .env("FUBE_REMOVE_PARTITION", disk.partition.to_string())
-            .env("FUBE_REMOVE_STREAM", disk.stream.to_string())
             .stdout(std::process::Stdio::null())
             .status()
             .unwrap();
@@ -442,7 +432,7 @@ async fn runtime_opens_new_log_and_restarts_with_retained_closed_handles() {
     );
     let tail = {
         let log = disk.log();
-        let reader = PhysicalLogReader::new(log.recovered_logical_stream(disk.stream).unwrap());
+        let reader = disk.reader(&log);
         let last = reader.read_previous(reader.end()).unwrap().unwrap();
         assert_eq!(last.data, RecordData::Information(InformationEvent::Closed));
         assert!(last.lsn >= lsn);
@@ -477,7 +467,7 @@ async fn runtime_opens_new_log_and_restarts_with_retained_closed_handles() {
     assert!(Status::NameDoesNotExist.matches(&f.runtime.get(NAME).err().unwrap()));
     f.close().await;
     let log = disk.log();
-    let reader = PhysicalLogReader::new(log.recovered_logical_stream(disk.stream).unwrap());
+    let reader = disk.reader(&log);
     let Recovery::Replay(plan) = reader.recover().unwrap() else {
         panic!()
     };
@@ -489,9 +479,37 @@ async fn runtime_opens_new_log_and_restarts_with_retained_closed_handles() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ktl_open_requires_explicit_intent_and_the_correct_replica_log() {
+    let disk = Disk::empty(Uuid::new_v4());
+    rejected_primary(&disk, Factory::new(), OpenMode::Existing, 1).await;
+    assert!(!disk.state().exists() && !disk.log_path().exists());
+    let sibling = Fixture::with_storage(
+        disk.partition,
+        2,
+        ReplicaRole::Primary,
+        epoch(1),
+        RuntimeStorage::Ktl(OpenMode::New),
+        disk.folder.clone(),
+    )
+    .await;
+    sibling.close().await;
+    let path = disk.folder.join(format!("Log_{}_2.SFLog", disk.partition));
+    fs::rename(&path, disk.log_path()).unwrap();
+    let before = disk.log().dedicated_stream(&disk.log_path()).unwrap();
+    for mode in [OpenMode::New, OpenMode::Existing] {
+        rejected_primary(&disk, Factory::new(), mode, 2).await;
+        assert!(!disk.state().exists());
+        assert_eq!(
+            disk.log().dedicated_stream(&disk.log_path()).unwrap(),
+            before
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restart_rejects_retained_primary_with_progress_after_the_last_epoch() {
     let disk = Disk::interrupted(Uuid::new_v4());
-    let rejected = rejected_primary(&disk, Factory::new(), 1).await;
+    let rejected = rejected_primary(&disk, Factory::new(), OpenMode::Existing, 1).await;
     assert_ne!(rejected.get_role(), ReplicaRole::Primary);
     let f = disk.primary(OpenMode::Existing, 2).await;
     assert_eq!(f.runtime.get_current_epoch().unwrap(), epoch(2));
@@ -522,7 +540,7 @@ async fn runtime_recovers_interrupted_checkpoint_and_reconciles_at_v1_tail() {
     f.close().await;
     {
         let log = disk.log();
-        let reader = PhysicalLogReader::new(log.recovered_logical_stream(disk.stream).unwrap());
+        let reader = disk.reader(&log);
         let Recovery::Replay(plan) = reader.recover().unwrap() else {
             panic!()
         };
@@ -667,7 +685,7 @@ async fn restored_owner_continues_pending_chain_and_reopens_without_duplicate_ap
     providers.close().await;
     drop(owner);
     let log = disk.log();
-    let scan = PhysicalLogReader::new(log.recovered_logical_stream(disk.stream).unwrap());
+    let scan = disk.reader(&log);
     let Recovery::Replay(plan) = scan.recover().unwrap() else {
         panic!()
     };
@@ -854,14 +872,11 @@ async fn recovered_registry_mutations_survive_reopen() {
 async fn rejected_primary(
     disk: &Disk,
     providers: Arc<Factory>,
+    mode: OpenMode,
     generation: i64,
 ) -> Arc<TransactionalReplicator> {
     let work_folder = disk.folder.clone();
-    let storage = RuntimeStorage::Ktl {
-        mode: OpenMode::Existing,
-        container: disk.partition,
-        stream: disk.stream,
-    };
+    let storage = RuntimeStorage::Ktl(mode);
     let (send, receive) = oneshot::channel();
     let (host, result) = rap::Host::start_source_outcome_at_epoch(
         disk.partition,
@@ -891,7 +906,7 @@ async fn provider_failure_aborts_opened_objects_without_marking_completion() {
     let disk = Disk::interrupted(Uuid::new_v4());
     let providers = Factory::new();
     providers.state.lock().unwrap().fail_recover = true;
-    let runtime = rejected_primary(&disk, providers.clone(), 2).await;
+    let runtime = rejected_primary(&disk, providers.clone(), OpenMode::Existing, 2).await;
     assert!(runtime.get_last_committed_sequence_number().is_err());
     assert!(providers
         .state
@@ -900,7 +915,7 @@ async fn provider_failure_aborts_opened_objects_without_marking_completion() {
         .events
         .contains(&(NAME.into(), "abort".into())));
     let log = disk.log();
-    let scan = PhysicalLogReader::new(log.recovered_logical_stream(disk.stream).unwrap());
+    let scan = disk.reader(&log);
     let Recovery::Replay(plan) = scan.recover().unwrap() else {
         panic!()
     };

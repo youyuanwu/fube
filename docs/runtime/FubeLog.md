@@ -4,8 +4,8 @@
 1.1 file layout, not an alternative application log format. Its blocking APIs
 operate on single offline physical files. The [standalone V2 physical
 log](FubeTxn.md#standalone-physical-log) stores frames in KTL logical streams.
-The built-in V2 replica runtime remains volatile. Standalone recovery can
-replay the log into a [persisted TStore](FubeStore.md#persisted-provider-callbacks).
+The [local V2 primary](FubeTxn.md#local-ktl-primary) uses a dedicated
+container and can recover a [persisted TStore](FubeStore.md#persisted-provider-callbacks).
 
 ## Container boundaries
 
@@ -76,9 +76,10 @@ the final name. Container readers hold shared locks. A conflict returns
 `WouldBlock` rather than waiting. These locks coordinate cooperating Fube
 handles only: do not open a file in use by another logger.
 
-`RvdWriter::check_dedicated(path, stream_id)` verifies that the named file
-still identifies the locked container and that the requested stream is its
-only user stream. The caller must keep the writer locked through deletion.
+`RvdWriter::dedicated_stream(path)` verifies that the named file still
+identifies the locked container and returns its sole user stream ID. Zero
+or multiple user streams are errors. `check_dedicated(path, stream_id)`
+also checks the expected ID. The caller must keep the writer locked through deletion.
 The check neither deletes the file nor authorizes deleting a shared container.
 
 Resumption rejects a final symlink, a nonregular or multiply linked file,

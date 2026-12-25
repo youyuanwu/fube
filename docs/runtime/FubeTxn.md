@@ -1,14 +1,15 @@
 # Fube Txn: Service Fabric V2 transactional replicator
 
 `fube-txn` ports Service Fabric's ordinary transaction, logging and state
-provider algorithms to Rust. It runs **volatile stateful replicas** on top of
-the [classic V1 replicator](FubeData.md). The service supplies providers;
+provider algorithms to Rust. It runs **volatile stateful replicas** and
+[local KTL primaries](#local-ktl-primary) on the [classic V1 replicator](FubeData.md).
+The service supplies providers;
 V2 supplies the transaction decision, ordered replay and checkpoint protocol.
 The [deployed workload](#onebox-workload) runs three Rust replicas under
 native Service Fabric (SF), not a mix of Rust and native V2 engines.
 The [standalone physical log](#standalone-physical-log) and [State Manager
-checkpoint files](#standalone-state-manager-checkpoints) are separate blocking
-storage APIs, not a persisted replica profile.
+checkpoint files](#standalone-state-manager-checkpoints) also have blocking
+APIs independent of replica lifecycle.
 
 ## Ownership
 
@@ -52,7 +53,7 @@ mode.validate()?;
 let replicator = fube_txn::TransactionalReplicator::create(
     partition, self.native.clone(), endpoint, fube_data::Settings::default(),
     provider_factory, data_loss_handler,
-    fube_txn::VolatileRuntimeSettings {
+    fube_txn::TransactionalReplicatorSettings {
         work_folder: activation.work_directory.clone().into(),
         ..Default::default()
     },
@@ -95,7 +96,7 @@ disposal?;
 ```
 
 The factory must recognize the provider type. Providers own payloads,
-isolation and rollback. [Volatile TStore](FubeStore.md) implements this
+isolation and rollback. [TStore](FubeStore.md) implements this
 contract for transactional point operations and snapshot enumeration.
 For synchronous second and later `add_operation`
 calls outside service execution, enter the host execution lane with
@@ -454,15 +455,39 @@ the checkpoint before closing. The tests also advance the retained head
 beyond a 6 MiB ring, reopen, replay and continue writing. Durable copy
 readers and deleted-provider cleanup are not enabled.
 
-### Internal durable replica Open
+### Local KTL primary
+
+`TransactionalReplicatorSettings` replaces `VolatileRuntimeSettings`.
+The default `storage` is `RuntimeStorage::Memory(8 * 1024 * 1024)`;
+pass a different byte budget to `Memory` instead of setting `memory_bytes`.
+To persist a local primary, pass these settings to the same `create` call:
+
+```rust,ignore
+use fube_txn::{OpenMode, RuntimeStorage, TransactionalReplicatorSettings};
+
+let settings = TransactionalReplicatorSettings {
+    work_folder: activation.work_directory.clone().into(),
+    storage: RuntimeStorage::Ktl(OpenMode::New),
+    ..Default::default()
+};
+```
+
+On restart use `RuntimeStorage::Ktl(OpenMode::Existing)` with the same
+application work directory, partition, replica ID and provider factory.
+The caller selects this local storage intent explicitly. It is independent
+of the service's RAP Open mode, which is still volatile `New`. Do not
+infer intent from the presence of files. `OpenMode::Invalid` is rejected
+at construction. Providers see persistence via `get_has_persisted_state()`.
 
 The [transactional replicator](../../crates/libs/fube-txn/src/kernel/transactional_replicator.rs)
 constructs its State Manager, logging replicator and V1 adapter before
-Open. The **public** service API still selects memory. Internally, a primary
-can instead use a dedicated KTL container in the assigned application work
-directory. New requires that this replica's directory and log do not exist;
-it marks the initial six frames. Other replicas can share the work directory. Existing
-resumes an intact container and never falls back to New. Both run discovery
+Open. New requires an existing work directory and no directory or log
+for this replica. It creates a dedicated sparse 256 MiB KTL ring, generates
+a logical stream UUID and marks the initial six frames. Existing resumes
+an intact container and never falls back to New. It validates the partition
+UUID as the container ID, the V2 log type and the replica filename recorded
+at creation, then resolves the sole stream under the exclusive lock.
+Other replicas can share the work directory. Both modes run discovery
 and replay on a blocking worker during composite Open, after lower Open but
 before the initial V1 progress query. Neither replaces the replicator returned at
 construction nor opens recovered providers a second time.
@@ -498,10 +523,10 @@ The [restart tests](../../crates/libs/fube-txn/src/kernel/registry_tests/durable
 use the in-process RAP host and real V1 primary to verify registry writes
 across restarts, interrupted publication, inherited abort and retry after
 failed provider recovery. Controlled kernel tests also continue a pending
-chain on a secondary. The host still issues volatile service Open; the
-fixture selects the internal storage mode independently. Persisted secondary
-roles and Build are rejected rather than using volatile copy. Public Existing
-Open, persisted copy and cluster rejoin remain unsupported.
+chain on a secondary. The [TStore process-exit test](FubeStore.md#verification-and-limits)
+uses public construction and automatic checkpointing. Persisted secondary
+roles and Build are rejected rather than using volatile copy. Native persisted
+RAP activation, standby, persisted copy and cluster rejoin remain unsupported.
 
 ### Persisted Role None and interrupted removal
 
@@ -689,25 +714,24 @@ instead of advancing progress. Accepted records still drain.
 | Resource | Volatile profile |
 |---|---|
 | Shared log | 8 MiB default, 512 KiB to 16 MiB. No reserved End, Barrier or maintenance capacity. |
-| Checkpoint and minimum log | `VolatileRuntimeSettings::default()` uses 1 MiB each; truncation and throttle factors 2 and 4. |
+| Checkpoint and minimum log | `TransactionalReplicatorSettings::default()` uses 1 MiB each; truncation and throttle factors 2 and 4. |
 | [Transactions](../../crates/libs/fube-txn/src/kernel/limits.rs) | 16 owners, 4 MiB cached data and 64 lock contexts. |
 | Admission | 32 payload captures. A record plus the copy stage segment must fit V1's operation limits. |
 
 The runtime defaults allow automatic maintenance within the 8 MiB log.
-Explicit `VolatileLogSettings::default()` retains the previous Rust values
+Explicit `LogSettings::default()` retains the previous Rust values
 of 50 MiB each, larger than any supported volatile log. Native SF instead
 defaults to a 50 MiB checkpoint and derives a 25 MiB minimum from its zero
 sentinel (`TRConfigMacros.h`, `TransactionalReplicatorSettings::GetMinLogSizeInMB`).
 Rust does not rescale explicit settings or guarantee progress at exhaustion:
 pending transactions and pinned readers can still prevent reclamation.
 
-Unsupported in the runtime: persisted Open and replica restart recovery, false-progress undo,
+Unsupported in the runtime: persisted cluster activation and failover, false-progress undo,
 atomic and redo-only execution, managed formats, backup/restore, public
 transaction and state-manager change handlers, and Reliable Collections.
 [Dictionary notifications](FubeStore.md#dictionary-change-notifications) are
-provider callbacks, not replicator change handlers. Persistence requires durable
-flushes, crash-safe checkpoint and copy publication, recovered chains and
-progress-vector reconciliation, not just a file-backed log.
+provider callbacks, not replicator change handlers. Persisted failover still
+requires crash-safe copy publication and progress-vector reconciliation.
 
 ## Verification
 

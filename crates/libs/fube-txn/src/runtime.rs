@@ -1,14 +1,11 @@
-//! Supported ordinary volatile service composition over one lower replicator.
+//! Service composition over one lower replicator.
 //! Native construction/lifecycle authority: TransactionalReplicator.cpp:257–459
 //! and StateManager.cpp:103–179 at the crate's pinned source. This module is a
 //! FUBE ADAPTATION for SDK construction, not a second control or logging engine.
 
 use crate::{
-    kernel::{
-        registry::RegistrySettings,
-        transactional_replicator::{RuntimeConfig, RuntimeStorage},
-    },
-    Error, IDataLossHandler, IStateProvider2Factory, IStatefulServicePartition, Result,
+    kernel::{registry::RegistrySettings, transactional_replicator::RuntimeConfig},
+    Error, IDataLossHandler, IStateProvider2Factory, IStatefulServicePartition, OpenMode, Result,
     TransactionalReplicator,
 };
 use fube_data::{extensions::ReplicationEndpointOptions, Settings};
@@ -16,15 +13,15 @@ use fube_runtime::extensions::NativeRuntimeIntegration;
 use fube_runtime::IPrimaryReplicator;
 use std::{path::PathBuf, sync::Arc};
 
-/// Native MB-based checkpoint/truncation policy for the volatile log.
+/// Native MB-based checkpoint/truncation policy shared by memory and KTL logs.
 ///
 /// Explicit Rust defaults retain 50 MiB for both thresholds and factors 2/4.
 /// Native SF instead derives a 25 MiB minimum from a 50 MiB checkpoint when
 /// its minimum is unspecified. The finite Rust log may fill first: no checkpoint or preferential
 /// admission progress is promised at allocation exhaustion. The default
-/// [`VolatileRuntimeSettings`] instead uses 1 MiB thresholds with an 8 MiB log.
+/// [`TransactionalReplicatorSettings`] instead uses 1 MiB thresholds with an 8 MiB log.
 #[derive(Clone, Debug)]
-pub struct VolatileLogSettings {
+pub struct LogSettings {
     /// Checkpoint interval in MiB (1 through 1024).
     pub checkpoint_mb: u64,
     /// Minimum retained log size in MiB (1 through 1024).
@@ -34,7 +31,7 @@ pub struct VolatileLogSettings {
     /// Native writer throttle multiplier; greater than truncate_factor.
     pub throttle_factor: u64,
 }
-impl Default for VolatileLogSettings {
+impl Default for LogSettings {
     fn default() -> Self {
         Self {
             checkpoint_mb: 50,
@@ -45,14 +42,25 @@ impl Default for VolatileLogSettings {
     }
 }
 
-/// Explicit Rust allocation/profile settings, not native allocator equivalence.
-#[derive(Clone, Debug)]
-pub struct VolatileRuntimeSettings {
+/// Select the replica's log and state-provider persistence together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuntimeStorage {
     /// Ordinary shared log allocation budget, 512 KiB through 16 MiB.
     ///
     /// Default: 8 MiB. Logical and physical records share it; there are no
     /// protected End, Barrier, epoch or maintenance pools.
-    pub memory_bytes: usize,
+    Memory(usize),
+    /// Dedicated KTL log for a local primary. `New` creates a fresh replica;
+    /// `Existing` requires intact state and never falls back to creation.
+    /// This is explicit local intent, not a persisted RAP service Open.
+    Ktl(OpenMode),
+}
+
+/// V2 settings for [`TransactionalReplicator::create`].
+#[derive(Clone, Debug)]
+pub struct TransactionalReplicatorSettings {
+    /// Defaults to an 8 MiB memory log and volatile providers.
+    pub storage: RuntimeStorage,
     /// Application work directory assigned by the runtime.
     ///
     /// V2 derives the replica and provider subdirectories. Volatile replicas
@@ -60,23 +68,23 @@ pub struct VolatileRuntimeSettings {
     pub work_folder: PathBuf,
     /// Defaults to 1 MiB checkpoint and minimum log, with native factors 2/4.
     /// Explicit settings are not rescaled when the allocation budget changes.
-    pub log: VolatileLogSettings,
+    pub log: LogSettings,
 }
-impl Default for VolatileRuntimeSettings {
+impl Default for TransactionalReplicatorSettings {
     fn default() -> Self {
         Self {
-            memory_bytes: 8 * 1024 * 1024,
+            storage: RuntimeStorage::Memory(8 * 1024 * 1024),
             work_folder: PathBuf::new(),
-            log: VolatileLogSettings {
+            log: LogSettings {
                 checkpoint_mb: 1,
                 min_log_mb: 1,
-                ..VolatileLogSettings::default()
+                ..LogSettings::default()
             },
         }
     }
 }
 
-/// Volatile service construction and public composite.
+/// Service construction and public composite.
 ///
 /// Construct during the stateful replica's `open` callback with the runtime-
 /// issued native binding. Retain the returned `Arc` in that service replica through
@@ -86,8 +94,8 @@ impl Default for VolatileRuntimeSettings {
 ///
 /// [`crate::ITransactionalReplicator`] exposes ordinary transactions and primary
 /// Add/GetOrAdd/Get/Remove/enumeration using the supplied provider factory. The
-/// initial registry is empty; normal null-context Full Build constructs copied
-/// providers through that same factory. No test-only provider or Host is needed
+/// factory constructs providers during registration, KTL recovery or volatile
+/// Full Build. No test-only provider or Host is needed
 /// by an SDK consumer. Provider payload/rollback semantics remain its obligation.
 ///
 /// Direct synchronous second/later `Transaction::add_operation` requires the
@@ -97,8 +105,9 @@ impl Default for VolatileRuntimeSettings {
 /// internally. Observer Drop is not rollback; explicit transaction Dispose
 /// releases native retained registry locks, including after read-only commit.
 ///
-/// Atomic/redo-only execution, managed/false-progress formats, persisted recovery,
-/// restore, backup and change-handler products are explicitly unsupported.
+/// Persisted secondary roles, Build, native persisted service activation,
+/// atomic/redo-only execution, managed/false-progress formats, restore,
+/// backup and change-handler products are explicitly unsupported.
 /// This is source-derived offline integration, not executed native-binary,
 /// mixed-native or collection-product qualification.
 impl TransactionalReplicator {
@@ -109,7 +118,8 @@ impl TransactionalReplicator {
     /// integration, not manufactured membership. `settings` are the existing
     /// lower finite queue/capture settings. The factory is mandatory, including
     /// on empty replicas. Invalid upper settings reject before lower creation.
-    /// An empty work-folder root is invalid; the runtime does not create directories.
+    /// Supply the assigned application work directory. KTL creates replica
+    /// files during Open, not construction. Volatile Open creates no directories.
     pub fn create(
         partition: Arc<dyn IStatefulServicePartition>,
         native: NativeRuntimeIntegration,
@@ -117,14 +127,19 @@ impl TransactionalReplicator {
         settings: Settings,
         factory: Arc<dyn IStateProvider2Factory>,
         data_loss: Arc<dyn IDataLossHandler>,
-        config: VolatileRuntimeSettings,
+        config: TransactionalReplicatorSettings,
     ) -> Result<Arc<Self>> {
-        if !(512 * 1024..=16 * 1024 * 1024).contains(&config.memory_bytes)
-            || config.work_folder.as_os_str().is_empty()
-        {
-            return Err(Error::InvalidInput(
-                "invalid volatile runtime allocation/work folder",
-            ));
+        if config.work_folder.as_os_str().is_empty() {
+            return Err(Error::InvalidInput("missing application work directory"));
+        }
+        match config.storage {
+            RuntimeStorage::Memory(bytes) if !(512 * 1024..=16 * 1024 * 1024).contains(&bytes) => {
+                return Err(Error::InvalidInput("invalid volatile log allocation"));
+            }
+            RuntimeStorage::Ktl(OpenMode::Invalid) => {
+                return Err(Error::InvalidInput("invalid KTL open mode"));
+            }
+            _ => {}
         }
         Self::create_with_config(
             partition,
@@ -139,7 +154,7 @@ impl TransactionalReplicator {
                 }),
                 providers: vec![],
                 work_folder: config.work_folder,
-                storage: RuntimeStorage::Memory(config.memory_bytes),
+                storage: config.storage,
                 data_loss,
             },
         )

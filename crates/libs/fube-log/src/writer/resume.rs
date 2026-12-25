@@ -15,19 +15,26 @@ use crate::{
 use std::os::unix::fs::MetadataExt;
 
 impl RvdWriter {
-    /// Verify that `path` still names this locked container and that the
-    /// specified stream is its only user stream, before whole-file removal.
-    pub fn check_dedicated(&self, path: &Path, stream: Uuid) -> Result<()> {
+    /// Resolve the sole user stream of a dedicated container while verifying
+    /// that `path` still names the exclusively locked file.
+    pub fn dedicated_stream(&self, path: &Path) -> Result<Uuid> {
         self.check_writer()?;
         let locked = self.log.file.metadata()?;
         let current = path.symlink_metadata()?;
         if self.streams.len() != 1
-            || self.streams[0].id != stream
             || !current.is_file()
             || current.nlink() != 1
             || (current.dev(), current.ino()) != (locked.dev(), locked.ino())
         {
             return Err(invalid("expected the locked dedicated RVD container"));
+        }
+        Ok(self.streams[0].id)
+    }
+
+    /// Verify the expected stream and locked path before whole-file removal.
+    pub fn check_dedicated(&self, path: &Path, stream: Uuid) -> Result<()> {
+        if self.dedicated_stream(path)? != stream {
+            return Err(invalid("unexpected dedicated RVD stream"));
         }
         Ok(())
     }

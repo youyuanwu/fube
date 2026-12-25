@@ -3,8 +3,8 @@
 [fube-store](../../crates/libs/fube-store) ports point operations and snapshot
 enumeration from Service Fabric's native `data/tstore`. It is a V2 state provider,
 not a Reliable Dictionary facade or a separate replication engine.
-The built-in V2 service runtime is volatile. A caller that supplies a persisted
-transactional replicator can use [provider checkpoints](#persisted-provider-callbacks).
+V2 defaults to volatile storage. A [local KTL primary](FubeTxn.md#local-ktl-primary)
+uses [provider checkpoints](#persisted-provider-callbacks) and committed log replay.
 The [standalone checkpoint API](#standalone-checkpoint-files) also works
 independently of replica lifecycle.
 The reference checkout is `887a7e5bd2de155adab9d4a74c68faa9e691ee0f`,
@@ -231,11 +231,10 @@ Retained versions keep the corresponding file alive. Close and Abort release
 the provider's directory ownership without publishing a pending checkpoint.
 RemoveState removes owned checkpoint files, not unrelated directory contents.
 
-This is provider persistence, not a durable V2 transaction submission path.
 Persisted copy is unsupported rather than falling back to volatile protocol 2.
-The [public provider tests](../../crates/libs/fube-store/tests/support/persistence.rs)
-use a persisted-capability adapter over real V2 transaction ownership and
-dispatch the checkpoint and recovery callbacks directly.
+The [provider tests](../../crates/libs/fube-store/tests/support/persistence.rs)
+cover both public KTL construction and isolated callbacks. Only the latter
+use a persisted-capability adapter and dispatch the callbacks directly.
 
 ## Standalone checkpoint files
 
@@ -360,6 +359,18 @@ ordering, masks and failure propagation.
 An isolated provider callback test also feeds a real checkpoint through
 successful, interrupted and retried copy installations on the same object.
 
+The `public_ktl_primary` test registers a real store on a KTL primary,
+writes through V1/V2 until an automatic checkpoint publishes, commits
+another update and exits the child process without Close. The parent
+uses `Existing` with an advancing epoch, checks lazy checkpoint reads
+and the exact replayed commit LSN, updates a recovered value and restarts
+again before removing the replica with Role None. The RAP host remains
+volatile; the fixture selects local storage explicitly. Run with:
+
+```sh
+cargo test --locked -j1 -p fube-store --test public_store public_ktl_primary
+```
+
 The [cold-restart tests](../../crates/libs/fube-store/tests/support/cold_recovery.rs)
 exit a child process after Perform, after a marked V2 EndCheckpoint, or
 between the two renames of either TStore or State Manager metadata. The
@@ -406,5 +417,5 @@ cargo test --locked -j1 -p fube-store --test public_store three_replicas_reclaim
 ```
 
 This is not evidence of native binary interoperability. `NoLock` and
-`ReadPast` hints, false-progress undo, persisted replica restart, backup and
+`ReadPast` hints, false-progress undo, persisted secondary copy and failover, backup and
 restore are not implemented. No onebox workload is added by this crate.

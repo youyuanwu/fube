@@ -690,7 +690,7 @@ async fn native_transient_write_revocation_allows_cache_then_original_lower_retr
 use super::{
     point_provider::PointProvider,
     record::{InformationEvent, Record, RecordKind},
-    transactional_replicator::{RuntimeConfig, RuntimeStorage, TransactionalReplicator},
+    transactional_replicator::{RuntimeConfig, TransactionalReplicator},
     version::Completion,
 };
 use crate::*;

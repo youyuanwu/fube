@@ -60,8 +60,18 @@ impl StateSerializer<Vec<u8>> for CountingBuffers {
 }
 
 type Handler = Arc<dyn IDictionaryChangeHandler<i32, Vec<u8>>>;
-struct Factory(NativeIntegrationProvider, Arc<Created>, Option<Handler>);
-struct Replica(NativeRuntimeIntegration, Arc<Created>, Option<Handler>);
+struct Factory(
+    NativeIntegrationProvider,
+    Arc<Created>,
+    Option<Handler>,
+    TransactionalReplicatorSettings,
+);
+struct Replica(
+    NativeRuntimeIntegration,
+    Arc<Created>,
+    Option<Handler>,
+    TransactionalReplicatorSettings,
+);
 struct ObservedFactory(StoreFactory<i32, Vec<u8>>, Handler);
 impl IStateProvider2Factory for ObservedFactory {
     fn create(&self, args: &FactoryArguments) -> Result<Arc<dyn IStateProvider2>> {
@@ -89,6 +99,7 @@ impl IStatefulServiceFactory for Factory {
             self.0.capture(partition, id)?,
             self.1.clone(),
             self.2.clone(),
+            self.3.clone(),
         )))
     }
 }
@@ -126,10 +137,7 @@ impl IStatefulServiceReplica for Replica {
                 },
                 factory,
                 Arc::new(DataLoss),
-                VolatileRuntimeSettings {
-                    work_folder: "store-fixture".into(),
-                    ..Default::default()
-                },
+                self.3.clone(),
             )?;
             let control = owner.into_service_replicator();
             self.1
@@ -173,6 +181,27 @@ impl Fixture {
         epoch: Epoch,
         handler: Option<Handler>,
     ) -> Self {
+        Self::start_with_settings(
+            partition,
+            id,
+            role,
+            epoch,
+            handler,
+            TransactionalReplicatorSettings {
+                work_folder: "store-fixture".into(),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+    async fn start_with_settings(
+        partition: Uuid,
+        id: i64,
+        role: ReplicaRole,
+        epoch: Epoch,
+        handler: Option<Handler>,
+        settings: TransactionalReplicatorSettings,
+    ) -> Self {
         let (send, recv) = oneshot::channel();
         let source = ReplicaSource {
             replica_id: id,
@@ -181,7 +210,12 @@ impl Fixture {
             node_instance: 1,
         };
         let host = Host::start_source_at_epoch(partition, source, role, epoch, move |native| {
-            Box::new(Factory(native, Arc::new(Mutex::new(Some(send))), handler))
+            Box::new(Factory(
+                native,
+                Arc::new(Mutex::new(Some(send))),
+                handler,
+                settings,
+            ))
         })
         .await;
         let Opened {
@@ -256,7 +290,11 @@ impl Fixture {
     async fn primary(partition: Uuid) -> Self {
         let fixture = Self::start(partition, 1, ReplicaRole::Primary).await;
         fixture.configure(INITIAL, &[]).await;
-        let root = fixture.root();
+        fixture.add_store().await;
+        fixture
+    }
+    async fn add_store(&self) {
+        let root = self.root();
         let tx = root.create_transaction().unwrap();
         root.add(
             tx.clone(),
@@ -270,7 +308,6 @@ impl Fixture {
         .unwrap();
         assert!(root.get(NAME).is_err());
         commit(&tx).await;
-        fixture
     }
     fn store(&self) -> Arc<Map> {
         Map::get(self.root().as_ref(), NAME).unwrap()

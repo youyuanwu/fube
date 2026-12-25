@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-//! Volatile Service Fabric V2 transactional replication.
+//! Service Fabric V2 transactional replication with volatile replicas or local KTL primaries.
 //!
 //! Construct a [`TransactionalReplicator`] in the service's Open callback.
 //! Return its [composite replicator](TransactionalReplicator::into_service_replicator)
@@ -19,7 +19,7 @@
 //! and pinned implementation or caller evidence. Contracts describe native
 //! semantics; private deterministic tests execute supported source-derived paths.
 //! Neither declarations nor those tests establish COM ABI, executed native
-//! interoperability, deployment qualification or persisted-state support.
+//! interoperability, deployment qualification or persisted secondary support.
 //!
 //! Rust follows the existing fube SDK representation: object-safe Send futures,
 //! Result for native status/exception results, UTF-8 URI/type names, UUIDs,
@@ -49,8 +49,8 @@ mod types;
 
 pub use fube_data::OperationData;
 pub use fube_runtime::{
-    ApiFuture, Cancellation, Epoch, Error, FaultType, IStatefulServicePartition, ReplicaRole,
-    Result, ServicePartitionAccessStatus, ServicePartitionInformation,
+    ApiFuture, Cancellation, Epoch, Error, FaultType, IStatefulServicePartition, OpenMode,
+    ReplicaRole, Result, ServicePartitionAccessStatus, ServicePartitionInformation,
 };
 pub use kernel::transactional_replicator::TransactionalReplicator;
 pub use provider::{
@@ -61,7 +61,7 @@ pub use replicator::{
     IStateManagerChangeHandler, IStateProviderMap, IStatefulPartition, ITransactionChangeHandler,
     ITransactionManager, ITransactionVersionManager, ITransactionalReplicator, IVersionManager,
 };
-pub use runtime::{VolatileLogSettings, VolatileRuntimeSettings};
+pub use runtime::{LogSettings, RuntimeStorage, TransactionalReplicatorSettings};
 pub use transaction::{
     AtomicOperation, AtomicRedoOperation, ITransaction, LockContext, OperationContext, Transaction,
     TransactionBase,

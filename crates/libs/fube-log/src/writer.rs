@@ -94,6 +94,11 @@ pub struct RvdWriter {
 }
 
 impl RvdWriter {
+    /// Inspect the locked container's master without opening a second handle.
+    pub fn master(&self) -> &super::MasterBlock {
+        self.log.master()
+    }
+
     /// Create a sparse file without replacing or resuming an existing container.
     pub fn create_sparse(
         path: &Path,

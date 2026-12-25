@@ -500,9 +500,9 @@ impl IStatefulServiceReplica for Replica {
                 self.settings.clone(),
                 self.providers.clone(),
                 Arc::new(DataLoss(self.providers.events.clone())),
-                VolatileRuntimeSettings {
+                TransactionalReplicatorSettings {
                     work_folder: PathBuf::from("public-fixture"),
-                    ..VolatileRuntimeSettings::default()
+                    ..Default::default()
                 },
             )?;
             let inner = owner.replicator();

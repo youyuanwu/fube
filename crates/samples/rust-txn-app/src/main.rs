@@ -109,14 +109,19 @@ impl IStatefulServiceReplica for Replica {
                 callback_timeout: Duration::from_secs(30),
                 ..Default::default()
             };
-            let upper = VolatileRuntimeSettings {
+            let upper = TransactionalReplicatorSettings {
                 work_folder: self.work.clone(),
                 ..Default::default()
+            };
+            let RuntimeStorage::Memory(memory_bytes) = upper.storage else {
+                return Err(Error::InvalidInput(
+                    "onebox workload requires volatile storage",
+                ));
             };
             let settings = json!({
                 "provider_operations":lower.provider_operations, "queue_operations":lower.queue_operations,
                 "queue_bytes":lower.queue_bytes, "callback_timeout_seconds":lower.callback_timeout.as_secs(),
-                "memory_bytes":upper.memory_bytes, "checkpoint_mb":upper.log.checkpoint_mb,
+                "memory_bytes":memory_bytes, "checkpoint_mb":upper.log.checkpoint_mb,
                 "min_log_mb":upper.log.min_log_mb, "truncate_factor":upper.log.truncate_factor,
                 "throttle_factor":upper.log.throttle_factor,
             });

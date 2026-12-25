@@ -1,5 +1,5 @@
 //! TransactionalReplicator.cpp:552-893. Service API and provider callbacks.
-use super::{RuntimeStorage, TransactionalReplicator};
+use super::TransactionalReplicator;
 use crate::kernel::{registry::Registry, status::Status};
 use crate::*;
 use fube_runtime::ServicePartitionAccessStatus as Access;
@@ -245,7 +245,7 @@ impl ITransactionalReplicator for TransactionalReplicator {
         self.partition.clone()
     }
     fn get_has_persisted_state(&self) -> bool {
-        matches!(self.storage, RuntimeStorage::Ktl { .. })
+        matches!(self.storage, RuntimeStorage::Ktl(_))
     }
     fn get_last_stable_sequence_number(&self) -> Result<i64> {
         self.api()?;

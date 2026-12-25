@@ -278,15 +278,10 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
         })
     }
     fn backup_checkpoint(&self, _: PathBuf, _: Cancellation) -> ApiFuture<'_, ()> {
-        Box::pin(async { Err(Error::new(ErrorKind::Unsupported, "volatile TStore backup")) })
+        Box::pin(async { Err(Error::new(ErrorKind::Unsupported, "TStore backup")) })
     }
     fn restore_checkpoint(&self, _: PathBuf, _: Cancellation) -> ApiFuture<'_, ()> {
-        Box::pin(async {
-            Err(Error::new(
-                ErrorKind::Unsupported,
-                "volatile TStore restore",
-            ))
-        })
+        Box::pin(async { Err(Error::new(ErrorKind::Unsupported, "TStore restore")) })
     }
     fn get_current_state(&self) -> Result<Option<Arc<dyn IOperationDataStream>>> {
         if self.persisted() {

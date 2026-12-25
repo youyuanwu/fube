@@ -1816,7 +1816,7 @@ use super::{
     provider::ProviderMode,
     registry::RegistrySettings,
     registry_codec::Metadata,
-    transactional_replicator::{RuntimeConfig, RuntimeStorage, TransactionalReplicator},
+    transactional_replicator::{RuntimeConfig, TransactionalReplicator},
     version::Completion,
 };
 use crate::*;
@@ -2157,7 +2157,7 @@ impl IStatefulServiceReplica for Replica {
                     ..Default::default()
                 },
                 RuntimeConfig {
-                    log_settings: VolatileLogSettings {
+                    log_settings: LogSettings {
                         checkpoint_mb: 1,
                         min_log_mb: 1,
                         truncate_factor: 2,

@@ -10,7 +10,7 @@ use crate::{
         AsyncPhysicalLogWriter, InformationEvent, PhysicalLogReader, PhysicalLogWriter, Recovery,
         StateManagerCheckpoint,
     },
-    VolatileLogSettings,
+    LogSettings,
 };
 use fube_log::{Geometry, RvdContainer, RvdWriter};
 use std::{fs, path::PathBuf};
@@ -67,7 +67,7 @@ async fn durable_with_size(
     let registry = Registry::new(None, &providers).unwrap();
     let directory = ProviderDirectory::preinitialized(providers, Some(registry.clone())).unwrap();
     registry.metadata.bind(&directory);
-    let policy = LogTruncationManager::new(&VolatileLogSettings {
+    let policy = LogTruncationManager::new(&LogSettings {
         checkpoint_mb: 1,
         min_log_mb: 1,
         ..Default::default()
