@@ -21,6 +21,7 @@ fn dedicated_container_requires_one_stream_and_the_locked_file() {
     )
     .unwrap();
     assert!(writer.dedicated_stream(&path.0).is_err());
+    assert_eq!(writer.dedicated_stream_if_present(&path.0).unwrap(), None);
     writer.create_stream(FIRST).unwrap();
     assert_eq!(writer.dedicated_stream(&path.0).unwrap(), FIRST);
     writer.check_dedicated(&path.0, FIRST).unwrap();
@@ -28,6 +29,7 @@ fn dedicated_container_requires_one_stream_and_the_locked_file() {
     std::fs::write(&other.0, b"unrelated").unwrap();
     assert!(writer.check_dedicated(&other.0, FIRST).is_err());
     writer.create_stream(SECOND).unwrap();
+    assert!(writer.dedicated_stream_if_present(&path.0).is_err());
     assert!(writer.dedicated_stream(&path.0).is_err());
     assert!(writer.check_dedicated(&path.0, FIRST).is_err());
 }

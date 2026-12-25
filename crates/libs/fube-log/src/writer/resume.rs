@@ -18,17 +18,24 @@ impl RvdWriter {
     /// Resolve the sole user stream of a dedicated container while verifying
     /// that `path` still names the exclusively locked file.
     pub fn dedicated_stream(&self, path: &Path) -> Result<Uuid> {
+        self.dedicated_stream_if_present(path)?
+            .ok_or_else(|| invalid("expected a dedicated RVD stream"))
+    }
+
+    /// As [`Self::dedicated_stream`], but allow an empty container left by
+    /// interruption between file creation and creation of its only stream.
+    pub fn dedicated_stream_if_present(&self, path: &Path) -> Result<Option<Uuid>> {
         self.check_writer()?;
         let locked = self.log.file.metadata()?;
         let current = path.symlink_metadata()?;
-        if self.streams.len() != 1
+        if self.streams.len() > 1
             || !current.is_file()
             || current.nlink() != 1
             || (current.dev(), current.ino()) != (locked.dev(), locked.ino())
         {
             return Err(invalid("expected the locked dedicated RVD container"));
         }
-        Ok(self.streams[0].id)
+        Ok(self.streams.first().map(|stream| stream.id))
     }
 
     /// Verify the expected stream and locked path before whole-file removal.

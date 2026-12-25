@@ -224,6 +224,15 @@ impl RecoveryPlan<'_> {
         &self.info
     }
 
+    pub(super) fn completing_first_checkpoint(&self) -> Result<bool> {
+        Ok(self.info.complete_checkpoint.is_none()
+            && self
+                .reader
+                .required(self.info.end_checkpoint)?
+                .linked_physical
+                .is_none())
+    }
+
     /// Visit committed redo in commit order, then constituent order. The caller
     /// must first restore the selected checkpoint, finishing publication if needed.
     /// Stops on the first error; previous callbacks are not rolled back.

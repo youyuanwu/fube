@@ -5,12 +5,18 @@
 //! submitted during I/O collected for the next marked write.
 
 use super::{LogHead, PhysicalLogWriter, PhysicalRecord, RecordData, State};
-use crate::{ApiFuture, Error, Result};
+use crate::{ApiFuture, Epoch, Error, Result};
 use fube_log::{LogicalLogWriter, RvdWriter};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 const QUEUE_DEPTH: usize = 8;
+
+enum Open {
+    Create,
+    Copy(Epoch, i64),
+    Resume,
+}
 
 struct Request {
     bytes: Vec<u8>,
@@ -58,15 +64,19 @@ impl AsyncPhysicalLogWriter {
 
     /// Bootstrap and mark a new V2 stream on the writer thread.
     pub async fn create(container: RvdWriter, id: Uuid) -> Result<Self> {
-        Self::start(container, id, true).await
+        Self::start(container, id, Open::Create).await
     }
 
     /// Validate the existing marked history and continue at its byte tail.
     pub async fn resume(container: RvdWriter, id: Uuid) -> Result<Self> {
-        Self::start(container, id, false).await
+        Self::start(container, id, Open::Resume).await
     }
 
-    async fn start(mut container: RvdWriter, id: Uuid, create: bool) -> Result<Self> {
+    pub(crate) async fn create_copy(container: RvdWriter, epoch: Epoch, lsn: i64) -> Result<Self> {
+        Self::start(container, Uuid::new_v4(), Open::Copy(epoch, lsn)).await
+    }
+
+    async fn start(mut container: RvdWriter, id: Uuid, mode: Open) -> Result<Self> {
         let (sender, receiver) = mpsc::channel(QUEUE_DEPTH);
         let (reads, requests) = mpsc::channel(QUEUE_DEPTH);
         let (ready, opened) = oneshot::channel();
@@ -82,10 +92,12 @@ impl AsyncPhysicalLogWriter {
                         return;
                     }
                 };
-                let open = if create {
-                    PhysicalLogWriter::create(&mut container, id)
-                } else {
-                    PhysicalLogWriter::resume(&mut container, id)
+                let open = match mode {
+                    Open::Create => PhysicalLogWriter::create(&mut container, id),
+                    Open::Copy(epoch, lsn) => {
+                        PhysicalLogWriter::create_copy(&mut container, id, epoch, lsn)
+                    }
+                    Open::Resume => PhysicalLogWriter::resume(&mut container, id),
                 };
                 let writer = match open {
                     Ok(writer) => writer,

@@ -190,7 +190,13 @@ impl CheckpointIo for Io {
         })
     }
     fn rename_copy_log(&self) -> ApiFuture<'_, ()> {
-        Box::pin(async move { self.status_value() })
+        Box::pin(async move {
+            self.status_value()?;
+            if self.manager.memory().is_none() {
+                self.manager.log.inner.rename_copy_log().await?;
+            }
+            Ok(())
+        })
     }
 }
 
@@ -290,6 +296,16 @@ impl CheckpointManager {
             changed.await;
         }
     }
+    pub(super) async fn start_copy_checkpoint(&self) -> Result<()> {
+        let manager = self.manager();
+        if manager.memory().is_some() {
+            self.start_checkpoint(true)?
+                .ok_or_else(|| Status::InvalidOperation.error())?;
+            return Ok(());
+        }
+        manager.log.inner.begin_copy_checkpoint(&manager).await
+    }
+
     pub(crate) fn start_checkpoint(
         &self,
         first_copy: bool,
@@ -545,11 +561,11 @@ impl CheckpointManager {
             .map(|pair| pair.map(|(begin, _)| begin))
     }
 
-    pub(super) fn durable_checkpoint_on_barrier(
+    pub(super) fn durable_checkpoint(
         &self,
         lsn: i64,
         writer: &AsyncPhysicalLogWriter,
-        last_begin: u64,
+        last_begin: Option<u64>,
         vector: &[ProgressEntry],
     ) -> Result<Option<(Arc<Activity>, Checkpoint)>> {
         let pending = self.pending.lock().unwrap();
@@ -558,10 +574,17 @@ impl CheckpointManager {
                 .and_then(|id| writer.pending_begin(id))
         };
         let tail = writer.tail_position();
-        if !self.should_checkpoint(&pending, tail, last_begin, position) {
-            return Ok(None);
+        if let Some(last_begin) = last_begin {
+            if !self.should_checkpoint(&pending, tail, last_begin, position) {
+                return Ok(None);
+            }
+        } else if pending.cancel.is_cancelled()
+            || pending.checkpoint.is_some()
+            || self.manager().role() != ProcessingRole::Secondary
+        {
+            return Err(Status::InvalidOperation.error());
         }
-        let started = self.begin_checkpoint_at(lsn, false, pending, |earliest| {
+        let started = self.begin_checkpoint_at(lsn, last_begin.is_none(), pending, |earliest| {
             let earliest_pending = earliest
                 .map(|node| {
                     position(node).ok_or(Error::InvalidInput("missing durable pending Begin"))

@@ -75,8 +75,16 @@ impl StateManagerCheckpoint {
         let temporary = checkpoint.files.temporary()?;
         let backup = checkpoint.files.backup()?;
         let lsn = checkpoint.lsn;
+        // After copy-log promotion the old registry belongs to another
+        // history. Validate its identity and contents, not its LSN against
+        // the replacement. The staged snapshot must still match exactly.
+        let previous_max = if plan.completing_first_checkpoint()? {
+            i64::MAX
+        } else {
+            lsn
+        };
         if let Some(path) = backup {
-            checkpoint.read(path, 0..=lsn)?;
+            checkpoint.read(path, 0..=previous_max)?;
         }
         if current.is_none() && backup.is_none() && lsn == 0 {
             if temporary.is_none() {
@@ -90,7 +98,7 @@ impl StateManagerCheckpoint {
             checkpoint.files.publish()?;
         } else if info.complete_checkpoint.is_none() && temporary.is_some() {
             if let Some(path) = current {
-                checkpoint.read(path, 0..=lsn)?;
+                checkpoint.read(path, 0..=previous_max)?;
             }
             checkpoint.rows = checkpoint.read_temporary(lsn)?;
             checkpoint.files.publish()?;
@@ -125,12 +133,20 @@ impl StateManagerCheckpoint {
         begin: &PhysicalRecord,
         rows: &[RegistryMetadata],
     ) -> Result<()> {
+        if begin.position <= self.begin || begin.lsn < self.lsn {
+            return Err(Error::InvalidInput("invalid registry checkpoint boundary"));
+        }
+        self.perform_copy_checkpoint(begin, rows)
+    }
+
+    // A replacement log has its own positions, independent of the old log.
+    pub(crate) fn perform_copy_checkpoint(
+        &mut self,
+        begin: &PhysicalRecord,
+        rows: &[RegistryMetadata],
+    ) -> Result<()> {
         self.files.check()?;
-        if !matches!(begin.data, RecordData::BeginCheckpoint { .. })
-            || begin.position <= self.begin
-            || begin.lsn < self.lsn
-            || self.staged.is_some()
-        {
+        if !matches!(begin.data, RecordData::BeginCheckpoint { .. }) || self.staged.is_some() {
             return Err(Error::InvalidInput("invalid registry checkpoint boundary"));
         }
         let bytes = file::encode(self.partition, self.replica, begin.lsn, rows)?;

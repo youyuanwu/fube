@@ -81,6 +81,8 @@ identifies the locked container and returns its sole user stream ID. Zero
 or multiple user streams are errors. `check_dedicated(path, stream_id)`
 also checks the expected ID. The caller must keep the writer locked through deletion.
 The check neither deletes the file nor authorizes deleting a shared container.
+`dedicated_stream_if_present(path)` performs the same identity check but permits
+an empty container left by a crash before a staged stream was created.
 
 Resumption rejects a final symlink, a nonregular or multiply linked file,
 degraded or disagreeing masters, unsupported stream types, a physical gap

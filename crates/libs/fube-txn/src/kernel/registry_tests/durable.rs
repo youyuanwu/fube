@@ -43,6 +43,11 @@ impl Disk {
         self.folder.join(format!("Log_{}_1.SFLog", self.partition))
     }
 
+    fn alias(&self, suffix: &str) -> PathBuf {
+        self.folder
+            .join(format!("Log_{}_1_{suffix}.SFLog", self.partition))
+    }
+
     fn empty(partition: Uuid) -> Self {
         let disk = Self::paths(partition);
         fs::create_dir(&disk.folder).unwrap();
@@ -505,6 +510,357 @@ async fn ktl_open_requires_explicit_intent_and_the_correct_replica_log() {
             before
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copy_alias_recovery_never_overrides_current_or_adopts_a_sibling() {
+    let disk = Disk::empty(Uuid::new_v4());
+    disk.primary(OpenMode::New, 1).await.close().await;
+    let backup = disk.alias("Backup");
+    fs::rename(disk.log_path(), &backup).unwrap();
+    fs::write(disk.log_path(), b"damaged current").unwrap();
+    rejected_primary(&disk, Factory::new(), OpenMode::Existing, 2).await;
+    assert_eq!(fs::read(disk.log_path()).unwrap(), b"damaged current");
+    assert!(backup.is_file());
+    fs::remove_file(disk.log_path()).unwrap();
+    let saved = disk.folder.join("saved");
+    fs::rename(&backup, &saved).unwrap();
+    let sibling = disk
+        .folder
+        .join(format!("Log_{}_2_Copy.SFLog", disk.partition));
+    let mut log = RvdWriter::create_sparse(
+        &sibling,
+        disk.partition,
+        "V2",
+        256 << 20,
+        Geometry::default(),
+    )
+    .unwrap();
+    PhysicalLogWriter::create(&mut log, Uuid::new_v4()).unwrap();
+    drop(log);
+    fs::rename(&sibling, &backup).unwrap();
+    rejected_primary(&disk, Factory::new(), OpenMode::Existing, 2).await;
+    assert!(!disk.log_path().exists() && backup.is_file());
+    fs::rename(&backup, disk.alias("Copy")).unwrap();
+    rejected_primary(&disk, Factory::new(), OpenMode::Existing, 2).await;
+    assert!(!disk.log_path().exists());
+    fs::rename(saved, disk.log_path()).unwrap();
+    let replica = disk.primary(OpenMode::Existing, 2).await;
+    assert!(remove(&replica).await.is_err());
+    assert!(disk.alias("Copy").is_file() && disk.log_path().is_file());
+    replica.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn process_exit_during_copy_log_replacement() {
+    use crate::storage::AsyncPhysicalLogWriter;
+    const CHILD: &str = "FUBE_TXN_COPY_EXIT";
+    if let Ok(window) = std::env::var(CHILD) {
+        let id = Uuid::parse_str(&std::env::var("FUBE_COPY_PARTITION").unwrap()).unwrap();
+        let disk = std::mem::ManuallyDrop::new(Disk::paths(id));
+        let current = disk.log();
+        let reader = disk.reader(&current);
+        let Recovery::Replay(plan) = reader.recover().unwrap() else {
+            panic!()
+        };
+        let mut registry = StateManagerCheckpoint::recover(&disk.state(), id, 1, &plan).unwrap();
+        assert_eq!(registry.checkpoint_lsn(), 4);
+        let copy = RvdWriter::create_sparse(
+            &disk.alias("Copy"),
+            id,
+            "V2",
+            256 << 20,
+            Geometry::default(),
+        )
+        .unwrap();
+        let mut writer = AsyncPhysicalLogWriter::create_copy(copy, epoch(3), 1)
+            .await
+            .unwrap();
+        if window == "index" {
+            std::process::exit(73);
+        }
+        let (begin, receipt) = writer
+            .submit(RecordData::BeginCheckpoint {
+                vector: vec![ProgressEntry {
+                    epoch: epoch(3),
+                    lsn: 1,
+                    primary: 3,
+                    ticks: 80,
+                }],
+                earliest_pending: None,
+                epoch: epoch(3),
+                periodic_times: (0, 0),
+            })
+            .unwrap();
+        assert_eq!(receipt.await.unwrap(), begin.next_position);
+        registry.perform_copy_checkpoint(&begin, &[]).unwrap();
+        let (end, receipt) = writer
+            .submit(RecordData::EndCheckpoint {
+                head: writer.head(),
+                begin: begin.position,
+                stable: 1,
+            })
+            .unwrap();
+        assert_eq!(receipt.await.unwrap(), end.next_position);
+        let _copy = writer.close().await.unwrap();
+        let folder = fs::File::open(&disk.folder).unwrap();
+        if window != "end" {
+            fs::rename(disk.log_path(), disk.alias("Backup")).unwrap();
+            folder.sync_all().unwrap();
+        }
+        if matches!(window.as_str(), "promoted" | "registry") {
+            fs::rename(disk.alias("Copy"), disk.log_path()).unwrap();
+            folder.sync_all().unwrap();
+        }
+        if window == "registry" {
+            registry.complete_marked(&end).unwrap();
+        }
+        std::process::exit(73);
+    }
+    for window in ["index", "end", "backup", "promoted", "registry"] {
+        let disk = Disk::interrupted(Uuid::new_v4());
+        let old = disk.primary(OpenMode::Existing, 2).await;
+        until(|| old.runtime.logging.stable() >= 7).await;
+        old.close().await;
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "kernel::registry::tests::durable::process_exit_during_copy_log_replacement",
+            ])
+            .env(CHILD, window)
+            .env("FUBE_COPY_PARTITION", disk.partition.to_string())
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(73), "{window}");
+        let promoted = matches!(window, "promoted" | "registry");
+        assert_eq!(disk.log_path().exists(), window != "backup");
+        let fresh = disk.primary(OpenMode::Existing, 4).await;
+        assert_eq!(fresh.runtime.get(NAME).is_ok(), !promoted, "{window}");
+        assert_eq!(disk.alias("Backup").exists(), promoted);
+        assert!(!disk.state().join("StateManager.tmp").exists());
+        fresh.close().await;
+        {
+            let log = disk.log();
+            let reader = disk.reader(&log);
+            let Recovery::Replay(plan) = reader.recover().unwrap() else {
+                panic!()
+            };
+            assert_eq!(plan.info().checkpoint_lsn, if promoted { 1 } else { 4 });
+            assert!(plan.info().complete_checkpoint.is_some());
+            assert_eq!(
+                reader
+                    .records()
+                    .filter(|r| matches!(
+                        r.as_ref().unwrap().data,
+                        RecordData::CompleteCheckpoint(_)
+                    ))
+                    .count(),
+                if promoted { 1 } else { 2 },
+            );
+        }
+        let cleanup = disk.primary(OpenMode::Existing, 5).await;
+        remove(&cleanup).await.unwrap();
+        cleanup.close().await;
+        assert!(
+            !disk.log_path().exists()
+                && !disk.alias("Backup").exists()
+                && !disk.alias("Copy").exists()
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn durable_copy_retries_an_abandoned_index_and_replaces_a_prior_copy_without_log_records() {
+    use crate::kernel::copy_codec::CopyMetadata;
+    let f = Fixture::start().await;
+    let disk = Disk::interrupted(f.runtime.identity().0);
+    let original = disk.log().dedicated_stream(&disk.log_path()).unwrap();
+    let mut previous = original;
+    for publish in [false, true, true] {
+        let replica = disk.recover(&f).await.unwrap();
+        let manager = &replica.logging;
+        manager.set_role(ReplicaRole::IdleSecondary);
+        let metadata = CopyMetadata {
+            vector: replica.copy_context().unwrap().vector,
+            starting_epoch: EPOCH,
+            starting: 4,
+            checkpoint: 4,
+            upto: 4,
+            highest_provider: 4,
+        };
+        manager
+            .reset_copy_log(&metadata, replica.log_files())
+            .await
+            .unwrap();
+        if publish {
+            replica.checkpoints().start_copy_checkpoint().await.unwrap();
+            replica.checkpoints().finish_copy(4).await.unwrap();
+        }
+        let closed = manager.information(InformationEvent::Closed).unwrap();
+        closed.result.wait().await.as_ref().clone().unwrap();
+        close_recovered(&replica).await;
+        let log = disk.log();
+        let id = log.dedicated_stream(&disk.log_path()).unwrap();
+        if publish {
+            let backup = disk.alias("Backup");
+            let old = RvdWriter::resume(&backup, disk.partition).unwrap();
+            assert_eq!(old.dedicated_stream(&backup).unwrap(), previous);
+            assert_ne!(id, previous);
+            previous = id;
+            let reader = disk.reader(&log);
+            let Recovery::Replay(plan) = reader.recover().unwrap() else {
+                panic!()
+            };
+            assert_eq!((plan.info().head.lsn, plan.info().tail_lsn), (4, 4));
+            assert!(plan.info().complete_checkpoint.is_some());
+        } else {
+            assert_eq!(id, original);
+            assert!(disk.alias("Copy").exists());
+            assert!(!disk.alias("Backup").exists());
+        }
+    }
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn durable_copy_switches_at_first_checkpoint_and_replays_a_spanning_commit() {
+    use crate::kernel::copy_codec::CopyMetadata;
+    let f = Fixture::start().await;
+    let disk = Disk::interrupted(f.runtime.identity().0);
+    let replica = disk.recover(&f).await.unwrap();
+    let manager = &replica.logging;
+    manager.set_role(ReplicaRole::IdleSecondary);
+    let mut vector = replica.copy_context().unwrap().vector;
+    vector.push(ProgressEntry {
+        epoch: epoch(2),
+        lsn: 8,
+        primary: 2,
+        ticks: 60,
+    });
+    let metadata = CopyMetadata {
+        vector: vector.clone(),
+        starting_epoch: EPOCH,
+        starting: 7,
+        checkpoint: 9,
+        upto: 11,
+        highest_provider: 11,
+    };
+    manager
+        .reset_copy_log(&metadata, replica.log_files())
+        .await
+        .unwrap();
+    assert!(replica.copy_context().is_err());
+    assert!(disk.alias("Copy").is_file());
+    assert!(!disk.alias("Backup").exists());
+    assert!(RvdWriter::resume(&disk.log_path(), disk.partition).is_err());
+    let op = point(8);
+    for record in [
+        Record {
+            lsn: 8,
+            kind: RecordKind::Begin {
+                transaction_id: 22,
+                single: false,
+                metadata: op.metadata,
+                redo: op.redo,
+                undo: op.undo,
+            },
+        },
+        Record {
+            lsn: 8,
+            kind: RecordKind::UpdateEpoch {
+                epoch: epoch(2),
+                primary_replica_id: 2,
+                timestamp_ticks: 60,
+            },
+        },
+        Record {
+            lsn: 9,
+            kind: RecordKind::Barrier { last_stable_lsn: 8 },
+        },
+        Record {
+            lsn: 10,
+            kind: RecordKind::End {
+                transaction_id: 22,
+                committed: true,
+            },
+        },
+        Record {
+            lsn: 11,
+            kind: RecordKind::Barrier {
+                last_stable_lsn: 10,
+            },
+        },
+    ] {
+        let activity = if matches!(record.kind, RecordKind::UpdateEpoch { .. }) {
+            manager.replay_copied_epoch(record).unwrap().unwrap()
+        } else {
+            manager.replay_decoded(record).unwrap()
+        };
+        manager.flush(Ok(()));
+        activity.flush.wait().await.as_ref().clone().unwrap();
+        if manager.tail() == metadata.checkpoint {
+            replica.checkpoints().start_copy_checkpoint().await.unwrap();
+        }
+    }
+    replica
+        .checkpoints()
+        .finish_copy(metadata.upto)
+        .await
+        .unwrap();
+    assert!(!disk.alias("Copy").exists());
+    assert!(disk.alias("Backup").is_file());
+    assert_eq!(replica.copy_context().unwrap().vector, vector);
+    manager
+        .information(InformationEvent::Closed)
+        .unwrap()
+        .result
+        .wait()
+        .await
+        .as_ref()
+        .clone()
+        .unwrap();
+    close_recovered(&replica).await;
+    {
+        let log = disk.log();
+        let reader = disk.reader(&log);
+        reader.validate().unwrap();
+        let Recovery::Replay(plan) = reader.recover().unwrap() else {
+            panic!()
+        };
+        let info = plan.info();
+        assert_eq!(
+            (
+                info.head.position,
+                info.head.lsn,
+                info.head.psn,
+                info.head.epoch
+            ),
+            (0, 7, 1, EPOCH)
+        );
+        assert_eq!((info.checkpoint_lsn, info.tail_lsn), (9, 11));
+        assert_eq!(info.vector, vector);
+        assert!(info.complete_checkpoint.is_some());
+        let mut redo = Vec::new();
+        plan.replay(|op| {
+            redo.push((op.lsn, op.commit_lsn));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(redo, [(8, 10)]);
+    }
+    let reopened = disk.primary(OpenMode::Existing, 3).await;
+    assert_eq!(
+        reopened.providers.state.lock().unwrap().objects[NAME]
+            .point
+            .versions(8)[0]
+            .commit,
+        10
+    );
+    remove(&reopened).await.unwrap();
+    assert!(!disk.log_path().exists() && !disk.alias("Backup").exists());
+    reopened.close().await;
+    f.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

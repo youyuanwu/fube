@@ -44,8 +44,13 @@ impl State {
         for record in reader.records() {
             state.accept(&record?)?;
         }
-        if state.head.is_none() || state.completed.is_none() {
-            return Err(Error::InvalidInput("missing V2 bootstrap checkpoint"));
+        if state.completed.is_none() {
+            // A promoted copy log can have its first durable End but no
+            // Complete yet. An index or an unfinished Begin alone is not a log.
+            if state.ended.is_none() {
+                return Err(Error::InvalidInput("missing V2 bootstrap checkpoint"));
+            }
+            reader.discover(reader.read_previous(reader.end())?.ok_or_else(invalid)?)?;
         }
         Ok(state)
     }
@@ -158,9 +163,23 @@ impl State {
     }
 
     fn accept(&mut self, record: &PhysicalRecord) -> Result<()> {
+        if self.layout.position == 0 {
+            let RecordData::Indexing(epoch) = record.data else {
+                return Err(invalid());
+            };
+            self.set_start(epoch, record.lsn)?;
+        }
         let (layout, lsn, parent) = self.plan(&record.data)?;
         Self::check(record, layout, lsn, parent)?;
         self.advance(record);
+        Ok(())
+    }
+
+    fn set_start(&mut self, epoch: Epoch, lsn: i64) -> Result<()> {
+        if lsn < 0 || epoch.data_loss_number < 0 || epoch.configuration_number < 0 {
+            return Err(invalid());
+        }
+        self.lsn = lsn;
         Ok(())
     }
 
@@ -407,6 +426,19 @@ impl<'a> PhysicalLogWriter<'a> {
             stable: 0,
         })?;
         writer.append(RecordData::CompleteCheckpoint(head))?;
+        writer.flush()?;
+        Ok(writer)
+    }
+
+    fn create_copy(container: &'a mut RvdWriter, id: Uuid, epoch: Epoch, lsn: i64) -> Result<Self> {
+        let mut state = State::default();
+        state.set_start(epoch, lsn)?;
+        let mut writer = Self {
+            stream: container.create_logical_stream(id)?,
+            state,
+            failed: false,
+        };
+        writer.append(RecordData::Indexing(epoch))?;
         writer.flush()?;
         Ok(writer)
     }

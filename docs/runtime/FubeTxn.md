@@ -496,6 +496,41 @@ The [restart tests](../../crates/libs/fube-txn/src/kernel/registry_tests/durable
 exercise the source directly, including spanning transactions, multi-batch
 copy and later writes. This is not a hosted secondary Build or failover test.
 
+### Durable Full-copy log replacement
+
+The internal secondary drain creates a separate `_Copy.SFLog` using the
+starting epoch and LSN from copy progress, not the normal six-frame bootstrap.
+It marks just the initial Indexing record, then uses the ordinary writer and
+dispatcher. The original container stays locked. The new log cannot serve as
+a copy source or reclaim history before its first checkpoint completes.
+
+At the copied checkpoint LSN the drain starts Prepare and Perform. At the
+copy horizon it waits for Perform and the marked EndCheckpoint. Under the
+checkpoint consistency lock, the [log manager](../../crates/libs/fube-txn/src/kernel/log_manager/files.rs)
+drains and closes the writer, verifies the checkpoint and tail, and follows
+`KLogManager::RenameCopyLogAtomicallyAsync`:
+
+1. Delete the previous `_Backup.SFLog`, if any.
+2. Move the current file to `_Backup.SFLog`.
+3. Move `_Copy.SFLog` to the current name, then resume the writer.
+
+Each directory change is synced. Only then do providers and the State
+Manager publish their staged checkpoints and mark CompleteCheckpoint.
+Replacement starts a new position and LSN history; the old registry can
+have a higher LSN. The staged registry must match the new Begin exactly.
+
+Existing opens the current alias if present. If it is missing, it restores
+a validated backup, **never** the staged copy. A corrupt current is an error,
+not permission to roll back. After promotion, a missing CompleteCheckpoint
+triggers ordinary interrupted publication recovery. The immutable KTL
+creation name may be this replica's original or copy alias, never a sibling's.
+The previous log stays on disk until another replacement or Role None.
+
+Controlled tests cover nonzero starts, an epoch change, a spanning commit
+and restart. Process-exit tests cover the first index, staged End, both
+alias moves and registry publication. This does not enable hosted persisted
+secondary roles, Build, Partial copy or false-progress undo.
+
 ### Local KTL primary
 
 `TransactionalReplicatorSettings` replaces `VolatileRuntimeSettings`.
@@ -572,8 +607,8 @@ failed provider recovery. Controlled kernel tests also continue a pending
 chain on a secondary. The [TStore process-exit test](FubeStore.md#verification-and-limits)
 uses public construction, standby reopen and RAP promotion. Persisted secondary
 roles and Build are rejected rather than using volatile copy. TStore implements
-[persisted checkpoint transfer](FubeStore.md#persisted-checkpoint-transfer),
-but durable V2 log replacement and multi-replica rejoin remain unsupported.
+[persisted checkpoint transfer](FubeStore.md#persisted-checkpoint-transfer);
+end-to-end persisted multi-replica rejoin remains unsupported.
 
 ### Persisted Role None and interrupted removal
 
@@ -588,7 +623,8 @@ a shared container.
 2. After all active and retained deleted providers succeed, clean the registry
    files and provider-ID directories. Delete only this replica's directory
    and sync the application work directory.
-3. Delete the current log **last** and sync its parent again. Ordinary Close
+3. Delete backup and staged copy logs, then the current log **last**, syncing
+   the parent after each change. Ordinary Close
    does not remove data.
 
 If Open finds the marker, it opens the remaining current registry and its

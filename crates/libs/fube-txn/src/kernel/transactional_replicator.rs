@@ -8,7 +8,7 @@ use super::{
     checkpoint_manager::CheckpointManager,
     copy_codec::CopyContext,
     copy_stream::CopyStream,
-    log_manager::{DurableLog, PendingRemoval},
+    log_manager::{DurableLog, LogFiles, PendingRemoval},
     log_truncation_manager::LogTruncationManager,
     logging_replicator::LoggingReplicator,
     memory_log::Checkpoint,
@@ -32,7 +32,6 @@ use fube_data::{
     extensions::{ReplicationEndpointOptions, StateProviderCapabilities},
     IStateProvider, IStateReplicator, Settings,
 };
-use fube_log::{Geometry, RvdWriter};
 use fube_runtime::{
     extensions::{ExecutionRuntime, NativeRuntimeIntegration},
     IPrimaryReplicator, IStatefulServicePartition, OpenMode,
@@ -40,50 +39,12 @@ use fube_runtime::{
 #[cfg(test)]
 use std::sync::Mutex;
 use std::{
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicI64, Ordering},
         Arc, OnceLock, Weak,
     },
 };
-use uuid::Uuid;
-
-fn open_container(
-    path: &Path,
-    replica_folder: &Path,
-    mode: OpenMode,
-    container: Uuid,
-) -> Result<RvdWriter> {
-    match mode {
-        OpenMode::New => {
-            match replica_folder.symlink_metadata() {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
-                Ok(_) => return Err(Error::InvalidInput("replica work directory already exists")),
-            }
-            let mut log =
-                RvdWriter::create_sparse(path, container, "V2", 256 << 20, Geometry::default())?;
-            // Recovery appends the single Recovered marker after provider Open.
-            crate::storage::PhysicalLogWriter::bootstrap(&mut log, Uuid::new_v4())?;
-            Ok(log)
-        }
-        OpenMode::Existing => {
-            let log = RvdWriter::resume(path, container)?;
-            // Sibling replicas share a partition ID. Reject a renamed sibling
-            // before opening providers; never use the on-disk path for I/O.
-            let master = log.master();
-            let created = String::from_utf16(&master.creation_directory)
-                .map_err(|_| Error::InvalidInput("invalid KTL creation path"))?;
-            if !master.log_type.iter().copied().eq("V2".encode_utf16())
-                || Path::new(&created).file_name() != path.file_name()
-            {
-                return Err(Error::InvalidInput("KTL replica log identity mismatch"));
-            }
-            Ok(log)
-        }
-        OpenMode::Invalid => Err(Error::InvalidInput("invalid open mode")),
-    }
-}
 
 pub(crate) struct RuntimeConfig {
     pub(crate) log_settings: LogSettings,
@@ -356,13 +317,8 @@ impl TransactionalReplicator {
     pub(super) fn checkpoints(&self) -> &Arc<CheckpointManager> {
         self.logging.checkpoints().expect("configured replica")
     }
-    fn log_path(&self) -> PathBuf {
-        // Use SF's replica log alias as the dedicated file stem. We do not
-        // yet have the shared logger's alias-to-stream directory.
-        let (partition, replica) = self.identity();
-        self.state_manager
-            .work_folder
-            .with_file_name(format!("Log_{partition}_{replica}.SFLog"))
+    pub(super) fn log_files(&self) -> LogFiles {
+        LogFiles::new(&self.state_manager.work_folder, self.identity())
     }
 
     pub(super) fn removing_state(&self) -> bool {
@@ -378,24 +334,15 @@ impl TransactionalReplicator {
             .pending_removal()
             .ok_or(Error::InvalidInput("missing marked replica removal"))?;
         let state = self.state_manager.clone();
-        let path = self.log_path();
+        let logs = self.log_files();
         tokio::task::spawn_blocking(move || {
-            let parent = std::fs::File::open(
-                path.parent()
-                    .ok_or(Error::InvalidInput("missing application work directory"))?,
-            )?;
-            let stream = pending.container.dedicated_stream(&path)?;
-            state.delete_work_folder(pending.files.as_ref())?;
-            parent.sync_all()?;
-            // KLogManager::DeleteLogAsync: the current log carries the
-            // removal intent and must survive all earlier cleanup steps.
-            pending.container.check_dedicated(&path, stream)?;
-            std::fs::remove_file(&path)?;
-            parent.sync_all().map_err(|e| Error::from(e).uncertain())
+            logs.delete(&pending.container, || {
+                state.delete_work_folder(pending.files.as_ref())
+            })
         })
         .await
         .map_err(|_| Error::Closed.uncertain())??;
-        self.logging.log.inner.release_removal();
+        self.logging.log.inner.release_containers();
         Ok(())
     }
 
@@ -403,9 +350,7 @@ impl TransactionalReplicator {
     // until the State Manager has finished provider recovery and redo.
     async fn open_durable(&self, mode: OpenMode) -> Result<()> {
         let state = &self.state_manager;
-        let path = self.log_path();
-        let container = open_container(&path, &state.work_folder, mode, self.identity().0)?;
-        let stream = container.dedicated_stream(&path)?;
+        let (container, stream) = self.log_files().open(&state.work_folder, mode)?;
         let reader = PhysicalLogReader::new(container.recovered_logical_stream(stream)?);
         let Recovery::Replay(plan) = reader.recover()? else {
             // Incomplete Role None still opens providers, but never resumes writes.
@@ -656,7 +601,7 @@ impl TransactionalReplicator {
     }
     pub(super) async fn close_state_manager(&self, cancellation: Cancellation) -> Result<()> {
         let result = self.state_manager.close(cancellation).await;
-        self.logging.log.inner.release_removal();
+        self.logging.log.inner.release_containers();
         self.opened.store(false, Ordering::Release);
         result
     }

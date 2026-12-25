@@ -7,7 +7,9 @@
 //! is requested while the writer is outside the lock performing I/O.
 
 mod durable;
+mod files;
 mod log_records;
+pub(super) use files::LogFiles;
 pub(super) use log_records::LogRecords;
 
 use super::{
@@ -26,7 +28,7 @@ use crate::{
     storage::{
         AsyncPhysicalLogWriter, CheckpointFiles, LogHead, LogReader, StateManagerCheckpoint,
     },
-    Result,
+    Error, Result,
 };
 use std::sync::{atomic::Ordering, Arc, Mutex, Weak};
 use tokio::sync::Notify;
@@ -67,7 +69,8 @@ struct KLogManager {
     running: bool,
     checkpoints: Arc<CheckpointManager>,
     registry: Arc<DurableRegistry>,
-    completed: Checkpoint,
+    completed: Option<Checkpoint>,
+    copy: Option<CopyLog>,
     preparing: Option<Checkpoint>,
     head: LogHead,
     marked_end: u64,
@@ -76,6 +79,13 @@ struct KLogManager {
     vector: Vec<ProgressEntry>,
     pending_head: Option<(i64, u64)>,
     frame: Option<Frame>,
+}
+
+struct CopyLog {
+    files: LogFiles,
+    current: fube_log::RvdWriter,
+    checkpoint: i64,
+    upto: i64,
 }
 
 pub(super) struct DurableReader {
@@ -99,7 +109,10 @@ impl Writer {
             .durable
             .as_ref()
             .ok_or_else(|| Status::ObjectClosed.error())?;
-        if self.removal.is_some() || (disk.writer.is_none() && !disk.running) {
+        if self.removal.is_some()
+            || disk.completed.is_none()
+            || (disk.writer.is_none() && !disk.running)
+        {
             return Err(Status::ObjectClosed.error());
         }
         Ok(CopyContext {
@@ -187,7 +200,7 @@ impl LogManager {
             return Err(Status::InsufficientResources.error());
         }
         let reader = Arc::new(DurableReader {
-            checkpoint: disk.completed.clone(),
+            checkpoint: disk.completed.clone().ok_or(Error::Closed)?,
             end: disk.marked_end,
             reader: disk.reader.clone(),
         });
@@ -203,12 +216,22 @@ impl LogManager {
         self.state.lock().unwrap().removal.clone()
     }
 
-    pub(super) fn release_removal(&self) {
-        self.state.lock().unwrap().removal.take();
+    pub(super) fn release_containers(&self) {
+        let mut log = self.state.lock().unwrap();
+        log.removal.take();
+        if let Some(disk) = &mut log.durable {
+            disk.copy.take();
+        }
     }
 
     pub(super) fn memory(&self) -> Option<Arc<Mutex<MemoryLog>>> {
         self.memory.lock().unwrap().clone()
+    }
+
+    pub(super) fn durable_copy_vector(&self) -> Option<Vec<ProgressEntry>> {
+        let state = self.state.lock().unwrap();
+        let disk = state.durable.as_ref()?;
+        disk.copy.as_ref().map(|_| disk.vector.clone())
     }
 
     pub(super) fn install_memory(&self, memory: MemoryLog) {
@@ -246,7 +269,8 @@ impl LogManager {
             marked_end: storage.writer.tail_position(),
             reader: storage.writer.reader(),
             readers: Vec::new(),
-            completed: storage.completed,
+            completed: Some(storage.completed),
+            copy: None,
             preparing: None,
             writer: Some(storage.writer),
             running: false,
@@ -331,6 +355,9 @@ impl LogManager {
             InformationEvent::Closed | InformationEvent::RemovingState
         ) {
             if let Some(disk) = &self.state.lock().unwrap().durable {
+                if event == InformationEvent::RemovingState && disk.copy.is_some() {
+                    return Err(Status::InvalidOperation.error());
+                }
                 disk.checkpoints.fence_terminal()?;
             }
         }

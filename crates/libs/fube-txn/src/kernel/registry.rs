@@ -62,12 +62,12 @@ pub(crate) struct Registry {
 
 pub(super) struct DurableRegistry {
     pub(super) files: Mutex<Option<storage::StateManagerCheckpoint>>,
-    pub(super) marked: Mutex<Option<storage::PhysicalRecord>>,
+    pub(super) marked: Mutex<Option<(storage::PhysicalRecord, bool)>>,
 }
 
 impl DurableRegistry {
     async fn checkpoint(self: &Arc<Self>, rows: Option<Vec<Metadata>>) -> Result<()> {
-        let record = self
+        let (record, first_copy) = self
             .marked
             .lock()
             .unwrap()
@@ -78,6 +78,7 @@ impl DurableRegistry {
             let mut files = disk.files.lock().unwrap();
             let files = files.as_mut().ok_or(Error::Closed)?;
             match rows {
+                Some(rows) if first_copy => files.perform_copy_checkpoint(&record, &rows),
                 Some(rows) => files.perform_checkpoint(&record, &rows),
                 None => files.complete_marked(&record),
             }

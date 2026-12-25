@@ -60,9 +60,7 @@ impl FirstCheckpoint {
             return Ok(());
         }
         if !self.started && tail == self.checkpoint {
-            checkpoints
-                .start_checkpoint(true)?
-                .ok_or_else(|| Status::InvalidOperation.error())?;
+            checkpoints.start_copy_checkpoint().await?;
             self.started = true;
         }
         if self.started && !self.completed && tail == self.upto {
@@ -218,7 +216,9 @@ impl SecondaryDrainManager {
         manager.processing_drained().await;
         checkpoints.stop().await;
         checkpoints.resume();
-        manager.reset_copy_log(&metadata)?;
+        manager
+            .reset_copy_log(&metadata, replicator.log_files())
+            .await?;
         replicator
             .read_after
             .store(metadata.highest_provider, Ordering::Release);

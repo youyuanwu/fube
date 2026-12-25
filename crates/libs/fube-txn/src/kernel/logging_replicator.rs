@@ -94,9 +94,16 @@ impl LoggingReplicator {
                 .unwrap();
         }
     }
-    pub(crate) fn reset_copy_log(&self, metadata: &super::copy_codec::CopyMetadata) -> Result<()> {
+    pub(super) async fn reset_copy_log(
+        &self,
+        metadata: &super::copy_codec::CopyMetadata,
+        files: super::log_manager::LogFiles,
+    ) -> Result<()> {
         if self.role() != ProcessingRole::Secondary {
             return Err(Status::InvalidOperation.error());
+        }
+        if self.memory().is_none() {
+            self.log.inner.create_copy_log(files, metadata).await?;
         }
         self.log.reset_copy(metadata)?;
         self.map.reuse();
