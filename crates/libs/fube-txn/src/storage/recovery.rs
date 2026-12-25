@@ -254,7 +254,7 @@ impl RecoveryPlan<'_> {
         self.info
     }
 
-    pub(super) fn completing_first_checkpoint(&self) -> Result<bool> {
+    pub(crate) fn completing_first_checkpoint(&self) -> Result<bool> {
         Ok(self.info.complete_checkpoint.is_none()
             && self
                 .reader

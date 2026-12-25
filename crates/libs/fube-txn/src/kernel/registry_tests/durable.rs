@@ -161,6 +161,33 @@ impl Disk {
         RvdWriter::resume(&self.log_path(), self.partition).unwrap()
     }
 
+    fn replace_provider(&self, inserted: &Metadata) -> Uuid {
+        let original = Registry::new_row(7, NAME.into(), "fixture".into(), None, 0);
+        let mut log = self.log();
+        let stream = log.dedicated_stream(&self.log_path()).unwrap();
+        let mut writer = PhysicalLogWriter::resume(&mut log, stream).unwrap();
+        writer
+            .append(RecordData::End {
+                transaction_id: 12,
+                committed: true,
+            })
+            .unwrap();
+        for (transaction_id, operation) in [
+            (14, Operation::remove_provider(&original).unwrap()),
+            (15, Operation::insert_provider(inserted).unwrap()),
+        ] {
+            writer
+                .append(RecordData::Begin {
+                    transaction_id,
+                    single: true,
+                    operation,
+                })
+                .unwrap();
+        }
+        writer.flush().unwrap();
+        stream
+    }
+
     fn reader<'a>(&self, log: &'a RvdWriter) -> PhysicalLogReader<'a> {
         let stream = log.dedicated_stream(&self.log_path()).unwrap();
         PhysicalLogReader::new(log.recovered_logical_stream(stream).unwrap())
@@ -724,6 +751,75 @@ async fn durable_copy_retries_an_abandoned_index_and_replaces_a_prior_copy_witho
             assert!(!disk.alias("Backup").exists());
         }
     }
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn durable_full_copy_restores_the_deleted_object_not_the_newer_uri_binding() {
+    use crate::{
+        internal::IStateProviderManager,
+        kernel::{copy_codec::CopyMetadata, named, provider::REGISTRY_ID},
+    };
+    let f = Fixture::start().await;
+    let disk = Disk::interrupted(f.runtime.identity().0);
+    disk.replace_provider(&Registry::new_row(
+        8,
+        NAME.into(),
+        "fixture".into(),
+        None,
+        0,
+    ));
+    let replica = disk.recover(&f).await.unwrap();
+    let manager = &replica.logging;
+    manager.set_role(ReplicaRole::IdleSecondary);
+    let registry = &replica.state_manager.registry;
+    let directory = &manager.directory;
+    let original = directory.entry(7).unwrap().provider;
+    assert!(!Arc::ptr_eq(&registry.lookup(NAME).unwrap(), &original));
+    let mut row = Registry::new_row(7, NAME.into(), "fixture".into(), None, 0);
+    row.create_lsn = 2;
+    let before = f.providers.state.lock().unwrap().events.len();
+    directory.begin_setting_current_state().await.unwrap();
+    for (n, packet) in registry_codec::encode_copy(vec![row.clone()])
+        .unwrap()
+        .iter()
+        .enumerate()
+    {
+        directory
+            .set_current_state(n as i64, named::encode_copy(REGISTRY_ID, packet).unwrap())
+            .await
+            .unwrap();
+    }
+    directory.end_setting_current_state().await.unwrap();
+    assert_eq!(f.providers.state.lock().unwrap().events.len(), before);
+    assert!(Arc::ptr_eq(&registry.lookup(NAME).unwrap(), &original));
+    let lock = registry
+        .metadata
+        .acquire(NAME, 7, 44, LockKind::Read, None)
+        .await
+        .unwrap();
+    assert_eq!(lock.id(), 7);
+    registry.metadata.release(&lock, true).unwrap();
+
+    let metadata = CopyMetadata {
+        vector: replica.copy_context().unwrap().vector,
+        starting_epoch: EPOCH,
+        starting: 4,
+        checkpoint: 4,
+        upto: 4,
+        highest_provider: 4,
+    };
+    manager
+        .reset_copy_log(&metadata, replica.log_files())
+        .await
+        .unwrap();
+    replica.checkpoints().start_copy_checkpoint().await.unwrap();
+    replica.checkpoints().finish_copy(4).await.unwrap();
+    close_recovered(&replica).await;
+    drop(replica);
+    let recovered = disk.recover(&f).await.unwrap();
+    assert_eq!(recovered.state_manager.registry.rows(), [row]);
+    close_recovered(&recovered).await;
     f.close().await;
 }
 
@@ -1632,35 +1728,8 @@ async fn durable_rollback_restores_registry_before_undoing_checkpoint_spanning_r
         undo: Some(PointProvider::payload(key, -key)),
         ..point(key)
     });
-    let original = Registry::new_row(7, NAME.into(), "fixture".into(), None, 0);
     let inserted = Registry::new_row(8, "fabric:/discard".into(), "fixture".into(), None, 0);
-    let stream = {
-        let mut log = disk.log();
-        let stream = log.dedicated_stream(&disk.log_path()).unwrap();
-        let mut writer = PhysicalLogWriter::resume(&mut log, stream).unwrap();
-        writer
-            .append(RecordData::End {
-                transaction_id: 12,
-                committed: true,
-            })
-            .unwrap();
-        writer
-            .append(RecordData::Begin {
-                transaction_id: 14,
-                single: true,
-                operation: Operation::remove_provider(&original).unwrap(),
-            })
-            .unwrap();
-        writer
-            .append(RecordData::Begin {
-                transaction_id: 15,
-                single: true,
-                operation: Operation::insert_provider(&inserted).unwrap(),
-            })
-            .unwrap();
-        writer.flush().unwrap();
-        stream
-    };
+    let stream = disk.replace_provider(&inserted);
     let replica = disk.recover(&f).await.unwrap();
     let manager = &replica.logging;
     manager.set_role(ReplicaRole::IdleSecondary);

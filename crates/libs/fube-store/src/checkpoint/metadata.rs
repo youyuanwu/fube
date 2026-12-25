@@ -431,11 +431,11 @@ impl<K: Ord + 'static> MetadataManager<K> {
     /// Finish publication after the caller's durable EndCheckpoint. On cold
     /// open this completes the file moves only; Recover loads the live index.
     pub fn complete_checkpoint(&mut self) -> Result<()> {
-        self.publish_checkpoint()?;
+        self.publish_checkpoint(false)?;
         self.reap_retired()
     }
 
-    pub(crate) fn publish_checkpoint(&mut self) -> Result<Option<u32>> {
+    pub(crate) fn publish_checkpoint(&mut self, replacing: bool) -> Result<Option<u32>> {
         let Some(path) = self.files.temporary()? else {
             if self.staged.is_some() {
                 return Err(Error::InvalidInput("missing staged TStore metadata"));
@@ -450,7 +450,8 @@ impl<K: Ord + 'static> MetadataManager<K> {
             .into_iter()
             .flatten()
         {
-            if Manifest::read(path)?.lsn > next.lsn {
+            // Validate both manifests even when their LSNs are incomparable.
+            if Manifest::read(path)?.lsn > next.lsn && !replacing {
                 return Err(Error::InvalidInput("regressing TStore checkpoint LSN"));
             }
         }

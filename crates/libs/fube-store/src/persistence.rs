@@ -25,6 +25,7 @@ enum Stage {
 pub(crate) struct Disk<K> {
     manager: MetadataManager<K>,
     stage: Stage,
+    replacing: bool,
 }
 
 impl<K> Disk<K> {
@@ -127,6 +128,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
                     }
                     let manifest = receiver.finish(directory)?;
                     let items = disk.manager.install_copy(manifest)?;
+                    disk.replacing = true;
                     Ok(Some(VersionIndex::new(items)))
                 })();
                 {
@@ -201,6 +203,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
         state.disk = Some(Disk {
             manager,
             stage: Stage::Idle,
+            replacing: false,
         });
         state.phase = Phase::Recovering;
         Ok(())
@@ -241,7 +244,10 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
 
     fn checkpoint_work(&self, disk: &mut Disk<K>, action: Action, cold: bool) -> Result<()> {
         match (action, cold, &disk.stage) {
-            (Action::Complete, true, Stage::Idle) => disk.manager.complete_checkpoint(),
+            (Action::Complete, true, Stage::Idle) => disk
+                .manager
+                .publish_checkpoint(self.worker.is_completing_copy())
+                .map(|_| ()),
             (Action::Recover, true, Stage::Idle) => {
                 if self.worker.is_removing_state() {
                     disk.manager.recover_for_removal()?;
@@ -276,7 +282,8 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
                 Ok(())
             }
             (Action::Complete, false, Stage::Performed) => {
-                let output = disk.manager.publish_checkpoint()?;
+                let output = disk.manager.publish_checkpoint(disk.replacing)?;
+                disk.replacing = false;
                 {
                     let mut state = self.state.lock().unwrap();
                     if !state.ready() {

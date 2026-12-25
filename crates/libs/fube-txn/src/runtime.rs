@@ -19,6 +19,7 @@ use std::{future::Future, path::PathBuf, sync::Arc, time::Duration};
 pub struct ProviderWorker {
     pub(crate) execution: Option<ExecutionRuntime>,
     pub(crate) removing_state: bool,
+    pub(crate) completing_copy: bool,
 }
 
 impl std::fmt::Debug for ProviderWorker {
@@ -32,6 +33,12 @@ impl ProviderWorker {
     /// Their checkpoint files may already be partially removed.
     pub fn is_removing_state(&self) -> bool {
         self.removing_state
+    }
+
+    /// True for cold CompleteCheckpoint after copy-log promotion. The previous
+    /// provider checkpoint belongs to a different log and may have a higher LSN.
+    pub fn is_completing_copy(&self) -> bool {
+        self.completing_copy
     }
 
     /// Run owned work off the caller's reactor. Hosted work remains subject
@@ -156,13 +163,12 @@ impl Default for TransactionalReplicatorSettings {
 /// internally. Observer Drop is not rollback; explicit transaction Dispose
 /// releases native retained registry locks, including after read-only commit.
 ///
-/// Persisted Build supports fresh idle secondaries through Full or ordinary
-/// Partial copy and reopened standbys through None, Partial or false-progress
-/// copy. Providers must handle `ApplyContext::SecondaryFalseProgress` for
+/// Persisted Build supports Full and Partial copy on fresh and reopened idle
+/// secondaries. Reopened replicas also support None and false-progress copy.
+/// Providers must handle `ApplyContext::SecondaryFalseProgress` for
 /// discarded commits above the stable and checkpoint frontiers.
 /// KTL replicas can change primary through a planned swap or surviving-quorum
-/// promotion under runtime direction. Full replacement of an existing replica,
-/// atomic/redo-only execution, managed formats, restore,
+/// promotion under runtime direction. Atomic/redo-only execution, managed formats, restore,
 /// backup and change-handler products are explicitly unsupported.
 /// This is source-derived offline integration, not executed native-binary,
 /// mixed-native or collection-product qualification.

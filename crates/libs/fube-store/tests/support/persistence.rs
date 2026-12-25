@@ -700,6 +700,232 @@ async fn public_ktl_standby_rejoins_matching_and_lagging_histories() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_ktl_standby_rejoins_by_replacing_a_populated_checkpoint() {
+    use fube_log::RvdWriter;
+    use fube_txn::storage::{PhysicalLogReader, Recovery};
+
+    let partition = Uuid::new_v4();
+    let folder = std::env::temp_dir().join(format!("store-full-{partition}"));
+    fs::create_dir(&folder).unwrap();
+    let (primary, mut receipts, reduced, tail) = detached_secondary(partition, &folder).await;
+    let path = folder.join(format!("Log_{partition}_2.SFLog"));
+    let backup = folder.join(format!("Log_{partition}_2_Backup.SFLog"));
+    let original = RvdWriter::resume(&path, partition)
+        .unwrap()
+        .dedicated_stream(&path)
+        .unwrap();
+    write_batch(&primary, &mut receipts, 9..=30).await;
+    let changes = Arc::new(Recorder::default());
+    let standby = Fixture::start_with_settings(
+        partition,
+        2,
+        ReplicaRole::ActiveSecondary,
+        reduced,
+        Some(changes.clone()),
+        ReplicaStart::Reopen,
+        Some(folder.clone()),
+    )
+    .await;
+    assert_eq!(
+        standby.owner.get_last_committed_sequence_number().unwrap(),
+        tail
+    );
+    {
+        let recovered = changes.rebuilds.lock().unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert!(!recovered[0].is_empty());
+    }
+    standby.host.open_idle().await.unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        primary.host.build(
+            standby.descriptor(ReplicaRole::IdleSecondary),
+            Cancellation::default(),
+        ),
+    )
+    .await
+    .expect("Full replacement stalled")
+    .unwrap();
+    assert!(!standby.owner.get_is_readable());
+    assert!(standby.owner.create_transaction().is_err());
+    standby
+        .host
+        .change_role(ReplicaRole::ActiveSecondary)
+        .await
+        .unwrap();
+    let joined = primary.change_membership(reduced, &[], &[&standby]).await;
+    verify_replicas([&primary, &standby], INITIAL, &receipts).await;
+    {
+        let rebuilds = changes.rebuilds.lock().unwrap();
+        assert_eq!(rebuilds.len(), 2, "reuse the recovered provider");
+        assert_eq!(rebuilds[1].len(), usize::from(KEYS));
+        for (key, (lsn, value)) in &rebuilds[1] {
+            assert!(*lsn > tail);
+            assert_eq!(*lsn, receipts.commits[&value[0]]);
+            assert_eq!(*key, i32::from(value[0] % KEYS));
+        }
+    }
+    write_batch(&primary, &mut receipts, 31..=31).await;
+    verify_replicas([&primary, &standby], INITIAL, &receipts).await;
+    drop(standby);
+    drop(primary);
+    assert!(!folder
+        .join(format!("Log_{partition}_2_Copy.SFLog"))
+        .exists());
+    RvdWriter::resume(&backup, partition)
+        .unwrap()
+        .check_dedicated(&backup, original)
+        .unwrap();
+    {
+        let log = RvdWriter::resume(&path, partition).unwrap();
+        let stream = log.dedicated_stream(&path).unwrap();
+        assert_ne!(stream, original);
+        let reader = PhysicalLogReader::new(log.recovered_logical_stream(stream).unwrap());
+        let Recovery::Replay(plan) = reader.recover().unwrap() else {
+            panic!()
+        };
+        assert!(plan.info().head.lsn > tail);
+        assert!(plan.info().complete_checkpoint.is_some());
+    }
+    let recovered = promote_standby(partition, &folder, joined, SWAP).await;
+    verify_replicas([&recovered], SWAP, &receipts).await;
+    write_batch(&recovered, &mut receipts, 32..=32).await;
+    recovered.host.drop_replica().await.unwrap();
+    assert!(!backup.exists() && !path.exists());
+    drop(recovered);
+    fs::remove_dir_all(folder).unwrap();
+}
+
+async fn promote_standby(
+    partition: Uuid,
+    folder: &std::path::Path,
+    previous: Epoch,
+    next: Epoch,
+) -> Fixture {
+    let recovered = Fixture::start_with_settings(
+        partition,
+        2,
+        ReplicaRole::Primary,
+        previous,
+        None,
+        ReplicaStart::Reopen,
+        Some(folder.to_owned()),
+    )
+    .await;
+    recovered
+        .host
+        .catch_up(membership(next, &[]), membership(previous, &[]))
+        .await
+        .unwrap();
+    recovered.configure(next, &[]).await;
+    recovered
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_ktl_full_replacement_can_move_the_checkpoint_backwards() {
+    use fube_log::RvdWriter;
+    use fube_txn::storage::{PhysicalLogReader, Recovery, StateManagerCheckpoint};
+
+    let partition = Uuid::new_v4();
+    let folder = std::env::temp_dir().join(format!("store-full-reset-{partition}"));
+    fs::create_dir(&folder).unwrap();
+    let (primary, mut receipts, reduced, _) = detached_secondary(partition, &folder).await;
+    drop(primary);
+    // Advance only the detached history, including several checkpoint cycles.
+    let ahead = promote_standby(partition, &folder, reduced, SWAP).await;
+    let mut discarded = Receipts {
+        commits: receipts.commits.clone(),
+        current: receipts.current.clone(),
+    };
+    write_batch(&ahead, &mut discarded, 9..=22).await;
+    drop(ahead);
+    let path = folder.join(format!("Log_{partition}_2.SFLog"));
+    let state = folder.join(format!("{}_2", partition.simple()));
+    let (provider, old_lsn) = {
+        let log = RvdWriter::resume(&path, partition).unwrap();
+        let stream = log.dedicated_stream(&path).unwrap();
+        let reader = PhysicalLogReader::new(log.recovered_logical_stream(stream).unwrap());
+        let Recovery::Replay(plan) = reader.recover().unwrap() else {
+            panic!()
+        };
+        let old = StateManagerCheckpoint::recover(&state, partition, 2, &plan).unwrap();
+        let id = old
+            .metadata()
+            .iter()
+            .find(|row| row.name == NAME)
+            .unwrap()
+            .id;
+        (state.join(id.to_string()), old.checkpoint_lsn())
+    };
+    let current = provider.join("current_metadata.sfm");
+    let previous = fs::read(&current).unwrap();
+    let epoch = Epoch {
+        data_loss_number: 2,
+        configuration_number: 3 << 32,
+    };
+    let primary = persisted_primary(partition, &folder, Some(INITIAL), epoch).await;
+    assert!(primary.owner.get_last_committed_sequence_number().unwrap() < old_lsn);
+    let target = Fixture::start_with_settings(
+        partition,
+        2,
+        ReplicaRole::ActiveSecondary,
+        epoch,
+        None,
+        ReplicaStart::Reopen,
+        Some(folder.clone()),
+    )
+    .await;
+    target.host.open_idle().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(15), primary.build(&target))
+        .await
+        .expect("lower-LSN Full replacement stalled");
+    primary.change_membership(epoch, &[], &[&target]).await;
+    verify_replicas([&primary, &target], epoch, &receipts).await;
+    drop(target);
+    drop(primary);
+
+    // Reconstruct the promoted-but-not-completed window using the real
+    // replacement log and both generations' native metadata.
+    {
+        let mut log = RvdWriter::resume(&path, partition).unwrap();
+        let stream = log.dedicated_stream(&path).unwrap();
+        let reader = PhysicalLogReader::new(log.recovered_logical_stream(stream).unwrap());
+        let Recovery::Replay(plan) = reader.recover().unwrap() else {
+            panic!()
+        };
+        assert!(plan.info().checkpoint_lsn < old_lsn);
+        let end = reader
+            .records()
+            .map(Result::unwrap)
+            .find(|record| record.position == plan.info().end_checkpoint)
+            .unwrap();
+        assert!(end.linked_physical.is_none());
+        log.resume_logical_stream(stream)
+            .unwrap()
+            .truncate_tail(end.next_position)
+            .unwrap();
+    }
+    fs::rename(&current, provider.join("temp_metadata.sfm")).unwrap();
+    fs::write(provider.join("backup_metadata.sfm"), previous).unwrap();
+    // Without the first End in the promoted log, regression is still invalid.
+    assert!(matches!(
+        MetadataManager::open(&provider, Arc::new(Int32Serializer))
+            .unwrap()
+            .complete_checkpoint(),
+        Err(Error::InvalidInput("regressing TStore checkpoint LSN"))
+    ));
+    let next = Epoch {
+        configuration_number: 4 << 32,
+        ..epoch
+    };
+    let recovered = promote_standby(partition, &folder, epoch, next).await;
+    verify_replicas([&recovered], next, &receipts).await;
+    write_batch(&recovered, &mut receipts, 9..=9).await;
+    drop(recovered);
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn public_ktl_standby_rejoins_after_false_progress() {
     use fube_log::RvdWriter;
     use fube_txn::storage::{
@@ -853,26 +1079,11 @@ async fn public_ktl_standby_rejoins_after_false_progress() {
             })
             .unwrap();
         }
-        let recovered = Fixture::start_with_settings(
-            partition,
-            2,
-            ReplicaRole::Primary,
-            joined,
-            None,
-            ReplicaStart::Reopen,
-            Some(folder.clone()),
-        )
-        .await;
         let next = Epoch {
             configuration_number: 3 << 32,
             ..epoch
         };
-        recovered
-            .host
-            .catch_up(membership(next, &[]), membership(joined, &[]))
-            .await
-            .unwrap();
-        recovered.configure(next, &[]).await;
+        let recovered = promote_standby(partition, &folder, joined, next).await;
         verify_replicas([&recovered], next, &receipts).await;
         drop(recovered);
         fs::remove_dir_all(folder).unwrap();

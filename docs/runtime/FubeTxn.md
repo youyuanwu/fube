@@ -565,10 +565,17 @@ EOS. It marks CopyFinished even when there is no replacement suffix. A failed
 rollback prevents activation and requires recovery.
 
 A fresh target (initial progress vector and tail LSN 1) can also use Partial.
-If the source has truncated the required history, comparison selects Full.
-Full installation is limited to new targets: a reopened replica rejects it
-before starting provider replacement. A [live demotion](#replica-lifecycle-and-promotion)
+If the source has truncated the required history, comparison selects Full
+for both new and reopened idle secondaries. A [live demotion](#replica-lifecycle-and-promotion)
 is not a Build and does not replace the log or provider instances.
+
+On a reopened target, State Manager marks active and deleted providers stale
+and clears the old name locks (`StateManager.cpp:3592-3900`). An incoming
+active row with a matching provider ID and identity reuses the open object
+and begins state transfer without another Open or Recover. Its creation and
+deletion LSNs come from the incoming history. A different ID at the same URI
+does not inherit the previous binding. Providers absent from the snapshot
+remain tracked for cleanup but do not enter the new checkpoint.
 
 For Full copy, the source pins the last completed checkpoint's replay
 position and captures the marked byte end under the log lock. A transaction
@@ -611,8 +618,11 @@ drains and closes the writer, verifies the checkpoint and tail, and follows
 
 Each directory change is synced. Only then do providers and the State
 Manager publish their staged checkpoints and mark CompleteCheckpoint.
-Replacement starts a new position and LSN history; the old registry can
-have a higher LSN. The staged registry must match the new Begin exactly.
+Replacement starts a new position and LSN history; the old registry and
+provider files can have higher LSNs. The staged registry must match the
+new Begin exactly. On restart, a marked EndCheckpoint with no previous
+linked physical record and no matching CompleteCheckpoint identifies
+interrupted first-checkpoint publication.
 
 Existing opens the current alias if present. If it is missing, it restores
 a validated backup, **never** the staged copy. A corrupt current is an error,
@@ -910,9 +920,9 @@ sentinel (`TRConfigMacros.h`, `TransactionalReplicatorSettings::GetMinLogSizeInM
 Rust does not rescale explicit settings or guarantee progress at exhaustion:
 pending transactions and pinned readers can still prevent reclamation.
 
-Unsupported in the runtime: Full replacement of a reopened replica,
-atomic and redo-only execution, managed formats, backup/restore, public
-transaction and state-manager change handlers, and Reliable Collections.
+Unsupported in the runtime: atomic and redo-only execution, managed formats,
+backup/restore, public transaction and state-manager change handlers, and
+Reliable Collections.
 [Dictionary notifications](FubeStore.md#dictionary-change-notifications) are
 provider callbacks, not replicator change handlers. The model-host failover
 tests do not establish native SF deployment or data-loss recovery.

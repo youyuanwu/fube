@@ -179,7 +179,7 @@ impl TransactionalReplicator {
                     factory,
                     crate::ProviderWorker {
                         execution: Some(native.execution()),
-                        removing_state: false,
+                        ..Default::default()
                     },
                     identity,
                     StateManager::replica_folder(&config.work_folder, identity),
@@ -282,8 +282,11 @@ impl TransactionalReplicator {
         }
     }
     pub(super) fn validate_full_copy_target(&self) -> Result<()> {
-        if matches!(self.storage, RuntimeStorage::Ktl(OpenMode::Existing)) {
-            return Err(Status::NotImplemented.error());
+        if matches!(self.storage, RuntimeStorage::Ktl(_))
+            && crate::ITransactionManager::get_role(self.logging.as_ref())
+                != ReplicaRole::IdleSecondary
+        {
+            return Err(Status::InvalidOperation.error());
         }
         Ok(())
     }

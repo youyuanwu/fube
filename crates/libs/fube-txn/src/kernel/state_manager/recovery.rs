@@ -112,7 +112,9 @@ impl StateManager {
     }
 
     pub(in crate::kernel) async fn recover_providers(&self, plan: &RecoveryPlan<'_>) -> Result<()> {
-        self.restore_checkpoint(plan.info().complete_checkpoint.is_none(), &self.worker)
+        let mut worker = self.worker.clone();
+        worker.completing_copy = plan.completing_first_checkpoint()?;
+        self.restore_checkpoint(plan.info().complete_checkpoint.is_none(), &worker)
             .await?;
         for batch in plan.commits() {
             OperationProcessor::process_streamed_batch(

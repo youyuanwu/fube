@@ -664,7 +664,7 @@ impl LocalStateCallbacks for Registry {
         }))
     }
     fn begin(&self) -> Result<()> {
-        self.metadata.begin_copy();
+        self.metadata.begin_copy()?;
         #[cfg(test)]
         self.events.lock().unwrap().push("registry-begin");
         Ok(())

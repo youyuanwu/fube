@@ -323,7 +323,12 @@ The [provider tests](../../crates/libs/fube-store/tests/support/persistence.rs)
 cover both public KTL construction and isolated callbacks. Only the latter
 use a persisted-capability adapter and dispatch the callbacks directly.
 Protocol 1 is tested at this provider boundary, including process exit
-mid-pair and after Perform, and through V2 Full Build of a fresh secondary.
+mid-pair and after Perform, and through V2 Full Build of fresh and reopened
+secondaries. During replacement, the original metadata and checkpoint pairs
+remain authoritative on disk until V2 promotes the copy log. The first
+Complete can publish a lower checkpoint LSN across histories. Cold Complete
+uses the same exception only when V2 identifies interrupted first-checkpoint
+publication; ordinary Complete still rejects regression.
 
 ## Standalone checkpoint files
 
@@ -517,10 +522,19 @@ and Idle Build. It verifies the committed values and exactly one matching
 abort End at the same LSN on all three logs. These are model RAP controls,
 not automatic election or a native cluster deployment.
 
-`public_ktl_standby_rejoins` removes a secondary from membership, closes it,
-and reopens the same files with a newer incarnation. It checks matching
+`public_ktl_standby_rejoins_matching_and_lagging_histories` removes a
+secondary from membership, closes it, and reopens the same files with
+a newer incarnation. It checks matching
 and lagging histories, no extra Rebuild, only missing change notifications,
 the original KTL stream identity and continued quorum writes.
+
+`public_ktl_standby_rejoins_by_replacing_a_populated_checkpoint` advances
+the primary beyond the standby's retained tail. It checks a second Rebuild,
+a new stream with the old one retained as backup, continued quorum writes,
+restart and promotion. `public_ktl_full_replacement_can_move_the_checkpoint_backwards`
+advances the detached replica instead, then directs a Build from a shorter
+history in a higher data-loss epoch. It reconstructs interrupted publication
+from the actual marked End and both metadata generations to test cold Complete.
 
 `public_ktl_standby_rejoins_after_false_progress` appends a marked but
 unstable multi-operation transaction to the stopped secondary using the
@@ -588,5 +602,5 @@ cargo test --locked -j1 -p fube-store --test public_store three_replicas_reclaim
 ```
 
 This is not evidence of native binary interoperability. `NoLock` and
-`ReadPast` hints, Full replacement of a reopened replica, backup and
-restore are not implemented. No onebox workload is added by this crate.
+`ReadPast` hints, backup and restore are not implemented. No onebox workload
+is added by this crate.
