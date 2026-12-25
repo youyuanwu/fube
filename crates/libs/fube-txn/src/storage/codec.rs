@@ -129,49 +129,7 @@ impl Layout {
                 PhysicalRecordType::TruncateHead
             }
             _ => {
-                let kind = match data {
-                    Begin {
-                        transaction_id,
-                        single,
-                        operation,
-                    } => RecordKind::Begin {
-                        transaction_id: *transaction_id,
-                        single: *single,
-                        metadata: operation.metadata.clone(),
-                        redo: operation.redo.clone(),
-                        undo: operation.undo.clone(),
-                    },
-                    Operation {
-                        transaction_id,
-                        operation,
-                    } => RecordKind::Operation {
-                        transaction_id: *transaction_id,
-                        redo_only: false,
-                        metadata: operation.metadata.clone(),
-                        redo: operation.redo.clone(),
-                        undo: operation.undo.clone(),
-                    },
-                    End {
-                        transaction_id,
-                        committed,
-                    } => RecordKind::End {
-                        transaction_id: *transaction_id,
-                        committed: *committed,
-                    },
-                    Barrier(last_stable_lsn) => RecordKind::Barrier {
-                        last_stable_lsn: *last_stable_lsn,
-                    },
-                    UpdateEpoch {
-                        epoch,
-                        primary_replica_id,
-                        timestamp_ticks,
-                    } => RecordKind::UpdateEpoch {
-                        epoch: *epoch,
-                        primary_replica_id: *primary_replica_id,
-                        timestamp_ticks: *timestamp_ticks,
-                    },
-                    _ => unreachable!(),
-                };
+                let kind = logical_kind(data)?;
                 return self.logical(&Record { lsn, kind }, parent);
             }
         };
@@ -188,6 +146,53 @@ impl Layout {
         sections.push(section(&fields));
         Ok(sections)
     }
+}
+
+pub(crate) fn logical_kind(data: &RecordData) -> Result<RecordKind> {
+    use RecordData::*;
+    Ok(match data {
+        Begin {
+            transaction_id,
+            single,
+            operation,
+        } => RecordKind::Begin {
+            transaction_id: *transaction_id,
+            single: *single,
+            metadata: operation.metadata.clone(),
+            redo: operation.redo.clone(),
+            undo: operation.undo.clone(),
+        },
+        Operation {
+            transaction_id,
+            operation,
+        } => RecordKind::Operation {
+            transaction_id: *transaction_id,
+            redo_only: false,
+            metadata: operation.metadata.clone(),
+            redo: operation.redo.clone(),
+            undo: operation.undo.clone(),
+        },
+        End {
+            transaction_id,
+            committed,
+        } => RecordKind::End {
+            transaction_id: *transaction_id,
+            committed: *committed,
+        },
+        Barrier(last_stable_lsn) => RecordKind::Barrier {
+            last_stable_lsn: *last_stable_lsn,
+        },
+        UpdateEpoch {
+            epoch,
+            primary_replica_id,
+            timestamp_ticks,
+        } => RecordKind::UpdateEpoch {
+            epoch: *epoch,
+            primary_replica_id: *primary_replica_id,
+            timestamp_ticks: *timestamp_ticks,
+        },
+        _ => return Err(invalid()),
+    })
 }
 
 fn fields<'a>(reader: &mut Reader<'a>) -> Result<Reader<'a>> {

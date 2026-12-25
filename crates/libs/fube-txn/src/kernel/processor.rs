@@ -5,8 +5,11 @@
 //! Lower sequence assignment/completions and an established role are explicit
 //! offline seams, not a transport, persistence or role-authority implementation.
 
+mod recovery;
+
 use super::{
     checkpoint_manager::CheckpointManager,
+    log_manager::{DurableLog, Flush},
     log_records_dispatcher::LogRecordsDispatcher,
     map::{RecordNode, TransactionMap},
     operation_processor::{FaultState, OperationProcessor},
@@ -88,20 +91,16 @@ impl KernelManager {
                 .unwrap();
         }
     }
-    pub(crate) fn reset_copy_log(
-        &self,
-        metadata: &super::copy_codec::CopyMetadata,
-        capacity: usize,
-    ) -> Result<()> {
+    pub(crate) fn reset_copy_log(&self, metadata: &super::copy_codec::CopyMetadata) -> Result<()> {
         if self.role() != ProcessingRole::Secondary {
             return Err(Status::InvalidOperation.error());
         }
-        self.log.reset_copy(metadata, capacity)?;
+        self.log.reset_copy(metadata)?;
         self.map.reuse();
         self.map.set_covered(metadata.checkpoint);
         self.dispatcher.reset();
         self.operations
-            .reset_copy(metadata.starting, metadata.checkpoint);
+            .reset_progress(metadata.starting, metadata.checkpoint);
         Ok(())
     }
 }
@@ -192,7 +191,7 @@ pub(crate) struct KernelManager {
     pub(crate) faults: Arc<FaultState>,
     pub(super) operations: Arc<OperationProcessor>,
     replica_role: Mutex<ReplicaRole>,
-    log: ReplicatedLogManager,
+    pub(super) log: ReplicatedLogManager,
     dispatcher: LogRecordsDispatcher,
     access: Mutex<AccessState>,
     cleanup: Arc<CleanupState>,
@@ -215,7 +214,7 @@ impl KernelManager {
         Self::with_tail(directory, lower, role, covered_prefix, retry, 1)
     }
 
-    fn with_tail(
+    pub(super) fn with_tail(
         directory: Arc<ProviderDirectory>,
         #[cfg(test)] lower: Arc<ControlledLower>,
         role: ProcessingRole,
@@ -281,7 +280,7 @@ impl KernelManager {
         self.versions.set_limits(64, 512);
         assert!(self.runtime.set(lower).is_ok(), "runtime already bound");
     }
-    fn runtime(&self) -> Option<Arc<RuntimeLower>> {
+    pub(super) fn runtime(&self) -> Option<Arc<RuntimeLower>> {
         self.runtime.get().cloned()
     }
     pub(crate) fn role(&self) -> ProcessingRole {
@@ -304,7 +303,7 @@ impl KernelManager {
             .bind(Arc::downgrade(&self.shared()), processing);
     }
     pub(crate) fn memory(&self) -> Option<Arc<Mutex<super::memory_log::MemoryLog>>> {
-        self.log.memory()
+        self.log.inner.memory()
     }
     pub(crate) fn reserve_memory(
         &self,
@@ -348,12 +347,15 @@ impl KernelManager {
                     .as_ref()
                     .is_some_and(|node| node.record() == activity.node.record())
                 {
+                    activity
+                        .physical_position
+                        .store(entry.position, Ordering::Release);
                     entry.logical = Some(activity.node.clone());
                 }
             }
         }
         self.flush(Ok(()));
-        self.log.install_memory(memory);
+        self.log.inner.install_memory(memory);
         Ok(())
     }
     pub(crate) fn gate(&self) -> Result<()> {
@@ -439,7 +441,7 @@ impl KernelManager {
         self.log.epoch()
     }
     pub(crate) async fn wait_flushed(&self, upto: i64) -> Result<()> {
-        self.log.wait_flushed(upto, &self.faults).await
+        self.log.inner.wait_flushed(upto, &self.faults).await
     }
     #[cfg(test)]
     pub(crate) fn inject_unregister_error(&self, error: Error) {
@@ -466,7 +468,7 @@ impl KernelManager {
     }
     #[cfg(test)]
     pub(crate) fn records(&self) -> Vec<Arc<Activity>> {
-        self.log.records()
+        self.log.ordered(|inner| inner.records())
     }
     #[cfg(test)]
     pub(crate) fn queued_lsns(&self) -> Vec<SequenceNumber> {
@@ -789,28 +791,39 @@ impl KernelManager {
     /// A successful flush buffers records until an explicit native boundary.
     /// Flush neither admits group-commit barriers nor completes quorum.
     pub(crate) fn flush(&self, result: Result<()>) {
-        let launch = self.log.flush(result, &self.faults, |batch, flushed| {
-            #[cfg(test)]
-            if let Some((entered, release)) = self.flush_extracted.lock().unwrap().take() {
-                let _ = entered.send(());
-                release
-                    .recv_timeout(std::time::Duration::from_secs(2))
-                    .expect("flush probe released");
+        match self.log.flush(self, result) {
+            Flush::Idle => {}
+            Flush::Dispatch => self.start_dispatch(),
+            Flush::Drain => {
+                let manager = self.shared();
+                drop(tokio::spawn(async move {
+                    manager.log.inner.drain_durable(&manager).await;
+                }));
             }
-            for activity in &batch {
-                // Native completes each actual owned record with its failed
-                // writer status, then dispatches it (LoggingReplicatorImpl.cpp:
-                // 1306–1337). First global flush result must not hide local I/O.
-                if let Err(error) = &flushed {
-                    self.faults.process_log_error(self.role(), error.clone());
-                }
-                activity.flush.complete(flushed.clone());
-            }
-            self.dispatcher.enqueue(batch, flushed)
-        });
-        if !launch {
-            return;
         }
+    }
+
+    pub(super) fn enqueue_flushed(&self, batch: Vec<Arc<Activity>>, flushed: Result<()>) -> bool {
+        #[cfg(test)]
+        if let Some((entered, release)) = self.flush_extracted.lock().unwrap().take() {
+            let _ = entered.send(());
+            release
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("flush probe released");
+        }
+        for activity in &batch {
+            // Native completes each actual owned record with its failed
+            // writer status, then dispatches it (LoggingReplicatorImpl.cpp:
+            // 1306–1337). First global flush result must not hide local I/O.
+            if let Err(error) = &flushed {
+                self.faults.process_log_error(self.role(), error.clone());
+            }
+            activity.flush.complete(flushed.clone());
+        }
+        self.dispatcher.enqueue(batch, flushed)
+    }
+
+    pub(super) fn start_dispatch(&self) {
         let manager = self.shared();
         drop(own(Box::pin(async move {
             manager.dispatcher.run(&manager.operations).await;

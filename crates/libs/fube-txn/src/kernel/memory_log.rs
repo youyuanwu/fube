@@ -116,6 +116,12 @@ pub(crate) struct MemoryLog {
     pub(crate) events: VecDeque<(i32, i64, u64)>,
 }
 impl MemoryLog {
+    pub(super) fn new_copy_log(&self) -> Result<Self> {
+        let mut copy = Self::new(self.capacity)?;
+        copy.periodic_times = self.periodic_times;
+        Ok(copy)
+    }
+
     pub(crate) fn new(capacity: usize) -> Result<Self> {
         if !(8 * CHUNK..=16 * 1024 * 1024).contains(&capacity) {
             return Err(Error::InvalidInput(

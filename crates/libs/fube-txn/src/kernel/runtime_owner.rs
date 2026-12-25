@@ -1,7 +1,9 @@
 //! Callback-ready weak provider owner. This private adapter forwards supported
-//! transaction/version kernels and native primary state-provider map. It does
-//! not implement collection products, persistence, or native qualification.
-use super::{processor::KernelManager, registry::Registry, status::Status};
+//! transaction/version kernels and state-provider map.
+use super::{
+    processor::KernelManager, provider::ProviderDirectory, registry::Registry,
+    registry_codec::Metadata, status::Status, transaction::RetryRuntime,
+};
 use crate::*;
 use fube_runtime::ServicePartitionAccessStatus as Access;
 use std::{
@@ -20,8 +22,48 @@ pub(crate) struct ProviderOwner {
     pub(crate) opened: AtomicBool,
     pub(crate) ready: AtomicBool,
     pub(crate) read_after: AtomicI64,
+    persisted: bool,
 }
 impl ProviderOwner {
+    pub(super) fn new(
+        partition: Arc<dyn IStatefulServicePartition>,
+        metadata: Option<Vec<Metadata>>,
+        providers: &[(i64, Arc<dyn IStateProvider2>)],
+        persisted: bool,
+    ) -> Result<Arc<Self>> {
+        let registry = Registry::new(metadata, providers)?;
+        let directory =
+            ProviderDirectory::preinitialized(providers.iter().cloned(), Some(registry.clone()))?;
+        registry.metadata.bind(&directory);
+        directory.set_local_callbacks(registry.clone());
+        let manager = KernelManager::fresh(directory, Arc::new(RetryRuntime::default()));
+        manager.fence_application();
+        let owner = Arc::new(Self {
+            manager: manager.clone(),
+            registry,
+            partition,
+            opened: AtomicBool::new(false),
+            ready: AtomicBool::new(false),
+            read_after: AtomicI64::new(i64::MAX),
+            persisted,
+        });
+        let weak = Arc::downgrade(&owner);
+        owner.registry.bind_owner(&owner);
+        manager.set_write_access(Arc::new(move || {
+            weak.upgrade()
+                .ok_or_else(|| Status::ObjectClosed.error())?
+                .writable()
+        }));
+        Ok(owner)
+    }
+
+    pub(super) fn open_for_callbacks(&self) {
+        self.manager.open_cleanup_gate();
+        self.read_after
+            .store(self.manager.tail(), Ordering::Release);
+        self.opened.store(true, Ordering::Release);
+    }
+
     pub(crate) fn writable(&self) -> Result<()> {
         self.manager.gate()?;
         if self.manager.faults.is_closing() {
@@ -158,7 +200,11 @@ impl ITransactionManager for ProviderOwner {
 }
 impl IStateProviderMap for ProviderOwner {
     fn get(&self, name: &str) -> Result<Arc<dyn IStateProvider2>> {
-        self.registry.get(name)
+        let _activity = self.manager.cleanup_entry()?;
+        self.api()?;
+        Registry::validate_name(name)?;
+        self.readable()?;
+        self.registry.lookup(name)
     }
     fn add(
         &self,
@@ -189,7 +235,11 @@ impl IStateProviderMap for ProviderOwner {
             .remove(transaction, name, timeout, cancellation)
     }
     fn create_enumerator(&self, parents_only: bool) -> Result<Arc<dyn IStateProviderEnumerator>> {
-        self.registry.enumerator(parents_only)
+        let _activity = self.manager.cleanup_entry()?;
+        self.api()?;
+        self.readable()?;
+        self.registry
+            .enumerator(&self.manager.directory, parents_only)
     }
     fn get_or_add(
         &self,
@@ -232,7 +282,7 @@ impl ITransactionalReplicator for ProviderOwner {
         self.partition.clone()
     }
     fn get_has_persisted_state(&self) -> bool {
-        false
+        self.persisted
     }
     fn get_last_stable_sequence_number(&self) -> Result<i64> {
         self.api()?;

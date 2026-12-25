@@ -1,0 +1,133 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+//! RecoveryManager.cpp:524-649. Restore the same registry, transaction map
+//! and writer that will own the next ordered record, without resubmitting redo.
+
+use super::*;
+use crate::{
+    kernel::{
+        identity,
+        runtime_owner::ProviderOwner,
+        state_manager::{RecoveryLifetime, StateManager},
+        RecoveredProviders,
+    },
+    storage::{
+        codec::logical_kind, AsyncPhysicalLogWriter, PhysicalLogReader, RecordData, Recovery,
+        RecoveryInfo,
+    },
+};
+use fube_log::RvdWriter;
+use uuid::Uuid;
+
+impl KernelManager {
+    // The plan borrows the locked stream throughout redo. Run on a blocking
+    // caller and keep the provider session through the replica's Close.
+    pub(in crate::kernel) async fn recover_durable(
+        container: RvdWriter,
+        stream: Uuid,
+        owner: Arc<ProviderOwner>,
+        state: Arc<StateManager>,
+        checkpoints: Arc<CheckpointManager>,
+    ) -> Result<RecoveredProviders> {
+        let manager = &owner.manager;
+        if manager.tail() != 0 {
+            return Err(Error::InvalidInput("durable open repeated"));
+        }
+        let reader = PhysicalLogReader::new(container.recovered_logical_stream(stream)?);
+        let Recovery::Replay(plan) = reader.recover()? else {
+            return Err(Error::Closed);
+        };
+        let info = plan.info();
+        let files = state.recover_registry(&plan)?;
+        manager.map.set_covered(info.checkpoint_lsn);
+        let pending_head = manager.restore_chains(&reader, info)?;
+        manager.log.restore_progress(info.tail_lsn, &info.vector);
+        manager.operations.reset_progress(info.tail_lsn, 0);
+        manager.operations.advance_stable(info.stable_lsn);
+        owner.open_for_callbacks();
+        let providers =
+            RecoveredProviders::restore(state, RecoveryLifetime::Kernel(owner.clone()), &plan)
+                .await?;
+        let vector = info.vector.clone();
+        let complete = info.complete_checkpoint.is_none();
+        let mut writer = AsyncPhysicalLogWriter::resume(container, stream).await?;
+        if complete {
+            let (record, receipt) = writer.submit(RecordData::CompleteCheckpoint(writer.head()))?;
+            if receipt.await? != record.next_position {
+                return Err(Error::InvalidInput("invalid recovery completion marker").uncertain());
+            }
+        }
+        manager.log.install_durable(DurableLog {
+            writer,
+            registry: owner.registry.clone(),
+            files,
+            checkpoints,
+            vector,
+            pending_head,
+        });
+        let recovered = manager.information(InformationEvent::Recovered)?;
+        recovered.flush.wait().await.as_ref().clone()?;
+        recovered.processing.wait().await.as_ref().clone()?;
+        recovered.result.wait().await.as_ref().clone()?;
+        Ok(providers)
+    }
+
+    fn restore_chains(
+        &self,
+        reader: &PhysicalLogReader<'_>,
+        info: &RecoveryInfo,
+    ) -> Result<Option<(i64, u64)>> {
+        let mut pending_head = None;
+        let mut epoch = info.replay_epoch;
+        let mut highest = 0;
+        for physical in reader.records() {
+            let physical = physical?;
+            let id = match physical.data {
+                RecordData::Begin { transaction_id, .. }
+                | RecordData::Operation { transaction_id, .. }
+                | RecordData::End { transaction_id, .. } => transaction_id,
+                RecordData::UpdateEpoch { epoch: next, .. }
+                    if physical.position >= info.replay_start =>
+                {
+                    epoch = next;
+                    continue;
+                }
+                // A selected V2 head need not have reached a stable KTL marker.
+                RecordData::TruncateHead { head, .. }
+                    if head == info.head && head.position > reader.start() =>
+                {
+                    pending_head = Some((physical.lsn, head.position));
+                    continue;
+                }
+                _ => continue,
+            };
+            highest = highest.max(id);
+            if physical.position < info.replay_start
+                || matches!(physical.data, RecordData::Begin { single: true, .. })
+            {
+                continue;
+            }
+            let record = Record {
+                lsn: physical.lsn,
+                kind: logical_kind(&physical.data)?,
+            };
+            let node = RecordNode::new(record, Some(KernelTransaction::replay_object(id)), None)?;
+            node.set_epoch(epoch);
+            self.map.admit(node)?;
+        }
+        let pending = self.map.pending();
+        if pending.len() != info.pending.len()
+            || pending.iter().any(|node| {
+                node.transaction_id()
+                    .is_none_or(|id| !info.pending.contains_key(&id))
+            })
+        {
+            return Err(Error::InvalidInput("missing recovered transaction Begin"));
+        }
+        if highest > 0 {
+            identity::replay(highest)?;
+        }
+        Ok(pending_head)
+    }
+}

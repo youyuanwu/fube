@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-//! Private implementation of the volatile transactional replicator.
+//! Private implementation of the transactional replicator.
 //!
 //! Native authority: Service Fabric 51a7703a1f83749a9234d3ceb4296d8622e42cca.
 //! Controlled lower/callback seams exercise algorithms without claiming native
@@ -16,6 +16,7 @@ pub(crate) mod copy_sender;
 mod group_commit_manager;
 pub(crate) mod identity;
 pub(crate) mod limits;
+mod log_manager;
 mod log_records_dispatcher;
 mod log_truncation_manager;
 pub(crate) mod map;

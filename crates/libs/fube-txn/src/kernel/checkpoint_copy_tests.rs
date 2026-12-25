@@ -1844,7 +1844,7 @@ use super::{
     provider::ProviderMode,
     registry::RegistrySettings,
     registry_codec::Metadata,
-    runtime::{RuntimeConfig, VolatileRuntime},
+    runtime::{ReplicaRuntime, RuntimeConfig, RuntimeStorage},
     version::Completion,
 };
 use crate::*;
@@ -1872,7 +1872,7 @@ struct Providers {
     state_pause: Mutex<Option<(Completion<()>, Completion<()>)>>,
     perform_gate: Mutex<Option<Completion<()>>>,
     weak: Weak<Self>,
-    runtime: Mutex<Weak<VolatileRuntime>>,
+    runtime: Mutex<Weak<ReplicaRuntime>>,
     objects: Mutex<BTreeMap<i64, Arc<Provider>>>,
     events: Mutex<Vec<(i64, String)>>,
     fail: Mutex<Option<(i64, String)>>,
@@ -2123,8 +2123,7 @@ impl IDataLossHandler for DataLoss {
         Box::pin(async { Ok(false) })
     }
 }
-type Created =
-    Arc<Mutex<Option<oneshot::Sender<(Arc<VolatileRuntime>, NativeRuntimeIntegration)>>>>;
+type Created = Arc<Mutex<Option<oneshot::Sender<(Arc<ReplicaRuntime>, NativeRuntimeIntegration)>>>>;
 struct Factory {
     memory_bytes: usize,
     throttle: u64,
@@ -2142,7 +2141,7 @@ struct Replica {
     providers: Arc<Providers>,
     rows: Vec<Metadata>,
     root: bool,
-    runtime: Mutex<Option<Arc<VolatileRuntime>>>,
+    runtime: Mutex<Option<Arc<ReplicaRuntime>>>,
 }
 impl IStatefulServiceFactory for Factory {
     fn create_replica(
@@ -2173,7 +2172,7 @@ impl IStatefulServiceReplica for Replica {
         _: Cancellation,
     ) -> ApiFuture<'_, Box<dyn IPrimaryReplicator>> {
         Box::pin(async move {
-            let runtime = VolatileRuntime::create(
+            let runtime = ReplicaRuntime::create(
                 partition,
                 self.native.clone(),
                 ReplicationEndpointOptions {
@@ -2198,7 +2197,7 @@ impl IStatefulServiceReplica for Replica {
                     }),
                     providers: vec![],
                     work_folder: PathBuf::from("/tmp/fube-copy"),
-                    memory_bytes: self.memory_bytes,
+                    storage: RuntimeStorage::Memory(self.memory_bytes),
                     data_loss: Arc::new(DataLoss),
                 },
             )?;
@@ -2246,7 +2245,7 @@ impl IOperationDataStream for GatedState {
 }
 struct Fixture {
     host: Arc<rap::Host>,
-    runtime: Arc<VolatileRuntime>,
+    runtime: Arc<ReplicaRuntime>,
     native: NativeRuntimeIntegration,
     providers: Arc<Providers>,
 }

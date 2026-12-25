@@ -1,6 +1,13 @@
 //! Transactional registration, name locks and provider lifecycle during replay.
+#[path = "registry_tests/durable.rs"]
+mod durable;
+
 use super::*;
-use crate::kernel::{point_provider::PointProvider, runtime::RuntimeConfig, version::Completion};
+use crate::kernel::{
+    point_provider::PointProvider,
+    runtime::{ReplicaRuntime, RuntimeConfig, RuntimeStorage},
+    version::Completion,
+};
 use fube_data::extensions::ReplicationEndpointOptions;
 use fube_rap_test_support as rap;
 use fube_runtime::{
@@ -43,6 +50,7 @@ impl IStateProvider2Factory for Factory {
             name: arguments.name.clone(),
             factory: self.weak.clone(),
             point: PointProvider::preinitialized(&arguments.name),
+            work: OnceLock::new(),
         });
         let mut state = self.state.lock().unwrap();
         state.arguments.push(arguments.clone());
@@ -56,6 +64,7 @@ struct Provider {
     name: String,
     factory: Weak<Factory>,
     point: Arc<PointProvider>,
+    work: OnceLock<PathBuf>,
 }
 impl Provider {
     fn event(&self, event: &str) {
@@ -110,10 +119,16 @@ impl IStateProvider2 for Provider {
     fn initialize(
         &self,
         owner: Weak<dyn ITransactionalReplicator>,
-        _: &Path,
+        path: &Path,
         children: Option<&[Arc<dyn IStateProvider2>]>,
     ) -> Result<()> {
-        let _owner = owner.upgrade().unwrap();
+        if owner.upgrade().unwrap().get_has_persisted_state() {
+            assert!(
+                path.is_dir(),
+                "persisted provider needs a work directory at Initialize"
+            );
+            self.work.set(path.to_owned()).unwrap();
+        }
         if let Some(children) = children {
             let factory = self.factory.upgrade().unwrap();
             let state = factory.state.lock().unwrap();
@@ -135,6 +150,14 @@ impl IStateProvider2 for Provider {
     fn recover_checkpoint(&self, _: Cancellation) -> ApiFuture<'_, ()> {
         Box::pin(async move {
             self.event("recover");
+            if let Some(work) = self.work.get() {
+                let current = work.join("current");
+                if work.join("next").try_exists()?
+                    || (current.try_exists()? && std::fs::read(current)? != b"checkpoint")
+                {
+                    return Err(Error::InvalidInput("unexpected provider checkpoint"));
+                }
+            }
             if self
                 .factory
                 .upgrade()
@@ -179,7 +202,18 @@ impl IStateProvider2 for Provider {
     }
     delegate!(prepare_checkpoint(lsn: i64) -> Result<()>);
     delegate!(perform_checkpoint(cancel: Cancellation) -> ApiFuture<'_, ()>);
-    delegate!(complete_checkpoint(cancel: Cancellation) -> ApiFuture<'_, ()>);
+    fn complete_checkpoint(&self, cancel: Cancellation) -> ApiFuture<'_, ()> {
+        let Some(work) = self.work.get() else {
+            return self.point.complete_checkpoint(cancel);
+        };
+        Box::pin(async move {
+            self.event("complete");
+            if work.join("next").try_exists()? {
+                std::fs::rename(work.join("next"), work.join("current"))?;
+            }
+            Ok(())
+        })
+    }
     delegate!(backup_checkpoint(path: PathBuf, cancel: Cancellation) -> ApiFuture<'_, ()>);
     delegate!(restore_checkpoint(path: PathBuf, cancel: Cancellation) -> ApiFuture<'_, ()>);
     delegate!(remove_state(cancel: Cancellation) -> ApiFuture<'_, ()>);
@@ -237,16 +271,20 @@ impl IDataLossHandler for DataLoss {
         Box::pin(async { Ok(false) })
     }
 }
-type Created = Arc<Mutex<Option<oneshot::Sender<Arc<VolatileRuntime>>>>>;
+type Created = Arc<Mutex<Option<oneshot::Sender<Arc<ReplicaRuntime>>>>>;
 struct ServiceFactory {
     native: NativeIntegrationProvider,
     providers: Arc<Factory>,
     created: Created,
+    storage: RuntimeStorage,
+    work_folder: PathBuf,
 }
 struct Service {
     native: NativeRuntimeIntegration,
     providers: Arc<Factory>,
     created: Created,
+    storage: RuntimeStorage,
+    work_folder: PathBuf,
 }
 impl IStatefulServiceFactory for ServiceFactory {
     fn create_replica(
@@ -261,6 +299,8 @@ impl IStatefulServiceFactory for ServiceFactory {
             native: self.native.capture(partition, id)?,
             providers: self.providers.clone(),
             created: self.created.clone(),
+            storage: self.storage,
+            work_folder: self.work_folder.clone(),
         }))
     }
 }
@@ -272,7 +312,7 @@ impl IStatefulServiceReplica for Service {
         _: Cancellation,
     ) -> ApiFuture<'_, Box<dyn IPrimaryReplicator>> {
         Box::pin(async move {
-            let runtime = VolatileRuntime::create(
+            let runtime = ReplicaRuntime::create(
                 partition,
                 self.native.clone(),
                 ReplicationEndpointOptions {
@@ -293,8 +333,8 @@ impl IStatefulServiceReplica for Service {
                         metadata: vec![],
                     }),
                     providers: vec![],
-                    work_folder: PathBuf::from("target/txn-registry"),
-                    memory_bytes: 8 * 1024 * 1024,
+                    work_folder: self.work_folder.clone(),
+                    storage: self.storage,
                     data_loss: Arc::new(DataLoss),
                 },
             )?;
@@ -320,7 +360,7 @@ impl IStatefulServiceReplica for Service {
 }
 struct Fixture {
     host: Arc<rap::Host>,
-    runtime: Arc<VolatileRuntime>,
+    runtime: Arc<ReplicaRuntime>,
     providers: Arc<Factory>,
 }
 impl Fixture {
@@ -328,6 +368,22 @@ impl Fixture {
         Self::replica(uuid::Uuid::new_v4(), 1, ReplicaRole::Primary).await
     }
     async fn replica(partition: uuid::Uuid, id: i64, role: ReplicaRole) -> Self {
+        Self::with_storage(
+            partition,
+            id,
+            role,
+            RuntimeStorage::Memory(8 * 1024 * 1024),
+            PathBuf::from("target/txn-registry"),
+        )
+        .await
+    }
+    async fn with_storage(
+        partition: uuid::Uuid,
+        id: i64,
+        role: ReplicaRole,
+        storage: RuntimeStorage,
+        work_folder: PathBuf,
+    ) -> Self {
         let providers = Factory::new();
         let input = providers.clone();
         let (send, receive) = oneshot::channel();
@@ -336,6 +392,8 @@ impl Fixture {
                 native,
                 providers: input,
                 created: Arc::new(Mutex::new(Some(send))),
+                storage,
+                work_folder,
             })
         })
         .await;

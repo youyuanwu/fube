@@ -1,4 +1,4 @@
-//! Private volatile runtime composition. Native TransactionalReplicator.cpp:
+//! Private runtime composition. Native TransactionalReplicator.cpp:
 //! 257–459 and StateManager.cpp:103–179,4797–4919. Public lower composition/owned futures are
 //! FUBE ADAPTATION; no lifecycle/rebase hook, new admission policy or upper binder.
 //! Host execution, not lower diagnostics, owns callback/admission capture.
@@ -11,15 +11,14 @@ use super::{
     identity,
     log_truncation_manager::LogTruncationManager,
     processor::KernelManager,
-    provider::ProviderDirectory,
     record::InformationEvent,
-    registry::{Registry, RegistrySettings},
+    registry::RegistrySettings,
     runtime_lower::RuntimeLower,
     runtime_owner::ProviderOwner,
     secondary_drain_manager::SecondaryDrainManager,
-    state_manager::StateManager,
+    state_manager::{RecoveredProviders, StateManager},
     status::Status,
-    transaction::{own, RetryRuntime},
+    transaction::own,
     version::Completion,
 };
 use crate::{
@@ -30,12 +29,51 @@ use fube_data::{
     extensions::{ReplicationEndpointOptions, StateProviderCapabilities},
     IStateProvider, IStateReplicator, Settings,
 };
+use fube_log::{Geometry, RvdWriter};
 use fube_runtime::{
     extensions::{ExecutionRuntime, NativeRuntimeIntegration},
-    IPrimaryReplicator, IStatefulServicePartition,
+    IPrimaryReplicator, IStatefulServicePartition, OpenMode,
 };
+use uuid::Uuid;
+
+#[derive(Clone, Copy)]
+pub(crate) enum RuntimeStorage {
+    Memory(usize),
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "public runtime remains volatile")
+    )]
+    Ktl {
+        mode: OpenMode,
+        container: Uuid,
+        stream: Uuid,
+    },
+}
+
+fn open_container(
+    folder: &Path,
+    mode: OpenMode,
+    container: Uuid,
+    stream: Uuid,
+) -> Result<RvdWriter> {
+    let path = folder.join("log");
+    match mode {
+        OpenMode::New => {
+            if std::fs::read_dir(folder)?.next().transpose()?.is_some() {
+                return Err(Error::InvalidInput("new replica directory is not empty"));
+            }
+            let mut log =
+                RvdWriter::create_sparse(&path, container, "V2", 256 << 20, Geometry::default())?;
+            // Recovery appends the single Recovered marker after provider Open.
+            crate::storage::PhysicalLogWriter::bootstrap(&mut log, stream)?;
+            Ok(log)
+        }
+        OpenMode::Existing => Ok(RvdWriter::resume(&path, container)?),
+        OpenMode::Invalid => Err(Error::InvalidInput("invalid open mode")),
+    }
+}
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicI64, Ordering},
         Arc, Mutex, OnceLock, Weak,
@@ -47,7 +85,7 @@ pub(crate) struct RuntimeConfig {
     pub(crate) registry: Option<RegistrySettings>,
     pub(crate) providers: Vec<(i64, Arc<dyn IStateProvider2>)>,
     pub(crate) work_folder: PathBuf,
-    pub(crate) memory_bytes: usize,
+    pub(crate) storage: RuntimeStorage,
     pub(crate) data_loss: Arc<dyn IDataLossHandler>,
 }
 #[cfg(test)]
@@ -60,16 +98,16 @@ pub(crate) enum ControlEvent {
     Closed,
     Aborted,
 }
-pub(crate) struct VolatileRuntime {
+pub(crate) struct ReplicaRuntime {
     #[cfg(test)]
     pub(crate) control_events: Mutex<Vec<ControlEvent>>,
     #[cfg(test)]
     pub(crate) copy_selection_pause: Mutex<Option<(Completion<()>, Completion<()>)>>,
     pub(super) secondary: SecondaryDrainManager,
     pub(super) checkpoints: Arc<CheckpointManager>,
-    pub(super) state_manager: StateManager,
+    pub(super) state_manager: Arc<StateManager>,
     #[cfg(test)]
-    pub(crate) registry: Arc<Registry>,
+    pub(crate) registry: Arc<super::registry::Registry>,
     #[cfg(test)]
     pub(crate) role_events: Mutex<Vec<String>>,
     weak: Weak<Self>,
@@ -79,7 +117,8 @@ pub(crate) struct VolatileRuntime {
     pub(crate) closing_lower: AtomicBool,
     pub(crate) logging: Mutex<Option<Arc<RuntimeLower>>>,
     native: NativeRuntimeIntegration,
-    memory_bytes: usize,
+    storage: RuntimeStorage,
+    recovered: Mutex<Option<RecoveredProviders>>,
     providers: Vec<(i64, Arc<dyn IStateProvider2>)>,
     data_loss: Arc<dyn IDataLossHandler>,
     life: tokio::sync::Mutex<()>,
@@ -91,13 +130,13 @@ pub(crate) struct VolatileRuntime {
     pub(crate) provider_fault_reports: AtomicI64,
     pub(crate) fault_reports: AtomicI64,
 }
-struct Adapter(Weak<VolatileRuntime>);
+struct Adapter(Weak<ReplicaRuntime>);
 impl Adapter {
-    fn runtime(&self) -> Result<Arc<VolatileRuntime>> {
+    fn runtime(&self) -> Result<Arc<ReplicaRuntime>> {
         self.0.upgrade().ok_or_else(|| Status::ObjectClosed.error())
     }
 }
-impl VolatileRuntime {
+impl ReplicaRuntime {
     pub(crate) fn create(
         partition: Arc<dyn IStatefulServicePartition>,
         native: NativeRuntimeIntegration,
@@ -118,29 +157,26 @@ impl VolatileRuntime {
             Some(settings) => (Some(settings.factory), Some(settings.metadata)),
             None => (None, None),
         };
-        let registry = Registry::new(metadata, &config.providers)?;
-        let directory =
-            ProviderDirectory::preinitialized(config.providers.clone(), Some(registry.clone()))?;
-        registry.metadata.bind(&directory);
-        directory.set_local_callbacks(registry.clone());
-        let manager = KernelManager::fresh(directory, Arc::new(RetryRuntime::default()));
-        manager.fence_application();
-        let owner = Arc::new(ProviderOwner {
-            manager: manager.clone(),
-            registry: registry.clone(),
-            partition: partition.clone(),
-            opened: AtomicBool::new(false),
-            ready: AtomicBool::new(false),
-            read_after: AtomicI64::new(i64::MAX),
-        });
+        let persisted = matches!(config.storage, RuntimeStorage::Ktl { .. });
+        if persisted
+            && (factory.is_none()
+                || !config.providers.is_empty()
+                || metadata.as_ref().is_some_and(|rows| !rows.is_empty()))
+        {
+            return Err(Error::InvalidInput(
+                "durable Open requires a factory and an empty registry",
+            ));
+        }
+        let owner = ProviderOwner::new(partition.clone(), metadata, &config.providers, persisted)?;
+        let manager = &owner.manager;
         let identity = native.identity();
         let runtime = Arc::new_cyclic(|weak| Self {
             #[cfg(test)]
             control_events: Mutex::new(Vec::new()),
             #[cfg(test)]
             copy_selection_pause: Mutex::new(None),
-            secondary: SecondaryDrainManager::new(owner.clone(), config.memory_bytes),
-            checkpoints: CheckpointManager::new(weak.clone(), policy),
+            secondary: SecondaryDrainManager::new(owner.clone()),
+            checkpoints: CheckpointManager::new(manager, policy),
             state_manager: StateManager::new(
                 owner.clone(),
                 factory,
@@ -148,7 +184,7 @@ impl VolatileRuntime {
                 config.work_folder,
             ),
             #[cfg(test)]
-            registry: registry.clone(),
+            registry: owner.registry.clone(),
             #[cfg(test)]
             role_events: Mutex::new(Vec::new()),
             weak: weak.clone(),
@@ -158,7 +194,8 @@ impl VolatileRuntime {
             closing_lower: AtomicBool::new(false),
             logging: Mutex::new(None),
             native: native.clone(),
-            memory_bytes: config.memory_bytes,
+            storage: config.storage,
+            recovered: Mutex::new(None),
             providers: config.providers,
             data_loss: config.data_loss,
             life: tokio::sync::Mutex::new(()),
@@ -178,7 +215,7 @@ impl VolatileRuntime {
             endpoint,
             settings.clone(),
             StateProviderCapabilities {
-                supports_copy_until_latest_lsn: true,
+                supports_copy_until_latest_lsn: !persisted,
             },
         )?;
         let state = lower.get_state_replicator();
@@ -188,14 +225,6 @@ impl VolatileRuntime {
         let _ = runtime.lower.set(state);
         let _ = runtime.lower_primary.set(lower);
         *runtime.logging.lock().unwrap() = Some(logging);
-        let weak = Arc::downgrade(&owner);
-        manager.set_write_access(Arc::new(move || {
-            weak.upgrade()
-                .ok_or_else(|| Status::ObjectClosed.error())?
-                .writable()
-        }));
-        registry.bind(Arc::downgrade(&runtime));
-        manager.bind_checkpoints(&runtime.checkpoints);
         let weak = Arc::downgrade(&runtime);
         manager.faults.set_hook(Arc::new(move |_| {
             if let Some(runtime) = weak.upgrade() {
@@ -211,13 +240,16 @@ impl VolatileRuntime {
         Ok(runtime)
     }
     fn shared(&self) -> Arc<Self> {
-        self.weak.upgrade().expect("owned volatile runtime")
+        self.weak.upgrade().expect("owned replica runtime")
     }
     pub(super) fn is_closing(&self) -> bool {
         self.terminal_started.load(Ordering::Acquire) || self.closing_lower.load(Ordering::Acquire)
     }
-    pub(crate) fn request_group_commit(&self) {
-        self.logging().request_group(self.owner.manager.clone());
+    pub(super) fn require_copy_support(&self) -> Result<()> {
+        match self.storage {
+            RuntimeStorage::Memory(_) => Ok(()),
+            RuntimeStorage::Ktl { .. } => Err(Status::NotImplemented.error()),
+        }
     }
     pub(crate) fn identity(&self) -> (uuid::Uuid, i64) {
         let identity = self.native.identity();
@@ -261,12 +293,33 @@ impl VolatileRuntime {
     }
     pub(crate) async fn open(&self, cancellation: Cancellation) -> Result<()> {
         let _life = self.life.lock().await;
-        self.owner.manager.open_memory(self.memory_bytes)?;
-        self.owner.opened.store(true, Ordering::Release); // callback-ready, NOT app-ready
-        self.owner.manager.open_cleanup_gate();
-        self.owner
-            .read_after
-            .store(self.owner.manager.tail(), Ordering::Release);
+        match self.storage {
+            RuntimeStorage::Memory(bytes) => self.owner.manager.open_memory(bytes)?,
+            RuntimeStorage::Ktl {
+                mode,
+                container,
+                stream,
+            } => {
+                let owner = self.owner.clone();
+                let state = self.state_manager.clone();
+                let checkpoints = self.checkpoints.clone();
+                let recovered = tokio::task::spawn_blocking(move || {
+                    let log = open_container(&state.work_folder, mode, container, stream)?;
+                    tokio::runtime::Handle::current().block_on(KernelManager::recover_durable(
+                        log,
+                        stream,
+                        owner,
+                        state,
+                        checkpoints,
+                    ))
+                })
+                .await
+                .map_err(|_| Error::Closed.uncertain())??;
+                *self.recovered.lock().unwrap() = Some(recovered);
+                return Ok(());
+            }
+        }
+        self.owner.open_for_callbacks();
         let result = self.state_manager.open(&self.providers, cancellation).await;
         if result.is_err() {
             self.owner.manager.close_cleanup_gate().await;
@@ -420,6 +473,7 @@ impl VolatileRuntime {
         self.owner.manager.close_cleanup_gate().await;
         self.owner.manager.cleanup_pending_operations();
         self.state_manager.close(cancellation).await?;
+        self.recovered.lock().unwrap().take();
         self.owner.opened.store(false, Ordering::Release);
         Ok(())
     }
@@ -430,8 +484,9 @@ impl VolatileRuntime {
         let drained = self.secondary.wait_for_drain().await;
         self.checkpoints.stop().await;
         // LoggingReplicatorImpl::CloseAsync leaves RemovingState as the final record.
-        let processed = if crate::ITransactionManager::get_role(self.owner.manager.as_ref())
-            == ReplicaRole::None
+        let processed = if !self.owner.opened.load(Ordering::Acquire)
+            || crate::ITransactionManager::get_role(self.owner.manager.as_ref())
+                == ReplicaRole::None
         {
             Ok(())
         } else {
@@ -510,7 +565,9 @@ impl IStateProvider for Adapter {
         let runtime = self.runtime()?;
         let manager = &runtime.owner.manager;
         let tail = manager.tail();
-        let memory = manager.memory().unwrap();
+        let memory = manager
+            .memory()
+            .ok_or_else(|| Status::NotImplemented.error())?;
         let memory = memory.lock().unwrap();
         let (_, _, head, head_epoch) = memory.head_identity();
         let data = CopyContext {
@@ -529,11 +586,9 @@ impl IStateProvider for Adapter {
         upto: i64,
         context: Option<Arc<dyn fube_data::IOperationDataStream>>,
     ) -> Result<Arc<dyn fube_data::IOperationDataStream>> {
-        Ok(LazyCopy::new(
-            Arc::downgrade(&self.runtime()?),
-            upto,
-            context,
-        ))
+        let runtime = self.runtime()?;
+        runtime.require_copy_support()?;
+        Ok(LazyCopy::new(Arc::downgrade(&runtime), upto, context))
     }
 }
 struct ContextStream(Mutex<Option<OperationData>>);

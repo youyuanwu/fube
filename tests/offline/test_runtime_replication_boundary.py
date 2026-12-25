@@ -67,6 +67,7 @@ class RuntimeReplicationBoundary(unittest.TestCase):
         store = self.normal_dependencies(self.ids["fube-store"])
         self.assertIn(self.ids["fube-txn"], store)
         self.assertNotIn(self.ids["fube-data"], store)
+        self.assertNotIn(log, store)
         package = next(p for p in self.metadata["packages"] if p["name"] == "fube-txn")
         for dependency in package["dependencies"]:
             self.assertNotIn("qualification", dependency["features"])

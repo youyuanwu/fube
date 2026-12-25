@@ -1,0 +1,303 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+//! SF LogManager.h:151-189 and PhysicalLogWriter.cpp:349-496,558-823.
+//! The caller serializes insertion and flush requests with LSN ordering.
+//! Only a completed prefix can enter dispatch, even when another flush
+//! is requested while the writer is outside the lock performing I/O.
+
+mod durable;
+
+use super::{
+    checkpoint::PhysicalRecord,
+    checkpoint_manager::CheckpointManager,
+    memory_log::{MemoryLog, ProgressEntry},
+    operation_processor::FaultState,
+    processor::{Activity, KernelManager},
+    record::{InformationEvent, RecordKind},
+    registry::{DurableRegistry, Registry},
+    status::Status,
+    version::Completion,
+};
+use crate::{
+    storage::{AsyncPhysicalLogWriter, StateManagerCheckpoint},
+    Result,
+};
+use std::sync::{atomic::Ordering, Arc, Mutex};
+use tokio::sync::Notify;
+
+pub(super) enum Flush {
+    Idle,
+    Dispatch,
+    Drain,
+}
+
+pub(super) struct DurableLog {
+    pub(super) writer: AsyncPhysicalLogWriter,
+    pub(super) registry: Arc<Registry>,
+    pub(super) files: StateManagerCheckpoint,
+    pub(super) checkpoints: Arc<CheckpointManager>,
+    pub(super) vector: Vec<ProgressEntry>,
+    pub(super) pending_head: Option<(i64, u64)>,
+}
+
+struct Frame {
+    after: usize,
+    requested: bool,
+    kind: PhysicalRecord,
+    begin: u64,
+    stable: i64,
+    completion: Completion<()>,
+}
+
+struct KLogManager {
+    writer: Option<AsyncPhysicalLogWriter>,
+    running: bool,
+    checkpoints: Arc<CheckpointManager>,
+    registry: Arc<DurableRegistry>,
+    last_begin: u64,
+    vector: Vec<ProgressEntry>,
+    pending_head: Option<(i64, u64)>,
+    frame: Option<Frame>,
+}
+
+#[derive(Default)]
+struct Writer {
+    ordered: Vec<Arc<Activity>>,
+    flushed: usize,
+    requested: usize,
+    flushed_lsn: i64,
+    durable: Option<Box<KLogManager>>,
+}
+
+impl Writer {
+    fn release_before(&mut self, position: u64) {
+        let old = self.ordered.len();
+        self.ordered.retain(|activity| {
+            activity.physical_position.load(Ordering::Acquire) >= position
+                || !activity.flush.is_completed()
+                || !activity.processing.is_completed()
+        });
+        let removed = old - self.ordered.len();
+        self.flushed -= removed;
+        self.requested -= removed;
+        if let Some(disk) = &mut self.durable {
+            if let Some(frame) = &mut disk.frame {
+                frame.after -= removed;
+            }
+            disk.pending_head = None;
+        }
+    }
+
+    fn publish(&mut self, manager: &KernelManager, count: usize, result: Result<()>) -> bool {
+        let end = self.flushed + count;
+        assert!(end <= self.requested);
+        let batch = self.ordered[self.flushed..end].to_vec();
+        self.flushed = end;
+        if result.is_ok() {
+            if let Some(last) = batch.last() {
+                self.flushed_lsn = last.node.lsn();
+            }
+            if let Some(disk) = &mut self.durable {
+                disk.observe_epochs(&batch);
+            }
+        }
+        manager.enqueue_flushed(batch, result)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct LogManager {
+    state: Mutex<Writer>,
+    // Checkpoint and copy callbacks also need the memory reader while the
+    // writer is selecting a barrier. Keep reader acquisition independent.
+    memory: Mutex<Option<Arc<Mutex<MemoryLog>>>>,
+    changed: Notify,
+}
+
+impl LogManager {
+    pub(super) fn memory(&self) -> Option<Arc<Mutex<MemoryLog>>> {
+        self.memory.lock().unwrap().clone()
+    }
+
+    pub(super) fn install_memory(&self, memory: MemoryLog) {
+        let mut state = self.state.lock().unwrap();
+        assert!(state.durable.is_none());
+        let mut installed = self.memory.lock().unwrap();
+        if installed.is_some() {
+            // Full copy replaces the previous generation, unlike bootstrap
+            // which has already dispatched its initial epoch and barrier.
+            *state = Writer::default();
+        }
+        state.flushed_lsn = memory.flushed_lsn;
+        *installed = Some(Arc::new(Mutex::new(memory)));
+        self.changed.notify_waiters();
+    }
+
+    pub(super) fn install_durable(&self, storage: DurableLog, tail: i64) {
+        let mut state = self.state.lock().unwrap();
+        assert!(state.durable.is_none() && self.memory().is_none());
+        let last_begin = storage.files.begin_position();
+        let registry = Arc::new(DurableRegistry {
+            files: Mutex::new(Some(storage.files)),
+            marked: Mutex::new(None),
+        });
+        assert!(
+            storage.registry.durable.set(registry.clone()).is_ok(),
+            "registry already bound"
+        );
+        state.flushed_lsn = tail;
+        state.durable = Some(Box::new(KLogManager {
+            writer: Some(storage.writer),
+            running: false,
+            registry,
+            checkpoints: storage.checkpoints,
+            last_begin,
+            vector: storage.vector,
+            pending_head: storage.pending_head,
+            frame: None,
+        }));
+    }
+
+    pub(super) fn records(&self) -> Vec<Arc<Activity>> {
+        self.state.lock().unwrap().ordered.clone()
+    }
+
+    pub(super) fn insert_buffered_record(&self, activity: Arc<Activity>) {
+        self.state.lock().unwrap().ordered.push(activity);
+    }
+
+    pub(super) fn insert_checkpoint(
+        &self,
+        kind: PhysicalRecord,
+        begin: u64,
+        stable: i64,
+    ) -> Result<Option<Completion<()>>> {
+        if let Some(memory) = self.memory() {
+            let mut memory = memory.lock().unwrap();
+            match kind {
+                PhysicalRecord::EndCheckpoint => memory.end_checkpoint()?,
+                PhysicalRecord::CompleteCheckpoint => memory.complete_checkpoint()?,
+            }
+            return Ok(None);
+        }
+        self.buffer_checkpoint_frame(kind, begin, stable).map(Some)
+    }
+
+    pub(super) fn publish_ended_checkpoint(&self) {
+        if let Some(memory) = self.memory() {
+            let mut memory = memory.lock().unwrap();
+            if memory.writer_error().is_none() {
+                memory.publish_ended_checkpoint();
+            }
+        }
+    }
+
+    pub(super) fn insert_logical(&self, activity: Arc<Activity>) -> bool {
+        // Memory assigns positions on insert. KTL checks the barrier in
+        // the drain, when the writer has reached the corresponding bytes.
+        let checkpoint = self.memory().is_some_and(|memory| {
+            Self::write_logical(&mut memory.lock().unwrap(), &activity);
+            matches!(activity.node.record().kind, RecordKind::Barrier { .. })
+                && activity.io_error.lock().unwrap().is_none()
+        });
+        self.insert_buffered_record(activity);
+        checkpoint
+    }
+
+    // The lower already assigned this LSN. A writer failure is a failed
+    // flush of an owned record, not rejected replication admission.
+    pub(super) fn write_logical(memory: &mut MemoryLog, activity: &Activity) {
+        let position = memory.tail_position;
+        match memory.append_logical(activity.node.clone()) {
+            Ok(()) => activity
+                .physical_position
+                .store(position, Ordering::Release),
+            Err(error) => {
+                memory.fail_writer(error.clone());
+                *activity.io_error.lock().unwrap() = Some(error);
+            }
+        }
+    }
+
+    pub(super) fn information(&self, event: InformationEvent, activity: &Activity) -> Result<()> {
+        if let Some(memory) = self.memory() {
+            let mut memory = memory.lock().unwrap();
+            activity
+                .physical_position
+                .store(memory.tail_position, Ordering::Release);
+            memory.information(event)?;
+        } else if matches!(
+            event,
+            InformationEvent::Closed | InformationEvent::RemovingState
+        ) {
+            if let Some(disk) = &self.state.lock().unwrap().durable {
+                disk.checkpoints.fence_terminal()?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn physical_truncate(&self, position: u64) -> Result<bool> {
+        let mut state = self.state.lock().unwrap();
+        let memory = self.memory().ok_or_else(|| Status::ObjectClosed.error())?;
+        if !memory
+            .lock()
+            .unwrap()
+            .physical_truncate_selected(position)?
+        {
+            return Ok(false);
+        }
+        state.release_before(position);
+        Ok(true)
+    }
+
+    pub(super) async fn wait_flushed(&self, upto: i64, faults: &FaultState) -> Result<()> {
+        loop {
+            let changed = self.changed.notified();
+            if let Some(error) = faults.log_error() {
+                return Err(error);
+            }
+            if self.state.lock().unwrap().flushed_lsn >= upto {
+                return Ok(());
+            }
+            changed.await;
+        }
+    }
+
+    pub(super) fn flush(&self, manager: &KernelManager, result: Result<()>) -> Flush {
+        let mut state = self.state.lock().unwrap();
+        let start = state.requested;
+        state.requested = state.ordered.len();
+        if state.durable.is_some() {
+            return state.request_durable_flush(start, result);
+        }
+        let batch = &state.ordered[state.flushed..state.requested];
+        let failed = manager
+            .faults
+            .log_error()
+            .or_else(|| result.err())
+            .or_else(|| {
+                batch
+                    .iter()
+                    .find_map(|a| a.io_error.lock().unwrap().clone())
+            });
+        if let Some(memory) = self.memory() {
+            let mut memory = memory.lock().unwrap();
+            if let Some(error) = &failed {
+                memory.fail_writer(error.clone());
+            } else {
+                memory.flush();
+            }
+        }
+        let count = batch.len();
+        let launch = state.publish(manager, count, failed.map_or(Ok(()), Err));
+        drop(state);
+        self.changed.notify_waiters();
+        if launch {
+            Flush::Dispatch
+        } else {
+            Flush::Idle
+        }
+    }
+}

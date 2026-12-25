@@ -1,14 +1,14 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-//! Standalone, blocking V2 physical log and State Manager registry checkpoints.
+//! Standalone V2 physical log and State Manager registry checkpoints.
 //!
 //! These APIs do not construct a replica or establish quorum. Provider callbacks
 //! run only through explicit [`RecoveredProviders::recover`].
 //! The runtime's volatile profile is unchanged. [`StateManagerCheckpoint`]
 //! publishes registry files separately from the KTL log. Log positions are zero-based logical
-//! stream bytes, not RVD addresses. Only an explicit [`PhysicalLogWriter::flush`]
-//! marks a batch for recovery.
+//! stream bytes, not RVD addresses. File work is blocking unless submitted
+//! through [`AsyncPhysicalLogWriter`].
 
 mod checkpoint;
 mod checkpoint_files;
@@ -26,7 +26,7 @@ pub use checkpoint::StateManagerCheckpoint;
 pub use checkpoint_files::CheckpointFiles;
 pub use reader::PhysicalLogReader;
 pub use recovery::{Recovery, RecoveryInfo, RecoveryOperation, RecoveryPlan};
-pub use writer::PhysicalLogWriter;
+pub use writer::{AsyncPhysicalLogWriter, PhysicalLogWriter};
 
 use crate::{Epoch, OperationData, TransactionId};
 

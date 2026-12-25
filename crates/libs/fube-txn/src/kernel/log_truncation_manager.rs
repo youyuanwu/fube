@@ -1,11 +1,15 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-//! SF LogTruncationManager.cpp:106-462. The volatile log assigns positions
-//! on append, so its tail already includes buffered and unflushed bytes.
+//! SF LogTruncationManager.cpp:106-462. Use byte positions, not logical LSNs.
 
-use super::{map::TransactionMap, memory_log::MemoryLog, status::Status};
+use super::{
+    map::{RecordNode, TransactionMap},
+    memory_log::MemoryLog,
+    status::Status,
+};
 use crate::{Result, TransactionId, VolatileLogSettings};
+use std::sync::Arc;
 
 pub(super) struct LogTruncationManager {
     checkpoint: u64,
@@ -44,23 +48,22 @@ impl LogTruncationManager {
         self.checkpoint / 50
     }
 
-    pub(super) fn should_checkpoint(&self, log: &MemoryLog) -> bool {
-        log.completed
-            .as_ref()
-            .is_some_and(|cp| log.tail_position - cp.begin_position > self.checkpoint)
+    pub(super) fn checkpoint_due(&self, tail: u64, begin: u64) -> bool {
+        tail.saturating_sub(begin) > self.checkpoint
     }
 
     pub(super) fn old_transactions(
         &self,
-        log: &MemoryLog,
+        tail: u64,
         map: &TransactionMap,
+        position: impl Fn(&Arc<RecordNode>) -> Option<u64>,
     ) -> Vec<TransactionId> {
-        let Some(cutoff) = log.tail_position.checked_sub(self.checkpoint / 2) else {
+        let Some(cutoff) = tail.checked_sub(self.checkpoint / 2) else {
             return Vec::new();
         };
         map.pending()
             .into_iter()
-            .take_while(|node| log.position_of(node).is_some_and(|pos| pos < cutoff))
+            .take_while(|node| position(node).is_some_and(|pos| pos < cutoff))
             .filter_map(|node| node.transaction_id())
             .collect()
     }
@@ -70,18 +73,32 @@ impl LogTruncationManager {
     }
 
     pub(super) fn truncation_candidate(&self, log: &MemoryLog) -> Option<u64> {
-        let head = log.head_identity().0;
-        let anchor = log.completed.as_ref()?.reader_position;
-        if log.tail_position - head < self.truncate {
+        self.select_head(
+            log.head_identity().0,
+            log.tail_position,
+            log.completed.as_ref()?.reader_position,
+            log.index_positions()
+                .rev()
+                .filter(|&p| p < log.flushed_position),
+        )
+    }
+
+    pub(super) fn select_head(
+        &self,
+        head: u64,
+        tail: u64,
+        anchor: u64,
+        mut newest_first: impl Iterator<Item = u64>,
+    ) -> Option<u64> {
+        if tail - head < self.truncate {
             return None;
         }
         // Preserve the completed checkpoint's earliest pending Begin. Live
         // readers delay physical reclamation, not this logical selection.
-        log.index_positions().rev().find(|&position| {
+        newest_first.find(|&position| {
             position < anchor
-                && position < log.flushed_position
                 && position.saturating_sub(head) >= self.checkpoint / 2
-                && log.tail_position - position >= self.minimum
+                && tail - position >= self.minimum
         })
     }
 }

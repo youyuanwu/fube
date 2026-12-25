@@ -7,16 +7,17 @@
 
 use super::{
     copy_codec::{epoch_key, CopyMetadata},
+    log_manager::{DurableLog, Flush, LogManager},
     map::{RecordNode, TransactionMap},
     memory_log::{MemoryLog, ProgressEntry},
     operation_processor::FaultState,
-    processor::{Activity, ProcessingRole},
+    processor::{Activity, KernelManager, ProcessingRole},
     record::{InformationEvent, Record, RecordKind},
     status::Status,
 };
 use crate::{Epoch, Error, Result, SequenceNumber};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     sync::{atomic::Ordering, Arc, Mutex},
 };
 use tokio::sync::Notify;
@@ -25,9 +26,7 @@ struct LogState {
     tail: SequenceNumber,
     epoch: Epoch,
     epoch_lsn: SequenceNumber,
-    ordered: Vec<Arc<Activity>>,
     queue: BTreeMap<SequenceNumber, Arc<Activity>>,
-    flushed: usize,
 }
 
 impl LogState {
@@ -36,45 +35,14 @@ impl LogState {
             tail,
             epoch,
             epoch_lsn,
-            ordered: Vec::new(),
             queue: BTreeMap::new(),
-            flushed: 0,
         }
-    }
-
-    fn insert_physical(&mut self, map: &TransactionMap, activity: &Arc<Activity>) -> Result<()> {
-        map.admit(activity.node.clone())?;
-        self.ordered.push(activity.clone());
-        Ok(())
-    }
-
-    fn release_before(&mut self, memory: &MemoryLog, physical_head: u64) {
-        let retained: BTreeSet<_> = memory
-            .entries
-            .iter()
-            .filter_map(|entry| entry.logical.as_ref().map(Arc::as_ptr))
-            .collect();
-        let old_flushed = self.flushed;
-        let mut index = 0;
-        self.ordered.retain(|activity| {
-            let keep = index >= old_flushed
-                || !activity.flush.is_completed()
-                || !activity.processing.is_completed()
-                || (matches!(
-                    activity.node.record().kind,
-                    RecordKind::BeginCheckpoint | RecordKind::Information(_)
-                ) && activity.physical_position.load(Ordering::Acquire) >= physical_head)
-                || retained.contains(&Arc::as_ptr(&activity.node));
-            index += 1;
-            keep
-        });
-        self.flushed -= index - self.ordered.len();
     }
 }
 
 pub(super) struct ReplicatedLogManager {
     state: Mutex<LogState>,
-    memory: Mutex<Option<Arc<Mutex<MemoryLog>>>>,
+    pub(super) inner: LogManager,
     changed: Notify,
 }
 
@@ -86,9 +54,20 @@ impl ReplicatedLogManager {
         };
         Self {
             state: Mutex::new(LogState::new(tail, epoch, 0)),
-            memory: Mutex::new(None),
+            inner: LogManager::default(),
             changed: Notify::new(),
         }
+    }
+
+    pub(super) fn restore_progress(&self, tail: i64, vector: &[ProgressEntry]) {
+        let mut state = self.state.lock().unwrap();
+        let last = vector.last().expect("validated V2 progress vector");
+        *state = LogState::new(tail, last.epoch, last.lsn);
+    }
+
+    pub(super) fn install_durable(&self, storage: DurableLog) {
+        let state = self.state.lock().unwrap();
+        self.inner.install_durable(storage, state.tail);
     }
 
     pub(super) fn tail(&self) -> SequenceNumber {
@@ -100,11 +79,6 @@ impl ReplicatedLogManager {
     }
 
     #[cfg(test)]
-    pub(super) fn records(&self) -> Vec<Arc<Activity>> {
-        self.state.lock().unwrap().ordered.clone()
-    }
-
-    #[cfg(test)]
     pub(super) fn queued_lsns(&self) -> Vec<SequenceNumber> {
         self.state.lock().unwrap().queue.keys().copied().collect()
     }
@@ -112,11 +86,9 @@ impl ReplicatedLogManager {
     pub(super) async fn processing_drained(&self) {
         let records = {
             let log = self.state.lock().unwrap();
-            log.ordered
-                .iter()
-                .chain(log.queue.values())
-                .cloned()
-                .collect::<Vec<_>>()
+            let mut records = self.inner.records();
+            records.extend(log.queue.values().cloned());
+            records
         };
         for activity in records {
             if !matches!(
@@ -140,22 +112,14 @@ impl ReplicatedLogManager {
         }
     }
 
-    pub(super) fn memory(&self) -> Option<Arc<Mutex<MemoryLog>>> {
-        self.memory.lock().unwrap().clone()
-    }
-
-    pub(super) fn install_memory(&self, memory: MemoryLog) {
-        *self.memory.lock().unwrap() = Some(Arc::new(Mutex::new(memory)));
-    }
-
-    pub(super) fn reset_copy(&self, metadata: &CopyMetadata, capacity: usize) -> Result<()> {
-        let mut memory = MemoryLog::new(capacity)?;
-        memory.periodic_times = self
+    pub(super) fn reset_copy(&self, metadata: &CopyMetadata) -> Result<()> {
+        let mut memory = self
+            .inner
             .memory()
             .ok_or_else(|| Status::ObjectClosed.error())?
             .lock()
             .unwrap()
-            .periodic_times;
+            .new_copy_log()?;
         memory.indexing(metadata.starting, metadata.starting_epoch)?;
         memory.tail_lsn = metadata.starting;
         memory.vector = metadata.vector.clone();
@@ -166,13 +130,16 @@ impl ReplicatedLogManager {
             metadata.starting_epoch,
             metadata.starting,
         );
-        self.install_memory(memory);
+        self.inner.install_memory(memory);
         Ok(())
     }
 
     pub(super) fn index_if_needed(&self, interval: u64) -> Result<()> {
         let log = self.state.lock().unwrap();
-        let memory = self.memory().ok_or_else(|| Status::ObjectClosed.error())?;
+        let memory = self
+            .inner
+            .memory()
+            .ok_or_else(|| Status::ObjectClosed.error())?;
         let mut memory = memory.lock().unwrap();
         if memory
             .latest_index()
@@ -185,14 +152,14 @@ impl ReplicatedLogManager {
     }
 
     pub(super) fn physical_truncate(&self, position: u64) -> Result<bool> {
-        let mut log = self.state.lock().unwrap();
-        let memory = self.memory().ok_or_else(|| Status::ObjectClosed.error())?;
-        let mut memory = memory.lock().unwrap();
-        if !memory.physical_truncate_selected(position)? {
-            return Ok(false);
-        }
-        log.release_before(&memory, position);
-        Ok(true)
+        let _order = self.state.lock().unwrap();
+        self.inner.physical_truncate(position)
+    }
+
+    fn insert_physical(&self, map: &TransactionMap, activity: &Arc<Activity>) -> Result<()> {
+        map.admit(activity.node.clone())?;
+        self.inner.insert_buffered_record(activity.clone());
+        Ok(())
     }
 
     pub(super) fn insert_checkpoint<T>(
@@ -200,11 +167,11 @@ impl ReplicatedLogManager {
         map: &TransactionMap,
         create: impl FnOnce(i64) -> Result<Option<(Arc<Activity>, T)>>,
     ) -> Result<Option<(Arc<Activity>, T)>> {
-        let mut log = self.state.lock().unwrap();
+        let log = self.state.lock().unwrap();
         let Some((activity, result)) = create(log.tail)? else {
             return Ok(None);
         };
-        log.insert_physical(map, &activity)?;
+        self.insert_physical(map, &activity)?;
         Ok(Some((activity, result)))
     }
 
@@ -214,7 +181,7 @@ impl ReplicatedLogManager {
         role: ProcessingRole,
         event: InformationEvent,
     ) -> Result<Arc<Activity>> {
-        let mut log = self.state.lock().unwrap();
+        let log = self.state.lock().unwrap();
         let node = RecordNode::new(
             Record {
                 lsn: log.tail,
@@ -224,15 +191,8 @@ impl ReplicatedLogManager {
             None,
         )?;
         let activity = Activity::new(node, role == ProcessingRole::Primary);
-        if let Some(memory) = self.memory() {
-            let mut memory = memory.lock().unwrap();
-            activity
-                .physical_position
-                .store(memory.tail_position, Ordering::Release);
-            memory.information(event)?;
-            memory.flush();
-        }
-        log.insert_physical(map, &activity)?;
+        self.inner.information(event, &activity)?;
+        self.insert_physical(map, &activity)?;
         Ok(activity)
     }
 
@@ -258,19 +218,11 @@ impl ReplicatedLogManager {
         }
 
         let mut errors = Vec::new();
-        let memory = self.memory();
         let mut next = Some(activity);
         while let Some(record) = next {
             log.tail = record.node.lsn();
-            let barrier = matches!(record.node.record().kind, RecordKind::Barrier { .. });
-            if let Some(memory) = &memory {
-                Self::write_logical(&mut memory.lock().unwrap(), &record);
-            }
-            let checkpoint =
-                barrier && record.io_error.lock().unwrap().is_none() && !faults.is_closing();
-            log.ordered.push(record);
-            if checkpoint {
-                if let Err(error) = Self::buffer_checkpoint(&mut log, map, &checkpoint_on_barrier) {
+            if self.inner.insert_logical(record) && !faults.is_closing() {
+                if let Err(error) = self.buffer_checkpoint(log.tail, map, &checkpoint_on_barrier) {
                     errors.push(error);
                 }
             }
@@ -287,22 +239,14 @@ impl ReplicatedLogManager {
         Ok(())
     }
 
-    // The lower has already assigned this LSN. A writer failure must flow
-    // through flush and processing, never back out as rejected admission.
-    fn write_logical(memory: &mut MemoryLog, activity: &Activity) {
-        if let Err(error) = memory.append_logical(activity.node.clone()) {
-            memory.fail_writer(error.clone());
-            *activity.io_error.lock().unwrap() = Some(error);
-        }
-    }
-
     fn buffer_checkpoint(
-        log: &mut LogState,
+        &self,
+        tail: i64,
         map: &TransactionMap,
         checkpoint_on_barrier: impl Fn(i64) -> Result<Option<Arc<Activity>>>,
     ) -> Result<()> {
-        if let Some(begin) = checkpoint_on_barrier(log.tail)? {
-            log.insert_physical(map, &begin)?;
+        if let Some(begin) = checkpoint_on_barrier(tail)? {
+            self.insert_physical(map, &begin)?;
             begin.replication.complete(Ok(()));
         }
         Ok(())
@@ -351,7 +295,7 @@ impl ReplicatedLogManager {
         let activity = Activity::new(node, role == ProcessingRole::Primary);
         // A local epoch is not an assigned V1 operation. Reject pressure
         // before publishing any part of the marker or progress vector.
-        let memory = self.memory();
+        let memory = self.inner.memory();
         let mut memory = memory.as_ref().map(|memory| memory.lock().unwrap());
         if let Some(memory) = memory.as_mut() {
             Self::reserve_epoch(memory)?;
@@ -362,6 +306,9 @@ impl ReplicatedLogManager {
         }
         map.admit(activity.node.clone())?;
         if let Some(memory) = memory.as_mut() {
+            activity
+                .physical_position
+                .store(memory.tail_position, Ordering::Release);
             memory.append_logical(activity.node.clone())?;
             memory.vector.push(ProgressEntry {
                 epoch,
@@ -369,9 +316,9 @@ impl ReplicatedLogManager {
                 primary: replica_id,
                 ticks,
             });
-            memory.flush();
         }
-        log.ordered.push(activity.clone());
+        drop(memory);
+        self.inner.insert_buffered_record(activity.clone());
         log.epoch = epoch;
         log.epoch_lsn = previous_lsn;
         Ok(Some(activity))
@@ -407,7 +354,7 @@ impl ReplicatedLogManager {
                 "copied epoch must be at secondary tail",
             ));
         }
-        let memory = self.memory();
+        let memory = self.inner.memory();
         let mut memory = memory.as_ref().map(|m| m.lock().unwrap());
         let last_epoch = memory
             .as_ref()
@@ -450,7 +397,7 @@ impl ReplicatedLogManager {
         let activity = Activity::new(node, false);
         map.admit(activity.node.clone())?;
         if let Some(memory) = &mut memory {
-            Self::write_logical(memory, &activity);
+            LogManager::write_logical(memory, &activity);
             if let Some(position) = insert {
                 memory.vector.insert(
                     position,
@@ -467,53 +414,19 @@ impl ReplicatedLogManager {
             log.epoch = epoch;
         }
         log.epoch_lsn = activity.node.lsn();
-        log.ordered.push(activity.clone());
+        drop(memory);
+        self.inner.insert_buffered_record(activity.clone());
         Ok(Some(activity))
     }
 
-    pub(super) async fn wait_flushed(&self, upto: i64, faults: &FaultState) -> Result<()> {
-        loop {
-            let changed = self.changed.notified();
-            if let Some(error) = faults.log_error() {
-                return Err(error);
-            }
-            if self
-                .memory()
-                .is_some_and(|memory| memory.lock().unwrap().flushed_lsn >= upto)
-            {
-                return Ok(());
-            }
-            changed.await;
-        }
+    // Map admission, buffer insertion and snapshots share this outer lock.
+    // Never wait for the writer's disk receipt while holding it.
+    pub(super) fn ordered<T>(&self, operation: impl FnOnce(&LogManager) -> T) -> T {
+        let _order = self.state.lock().unwrap();
+        operation(&self.inner)
     }
 
-    // Keep extraction and enqueue under the same ordering lock: a racing
-    // barrier must not reach dispatch before the prefix it releases.
-    pub(super) fn flush(
-        &self,
-        result: Result<()>,
-        faults: &FaultState,
-        publish: impl FnOnce(Vec<Arc<Activity>>, Result<()>) -> bool,
-    ) -> bool {
-        let mut log = self.state.lock().unwrap();
-        let batch = log.ordered[log.flushed..].to_vec();
-        let failed = faults.log_error().or_else(|| result.err()).or_else(|| {
-            batch
-                .iter()
-                .find_map(|a| a.io_error.lock().unwrap().clone())
-        });
-        if let Some(memory) = self.memory() {
-            let mut memory = memory.lock().unwrap();
-            if let Some(error) = &failed {
-                memory.fail_writer(error.clone());
-            } else {
-                memory.flush();
-            }
-        }
-        log.flushed = log.ordered.len();
-        let launch = publish(batch, failed.map_or(Ok(()), Err));
-        drop(log);
-        self.changed.notify_waiters();
-        launch
+    pub(super) fn flush(&self, manager: &KernelManager, result: Result<()>) -> Flush {
+        self.ordered(|inner| inner.flush(manager, result))
     }
 }

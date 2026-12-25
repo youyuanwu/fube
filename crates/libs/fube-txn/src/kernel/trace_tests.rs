@@ -7,6 +7,8 @@
 //! OperationProcessor.Test.cpp:226–370,412–510. Assertions distinguish caller, log/map,
 //! provider/capture and version/fault observations rather than final-map equality.
 
+mod durable;
+
 use super::{
     controlled_lower::ControlledLower,
     map::RecordNode,

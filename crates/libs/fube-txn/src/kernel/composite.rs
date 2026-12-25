@@ -1,7 +1,7 @@
 //! Native ComTransactionalReplicator.cpp:482–600,654–886: the returned
 //! composite delegates to ONE lower public control and owns upper lifecycle.
 //! Retained callback scope/owned continuation is a Rust hosting adapter.
-use super::{runtime::VolatileRuntime, transaction::own};
+use super::{runtime::ReplicaRuntime, transaction::own};
 use crate::{ApiFuture, Cancellation, Epoch, ReplicaRole, Result};
 use fube_runtime::{
     extensions::{CallLane, CallOrigin, CommandCleanup},
@@ -16,7 +16,7 @@ use std::{
 };
 
 #[derive(Clone)]
-pub(crate) struct Composite(pub(crate) Arc<VolatileRuntime>);
+pub(crate) struct Composite(pub(crate) Arc<ReplicaRuntime>);
 struct Scoped<T> {
     work: ApiFuture<'static, T>,
     cleanup: Option<CommandCleanup>,
@@ -101,6 +101,12 @@ impl IReplicator for Composite {
         self.owned(Box::pin(async move {
             runtime.owner.ready.store(false, Ordering::Release);
             runtime.owner.manager.fence_application();
+            if matches!(
+                role,
+                ReplicaRole::IdleSecondary | ReplicaRole::ActiveSecondary
+            ) {
+                runtime.require_copy_support()?;
+            }
             #[cfg(test)]
             runtime
                 .control_events
@@ -210,6 +216,9 @@ impl IPrimaryReplicator for Composite {
         replica: ReplicaInformation,
         cancellation: Cancellation,
     ) -> ApiFuture<'_, ()> {
+        if let Err(error) = self.0.require_copy_support() {
+            return Box::pin(async move { Err(error) });
+        }
         // Eager delegation preserves the actual invocation before future return.
         self.0.lower_control().build_replica(replica, cancellation)
     }

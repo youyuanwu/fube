@@ -13,12 +13,14 @@ use super::{
     map::RecordNode,
     processor::{Activity, KernelManager, ProcessingRole},
     record::{Record, RecordKind},
-    runtime::VolatileRuntime,
     status::Status,
     transaction::own,
     version::Completion,
 };
-use crate::{ApiFuture, Cancellation, Error, Result};
+use crate::{
+    storage::{AsyncPhysicalLogWriter, ProgressEntry, RecordData},
+    ApiFuture, Cancellation, Error, Result,
+};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc, Mutex, MutexGuard, Weak,
@@ -75,23 +77,21 @@ pub(super) struct CheckpointManager {
     pub(crate) secondary_blocked: Completion<()>,
     live: Arc<Live>,
     weak: Weak<Self>,
-    runtime: Weak<VolatileRuntime>,
-    policy: LogTruncationManager,
+    kernel: Weak<KernelManager>,
+    pub(super) policy: LogTruncationManager,
     pending: Mutex<Pending>,
     #[cfg(test)]
     pub(crate) flush_gate: Mutex<Option<Completion<()>>>,
 }
 struct Io {
     lifecycle_applied: std::sync::atomic::AtomicBool,
-    runtime: Weak<VolatileRuntime>,
+    manager: Arc<KernelManager>,
     begin: Arc<Activity>,
     cancel: Cancellation,
     error: Mutex<Option<Error>>,
+    physical: Mutex<Option<Completion<()>>>,
 }
 impl Io {
-    fn runtime(&self) -> Arc<VolatileRuntime> {
-        self.runtime.upgrade().unwrap()
-    }
     fn status_value(&self) -> Result<()> {
         if self.cancel.is_cancelled() && !self.lifecycle_applied.load(Ordering::Acquire) {
             return Err(Status::ObjectClosed.error());
@@ -100,18 +100,9 @@ impl Io {
             .lock()
             .unwrap()
             .clone()
-            .or_else(|| self.runtime().owner.manager.faults.log_error())
-            .or_else(|| self.runtime().owner.manager.faults.service_error())
-            .or_else(|| {
-                self.runtime()
-                    .owner
-                    .manager
-                    .memory()
-                    .unwrap()
-                    .lock()
-                    .unwrap()
-                    .writer_error()
-            })
+            .or_else(|| self.manager.faults.log_error())
+            .or_else(|| self.manager.faults.service_error())
+            .or_else(|| self.manager.memory()?.lock().unwrap().writer_error())
             .map_or(Ok(()), Err)
     }
 }
@@ -143,8 +134,7 @@ impl CheckpointIo for Io {
     }
     fn stability_permission(&self, lsn: i64) -> VoidFuture<'_> {
         Box::pin(async move {
-            let runtime = self.runtime();
-            let manager = &runtime.owner.manager;
+            let manager = &self.manager;
             tokio::select! {
                 result = manager.stable_permission(lsn) => {
                     if let Err(error) = result {
@@ -155,48 +145,44 @@ impl CheckpointIo for Io {
                 _ = self.cancel.cancelled() => {},
             }
             if !self.cancel.is_cancelled() && manager.stable() >= lsn {
-                if let Some(checkpoint) = manager.memory().unwrap().lock().unwrap().pending.as_mut()
-                {
-                    checkpoint.stable = manager.stable();
+                if let Some(memory) = manager.memory() {
+                    if let Some(checkpoint) = memory.lock().unwrap().pending.as_mut() {
+                        checkpoint.stable = manager.stable();
+                    }
                 }
             }
         })
     }
     fn role(&self) -> ProcessingRole {
-        self.runtime().owner.manager.role()
+        self.manager.role()
     }
     fn tail(&self) -> i64 {
-        self.runtime().owner.manager.tail()
+        self.manager.tail()
     }
     fn append(&self, record: PhysicalRecord) -> Result<()> {
-        let runtime = self.runtime();
-        let memory = runtime.owner.manager.memory().unwrap();
-        let mut memory = memory.lock().unwrap();
-        let result = match record {
-            PhysicalRecord::EndCheckpoint => memory.end_checkpoint(),
-            PhysicalRecord::CompleteCheckpoint => memory.complete_checkpoint(),
-        };
-        if let Err(error) = &result {
-            self.error.lock().unwrap().get_or_insert(error.clone());
-        }
-        result
+        let position = self.begin.physical_position.load(Ordering::Acquire);
+        let receipt = self
+            .manager
+            .log
+            .ordered(|inner| inner.insert_checkpoint(record, position, self.manager.stable()))?;
+        *self.physical.lock().unwrap() = receipt;
+        Ok(())
     }
     fn status(&self) -> Result<()> {
         self.status_value()
     }
     fn flush(&self, reason: FlushReason) -> VoidFuture<'_> {
         Box::pin(async move {
-            let runtime = self.runtime();
-            let status = self.status_value();
-            if let Some(memory) = runtime.owner.manager.memory() {
-                let mut memory = memory.lock().unwrap();
-                memory.flush();
-                if reason == FlushReason::EndCheckpoint
-                    && status.is_ok()
-                    && memory.writer_error().is_none()
-                {
-                    memory.publish_ended_checkpoint();
+            self.manager.flush(Ok(()));
+            let physical = self.physical.lock().unwrap().take();
+            if let Some(completion) = physical {
+                if let Err(error) = completion.wait().await.as_ref() {
+                    self.error.lock().unwrap().get_or_insert(error.clone());
                 }
+                return;
+            }
+            if reason == FlushReason::EndCheckpoint && self.status_value().is_ok() {
+                self.manager.log.inner.publish_ended_checkpoint();
             }
         })
     }
@@ -204,9 +190,16 @@ impl CheckpointIo for Io {
         Box::pin(async move { self.status_value() })
     }
 }
+
+struct Started<T> {
+    begin: Arc<Activity>,
+    activity: Arc<CheckpointActivity>,
+    frame: T,
+}
+
 impl CheckpointManager {
-    pub(super) fn new(runtime: Weak<VolatileRuntime>, policy: LogTruncationManager) -> Arc<Self> {
-        Arc::new_cyclic(|weak| Self {
+    pub(super) fn new(kernel: &Arc<KernelManager>, policy: LogTruncationManager) -> Arc<Self> {
+        let checkpoints = Arc::new_cyclic(|weak| Self {
             consistency: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(test)]
             copy_selection_entered: Completion::new(),
@@ -214,18 +207,17 @@ impl CheckpointManager {
             secondary_blocked: Completion::new(),
             live: Arc::new(Live::default()),
             weak: weak.clone(),
-            runtime,
+            kernel: Arc::downgrade(kernel),
             policy,
             pending: Mutex::default(),
             #[cfg(test)]
             flush_gate: Mutex::new(None),
-        })
-    }
-    fn runtime(&self) -> Arc<VolatileRuntime> {
-        self.runtime.upgrade().unwrap()
+        });
+        kernel.bind_checkpoints(&checkpoints);
+        checkpoints
     }
     fn manager(&self) -> Arc<KernelManager> {
-        self.runtime().owner.manager.clone()
+        self.kernel.upgrade().expect("checkpoint kernel is alive")
     }
     fn work(&self) -> Work {
         self.live.count.fetch_add(1, Ordering::AcqRel);
@@ -238,7 +230,6 @@ impl CheckpointManager {
     pub(crate) fn pending_truncation(&self) -> Option<Arc<Truncation>> {
         self.pending.lock().unwrap().truncate.clone()
     }
-    #[cfg(test)]
     pub(crate) fn pending_checkpoint(&self) -> Option<Arc<CheckpointActivity>> {
         self.pending
             .lock()
@@ -246,6 +237,22 @@ impl CheckpointManager {
             .checkpoint
             .as_ref()
             .map(|(_, a)| a.clone())
+    }
+    pub(super) fn checkpoint_active(&self) -> bool {
+        self.pending_checkpoint()
+            .is_some_and(|cp| !cp.finished.is_completed())
+    }
+
+    pub(super) fn fence_terminal(&self) -> Result<()> {
+        let pending = self.pending.lock().unwrap();
+        if let Some((_, cp)) = &pending.checkpoint {
+            // Once Perform owns the snapshot, publication must finish first.
+            if !cp.abort_if_ready() && !cp.finished.is_completed() {
+                return Err(Status::InvalidOperation.error());
+            }
+        }
+        pending.cancel.cancel();
+        Ok(())
     }
     pub(crate) async fn stop(&self) {
         // Fence new work in the same critical section that snapshots its owners.
@@ -286,21 +293,28 @@ impl CheckpointManager {
         &self,
         first_copy: bool,
     ) -> Result<Option<Arc<CheckpointActivity>>> {
-        let result = self.manager().runtime_checkpoint(|lsn| {
-            self.begin_checkpoint_at(lsn, first_copy, self.pending.lock().unwrap())
+        let manager = self.manager();
+        let result = manager.runtime_checkpoint(|lsn| {
+            self.begin_memory_checkpoint(lsn, first_copy, self.pending.lock().unwrap())
         })?;
         if result.is_some() && !first_copy {
-            self.runtime().request_group_commit();
+            manager
+                .runtime()
+                .ok_or_else(|| Status::ObjectClosed.error())?
+                .request_group(manager);
         }
         Ok(result)
     }
-    fn begin_checkpoint_at(
+    fn begin_memory_checkpoint(
         &self,
         lsn: i64,
         first_copy: bool,
         mut pending: MutexGuard<'_, Pending>,
     ) -> Result<Option<(Arc<Activity>, Arc<CheckpointActivity>)>> {
         let manager = self.manager();
+        let memory = manager
+            .memory()
+            .ok_or_else(|| Status::NotImplemented.error())?;
         if pending.cancel.is_cancelled() || manager.faults.is_closing() {
             return Err(Status::ObjectClosed.error());
         }
@@ -312,26 +326,37 @@ impl CheckpointManager {
                 return Err(Status::InvalidOperation.error());
             }
             // The previous owner's retirement task may not have run yet.
-            let memory = manager.memory().unwrap();
             let mut log = memory.lock().unwrap();
             if log.pending.is_some() {
                 log.abort_checkpoint();
             }
             pending.checkpoint = None;
         }
+        let started = self.begin_checkpoint_at(lsn, first_copy, pending, |earliest| {
+            let cp = memory.lock().unwrap().begin_checkpoint(lsn, earliest)?;
+            Ok((cp.begin_position, ()))
+        })?;
+        Ok(started.map(|cp| (cp.begin, cp.activity)))
+    }
+
+    fn begin_checkpoint_at<T>(
+        &self,
+        lsn: i64,
+        first_copy: bool,
+        mut pending: MutexGuard<'_, Pending>,
+        prepare: impl FnOnce(Option<&Arc<RecordNode>>) -> Result<(u64, T)>,
+    ) -> Result<Option<Started<T>>> {
+        let manager = self.manager();
         let earliest = manager.map.earliest_pending(lsn);
         if earliest.failed_barrier_check {
-            if manager.role() == ProcessingRole::Primary {
+            // The disk drain can be behind admission even on a secondary.
+            // A later End already removed the pending Begin from the map.
+            if manager.role() == ProcessingRole::Primary || manager.memory().is_none() {
                 return Ok(None);
             }
             return Err(Status::InvalidOperation.error());
         }
-        let descriptor = manager
-            .memory()
-            .unwrap()
-            .lock()
-            .unwrap()
-            .begin_checkpoint(lsn, earliest.record.as_ref())?;
+        let (position, frame) = prepare(earliest.record.as_ref())?;
         let node = RecordNode::new(
             Record {
                 lsn,
@@ -341,18 +366,17 @@ impl CheckpointManager {
             None,
         )?;
         let begin = Activity::new(node, manager.role() == ProcessingRole::Primary);
-        begin
-            .physical_position
-            .store(descriptor.begin_position, Ordering::Release);
+        begin.physical_position.store(position, Ordering::Release);
         *begin.checkpoint_prepared.lock().unwrap() = Some(Completion::new());
         let coordinator = CheckpointCoordinator::with_consistency(
             manager.directory.clone(),
             Arc::new(Io {
                 lifecycle_applied: std::sync::atomic::AtomicBool::new(false),
-                runtime: self.runtime.clone(),
+                manager: manager.clone(),
                 begin: begin.clone(),
                 cancel: pending.cancel.clone(),
                 error: Mutex::new(None),
+                physical: Mutex::new(None),
             }),
             manager.faults.clone(),
             self.consistency.clone(),
@@ -371,7 +395,11 @@ impl CheckpointManager {
                 Ok(())
             })));
         }
-        Ok(Some((begin, activity)))
+        Ok(Some(Started {
+            begin,
+            activity,
+            frame,
+        }))
     }
     fn retire_checkpoint(&self, activity: &Arc<CheckpointActivity>, failed: bool) {
         let mut pending = self.pending.lock().unwrap();
@@ -381,12 +409,9 @@ impl CheckpointManager {
             .is_some_and(|(_, current)| Arc::ptr_eq(current, activity))
         {
             if failed {
-                self.manager()
-                    .memory()
-                    .unwrap()
-                    .lock()
-                    .unwrap()
-                    .abort_checkpoint();
+                if let Some(memory) = self.manager().memory() {
+                    memory.lock().unwrap().abort_checkpoint();
+                }
             }
             pending.checkpoint = None;
         }
@@ -421,7 +446,9 @@ impl CheckpointManager {
     }
     pub(crate) fn throttle(&self) -> Result<()> {
         let manager = self.manager();
-        let memory = manager.memory().unwrap();
+        let Some(memory) = manager.memory() else {
+            return Ok(());
+        };
         let old = {
             let pending = self.pending.lock().unwrap();
             let log = memory.lock().unwrap();
@@ -431,7 +458,10 @@ impl CheckpointManager {
             if pending.checkpoint.is_some() || pending.truncate.is_some() {
                 return Err(Status::ServiceTooBusy.error());
             }
-            self.policy.old_transactions(&log, &manager.map)
+            self.policy
+                .old_transactions(log.tail_position, &manager.map, |node| {
+                    log.position_of(node)
+                })
         };
         if !old.is_empty() {
             manager.transactions.abort_old(old);
@@ -445,6 +475,10 @@ impl CheckpointManager {
             return Ok(false);
         }
         let manager = self.manager();
+        if manager.memory().is_none() {
+            // Durable indexing and truncation run between marked batches.
+            return Ok(false);
+        }
         if manager.role() == ProcessingRole::Primary {
             if matches!(record.kind, RecordKind::Barrier { .. }) {
                 return Ok(false);
@@ -462,30 +496,85 @@ impl CheckpointManager {
         manager.index_if_needed(self.policy.index_interval())?;
         self.check_truncation()
     }
-    pub(crate) fn checkpoint_on_barrier(&self, lsn: i64) -> Result<Option<Arc<Activity>>> {
-        let pending = self.pending.lock().unwrap();
-        if pending.cancel.is_cancelled() || pending.checkpoint.is_some() {
-            return Ok(None);
-        }
+    fn should_checkpoint(
+        &self,
+        pending: &Pending,
+        tail: u64,
+        last_begin: u64,
+        position: impl Fn(&Arc<RecordNode>) -> Option<u64>,
+    ) -> bool {
         let manager = self.manager();
-        let Some(memory) = manager.memory() else {
+        if pending.cancel.is_cancelled()
+            || manager.faults.is_closing()
+            || pending
+                .checkpoint
+                .as_ref()
+                .is_some_and(|(_, cp)| !cp.finished.is_completed())
+            || !self.policy.checkpoint_due(tail, last_begin)
+        {
+            return false;
+        }
+        let old = self.policy.old_transactions(tail, &manager.map, position);
+        if old.is_empty() {
+            return true;
+        }
+        if manager.role() == ProcessingRole::Primary {
+            manager.transactions.abort_old(old);
+        }
+        false
+    }
+
+    pub(crate) fn checkpoint_on_barrier(&self, lsn: i64) -> Result<Option<Arc<Activity>>> {
+        let Some(memory) = self.manager().memory() else {
             return Ok(None);
         };
-        let old = {
+        let pending = self.pending.lock().unwrap();
+        {
             let log = memory.lock().unwrap();
-            if !self.policy.should_checkpoint(&log) {
+            let Some(cp) = &log.completed else {
+                return Ok(None);
+            };
+            if !self.should_checkpoint(&pending, log.tail_position, cp.begin_position, |node| {
+                log.position_of(node)
+            }) {
                 return Ok(None);
             }
-            self.policy.old_transactions(&log, &manager.map)
+        }
+        self.begin_memory_checkpoint(lsn, false, pending)
+            .map(|pair| pair.map(|(begin, _)| begin))
+    }
+
+    pub(super) fn durable_checkpoint_on_barrier(
+        &self,
+        lsn: i64,
+        writer: &AsyncPhysicalLogWriter,
+        last_begin: u64,
+        vector: &[ProgressEntry],
+    ) -> Result<Option<(Arc<Activity>, RecordData)>> {
+        let pending = self.pending.lock().unwrap();
+        let position = |node: &Arc<RecordNode>| {
+            node.transaction_id()
+                .and_then(|id| writer.pending_begin(id))
         };
-        if !old.is_empty() {
-            if manager.role() == ProcessingRole::Primary {
-                manager.transactions.abort_old(old);
-            }
+        let tail = writer.tail_position();
+        if !self.should_checkpoint(&pending, tail, last_begin, position) {
             return Ok(None);
         }
-        self.begin_checkpoint_at(lsn, false, pending)
-            .map(|pair| pair.map(|(begin, _)| begin))
+        let started = self.begin_checkpoint_at(lsn, false, pending, |earliest| {
+            let earliest_pending = earliest
+                .map(|node| {
+                    position(node).ok_or(Error::InvalidInput("missing durable pending Begin"))
+                })
+                .transpose()?;
+            let data = RecordData::BeginCheckpoint {
+                vector: vector.to_vec(),
+                earliest_pending,
+                epoch: earliest.map_or_else(|| vector.last().unwrap().epoch, |node| node.epoch()),
+                periodic_times: (0, 0),
+            };
+            Ok((tail, data))
+        })?;
+        Ok(started.map(|cp| (cp.begin, cp.frame)))
     }
     pub(crate) fn check_truncation(&self) -> Result<bool> {
         let mut pending = self.pending.lock().unwrap();

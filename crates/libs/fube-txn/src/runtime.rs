@@ -6,7 +6,7 @@
 use crate::{
     kernel::{
         registry::RegistrySettings,
-        runtime::{RuntimeConfig, VolatileRuntime},
+        runtime::{ReplicaRuntime, RuntimeConfig, RuntimeStorage},
     },
     Error, IDataLossHandler, IStateProvider2Factory, IStatefulServicePartition,
     ITransactionalReplicator, Result,
@@ -102,7 +102,7 @@ impl Default for VolatileRuntimeSettings {
 /// mixed-native or collection-product qualification.
 #[derive(Clone)]
 pub struct VolatileTransactionalReplicator {
-    runtime: Arc<VolatileRuntime>,
+    runtime: Arc<ReplicaRuntime>,
 }
 impl VolatileTransactionalReplicator {
     /// Create the callback-ready composition; application readiness awaits native
@@ -130,7 +130,7 @@ impl VolatileTransactionalReplicator {
             ));
         }
         Ok(Self {
-            runtime: VolatileRuntime::create(
+            runtime: ReplicaRuntime::create(
                 partition,
                 native,
                 endpoint,
@@ -143,7 +143,7 @@ impl VolatileTransactionalReplicator {
                     }),
                     providers: vec![],
                     work_folder: config.work_folder,
-                    memory_bytes: config.memory_bytes,
+                    storage: RuntimeStorage::Memory(config.memory_bytes),
                     data_loss,
                 },
             )?,

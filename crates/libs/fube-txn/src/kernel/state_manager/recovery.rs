@@ -4,7 +4,9 @@
 //! StateManager.cpp:2421-2750,2982-3060,3160-3210,3462-3482,3524-3584.
 //! The caller supplies the owner used by Initialize, not a role or a live map.
 
-use super::{Metadata, Provider, ProviderDirectory, ProviderMode, Registry, StateManager};
+use super::{
+    Metadata, Provider, ProviderDirectory, ProviderMode, ProviderOwner, Registry, StateManager,
+};
 use crate::{
     internal::IStateProviderManager,
     kernel::transaction::KernelTransaction,
@@ -13,18 +15,21 @@ use crate::{
     ITransactionalReplicator, OperationContext, Result, TransactionBase,
 };
 use std::{
-    fs, io,
-    os::unix::fs::DirBuilderExt,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{atomic::Ordering, Arc, Mutex},
 };
 use uuid::Uuid;
 
 /// Open providers recovered into an isolated State Manager. Explicitly
 /// [`close`](Self::close) when finished. Drop aborts remaining open providers.
 pub struct RecoveredProviders {
-    manager: Arc<StateManager>,
-    _checkpoint: StateManagerCheckpoint,
+    pub(in crate::kernel) manager: Arc<StateManager>,
+    lifetime: RecoveryLifetime,
+}
+
+pub(in crate::kernel) enum RecoveryLifetime {
+    Standalone { _checkpoint: StateManagerCheckpoint },
+    Kernel(Arc<ProviderOwner>),
 }
 
 impl RecoveredProviders {
@@ -46,23 +51,32 @@ impl RecoveredProviders {
         let registry = Registry::new(Some(checkpoint.metadata().to_vec()), &[])?;
         let directory = ProviderDirectory::preinitialized([], Some(registry.clone()))?;
         registry.metadata.bind(&directory);
-        let manager = Arc::new(StateManager {
+        let manager = StateManager {
             owner,
-            registry: registry.clone(),
+            registry,
             directory,
             factory: Some(factory),
             identity: (partition, replica),
             work_folder,
             opened: Mutex::new(Vec::new()),
-        });
-        registry
-            .recovery
-            .set(Arc::downgrade(&manager))
-            .expect("new registry");
-        let recovered = Self {
+        }
+        .into_shared();
+        Self::restore(
             manager,
-            _checkpoint: checkpoint,
-        };
+            RecoveryLifetime::Standalone {
+                _checkpoint: checkpoint,
+            },
+            plan,
+        )
+        .await
+    }
+
+    pub(in crate::kernel) async fn restore(
+        manager: Arc<StateManager>,
+        lifetime: RecoveryLifetime,
+        plan: &RecoveryPlan<'_>,
+    ) -> Result<Self> {
+        let recovered = Self { manager, lifetime };
         recovered
             .manager
             .restore_checkpoint(plan.info().complete_checkpoint.is_none())
@@ -76,13 +90,21 @@ impl RecoveredProviders {
                 contexts.apply(item?).await?;
             }
             contexts.unlock()?;
-            if registry.metadata.has_staged() {
+            if recovered.manager.registry.metadata.has_staged() {
                 return Err(Error::InvalidInput(
                     "incomplete recovered provider hierarchy",
                 ));
             }
         }
         Ok(recovered)
+    }
+
+    fn fence(&self) {
+        if let RecoveryLifetime::Kernel(owner) = &self.lifetime {
+            owner.manager.fence_terminal();
+            owner.ready.store(false, Ordering::Release);
+            owner.opened.store(false, Ordering::Release);
+        }
     }
 
     /// Lookup by active URI in the recovered map, excluding soft deletes.
@@ -97,6 +119,7 @@ impl RecoveredProviders {
 
     /// Close all opened objects, falling back to Abort on a failed Close.
     pub async fn close(self) {
+        self.fence();
         loop {
             let next = self.manager.opened.lock().unwrap().last().cloned();
             let Some((_, provider)) = next else { return };
@@ -108,27 +131,38 @@ impl RecoveredProviders {
 
 impl Drop for RecoveredProviders {
     fn drop(&mut self) {
+        self.fence();
         let opened = std::mem::take(&mut *self.manager.opened.lock().unwrap());
         for (_, provider) in opened.into_iter().rev() {
             provider.abort();
+        }
+        if let Some(disk) = self.manager.registry.durable.get() {
+            disk.files.lock().unwrap().take();
         }
     }
 }
 
 impl StateManager {
+    pub(in crate::kernel) fn recover_registry(
+        &self,
+        plan: &RecoveryPlan<'_>,
+    ) -> Result<StateManagerCheckpoint> {
+        let files = StateManagerCheckpoint::recover(
+            &self.work_folder,
+            self.identity.0,
+            self.identity.1,
+            plan,
+        )?;
+        self.registry.metadata.restore(files.metadata().to_vec())?;
+        Ok(files)
+    }
+
     fn stage_recovered(&self, row: Metadata) -> Result<Vec<(Metadata, Provider)>> {
         let provider = self.create_provider(&row)?;
         if provider.get_name() != row.name {
             return Err(Error::InvalidInput("recovered provider name mismatch"));
         }
-        let folder = self.work_folder.join(row.id.to_string());
-        match fs::DirBuilder::new().mode(0o700).create(&folder) {
-            Ok(()) => fs::File::open(&self.work_folder)?.sync_all()?,
-            Err(e)
-                if e.kind() == io::ErrorKind::AlreadyExists
-                    && folder.symlink_metadata()?.is_dir() => {}
-            Err(e) => return Err(e.into()),
-        }
+        Self::ensure_work_folder(&self.work_folder, row.id)?;
         self.stage(row, provider)
     }
 

@@ -119,6 +119,28 @@ impl MetadataManager {
                 })
                 .collect()
         });
+        Ok(Arc::new(Self {
+            directory: OnceLock::new(),
+            #[cfg(test)]
+            disposed_lock_pause: Mutex::new(None),
+            state: Mutex::new(Self::initial_state(metadata, providers)?),
+        }))
+    }
+
+    pub(super) fn restore(&self, metadata: Vec<Metadata>) -> Result<()> {
+        let initial = Self::initial_state(metadata, &[])?;
+        let mut state = self.state.lock().unwrap();
+        if !state.rows.is_empty() || !state.locks.is_empty() {
+            return Err(Status::InvalidOperation.error());
+        }
+        *state = initial;
+        Ok(())
+    }
+
+    fn initial_state(
+        metadata: Vec<Metadata>,
+        providers: &[(i64, Arc<dyn IStateProvider2>)],
+    ) -> Result<State> {
         let mut rows = BTreeMap::new();
         for row in metadata {
             row.validate()?;
@@ -151,23 +173,18 @@ impl MetadataManager {
                     .parent;
             }
         }
-        Ok(Arc::new(Self {
-            directory: OnceLock::new(),
-            #[cfg(test)]
-            disposed_lock_pause: Mutex::new(None),
-            state: Mutex::new(State {
-                high_water: rows.keys().copied().max().unwrap_or(0).max(0),
-                rows,
-                prepared: Vec::new(),
-                published: Vec::new(),
-                version: false,
-                seen: BTreeSet::new(),
-                staged: BTreeMap::new(),
-                pending: BTreeMap::new(),
-                locks: BTreeMap::new(),
-                inflight: BTreeMap::new(),
-            }),
-        }))
+        Ok(State {
+            high_water: rows.keys().copied().max().unwrap_or(0).max(0),
+            rows,
+            prepared: Vec::new(),
+            published: Vec::new(),
+            version: false,
+            seen: BTreeSet::new(),
+            staged: BTreeMap::new(),
+            pending: BTreeMap::new(),
+            locks: BTreeMap::new(),
+            inflight: BTreeMap::new(),
+        })
     }
 
     pub(super) fn bind(&self, directory: &Arc<ProviderDirectory>) {
@@ -623,6 +640,9 @@ impl MetadataManager {
     pub(super) fn publish(&self) {
         let mut state = self.state.lock().unwrap();
         state.published = state.prepared.clone();
+    }
+    pub(super) fn prepared(&self) -> Vec<Metadata> {
+        self.state.lock().unwrap().prepared.clone()
     }
     pub(super) fn snapshot(&self) -> Vec<Metadata> {
         self.state.lock().unwrap().published.clone()

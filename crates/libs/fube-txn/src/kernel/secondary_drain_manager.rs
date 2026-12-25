@@ -11,7 +11,7 @@ use super::{
     copy_codec::{CopyHeader, CopyMessage, CopyMetadata, Stage},
     processor::KernelManager,
     record::{InformationEvent, Record, RecordKind},
-    runtime::VolatileRuntime,
+    runtime::ReplicaRuntime,
     runtime_owner::ProviderOwner,
     status::Status,
     transaction::own,
@@ -31,7 +31,6 @@ pub(super) struct Generation {
 
 pub(super) struct SecondaryDrainManager {
     owner: Arc<ProviderOwner>,
-    memory_bytes: usize,
     generation: Mutex<Option<Arc<Generation>>>,
     full_copy_unfinished: AtomicBool,
     #[cfg(test)]
@@ -78,10 +77,9 @@ impl FirstCheckpoint {
 }
 
 impl SecondaryDrainManager {
-    pub(super) fn new(owner: Arc<ProviderOwner>, memory_bytes: usize) -> Self {
+    pub(super) fn new(owner: Arc<ProviderOwner>) -> Self {
         Self {
             owner,
-            memory_bytes,
             generation: Mutex::new(None),
             full_copy_unfinished: AtomicBool::new(false),
             #[cfg(test)]
@@ -119,7 +117,7 @@ impl SecondaryDrainManager {
         *self.generation.lock().unwrap() = None;
     }
 
-    pub(super) fn start(runtime: Arc<VolatileRuntime>) -> Result<()> {
+    pub(super) fn start(runtime: Arc<ReplicaRuntime>) -> Result<()> {
         let copy = runtime.state_replicator().get_copy_stream()?;
         let generation = Arc::new(Generation {
             copy_done: Completion::new(),
@@ -221,7 +219,7 @@ impl SecondaryDrainManager {
         manager.processing_drained().await;
         checkpoints.stop().await;
         checkpoints.resume();
-        manager.reset_copy_log(&metadata, self.memory_bytes)?;
+        manager.reset_copy_log(&metadata)?;
         self.owner
             .read_after
             .store(metadata.highest_provider, Ordering::Release);

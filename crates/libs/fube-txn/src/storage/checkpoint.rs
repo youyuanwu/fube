@@ -86,6 +86,10 @@ impl StateManagerCheckpoint {
         self.lsn
     }
 
+    pub(crate) fn begin_position(&self) -> u64 {
+        self.begin
+    }
+
     /// Published metadata, including retained soft deletes, never staged rows.
     pub fn metadata(&self) -> &[RegistryMetadata] {
         &self.rows
@@ -117,18 +121,40 @@ impl StateManagerCheckpoint {
     pub fn complete_checkpoint(&mut self, plan: &RecoveryPlan<'_>) -> Result<()> {
         self.files.check()?;
         let info = plan.info();
-        if info.complete_checkpoint.is_some()
-            || self.staged != Some((info.begin_checkpoint, info.checkpoint_lsn))
+        if info.complete_checkpoint.is_some() {
+            return Err(Error::InvalidInput("missing matching registry checkpoint"));
+        }
+        self.publish(info.begin_checkpoint, info.checkpoint_lsn)
+    }
+
+    /// Live counterpart to plan-based completion. Only the ordered writer
+    /// supplies this record, after observing the EndCheckpoint marker.
+    pub(crate) fn complete_marked(&mut self, end: &PhysicalRecord) -> Result<()> {
+        let RecordData::EndCheckpoint { begin, stable, .. } = end.data else {
+            return Err(Error::InvalidInput("expected marked EndCheckpoint"));
+        };
+        let (_, lsn) = self
+            .staged
+            .ok_or(Error::InvalidInput("missing registry prepare"))?;
+        if stable < lsn {
+            return Err(Error::InvalidInput("unstable registry checkpoint"));
+        }
+        self.publish(begin, lsn)
+    }
+
+    fn publish(&mut self, begin: u64, lsn: i64) -> Result<()> {
+        self.files.check()?;
+        if self.staged != Some((begin, lsn))
             || self.files.current()?.is_none()
             || self.files.backup()?.is_some()
         {
             return Err(Error::InvalidInput("missing matching registry checkpoint"));
         }
-        let rows = self.read_temporary(info.checkpoint_lsn)?;
+        let rows = self.read_temporary(lsn)?;
         self.files.publish()?;
         self.rows = rows;
-        self.begin = info.begin_checkpoint;
-        self.lsn = info.checkpoint_lsn;
+        self.begin = begin;
+        self.lsn = lsn;
         self.staged = None;
         Ok(())
     }

@@ -30,9 +30,10 @@ and normal construction, never private engine hooks or queue resets.
 
 | Responsibility | Rust implementation |
 |---|---|
-| Service lifetime, access and role changes | [Volatile runtime](../../crates/libs/fube-txn/src/kernel/runtime.rs), [provider owner](../../crates/libs/fube-txn/src/kernel/runtime_owner.rs) |
+| Service lifetime, access and role changes | [Replica runtime](../../crates/libs/fube-txn/src/kernel/runtime.rs), [provider owner](../../crates/libs/fube-txn/src/kernel/runtime_owner.rs) |
 | Transaction decisions and pending chains | [Transaction](../../crates/libs/fube-txn/src/kernel/transaction.rs), [transaction manager](../../crates/libs/fube-txn/src/kernel/transaction_manager.rs), [transaction map](../../crates/libs/fube-txn/src/kernel/map.rs) |
-| V1 admission, ordered publication and storage | [Lower adapter](../../crates/libs/fube-txn/src/kernel/runtime_lower.rs), [publication gate](../../crates/libs/fube-txn/src/kernel/publication_gate.rs), [replicated log](../../crates/libs/fube-txn/src/kernel/replicated_log_manager.rs), [memory log](../../crates/libs/fube-txn/src/kernel/memory_log.rs) |
+| V1 admission and ordered publication | [Lower adapter](../../crates/libs/fube-txn/src/kernel/runtime_lower.rs), [publication gate](../../crates/libs/fube-txn/src/kernel/publication_gate.rs), [replicated log](../../crates/libs/fube-txn/src/kernel/replicated_log_manager.rs) |
+| Physical buffering and flush completion | [Log manager](../../crates/libs/fube-txn/src/kernel/log_manager.rs), [memory log](../../crates/libs/fube-txn/src/kernel/memory_log.rs), [KTL drain](../../crates/libs/fube-txn/src/kernel/log_manager/durable.rs) |
 | Primary establishment and barrier scheduling | [Primary election](../../crates/libs/fube-txn/src/kernel/primary_election.rs), [group commit](../../crates/libs/fube-txn/src/kernel/group_commit_manager.rs) |
 | Dispatch, Apply, Unlock and visibility | [Dispatcher](../../crates/libs/fube-txn/src/kernel/log_records_dispatcher.rs), [operation processor](../../crates/libs/fube-txn/src/kernel/operation_processor.rs), [version manager](../../crates/libs/fube-txn/src/kernel/version.rs) |
 | Provider lifetime, name locks and routing | [State manager](../../crates/libs/fube-txn/src/kernel/state_manager.rs), [registry](../../crates/libs/fube-txn/src/kernel/registry.rs), [metadata manager](../../crates/libs/fube-txn/src/kernel/metadata_manager.rs), [provider directory](../../crates/libs/fube-txn/src/kernel/provider.rs) |
@@ -111,7 +112,12 @@ applies to Begin and Operation; End and Barrier still use the ordinary queue.
 The map links records at admission. The writer takes only the contiguous
 prefix, inserting a selected checkpoint at its barrier before draining later
 records. A record beyond a gap may finish replication before it can flush.
-Flush and dispatcher enqueue share the ordering lock; Apply runs outside it.
+Like SF `LogManager.h:151-189`, insertion buffers a record without requesting
+disk I/O. A flush request captures the current end of the ordered buffer.
+Later inserts need another request even if the first flush is still running.
+The log manager publishes completed prefixes and enqueues them for dispatch
+under the same writer lock. Apply runs outside it. Memory completes inline;
+KTL waits for a marker without holding either the ordering or writer lock.
 An accepted writer failure remains owned work, not a rejected submission.
 
 Role retirement fences new submissions and waits for outstanding publication
@@ -206,6 +212,14 @@ its lock context directly on the supplied transaction (`Store.h:378-395`,
 replica that issued it. Neither session binding nor registry write entry
 looks up the issuing transaction manager.
 
+The registry uses the replica's transaction owner for access checks and
+the State Manager for provider creation and lifecycle. These bindings are
+shared by the volatile runtime and the recovered kernel. Apply selects
+primary, secondary or recovery insertion by context, not by how the
+replica opened. Recovery opens without assigning a role; a later secondary
+insert must still receive its normal role callbacks. Persisted providers
+receive an existing per-ID work directory at Initialize.
+
 The registry coordinates transactions, replay and copy packets. The metadata
 manager owns provider identities, pending and deleted rows, child staging,
 checkpoint snapshots and name locks. A newly admitted GetOrAdd is not a commit.
@@ -225,9 +239,14 @@ Close or Abort still cleans up providers but must not append Closed.
 
 ## Checkpoints, truncation and copy
 
-Checkpoint selection measures bytes since the last completed BeginCheckpoint.
+The [checkpoint manager](../../crates/libs/fube-txn/src/kernel/checkpoint_manager.rs)
+owns barrier selection, the in-progress checkpoint, cancellation and retirement
+for both log types. It measures bytes since the last completed BeginCheckpoint.
 Past the interval, pending transactions older than half an interval defer
-the checkpoint. Only the primary requests their aborts. [Prepare](../../crates/libs/fube-txn/src/kernel/checkpoint.rs)
+the checkpoint. Only the primary requests their aborts through ordinary
+transaction processing. A secondary waits for the replicated End. Neither
+path removes the pending chain just to make room for a checkpoint.
+[Prepare](../../crates/libs/fube-txn/src/kernel/checkpoint.rs)
 runs in order. After stability permits Apply, Perform and Complete each
 start all eligible provider callbacks and wait for all, preserving the first
 error in provider order. EndCheckpoint precedes provider Complete;
@@ -321,6 +340,135 @@ head identity, not the KTL storage boundary. After KTL head truncation the
 first retained frame must be an index at or before the current V2 head.
 Superseded checkpoints and intermediate heads can refer to retired bytes;
 the current index and the entire replay range must still be present.
+
+### Asynchronous local submission
+
+[`AsyncPhysicalLogWriter`](../../crates/libs/fube-txn/src/storage/writer/asynchronous.rs)
+takes ownership of an already opened `RvdWriter`. `create` and `resume`
+bootstrap or validate the stream on a dedicated thread. Container creation
+and `RvdWriter::resume` themselves are still blocking. This is a standalone
+local writer, not a persisted replica or a quorum receipt.
+
+```rust
+use fube_txn::{storage::{AsyncPhysicalLogWriter, RecordData}, Result};
+
+async fn append(file: fube_log::RvdWriter, id: uuid::Uuid) -> Result<fube_log::RvdWriter> {
+    let mut writer = AsyncPhysicalLogWriter::create(file, id).await?;
+    let (record, flushed) = writer.submit(RecordData::Barrier(1))?;
+    assert!(flushed.await? >= record.next_position);
+    writer.close().await
+}
+```
+
+`submit` validates and encodes a frame in order, without disk I/O. The
+worker collects up to eight frames per marked flush, with room for eight
+more queued frames. A full queue rejects admission without advancing the
+LSN, PSN or byte position. Like SF `PhysicalLogWriter.cpp:349-496,558-823`,
+pending records can share the next marker. A successful receipt gives the
+exclusive byte position of that marker, **not** necessarily the end of the
+individual frame. Dropping a receipt cannot cancel an accepted write.
+
+`close` drains accepted work and returns the container on success. Dropping
+the writer also drains but does not wait. An I/O failure fences admission,
+fails the group and queued receipts with the first uncertain error, and
+fails `close`. Reopen the log to establish the recoverable prefix.
+
+### Durable kernel dispatch
+
+The [internal durable drain](../../crates/libs/fube-txn/src/kernel/log_manager/durable.rs)
+connects this writer to the ordinary V2 transaction map, dispatcher and
+operation processor. One task takes bounded batches from the ordered log.
+It checks each assigned LSN before submitting the frame, waits for disk
+outside the ordering lock, then publishes each marked group in order.
+Later flush requests extend the requested prefix without starting another
+drain. An epoch or Information record can share an LSN with a transaction;
+its own byte receipt still gates dispatch.
+
+As in `LoggingReplicatorImpl.cpp:1279-1339`, a failed group reports the
+log error before settling flush waiters and dispatching failures. Earlier
+marked groups keep their success. Primary transactions still require Apply
+and quorum before Unlock and caller completion. Secondary flush progress
+can precede Apply. Closed and RemovingState drain and release the writer.
+
+The memory log has byte positions at append. The durable drain instead
+stops at a threshold-crossing barrier and invokes the same checkpoint
+manager after the barrier is marked, before submitting later writes.
+If a later End has already changed the transaction map, the drain defers
+selection rather than recording a stale replay boundary.
+The snapshot records the progress vector and earliest pending transaction.
+The shared checkpoint coordinator fences dispatch through Prepare and waits
+for stability before Perform. Provider files and the frozen registry rows
+are staged before the writer marks EndCheckpoint. Only then may providers
+complete and the registry replace `StateManager.cpt`. The writer marks
+CompleteCheckpoint last. Later writes can flush during provider callbacks.
+
+Between marked batches, the durable drain writes an Indexing record when
+the byte interval has elapsed. It uses the same head-selection policy as
+the memory log: choose the newest flushed index strictly before the last
+completed checkpoint's replay start, subject to both the minimum retained
+size and the minimum amount to reclaim. A later commit does not move the
+checkpoint's replay start. The progress vector survives retirement of the
+original UpdateEpoch records.
+
+The marked TruncateHead changes the V2 head, not the KTL storage boundary.
+The drain keeps writing while it waits for stability to cover that record's
+LSN. Only then can the next nonempty batch publish the head through
+[KTL](FubeLog.md). After its marker succeeds, processed activities before
+the new head can be released. The standalone writer never initiates this
+policy on its own.
+
+The [kernel tests](../../crates/libs/fube-txn/src/kernel/trace_tests/durable.rs)
+start at the marked bootstrap with controlled lower admission, a real KTL
+file and a real registry checkpoint. They verify that a terminal boundary
+can abort an unstable prepare and that provider completion failure leaves
+the marked End for restart. Once Perform starts, the caller must drain
+the checkpoint before closing. The tests also advance the retained head
+beyond a 6 MiB ring, reopen, replay and continue writing. Durable copy
+readers and deleted-provider cleanup are not enabled.
+
+### Internal durable replica Open
+
+The [replica runtime](../../crates/libs/fube-txn/src/kernel/runtime.rs) constructs
+one provider owner, State Manager, checkpoint scheduler and V1 adapter before
+Open. The **public** service API still selects memory. Internally, a primary
+can instead use a dedicated KTL container in its replica work folder. New
+requires an empty directory and marks the initial six frames. Existing
+resumes an intact container and never falls back to New. Both run discovery
+and replay on a blocking worker during composite Open, after lower Open but
+before the initial V1 progress query. Neither replaces the owner returned at
+construction nor opens recovered providers a second time.
+
+The [internal recovery path](../../crates/libs/fube-txn/src/kernel/processor/recovery.rs)
+starts with an exclusively owned KTL container. Like SF
+`RecoveryManager.cpp:524-649`, it restores the selected checkpoint, epoch,
+progress vector, tail and stable frontier before continuing the log. It
+rebuilds transaction links from the replay range without dispatching old
+records as new writes. The resumed writer retains pending Begin positions
+for the next checkpoint. A selected but not yet reclaimed head still waits
+for stability and a marker.
+
+Providers initialize against the recovered kernel's own persisted owner.
+They share its registry, transaction manager and version manager. Recovery
+uses the same Complete, Recover, redo and Unlock sequence as standalone
+provider recovery. Only after success does it mark a missing CompleteCheckpoint
+and append Recovered. A provider failure aborts opened objects and leaves the
+log available for retry. RemovingState is not reopened for writes.
+
+The owner starts in Unknown with application access fenced. Provider callbacks
+can use version APIs during recovery. V1 reads the recovered tail through
+its normal state-provider callback and assigns the next LSN on promotion.
+The runtime retains the recovery session through provider Close. Terminal
+cleanup releases the writer and registry directory lock even if a caller
+retains the closed transaction facade.
+
+The [restart tests](../../crates/libs/fube-txn/src/kernel/registry_tests/durable.rs)
+use the in-process RAP host and real V1 primary to verify registry writes
+across restarts, interrupted publication, inherited abort and retry after
+failed provider recovery. Controlled kernel tests also continue a pending
+chain on a secondary. The host still issues volatile service Open; the
+fixture selects the internal storage mode independently. Persisted secondary
+roles and Build are rejected rather than using volatile copy. Public Existing
+Open, persisted copy and cluster rejoin remain unsupported.
 
 ### Standalone checkpoint recovery
 
@@ -464,7 +612,9 @@ missing CompleteCheckpoint and the Recovered event after successful recovery.
 
 The [public recovery tests](../../crates/libs/fube-txn/tests/support/provider_recovery.rs)
 use a normally constructed volatile caller, a file-backed test provider and
-real KTL logs. This is not persisted replica Open or persistent TStore.
+real KTL logs. The [TStore restart tests](FubeStore.md#verification-and-limits)
+exercise the same recovery path with persisted providers. Neither test
+implements persisted replica Open.
 
 ## Failures and limits
 

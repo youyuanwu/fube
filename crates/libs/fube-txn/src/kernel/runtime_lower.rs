@@ -136,6 +136,10 @@ impl RuntimeLower {
         self.copy_limits
     }
 
+    pub(super) fn execution(&self) -> &ExecutionRuntime {
+        &self.execution
+    }
+
     pub(crate) fn become_primary(self: &Arc<Self>, manager: &Arc<KernelManager>) -> Result<()> {
         if manager.role() != ProcessingRole::Primary {
             return Err(Status::NotPrimary.error());
