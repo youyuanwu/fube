@@ -8,11 +8,13 @@
 
 mod codec;
 mod copy;
+mod notifications;
 mod provider;
 mod transaction;
 mod versions;
 
 pub use codec::{BufferSerializer, Int32Serializer, StateSerializer};
+pub use notifications::{DictionaryChangeEventMask, IDictionaryChangeHandler, RebuiltState};
 pub use transaction::{
     KeyEnumerator, LockingHints, ReadIsolationLevel, StoreEnumerator, StoreTransaction,
 };
@@ -60,6 +62,14 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2Factory
     for StoreFactory<K, V>
 {
     fn create(&self, args: &FactoryArguments) -> Result<Arc<dyn IStateProvider2>> {
+        Ok(self.create_store(args)?)
+    }
+}
+
+impl<K: Ord + Clone, V> StoreFactory<K, V> {
+    /// Construct the typed provider so an enclosing factory can attach a
+    /// replica-local change handler before V2 calls Open and RecoverCheckpoint.
+    pub fn create_store(&self, args: &FactoryArguments) -> Result<Arc<Store<K, V>>> {
         if args.type_name != self.type_name || args.initialization_parameters.is_some() {
             return Err(Error::InvalidInput(
                 "unexpected TStore schema or parameters",
@@ -77,6 +87,8 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2Factory
             state: Mutex::new(State {
                 open: false,
                 role: ReplicaRole::None,
+                handler: None,
+                mask: DictionaryChangeEventMask::ALL,
                 sessions: BTreeMap::new(),
                 next_ticket: 0,
                 versions: VersionIndex::new(BTreeMap::new()),
@@ -104,6 +116,8 @@ pub struct Store<K, V> {
 struct State<K, V> {
     open: bool,
     role: ReplicaRole,
+    handler: Option<Arc<dyn IDictionaryChangeHandler<K, V>>>,
+    mask: DictionaryChangeEventMask,
     sessions: BTreeMap<i64, Session<K, V>>,
     next_ticket: u64,
     versions: VersionIndex<K>,

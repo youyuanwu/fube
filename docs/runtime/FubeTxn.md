@@ -282,7 +282,9 @@ pending transactions and pinned readers can still prevent reclamation.
 
 Unsupported: persisted Open and restart recovery, false-progress undo,
 atomic and redo-only execution, managed formats, backup/restore, public
-change handlers and Reliable Collections. Persistence requires durable
+transaction and state-manager change handlers, and Reliable Collections.
+[Dictionary notifications](FubeStore.md#dictionary-change-notifications) are
+provider callbacks, not replicator change handlers. Persistence requires durable
 flushes, crash-safe checkpoint and copy publication, recovered chains and
 progress-vector reconciliation, not just a file-backed log.
 

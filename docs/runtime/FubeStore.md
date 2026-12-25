@@ -127,6 +127,32 @@ values. Value advancement reads through the transaction as needed. `current`
 is valid only after a successful advance. Dropping a cursor does not release
 the transaction's snapshot; dispose the transaction when finished.
 
+## Dictionary change notifications
+
+Each replica can register one [IDictionaryChangeHandler](../../crates/libs/fube-store/src/notifications.rs)
+per store. Use `set_dictionary_change_handler(Some(handler))` to register
+or replace it and `None` to detach it. `set_dictionary_change_handler_mask`
+selects events using the native `DictionaryChangeEventMask` bits. The default
+is `ALL`; `CLEAR` is reserved and does not enable a Clear operation.
+
+Add, Update and Remove run **during Apply**, before Unlock. Each operation
+reports its own key and value, the transaction, the commit LSN and whether
+Apply ran on the primary. Even when several operations on a key share one
+End LSN and the primary publishes only the final value, callbacks see the
+original operations in order. Independent transactions can run concurrently.
+The handler is captured without holding a mutex across user code. V2 awaits
+it and treats errors as provider failures. A notification is not a caller
+commit receipt or a guarantee of quorum. Do not wait for the notifying
+transaction to complete inside its own callback.
+
+To receive recovery notifications, wrap `StoreFactory::create_store` in an
+`IStateProvider2Factory` and attach the handler before returning the provider.
+RecoverCheckpoint calls `on_rebuilt` with a callback-scoped iterator over
+ordered live `(key, (commit LSN, value))` rows. For a new volatile replica
+this is empty. Native `Store.h:2015-2070,2586-2625,4654-4697` only runs copy
+recovery for persisted stores. Volatile copy installs the snapshot without
+another Rebuild or per-row Adds. Subsequent log replay delivers item changes.
+
 ## Verification and limits
 
 Run `cargo test --locked -j1 -p fube-store -- --test-threads=1`.
@@ -134,9 +160,9 @@ The [public-consumer tests](../../crates/libs/fube-store/tests/public_store.rs)
 use real V2 and classic replication with an in-process RAP host. They cover
 update locks, upgrade ordering, waiter cleanup, abort, conditional writes,
 removal, bounded and unbounded scans, duplicate snapshots and deleted keys
-across checkpoints, nonempty provider copy and subsequent secondary
-replication.
+across checkpoints, nonempty provider copy, secondary replication, callback
+ordering, masks and failure propagation.
 
 This is not evidence of native binary interoperability. `NoLock` and
-`ReadPast` hints, notifications, false-progress undo, durable storage, restart, backup and
+`ReadPast` hints, false-progress undo, durable storage, restart, backup and
 restore are not implemented. No onebox workload is added by this crate.

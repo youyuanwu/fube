@@ -5,7 +5,7 @@
 //! volatile checkpoint/copy lifecycle.
 
 use crate::{
-    codec::Item,
+    codec::{Item, Kind},
     copy,
     transaction::{check_cancel, Lease},
     Store, VersionIndex,
@@ -32,7 +32,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
         self.changed.notify_waiters();
     }
 
-    fn redo(
+    async fn redo(
         &self,
         lsn: i64,
         tx: &dyn TransactionBase,
@@ -47,35 +47,56 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
         }
         let mut item = Item::decode(id, commit, metadata, data)?;
         let key = self.keys.read(&item.key)?;
-        if let Some(value) = &item.value {
-            self.values.read(value)?;
-        }
-        let mut state = self.state.lock().unwrap();
-        if !state.open || state.installing.is_some() {
-            return Err(Error::Closed);
-        }
-        let lease = match context {
-            ApplyContext::PrimaryRedo => {
-                let session = state
-                    .sessions
-                    .get(&id)
-                    .ok_or(Error::InvalidInput("missing TStore transaction"))?;
-                // All writes to one key in a transaction publish its final
-                // write-set entry at the same End LSN (Store.h:3428).
-                item = session
-                    .writes
-                    .get(&key)
-                    .ok_or(Error::InvalidInput("missing TStore write"))?
-                    .clone();
-                item.version = commit;
-                Some(session.lease.clone() as Arc<dyn OperationContext>)
+        // Primary publication uses the final write-set item, but notifications
+        // carry each constituent operation's original kind and value.
+        let kind = item.kind;
+        let value = item
+            .value
+            .as_deref()
+            .map(|v| self.values.read(v))
+            .transpose()?;
+        let (lease, notification) = {
+            let mut state = self.state.lock().unwrap();
+            if !state.open || state.installing.is_some() {
+                return Err(Error::Closed);
             }
-            ApplyContext::SecondaryRedo | ApplyContext::RecoveryRedo => None,
-            _ => return Err(Error::new(ErrorKind::Unsupported, "TStore requires redo")),
+            let lease = match context {
+                ApplyContext::PrimaryRedo => {
+                    let session = state
+                        .sessions
+                        .get(&id)
+                        .ok_or(Error::InvalidInput("missing TStore transaction"))?;
+                    item = session
+                        .writes
+                        .get(&key)
+                        .ok_or(Error::InvalidInput("missing TStore write"))?
+                        .clone();
+                    item.version = commit;
+                    Some(session.lease.clone() as Arc<dyn OperationContext>)
+                }
+                ApplyContext::SecondaryRedo | ApplyContext::RecoveryRedo => None,
+                _ => return Err(Error::new(ErrorKind::Unsupported, "TStore requires redo")),
+            };
+            let notification = state
+                .handler
+                .as_ref()
+                .filter(|_| state.mask.contains(kind.into()))
+                .map(|handler| (handler.clone(), key.clone()));
+            state
+                .versions
+                .apply(self.owner()?.as_ref(), self.id, key, item)?;
+            (lease, notification)
         };
-        state
-            .versions
-            .apply(self.owner()?.as_ref(), self.id, key, item)?;
+        if let Some((handler, key)) = notification {
+            let primary = context == ApplyContext::PrimaryRedo;
+            let callback = match (kind, value) {
+                (Kind::Add, Some(value)) => handler.on_added(tx, key, value, commit, primary),
+                (Kind::Update, Some(value)) => handler.on_updated(tx, key, value, commit, primary),
+                (Kind::Remove, None) => handler.on_removed(tx, key, commit, primary),
+                _ => return Err(Error::InvalidInput("invalid TStore change payload")),
+            };
+            callback.await?;
+        }
         Ok(lease)
     }
 }
@@ -172,7 +193,10 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
         })
     }
     fn recover_checkpoint(&self, cancel: Cancellation) -> ApiFuture<'_, ()> {
-        Box::pin(async move { check_cancel(&cancel) })
+        Box::pin(async move {
+            check_cancel(&cancel)?;
+            self.notify_rebuilt().await
+        })
     }
     fn backup_checkpoint(&self, _: PathBuf, _: Cancellation) -> ApiFuture<'_, ()> {
         Box::pin(async { Err(Error::new(ErrorKind::Unsupported, "volatile TStore backup")) })
@@ -247,6 +271,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
                 metadata.ok_or(Error::InvalidInput("missing TStore metadata"))?,
                 data.ok_or(Error::InvalidInput("missing TStore redo"))?,
             )
+            .await
         })
     }
     fn unlock(&self, context: &dyn OperationContext) -> Result<()> {

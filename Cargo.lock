@@ -516,6 +516,7 @@ dependencies = [
 name = "fube-store"
 version = "0.1.0"
 dependencies = [
+ "bitflags",
  "fube-data",
  "fube-rap-test-support",
  "fube-runtime",

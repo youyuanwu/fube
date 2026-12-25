@@ -8,8 +8,8 @@ use fube_runtime::{
     ErrorKind, IPrimaryReplicator, IStatefulServiceFactory, IStatefulServiceReplica, OpenMode,
 };
 use fube_store::{
-    BufferSerializer, Int32Serializer, LockingHints, ReadIsolationLevel, Store, StoreFactory,
-    StoreTransaction,
+    BufferSerializer, DictionaryChangeEventMask as Mask, IDictionaryChangeHandler, Int32Serializer,
+    LockingHints, ReadIsolationLevel, RebuiltState, Store, StoreFactory, StoreTransaction,
 };
 use fube_txn::*;
 use std::{
@@ -25,8 +25,17 @@ type Map = Store<i32, Vec<u8>>;
 type Created =
     Mutex<Option<oneshot::Sender<(VolatileTransactionalReplicator, NativeRuntimeIntegration)>>>;
 
-struct Factory(NativeIntegrationProvider, Arc<Created>);
-struct Replica(NativeRuntimeIntegration, Arc<Created>);
+type Handler = Arc<dyn IDictionaryChangeHandler<i32, Vec<u8>>>;
+struct Factory(NativeIntegrationProvider, Arc<Created>, Option<Handler>);
+struct Replica(NativeRuntimeIntegration, Arc<Created>, Option<Handler>);
+struct ObservedFactory(StoreFactory<i32, Vec<u8>>, Handler);
+impl IStateProvider2Factory for ObservedFactory {
+    fn create(&self, args: &FactoryArguments) -> Result<Arc<dyn IStateProvider2>> {
+        let store = self.0.create_store(args)?;
+        store.set_dictionary_change_handler(Some(self.1.clone()));
+        Ok(store)
+    }
+}
 struct DataLoss;
 impl IDataLossHandler for DataLoss {
     fn data_loss(&self, _: Cancellation) -> ApiFuture<'_, bool> {
@@ -45,6 +54,7 @@ impl IStatefulServiceFactory for Factory {
         Ok(Box::new(Replica(
             self.0.capture(partition, id)?,
             self.1.clone(),
+            self.2.clone(),
         )))
     }
 }
@@ -63,6 +73,10 @@ impl IStatefulServiceReplica for Replica {
                 Arc::new(Int32Serializer),
                 Arc::new(BufferSerializer),
             );
+            let factory: Arc<dyn IStateProvider2Factory> = match &self.2 {
+                Some(handler) => Arc::new(ObservedFactory(factory, handler.clone())),
+                None => Arc::new(factory),
+            };
             let owner = VolatileTransactionalReplicator::create(
                 partition,
                 self.0.clone(),
@@ -75,7 +89,7 @@ impl IStatefulServiceReplica for Replica {
                     provider_operations: 1,
                     ..Settings::default()
                 },
-                Arc::new(factory),
+                factory,
                 Arc::new(DataLoss),
                 VolatileRuntimeSettings {
                     work_folder: "store-fixture".into(),
@@ -110,9 +124,17 @@ struct Fixture {
 
 impl Fixture {
     async fn start(partition: Uuid, id: i64, role: ReplicaRole) -> Self {
+        Self::start_with_handler(partition, id, role, None).await
+    }
+    async fn start_with_handler(
+        partition: Uuid,
+        id: i64,
+        role: ReplicaRole,
+        handler: Option<Handler>,
+    ) -> Self {
         let (send, recv) = oneshot::channel();
         let host = Host::start(partition, id, role, move |native| {
-            Box::new(Factory(native, Arc::new(Mutex::new(Some(send)))))
+            Box::new(Factory(native, Arc::new(Mutex::new(Some(send))), handler))
         })
         .await;
         let (owner, native) = recv.await.unwrap();
@@ -172,6 +194,171 @@ async fn commit(tx: &Arc<dyn Transaction>) -> i64 {
     tx.commit().await.unwrap();
     tx.dispose().unwrap();
     tx.get_commit_sequence_number()
+}
+
+#[derive(Debug, PartialEq)]
+enum Change {
+    Add(i32, Vec<u8>),
+    Update(i32, Vec<u8>),
+    Remove(i32),
+}
+
+type Rebuild = Vec<(i32, (i64, Vec<u8>))>;
+
+#[derive(Default)]
+struct Recorder {
+    events: Mutex<Vec<(i64, i64, bool, Change)>>,
+    rebuilds: Mutex<Vec<Rebuild>>,
+    fail: bool,
+}
+
+impl Recorder {
+    fn record<'a>(
+        &'a self,
+        tx: &'a dyn TransactionBase,
+        lsn: i64,
+        primary: bool,
+        change: Change,
+    ) -> ApiFuture<'a, ()> {
+        Box::pin(async move {
+            tokio::task::yield_now().await;
+            if lsn != tx.get_commit_sequence_number() {
+                return Err(Error::InvalidInput("wrong notification LSN"));
+            }
+            self.events
+                .lock()
+                .unwrap()
+                .push((tx.get_transaction_id(), lsn, primary, change));
+            if self.fail {
+                return Err(Error::InvalidInput("rejected notification"));
+            }
+            Ok(())
+        })
+    }
+}
+
+impl IDictionaryChangeHandler<i32, Vec<u8>> for Recorder {
+    fn on_added<'a>(
+        &'a self,
+        tx: &'a dyn TransactionBase,
+        key: i32,
+        value: Vec<u8>,
+        lsn: i64,
+        primary: bool,
+    ) -> ApiFuture<'a, ()> {
+        self.record(tx, lsn, primary, Change::Add(key, value))
+    }
+    fn on_updated<'a>(
+        &'a self,
+        tx: &'a dyn TransactionBase,
+        key: i32,
+        value: Vec<u8>,
+        lsn: i64,
+        primary: bool,
+    ) -> ApiFuture<'a, ()> {
+        self.record(tx, lsn, primary, Change::Update(key, value))
+    }
+    fn on_removed<'a>(
+        &'a self,
+        tx: &'a dyn TransactionBase,
+        key: i32,
+        lsn: i64,
+        primary: bool,
+    ) -> ApiFuture<'a, ()> {
+        self.record(tx, lsn, primary, Change::Remove(key))
+    }
+    fn on_rebuilt<'a>(&'a self, rows: RebuiltState<'a, i32, Vec<u8>>) -> ApiFuture<'a, ()> {
+        Box::pin(async move {
+            self.rebuilds
+                .lock()
+                .unwrap()
+                .push(rows.collect::<Result<_>>()?);
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn primary_notifications_follow_constituents_not_final_write_set_values() {
+    let f = Fixture::primary(Uuid::new_v4()).await;
+    let store = f.store();
+    let changes = Arc::new(Recorder::default());
+    store.set_dictionary_change_handler(Some(changes.clone()));
+    let (tx, writes) = f.begin();
+    writes
+        .add(1, vec![1], None, Cancellation::default())
+        .await
+        .unwrap();
+    assert!(writes
+        .conditional_update(1, vec![2], None, None, Cancellation::default())
+        .await
+        .unwrap());
+    assert!(writes
+        .conditional_remove(1, None, None, Cancellation::default())
+        .await
+        .unwrap());
+    assert!(changes.events.lock().unwrap().is_empty());
+    let id = tx.get_transaction_id();
+    let end = commit(&tx).await;
+    assert_eq!(
+        *changes.events.lock().unwrap(),
+        [
+            (id, end, true, Change::Add(1, vec![1])),
+            (id, end, true, Change::Update(1, vec![2])),
+            (id, end, true, Change::Remove(1)),
+        ]
+    );
+    assert_eq!(store.count(), 0);
+    changes.events.lock().unwrap().clear();
+    store.set_dictionary_change_handler_mask(Mask::ALL & !Mask::UPDATE);
+    let (tx, writes) = f.begin();
+    writes
+        .add(1, vec![3], None, Cancellation::default())
+        .await
+        .unwrap();
+    assert!(writes
+        .conditional_update(1, vec![4], None, None, Cancellation::default())
+        .await
+        .unwrap());
+    let end = commit(&tx).await;
+    assert_eq!(
+        *changes.events.lock().unwrap(),
+        [(tx.get_transaction_id(), end, true, Change::Add(1, vec![3]))]
+    );
+    let (tx, writes) = f.begin();
+    writes
+        .add(2, vec![5], None, Cancellation::default())
+        .await
+        .unwrap();
+    tx.abort().unwrap();
+    tx.dispose().unwrap();
+    store.set_dictionary_change_handler(None);
+    let (tx, writes) = f.begin();
+    writes
+        .add(3, vec![6], None, Cancellation::default())
+        .await
+        .unwrap();
+    commit(&tx).await;
+    assert_eq!(changes.events.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn callback_error_fails_apply_instead_of_reporting_commit_success() {
+    let f = Fixture::primary(Uuid::new_v4()).await;
+    let changes = Arc::new(Recorder {
+        fail: true,
+        ..Default::default()
+    });
+    f.store()
+        .set_dictionary_change_handler(Some(changes.clone()));
+    let (tx, writes) = f.begin();
+    writes
+        .add(1, vec![1], None, Cancellation::default())
+        .await
+        .unwrap();
+    assert!(tx.commit().await.is_err());
+    assert_eq!(changes.events.lock().unwrap().len(), 1);
+    tx.dispose().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -727,7 +914,14 @@ async fn snapshot_survives_checkpoint_and_secondary_receives_copy_and_redo() {
     stream.dispose().unwrap();
     assert!(checkpoint.is_some_and(|lsn| first < lsn && lsn < last));
 
-    let peer = Fixture::start(partition, 2, ReplicaRole::IdleSecondary).await;
+    let changes = Arc::new(Recorder::default());
+    let peer = Fixture::start_with_handler(
+        partition,
+        2,
+        ReplicaRole::IdleSecondary,
+        Some(changes.clone()),
+    )
+    .await;
     let identity = peer.native.identity();
     let mut member = NativeReplicaDescriptor {
         node_id: identity.node_id,
@@ -753,6 +947,17 @@ async fn snapshot_survives_checkpoint_and_secondary_receives_copy_and_redo() {
         .unwrap();
     member.role = ReplicaRole::ActiveSecondary;
     source.configure(vec![member]).await;
+    // Volatile recovery reports empty state. Copy itself is not a second
+    // rebuild, and only log records after the copied checkpoint notify.
+    assert_eq!(*changes.rebuilds.lock().unwrap(), [Vec::new()]);
+    {
+        let mut events = changes.events.lock().unwrap();
+        assert!(events.iter().all(|(_, lsn, primary, change)| !primary
+            && *lsn > checkpoint.unwrap()
+            && matches!(change, Change::Update(1, _))));
+        assert_eq!(events.last().unwrap().1, last);
+        events.clear();
+    }
     let (read, view) = peer.begin();
     assert_eq!(peer.store().count(), 1);
     assert!(!view
@@ -817,4 +1022,13 @@ async fn snapshot_survives_checkpoint_and_secondary_receives_copy_and_redo() {
     })
     .await
     .unwrap();
+    let id = tx.get_transaction_id();
+    assert_eq!(
+        *changes.events.lock().unwrap(),
+        [
+            (id, end, false, Change::Remove(1)),
+            (id, end, false, Change::Add(2, vec![22])),
+            (id, end, false, Change::Update(2, vec![23])),
+        ]
+    );
 }
