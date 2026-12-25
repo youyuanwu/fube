@@ -3,7 +3,8 @@
 
 //! Standalone, blocking V2 physical log and State Manager registry checkpoints.
 //!
-//! These APIs do not construct a replica, replay providers or establish quorum.
+//! These APIs do not construct a replica or establish quorum. Provider callbacks
+//! run only through explicit [`RecoveredProviders::recover`].
 //! The runtime's volatile profile is unchanged. [`StateManagerCheckpoint`]
 //! publishes registry files separately from the KTL log. Log positions are zero-based logical
 //! stream bytes, not RVD addresses. Only an explicit [`PhysicalLogWriter::flush`]
@@ -17,7 +18,7 @@ mod writer;
 
 pub use crate::kernel::{
     memory_log::ProgressEntry, provider::ProviderMode, record::InformationEvent,
-    registry_codec::Metadata as RegistryMetadata,
+    registry_codec::Metadata as RegistryMetadata, RecoveredProviders,
 };
 pub use checkpoint::StateManagerCheckpoint;
 pub use reader::PhysicalLogReader;
@@ -35,6 +36,42 @@ pub struct Operation {
     pub redo: Option<OperationData>,
     /// Reverse operation.
     pub undo: Option<OperationData>,
+}
+
+impl Operation {
+    /// Encode a State Manager insert. Replay assigns the creation LSN from
+    /// the operation, not the row's checkpoint LSN fields.
+    pub fn insert_provider(row: &RegistryMetadata) -> crate::Result<Self> {
+        row.validate()?;
+        let (metadata, redo) = row.insert_data()?;
+        Self {
+            metadata: Some(metadata),
+            redo: Some(redo),
+            undo: None,
+        }
+        .named(crate::kernel::provider::REGISTRY_ID)
+    }
+
+    /// Encode a State Manager soft delete by provider name and identity.
+    pub fn remove_provider(row: &RegistryMetadata) -> crate::Result<Self> {
+        Self {
+            metadata: Some(row.remove_data()?),
+            ..Self::default()
+        }
+        .named(crate::kernel::provider::REGISTRY_ID)
+    }
+
+    /// Wrap the user metadata in the native envelope for State Manager Apply.
+    pub fn named(mut self, provider: crate::StateProviderId) -> crate::Result<Self> {
+        if provider == 0 {
+            return Err(crate::Error::InvalidInput("empty Apply provider identity"));
+        }
+        self.metadata = Some(crate::kernel::named::encode(
+            provider,
+            self.metadata.as_ref(),
+        )?);
+        Ok(self)
+    }
 }
 
 /// Identity of a retained indexing record.

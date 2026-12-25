@@ -10,13 +10,14 @@ use super::{
     },
     registry_codec::{self, ApplyType, InsertRedo, Metadata, RegistryOperation, RegistryPacket},
     runtime::VolatileRuntime,
+    state_manager::StateManager,
     status::Status,
     transaction::own,
 };
 use crate::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, OnceLock, Weak},
     time::{Duration, Instant},
 };
 
@@ -46,6 +47,7 @@ impl IStateProviderEnumerator for Enumerator {
 pub(crate) struct Registry {
     weak: Weak<Self>,
     runtime: Mutex<Weak<VolatileRuntime>>,
+    pub(super) recovery: OnceLock<Weak<StateManager>>,
     pub(super) metadata: Arc<MetadataManager>,
     #[cfg(test)]
     events: Mutex<Vec<&'static str>>,
@@ -84,6 +86,7 @@ impl Registry {
         Ok(Arc::new_cyclic(|weak| Self {
             weak: weak.clone(),
             runtime: Mutex::new(Weak::new()),
+            recovery: OnceLock::new(),
             #[cfg(test)]
             remove_discovery_pause: Mutex::new(None),
             metadata,
@@ -318,18 +321,7 @@ impl Registry {
                 .await?;
             MetadataManager::retain_lock(transaction.as_ref(), &lock)?;
         }
-        let metadata = RegistryOperation {
-            id: row.id,
-            name: row.name.clone(),
-            kind: ApplyType::Insert,
-        }
-        .encode()?;
-        let redo = InsertRedo {
-            parent: row.parent,
-            type_name: row.type_name.clone(),
-            initialization: row.initialization.clone(),
-        }
-        .encode()?;
+        let (metadata, redo) = row.insert_data()?;
         // Decode/preflight sizing before any transient mutation, not after caching.
         InsertRedo::decode(&redo)?;
         self.metadata
@@ -547,12 +539,7 @@ impl Registry {
                 current
                     .prepare_for_remove(transaction.clone(), cancellation.clone())
                     .await?;
-                let metadata = RegistryOperation {
-                    id: row.id,
-                    name: child_name,
-                    kind: ApplyType::Delete,
-                }
-                .encode()?;
+                let metadata = row.remove_data()?;
                 registry
                     .replicate(transaction.clone(), metadata, None, timeout, &cancellation)
                     .await?;
@@ -810,7 +797,7 @@ impl Registry {
             Change::Delete(op, lsn) => self.metadata.soft_delete(&op, lsn),
             Change::Insert(row) => match primary {
                 Some(transaction) => self.primary_insert(row, transaction).await,
-                None => self.secondary_insert(row).await,
+                None => self.replay_insert(row).await,
             },
         }
     }
@@ -825,7 +812,14 @@ impl Registry {
         runtime.state_manager.install(row, provider, false).await?;
         Ok(())
     }
-    async fn secondary_insert(&self, row: Metadata) -> Result<()> {
+    async fn replay_insert(&self, row: Metadata) -> Result<()> {
+        if let Some(manager) = self.recovery.get() {
+            return manager
+                .upgrade()
+                .ok_or(Error::Closed)?
+                .recover_insert(row)
+                .await;
+        }
         let runtime = self.runtime()?;
         let id = row.id;
         let retained = self.metadata.resurrect(&row)?;

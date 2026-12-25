@@ -118,12 +118,12 @@ impl KernelTransaction {
     /// Each decoded record receives its own Active transaction object.
     pub(crate) fn replay(id: TransactionId) -> Result<Arc<Self>> {
         identity::replay(id)?;
-        Ok(Self::allocate(
-            None,
-            id,
-            false,
-            Arc::new(RetryRuntime::default()),
-        ))
+        Ok(Self::replay_object(id))
+    }
+
+    // Offline provider recovery must not move the live process ID generator.
+    pub(crate) fn replay_object(id: TransactionId) -> Arc<Self> {
+        Self::allocate(None, id, false, Arc::new(RetryRuntime::default()))
     }
 
     fn allocate(

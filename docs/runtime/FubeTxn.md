@@ -375,9 +375,10 @@ native SF. Run these blocking calls outside the service reactor.
    The first zero-LSN checkpoint can initialize an empty registry. A missing
    noninitial checkpoint is not treated as empty.
 2. `metadata()` exposes the published provider IDs, parents, names, types,
-   initialization buffers and creation/deletion LSNs. The caller still has to
-   instantiate providers, finish interrupted provider publication and recover
-   their data **before** replay. Registry recovery does not write to the V2 log.
+   initialization buffers and creation/deletion LSNs. Registry-only recovery
+   does not instantiate providers or write to the V2 log. Use the provider
+   recovery path below to finish provider publication and recover their data
+   **before** replay.
 3. For a new checkpoint, capture these rows at BeginCheckpoint and call
    `perform_checkpoint(&begin, &rows)`. It syncs `StateManager.tmp` without
    changing the published snapshot. Mark EndCheckpoint only after both
@@ -410,6 +411,55 @@ and reopen at each move boundary. A local C++ probe using native metadata,
 properties, footer and CRC routines with ABI and memory-writer adapters
 matched all 277 bytes of the single-provider file. The tests retain its four
 checksum vectors. This is not a native State Manager mount or power-loss test.
+
+### Standalone provider recovery
+
+For a `Recovery::Replay(plan)`, use
+[`RecoveredProviders::recover`](../../crates/libs/fube-txn/src/kernel/state_manager/recovery.rs)
+**instead of** holding a separate registry checkpoint handle:
+
+```rust
+let providers = RecoveredProviders::recover(
+    directory, partition_id, replica_id, &plan, owner, factory,
+).await?;
+let provider = providers.get("fabric:/example")?;
+// Inspect the provider through its own API.
+providers.close().await;
+```
+
+Supply a live `Arc<dyn ITransactionalReplicator>` for this replica and an
+`Arc<dyn IStateProvider2Factory>`. The session retains the owner and passes
+its weak reference to Initialize. Recovery builds a separate provider map;
+it does not register those providers on the owner, grant a role or change
+the owner's persistence settings. Use a dedicated work directory and run off
+the service reactor: the provider callbacks are asynchronous but file access
+is blocking.
+
+As in SF `StateManager::OnServiceOpenAsync`, recover the registry first.
+Initialize children before parents using the recorded IDs and per-ID work
+directories. Open active and soft-deleted objects before completing any
+interrupted checkpoint on **active** objects, then recover their checkpoints.
+The Rust path runs callbacks sequentially within these stages. It does not
+delete unreferenced provider directories.
+
+`Operation::named` wraps provider metadata for log writes. Registry insert
+and remove operations use `Operation::insert_provider` and `remove_provider`.
+Replay uses the same named routing, registry locks and idempotency checks as
+live replication. A committed insert initializes its child tree and runs
+Open and RecoverCheckpoint without ChangeRole. Soft deletes stop subsequent
+Apply by ID. `metadata()` includes retained deletes; `get()` does not.
+
+For each committed transaction, dispatch `RecoveryRedo` with the original
+operation LSN and the transaction's commit LSN. Unlock returned contexts in
+operation order after the chain, including earlier contexts when Apply fails.
+Recovery errors abort opened providers rather than exposing partial state.
+Explicit Close falls back to Abort on failure; dropping the session aborts
+remaining opened objects. The caller remains responsible for writing any
+missing CompleteCheckpoint and the Recovered event after successful recovery.
+
+The [public recovery tests](../../crates/libs/fube-txn/tests/support/provider_recovery.rs)
+use a normally constructed volatile caller, a file-backed test provider and
+real KTL logs. This is not persisted replica Open or persistent TStore.
 
 ## Failures and limits
 

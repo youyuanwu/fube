@@ -136,7 +136,7 @@ impl MetadataManager {
         }
         let mut names = BTreeSet::new();
         for row in rows.values() {
-            if !names.insert(&row.name) {
+            if row.mode == ProviderMode::Active && !names.insert(&row.name) {
                 return Err(Status::InvalidParameter.error());
             }
             let mut id = row.parent;
@@ -671,6 +671,18 @@ impl MetadataManager {
     }
     pub(super) fn has_staged(&self) -> bool {
         !self.state.lock().unwrap().staged.is_empty()
+    }
+    pub(super) fn check_recovery_insert(&self, row: &Metadata) -> Result<()> {
+        let state = self.state.lock().unwrap();
+        if state.rows.len() + state.staged.len() >= 64 {
+            return Err(Status::InsufficientResources.error());
+        }
+        if state.rows.contains_key(&row.id)
+            || state.staged.values().any(|(r, _)| r.name == row.name)
+        {
+            return Err(Status::InvalidParameter.error());
+        }
+        Ok(())
     }
     pub(super) fn validate_insert(&self, insert: &Metadata) -> Result<()> {
         let state = self.state.lock().unwrap();

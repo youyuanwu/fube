@@ -27,6 +27,31 @@ pub struct Metadata {
     pub mode: ProviderMode,
 }
 impl Metadata {
+    pub(crate) fn insert_data(&self) -> Result<(OperationData, OperationData)> {
+        let metadata = RegistryOperation {
+            id: self.id,
+            name: self.name.clone(),
+            kind: ApplyType::Insert,
+        }
+        .encode()?;
+        let redo = InsertRedo {
+            parent: self.parent,
+            type_name: self.type_name.clone(),
+            initialization: self.initialization.clone(),
+        }
+        .encode()?;
+        Ok((metadata, redo))
+    }
+
+    pub(crate) fn remove_data(&self) -> Result<OperationData> {
+        RegistryOperation {
+            id: self.id,
+            name: self.name.clone(),
+            kind: ApplyType::Delete,
+        }
+        .encode()
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         if self.id == 0
             || self.id == super::provider::REGISTRY_ID

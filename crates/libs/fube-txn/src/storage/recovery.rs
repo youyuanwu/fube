@@ -228,63 +228,102 @@ impl RecoveryPlan<'_> {
     /// must first restore the selected checkpoint, finishing publication if needed.
     /// Stops on the first error; previous callbacks are not rolled back.
     pub fn replay(&self, mut apply: impl FnMut(RecoveryOperation) -> Result<()>) -> Result<()> {
-        use RecordData::*;
-        let mut pending = BTreeMap::<TransactionId, Vec<u64>>::new();
-        for record in self.reader.records_from(self.info.replay_start) {
-            let record = record?;
-            let covered = record.lsn <= self.info.checkpoint_lsn;
-            match record.data {
-                Begin {
-                    transaction_id,
-                    single: true,
-                    operation,
-                } if !covered => {
-                    apply(RecoveryOperation {
-                        transaction_id,
-                        lsn: record.lsn,
-                        commit_lsn: record.lsn,
-                        operation,
-                    })?;
-                }
-                Begin {
-                    transaction_id,
-                    single: false,
-                    ..
-                } => {
-                    pending.insert(transaction_id, vec![record.position]);
-                }
-                Operation { transaction_id, .. } => {
-                    if let Some(chain) = pending.get_mut(&transaction_id) {
-                        chain.push(record.position);
-                    } else if !covered {
-                        return Err(invalid());
-                    }
-                }
-                End {
-                    transaction_id,
-                    committed,
-                } => {
-                    let chain = pending.remove(&transaction_id);
-                    if committed && !covered {
-                        // Retain only positions, never all pending payloads.
-                        for position in chain.ok_or_else(invalid)? {
-                            let part = self.reader.required(position)?;
-                            let (Begin { operation, .. } | Operation { operation, .. }) = part.data
-                            else {
-                                return Err(invalid());
-                            };
-                            apply(RecoveryOperation {
-                                transaction_id,
-                                lsn: part.lsn,
-                                commit_lsn: record.lsn,
-                                operation,
-                            })?;
-                        }
-                    }
-                }
-                _ => {}
+        for commit in self.commits() {
+            for operation in commit? {
+                apply(operation?)?;
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn commits(&self) -> impl Iterator<Item = Result<ReplayBatch<'_>>> {
+        use RecordData::*;
+        let mut pending = BTreeMap::<TransactionId, Vec<u64>>::new();
+        self.reader
+            .records_from(self.info.replay_start)
+            .filter_map(move |record| {
+                let record = match record {
+                    Ok(record) => record,
+                    Err(error) => return Some(Err(error)),
+                };
+                let covered = record.lsn <= self.info.checkpoint_lsn;
+                let (transaction_id, single, positions) = match record.data {
+                    Begin {
+                        transaction_id,
+                        single: true,
+                        operation,
+                    } if !covered => (transaction_id, Some(operation), Vec::new()),
+                    Begin {
+                        transaction_id,
+                        single: false,
+                        ..
+                    } => {
+                        pending.insert(transaction_id, vec![record.position]);
+                        return None;
+                    }
+                    Operation { transaction_id, .. } => {
+                        if let Some(chain) = pending.get_mut(&transaction_id) {
+                            chain.push(record.position);
+                        } else if !covered {
+                            return Some(Err(invalid()));
+                        }
+                        return None;
+                    }
+                    End {
+                        transaction_id,
+                        committed,
+                    } => {
+                        let chain = pending.remove(&transaction_id);
+                        if !committed || covered {
+                            return None;
+                        }
+                        let Some(chain) = chain else {
+                            return Some(Err(invalid()));
+                        };
+                        (transaction_id, None, chain)
+                    }
+                    _ => return None,
+                };
+                Some(Ok(ReplayBatch {
+                    reader: self.reader,
+                    transaction_id,
+                    commit_lsn: record.lsn,
+                    single,
+                    positions: positions.into_iter(),
+                }))
+            })
+    }
+}
+
+// Keep only positions for multi-operation chains. A commit is the Unlock boundary.
+pub(crate) struct ReplayBatch<'a> {
+    reader: &'a PhysicalLogReader<'a>,
+    transaction_id: TransactionId,
+    commit_lsn: i64,
+    single: Option<Operation>,
+    positions: std::vec::IntoIter<u64>,
+}
+
+impl Iterator for ReplayBatch<'_> {
+    type Item = Result<RecoveryOperation>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let part = if let Some(operation) = self.single.take() {
+            Ok((self.commit_lsn, operation))
+        } else {
+            self.reader
+                .required(self.positions.next()?)
+                .and_then(|part| match part.data {
+                    RecordData::Begin { operation, .. }
+                    | RecordData::Operation { operation, .. } => Ok((part.lsn, operation)),
+                    _ => Err(invalid()),
+                })
+        };
+        Some(part.map(|(lsn, operation)| RecoveryOperation {
+            transaction_id: self.transaction_id,
+            commit_lsn: self.commit_lsn,
+            lsn,
+            operation,
+        }))
     }
 }
