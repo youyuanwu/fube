@@ -47,8 +47,9 @@ pub(crate) struct RecordNode {
     retention: Mutex<Option<Arc<super::memory_log::Retention>>>,
     /// Native logical fields; links and captures are not wire metadata.
     record: Record,
-    /// Optional shared primary/replay transaction passed to provider Apply.
-    transaction: Option<Arc<dyn TransactionBase>>,
+    /// Creation role remains part of map identity after primary Unlock.
+    creation_primary: Option<bool>,
+    transaction: Mutex<Option<Arc<dyn TransactionBase>>>,
     /// Strong-parent/weak-child native links.
     links: Mutex<Links>,
     /// Original or nonnull replacement capture, explicitly taken before Unlock.
@@ -84,7 +85,10 @@ impl RecordNode {
             }),
             retention: Mutex::new(None),
             record,
-            transaction,
+            creation_primary: transaction
+                .as_ref()
+                .map(|tx| tx.get_is_primary_transaction()),
+            transaction: Mutex::new(transaction),
             links: Mutex::new(Links::default()),
             context: Mutex::new(context),
             admitted: AtomicBool::new(false),
@@ -117,7 +121,21 @@ impl RecordNode {
 
     /// Clone the retained transaction for actual provider Apply.
     pub(crate) fn transaction(&self) -> Option<Arc<dyn TransactionBase>> {
-        self.transaction.clone()
+        self.transaction.lock().unwrap().clone()
+    }
+
+    /// Historical log and copy records need the ID and role, not the
+    /// application's live transaction and its first-operation reservation.
+    pub(super) fn release_primary_chain(self: &Arc<Self>) {
+        let mut current = Some(self.clone());
+        while let Some(node) = current {
+            if node.creation_primary != Some(true) {
+                break;
+            }
+            let owner = node.transaction.lock().unwrap().take();
+            drop(owner);
+            current = node.parent();
+        }
     }
 
     /// Clone the strong parent anchor.
@@ -582,10 +600,8 @@ fn insert_sorted(records: &mut Vec<Arc<RecordNode>>, node: Arc<RecordNode>) {
 /// Native equality includes creation-primary when transaction owners are present.
 fn same_transaction(left: &RecordNode, right: &RecordNode) -> bool {
     left.transaction_id() == right.transaction_id()
-        && match (&left.transaction, &right.transaction) {
-            (Some(left), Some(right)) => {
-                left.get_is_primary_transaction() == right.get_is_primary_transaction()
-            }
+        && match (left.creation_primary, right.creation_primary) {
+            (Some(left), Some(right)) => left == right,
             _ => true,
         }
 }

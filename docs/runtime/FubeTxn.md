@@ -163,6 +163,14 @@ transaction result. **Commit does not dispose the transaction.** Dispose
 releases retained name locks and reader registrations. Dropping an observer
 or timing out does not cancel accepted work or establish rollback.
 
+Primary history retains the transaction through terminal processing and
+successful Dispose, in either order. A disposed transaction may still have
+an asynchronous abort in flight. Once both obligations finish, the single
+Begin or the entire Begin/Operation/End chain releases its application
+owner. The immutable record, transaction ID, creation role and chain links
+remain available for stable bookkeeping and copy. Thus retained log history
+alone cannot exhaust the 16 live owners before the first checkpoint.
+
 ## Replica lifecycle and promotion
 
 Open, ChangeRole, Close and Abort enter V1 first. A lower failure skips the

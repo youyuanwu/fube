@@ -719,6 +719,28 @@ async fn until(condition: impl Fn() -> bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retained_log_records_do_not_consume_live_transaction_slots_after_unlock() {
+    let source = Fixture::start(uuid::Uuid::new_v4(), 1, ReplicaRole::Primary, false).await;
+    source.configure(vec![]).await;
+    source.add("fabric:/public").await;
+    let mut expected = Vec::new();
+    // Stay far below the first checkpoint. Both single Begin and multi-record
+    // chains remain in history while the transaction handles go out of scope.
+    for marker in 1..=32 {
+        let start = expected.len();
+        expected.push(marker);
+        if marker % 2 == 0 {
+            expected.push(marker + 64);
+        }
+        source.write("fabric:/public", &expected[start..], 1).await;
+    }
+    assert_eq!(
+        *source.provider("fabric:/public").state.lock().unwrap(),
+        expected
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn default_volatile_runtime_reclaims_log_across_multiple_budgets() {
     let source = Fixture::start(uuid::Uuid::new_v4(), 1, ReplicaRole::Primary, false).await;
     source.configure(vec![]).await;
