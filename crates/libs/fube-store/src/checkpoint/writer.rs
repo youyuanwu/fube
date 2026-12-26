@@ -5,8 +5,8 @@
 //! reference its final offset, checksum and size.
 
 use super::{
-    crc64, invalid, pad, paths, properties, value_start, BlockHandle, CheckpointFile, Kind, Record,
-    StateSerializer, VersionedItem, ALIGNMENT, BAD_FOOD, MAX_FIELD, PAGE,
+    crc64, invalid, pad, paths, properties, value_start, BlockHandle, CheckpointFile, KeyReader,
+    Kind, Record, StateSerializer, VersionedItem, ALIGNMENT, BAD_FOOD, MAX_FIELD, PAGE,
 };
 use fube_txn::{Error, Result};
 use std::{
@@ -16,6 +16,40 @@ use std::{
     os::unix::fs::OpenOptionsExt,
     path::Path,
 };
+
+pub(super) struct SerializedRow {
+    key: Vec<u8>,
+    version: i64,
+    record: Record<Vec<u8>>,
+}
+
+impl SerializedRow {
+    pub(super) fn new<K: 'static, V>(
+        key: &K,
+        version: i64,
+        record: &Record<V>,
+        keys: &dyn StateSerializer<K>,
+        serialize: impl FnOnce(&V) -> Result<Vec<u8>>,
+    ) -> Result<Self> {
+        if version <= 0 {
+            return Err(invalid());
+        }
+        let key = keys.write(key)?;
+        if !(1..=MAX_FIELD).contains(&key.len()) {
+            return Err(Error::InvalidInput("invalid serialized TStore key size"));
+        }
+        let record = match record {
+            Record::Inserted(value) => Record::Inserted(serialize(value)?),
+            Record::Updated(value) => Record::Updated(serialize(value)?),
+            Record::Deleted => Record::Deleted,
+        };
+        Ok(Self {
+            key,
+            version,
+            record,
+        })
+    }
+}
 
 impl<K: Ord + 'static> CheckpointFile<K> {
     /// Write a new pair in an existing, trusted directory. Never replace an
@@ -29,109 +63,102 @@ impl<K: Ord + 'static> CheckpointFile<K> {
         values: &dyn StateSerializer<V>,
         logical_timestamp: u64,
     ) -> Result<Self> {
-        Self::create_with(
-            base,
-            file_id,
-            rows,
-            keys,
-            |value| values.write(value),
-            logical_timestamp,
-        )
+        let rows = rows.iter().map(|(key, item)| {
+            SerializedRow::new(key, item.version, &item.record, keys, |value| {
+                values.write(value)
+            })
+        });
+        write_rows(base, file_id, rows, logical_timestamp, |reader, values| {
+            Self::load(reader, values, file_id, keys)
+        })
     }
+}
 
-    pub(super) fn create_with<V>(
-        base: &Path,
-        file_id: u32,
-        rows: &BTreeMap<K, VersionedItem<V>>,
-        keys: &dyn StateSerializer<K>,
-        serialize: impl Fn(&V) -> Result<Vec<u8>>,
-        logical_timestamp: u64,
-    ) -> Result<Self> {
-        let (key_path, value_path) = paths(base)?;
-        let parent = key_path.parent().ok_or_else(invalid)?;
-        let directory = File::open(if parent.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            parent
-        })?;
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create_new(true).mode(0o600);
-        let key_file = options.open(&key_path)?;
-        let value_file = match options.open(&value_path) {
-            Ok(file) => file,
-            Err(error) => {
-                fs::remove_file(key_path)?;
-                return Err(error.into());
-            }
-        };
-        let result = (|| {
-            let mut key_writer = KeyWriter::new(&key_file);
-            let mut value_writer = BufWriter::new(&value_file);
-            let mut end = 0;
-            let mut count = 0;
-            for (key, item) in rows {
-                if item.version <= 0 {
-                    return Err(invalid());
-                }
-                let key = keys.write(key)?;
-                if !(1..=MAX_FIELD).contains(&key.len()) {
-                    return Err(Error::InvalidInput("invalid serialized TStore key size"));
-                }
-                let mut record = Vec::with_capacity(40 + key.len().next_multiple_of(ALIGNMENT));
-                record.extend((key.len() as u32).to_le_bytes());
-                let kind = match item.record {
-                    Record::Inserted(_) => Kind::Add,
-                    Record::Updated(_) => Kind::Update,
-                    Record::Deleted => Kind::Remove,
-                };
-                record.push(kind as u8);
-                pad(&mut record, 3);
-                record.extend(item.version.to_le_bytes());
-                match &item.record {
-                    Record::Deleted => record.extend(logical_timestamp.to_le_bytes()),
-                    Record::Inserted(value) | Record::Updated(value) => {
-                        let bytes = serialize(value)?;
-                        if bytes.len() > MAX_FIELD {
-                            return Err(Error::ResourceLimit("TStore checkpoint value size"));
-                        }
-                        let offset = value_start(end, bytes.len());
-                        write_padding(&mut value_writer, (offset - end) as usize)?;
-                        value_writer.write_all(&bytes)?;
-                        end = offset + bytes.len() as u64;
-                        count += 1;
-                        record.extend(offset.to_le_bytes());
-                        record.extend(crc64(&bytes).to_le_bytes());
-                        record.extend((bytes.len() as u32).to_le_bytes());
-                        pad(&mut record, 4);
-                    }
-                }
-                record.extend_from_slice(&key);
-                pad(
-                    &mut record,
-                    key.len().next_multiple_of(ALIGNMENT) - key.len(),
-                );
-                key_writer.push(&record)?;
-            }
-            key_writer.finish_block()?;
-            let size = end.next_multiple_of(PAGE as u64);
-            write_padding(&mut value_writer, (size - end) as usize)?;
-            finish(
-                key_writer.writer,
-                key_writer.offset,
-                rows.len() as u64,
-                file_id,
-            )?;
-            finish(value_writer, size, count, file_id)?;
-            directory.sync_all()?;
-            Self::load(&key_file, value_file, file_id, keys)
-        })();
-        if result.is_err() {
+pub(super) fn write_rows<T>(
+    base: &Path,
+    file_id: u32,
+    rows: impl Iterator<Item = Result<SerializedRow>>,
+    logical_timestamp: u64,
+    verify: impl FnOnce(KeyReader, File) -> Result<T>,
+) -> Result<T> {
+    let (key_path, value_path) = paths(base)?;
+    let parent = key_path.parent().ok_or_else(invalid)?;
+    let directory = File::open(if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    })?;
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(true).mode(0o600);
+    let key_file = options.open(&key_path)?;
+    let value_file = match options.open(&value_path) {
+        Ok(file) => file,
+        Err(error) => {
             fs::remove_file(key_path)?;
-            fs::remove_file(value_path)?;
-            directory.sync_all()?;
+            return Err(error.into());
         }
-        result
+    };
+    let result = (|| {
+        let mut key_writer = KeyWriter::new(&key_file);
+        let mut value_writer = BufWriter::new(&value_file);
+        let mut end = 0;
+        let mut count = 0;
+        let mut total = 0;
+        for item in rows {
+            let item = item?;
+            let key = item.key;
+            let mut record = Vec::with_capacity(40 + key.len().next_multiple_of(ALIGNMENT));
+            record.extend((key.len() as u32).to_le_bytes());
+            let kind = match item.record {
+                Record::Inserted(_) => Kind::Add,
+                Record::Updated(_) => Kind::Update,
+                Record::Deleted => Kind::Remove,
+            };
+            record.push(kind as u8);
+            pad(&mut record, 3);
+            record.extend(item.version.to_le_bytes());
+            match &item.record {
+                Record::Deleted => record.extend(logical_timestamp.to_le_bytes()),
+                Record::Inserted(bytes) | Record::Updated(bytes) => {
+                    if bytes.len() > MAX_FIELD {
+                        return Err(Error::ResourceLimit("TStore checkpoint value size"));
+                    }
+                    let offset = value_start(end, bytes.len());
+                    write_padding(&mut value_writer, (offset - end) as usize)?;
+                    value_writer.write_all(bytes)?;
+                    end = offset + bytes.len() as u64;
+                    count += 1;
+                    record.extend(offset.to_le_bytes());
+                    record.extend(crc64(bytes).to_le_bytes());
+                    record.extend((bytes.len() as u32).to_le_bytes());
+                    pad(&mut record, 4);
+                }
+            }
+            record.extend_from_slice(&key);
+            pad(
+                &mut record,
+                key.len().next_multiple_of(ALIGNMENT) - key.len(),
+            );
+            key_writer.push(&record)?;
+            total += 1;
+        }
+        let size = end.next_multiple_of(PAGE as u64);
+        write_padding(&mut value_writer, (size - end) as usize)?;
+        key_writer.finish(total, file_id)?;
+        finish(value_writer, size, count, file_id)?;
+        directory.sync_all()?;
+        let reader = KeyReader::new(key_file, &value_file, file_id)?;
+        if reader.remaining_keys != total || reader.remaining_values != count {
+            return Err(invalid());
+        }
+        verify(reader, value_file)
+    })();
+    if result.is_err() {
+        fs::remove_file(key_path)?;
+        fs::remove_file(value_path)?;
+        directory.sync_all()?;
     }
+    result
 }
 
 fn write_padding(writer: &mut impl Write, size: usize) -> Result<()> {
@@ -175,6 +202,11 @@ impl<'a> KeyWriter<'a> {
             offset: 0,
             block: Vec::with_capacity(PAGE),
         }
+    }
+
+    fn finish(mut self, total: u64, file_id: u32) -> Result<()> {
+        self.finish_block()?;
+        finish(self.writer, self.offset, total, file_id)
     }
 
     fn push(&mut self, record: &[u8]) -> Result<()> {

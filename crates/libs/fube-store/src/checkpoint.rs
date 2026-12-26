@@ -6,12 +6,14 @@
 
 mod metadata;
 mod metadata_file;
+mod reader;
 mod writer;
 
 pub(crate) use metadata::{CopySnapshot, DeltaFile, MergePlan, PostMerge};
 pub use metadata::{MetadataManager, MetadataTable};
 pub use metadata_file::FileMetadata;
 pub(crate) use metadata_file::Manifest;
+use reader::KeyReader;
 
 use crate::{codec::Kind, StateSerializer};
 use fube_txn::{
@@ -206,71 +208,22 @@ impl<K: Ord + 'static> CheckpointFile<K> {
     /// properties must match the file ID selected by the caller.
     pub fn open(base: &Path, file_id: u32, keys: &dyn StateSerializer<K>) -> Result<Self> {
         let (key_path, value_path) = paths(base)?;
-        Self::load(
-            &File::open(key_path)?,
-            File::open(value_path)?,
-            file_id,
-            keys,
-        )
+        let values = File::open(value_path)?;
+        let reader = KeyReader::new(File::open(key_path)?, &values, file_id)?;
+        Self::load(reader, values, file_id, keys)
     }
 
     fn load(
-        key_file: &File,
+        mut reader: KeyReader,
         values: File,
         file_id: u32,
         serializer: &dyn StateSerializer<K>,
     ) -> Result<Self> {
-        let (size, key_count) = read_properties(key_file, file_id)?;
-        let (value_size, value_count) = read_properties(&values, file_id)?;
         let mut keys = BTreeMap::new();
-        let mut offset = 0;
-        let mut value_end = 0;
-        let mut live = 0;
-        let mut chunk = Vec::new();
-        while offset < size {
-            let mut header = [0; 8];
-            key_file.read_exact_at(&mut header, offset)?;
-            let length = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
-            if !(48..=MAX_CHUNK).contains(&length)
-                || !length.is_multiple_of(ALIGNMENT)
-                || length as u64 > size - offset
-            {
-                return Err(invalid());
-            }
-            check_padding(&header[4..])?;
-            chunk.resize(length, 0);
-            chunk[..8].copy_from_slice(&header);
-            key_file.read_exact_at(&mut chunk[8..], offset + 8)?;
-            let mut body = &verified(&chunk)?[8..];
-            while !body.is_empty() {
-                let (key, data) = read_key(&mut body, serializer)?;
-                if keys.last_key_value().is_some_and(|(last, _)| last >= &key) {
-                    return Err(Error::InvalidInput("unordered TStore checkpoint keys"));
-                }
-                if let Record::Inserted(value) | Record::Updated(value) = data.record {
-                    if value.offset != value_start(value_end, value.size as usize) {
-                        return Err(invalid());
-                    }
-                    value_end = value
-                        .offset
-                        .checked_add(value.size as u64)
-                        .ok_or_else(invalid)?;
-                    if value_end > value_size {
-                        return Err(invalid());
-                    }
-                    live += 1;
-                }
-                keys.insert(key, data);
-            }
-            offset += length.next_multiple_of(PAGE) as u64;
-        }
-        if keys.len() as u64 != key_count
-            || live != value_count
-            || value_end.next_multiple_of(PAGE as u64) != value_size
+        while let Some((key, data)) =
+            reader.next(serializer, keys.last_key_value().map(|(k, _)| k))?
         {
-            return Err(Error::InvalidInput(
-                "TStore checkpoint count or extent mismatch",
-            ));
+            keys.insert(key, data);
         }
         Ok(Self {
             file_id,

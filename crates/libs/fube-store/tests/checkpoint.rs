@@ -210,6 +210,38 @@ fn corrupt_value_fails_lazily_but_bad_index_or_extent_fails_open() {
 }
 
 #[test]
+fn key_order_is_checked_across_verified_chunk_boundaries() {
+    let pair = Pair::new();
+    let rows = (0..86)
+        .map(|key| (key, item(1, Record::Inserted(key))))
+        .collect();
+    CheckpointFile::create(
+        &pair.base,
+        1,
+        &rows,
+        &Int32Serializer,
+        &Int32Serializer,
+        STAMP,
+    )
+    .unwrap();
+    // 85 live Int32 rows fill the first page exactly. Make the next page's
+    // first key equal to its predecessor and give the chunk a valid CRC.
+    let mut bytes = fs::read(&pair.keys).unwrap();
+    let page = &mut bytes[4096..];
+    let end = u32::from_le_bytes(page[..4].try_into().unwrap()) as usize - 8;
+    page[48..52].copy_from_slice(&84_i32.to_le_bytes());
+    let crc = crc64(&page[..end]);
+    page[end..end + 8].copy_from_slice(&crc.to_le_bytes());
+    fs::write(&pair.keys, bytes).unwrap();
+    assert!(matches!(
+        CheckpointFile::open(&pair.base, 1, &Int32Serializer),
+        Err(fube_txn::Error::InvalidInput(
+            "unordered TStore checkpoint keys"
+        ))
+    ));
+}
+
+#[test]
 fn empty_and_deleted_only_pairs_never_allocate_a_value_page() {
     let mut rows = BTreeMap::new();
     for deleted in [false, true] {

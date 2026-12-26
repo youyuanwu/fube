@@ -485,6 +485,10 @@ as State Manager, not the KTL log CRC.
 
 Open verifies both file IDs, extents, counts, key chunks, typed ordering
 and value references. It retains the ordered key index, not value payloads.
+The [key reader](../../crates/libs/fube-store/src/checkpoint/reader.rs)
+checks one chunk at a time, carrying the previous typed key and next value
+offset across page boundaries. It checks both remaining counts and the
+final value extent at EOF.
 `read_value` verifies the referenced bytes before deserialization. A missing
 or deleted key returns `None`; use `keys()` to distinguish those cases.
 This profile requires positive versions, nonempty serialized keys, keys and
@@ -543,13 +547,16 @@ are eight-byte aligned. Unlike key chunks, a metadata chunk's length excludes
 the CRC; unlike key/value file properties, metadata properties are **not**
 aligned. This profile requires the checkpoint LSN property.
 
-As in `RecoveryStoreComponent.h:85-264`, recovery chooses the highest commit
-LSN per typed key, not the highest file ID. Equal winning versions must both
-be tombstones; the greater logical timestamp wins. Tombstones hide older
-values before live enumeration. File IDs and timestamps resume from the
-respective maxima. A corrupt winning value fails on read, without fallback.
-The Rust implementation merges into an ordered map instead of keeping a
-priority queue of file enumerators.
+As in `RecoveryStoreComponent.h:85-264`, [recovery](../../crates/libs/fube-store/src/checkpoint/metadata/recovery.rs)
+primes one key cursor per pair and merges them with a priority queue. It
+orders typed keys ascending, commit LSNs descending and equal-version
+tombstones by descending logical timestamp. Equal versions involving a
+live value are invalid. Every cursor advances through its losing rows too,
+so a newer version cannot hide a damaged key chunk or invalid extent.
+Recovery retains the winning index, including tombstones, without building
+per-file key maps. Cold Complete runs the same checks without retaining the
+index. File IDs and timestamps resume from the respective maxima. A corrupt
+winning value fails on read, without fallback.
 
 Use an exclusive work directory: after validating all current references,
 Recover trims unreferenced GUID-named `.sfk` and `.sfv` files there. It does
@@ -571,9 +578,12 @@ three pairs it applies the SF defaults in order (`MergeHelper.cpp:73-285`,
 3. Otherwise merge the entire table at 6,000 MiB or more if it has any
    invalid or deleted entries.
 
-The worker resolves winners across the captured table but writes only
-selected winners. It verifies and copies serialized values one at a time
-without calling the application value serializer. A tombstone survives if
+The worker runs the same priority queue across the captured table, including
+unselected files that can supersede selected rows. It streams selected
+winners directly into the pair writer, verifying and copying one serialized
+value at a time without calling the application value serializer. It scans
+the synced output to validate and relocate the folded rows, without building
+an input or output key map. A tombstone survives if
 an unselected file has an earlier logical timestamp. A merge with no rows
 produces no pair (`ConsolidationManager.h:850-1028`).
 

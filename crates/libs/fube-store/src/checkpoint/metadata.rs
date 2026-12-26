@@ -7,9 +7,9 @@ use super::{
     invalid, metadata_file::Manifest, paths, CheckpointFile, FileMetadata, KeyData, Record,
     StateSerializer, ValueReference, VersionedItem,
 };
-use fube_txn::{storage::CheckpointFiles, Error, Result};
+use fube_txn::{storage::CheckpointFiles, Cancellation, Error, Result};
 use std::{
-    collections::{btree_map::Entry, BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -18,8 +18,10 @@ use std::{
 use uuid::Uuid;
 
 mod merge;
+mod recovery;
 use merge::RetiredPair;
 pub(crate) use merge::{MergePlan, PostMerge};
+use recovery::Recovery;
 
 fn owned_name(name: &str) -> bool {
     name.starts_with('{') && name.ends_with('}') && Uuid::parse_str(name).is_ok()
@@ -102,72 +104,25 @@ impl<K: Ord + 'static> MetadataTable<K> {
         keys: &dyn StateSerializer<K>,
         removing: bool,
     ) -> Result<Self> {
-        let mut index = BTreeMap::<K, (u32, KeyData)>::new();
-        let mut values = BTreeMap::new();
-        for row in manifest.files.values() {
-            let base = directory.join(&row.file_name);
-            let (key_path, value_path) = paths(&base)?;
-            for path in [key_path, value_path] {
-                let stat = match path.symlink_metadata() {
-                    Ok(stat) => stat,
-                    // Earlier writers unlinked pairs first. Never rebuild a
-                    // partial index or substitute an older version.
-                    Err(e) if removing && e.kind() == std::io::ErrorKind::NotFound => {
-                        return Ok(Self {
-                            manifest: Manifest::default(),
-                            index: BTreeMap::new(),
-                            values: BTreeMap::new(),
-                        });
-                    }
-                    Err(e) => return Err(e.into()),
-                };
-                if !stat.is_file() || stat.nlink() != 1 {
-                    return Err(Error::InvalidInput(
-                        "expected private TStore checkpoint pair",
-                    ));
-                }
-            }
-            let pair = CheckpointFile::open(&base, row.file_id, keys)?;
-            if pair.keys.len() as u64 != row.total_entries {
-                return Err(invalid());
-            }
-            let mut deleted = 0;
-            for (key, data) in pair.keys {
-                if data.version > manifest.lsn {
-                    return Err(invalid());
-                }
-                let tombstone = matches!(data.record, Record::Deleted);
-                deleted += u64::from(tombstone);
-                match index.entry(key) {
-                    Entry::Vacant(entry) => {
-                        entry.insert((row.file_id, data));
-                    }
-                    Entry::Occupied(mut entry) => {
-                        let (_, old) = entry.get();
-                        if data.version == old.version
-                            && !(tombstone && matches!(old.record, Record::Deleted))
-                        {
-                            return Err(Error::InvalidInput(
-                                "duplicate live TStore checkpoint version",
-                            ));
-                        }
-                        if (data.version, data.logical_timestamp)
-                            > (old.version, old.logical_timestamp)
-                        {
-                            entry.insert((row.file_id, data));
-                        }
-                    }
-                }
-            }
-            if deleted != row.deleted_entries {
-                return Err(invalid());
-            }
-            values.insert(row.file_id, Arc::new(pair.values));
+        let mut index = BTreeMap::new();
+        let cancel = Cancellation::default();
+        let Some(mut recovery) = Recovery::open(directory, &manifest, keys, removing, &cancel)?
+        else {
+            // Earlier writers could unlink pairs first during marked removal.
+            // Never rebuild a partial index or substitute an older version.
+            return Ok(Self {
+                manifest: Manifest::default(),
+                index,
+                values: BTreeMap::new(),
+            });
+        };
+        while let Some((key, id, row)) = recovery.next()? {
+            index.insert(key, (id, row));
         }
         Ok(Self {
             manifest,
             index,
-            values,
+            values: recovery.values,
         })
     }
 
@@ -414,13 +369,7 @@ impl<K: Ord + 'static> MetadataManager<K> {
                 }
             }
             let identity = self.sequence.lock().unwrap().reserve()?;
-            let (row, pair) = Self::write_pair(
-                self.files.path(),
-                self.keys.as_ref(),
-                identity,
-                delta,
-                |value| values.write(value),
-            )?;
+            let (row, pair) = self.write_pair(identity, delta, values)?;
             new_pair = Some((
                 row.file_id,
                 DeltaFile {
@@ -461,16 +410,21 @@ impl<K: Ord + 'static> MetadataManager<K> {
         Ok(new_pair.map(|(_, pair)| pair))
     }
 
-    fn write_pair<V>(
-        directory: &Path,
-        keys: &dyn StateSerializer<K>,
+    fn write_pair<V: 'static>(
+        &self,
         (id, stamp): (u32, u64),
         rows: &BTreeMap<K, VersionedItem<V>>,
-        serialize: impl Fn(&V) -> Result<Vec<u8>>,
+        values: &dyn StateSerializer<V>,
     ) -> Result<(FileMetadata, CheckpointFile<K>)> {
         let name = Uuid::new_v4().braced().to_string();
-        let pair =
-            CheckpointFile::create_with(&directory.join(&name), id, rows, keys, serialize, stamp)?;
+        let pair = CheckpointFile::create(
+            &self.files.path().join(&name),
+            id,
+            rows,
+            self.keys.as_ref(),
+            values,
+            stamp,
+        )?;
         Ok((
             FileMetadata {
                 file_id: id,
@@ -518,37 +472,43 @@ impl<K: Ord + 'static> MetadataManager<K> {
                 return Err(Error::InvalidInput("regressing TStore checkpoint LSN"));
             }
         }
+        let Some(current) = &self.current else {
+            // Cold Complete validates every referenced key, but only the
+            // following Recover needs to retain the winning index.
+            let cancel = Cancellation::default();
+            let mut recovery =
+                Recovery::open(self.files.path(), &next, self.keys.as_ref(), false, &cancel)?
+                    .ok_or_else(invalid)?;
+            while recovery.next()?.is_some() {}
+            return self.files.publish();
+        };
         let mut table = MetadataTable::load(self.files.path(), next, self.keys.as_ref(), false)?;
-        if let Some(current) = &self.current {
-            // Keep one file identity for all lazy values, including snapshots
-            // retained across several metadata swaps.
-            for (id, file) in &mut table.values {
-                let delta = self
-                    .staged
-                    .as_ref()
-                    .and_then(|s| s.delta.as_ref())
-                    .filter(|(file_id, _)| file_id == id)
-                    .map(|(_, file)| file);
-                if let Some(old) = current
-                    .values
-                    .get(id)
-                    .or(delta)
-                    .or_else(|| completed?.file(*id))
-                {
-                    let a = old.metadata()?;
-                    let b = file.metadata()?;
-                    if (a.dev(), a.ino()) != (b.dev(), b.ino()) {
-                        return Err(Error::InvalidInput("TStore value file replaced"));
-                    }
-                    *file = old.clone();
+        // Keep one file identity for all lazy values, including snapshots
+        // retained across several metadata swaps.
+        for (id, file) in &mut table.values {
+            let delta = self
+                .staged
+                .as_ref()
+                .and_then(|s| s.delta.as_ref())
+                .filter(|(file_id, _)| file_id == id)
+                .map(|(_, file)| file);
+            if let Some(old) = current
+                .values
+                .get(id)
+                .or(delta)
+                .or_else(|| completed?.file(*id))
+            {
+                let a = old.metadata()?;
+                let b = file.metadata()?;
+                if (a.dev(), a.ino()) != (b.dev(), b.ino()) {
+                    return Err(Error::InvalidInput("TStore value file replaced"));
                 }
+                *file = old.clone();
             }
         }
         self.files.publish()?;
-        if self.current.is_some() {
-            self.current = Some(table);
-            self.deltas = (self.deltas + 1) % crate::versions::CONSOLIDATION_THRESHOLD;
-        }
+        self.current = Some(table);
+        self.deltas = (self.deltas + 1) % crate::versions::CONSOLIDATION_THRESHOLD;
         if let Some(staged) = self.staged.take() {
             self.retired.extend(staged.retired);
         }

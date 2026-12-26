@@ -3,8 +3,14 @@
 
 //! MergeHelper.cpp:73-285 and ConsolidationManager.h:722-1032.
 
-use super::{paths, FileMetadata, Manifest, MetadataManager, MetadataTable, Record, VersionedItem};
-use crate::{checkpoint::ValueReference, transaction::check_cancel, Item, StateSerializer};
+use super::{
+    invalid, paths, FileMetadata, Manifest, MetadataManager, MetadataTable, Record, Recovery,
+};
+use crate::{
+    checkpoint::writer::{write_rows, SerializedRow},
+    transaction::check_cancel,
+    Item, StateSerializer,
+};
 use fube_txn::{Cancellation, Error, Result};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -173,14 +179,13 @@ impl<K: Ord + 'static> MergePlan<K> {
         if selected.is_empty() {
             return Ok(None);
         }
-        let identity = self.sequence.lock().unwrap().reserve()?;
-        // Resolve winners across *all* pairs, including unselected successors.
-        // Keep only extents here; the writer verifies one serialized value at a time.
-        let MetadataTable {
-            mut manifest,
-            index,
-            values,
-        } = MetadataTable::load(&self.directory, self.manifest, self.keys.as_ref(), false)?;
+        let (file_id, logical_timestamp) = self.sequence.lock().unwrap().reserve()?;
+        // Unselected successors can invalidate selected keys. Prime every
+        // cursor before removing the selected pairs from the captured table.
+        let mut manifest = self.manifest;
+        let keys = self.keys.as_ref();
+        let mut recovery =
+            Recovery::open(&self.directory, &manifest, keys, false, cancel)?.ok_or_else(invalid)?;
         let mut inputs = Vec::new();
         for id in &selected {
             let row = manifest.files.remove(id).unwrap();
@@ -194,45 +199,47 @@ impl<K: Ord + 'static> MergePlan<K> {
             .values()
             .map(|row| row.logical_timestamp)
             .min();
-        let mut rows = BTreeMap::new();
-        for (key, (id, row)) in index {
-            check_cancel(cancel)?;
-            if !selected.contains(&id) {
-                continue;
-            }
-            let record = match row.record {
-                Record::Inserted(value) => Record::Inserted((id, value)),
-                Record::Updated(value) => Record::Updated((id, value)),
-                Record::Deleted if oldest.is_some_and(|stamp| stamp < row.logical_timestamp) => {
-                    Record::Deleted
+        let mut next_row = || -> Result<Option<SerializedRow>> {
+            while let Some((key, id, row)) = recovery.next()? {
+                if !selected.contains(&id) {
+                    continue;
                 }
-                Record::Deleted => continue,
-            };
-            rows.insert(
-                key,
-                VersionedItem {
-                    version: row.version,
-                    record,
-                },
-            );
-        }
-        let output = if rows.is_empty() {
-            None
-        } else {
-            let (metadata, pair) = MetadataManager::write_pair(
-                &self.directory,
-                self.keys.as_ref(),
-                identity,
-                &rows,
-                |(id, value): &(u32, ValueReference)| {
+                if matches!(row.record, Record::Deleted)
+                    && oldest.is_none_or(|stamp| stamp >= row.logical_timestamp)
+                {
+                    continue;
+                }
+                return SerializedRow::new(&key, row.version, &row.record, keys, |value| {
                     check_cancel(cancel)?;
-                    value.read_bytes(&values[id])
-                },
-            )?;
-            let file = Arc::new(pair.values);
-            if let Some(base) = folded.as_mut() {
-                for (key, row) in pair.keys {
-                    if let Record::Inserted(reference) | Record::Updated(reference) = row.record {
+                    value.read_bytes(&recovery.values[&id])
+                })
+                .map(Some);
+            }
+            Ok(None)
+        };
+        let Some(first) = next_row()? else {
+            return Ok(Some(PostMerge {
+                inputs,
+                output: None,
+            }));
+        };
+        let rows = std::iter::once(Ok(first)).chain(std::iter::from_fn(|| next_row().transpose()));
+        let file_name = uuid::Uuid::new_v4().braced().to_string();
+        let output = write_rows(
+            &self.directory.join(&file_name),
+            file_id,
+            rows,
+            logical_timestamp,
+            |mut reader, values| {
+                let file = Arc::new(values);
+                let total_entries = reader.remaining_keys;
+                let deleted_entries = total_entries - reader.remaining_values;
+                let mut previous = None;
+                while let Some((key, row)) = reader.next(keys, previous.as_ref())? {
+                    check_cancel(cancel)?;
+                    if let (Some(base), Record::Inserted(reference) | Record::Updated(reference)) =
+                        (folded.as_mut(), row.record)
+                    {
                         let value = base
                             .get_mut(&key)
                             .filter(|item| item.version == row.version)
@@ -240,11 +247,25 @@ impl<K: Ord + 'static> MergePlan<K> {
                             .ok_or(Error::InvalidInput("merged TStore version mismatch"))?;
                         value.relocate(file.clone(), reference);
                     }
+                    previous = Some(key);
                 }
-            }
-            Some((metadata, file))
-        };
-        Ok(Some(PostMerge { inputs, output }))
+                Ok((
+                    FileMetadata {
+                        file_id,
+                        file_name,
+                        total_entries,
+                        valid_entries: total_entries,
+                        deleted_entries,
+                        logical_timestamp,
+                    },
+                    file,
+                ))
+            },
+        )?;
+        Ok(Some(PostMerge {
+            inputs,
+            output: Some(output),
+        }))
     }
 }
 
