@@ -28,7 +28,7 @@ impl Default for Geometry {
 }
 
 impl Geometry {
-    fn valid(self, size: u64) -> bool {
+    pub(super) fn valid(self, size: u64) -> bool {
         let record = u64::from(self.max_record_size);
         let depth = u64::from(self.max_queued_write_depth);
         // RvdLogPhysicalCheckpointRecord including the entire stream table

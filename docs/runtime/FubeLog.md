@@ -204,8 +204,8 @@ files. On restart use `shared.open_logical_stream(stream_id, dedicated_path,
 dedicated_id)` to reconcile first. Both return a `LogicalLogWriter` owning
 its dedicated container and a reference to the shared container. Multiple
 streams can be open on one shared log; a second Open of the same stream
-returns `WouldBlock`. These low-level APIs do not yet manage the file
-pairing or implement SF's persistent overlay metadata.
+returns `WouldBlock`. To persist the file pairing, use the
+[overlay container](#overlay-container-lifecycle) instead.
 
 Following `OverlayStream.cpp` (`ShouldSendToSharedStream` and
 `ProcessWriteCompletion`), eligible writes go to **both** logs. Two bounded,
@@ -230,6 +230,47 @@ Unlike native coalescing, each sealed logical block has its own dedicated
 write. [Worker tests](../../crates/libs/fube-log/src/writer/overlay/write/tests.rs)
 exercise both completion orders, process exit with dedicated writes pending,
 write failures, routing changes, tail cuts and shared-log exhaustion.
+
+### Overlay container lifecycle
+
+`OverlayLog::create_sparse(path, id, size, geometry)` creates the shared
+container and its `:MBInfo` catalog in a trusted directory. Use
+`create_logical_stream(id, path, size, max_record_size, max_metadata_size)`
+with a new dedicated path. Sizes are bytes. As in `OverlayStreamFS.cpp`,
+the dedicated container ID is the stream ID, its stream count is four and
+its ring includes an extra 25% before rounding to the queued write depth.
+The catalog records absolute paths (at most 295 UTF-16 units). Paths must
+remain stable across restarts; disk-ID-based discovery is not implemented.
+
+Creation records `Creating`, creates the shared stream, dedicated container,
+dedicated metadata and dedicated stream, then publishes `Created`.
+`delete_logical_stream(id)` rejects live handles, verifies the locked
+dedicated file and records `Deleting` before removing its metadata, the
+shared stream and the dedicated file, in that order. Only then is the
+catalog slot released. Other streams remain writable. After an interrupted
+transition, close handles and use `OverlayLog::resume(path, id)`. Following
+`overlaylog.cpp`'s `LCEntryCallback`, Open reconciles `Created` streams and
+finishes deleting `Creating` and `Deleting` entries. A missing file on a
+`Created` stream is an error, not a request to create it. `stream_ids()`
+lists the surviving registrations; `open_logical_stream(id)` returns a
+paired writer without requiring the dedicated path.
+
+`MBInfoAccess.h` defines two copies of each section, in separate halves of
+the sidecar. Each 256-byte header records its logical offset, generation,
+section size, version and checksum length. The newest valid KTL CRC64
+generation wins independently per section. Shared sections contain 63
+1 KiB slots after a 1 KiB header. Fube syncs each lifecycle disposition to
+both generations before proceeding, so losing one copy cannot revert an
+acknowledged create to cleanup. Dedicated sections have a 4 KiB header
+and the configured metadata capacity (a multiple of 4 KiB).
+`write_stream_metadata(id, bytes)` alternates copies; `read_stream_metadata(id)`
+returns `None` for never-written metadata and `Some` even for an empty write.
+
+[Lifecycle tests](../../crates/libs/fube-log/src/writer/overlay/lifecycle/tests.rs)
+interrupt creation, deletion and recovery, damage one or both metadata
+copies, replace a dedicated file and reuse an ID alongside a live sibling.
+This is Rust-only qualification. The API does not implement aliases or
+automatically provision a node-wide log for hosted replicas.
 
 ### Truncation and ring reuse
 
@@ -462,5 +503,5 @@ exercise competing file locks and reject damaged records without repair.
 The ordinary tests require neither Clang nor an SF checkout.
 
 This checks the file format, not a mount by a running KTL logger. Physical
-tail repair, application-defined verification callbacks, shared/dedicated
-overlay metadata and default-stream truncation are not implemented.
+tail repair, application-defined verification callbacks, overlay aliases
+and default-stream truncation are not implemented.

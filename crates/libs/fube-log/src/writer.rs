@@ -8,7 +8,7 @@ mod overlay;
 mod resume;
 
 pub(super) use overlay::OverlayWriter;
-pub use overlay::SharedLog;
+pub use overlay::{OverlayLog, SharedLog};
 
 use super::{
     crc64,
@@ -393,8 +393,8 @@ impl RvdWriter {
         Ok(())
     }
 
-    // Keep one empty stream checkpoint and directory checkpoint per pending
-    // stream. Even a full shared ring must be able to retire its last batch.
+    // Reserve retirement of each pending batch and a deletion checkpoint
+    // for each stream, even while a sibling pins the start of the ring.
     fn check_retirement_space(&self, end: u64, pending: Option<Uuid>) -> Result<()> {
         let streams = self
             .streams
@@ -402,7 +402,8 @@ impl RvdWriter {
             .filter(|s| Some(s.id) == pending || !s.asns.is_empty())
             .count() as u64;
         let directory = checkpoint_size(self.geometry().max_streams).next_multiple_of(BLOCK as u64);
-        self.check_space(end + streams * (BLOCK as u64 + directory))
+        let registered = self.streams.len() as u64 + u64::from(pending.is_none());
+        self.check_space(end + streams * (BLOCK as u64 + directory) + registered * directory)
     }
 
     fn check_space(&self, end: u64) -> Result<()> {
@@ -533,7 +534,8 @@ impl RvdWriter {
         pending: Option<Location>,
         trim: Option<Trim>,
     ) -> Result<Frame<'static>> {
-        let count = self.streams.len() + 1 + usize::from(pending.is_none());
+        let deleting = kind == super::directory::DELETING_TYPE;
+        let count = self.streams.len() + 1 + usize::from(pending.is_none() && !deleting);
         let lsn = pending.or(self.last).map_or(0, Location::end);
         let previous = self.physical.map(|r| r.lsn);
         let mut frame = self.frame(
@@ -560,7 +562,7 @@ impl RvdWriter {
         row(
             CHECKPOINT_STREAM_ID,
             CHECKPOINT_TYPE,
-            if trim.is_some() {
+            if trim.is_some() || deleting {
                 previous
             } else {
                 previous.map(|_| self.physical_low)
@@ -568,6 +570,10 @@ impl RvdWriter {
             self.physical,
         );
         for stream in &self.streams {
+            if deleting && stream.id == id {
+                row(id, kind, None, None);
+                continue;
+            }
             let update = pending.filter(|_| stream.id == id);
             let low = trim
                 .filter(|_| stream.id == id)
@@ -577,7 +583,7 @@ impl RvdWriter {
             let last = update.or_else(|| stream.records.last().copied());
             row(stream.id, stream.kind, low, last);
         }
-        if pending.is_none() {
+        if pending.is_none() && !deleting {
             row(id, kind, None, None);
         }
         Ok(frame)

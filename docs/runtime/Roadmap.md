@@ -1,6 +1,6 @@
 # Replication, storage and Reliable Collections roadmap
 
-**Next: KTL overlay lifecycle.** Hosted V2 replicas currently use
+**Next: hosted V2 overlay integration.** Hosted V2 replicas currently use
 dedicated logs. Native backup and restore interoperability remains unverified.
 
 Keep this backlog in priority order. When a milestone passes its acceptance
@@ -16,6 +16,7 @@ and tests. Record native interoperability separately from Rust-only results.
 | [KTL storage](FubeLog.md) | RVD containers, logical streams, marked recovery, truncation and exclusive resumption. Hosted V2 uses dedicated logs. |
 | [K1: shared and dedicated recovery](FubeLog.md#shared-and-dedicated-log-recovery) | Offline reconciliation of existing logical streams. [Tests](../../crates/libs/fube-log/src/tests/logical/overlay.rs) cover interrupted destaging, duplicates, gaps, tail cuts, full logs and sibling isolation. |
 | [K2: shared and dedicated writes](FubeLog.md#shared-and-dedicated-writes) | Paired logical streams, asynchronous destaging and dedicated-only routing. [Tests](../../crates/libs/fube-log/src/writer/overlay/write/tests.rs) cover completion ordering, crash recovery, faults, size limits and shared pressure. No native coalescing or hosted integration yet. |
+| [K3: overlay lifecycle](FubeLog.md#overlay-container-lifecycle) | Mirrored KTL `:MBInfo` sections, explicit path pairing and stream create, reopen and delete. [Tests](../../crates/libs/fube-log/src/writer/overlay/lifecycle/tests.rs) cover interrupted lifecycle and cleanup, damaged metadata, file identity and sibling isolation. |
 | [TStore](FubeStore.md) | Transactions, locking, snapshots, notifications, checkpoint files, lazy recovery, copy, sweeping, consolidation and compaction. |
 | [Reliable Collections](FubeStore.md#reliable-state-manager) | Typed dictionary registration, lookup, removal, enumeration, conditional operations and [Clear](FubeStore.md#clear). |
 | [Dictionary snapshots and serializers](FubeStore.md#reliable-dictionary) | Key-only and filtered cursors, enumeration modes, exact URI and type-wide serializers. [Public tests](../../crates/libs/fube-rc/tests/dictionary/enumeration.rs) verify custom `Ord` across checkpoint, copy and reopen. |
@@ -35,8 +36,6 @@ and tests. Record native interoperability separately from Rust-only results.
 
 ## Priority 1: KTL logging
 
-- [ ] **K3: overlay lifecycle.** Follow `OverlayStreamFS.cpp` for persistent
-  metadata, stream creation, interrupted Open and removal.
 - [ ] **K4: hosted V2 integration.** Default persisted replicas to shared and
   dedicated logging. Match SF's `SharedLogId`/`SharedLogPath` overrides and
   `OptimizeForLocalSSD` write routing without changing collection APIs.

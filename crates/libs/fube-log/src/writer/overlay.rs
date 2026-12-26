@@ -13,7 +13,10 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
+mod lifecycle;
+mod mbinfo;
 mod write;
+pub use lifecycle::OverlayLog;
 pub(crate) use write::OverlayWriter;
 
 /// An exclusively locked shared RVD container. A shared stream can contain
@@ -62,7 +65,7 @@ impl SharedLog {
         Ok(Self::new(RvdWriter::resume_inner(
             path,
             container,
-            Recovery::Overlay,
+            Recovery::Shared,
         )?))
     }
 
@@ -76,19 +79,21 @@ impl SharedLog {
         if !dedicated.streams.is_empty() {
             return Err(ErrorKind::InvalidInput.into());
         }
-        {
-            let mut shared = self.lock()?;
-            let writer = &mut shared.writer;
-            let directory = super::checkpoint_size(writer.geometry().max_streams)
-                .next_multiple_of(crate::BLOCK as u64);
-            writer.check_retirement_space(
-                writer.last.map_or(0, super::Location::end) + directory,
-                None,
-            )?;
-            writer.create_typed_stream(id, LOGICAL_STREAM)?;
-        }
+        self.create_shared_stream(id)?;
         dedicated.create_typed_stream(id, LOGICAL_STREAM)?;
         LogicalLogWriter::overlay(self, id, dedicated)
+    }
+
+    fn create_shared_stream(&self, id: Uuid) -> Result<()> {
+        let mut shared = self.lock()?;
+        let writer = &mut shared.writer;
+        let directory = super::checkpoint_size(writer.geometry().max_streams)
+            .next_multiple_of(crate::BLOCK as u64);
+        writer.check_retirement_space(
+            writer.last.map_or(0, super::Location::end) + directory,
+            None,
+        )?;
+        writer.create_typed_stream(id, LOGICAL_STREAM)
     }
 
     /// Recover interrupted writes, then route new writes to both containers.
@@ -112,18 +117,15 @@ impl SharedLog {
         dedicated_path: &Path,
         dedicated_container: Uuid,
     ) -> Result<RvdWriter> {
-        self.lock()?
-            .recover_stream(id, dedicated_path, dedicated_container)
+        let dedicated =
+            RvdWriter::resume_inner(dedicated_path, dedicated_container, Recovery::Overlay)?;
+        dedicated.check_dedicated(dedicated_path, id)?;
+        self.lock()?.recover_stream(id, dedicated)
     }
 }
 
 impl SharedContainer {
-    fn recover_stream(
-        &mut self,
-        id: Uuid,
-        dedicated_path: &Path,
-        dedicated_container: Uuid,
-    ) -> Result<RvdWriter> {
+    fn recover_stream(&mut self, id: Uuid, mut dedicated: RvdWriter) -> Result<RvdWriter> {
         self.writer.check_writer()?;
         if self.active.contains(&id) {
             return Err(ErrorKind::WouldBlock.into());
@@ -134,9 +136,6 @@ impl SharedContainer {
             .iter()
             .position(|s| s.id == id && s.kind == LOGICAL_STREAM)
             .ok_or(ErrorKind::NotFound)?;
-        let mut dedicated =
-            RvdWriter::resume_inner(dedicated_path, dedicated_container, Recovery::Overlay)?;
-        dedicated.check_dedicated(dedicated_path, id)?;
         if dedicated.streams[0].kind != LOGICAL_STREAM {
             return Err(ErrorKind::InvalidInput.into());
         }

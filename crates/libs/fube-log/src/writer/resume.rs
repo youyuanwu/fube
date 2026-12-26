@@ -18,6 +18,7 @@ use std::os::unix::fs::MetadataExt;
 pub(super) enum Recovery {
     Standalone,
     Overlay,
+    Shared,
 }
 
 impl RvdWriter {
@@ -98,7 +99,7 @@ impl RvdWriter {
                 return Err(invalid("unsettled RVD physical tail"));
             }
             let directory = recovered.directory;
-            let last = log.verify_history(&directory)?;
+            let last = log.verify_history(&directory, recovery)?;
             if last.lsn != recovered.highest_completed_lsn {
                 return Err(invalid("RVD tail disagrees with retained history"));
             }
@@ -147,19 +148,26 @@ impl From<RecordHeader> for Location {
 impl RvdContainer {
     // Offline inspection can stop at a checkpoint. A new writer must not
     // turn a hole or a damaged earlier payload into a new completed prefix.
-    fn verify_history(&self, directory: &StreamDirectory) -> Result<Location> {
+    fn verify_history(&self, directory: &StreamDirectory, recovery: Recovery) -> Result<Location> {
         let mut cursor = directory.lowest_lsn.next_multiple_of(BLOCK as u64);
         let mut checkpoint = None;
         loop {
             let header = self
                 .verify_head_record(cursor)?
                 .ok_or_else(|| invalid("unverified payload in retained RVD history"))?;
-            let stream = directory
-                .streams
-                .get(&header.stream_id)
-                .ok_or_else(|| invalid("unknown stream in retained RVD history"))?;
-            if header.stream_type != stream.stream_type
-                || Some(cursor) > stream.highest_lsn
+            let stream = directory.streams.get(&header.stream_id);
+            // A sibling can pin physical records of a stream removed by a
+            // later shared directory checkpoint, even after ID reuse.
+            let retired = matches!(recovery, Recovery::Shared)
+                && header.stream_type == LOGICAL_STREAM
+                && cursor < directory.checkpoint_lsn
+                && stream
+                    .and_then(|s| s.lowest_lsn)
+                    .is_none_or(|low| cursor < low);
+            if (!retired
+                && stream.is_none_or(|s| {
+                    header.stream_type != s.stream_type || Some(cursor) > s.highest_lsn
+                }))
                 || header.end() > directory.next_lsn
                 || (checkpoint.is_some() && header.last_checkpoint_lsn != checkpoint)
             {
@@ -226,7 +234,7 @@ impl Stream {
             }
             // Neither side of an interrupted destage has to be contiguous
             // alone. Only expose a writer after verifying the merged stream.
-            LOGICAL_STREAM if matches!(recovery, Recovery::Overlay) => {
+            LOGICAL_STREAM if matches!(recovery, Recovery::Overlay | Recovery::Shared) => {
                 log.recover_stream_index(directory, id)?
             }
             LOGICAL_STREAM => log

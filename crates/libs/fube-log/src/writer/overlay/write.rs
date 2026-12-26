@@ -87,12 +87,17 @@ struct Staging {
 }
 
 impl Staging {
-    fn stage(&mut self, slot: usize, block: &Block) -> Result<bool> {
+    fn stage(&mut self, id: Uuid, block: &Block) -> Result<bool> {
         if self.disabled {
             return Ok(false);
         }
         let mut shared = self.log.lock()?;
-        let stream = &shared.writer.streams[slot];
+        let stream = shared
+            .writer
+            .streams
+            .iter()
+            .find(|s| s.id == id)
+            .ok_or(ErrorKind::NotFound)?;
         if block.io.len() + BLOCK > shared.writer.geometry().max_record_size as usize
             || stream
                 .trim
@@ -100,7 +105,6 @@ impl Staging {
         {
             return Ok(false);
         }
-        let id = stream.id;
         // Shared reclamation follows dedicated completion, not the logical head.
         match block.append(&mut shared.writer, id, WriteMode::Shared) {
             Ok(()) => Ok(true),
@@ -117,7 +121,6 @@ impl Staging {
 
 pub(crate) struct OverlayWriter {
     id: Uuid,
-    slot: usize,
     log: SharedLog,
     shared: Worker<Staging>,
     dedicated: Worker<RvdWriter>,
@@ -129,12 +132,6 @@ pub(crate) struct OverlayWriter {
 impl OverlayWriter {
     pub(crate) fn start(log: &SharedLog, id: Uuid, dedicated: RvdWriter) -> Result<Self> {
         let mut container = log.lock()?;
-        let slot = container
-            .writer
-            .streams
-            .iter()
-            .position(|s| s.id == id)
-            .ok_or(ErrorKind::NotFound)?;
         let handle = || SharedLog {
             inner: log.inner.clone(),
         };
@@ -151,7 +148,6 @@ impl OverlayWriter {
         }
         Ok(Self {
             id,
-            slot,
             log: handle(),
             shared,
             dedicated,
@@ -185,7 +181,6 @@ impl OverlayWriter {
         // both indexes before a subsequent write can reuse the same ASN.
         let wait_both = self.first || cut;
         let (complete, receipt) = mpsc::channel();
-        let slot = self.slot;
         let id = self.id;
         let staged = if self.dedicated_only {
             None
@@ -194,7 +189,7 @@ impl OverlayWriter {
             let block = block.clone();
             let complete = complete.clone();
             self.shared.submit(move |worker| {
-                let written = worker.stage(slot, &block).unwrap_or(false);
+                let written = worker.stage(id, &block).unwrap_or(false);
                 if written && !wait_both {
                     let _ = complete.send(Ok(()));
                 }
@@ -227,6 +222,9 @@ impl OverlayWriter {
                 return;
             }
             let Ok(mut shared) = log.lock() else { return };
+            let Some(slot) = shared.writer.streams.iter().position(|s| s.id == id) else {
+                return;
+            };
             let stream = &shared.writer.streams[slot];
             if stream
                 .asns
