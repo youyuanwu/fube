@@ -555,8 +555,10 @@ pub trait ITransactionalReplicator:
     fn backup(&self, handler: Arc<dyn IBackupCallbackHandler>) -> ApiFuture<'_, BackupInfo>;
     /// Full checkpoint/log or incremental chain backup with owned upload handler/token.
     ///
-    /// The current KTL profile supports [`BackupOption::Full`] only. The callback
-    /// must copy the files to durable storage before it reports success.
+    /// The callback must copy each backup to its own durable folder before
+    /// reporting success. Incrementals require a retained, completed parent.
+    /// By default a configuration epoch change requires another full backup;
+    /// see [`crate::LogSettings::enable_incremental_backups_across_replicas`].
     ///
     /// Persisted/primary and incremental prior-chain/epoch gates apply. None timeout
     /// is infinite; token/deadline cover selected locks/provider/log/callback paths,

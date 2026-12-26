@@ -135,7 +135,7 @@ pub struct TryRemoveVersionResult {
     pub enumeration_completion_notifications: Option<Vec<Arc<dyn EnumerationCompletionResult>>>,
 }
 
-/// Native FABRIC_BACKUP_OPTION values. Persisted primaries support Full.
+/// Native FABRIC_BACKUP_OPTION values for persisted primaries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i32)]
 pub enum BackupOption {

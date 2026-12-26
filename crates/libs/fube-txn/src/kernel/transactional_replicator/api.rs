@@ -303,13 +303,15 @@ impl ITransactionalReplicator for TransactionalReplicator {
         let replica = self.shared();
         crate::kernel::transaction::own(Box::pin(async move {
             replica.api()?;
-            if !replica.get_has_persisted_state() || option == BackupOption::Incremental {
+            if !replica.get_has_persisted_state() {
                 return Err(Status::NotImplemented.error());
             }
-            if option != BackupOption::Full {
+            if option == BackupOption::Invalid {
                 return Err(Status::InvalidParameter.error());
             }
-            replica.full_backup(handler, timeout, cancel).await
+            replica
+                .capture_backup(handler, option, timeout, cancel)
+                .await
         }))
     }
     fn restore(&self, _: PathBuf) -> ApiFuture<'_, ()> {

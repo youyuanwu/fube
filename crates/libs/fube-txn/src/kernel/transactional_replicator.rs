@@ -84,6 +84,7 @@ pub struct TransactionalReplicator {
     lower_primary: OnceLock<Arc<dyn IPrimaryReplicator>>,
     pub(crate) closing_lower: AtomicBool,
     pub(super) native: NativeRuntimeIntegration,
+    pub(super) log_settings: LogSettings,
     storage: RuntimeStorage,
     providers: Vec<(i64, Arc<dyn IStateProvider2>)>,
     data_loss: Arc<dyn IDataLossHandler>,
@@ -126,6 +127,9 @@ impl TransactionalReplicator {
         config: RuntimeConfig,
     ) -> Result<Arc<Self>> {
         let policy = LogTruncationManager::new(&config.log_settings)?;
+        if config.log_settings.max_accumulated_backup_log_mb == 0 {
+            return Err(Status::InvalidParameter.error());
+        }
         let mut names = std::collections::BTreeSet::new();
         if config
             .providers
@@ -187,6 +191,7 @@ impl TransactionalReplicator {
                 lower_primary: OnceLock::new(),
                 closing_lower: AtomicBool::new(false),
                 native,
+                log_settings: config.log_settings,
                 storage: config.storage,
                 providers: config.providers,
                 data_loss: config.data_loss,

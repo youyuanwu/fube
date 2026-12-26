@@ -88,6 +88,12 @@ pub struct LogSettings {
     pub truncate_factor: u64,
     /// Native writer throttle multiplier; greater than truncate_factor.
     pub throttle_factor: u64,
+    /// Exclusive ceiling for an incremental chain's rounded log size in MiB.
+    /// The dedicated KTL stream also bounds this limit.
+    pub max_accumulated_backup_log_mb: u64,
+    /// Permit a different configuration epoch if the previous epoch is still
+    /// in the progress vector and its data-loss number has not changed.
+    pub enable_incremental_backups_across_replicas: bool,
 }
 impl Default for LogSettings {
     fn default() -> Self {
@@ -96,6 +102,8 @@ impl Default for LogSettings {
             min_log_mb: 50,
             truncate_factor: 2,
             throttle_factor: 4,
+            max_accumulated_backup_log_mb: 800,
+            enable_incremental_backups_across_replicas: false,
         }
     }
 }

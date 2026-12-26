@@ -47,6 +47,8 @@ pub(crate) enum Status {
     NotImplemented,
     /// The backup entry lock could not be acquired in time.
     BackupInProgress,
+    /// No eligible parent or retained log range for an incremental backup.
+    MissingFullBackup,
     /// Source copy corruption.
     #[cfg(test)]
     InternalDbCorruption,
@@ -79,6 +81,7 @@ impl Status {
             Self::InsufficientResources => 0x8007000e,
             Self::NotImplemented => 0x80004001,
             Self::BackupInProgress => 0x80071c38,
+            Self::MissingFullBackup => 0x80071c37,
             #[cfg(test)]
             Self::InternalDbCorruption => 0xc00000e4,
         };

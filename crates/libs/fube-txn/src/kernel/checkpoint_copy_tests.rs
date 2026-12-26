@@ -2149,6 +2149,7 @@ impl IStatefulServiceReplica for Replica {
                         min_log_mb: 1,
                         truncate_factor: 2,
                         throttle_factor: self.throttle,
+                        ..LogSettings::default()
                     },
                     registry: Some(RegistrySettings {
                         factory: self.providers.clone(),

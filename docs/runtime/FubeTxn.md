@@ -1064,10 +1064,9 @@ exercise this path independently of the upload callback.
 
 On a persisted primary, call `ITransactionalReplicator::backup(handler)` or
 `backup_with_options(handler, BackupOption::Full, timeout, cancellation)`.
-The default has no timeout. The [coordinator](../../crates/libs/fube-txn/src/kernel/backup_manager/full.rs)
+The default has no timeout. The [coordinator](../../crates/libs/fube-txn/src/kernel/backup_manager/capture.rs)
 follows OpenSF `da1d4462` `BackupManager.cpp:163-407,905-985,1102-1217`.
-Incremental backup, replica restore and Reliable State Manager wrappers
-remain unsupported.
+Replica restore and Reliable State Manager wrappers remain unsupported.
 
 1. Serialize backups per replica. The working directory is
    `<work>/<hyphenated-partition-guid>/<replica-id>/trbackup`. **The next
@@ -1096,6 +1095,43 @@ The [hosted tests](../../crates/libs/fube-txn/src/kernel/state_manager/registry_
 exercise spanning transactions, publication races, stabilization, overlap,
 upload outcomes and demotion. These are Rust model tests, not native restore
 qualification.
+
+### Incremental replica backup
+
+Call `backup_with_options(handler, BackupOption::Incremental, timeout, cancellation)`
+after a successful full backup. Keep every accepted upload in a distinct
+folder. The working directory is reused and now contains only
+`incremental.metadata` and `lr/backup.log`. The parent ID comes from the
+last completed marker, not from the last attempted upload. A rejected or
+failed callback leaves the parent unchanged.
+
+`MissingFullBackup` (`0x80071c37`) means the caller needs a new full backup.
+The [log settings](../../crates/libs/fube-txn/src/runtime.rs) follow OpenSF
+`TRConfigMacros.h` and `BackupManager.cpp:707-785`:
+
+- The parent epoch must match the current epoch by default. Set
+  `enable_incremental_backups_across_replicas` to allow a configuration
+  change only when the data-loss number is unchanged and the progress
+  vector still contains the parent epoch. This applies after restart too.
+- The log must retain a physical anchor strictly before the last backed-up
+  LSN. Capture waits for the exact ordered tail's flush, not just its LSN.
+  The pin freezes the marked end and progress vector. The reader consumes
+  the previous tail, skips physical records and already-backed-up epoch
+  updates, and retains a new UpdateEpoch sharing the boundary LSN. The
+  starting epoch is the last vector entry **strictly below** the first
+  exported LSN (`ProgressVector.cpp:542-565`).
+- Each marker carries the prior rounded KiB total plus this log's bytes,
+  rounded up to KiB. Before upload, the rounded-up MiB total must be below
+  both `max_accumulated_backup_log_mb` (default 800) and this profile's
+  256 MiB dedicated log size. Full backup resets the total. OpenSF
+  `da1d4462` `BackupManager.cpp:1331-1382` checks only Full despite the
+  method name. Fube checks **incrementals**, following the managed
+  `BackupManager.cs:1410-1455` guard so a new full can restart the chain.
+
+The [hosted incremental tests](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/incremental.rs)
+cover parent linkage, rejected upload, restart, shared-LSN updates,
+epoch eligibility, range reclamation and size limits. They do not establish
+native restore interoperability.
 
 ### Standalone checkpoint recovery
 
@@ -1283,8 +1319,9 @@ provider map for typed dictionary registration, lookup and removal.
 through TStore. [Full replica backup](#full-replica-backup) combines
 [State Manager checkpoint transfer](#state-manager-checkpoint-backup-and-restore)
 and [backup files](#standalone-v2-backup-files) on persisted primaries.
-Incremental chains, replica restore, managed formats and queue
-collections remain unsupported.
+[Incremental backup](#incremental-replica-backup) exports the logical
+suffix. Replica restore, managed formats and queue collections remain
+unsupported.
 See the [runtime roadmap](Roadmap.md#priority-1-replica-backup-and-restore)
 for the remaining backup and restore milestones.
 [Dictionary notifications](FubeStore.md#dictionary-change-notifications) are

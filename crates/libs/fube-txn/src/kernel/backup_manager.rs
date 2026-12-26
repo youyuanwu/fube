@@ -3,7 +3,7 @@
 
 //! BackupManager.cpp:70-129,163-407,418-555,668-695,1477-1583,1634-1747.
 
-mod full;
+mod capture;
 
 use super::{
     logging_replicator::{Activity, LoggingReplicator, ProcessingRole},
@@ -42,6 +42,15 @@ struct Progress {
 }
 
 impl Backups {
+    fn parent(&self) -> Result<History> {
+        self.progress
+            .lock()
+            .unwrap()
+            .completed
+            .map(|(_, history)| history)
+            .ok_or_else(|| Status::MissingFullBackup.error())
+    }
+
     // Called after fencing primary admission, before retiring the writer.
     pub(super) async fn drain(&self) {
         drop(self.entry.lock().await);

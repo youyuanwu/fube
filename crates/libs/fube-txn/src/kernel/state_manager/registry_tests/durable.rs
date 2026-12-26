@@ -13,6 +13,9 @@ use fube_runtime::IReplicator;
 use std::{fs, sync::atomic::Ordering};
 use uuid::Uuid;
 
+#[path = "incremental.rs"]
+mod incremental;
+
 const NAME: &str = "fabric:/recovered";
 const EPOCH: Epoch = epoch(1);
 
@@ -2944,8 +2947,11 @@ async fn rejected_primary(
                 native,
                 providers,
                 created: Arc::new(Mutex::new(Some(send))),
-                storage,
-                work_folder,
+                settings: TransactionalReplicatorSettings {
+                    storage,
+                    work_folder,
+                    ..Default::default()
+                },
             })
         },
     )

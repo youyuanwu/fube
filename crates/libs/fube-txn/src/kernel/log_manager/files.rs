@@ -35,6 +35,8 @@ fn exists(path: &Path) -> Result<bool> {
 }
 
 impl LogFiles {
+    pub(in crate::kernel) const STREAM_MB: u64 = 256;
+
     pub(in crate::kernel) fn new(folder: &Path, (partition, replica): (Uuid, i64)) -> Self {
         let alias = format!("Log_{partition}_{replica}");
         Self {
@@ -163,7 +165,7 @@ impl LogFiles {
             path,
             self.partition,
             "V2",
-            256 << 20,
+            Self::STREAM_MB << 20,
             Geometry::default(),
         )?)
     }

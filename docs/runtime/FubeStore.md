@@ -913,6 +913,6 @@ demoted replica recovers a write from the new primary. The [primary loss
 workload](FubeTxn.md#persisted-primary-loss) checks a commit by the two
 survivors before the failed primary rejoins. These runs do not
 establish mixed-native provider interoperability.
-[Full replica backup](FubeTxn.md#full-replica-backup) is available on KTL
-primaries. `NoLock`, `ReadPast`, incremental backup and replica restore are
-not implemented.
+[Full](FubeTxn.md#full-replica-backup) and [incremental](FubeTxn.md#incremental-replica-backup)
+replica backups are available on KTL primaries. `NoLock`, `ReadPast` and
+replica restore are not implemented.
