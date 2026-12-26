@@ -97,10 +97,12 @@ impl<K: Ord + Clone, V> StoreFactory<K, V> {
                 versions: VersionIndex::new(BTreeMap::new()),
                 sweep: None,
                 volatile_consolidation: None,
+                volatile_prepare_lsn: None,
                 prepared: None,
                 completed: Arc::default(),
                 disk: None,
                 checkpoint_lsn: None,
+                performed_lsn: None,
                 copy_snapshot: None,
             }),
         }))
@@ -147,10 +149,12 @@ struct State<K, V> {
     versions: VersionIndex<K>,
     sweep: Option<versions::SweepManager>,
     volatile_consolidation: Option<consolidation::Task>,
+    volatile_prepare_lsn: Option<i64>,
     prepared: Option<Arc<[Item]>>,
     completed: Arc<[Item]>,
     disk: Option<persistence::Disk<K>>,
     checkpoint_lsn: Option<i64>,
+    performed_lsn: Option<i64>,
     copy_snapshot: Option<Arc<checkpoint::CopySnapshot>>,
 }
 

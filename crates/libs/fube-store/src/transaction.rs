@@ -56,6 +56,9 @@ impl<K, V> Session<K, V> {
 
 pub(crate) struct Lease<K, V> {
     store: Weak<Store<K, V>>,
+    // V2 holds every decoded constituent through Unlock. Borrow the first
+    // one for notifications without cycling back through its lock contexts.
+    transaction: Weak<dyn TransactionBase>,
     id: i64,
     settings: Mutex<ReadSettings>,
     busy: Arc<tokio::sync::Mutex<()>>,
@@ -68,6 +71,10 @@ struct ReadSettings {
 }
 
 impl<K, V> Lease<K, V> {
+    pub fn transaction(&self) -> Result<Arc<dyn TransactionBase>> {
+        self.transaction.upgrade().ok_or(Error::Closed)
+    }
+
     pub fn belongs_to(&self, store: &Store<K, V>) -> bool {
         std::ptr::eq(self.store.as_ptr(), store)
     }
@@ -139,7 +146,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
         active(tx.as_ref())?;
         self.owner()?
             .error_if_state_provider_is_not_registered(self.id, tx.get_transaction_id())?;
-        let (lease, _) = self.session(tx.as_ref())?;
+        let (lease, _) = self.session(tx.clone())?;
         Ok(StoreTransaction {
             store: self.clone(),
             tx,
@@ -147,7 +154,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
         })
     }
 
-    pub(crate) fn session(&self, tx: &dyn TransactionBase) -> Result<(Arc<Lease<K, V>>, bool)> {
+    pub(crate) fn session(&self, tx: Arc<dyn TransactionBase>) -> Result<(Arc<Lease<K, V>>, bool)> {
         let id = tx.get_transaction_id();
         let primary = self.owner()?.get_role() == ReplicaRole::Primary;
         let mut state = self.state.lock().unwrap();
@@ -159,6 +166,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
         }
         let lease = Arc::new(Lease {
             store: self.this.clone(),
+            transaction: Arc::downgrade(&tx),
             id,
             settings: Mutex::new(ReadSettings {
                 isolation: if primary {
@@ -189,7 +197,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
         tx: Arc<dyn TransactionBase>,
         cancel: Cancellation,
     ) -> Result<()> {
-        let (lease, _) = self.session(tx.as_ref())?;
+        let (lease, _) = self.session(tx.clone())?;
         self.check_writable()?;
         let until = Instant::now() + Duration::from_secs(1);
         self.acquire(&lease, None, Mode::Exclusive, Some(until), &cancel)

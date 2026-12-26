@@ -264,6 +264,34 @@ having its settings overwritten by the scan. `current` is valid only after
 a successful advance. Dropping a cursor does not release the transaction's
 snapshot; dispose the transaction when finished.
 
+## Apply and Unlock
+
+The [provider](../../crates/libs/fube-store/src/provider.rs) checks the
+transaction's **commit** LSN, not its constituent operation LSN, against
+the current checkpoint. Recovery and secondary redo below that boundary
+return no context and do no work. Equality is invalid. Secondary redo must
+also be newer than the last performed checkpoint (`Store.h:2283-2337`).
+
+For each remaining recovery or secondary transaction, the first operation
+in this store creates the store session and returns its Unlock context.
+Later operations with the same transaction ID reuse the session and
+return no context. The first transaction object supplies the notification
+argument even when V2 decoded distinct objects for subsequent operations.
+V2 retains these objects through Unlock. Primary Apply instead uses the
+existing write session and may return its context repeatedly; Unlock is
+idempotent (`Store.h:2372-2387,3428-3622`).
+
+Recovery, an unreadable secondary, and a secondary with no checkpoint LSN
+after volatile copy use `ShouldValueBeAddedToDifferentialState`
+(`Store.h:4288-4301`). If the frozen delta, an older delta or the consolidated
+base already has an equal or newer version, skip publication, count changes
+and notification. Unlike a checkpoint-wide skip, the first such operation
+still returns a context. The active differential is deliberately excluded:
+multiple changes in one transaction can share an End LSN. For ordinary
+readable secondary redo, Add requires an absent key, and Update and Remove
+require a live key. Fube reports invalid input for inconsistent redo instead
+of asserting.
+
 ## Dictionary change notifications
 
 Each replica can register one [IDictionaryChangeHandler](../../crates/libs/fube-store/src/notifications.rs)
@@ -275,8 +303,8 @@ is `ALL`; `CLEAR` is reserved and does not enable a Clear operation.
 Add, Update and Remove run **during Apply**, before Unlock. Each operation
 reports its own key and value, the transaction, the commit LSN and whether
 Apply ran on the primary. Even when several operations on a key share one
-End LSN and the primary publishes only the final value, callbacks see the
-original operations in order. Independent transactions can run concurrently.
+End LSN and the primary publishes only the final value, count changes and
+callbacks follow the original operations in order. Independent transactions can run concurrently.
 The handler is captured without holding a mutex across user code. V2 awaits
 it and treats errors as provider failures. A notification is not a caller
 commit receipt or a guarantee of quorum. Do not wait for the notifying
@@ -302,10 +330,8 @@ complete any interrupted publication before Recover, as described below.
 Prepare freezes changed keys and tombstones at the checkpoint horizon.
 Perform stages only that delta outside the store lock without re-encoding
 application values, then schedules consolidation if due. Complete validates the
-selected checkpoint files and publishes the metadata. Recovery and
-secondary redo below the provider checkpoint are
-skipped by **commit** LSN, not operation LSN. An equal commit LSN violates
-the native checkpoint boundary invariant (`Store.h:4031`).
+selected checkpoint files and publishes the metadata, advancing the
+[Apply checkpoint boundary](#apply-and-unlock).
 
 Recover builds a key index with file-backed value references. Count, key
 enumeration and `contains_key` do not fetch values. A point read verifies

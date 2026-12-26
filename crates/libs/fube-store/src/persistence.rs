@@ -320,6 +320,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
                         disk.consolidation = Some(self.start_consolidation(work, Some(merge))?);
                     }
                 }
+                self.state.lock().unwrap().performed_lsn = Some(*lsn);
                 disk.stage = Stage::Performed;
                 Ok(())
             }

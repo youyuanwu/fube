@@ -638,6 +638,8 @@ type Rebuild = Vec<(i32, (i64, Vec<u8>))>;
 struct Recorder {
     events: Mutex<Vec<(i64, i64, bool, Change)>>,
     rebuilds: Mutex<Vec<Rebuild>>,
+    store: std::sync::Weak<Map>,
+    counts: Mutex<Vec<usize>>,
     fail: bool,
 }
 
@@ -653,6 +655,9 @@ impl Recorder {
             tokio::task::yield_now().await;
             if lsn != tx.get_commit_sequence_number() {
                 return Err(Error::InvalidInput("wrong notification LSN"));
+            }
+            if let Some(store) = self.store.upgrade() {
+                self.counts.lock().unwrap().push(store.count());
             }
             self.events
                 .lock()
@@ -711,7 +716,10 @@ impl IDictionaryChangeHandler<i32, Vec<u8>> for Recorder {
 async fn primary_notifications_follow_constituents_not_final_write_set_values() {
     let f = Fixture::primary(Uuid::new_v4()).await;
     let store = f.store();
-    let changes = Arc::new(Recorder::default());
+    let changes = Arc::new(Recorder {
+        store: Arc::downgrade(&store),
+        ..Default::default()
+    });
     store.set_dictionary_change_handler(Some(changes.clone()));
     let (tx, writes) = f.begin();
     writes
@@ -737,6 +745,7 @@ async fn primary_notifications_follow_constituents_not_final_write_set_values() 
             (id, end, true, Change::Remove(1)),
         ]
     );
+    assert_eq!(*changes.counts.lock().unwrap(), [1, 1, 0]);
     assert_eq!(store.count(), 0);
     changes.events.lock().unwrap().clear();
     store.set_dictionary_change_handler_mask(Mask::ALL & !Mask::UPDATE);
@@ -1560,6 +1569,30 @@ async fn retained_provider_replaces_its_copy_image_and_fences_an_aborted_transfe
             .complete_checkpoint(Cancellation::default())
             .await
             .is_err());
+        assert_eq!(retained.count(), receipts.current.len());
+        // A volatile copy has no table LSN. Even with a readable owner,
+        // an operation covered by the copied key must not be applied again.
+        assert!(source.root().get_is_readable());
+        let changes = Arc::new(Recorder::default());
+        retained.set_dictionary_change_handler(Some(changes.clone()));
+        let tx = source.root().create_transaction().unwrap();
+        let commit = receipts.commits[&1];
+        tx.set_commit_sequence_number(commit).unwrap();
+        let op = persistence::operation(tx.get_transaction_id(), Change::Remove(1)).unwrap();
+        let context = retained
+            .apply(
+                commit,
+                tx.clone(),
+                ApplyContext::SecondaryRedo,
+                op.metadata,
+                op.redo,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        retained.unlock(context.as_ref()).unwrap();
+        tx.dispose().unwrap();
+        assert!(changes.events.lock().unwrap().is_empty());
         assert_eq!(retained.count(), receipts.current.len());
         let installed = retained.get_current_state().unwrap().unwrap();
         for frame in &frames {

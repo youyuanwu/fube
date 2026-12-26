@@ -249,23 +249,61 @@ impl<K: Ord + Clone> SnapshotContainer<K> {
 }
 
 impl<K: Ord + Clone> VersionIndex<K> {
+    // Store.h:3815-3830,3898-3915,3979-3995,4288-4301. The frozen
+    // differential is already a delta in SF. Never deduplicate against
+    // active writes: several operations can share the same End LSN.
+    pub fn should_redo(&self, key: &K, item: &Item, idempotent: bool) -> Result<bool> {
+        let checkpointed = || {
+            self.consolidation
+                .frozen
+                .as_ref()
+                .and_then(|delta| delta.current.get(key))
+                .or_else(|| self.consolidation.read(key, i64::MAX))
+        };
+        if idempotent {
+            return Ok(checkpointed().is_none_or(|row| row.version < item.version));
+        }
+        let present = self
+            .differential
+            .current
+            .get(key)
+            .or_else(checkpointed)
+            .is_some_and(|row| row.value.is_some());
+        match (item.kind, present) {
+            (Kind::Add, true) => Err(Error::InvalidInput(
+                "TStore secondary Add requires an absent key",
+            )),
+            (Kind::Update | Kind::Remove, false) => Err(Error::InvalidInput(
+                "TStore secondary change requires a live key",
+            )),
+            _ => Ok(true),
+        }
+    }
+
     pub fn apply(
         &mut self,
         owner: &dyn IVersionManager,
         id: i64,
         key: K,
         item: Item,
+        modification: Kind,
     ) -> Result<()> {
         self.snapshots.reap(owner, id)?;
         let current = self.read(&key, i64::MAX);
-        let present = current.is_some_and(|row| row.value.is_some());
         if current.is_some_and(|row| row.version > item.version) {
             return Err(Error::InvalidInput("regressing TStore version"));
         }
-        let live = item.value.is_some();
+        // The primary publishes the final write-set item on every Apply,
+        // but count and callbacks follow each constituent modification.
+        let count = match modification {
+            Kind::Add => self.count.checked_add(1),
+            Kind::Remove => self.count.checked_sub(1),
+            Kind::Update => Some(self.count),
+        }
+        .ok_or(Error::InvalidInput("invalid TStore item count"))?;
         self.differential
             .add(owner, id, &mut self.snapshots, key, item)?;
-        self.count = self.count + usize::from(live) - usize::from(present);
+        self.count = count;
         Ok(())
     }
 
@@ -541,20 +579,26 @@ mod tests {
         for key in [1, 2] {
             let first = item(key, 3);
             pinned.push(Arc::downgrade(first.memory_value().unwrap().unwrap()));
-            index.apply(&reader, 7, key, first).unwrap();
+            index.apply(&reader, 7, key, first, Kind::Add).unwrap();
             let second = item(key, 6);
             let unpinned = Arc::downgrade(second.memory_value().unwrap().unwrap());
-            index.apply(&reader, 7, key, second).unwrap();
-            index.apply(&reader, 7, key, item(key, 8)).unwrap();
-            index.apply(&reader, 7, key, item(key, 8)).unwrap();
+            index.apply(&reader, 7, key, second, Kind::Update).unwrap();
+            index
+                .apply(&reader, 7, key, item(key, 8), Kind::Update)
+                .unwrap();
+            index
+                .apply(&reader, 7, key, item(key, 8), Kind::Update)
+                .unwrap();
             assert!(unpinned.upgrade().is_some());
-            index.apply(&reader, 7, key, item(key, 9)).unwrap();
+            index
+                .apply(&reader, 7, key, item(key, 9), Kind::Update)
+                .unwrap();
             assert!(unpinned.upgrade().is_none());
             assert_eq!(index.read(&key, 5).unwrap().version, 3);
             assert!(index.snapshot(6).is_none());
         }
         reader.released.cancel();
-        index.apply(&reader, 7, 3, item(3, 10)).unwrap();
+        index.apply(&reader, 7, 3, item(3, 10), Kind::Add).unwrap();
         assert!(pinned.iter().all(|value| value.upgrade().is_none()));
     }
 
@@ -562,8 +606,8 @@ mod tests {
     fn false_progress_removes_only_the_matching_version_and_preserves_pinned_history() {
         let reader = Reader::default();
         let mut index = VersionIndex::new(BTreeMap::new());
-        for version in [3, 6, 8] {
-            index.apply(&reader, 7, 1, item(1, version)).unwrap();
+        for (version, kind) in [(3, Kind::Add), (6, Kind::Update), (8, Kind::Update)] {
+            index.apply(&reader, 7, 1, item(1, version), kind).unwrap();
         }
         assert!(index.undo(&1, 6, Kind::Remove).is_err());
         assert_eq!(index.read(&1, 6).unwrap().version, 6);
@@ -576,7 +620,7 @@ mod tests {
         assert!(index.read(&1, 6).is_none());
         assert_eq!(index.read(&1, 5).unwrap().version, 3);
         assert!(index.prepare(&reader, 7, 7).is_err());
-        index.apply(&reader, 7, 2, item(2, 10)).unwrap();
+        index.apply(&reader, 7, 2, item(2, 10), Kind::Add).unwrap();
         let (change, _) = index.undo(&2, 10, Kind::Update).unwrap().unwrap();
         index.finish_undo(change);
         assert!(index.prepare(&reader, 7, 7).is_err());
@@ -590,12 +634,12 @@ mod tests {
     fn consolidation_keeps_post_prepare_successors_out_of_the_copy() {
         let reader = Reader::default();
         let mut index = VersionIndex::new(BTreeMap::new());
-        index.apply(&reader, 7, 1, item(1, 3)).unwrap();
+        index.apply(&reader, 7, 1, item(1, 3), Kind::Add).unwrap();
         index.prepare(&reader, 7, 4).unwrap();
         let mut delete = item(1, 6);
         delete.kind = Kind::Remove;
         delete.value = None;
-        index.apply(&reader, 7, 1, delete).unwrap();
+        index.apply(&reader, 7, 1, delete, Kind::Remove).unwrap();
         index.consolidate(&reader, 7).unwrap();
         assert_eq!(index.checkpoint_image()[0].version, 3);
         assert_eq!(index.read(&1, 5).unwrap().version, 3);
@@ -617,18 +661,26 @@ mod tests {
         let reader = Reader::default();
         let mut index = VersionIndex::new([(1, item(1, 1))].into());
         for version in [2, 3] {
-            index.apply(&reader, 7, 1, item(1, version)).unwrap();
+            index
+                .apply(&reader, 7, 1, item(1, version), Kind::Update)
+                .unwrap();
             index.prepare(&reader, 7, version).unwrap();
             index.consolidate(&reader, 7).unwrap();
         }
-        index.apply(&reader, 7, 1, item(1, 4)).unwrap();
+        index
+            .apply(&reader, 7, 1, item(1, 4), Kind::Update)
+            .unwrap();
         index.prepare(&reader, 7, 4).unwrap();
         for version in [5, 6, 7] {
-            index.apply(&reader, 7, 1, item(1, version)).unwrap();
+            index
+                .apply(&reader, 7, 1, item(1, version), Kind::Update)
+                .unwrap();
         }
         index.prepare(&reader, 7, 8).unwrap();
         assert_eq!(index.read(&1, 5).unwrap().version, 5);
-        index.apply(&reader, 7, 1, item(1, 9)).unwrap();
+        index
+            .apply(&reader, 7, 1, item(1, 9), Kind::Update)
+            .unwrap();
         index.consolidate(&reader, 7).unwrap();
         assert_eq!(index.read(&1, 5).unwrap().version, 5);
         assert_eq!(index.read(&1, i64::MAX).unwrap().version, 9);
@@ -661,7 +713,9 @@ mod tests {
         }
         let reader = Reader::default();
         let mut index = VersionIndex::new((0..4096).map(|k| (Key(k), item(1, 1))).collect());
-        index.apply(&reader, 7, Key(103), item(1, 2)).unwrap();
+        index
+            .apply(&reader, 7, Key(103), item(1, 2), Kind::Update)
+            .unwrap();
         ACCESSES.store(0, Ordering::Relaxed);
         index.prepare(&reader, 7, 3).unwrap();
         assert_eq!(ACCESSES.load(Ordering::Relaxed), 0);
