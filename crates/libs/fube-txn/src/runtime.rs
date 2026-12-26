@@ -80,6 +80,14 @@ impl ProviderWorker {
 /// [`TransactionalReplicatorSettings`] instead uses 1 MiB thresholds with an 8 MiB log.
 #[derive(Clone, Debug)]
 pub struct LogSettings {
+    /// SF SharedLogId. Supply together with an absolute `shared_log_path`.
+    /// The default in-process logger uses a replica-local staging log.
+    pub shared_log_id: Option<uuid::Uuid>,
+    /// SF SharedLogPath. Replicas using the same custom container share it
+    /// within this process.
+    pub shared_log_path: Option<PathBuf>,
+    /// SF OptimizeForLocalSSD: recover staging first, then bypass shared writes.
+    pub optimize_for_local_ssd: bool,
     /// Checkpoint interval in MiB (1 through 1024).
     pub checkpoint_mb: u64,
     /// Minimum retained log size in MiB (1 through 1024).
@@ -98,6 +106,9 @@ pub struct LogSettings {
 impl Default for LogSettings {
     fn default() -> Self {
         Self {
+            shared_log_id: None,
+            shared_log_path: None,
+            optimize_for_local_ssd: false,
             checkpoint_mb: 50,
             min_log_mb: 50,
             truncate_factor: 2,
@@ -116,7 +127,7 @@ pub enum RuntimeStorage {
     /// Default: 8 MiB. Logical and physical records share it; there are no
     /// protected End, Barrier, epoch or maintenance pools.
     Memory(usize),
-    /// Dedicated KTL log. `New` creates a fresh primary or idle secondary;
+    /// Persisted KTL log with shared staging. `New` creates a fresh primary or idle secondary;
     /// `Existing` requires intact state and never falls back to creation.
     /// For persisted services pass the mode supplied to the replica's Open.
     Ktl(OpenMode),

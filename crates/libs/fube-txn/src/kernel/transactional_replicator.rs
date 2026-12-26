@@ -143,6 +143,7 @@ impl TransactionalReplicator {
             None => (None, None),
         };
         let persisted = matches!(config.storage, RuntimeStorage::Ktl(_));
+        LogFiles::validate(&config.log_settings)?;
         if persisted
             && (factory.is_none()
                 || !config.providers.is_empty()
@@ -339,7 +340,11 @@ impl TransactionalReplicator {
         self.logging.checkpoints().expect("configured replica")
     }
     pub(super) fn log_files(&self) -> LogFiles {
-        LogFiles::new(&self.state_manager.work_folder, self.identity())
+        LogFiles::new(
+            &self.state_manager.work_folder,
+            self.identity(),
+            &self.log_settings,
+        )
     }
 
     pub(super) fn removing_state(&self) -> bool {
@@ -367,8 +372,7 @@ impl TransactionalReplicator {
         })
         .await
         .map_err(|_| Error::Closed.uncertain())??;
-        self.logging.log.inner.release_containers();
-        Ok(())
+        self.logging.log.inner.release_containers().await
     }
 
     // Run on a blocking worker. The plan borrows the locked log through
@@ -679,9 +683,9 @@ impl TransactionalReplicator {
     }
     pub(super) async fn close_state_manager(&self, cancellation: Cancellation) -> Result<()> {
         let result = self.state_manager.close(cancellation).await;
-        self.logging.log.inner.release_containers();
+        let release = self.logging.log.inner.release_containers().await;
         self.opened.store(false, Ordering::Release);
-        result
+        result.and(release)
     }
     async fn close_work(&self, cancellation: Cancellation) -> Result<()> {
         let _life = self.logging.life.lock().await;

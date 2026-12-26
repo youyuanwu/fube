@@ -4,7 +4,11 @@
 //! Serialized RVD writes (KtlLog.AsyncCreateLogStream.cpp and
 //! KtlLogStream.AsyncWriteStream.cpp).
 
+mod overlay;
 mod resume;
+
+pub(super) use overlay::OverlayWriter;
+pub use overlay::{OverlayLog, SharedLog};
 
 use super::{
     crc64,
@@ -68,9 +72,20 @@ impl Stream {
     }
 
     fn low_lsn(&self) -> Option<u64> {
+        if self.records.is_empty() {
+            return None;
+        }
         self.trim
             .map(|trim| trim.low_lsn)
             .or_else(|| self.records.first().map(|r| r.lsn))
+    }
+
+    // Fully destaged streams have no application records. Under pressure
+    // their last empty checkpoint can also leave the physical ring.
+    fn drained_end(&self) -> Option<u64> {
+        let trim = self.trim?;
+        (self.kind == LOGICAL_STREAM && self.asns.is_empty())
+            .then(|| self.records.last().map_or(trim.low_lsn, |r| r.end()))
     }
 }
 
@@ -78,6 +93,12 @@ struct Frame<'a> {
     location: Location,
     header: Vec<u8>,
     io: &'a [u8],
+}
+
+pub(super) enum WriteMode {
+    Physical,
+    Shared,
+    Logical { new_head: Option<u64> },
 }
 
 /// A single mutable owner for an exclusively locked physical container.
@@ -91,6 +112,8 @@ pub struct RvdWriter {
     reclaimed: u64,
     last: Option<Location>,
     faulted: bool,
+    pub(super) staging: Option<(std::sync::Arc<SharedLog>, bool)>,
+    catalog: Option<std::sync::Arc<std::sync::Mutex<OverlayLog>>>,
 }
 
 impl RvdWriter {
@@ -169,16 +192,25 @@ impl RvdWriter {
             reclaimed: 0,
             last: None,
             faulted: false,
+            staging: None,
+            catalog: None,
         }
     }
 
     /// Create a KTL default-type stream, forcing a physical directory checkpoint.
     pub fn create_stream(&mut self, id: Uuid) -> Result<()> {
+        if self.staging.is_some() {
+            return Err(ErrorKind::InvalidInput.into());
+        }
         self.create_typed_stream(id, DEFAULT_STREAM)
     }
 
     pub(super) fn geometry(&self) -> Geometry {
         self.log.master.geometry
+    }
+
+    pub(super) fn has_streams(&self) -> bool {
+        !self.streams.is_empty()
     }
 
     pub(super) fn create_typed_stream(&mut self, id: Uuid, kind: Uuid) -> Result<()> {
@@ -198,7 +230,7 @@ impl RvdWriter {
                 "no free RVD stream slots",
             ));
         }
-        let checkpoint = self.physical_checkpoint(id, kind, None, None)?;
+        let checkpoint = self.physical_checkpoint(id, kind, None, None, false)?;
         let location = checkpoint.location;
         self.persist(vec![checkpoint])?;
         self.physical = Some(location);
@@ -224,7 +256,14 @@ impl RvdWriter {
         metadata: &[u8],
         io: &[u8],
     ) -> Result<u64> {
-        self.append_record((id, DEFAULT_STREAM), asn, version, metadata, io, None)
+        self.append_record(
+            (id, DEFAULT_STREAM),
+            asn,
+            version,
+            metadata,
+            io,
+            WriteMode::Physical,
+        )
     }
 
     pub(super) fn append_record(
@@ -234,7 +273,7 @@ impl RvdWriter {
         version: u64,
         metadata: &[u8],
         io: &[u8],
-        head: Option<u64>,
+        mode: WriteMode,
     ) -> Result<u64> {
         self.check_writer()?;
         let slot = self
@@ -249,10 +288,13 @@ impl RvdWriter {
                 "wrong RVD stream type",
             ));
         }
-        if matches!(asn, 0 | NULL) || !io.len().is_multiple_of(BLOCK) {
+        if matches!(asn, 0 | NULL)
+            || stream.trim.is_some_and(|trim| asn <= trim.through_asn)
+            || !io.len().is_multiple_of(BLOCK)
+        {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
-                "reserved ASN or unaligned RVD I/O",
+                "reserved or truncated ASN or unaligned RVD I/O",
             ));
         }
         if stream
@@ -280,7 +322,12 @@ impl RvdWriter {
             ));
         }
         let last_cp = self.physical.expect("stream creation forced a checkpoint");
-        let trim = head.and_then(|position| stream.plan_trim(position, asn));
+        let trim = match mode {
+            WriteMode::Logical { new_head } => {
+                new_head.and_then(|position| stream.plan_trim(position, asn))
+            }
+            WriteMode::Shared | WriteMode::Physical => None,
+        };
         let truncation = trim.or(stream.trim).map_or(0, |t| t.through_asn);
         let mut user = self.frame(
             self.last.unwrap().end(),
@@ -313,7 +360,7 @@ impl RvdWriter {
         let mut frames = vec![user];
         let mut physical = last_cp;
         if trim.is_some() || location.end() - last_cp.end() >= 4 * max {
-            let checkpoint = self.physical_checkpoint(id, kind, Some(location), trim)?;
+            let checkpoint = self.physical_checkpoint(id, kind, Some(location), trim, false)?;
             physical = checkpoint.location;
             frames.push(checkpoint);
         }
@@ -326,10 +373,15 @@ impl RvdWriter {
         } else {
             None
         };
+        if matches!(mode, WriteMode::Shared) {
+            self.check_retirement_space(frames.last().unwrap().location.end(), Some(id))?;
+        }
         self.persist(frames)?;
         self.physical = Some(physical);
         let stream = &mut self.streams[slot];
-        if kind == LOGICAL_STREAM
+        // Physical overlay replay can fill a hole before a newer record.
+        // Only a live logical write replaces the entire suffix.
+        if !matches!(mode, WriteMode::Physical)
             && stream
                 .asns
                 .last_key_value()
@@ -338,6 +390,11 @@ impl RvdWriter {
             stream.asns.split_off(&(asn + 1));
         }
         stream.asns.insert(asn, (version, location));
+        if stream.records.is_empty() {
+            if let Some(trim) = &mut stream.trim {
+                trim.low_lsn = location.lsn;
+            }
+        }
         stream.records.push(location);
         if let Some(last_segment) = checkpoint {
             stream.checkpoint = Some(last_segment.lsn);
@@ -363,6 +420,46 @@ impl RvdWriter {
         Ok(())
     }
 
+    // Reserve retirement of each pending batch and a deletion checkpoint
+    // for each stream, even while a sibling pins the start of the ring.
+    fn check_retirement_space(&self, end: u64, pending: Option<Uuid>) -> Result<()> {
+        self.check_space(end + self.retirement_reserve(pending, pending.is_none()))
+    }
+
+    fn retirement_reserve(&self, pending: Option<Uuid>, creating: bool) -> u64 {
+        let streams = self
+            .streams
+            .iter()
+            .filter(|s| Some(s.id) == pending || !s.asns.is_empty())
+            .count() as u64;
+        let directory = checkpoint_size(self.geometry().max_streams).next_multiple_of(BLOCK as u64);
+        let registered = self.streams.len() as u64 + u64::from(creating);
+        streams * (BLOCK as u64 + directory) + registered * directory
+    }
+
+    fn shared_space(&self) -> (u64, u64) {
+        let capacity = self.log.ring_size() - 2 * u64::from(self.geometry().max_record_size);
+        let used = self.last.map_or(0, Location::end) - self.reclaimed;
+        (
+            capacity,
+            capacity.saturating_sub(used + self.retirement_reserve(None, false)),
+        )
+    }
+
+    fn check_space(&self, end: u64) -> Result<()> {
+        let reserve = 2 * u64::from(self.geometry().max_record_size);
+        if end > i64::MAX as u64 {
+            return Err(io::Error::new(
+                ErrorKind::FileTooLarge,
+                "RVD address space exhausted",
+            ));
+        }
+        if end - self.reclaimed + reserve > self.log.ring_size() {
+            return Err(io::Error::new(ErrorKind::StorageFull, "RVD log full"));
+        }
+        Ok(())
+    }
+
     fn frame<'a>(
         &self,
         lsn: u64,
@@ -378,16 +475,7 @@ impl RvdWriter {
             header: size as u32,
             io: io.len() as u32,
         };
-        let reserve = 2 * u64::from(self.log.master.geometry.max_record_size);
-        if location.end() > i64::MAX as u64 {
-            return Err(io::Error::new(
-                ErrorKind::FileTooLarge,
-                "RVD address space exhausted",
-            ));
-        }
-        if location.end() - self.reclaimed + reserve > self.log.ring_size() {
-            return Err(io::Error::new(ErrorKind::StorageFull, "RVD log full"));
-        }
+        self.check_space(location.end())?;
         let mut header = Vec::new();
         header
             .try_reserve_exact(size)
@@ -485,8 +573,10 @@ impl RvdWriter {
         kind: Uuid,
         pending: Option<Location>,
         trim: Option<Trim>,
+        release_idle: bool,
     ) -> Result<Frame<'static>> {
-        let count = self.streams.len() + 1 + usize::from(pending.is_none());
+        let deleting = kind == super::directory::DELETING_TYPE;
+        let count = self.streams.len() + 1 + usize::from(pending.is_none() && !deleting);
         let lsn = pending.or(self.last).map_or(0, Location::end);
         let previous = self.physical.map(|r| r.lsn);
         let mut frame = self.frame(
@@ -513,7 +603,7 @@ impl RvdWriter {
         row(
             CHECKPOINT_STREAM_ID,
             CHECKPOINT_TYPE,
-            if trim.is_some() {
+            if trim.is_some() || deleting {
                 previous
             } else {
                 previous.map(|_| self.physical_low)
@@ -521,7 +611,27 @@ impl RvdWriter {
             self.physical,
         );
         for stream in &self.streams {
+            if deleting && stream.id == id {
+                row(id, kind, None, None);
+                continue;
+            }
             let update = pending.filter(|_| stream.id == id);
+            if update.is_none() && (release_idle || stream.records.is_empty()) {
+                if let Some(end) = stream.drained_end() {
+                    // RVD fully truncated extent: Lowest == Highest == Next.
+                    row(
+                        stream.id,
+                        stream.kind,
+                        Some(end),
+                        Some(Location {
+                            lsn: end,
+                            header: 0,
+                            io: 0,
+                        }),
+                    );
+                    continue;
+                }
+            }
             let low = trim
                 .filter(|_| stream.id == id)
                 .map(|t| t.low_lsn)
@@ -530,7 +640,7 @@ impl RvdWriter {
             let last = update.or_else(|| stream.records.last().copied());
             row(stream.id, stream.kind, low, last);
         }
-        if pending.is_none() {
+        if pending.is_none() && !deleting {
             row(id, kind, None, None);
         }
         Ok(frame)

@@ -1,0 +1,438 @@
+use super::*;
+use crate::{tests::TempFile, Geometry, LogicalLogWriter, RvdContainer};
+use std::{path::Path, process::Command, time::Duration};
+
+const SHARED: Uuid = Uuid::from_u128(1);
+const TARGET: Uuid = Uuid::from_u128(2);
+const STREAM: Uuid = Uuid::from_u128(3);
+const SIZE: u64 = 1 << 20;
+const GEOMETRY: Geometry = Geometry {
+    max_streams: 3,
+    max_record_size: 65536,
+    max_queued_write_depth: 65536,
+};
+
+fn create(source: &Path, target: &Path) -> (SharedLog, LogicalLogWriter<'static>) {
+    let mut log = SharedLog::create_sparse(source, SHARED, SIZE, GEOMETRY).unwrap();
+    let dedicated = RvdWriter::create_sparse(target, TARGET, "KTL", SIZE, GEOMETRY).unwrap();
+    let stream = log.create_logical_stream(STREAM, dedicated).unwrap();
+    (log, stream)
+}
+
+fn mark(stream: &mut LogicalLogWriter<'_>, bytes: &[u8]) {
+    stream.append(bytes).unwrap();
+    stream.flush_with_marker().unwrap();
+}
+
+fn pause<T: Send + 'static>(worker: &Worker<T>) -> mpsc::Sender<()> {
+    let (release, wait) = mpsc::channel();
+    worker
+        .submit(move |_| {
+            let _ = wait.recv_timeout(Duration::from_secs(10));
+        })
+        .unwrap();
+    release
+}
+
+fn wait_for_queue(log: &SharedLog, count: usize) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while log.waiting_writes() != count {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expected {count} queued writes"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn process_exit_after_shared_ack_replays_only_missing_dedicated_bytes() {
+    const SOURCE_PATH: &str = "FUBE_OVERLAY_LIVE_SOURCE";
+    const TARGET_PATH: &str = "FUBE_OVERLAY_LIVE_TARGET";
+    if let Some(source) = std::env::var_os(SOURCE_PATH) {
+        let target = std::env::var_os(TARGET_PATH).unwrap();
+        let (log, mut stream) = create(Path::new(&source), Path::new(&target));
+        mark(&mut stream, b"abc");
+        stream.drain().unwrap();
+        let _release = pause(&stream.overlay_writer().dedicated);
+        mark(&mut stream, b"def");
+        mark(&mut stream, b"ghi");
+        assert_eq!(stream.marked_position(), 9);
+        assert_eq!(log.lock().unwrap().writer.streams[0].asns.len(), 2);
+        std::process::exit(73);
+    }
+    let source = TempFile::new();
+    let target = TempFile::new();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "writer::overlay::write::tests::process_exit_after_shared_ack_replays_only_missing_dedicated_bytes"])
+        .env(SOURCE_PATH, &source.0)
+        .env(TARGET_PATH, &target.0)
+        .status().unwrap();
+    assert_eq!(status.code(), Some(73));
+    let dedicated = RvdWriter::resume(&target.0, TARGET).unwrap();
+    assert_eq!(
+        dedicated
+            .recovered_logical_stream(STREAM)
+            .unwrap()
+            .write_position(),
+        3
+    );
+    drop(dedicated);
+    let mut log = SharedLog::resume(&source.0, SHARED).unwrap();
+    let mut stream = log.open_logical_stream(STREAM, &target.0, TARGET).unwrap();
+    assert_eq!(stream.write_position(), 9);
+    mark(&mut stream, b"!");
+    let mut bytes = [0; 10];
+    assert_eq!(stream.read_at(0, &mut bytes).unwrap(), 10);
+    assert_eq!(&bytes, b"abcdefghi!");
+    assert!(log.lock().unwrap().writer.streams[0].asns.is_empty());
+}
+
+#[test]
+fn dedicated_can_win_and_shared_failure_does_not_fence_the_stream() {
+    let source = TempFile::new();
+    let target = TempFile::new();
+    let (log, mut stream) = create(&source.0, &target.0);
+    mark(&mut stream, b"abc");
+    stream.drain().unwrap();
+    let release = pause(&stream.overlay_writer().shared);
+    mark(&mut stream, b"def");
+    assert!(log.lock().unwrap().writer.streams[0].asns.is_empty());
+    release.send(()).unwrap();
+    stream.drain().unwrap();
+    log.lock().unwrap().writer.faulted = true;
+    mark(&mut stream, b"ghi");
+    stream.drain().unwrap();
+    assert!(stream
+        .overlay_writer()
+        .shared
+        .call(|stage| Ok(stage.disabled))
+        .unwrap());
+    drop(stream);
+    let log = RvdWriter::resume(&target.0, TARGET).unwrap();
+    assert_eq!(
+        log.recovered_logical_stream(STREAM)
+            .unwrap()
+            .write_position(),
+        9
+    );
+}
+
+#[test]
+fn late_dedicated_failure_fences_writes_and_preserves_shared_recovery() {
+    let source = TempFile::new();
+    let target = TempFile::new();
+    let (mut log, mut stream) = create(&source.0, &target.0);
+    mark(&mut stream, b"abc");
+    stream.drain().unwrap();
+    let dedicated = &stream.overlay_writer().dedicated;
+    let release = pause(dedicated);
+    dedicated.submit(|writer| writer.faulted = true).unwrap();
+    mark(&mut stream, b"def");
+    release.send(()).unwrap();
+    assert_eq!(stream.drain().unwrap_err().kind(), ErrorKind::BrokenPipe);
+    assert_eq!(
+        stream.append(b"later").unwrap_err().kind(),
+        ErrorKind::BrokenPipe
+    );
+    drop(stream);
+    assert_eq!(log.lock().unwrap().writer.streams[0].asns.len(), 1);
+    let stream = log.open_logical_stream(STREAM, &target.0, TARGET).unwrap();
+    assert_eq!(stream.write_position(), 6);
+}
+
+#[test]
+fn routing_changes_and_tail_rewrites_survive_reopen() {
+    let source = TempFile::new();
+    let target = TempFile::new();
+    let (mut log, mut stream) = create(&source.0, &target.0);
+    assert!(
+        matches!(log.open_logical_stream(STREAM, &target.0, TARGET), Err(e) if e.kind() == ErrorKind::WouldBlock)
+    );
+    stream.configure_writes_to_only_dedicated_log().unwrap();
+    mark(&mut stream, b"abc");
+    stream
+        .configure_writes_to_shared_and_dedicated_log()
+        .unwrap();
+    assert!(log.lock().unwrap().writer.streams[0].records.is_empty());
+    mark(&mut stream, b"def");
+    stream.drain().unwrap();
+    assert_eq!(
+        log.lock().unwrap().writer.streams[0]
+            .trim
+            .unwrap()
+            .through_asn,
+        4
+    );
+    stream.truncate_tail(2).unwrap();
+    mark(&mut stream, b"!");
+    drop(stream);
+    drop(log);
+    let mut log = SharedLog::resume(&source.0, SHARED).unwrap();
+    let stream = log.open_logical_stream(STREAM, &target.0, TARGET).unwrap();
+    let mut bytes = [0; 4];
+    assert_eq!(stream.read_at(0, &mut bytes).unwrap(), 3);
+    assert_eq!(&bytes[..3], b"ab!");
+    assert!(
+        matches!(RvdContainer::open(&source.0, SHARED), Err(e) if e.kind() == ErrorKind::WouldBlock)
+    );
+}
+
+#[test]
+fn first_write_and_tail_cut_cannot_succeed_on_shared_completion_alone() {
+    for cut in [false, true] {
+        let source = TempFile::new();
+        let target = TempFile::new();
+        let (log, mut stream) = create(&source.0, &target.0);
+        if cut {
+            mark(&mut stream, b"abcdef");
+            stream.drain().unwrap();
+        }
+        let worker = &stream.overlay_writer().dedicated;
+        let release = pause(worker);
+        worker.submit(|writer| writer.faulted = true).unwrap();
+        let (send, result) = mpsc::channel();
+        let write = thread::spawn(move || {
+            let status = if cut {
+                stream.truncate_tail(3)
+            } else {
+                stream.append(b"abc").unwrap();
+                stream.flush_with_marker()
+            };
+            send.send(status).unwrap();
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while log.lock().unwrap().writer.streams[0].asns.is_empty() {
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(matches!(
+            result.recv_timeout(Duration::from_millis(20)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        release.send(()).unwrap();
+        assert_eq!(
+            result.recv().unwrap().unwrap_err().kind(),
+            ErrorKind::BrokenPipe
+        );
+        write.join().unwrap();
+    }
+}
+
+#[test]
+fn idle_stream_releases_its_empty_checkpoint_and_can_resume_after_wrap() {
+    let source = TempFile::new();
+    let target = TempFile::new();
+    let sibling = TempFile::new();
+    let (mut log, mut stream) = create(&source.0, &target.0);
+    let other = Uuid::new_v4();
+    let dedicated = RvdWriter::create_sparse(&sibling.0, other, "KTL", SIZE, GEOMETRY).unwrap();
+    let mut pinned = log.create_logical_stream(other, dedicated).unwrap();
+    mark(&mut pinned, b"pinned");
+    pinned.drain().unwrap();
+    for i in 0..60 {
+        mark(&mut stream, &[i; 9000]);
+        stream.drain().unwrap();
+    }
+    {
+        let container = log.lock().unwrap();
+        let staged = &container.writer.streams[0];
+        assert!(staged.asns.is_empty());
+        assert_eq!(staged.trim.unwrap().through_asn, 59 * 9000 + 1);
+        assert!(container.writer.last.unwrap().end() > SIZE);
+        assert!(container.writer.streams[1].records.is_empty());
+    }
+    drop(pinned);
+    drop(stream);
+    drop(log);
+    {
+        let log = RvdContainer::open(&source.0, SHARED).unwrap();
+        let directory = log.recover_physical_log().unwrap().unwrap().directory;
+        let idle = &directory.streams[&other];
+        assert!(idle
+            .lowest_lsn
+            .is_some_and(|low| low < directory.lowest_lsn));
+        assert_eq!(idle.lowest_lsn, idle.highest_lsn);
+        assert_eq!(idle.highest_lsn, idle.next_lsn);
+    }
+    let mut log = SharedLog::resume(&source.0, SHARED).unwrap();
+    let stream = log.open_logical_stream(STREAM, &target.0, TARGET).unwrap();
+    let mut pinned = log.open_logical_stream(other, &sibling.0, other).unwrap();
+    mark(&mut pinned, b"!");
+    assert_eq!(stream.write_position(), 60 * 9000);
+    let mut bytes = [0; 7];
+    assert_eq!(pinned.read_at(0, &mut bytes).unwrap(), 7);
+    assert_eq!(&bytes, b"pinned!");
+    drop(pinned);
+    drop(stream);
+    drop(log);
+    let mut log = SharedLog::resume(&source.0, SHARED).unwrap();
+    let pinned = log.open_logical_stream(other, &sibling.0, other).unwrap();
+    assert_eq!(pinned.write_position(), 7);
+}
+
+#[test]
+fn full_shared_ring_retains_unsynced_sibling_and_resumes_after_dedicated_completion() {
+    let source = TempFile::new();
+    let target = TempFile::new();
+    let sibling = TempFile::new();
+    let (mut log, mut stream) = create(&source.0, &target.0);
+    let other = Uuid::new_v4();
+    let dedicated = RvdWriter::create_sparse(&sibling.0, other, "KTL", SIZE, GEOMETRY).unwrap();
+    let mut pinned = log.create_logical_stream(other, dedicated).unwrap();
+    mark(&mut pinned, b"safe");
+    pinned.drain().unwrap();
+    let release = pause(&pinned.overlay_writer().dedicated);
+    mark(&mut pinned, b"pending");
+    let pending = log.lock().unwrap().writer.streams[1].asns[&5].1.lsn;
+    let hot = thread::spawn(move || {
+        for i in 0..60 {
+            mark(&mut stream, &[i; 9000]);
+            stream.drain().unwrap();
+        }
+        stream
+    });
+    wait_for_queue(&log, 1);
+    assert_eq!(log.set_shared_log_throttle_limit(100).unwrap(), 90);
+    let mut stream = hot.join().unwrap();
+    {
+        let shared = log.lock().unwrap();
+        let writer = &shared.writer;
+        assert!(writer.reclaimed <= pending);
+        assert_eq!(writer.streams[1].asns[&5].1.lsn, pending);
+        assert!(writer.streams[0].trim.unwrap().through_asn < 59 * 9000 + 1);
+        assert!(writer.streams[0].asns.is_empty());
+        assert_eq!(writer.logical_block(other, 5).unwrap().0.version, 2);
+    }
+    release.send(()).unwrap();
+    pinned.drain().unwrap();
+    assert!(log.lock().unwrap().writer.reclaimed > pending);
+    mark(&mut stream, b"!");
+    stream.drain().unwrap();
+    assert_eq!(
+        log.lock().unwrap().writer.streams[0]
+            .trim
+            .unwrap()
+            .through_asn,
+        60 * 9000 + 1
+    );
+    drop(pinned);
+    drop(stream);
+    drop(log);
+    let mut log = SharedLog::resume(&source.0, SHARED).unwrap();
+    let stream = log.open_logical_stream(STREAM, &target.0, TARGET).unwrap();
+    let pinned = log.open_logical_stream(other, &sibling.0, other).unwrap();
+    assert_eq!(stream.write_position(), 60 * 9000 + 1);
+    let mut bytes = [0; 11];
+    assert_eq!(pinned.read_at(0, &mut bytes).unwrap(), bytes.len());
+    assert_eq!(&bytes, b"safepending");
+}
+
+#[test]
+fn dedicated_completions_release_one_shared_waiter_in_order() {
+    let source = TempFile::new();
+    let target = TempFile::new();
+    let sibling = TempFile::new();
+    let (mut log, mut first) = create(&source.0, &target.0);
+    let other = Uuid::new_v4();
+    let dedicated = RvdWriter::create_sparse(&sibling.0, other, "KTL", SIZE, GEOMETRY).unwrap();
+    let mut second = log.create_logical_stream(other, dedicated).unwrap();
+    mark(&mut first, b"first");
+    first.drain().unwrap();
+    log.set_shared_log_throttle_limit(1).unwrap();
+    let release_first = pause(&first.overlay_writer().dedicated);
+    mark(&mut first, b"pending");
+    second.configure_writes_to_only_dedicated_log().unwrap();
+    mark(&mut second, b"direct");
+    second
+        .configure_writes_to_shared_and_dedicated_log()
+        .unwrap();
+    let release_second = pause(&second.overlay_writer().dedicated);
+    let head = thread::spawn(move || {
+        mark(&mut second, b"head");
+        second
+    });
+    wait_for_queue(&log, 1);
+    let tail = thread::spawn(move || {
+        mark(&mut first, b"tail");
+        first
+    });
+    wait_for_queue(&log, 2);
+    release_first.send(()).unwrap();
+    let second = head.join().unwrap();
+    assert_eq!(log.waiting_writes(), 1);
+    assert!(!tail.is_finished());
+    release_second.send(()).unwrap();
+    let first = tail.join().unwrap();
+    first.drain().unwrap();
+    second.drain().unwrap();
+    assert_eq!(log.waiting_writes(), 0);
+}
+
+#[test]
+fn dedicated_threshold_counts_payload_and_only_stalls_the_affected_stream() {
+    let source = TempFile::new();
+    let target = TempFile::new();
+    let sibling = TempFile::new();
+    let (mut log, mut first) = create(&source.0, &target.0);
+    let other = Uuid::new_v4();
+    let dedicated = RvdWriter::create_sparse(&sibling.0, other, "KTL", SIZE, GEOMETRY).unwrap();
+    let mut second = log.create_logical_stream(other, dedicated).unwrap();
+    let limit = 16 << 20;
+    assert!(first.set_write_throttle_threshold(Some(limit - 1)).is_err());
+    assert_eq!(
+        first.set_write_throttle_threshold(Some(limit)).unwrap(),
+        None
+    );
+    mark(&mut first, b"first");
+    first.drain().unwrap();
+    // Charge an outstanding prefix without allocating a 16 MiB data block.
+    let prefix = log.admit(STREAM, limit as usize - 7, None).unwrap();
+    let release = pause(&first.overlay_writer().dedicated);
+    mark(&mut first, b"pending");
+    let blocked = thread::spawn(move || {
+        mark(&mut first, b"next");
+        first
+    });
+    wait_for_queue(&log, 1);
+    mark(&mut second, b"independent");
+    second.drain().unwrap();
+    assert_eq!(log.waiting_writes(), 1);
+    release.send(()).unwrap();
+    let mut first = blocked.join().unwrap();
+    assert_eq!(
+        first.set_write_throttle_threshold(None).unwrap(),
+        Some(limit)
+    );
+    drop(prefix);
+    first.drain().unwrap();
+}
+
+#[test]
+fn oversized_block_bypasses_shared_without_disabling_later_staging() {
+    let source = TempFile::new();
+    let target = TempFile::new();
+    let mut log = SharedLog::create_sparse(&source.0, SHARED, SIZE, GEOMETRY).unwrap();
+    let large = Geometry {
+        max_record_size: 512 * 1024,
+        max_queued_write_depth: 512 * 1024,
+        ..GEOMETRY
+    };
+    let dedicated = RvdWriter::create_sparse(&target.0, TARGET, "KTL", SIZE * 8, large).unwrap();
+    let mut stream = log.create_logical_stream(STREAM, dedicated).unwrap();
+    mark(&mut stream, &[7; 70000]);
+    stream.drain().unwrap();
+    assert!(log.lock().unwrap().writer.streams[0].records.is_empty());
+    mark(&mut stream, b"!");
+    stream.drain().unwrap();
+    assert_eq!(
+        log.lock().unwrap().writer.streams[0]
+            .trim
+            .unwrap()
+            .through_asn,
+        70001
+    );
+    let mut bytes = [0; 2];
+    assert_eq!(stream.read_at(69999, &mut bytes).unwrap(), 2);
+    assert_eq!(bytes, [7, b'!']);
+}

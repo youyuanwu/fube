@@ -1,6 +1,8 @@
 use super::*;
 use std::process::{Command, Stdio};
 
+mod overlay;
+
 const GEOMETRY: Geometry = Geometry {
     max_streams: 3,
     max_record_size: 65536,

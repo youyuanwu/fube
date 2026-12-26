@@ -82,7 +82,10 @@ impl AsyncPhysicalLogWriter {
     }
 
     pub(crate) async fn create_copy(container: RvdWriter, epoch: Epoch, lsn: i64) -> Result<Self> {
-        Self::start(container, Uuid::new_v4(), Open::Copy(epoch, lsn)).await
+        let id = container
+            .catalog()
+            .map_or_else(Uuid::new_v4, |_| container.master().id);
+        Self::start(container, id, Open::Copy(epoch, lsn)).await
     }
 
     async fn start(mut container: RvdWriter, id: Uuid, mode: Open) -> Result<Self> {
@@ -119,11 +122,15 @@ impl AsyncPhysicalLogWriter {
                         return;
                     }
                 };
-                if ready.send(Ok(writer.state)).is_err() {
-                    return;
-                }
-                let result = runtime.block_on(run(writer.stream, receiver, requests));
-                let _ = done.send(result.map(|()| container));
+                let state = writer.state;
+                drop(writer.stream);
+                let result = container.run_logical_stream(id, |stream| {
+                    if ready.send(Ok(state)).is_err() {
+                        return Err(Error::Closed);
+                    }
+                    runtime.block_on(run(stream, receiver, requests))
+                });
+                let _ = done.send(result);
             })?;
         let state = opened.await.map_err(|_| Error::Closed.uncertain())??;
         Ok(Self {
@@ -212,7 +219,7 @@ impl AsyncPhysicalLogWriter {
 }
 
 async fn run(
-    mut stream: LogicalLogWriter<'_>,
+    stream: &mut LogicalLogWriter<'_>,
     mut receiver: mpsc::Receiver<Request>,
     mut reads: mpsc::Receiver<Read>,
 ) -> Result<()> {
@@ -227,7 +234,7 @@ async fn run(
             },
             Some(read) = reads.recv() => {
                 if !read.reply.is_closed() {
-                    let _ = read.reply.send(crate::storage::reader::read_marked_batch(&stream, read.position, read.end));
+                    let _ = read.reply.send(crate::storage::reader::read_marked_batch(stream, read.position, read.end));
                 }
                 continue;
             }
@@ -261,7 +268,9 @@ async fn run(
             return Err(error);
         }
     }
-    Ok(())
+    stream
+        .drain()
+        .map_err(|error| Error::from(error).uncertain())
 }
 
 #[cfg(test)]
@@ -277,7 +286,7 @@ mod tests {
             RvdWriter::create_sparse(&path, id, "V2", 256 << 20, Geometry::default()).unwrap();
         std::fs::remove_file(path).unwrap();
         let stream_id = Uuid::new_v4();
-        let opened = PhysicalLogWriter::create(&mut container, stream_id).unwrap();
+        let mut opened = PhysicalLogWriter::create(&mut container, stream_id).unwrap();
         let (sender, receiver) = mpsc::channel(2);
         let (reads, requests) = mpsc::channel(1);
         let (_, finished) = oneshot::channel();
@@ -298,7 +307,7 @@ mod tests {
             Err(Error::ResourceLimit(_))
         ));
         drop(writer);
-        run(opened.stream, receiver, requests).await.unwrap();
+        run(&mut opened.stream, receiver, requests).await.unwrap();
         assert_eq!(first.await.unwrap(), tail.next_position);
         assert_eq!(last.await.unwrap(), tail.next_position);
         let stream = container.recovered_logical_stream(stream_id).unwrap();

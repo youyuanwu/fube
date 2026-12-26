@@ -6,8 +6,9 @@
 use super::{
     crc64, invalid,
     record::{LOGICAL_STREAM, RESERVED},
-    ErrorKind, ReadType, Result, RvdContainer, RvdStream, RvdWriter, StreamDirectory, StreamIndex,
-    UserRecord, Uuid, BLOCK,
+    writer::OverlayWriter,
+    ErrorKind, ReadType, Result, RvdContainer, RvdStream, RvdWriter, SharedLog, StreamDirectory,
+    StreamIndex, UserRecord, Uuid, BLOCK,
 };
 use std::ops::Bound::{Excluded, Unbounded};
 
@@ -17,9 +18,10 @@ const PREFIX: usize = METADATA_HEADER + STREAM_HEADER;
 const INLINE: usize = BLOCK - RESERVED;
 const SIGNATURE: u64 = 0xabcd_ef00_00fe_dcba;
 
-/// Buffered logical stream. Drop does not flush.
+/// Buffered logical stream. Drop waits for submitted overlay work but does
+/// not flush pending bytes. Use [`Self::drain`] to observe late failures.
 pub struct LogicalLogWriter<'a> {
-    writer: &'a mut RvdWriter,
+    writer: Target<'a>,
     id: Uuid,
     buffer: Vec<u8>,
     capacity: usize,
@@ -32,14 +34,25 @@ pub struct LogicalLogWriter<'a> {
     failed: bool,
 }
 
+enum Target<'a> {
+    Dedicated(&'a mut RvdWriter),
+    Overlay(OverlayWriter),
+}
+
 impl RvdWriter {
     /// Create a KTL logical stream. The returned handle exclusively borrows
     /// the writer; a raw default-stream append cannot write to this stream.
     pub fn create_logical_stream(&mut self, id: Uuid) -> Result<LogicalLogWriter<'_>> {
         let (buffer, capacity) = self.logical_buffer()?;
+        if let Some((shared, _)) = &self.staging {
+            if self.has_streams() {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            shared.create_shared_stream(id)?;
+        }
         self.create_typed_stream(id, LOGICAL_STREAM)?;
         Ok(LogicalLogWriter {
-            writer: self,
+            writer: Target::Dedicated(self),
             id,
             buffer,
             capacity,
@@ -56,28 +69,31 @@ impl RvdWriter {
     /// Continue at the last marker, using an operation ID above all physical
     /// writes, including unmarked records in the discarded suffix.
     pub fn resume_logical_stream(&mut self, id: Uuid) -> Result<LogicalLogWriter<'_>> {
-        let reader = self.recovered_logical_stream(id)?;
-        let position = reader.tail;
-        let head = reader.head;
-        let carry_marker = reader.carry_marker;
-        let operation = reader
-            .highest_operation
-            .checked_add(1)
-            .ok_or(ErrorKind::FileTooLarge)?;
-        let (buffer, capacity) = self.logical_buffer()?;
-        Ok(LogicalLogWriter {
-            writer: self,
-            id,
-            buffer,
-            capacity,
-            flushed: position,
-            marked: position,
-            head,
-            published_head: head,
-            carry_marker,
-            operation,
-            failed: false,
-        })
+        LogicalLogWriter::resume(self, id, |writer| Ok(Target::Dedicated(writer)))
+    }
+
+    /// Run the live writer with exclusive ownership of the dedicated file.
+    /// On success the returned container has drained all submitted writes
+    /// without releasing its lock. The callback must flush buffered bytes.
+    pub fn run_logical_stream<E: From<std::io::Error>>(
+        mut self,
+        id: Uuid,
+        run: impl FnOnce(&mut LogicalLogWriter<'_>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<Self, E> {
+        if let Some((shared, dedicated_only)) = self.staging.clone() {
+            let mut stream = LogicalLogWriter::overlay(&shared, id, self)?;
+            if dedicated_only {
+                stream.configure_writes_to_only_dedicated_log()?;
+            }
+            run(&mut stream)?;
+            let Target::Overlay(writer) = stream.writer else {
+                unreachable!()
+            };
+            Ok(writer.finish()?)
+        } else {
+            run(&mut self.resume_logical_stream(id)?)?;
+            Ok(self)
+        }
     }
 
     fn logical_buffer(&self) -> Result<(Vec<u8>, usize)> {
@@ -100,7 +116,117 @@ impl RvdWriter {
     }
 }
 
-impl LogicalLogWriter<'_> {
+impl LogicalLogWriter<'static> {
+    pub(super) fn overlay(shared: &SharedLog, id: Uuid, dedicated: RvdWriter) -> Result<Self> {
+        Self::resume(dedicated, id, |writer| {
+            OverlayWriter::start(shared, id, writer).map(Target::Overlay)
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn overlay_writer(&self) -> &OverlayWriter {
+        let Target::Overlay(writer) = &self.writer else {
+            panic!("expected paired writer")
+        };
+        writer
+    }
+}
+
+impl<'a> LogicalLogWriter<'a> {
+    fn check_writer(&self) -> Result<()> {
+        if self.failed {
+            return Err(ErrorKind::BrokenPipe.into());
+        }
+        if let Target::Overlay(writer) = &self.writer {
+            writer.check_failure()?;
+        }
+        Ok(())
+    }
+
+    fn resume<T: std::borrow::Borrow<RvdWriter>>(
+        container: T,
+        id: Uuid,
+        bind: impl FnOnce(T) -> Result<Target<'a>>,
+    ) -> Result<Self> {
+        let reader = container.borrow().recovered_logical_stream(id)?;
+        let position = reader.tail;
+        let head = reader.head;
+        let carry_marker = reader.carry_marker;
+        let operation = reader
+            .highest_operation
+            .checked_add(1)
+            .ok_or(ErrorKind::FileTooLarge)?;
+        let (buffer, capacity) = container.borrow().logical_buffer()?;
+        Ok(Self {
+            writer: bind(container)?,
+            id,
+            buffer,
+            capacity,
+            flushed: position,
+            marked: position,
+            head,
+            published_head: head,
+            carry_marker,
+            operation,
+            failed: false,
+        })
+    }
+
+    /// Wait for all submitted writes to reach the dedicated log, without
+    /// flushing any buffered bytes. Reports late dedicated write failures.
+    pub fn drain(&self) -> Result<()> {
+        if self.failed {
+            return Err(ErrorKind::BrokenPipe.into());
+        }
+        match &self.writer {
+            Target::Dedicated(_) => Ok(()),
+            Target::Overlay(writer) => writer.drain(),
+        }
+    }
+
+    /// Bypass the shared log on subsequent writes (SF OptimizeForLocalSSD).
+    pub fn configure_writes_to_only_dedicated_log(&mut self) -> Result<()> {
+        self.drain()?;
+        match &mut self.writer {
+            Target::Overlay(writer) => writer.dedicated_only = true,
+            Target::Dedicated(writer) => {
+                if let Some((_, only)) = &mut writer.staging {
+                    *only = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Set KTL's outstanding dedicated write threshold for a live overlay.
+    /// `None` disables the byte limit. The native minimum is 16 MiB.
+    pub fn set_write_throttle_threshold(&mut self, bytes: Option<u64>) -> Result<Option<u64>> {
+        self.check_writer()?;
+        if bytes.is_some_and(|n| !(16 << 20..=i64::MAX as u64).contains(&n)) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let Target::Overlay(writer) = &mut self.writer else {
+            return Err(ErrorKind::Unsupported.into());
+        };
+        Ok(std::mem::replace(&mut writer.throttle, bytes))
+    }
+
+    /// Enable ordinary shared and dedicated writes on a paired stream.
+    pub fn configure_writes_to_shared_and_dedicated_log(&mut self) -> Result<()> {
+        self.drain()?;
+        match &mut self.writer {
+            Target::Dedicated(writer) => {
+                let (_, only) = writer.staging.as_mut().ok_or(ErrorKind::Unsupported)?;
+                *only = false;
+                Ok(())
+            }
+            Target::Overlay(writer) => {
+                writer.dedicated_only = false;
+                Ok(())
+            }
+        }
+    }
+
     /// Zero-based position including bytes not yet flushed.
     pub fn write_position(&self) -> u64 {
         self.flushed + (self.buffer.len() - PREFIX) as u64
@@ -123,7 +249,10 @@ impl LogicalLogWriter<'_> {
             self.marked,
             position,
             output,
-            |asn| self.writer.logical_block(self.id, asn),
+            |asn| match &self.writer {
+                Target::Dedicated(writer) => writer.logical_block(self.id, asn),
+                Target::Overlay(writer) => writer.logical_block(asn),
+            },
         )
     }
 
@@ -135,9 +264,7 @@ impl LogicalLogWriter<'_> {
     /// Keep bytes starting at `position`. A nonempty marked flush or explicit
     /// tail truncation publishes the request before any ring space is reused.
     pub fn truncate_head(&mut self, position: u64) -> Result<()> {
-        if self.failed {
-            return Err(ErrorKind::BrokenPipe.into());
-        }
+        self.check_writer()?;
         if position > self.write_position() {
             return Err(ErrorKind::InvalidInput.into());
         }
@@ -148,9 +275,7 @@ impl LogicalLogWriter<'_> {
     /// Flush pending bytes without a barrier, then write the native zero-byte
     /// marker at `position`. The next write starts at that same logical offset.
     pub fn truncate_tail(&mut self, position: u64) -> Result<()> {
-        if self.failed {
-            return Err(ErrorKind::BrokenPipe.into());
-        }
+        self.check_writer()?;
         if position >= self.write_position() || self.head.is_some_and(|head| position <= head) {
             return Err(ErrorKind::InvalidInput.into());
         }
@@ -160,9 +285,7 @@ impl LogicalLogWriter<'_> {
 
     /// Buffer bytes, flushing unmarked blocks only when more input remains.
     pub fn append(&mut self, mut bytes: &[u8]) -> Result<()> {
-        if self.failed {
-            return Err(ErrorKind::BrokenPipe.into());
-        }
+        self.check_writer()?;
         if bytes.len() as u64 > i64::MAX as u64 - self.write_position() {
             return Err(ErrorKind::InvalidInput.into());
         }
@@ -188,9 +311,7 @@ impl LogicalLogWriter<'_> {
     }
 
     fn seal(&mut self, mark: bool, truncate_at: Option<u64>) -> Result<()> {
-        if self.failed {
-            return Err(ErrorKind::BrokenPipe.into());
-        }
+        self.check_writer()?;
         let size = self.buffer.len() - PREFIX;
         if size == 0 && truncate_at.is_none() {
             return Ok(());
@@ -231,14 +352,15 @@ impl LogicalLogWriter<'_> {
             self.buffer.resize(padded, 0);
         }
         let (metadata, io) = self.buffer.split_at(self.buffer.len().min(INLINE));
-        let result = self.writer.append_record(
-            (self.id, LOGICAL_STREAM),
-            asn,
-            self.operation,
-            metadata,
-            io,
-            head.filter(|_| head != self.published_head),
-        );
+        let new_head = head.filter(|_| head != self.published_head);
+        let result = match &mut self.writer {
+            Target::Dedicated(writer) => {
+                writer.append_logical(self.id, asn, self.operation, metadata, io, new_head)
+            }
+            Target::Overlay(writer) => {
+                writer.write(asn, self.operation, metadata, io, new_head, size)
+            }
+        };
         self.buffer.truncate(PREFIX + size);
         if let Err(error) = result {
             // An append can span already persisted unmarked blocks. Never
@@ -417,15 +539,16 @@ fn read_logical(
     Ok(copied)
 }
 
-struct LogicalBlock {
-    start: u64,
-    marker: Option<u32>,
-    head: Option<u64>,
-    data: Vec<u8>,
+#[derive(PartialEq, Eq)]
+pub(super) struct LogicalBlock {
+    pub(super) start: u64,
+    pub(super) marker: Option<u32>,
+    pub(super) head: Option<u64>,
+    pub(super) data: Vec<u8>,
 }
 
 impl LogicalBlock {
-    fn decode(record: UserRecord, id: Uuid) -> Result<Self> {
+    pub(super) fn decode(record: UserRecord, id: Uuid) -> Result<Self> {
         let mut data = record.metadata;
         let offset = u32::from_le_bytes(data[..4].try_into().unwrap()) as usize;
         let marker = u32::from_le_bytes(data[4..8].try_into().unwrap()).checked_sub(1);

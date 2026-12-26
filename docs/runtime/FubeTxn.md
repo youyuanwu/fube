@@ -795,7 +795,7 @@ copy and later writes. This is not a hosted secondary Build or failover test.
 
 ### Durable Full-copy log replacement
 
-The internal secondary drain creates a separate `_Copy.SFLog` using the
+The internal secondary drain creates a new stream under the `_Copy` alias using the
 starting epoch and LSN from copy progress, not the normal six-frame bootstrap.
 It marks just the initial Indexing record, then uses the ordinary writer and
 dispatcher. The original container stays locked. The new log cannot serve as
@@ -807,11 +807,12 @@ checkpoint consistency lock, the [log manager](../../crates/libs/fube-txn/src/ke
 drains and closes the writer, verifies the checkpoint and tail, and follows
 `KLogManager::RenameCopyLogAtomicallyAsync`:
 
-1. Delete the previous `_Backup.SFLog`, if any.
-2. Move the current file to `_Backup.SFLog`.
-3. Move `_Copy.SFLog` to the current name, then resume the writer.
+1. Delete the stream registered under `_Backup`, if any.
+2. Assign `_Backup` to the current stream ID.
+3. Assign the base alias to the `_Copy` stream ID, then resume the writer.
 
-Each directory change is synced. Only then do providers and the State
+The [KTL catalog](FubeLog.md#persistent-stream-aliases) syncs each change;
+neither dedicated file moves. Only then do providers and the State
 Manager publish their staged checkpoints and mark CompleteCheckpoint.
 Replacement starts a new position and LSN history; the old registry and
 provider files can have higher LSNs. The staged registry must match the
@@ -822,8 +823,8 @@ interrupted first-checkpoint publication.
 Existing opens the current alias if present. If it is missing, it restores
 a validated backup, **never** the staged copy. A corrupt current is an error,
 not permission to roll back. After promotion, a missing CompleteCheckpoint
-triggers ordinary interrupted publication recovery. The immutable KTL
-creation name may be this replica's original or copy alias, never a sibling's.
+triggers ordinary interrupted publication recovery. The locked dedicated
+files must match both catalog IDs and their recorded paths before publication.
 The previous log stays on disk until another replacement or Role None.
 
 Controlled tests cover nonzero starts, an epoch change, a spanning commit
@@ -858,11 +859,13 @@ at construction. Providers see persistence via `get_has_persisted_state()`.
 The [transactional replicator](../../crates/libs/fube-txn/src/kernel/transactional_replicator.rs)
 constructs its State Manager, logging replicator and V1 adapter before
 Open. New requires an existing work directory and no directory or log
-for this replica. It creates a dedicated sparse 256 MiB KTL ring, generates
-a logical stream UUID and marks the initial six frames. Existing resumes
-an intact container and never falls back to New. It validates the partition
-UUID as the container ID, the V2 log type and the replica filename recorded
-at creation, then resolves the sole stream under the exclusive lock.
+for this replica. It registers `Log_<partition>_<replica>` in the shared
+catalog and creates a GUID-named `.SFLog` and its `:MBInfo` sidecar. The
+stream UUID is the dedicated container ID. A 256 MiB stream gets a sparse
+320 MiB ring including KTL's 25% overhead, with 1 MiB maximum records and
+4 KiB of stream metadata. Bootstrap marks the initial six frames.
+Existing resolves the alias and validates the dedicated identity under
+the exclusive lock. It never falls back to New.
 Other replicas can share the work directory. Both modes run discovery
 and replay on a blocking worker during composite Open, after lower Open but
 before the initial V1 progress query. Neither replaces the replicator returned at
@@ -926,13 +929,47 @@ can recover as a standby after either log-only copy or [persisted checkpoint
 transfer](FubeStore.md#persisted-checkpoint-transfer), then promote with a
 new epoch. This restart path is separate from a live primary swap.
 
+### Hosted KTL staging
+
+`RuntimeStorage::Ktl(mode)` uses [shared and dedicated writes](FubeLog.md#shared-and-dedicated-writes)
+for new logs. The Linux default follows OpenSF `LogManager.cpp:298-304`
+and `LogManagerHandle.cpp:16-105,470-489,514-541`: the in-process logger
+maps the default application shared-log ID to a **per-replica** staging
+file in the work directory, not the Windows kernel driver's node-wide log.
+Fube names it `<partition>_<replica>.stlog`, uses the partition UUID as
+its stable container ID and allocates a sparse 256 MiB ring with 256 slots.
+OpenSF creates a nonsparse staging file with a generated ID. The current,
+copy and backup histories have distinct stream IDs in the same staging file.
+
+Set these `TransactionalReplicatorSettings.log` fields before `create`:
+
+| Rust field | SF setting | Default |
+|---|---|---|
+| `shared_log_id: Option<Uuid>` | `SharedLogId` | `None` |
+| `shared_log_path: Option<PathBuf>` | `SharedLogPath` | `None` |
+| `optimize_for_local_ssd: bool` | `OptimizeForLocalSSD` | `false` |
+
+Supply both overrides or neither. A custom ID must be non-nil and the
+path absolute. Replicas in one process with the same custom path and ID
+reuse a locked container. Other processes cannot share that file concurrently.
+The reserved default application ID selects per-replica staging. Setting
+`optimize_for_local_ssd` bypasses staging for new writes, **not** recovery of
+already acknowledged staged data. Volatile replicas open no files.
+
+On Existing, the configured staging file, catalog and matching stream must
+exist. Reconciliation precedes V2 replay, even when switching routing modes.
+Existing filename-based histories retain the old file-move protocol:
+`V2` files use a dedicated log and `V2 Overlay` files require their staging
+stream. There is no in-place conversion. A conflict between a catalog and
+legacy filenames is rejected. No collection, transaction or provider API
+changes are required.
+
 ### Persisted Role None and interrupted removal
 
 The State Manager directory and log are siblings under the application work
-directory. Native SF resolves `Log_<partition>_<replica ID>` through a shared
-logger and creates a GUID-named `.SFLog` file. This single-stream profile
-uses the alias itself as the `.SFLog` file stem. It does not use or delete
-a shared container.
+directory. Removal retires only the matching streams and their metadata,
+then removes the empty private staging file and catalog. Custom shared
+containers remain.
 
 1. Stop checkpoint work and mark `RemovingState` before asking providers to
    change role or remove state. Keep the container and registry locks.

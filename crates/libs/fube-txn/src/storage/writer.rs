@@ -536,7 +536,7 @@ impl<'a> PhysicalLogWriter<'a> {
 
     pub(crate) fn bootstrap(container: &'a mut RvdWriter, id: Uuid) -> Result<Self> {
         let mut writer = Self {
-            stream: container.create_logical_stream(id)?,
+            stream: container.initialize_logical_stream(id)?,
             state: State::default(),
             failed: false,
         };
@@ -578,7 +578,7 @@ impl<'a> PhysicalLogWriter<'a> {
         let mut state = State::default();
         state.set_start(epoch, lsn)?;
         let mut writer = Self {
-            stream: container.create_logical_stream(id)?,
+            stream: container.initialize_logical_stream(id)?,
             state,
             failed: false,
         };

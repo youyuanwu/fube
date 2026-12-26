@@ -268,7 +268,9 @@ impl TransactionalReplicator {
     ) -> Result<()> {
         let files = self.log_files();
         let mut rebuilt = files.create_copy(&current)?;
-        let id = Uuid::new_v4();
+        let id = rebuilt
+            .catalog()
+            .map_or_else(Uuid::new_v4, |_| rebuilt.master().id);
         chain.rebuild_log(&mut rebuilt, id, &cancel)?;
         #[cfg(test)]
         self.logging.operations.backups.stage("rebuilt");

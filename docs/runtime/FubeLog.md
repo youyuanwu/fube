@@ -2,10 +2,13 @@
 
 [`fube-log`](../../crates/libs/fube-log) implements the Linux x86-64 KTL RVD
 1.1 file layout, not an alternative application log format. Its blocking APIs
-operate on single offline physical files. The [standalone V2 physical
+operate on exclusively owned files for writes, including
+[paired recovery](#shared-and-dedicated-log-recovery) and
+[shared writes](#shared-and-dedicated-writes).
+The [standalone V2 physical
 log](FubeTxn.md#standalone-physical-log) stores frames in KTL logical streams.
-Each [persisted V2 replica](FubeTxn.md#durable-secondary-build) uses a dedicated
-container and can recover a [persisted TStore](FubeStore.md#persisted-provider-callbacks).
+New [persisted V2 replicas](FubeTxn.md#hosted-ktl-staging) use shared staging
+and dedicated containers and can recover a [persisted TStore](FubeStore.md#persisted-provider-callbacks).
 
 ## Container boundaries
 
@@ -160,8 +163,174 @@ This supports a marker inside a coalesced record and a zero-byte tail
 marker. A newer unmarked overwrite cannot inherit a superseded marker.
 The writer emits inner header and data CRCs (data CRC zero for inline
 records). The reader also accepts both inner CRCs absent, as in release
-coalescing, without bypassing the outer KTL checks. This is a single-file
-logical stream, not shared-to-dedicated log reconciliation.
+coalescing, without bypassing the outer KTL checks.
+
+### Shared and dedicated log recovery
+
+`SharedLog::resume(shared_path, shared_id)` locks an existing shared container.
+`shared.recover_stream(stream_id, dedicated_path, dedicated_id)` locks the
+matching single-stream dedicated container and returns its `RvdWriter` after
+reconciliation. The caller supplies the pairing; there is no alias lookup or
+automatic file creation. This recovery-only API returns a dedicated writer.
+New hosted replicas use `RvdWriter::with_catalog` to retain the catalog and
+locked dedicated file through replay. `run_logical_stream` transfers ownership to
+the live workers and drains them before returning the same locked container.
+Short-lived borrowed writes during bootstrap, restore and tail cuts wait for
+dedicated persistence so the caller can immediately inspect the resulting index.
+
+As in OpenSF `OverlayStream.cpp` (`OpenDedicatedStream` and
+`AsyncCopySharedToDedicatedContext`), a shared stream can start in the
+middle of the logical log. Both physical histories must be intact. Recovery
+checks the combined logical records in ASN order before copying, ignoring
+records through the dedicated truncation point and obsolete tail versions.
+It checks actual data lengths, not padded block sizes. A remaining gap or
+different logical contents at the same ASN and version fails recovery.
+
+The writer copies missing records with their original operation IDs and
+markers. It reopens the durable logical view under the same lock before
+retiring the shared records. Unlike OpenSF's per-record truncation, this
+implementation batches shared truncation into one empty stream checkpoint
+and a physical directory checkpoint after the entire copy succeeds.
+Interruption can leave duplicate records; retry skips already persisted
+copies. A full dedicated log leaves the shared source intact.
+
+[Recovery tests](../../crates/libs/fube-log/src/tests/logical/overlay.rs)
+cover process exit, sparse and conflicting histories, tail overwrites,
+retained heads, disk exhaustion and sibling stream isolation. These are
+Rust file tests, not native KTL interoperability qualification.
+
+### Shared and dedicated writes
+
+`SharedLog::create_sparse(path, id, size, geometry)` creates a shared
+container. `shared.create_logical_stream(stream_id, dedicated)` pairs a new
+stream with an empty `RvdWriter`. Creation is not atomic across the two
+files. On restart use `shared.open_logical_stream(stream_id, dedicated_path,
+dedicated_id)` to reconcile first. Both return a `LogicalLogWriter` owning
+its dedicated container and a reference to the shared container. Multiple
+streams can be open on one shared log; a second Open of the same stream
+returns `WouldBlock`. To persist the file pairing, use the
+[overlay container](#overlay-container-lifecycle) instead.
+
+Following `OverlayStream.cpp` (`ShouldSendToSharedStream` and
+`ProcessWriteCompletion`), eligible writes go to **both** logs. Two bounded,
+ordered workers per stream race the writes; the shared container serializes
+physical access across streams. An ordinary flush completes on the first
+successful sync. The first write after Open and tail cuts wait for both
+paths and require dedicated success. A shared write cannot acknowledge a
+record at or below its truncation point. Oversized records go directly to
+dedicated completion. A full shared log retries while the dedicated write
+is outstanding. A shared I/O failure disables
+staging; a dedicated failure fences the stream even after a shared success.
+
+`drain()` waits for submitted work and reports late dedicated failures.
+Reads queue behind dedicated writes. Drop joins the workers but does not
+flush buffered bytes. `configure_writes_to_only_dedicated_log()` and
+`configure_writes_to_shared_and_dedicated_log()` drain before switching
+subsequent writes. Dedicated-only routing does not delete the shared stream.
+
+Shared records retire only after their dedicated writes complete. If
+staging has advanced, the latest version's completion retires the batch.
+The shared writer reserves checkpoint space for every nonempty stream.
+Unlike native coalescing, each sealed logical block has its own dedicated
+write. [Worker tests](../../crates/libs/fube-log/src/writer/overlay/write/tests.rs)
+exercise both completion orders, process exit with dedicated writes pending,
+write failures, routing changes, tail cuts and shared-log exhaustion.
+
+### Shared pressure and reclamation
+
+`SharedLog` and `OverlayLog` expose `set_shared_log_throttle_limit(percent)`.
+The in-memory setting applies across streams. Like OpenSF
+`OverlayLog::ShouldThrottleSharedLog`, the default is 90% usage, valid
+values are 1 through 100, and 100 disables the limit. Fube measures usable
+capacity after the physical write reserve and charges pending retirement
+and deletion checkpoints against free space. Only synced, reclaimed space
+counts as reusable. This is independent of V2's checkpoint throttle.
+
+Live overlay writers also support
+`set_write_throttle_threshold(Some(bytes))` for outstanding dedicated
+payload bytes on one stream. The minimum is 16 MiB. `None` (the default)
+disables the cap. Both setters return the previous setting. Dedicated-only
+routing bypasses these gates. Under shared pressure, writes wait in FIFO
+order without holding the file mutex. A dedicated completion releases one
+eligible waiter even above the threshold. If no completion is outstanding,
+one write can proceed rather than waiting indefinitely. A stream at its own
+byte cap does not stall other streams. On `StorageFull`, the shared worker
+retries at three-second intervals until the dedicated operation finishes.
+
+Native accelerated flushing targets the stream holding the oldest physical
+record. Fube already submits dedicated blocks immediately, without a
+coalescing timer. Above the native 70% active threshold, a retirement
+checkpoint also releases the last empty checkpoints of fully drained
+siblings. It publishes their native `LowestLsn == HighestLsn == NextLsn`
+extents before removing those pins from memory. A stream with staged
+records retains its low bound. The prior physical checkpoint and final
+queued-write window remain protected across wrap and restart.
+
+[Multi-stream tests](../../crates/libs/fube-log/src/writer/overlay/write/tests.rs)
+distinguish an idle sibling from one awaiting dedicated sync, exercise
+throttle release and reopen a wrapped ring. A [V2 copy reader test](../../crates/libs/fube-txn/src/kernel/trace_tests/durable.rs)
+keeps a dedicated history range readable while two streams reuse a small
+shared ring. Shared retirement never advances the dedicated logical head.
+
+### Overlay container lifecycle
+
+`OverlayLog::create_sparse(path, id, size, geometry)` creates the shared
+container and its `:MBInfo` catalog in a trusted directory. Use
+`create_logical_stream(id, path, size, max_record_size, max_metadata_size)`
+with a new dedicated path. Sizes are bytes. As in `OverlayStreamFS.cpp`,
+the dedicated container ID is the stream ID, its stream count is four and
+its ring includes an extra 25% before rounding to the queued write depth.
+The catalog records absolute paths (at most 295 UTF-16 units). Paths must
+remain stable across restarts; disk-ID-based discovery is not implemented.
+
+Creation records `Creating`, creates the shared stream, dedicated container,
+dedicated metadata and dedicated stream, then publishes `Created`.
+`delete_logical_stream(id)` rejects live handles, verifies the locked
+dedicated file and records `Deleting` before removing its metadata, the
+shared stream and the dedicated file, in that order. Only then is the
+catalog slot released. Other streams remain writable. After an interrupted
+transition, close handles and use `OverlayLog::resume(path, id)`. Following
+`overlaylog.cpp`'s `LCEntryCallback`, Open reconciles `Created` streams and
+finishes deleting `Creating` and `Deleting` entries. A missing file on a
+`Created` stream is an error, not a request to create it. `stream_ids()`
+lists the surviving registrations; `open_logical_stream(id)` returns a
+paired writer without requiring the dedicated path.
+
+`MBInfoAccess.h` defines two copies of each section, in separate halves of
+the sidecar. Each 256-byte header records its logical offset, generation,
+section size, version and checksum length. The newest valid KTL CRC64
+generation wins independently per section. Shared sections contain 63
+1 KiB slots after a 1 KiB header. Fube syncs each lifecycle disposition to
+both generations before proceeding, so losing one copy cannot revert an
+acknowledged create to cleanup. Dedicated sections have a 4 KiB header
+and the configured metadata capacity (a multiple of 4 KiB).
+`write_stream_metadata(id, bytes)` alternates copies; `read_stream_metadata(id)`
+returns `None` for never-written metadata and `Some` even for an empty write.
+
+[Lifecycle tests](../../crates/libs/fube-log/src/writer/overlay/lifecycle/tests.rs)
+interrupt creation, deletion and recovery, damage one or both metadata
+copies, replace a dedicated file and reuse an ID alongside a live sibling.
+This is Rust-only qualification, not a mount by a native KTL logger.
+
+### Persistent stream aliases
+
+`OverlayLog::create_container` can record the initial alias in the same
+`Creating` entry as the immutable stream ID and dedicated path. The
+`SharedLCEntry` name is a NUL-terminated UTF-16 string at byte 44, before
+the path at byte 302. Names are case-sensitive, nonempty and at most 128
+UTF-16 units; embedded NULs are invalid. `resolve_alias` returns `None` for
+an absent name. `assign_alias` replaces the stream's old name and detaches
+the prior owner of the requested name. `remove_alias` clears the name but
+does not delete the stream. Conflicting persisted names fail Open.
+
+`replace_alias_logs(source, current, backup)` follows OpenSF
+`PhysicalLog.cpp:880-1092`: resolve current and source before deleting
+the previous backup, assign backup to the old current ID and assign current
+to the source ID. Each catalog change is synced. The dedicated files never
+move. `recover_alias_logs(current, backup)` keeps current if present,
+otherwise restores backup to current. It never promotes source. The
+[process-exit cases](../../crates/libs/fube-log/src/writer/overlay/lifecycle/tests.rs)
+interrupt all three steps, reopen twice and check an unrelated stream.
 
 ### Truncation and ring reuse
 
@@ -394,5 +563,5 @@ exercise competing file locks and reject damaged records without repair.
 The ordinary tests require neither Clang nor an SF checkout.
 
 This checks the file format, not a mount by a running KTL logger. Physical
-tail repair, application-defined verification callbacks, shared/dedicated
-overlay metadata and default-stream truncation are not implemented.
+tail repair, application-defined verification callbacks and default-stream
+truncation are not implemented.
