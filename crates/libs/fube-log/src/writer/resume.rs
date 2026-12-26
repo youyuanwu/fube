@@ -32,17 +32,24 @@ impl RvdWriter {
     /// As [`Self::dedicated_stream`], but allow an empty container left by
     /// interruption between file creation and creation of its only stream.
     pub fn dedicated_stream_if_present(&self, path: &Path) -> Result<Option<Uuid>> {
+        self.check_locked_file(path)?;
+        if self.streams.len() > 1 {
+            return Err(invalid("expected a dedicated RVD container"));
+        }
+        Ok(self.streams.first().map(|stream| stream.id))
+    }
+
+    pub(super) fn check_locked_file(&self, path: &Path) -> Result<()> {
         self.check_writer()?;
         let locked = self.log.file.metadata()?;
         let current = path.symlink_metadata()?;
-        if self.streams.len() > 1
-            || !current.is_file()
+        if !current.is_file()
             || current.nlink() != 1
             || (current.dev(), current.ino()) != (locked.dev(), locked.ino())
         {
-            return Err(invalid("expected the locked dedicated RVD container"));
+            return Err(invalid("expected the locked RVD container"));
         }
-        Ok(self.streams.first().map(|stream| stream.id))
+        Ok(())
     }
 
     /// Verify the expected stream and locked path before whole-file removal.

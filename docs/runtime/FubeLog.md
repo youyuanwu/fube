@@ -7,8 +7,8 @@ operate on exclusively owned files for writes, including
 [shared writes](#shared-and-dedicated-writes).
 The [standalone V2 physical
 log](FubeTxn.md#standalone-physical-log) stores frames in KTL logical streams.
-Each [persisted V2 replica](FubeTxn.md#durable-secondary-build) uses a dedicated
-container and can recover a [persisted TStore](FubeStore.md#persisted-provider-callbacks).
+New [persisted V2 replicas](FubeTxn.md#hosted-ktl-staging) use shared staging
+and dedicated containers and can recover a [persisted TStore](FubeStore.md#persisted-provider-callbacks).
 
 ## Container boundaries
 
@@ -172,7 +172,11 @@ coalescing, without bypassing the outer KTL checks.
 matching single-stream dedicated container and returns its `RvdWriter` after
 reconciliation. The caller supplies the pairing; there is no alias lookup or
 automatic file creation. This recovery-only API returns a dedicated writer.
-Hosted replicas still write directly to dedicated logs.
+Hosted replicas use `RvdWriter::with_staging` to reconcile a locked, externally
+named dedicated file before replay. `run_logical_stream` transfers ownership to
+the live workers and drains them before returning the same locked container.
+Short-lived borrowed writes during bootstrap, restore and tail cuts wait for
+dedicated persistence so the caller can immediately inspect the resulting index.
 
 As in OpenSF `OverlayStream.cpp` (`OpenDedicatedStream` and
 `AsyncCopySharedToDedicatedContext`), a shared stream can start in the

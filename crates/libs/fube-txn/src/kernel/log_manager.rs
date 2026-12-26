@@ -420,12 +420,31 @@ impl LogManager {
         self.state.lock().unwrap().removal.clone()
     }
 
-    pub(super) fn release_containers(&self) {
-        let mut log = self.state.lock().unwrap();
-        log.removal.take();
-        if let Some(disk) = &mut log.durable {
-            disk.copy.take();
+    pub(super) async fn release_containers(&self) -> Result<()> {
+        // A normal terminal marker closes the writer in drain_durable. If
+        // cleanup runs without one, Drop alone only schedules a background
+        // drain and the next Open can race the still-locked container.
+        let writer = loop {
+            let idle = self.changed.notified();
+            tokio::pin!(idle);
+            idle.as_mut().enable();
+            {
+                let mut log = self.state.lock().unwrap();
+                log.removal.take();
+                let Some(disk) = &mut log.durable else {
+                    return Ok(());
+                };
+                if !disk.running {
+                    disk.copy.take();
+                    break disk.writer.take();
+                }
+            }
+            idle.await;
+        };
+        if let Some(writer) = writer {
+            writer.close().await?;
         }
+        Ok(())
     }
 
     pub(super) fn memory(&self) -> Option<Arc<Mutex<MemoryLog>>> {

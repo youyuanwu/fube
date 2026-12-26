@@ -17,7 +17,7 @@ type Job<T> = Box<dyn FnOnce(&mut T) + Send>;
 
 struct Worker<T> {
     queue: mpsc::SyncSender<Option<Job<T>>>,
-    thread: Option<thread::JoinHandle<()>>,
+    thread: Option<thread::JoinHandle<T>>,
 }
 
 impl<T: Send + 'static> Worker<T> {
@@ -27,6 +27,7 @@ impl<T: Send + 'static> Worker<T> {
             while let Ok(Some(job)) = jobs.recv() {
                 job(&mut state);
             }
+            state
         })?;
         Ok(Self {
             queue,
@@ -34,11 +35,9 @@ impl<T: Send + 'static> Worker<T> {
         })
     }
 
-    fn stop(&mut self) {
+    fn stop(&mut self) -> Option<T> {
         let _ = self.queue.send(None);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.thread.take()?.join().ok()
     }
 
     fn submit(&self, job: impl FnOnce(&mut T) + Send + 'static) -> Result<()> {
@@ -222,19 +221,9 @@ impl OverlayWriter {
                 return;
             }
             let Ok(mut shared) = log.lock() else { return };
-            let Some(slot) = shared.writer.streams.iter().position(|s| s.id == id) else {
-                return;
-            };
-            let stream = &shared.writer.streams[slot];
-            if stream
-                .asns
-                .last_key_value()
-                .is_some_and(|(_, &(v, _))| v == version)
-            {
-                // Shared cleanup cannot revoke dedicated durability. On an
-                // uncertain I/O outcome persist/reclaim fences the shared writer.
-                let _ = shared.retire(slot);
-            }
+            // Shared cleanup cannot revoke dedicated durability. On an
+            // uncertain I/O outcome persist/reclaim fences the shared writer.
+            let _ = shared.retire_completed(id, version);
         })?;
         self.first = false;
         receipt.recv().map_err(|_| ErrorKind::BrokenPipe)?
@@ -243,6 +232,13 @@ impl OverlayWriter {
     pub(crate) fn drain(&self) -> Result<()> {
         self.dedicated.call(|_| Ok(()))?;
         self.check_failure()
+    }
+
+    pub(crate) fn finish(mut self) -> Result<RvdWriter> {
+        self.drain()?;
+        self.dedicated
+            .stop()
+            .ok_or_else(|| ErrorKind::BrokenPipe.into())
     }
 
     pub(crate) fn logical_block(&self, asn: u64) -> Result<(UserRecord, Option<u64>)> {

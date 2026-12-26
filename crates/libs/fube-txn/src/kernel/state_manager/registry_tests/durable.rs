@@ -1038,6 +1038,93 @@ async fn process_exit_during_replica_removal() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn default_staging_is_required_for_existing_paired_history() {
+    let disk = Disk::empty(Uuid::new_v4());
+    let path = disk.folder.join(format!("{}_1.stlog", disk.partition));
+    disk.primary(OpenMode::New, 1).await.close().await;
+    let id = disk.log().dedicated_stream(&disk.log_path()).unwrap();
+    {
+        let log = fube_log::RvdContainer::open(&path, disk.partition).unwrap();
+        let directory = log.recover_physical_log().unwrap().unwrap().directory;
+        let staged = log.recover_stream_index(&directory, id).unwrap();
+        assert!(staged.asns.is_empty());
+        assert!(staged.truncation_point > 0);
+    }
+    let saved = disk.folder.join("saved.stlog");
+    fs::rename(&path, &saved).unwrap();
+    rejected_primary(&disk, Factory::new(), OpenMode::Existing, 2).await;
+    assert!(!path.exists());
+    fs::rename(saved, &path).unwrap();
+    let reopened = disk.primary(OpenMode::Existing, 2).await;
+    remove(&reopened).await.unwrap();
+    reopened.close().await;
+    assert!(!path.exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn custom_log_routes_per_replica_and_removes_only_the_selected_stream() {
+    let a = Disk::empty(Uuid::new_v4());
+    let b = Disk::empty(Uuid::new_v4());
+    let shared_id = Uuid::new_v4();
+    let path = a.folder.join("custom.stlog");
+    let settings = |disk: &Disk, mode, dedicated_only| {
+        let mut settings = TransactionalReplicatorSettings {
+            storage: RuntimeStorage::Ktl(mode),
+            work_folder: disk.folder.clone(),
+            ..Default::default()
+        };
+        settings.log.shared_log_id = Some(shared_id);
+        settings.log.shared_log_path = Some(path.clone());
+        settings.log.optimize_for_local_ssd = dedicated_only;
+        settings
+    };
+    let open = |disk: &Disk, mode, generation, dedicated_only| {
+        Fixture::with_settings(
+            disk.partition,
+            1,
+            ReplicaRole::Primary,
+            epoch(generation),
+            settings(disk, mode, dedicated_only),
+        )
+    };
+    let first = open(&a, OpenMode::New, 1, false).await;
+    let second = open(&b, OpenMode::New, 1, true).await;
+    first.close().await;
+    second.close().await;
+    let id_a = a.log().dedicated_stream(&a.log_path()).unwrap();
+    let id_b = b.log().dedicated_stream(&b.log_path()).unwrap();
+    {
+        let log = fube_log::RvdContainer::open(&path, shared_id).unwrap();
+        let directory = log.recover_physical_log().unwrap().unwrap().directory;
+        assert!(
+            log.recover_stream_index(&directory, id_a)
+                .unwrap()
+                .truncation_point
+                > 0
+        );
+        assert!(log
+            .recover_stream_index(&directory, id_b)
+            .unwrap()
+            .lsns
+            .is_empty());
+    }
+    let first = open(&a, OpenMode::Existing, 2, true).await;
+    let second = open(&b, OpenMode::Existing, 2, false).await;
+    remove(&first).await.unwrap();
+    first.close().await;
+    second.close().await;
+    let log = fube_log::RvdContainer::open(&path, shared_id).unwrap();
+    let directory = log.recover_physical_log().unwrap().unwrap().directory;
+    assert!(!directory.streams.contains_key(&id_a));
+    assert!(
+        log.recover_stream_index(&directory, id_b)
+            .unwrap()
+            .truncation_point
+            > 0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn runtime_opens_new_log_and_restarts_with_retained_closed_handles() {
     let disk = Disk::empty(Uuid::new_v4());
     let f = disk.primary(OpenMode::New, 1).await;

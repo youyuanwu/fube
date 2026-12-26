@@ -7,10 +7,7 @@ use super::{
     mbinfo::{self, u32_at, u64_at, Metadata, Section},
     Geometry, LogicalLogWriter, Recovery, RvdWriter, SharedLog, LOGICAL_STREAM,
 };
-use crate::{
-    directory::{DELETING_TYPE, INVALID_ID},
-    invalid, ErrorKind, Result, Uuid, BLOCK, CHECKPOINT_STREAM_ID,
-};
+use crate::{directory::INVALID_ID, invalid, ErrorKind, Result, Uuid, BLOCK, CHECKPOINT_STREAM_ID};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
@@ -458,20 +455,7 @@ impl OverlayLog {
             metadata.remove(&entry.path)?;
         }
         stage("removed-metadata");
-        {
-            let mut shared = self.shared.lock()?;
-            let writer = &mut shared.writer;
-            writer.check_writer()?;
-            if let Some(slot) = writer.streams.iter().position(|s| s.id == id) {
-                let checkpoint = writer.physical_checkpoint(id, DELETING_TYPE, None, None)?;
-                let location = checkpoint.location;
-                writer.persist(vec![checkpoint])?;
-                writer.physical_low = writer.physical.unwrap().lsn;
-                writer.physical = Some(location);
-                writer.streams.remove(slot);
-                writer.reclaim()?;
-            }
-        }
+        self.shared.delete_shared_stream(id)?;
         stage("removed-shared");
         if let Some(writer) = dedicated {
             writer.dedicated_stream_if_present(&entry.path)?;

@@ -19,6 +19,8 @@ mod write;
 pub use lifecycle::OverlayLog;
 pub(crate) use write::OverlayWriter;
 
+const SHARED_TYPE: &str = "Winfab Logical Log";
+
 /// An exclusively locked shared RVD container. A shared stream can contain
 /// just part of a logical log and cannot be resumed as an independent writer.
 pub struct SharedLog {
@@ -28,6 +30,95 @@ pub struct SharedLog {
 struct SharedContainer {
     writer: RvdWriter,
     active: HashSet<Uuid>,
+}
+
+impl RvdWriter {
+    /// Bind a dedicated container whose filenames are managed by the caller.
+    /// For an existing stream reconcile before exposing its logical history.
+    /// A fresh container registers its matching stream on creation.
+    pub fn with_staging(mut self, shared: Arc<SharedLog>, dedicated_only: bool) -> Result<Self> {
+        self.check_writer()?;
+        if self.staging.is_some() || self.streams.len() > 1 {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        if let Some(stream) = self.streams.first() {
+            let id = stream.id;
+            self = shared.lock()?.recover_stream(id, self)?;
+        }
+        self.staging = Some((shared, dedicated_only));
+        Ok(self)
+    }
+
+    // Quiescent bootstrap, restore and tail-cut callers borrow the container
+    // and need the dedicated index immediately. Live writes use the workers.
+    pub(crate) fn append_logical(
+        &mut self,
+        id: Uuid,
+        asn: u64,
+        version: u64,
+        metadata: &[u8],
+        io: &[u8],
+        new_head: Option<u64>,
+    ) -> Result<()> {
+        let staged = if let Some((shared, false)) = &self.staging {
+            let mut log = shared.lock()?;
+            log.writer
+                .append_record(
+                    (id, LOGICAL_STREAM),
+                    asn,
+                    version,
+                    metadata,
+                    io,
+                    WriteMode::Shared,
+                )
+                .is_ok()
+        } else {
+            false
+        };
+        let result = self.append_record(
+            (id, LOGICAL_STREAM),
+            asn,
+            version,
+            metadata,
+            io,
+            WriteMode::Logical { new_head },
+        );
+        if staged {
+            if let Err(error) = result {
+                self.faulted = true;
+                return Err(error);
+            }
+            let (shared, _) = self.staging.as_ref().unwrap();
+            shared.lock()?.retire_completed(id, version)?;
+        }
+        result.map(|_| ())
+    }
+
+    /// Retire this container's staging stream after its dedicated file has
+    /// been unlinked. Supply a path only for a private staging file that
+    /// should be removed once empty. Standalone containers are a no-op.
+    pub fn remove_staging(&self, private_path: Option<&Path>) -> Result<()> {
+        if let Some((shared, _)) = &self.staging {
+            use std::os::unix::fs::MetadataExt;
+            if self.log.file.metadata()?.nlink() != 0 {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            if let Some(stream) = self.streams.first() {
+                shared.delete_shared_stream(stream.id)?;
+            }
+            if let Some(path) = private_path {
+                let mut log = shared.lock()?;
+                if log.writer.streams.is_empty() && Arc::strong_count(shared) == 1 {
+                    log.writer.check_locked_file(path)?;
+                    std::fs::remove_file(path)?;
+                    log.writer.faulted = true;
+                    std::fs::File::open(path.parent().ok_or(ErrorKind::InvalidInput)?)?
+                        .sync_all()?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl SharedLog {
@@ -54,7 +145,7 @@ impl SharedLog {
         Ok(Self::new(RvdWriter::create_sparse(
             path,
             container,
-            "Winfab Logical Log",
+            SHARED_TYPE,
             size,
             geometry,
         )?))
@@ -67,6 +158,23 @@ impl SharedLog {
             container,
             Recovery::Shared,
         )?))
+    }
+
+    /// Verify a cached staging handle still names the expected KTL container.
+    pub fn check_staging(&self, path: &Path, id: Uuid) -> Result<()> {
+        let shared = self.lock()?;
+        shared.writer.check_locked_file(path)?;
+        let master = shared.writer.master();
+        if master.id != id
+            || !master
+                .log_type
+                .iter()
+                .copied()
+                .eq(SHARED_TYPE.encode_utf16().take(15))
+        {
+            return Err(invalid("unexpected KTL staging log"));
+        }
+        Ok(())
     }
 
     /// Create matching streams in this log and an empty dedicated container.
@@ -84,7 +192,7 @@ impl SharedLog {
         LogicalLogWriter::overlay(self, id, dedicated)
     }
 
-    fn create_shared_stream(&self, id: Uuid) -> Result<()> {
+    pub(crate) fn create_shared_stream(&self, id: Uuid) -> Result<()> {
         let mut shared = self.lock()?;
         let writer = &mut shared.writer;
         let directory = super::checkpoint_size(writer.geometry().max_streams)
@@ -94,6 +202,26 @@ impl SharedLog {
             None,
         )?;
         writer.create_typed_stream(id, LOGICAL_STREAM)
+    }
+
+    fn delete_shared_stream(&self, id: Uuid) -> Result<()> {
+        let mut shared = self.lock()?;
+        if shared.active.contains(&id) {
+            return Err(ErrorKind::WouldBlock.into());
+        }
+        let writer = &mut shared.writer;
+        writer.check_writer()?;
+        if let Some(slot) = writer.streams.iter().position(|s| s.id == id) {
+            let checkpoint =
+                writer.physical_checkpoint(id, crate::directory::DELETING_TYPE, None, None)?;
+            let location = checkpoint.location;
+            writer.persist(vec![checkpoint])?;
+            writer.physical_low = writer.physical.unwrap().lsn;
+            writer.physical = Some(location);
+            writer.streams.remove(slot);
+            writer.reclaim()?;
+        }
+        Ok(())
     }
 
     /// Recover interrupted writes, then route new writes to both containers.
@@ -125,6 +253,23 @@ impl SharedLog {
 }
 
 impl SharedContainer {
+    fn retire_completed(&mut self, id: Uuid, version: u64) -> Result<()> {
+        let slot = self
+            .writer
+            .streams
+            .iter()
+            .position(|s| s.id == id)
+            .ok_or(ErrorKind::NotFound)?;
+        if self.writer.streams[slot]
+            .asns
+            .last_key_value()
+            .is_some_and(|(_, &(v, _))| v == version)
+        {
+            self.retire(slot)?;
+        }
+        Ok(())
+    }
+
     fn recover_stream(&mut self, id: Uuid, mut dedicated: RvdWriter) -> Result<RvdWriter> {
         self.writer.check_writer()?;
         if self.active.contains(&id) {

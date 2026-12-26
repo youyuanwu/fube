@@ -6,7 +6,7 @@
 use super::{
     crc64, invalid,
     record::{LOGICAL_STREAM, RESERVED},
-    writer::{OverlayWriter, WriteMode},
+    writer::OverlayWriter,
     ErrorKind, ReadType, Result, RvdContainer, RvdStream, RvdWriter, SharedLog, StreamDirectory,
     StreamIndex, UserRecord, Uuid, BLOCK,
 };
@@ -44,6 +44,12 @@ impl RvdWriter {
     /// the writer; a raw default-stream append cannot write to this stream.
     pub fn create_logical_stream(&mut self, id: Uuid) -> Result<LogicalLogWriter<'_>> {
         let (buffer, capacity) = self.logical_buffer()?;
+        if let Some((shared, _)) = &self.staging {
+            if self.has_streams() {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            shared.create_shared_stream(id)?;
+        }
         self.create_typed_stream(id, LOGICAL_STREAM)?;
         Ok(LogicalLogWriter {
             writer: Target::Dedicated(self),
@@ -64,6 +70,30 @@ impl RvdWriter {
     /// writes, including unmarked records in the discarded suffix.
     pub fn resume_logical_stream(&mut self, id: Uuid) -> Result<LogicalLogWriter<'_>> {
         LogicalLogWriter::resume(self, id, |writer| Ok(Target::Dedicated(writer)))
+    }
+
+    /// Run the live writer with exclusive ownership of the dedicated file.
+    /// On success the returned container has drained all submitted writes
+    /// without releasing its lock. The callback must flush buffered bytes.
+    pub fn run_logical_stream<E: From<std::io::Error>>(
+        mut self,
+        id: Uuid,
+        run: impl FnOnce(&mut LogicalLogWriter<'_>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<Self, E> {
+        if let Some((shared, dedicated_only)) = self.staging.clone() {
+            let mut stream = LogicalLogWriter::overlay(&shared, id, self)?;
+            if dedicated_only {
+                stream.configure_writes_to_only_dedicated_log()?;
+            }
+            run(&mut stream)?;
+            let Target::Overlay(writer) = stream.writer else {
+                unreachable!()
+            };
+            Ok(writer.finish()?)
+        } else {
+            run(&mut self.resume_logical_stream(id)?)?;
+            Ok(self)
+        }
     }
 
     fn logical_buffer(&self) -> Result<(Vec<u8>, usize)> {
@@ -157,8 +187,13 @@ impl<'a> LogicalLogWriter<'a> {
     /// Bypass the shared log on subsequent writes (SF OptimizeForLocalSSD).
     pub fn configure_writes_to_only_dedicated_log(&mut self) -> Result<()> {
         self.drain()?;
-        if let Target::Overlay(writer) = &mut self.writer {
-            writer.dedicated_only = true;
+        match &mut self.writer {
+            Target::Overlay(writer) => writer.dedicated_only = true,
+            Target::Dedicated(writer) => {
+                if let Some((_, only)) = &mut writer.staging {
+                    *only = true;
+                }
+            }
         }
         Ok(())
     }
@@ -167,7 +202,11 @@ impl<'a> LogicalLogWriter<'a> {
     pub fn configure_writes_to_shared_and_dedicated_log(&mut self) -> Result<()> {
         self.drain()?;
         match &mut self.writer {
-            Target::Dedicated(_) => Err(ErrorKind::Unsupported.into()),
+            Target::Dedicated(writer) => {
+                let (_, only) = writer.staging.as_mut().ok_or(ErrorKind::Unsupported)?;
+                *only = false;
+                Ok(())
+            }
             Target::Overlay(writer) => {
                 writer.dedicated_only = false;
                 Ok(())
@@ -302,16 +341,9 @@ impl<'a> LogicalLogWriter<'a> {
         let (metadata, io) = self.buffer.split_at(self.buffer.len().min(INLINE));
         let new_head = head.filter(|_| head != self.published_head);
         let result = match &mut self.writer {
-            Target::Dedicated(writer) => writer
-                .append_record(
-                    (self.id, LOGICAL_STREAM),
-                    asn,
-                    self.operation,
-                    metadata,
-                    io,
-                    WriteMode::Logical { new_head },
-                )
-                .map(|_| ()),
+            Target::Dedicated(writer) => {
+                writer.append_logical(self.id, asn, self.operation, metadata, io, new_head)
+            }
             Target::Overlay(writer) => writer.write(
                 asn,
                 self.operation,

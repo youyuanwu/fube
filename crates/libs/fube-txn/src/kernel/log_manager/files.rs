@@ -8,14 +8,16 @@ use super::{CopyLog, LogManager, Writer};
 use crate::{
     kernel::copy_codec::CopyMetadata,
     storage::{AsyncPhysicalLogWriter, PhysicalLogReader, PhysicalLogWriter, Recovery},
-    Error, Result,
+    Error, LogSettings, Result,
 };
-use fube_log::{Geometry, RvdWriter};
+use fube_log::{Geometry, RvdWriter, SharedLog};
 use fube_runtime::OpenMode;
 use std::{
+    collections::HashMap,
     fs::{self, File},
     io,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock, Weak},
 };
 use uuid::Uuid;
 
@@ -24,6 +26,33 @@ pub(in crate::kernel) struct LogFiles {
     current: PathBuf,
     copy: PathBuf,
     backup: PathBuf,
+    staging: PathBuf,
+    staging_id: Uuid,
+    private_staging: bool,
+    dedicated_only: bool,
+}
+
+// LogManagerHandle.cpp: default application ID maps to a per-replica
+// staging file for the in-process logger, including on Linux.
+const DEFAULT_SHARED_ID: Uuid = Uuid::from_u128(0x3ca2ccda_dd0f_49c8_a741_62aac0d4eb62);
+const PAIRED: &str = "V2 Overlay";
+type StagingLogs = HashMap<PathBuf, Weak<SharedLog>>;
+
+#[test]
+fn shared_log_overrides_require_both_a_guid_and_an_absolute_path() {
+    for (shared_log_id, path) in [
+        (Some(Uuid::new_v4()), None),
+        (None, Some("/logs/shared")),
+        (Some(Uuid::nil()), Some("/logs/shared")),
+        (Some(Uuid::new_v4()), Some("relative")),
+    ] {
+        let settings = LogSettings {
+            shared_log_id,
+            shared_log_path: path.map(PathBuf::from),
+            ..Default::default()
+        };
+        assert!(LogFiles::validate(&settings).is_err());
+    }
 }
 
 fn exists(path: &Path) -> Result<bool> {
@@ -37,14 +66,80 @@ fn exists(path: &Path) -> Result<bool> {
 impl LogFiles {
     pub(in crate::kernel) const STREAM_MB: u64 = 256;
 
-    pub(in crate::kernel) fn new(folder: &Path, (partition, replica): (Uuid, i64)) -> Self {
+    pub(in crate::kernel) fn validate(settings: &LogSettings) -> Result<()> {
+        match (settings.shared_log_id, &settings.shared_log_path) {
+            (None, None) => Ok(()),
+            (Some(id), Some(path))
+                if !id.is_nil() && path.is_absolute() && path.file_name().is_some() =>
+            {
+                Ok(())
+            }
+            _ => Err(Error::InvalidInput(
+                "SharedLogId and absolute SharedLogPath must be supplied together",
+            )),
+        }
+    }
+
+    pub(in crate::kernel) fn new(
+        folder: &Path,
+        (partition, replica): (Uuid, i64),
+        settings: &LogSettings,
+    ) -> Self {
         let alias = format!("Log_{partition}_{replica}");
+        let (staging, staging_id, private_staging) =
+            match (&settings.shared_log_path, settings.shared_log_id) {
+                (Some(path), Some(id)) if id != DEFAULT_SHARED_ID => (path.clone(), id, false),
+                _ => (
+                    folder.with_file_name(format!("{partition}_{replica}.stlog")),
+                    partition,
+                    true,
+                ),
+            };
         Self {
             partition,
             current: folder.with_file_name(format!("{alias}.SFLog")),
             copy: folder.with_file_name(format!("{alias}_Copy.SFLog")),
             backup: folder.with_file_name(format!("{alias}_Backup.SFLog")),
+            staging,
+            staging_id,
+            private_staging,
+            dedicated_only: settings.optimize_for_local_ssd,
         }
+    }
+
+    fn staging(&self, create: bool) -> Result<Arc<SharedLog>> {
+        static LOGS: OnceLock<Mutex<StagingLogs>> = OnceLock::new();
+        let path = std::path::absolute(&self.staging)?;
+        for alias in [&self.current, &self.copy, &self.backup] {
+            if path == std::path::absolute(alias)? {
+                return Err(Error::InvalidInput(
+                    "KTL staging path conflicts with a replica log",
+                ));
+            }
+        }
+        let mut logs = LOGS.get_or_init(Mutex::default).lock().unwrap();
+        logs.retain(|_, log| log.strong_count() != 0);
+        if let Some(log) = logs.get(&path).and_then(Weak::upgrade) {
+            drop(logs);
+            log.check_staging(&path, self.staging_id)?;
+            return Ok(log);
+        }
+        let log = match SharedLog::resume(&path, self.staging_id) {
+            Err(e) if create && e.kind() == io::ErrorKind::NotFound => SharedLog::create_sparse(
+                &path,
+                self.staging_id,
+                256 << 20,
+                Geometry {
+                    max_streams: 256,
+                    ..Geometry::default()
+                },
+            )?,
+            result => result?,
+        };
+        log.check_staging(&path, self.staging_id)?;
+        let log = Arc::new(log);
+        logs.insert(path, Arc::downgrade(&log));
+        Ok(log)
     }
 }
 
@@ -161,13 +256,18 @@ impl LogFiles {
     }
 
     fn create(&self, path: &Path) -> Result<RvdWriter> {
+        if exists(path)? {
+            return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
+        }
+        let staging = self.staging(true)?;
         Ok(RvdWriter::create_sparse(
             path,
             self.partition,
-            "V2",
+            PAIRED,
             Self::STREAM_MB << 20,
             Geometry::default(),
-        )?)
+        )?
+        .with_staging(staging, self.dedicated_only)?)
     }
 
     fn lock(&self, path: &Path) -> Result<RvdWriter> {
@@ -177,13 +277,18 @@ impl LogFiles {
             .map_err(|_| Error::InvalidInput("invalid KTL creation path"))?;
         // Promotion changes the alias, not the immutable RVD master blocks.
         let name = Path::new(&created).file_name();
-        if !master.log_type.iter().copied().eq("V2".encode_utf16())
+        let paired = master.log_type.iter().copied().eq(PAIRED.encode_utf16());
+        if (!paired && !master.log_type.iter().copied().eq("V2".encode_utf16()))
             || !(name == self.copy.file_name()
                 || (path != self.copy && name == self.current.file_name()))
         {
             return Err(Error::InvalidInput("KTL replica log identity mismatch"));
         }
-        Ok(log)
+        if paired {
+            Ok(log.with_staging(self.staging(false)?, self.dedicated_only)?)
+        } else {
+            Ok(log)
+        }
     }
 
     pub(in crate::kernel) fn open(
@@ -237,6 +342,7 @@ impl LogFiles {
             log.dedicated_stream_if_present(&self.current)?;
             fs::remove_file(&self.current)?;
             self.sync()?;
+            log.remove_staging(None)?;
         }
         let mut log = self.create(&self.current)?;
         let stream = Uuid::new_v4();
@@ -255,6 +361,7 @@ impl LogFiles {
             }
             fs::remove_file(path)?;
             self.sync()?;
+            log.remove_staging(None)?;
         }
         Ok(())
     }
@@ -302,7 +409,8 @@ impl LogFiles {
         // for the newly installed provider checkpoint.
         current.dedicated_stream(&self.backup)?;
         fs::remove_file(&self.backup)?;
-        self.sync()
+        self.sync()?;
+        Ok(current.remove_staging(None)?)
     }
 
     fn publish(&self, current: &RvdWriter, copy: &RvdWriter, id: Uuid) -> Result<()> {
@@ -330,6 +438,7 @@ impl LogFiles {
         self.discard(&self.copy)?;
         current.check_dedicated(&self.current, stream)?;
         fs::remove_file(&self.current)?;
-        self.sync()
+        self.sync()?;
+        Ok(current.remove_staging(self.private_staging.then_some(self.staging.as_path()))?)
     }
 }

@@ -858,9 +858,9 @@ at construction. Providers see persistence via `get_has_persisted_state()`.
 The [transactional replicator](../../crates/libs/fube-txn/src/kernel/transactional_replicator.rs)
 constructs its State Manager, logging replicator and V1 adapter before
 Open. New requires an existing work directory and no directory or log
-for this replica. It creates a dedicated sparse 256 MiB KTL ring, generates
-a logical stream UUID and marks the initial six frames. Existing resumes
-an intact container and never falls back to New. It validates the partition
+for this replica. It creates a dedicated sparse 256 MiB KTL ring, registers
+a matching staging stream and marks the initial six frames. Existing resumes
+intact files and never falls back to New. It validates the partition
 UUID as the container ID, the V2 log type and the replica filename recorded
 at creation, then resolves the sole stream under the exclusive lock.
 Other replicas can share the work directory. Both modes run discovery
@@ -926,13 +926,48 @@ can recover as a standby after either log-only copy or [persisted checkpoint
 transfer](FubeStore.md#persisted-checkpoint-transfer), then promote with a
 new epoch. This restart path is separate from a live primary swap.
 
+### Hosted KTL staging
+
+`RuntimeStorage::Ktl(mode)` uses [shared and dedicated writes](FubeLog.md#shared-and-dedicated-writes)
+for new logs. The Linux default follows OpenSF `LogManager.cpp:298-304`
+and `LogManagerHandle.cpp:16-105,470-489,514-541`: the in-process logger
+maps the default application shared-log ID to a **per-replica** staging
+file in the work directory, not the Windows kernel driver's node-wide log.
+Fube names it `<partition>_<replica>.stlog`, uses the partition UUID as
+its stable container ID and allocates a sparse 256 MiB ring with 256 slots.
+OpenSF creates a nonsparse staging file with a generated ID. The current,
+copy and backup histories have distinct stream IDs in the same staging file.
+
+Set these `TransactionalReplicatorSettings.log` fields before `create`:
+
+| Rust field | SF setting | Default |
+|---|---|---|
+| `shared_log_id: Option<Uuid>` | `SharedLogId` | `None` |
+| `shared_log_path: Option<PathBuf>` | `SharedLogPath` | `None` |
+| `optimize_for_local_ssd: bool` | `OptimizeForLocalSSD` | `false` |
+
+Supply both overrides or neither. A custom ID must be non-nil and the
+path absolute. Replicas in one process with the same custom path and ID
+reuse a locked container. Other processes cannot share that file concurrently.
+The reserved default application ID selects per-replica staging. Setting
+`optimize_for_local_ssd` bypasses staging for new writes, **not** recovery of
+already acknowledged staged data. Volatile replicas open no files.
+
+`V2 Overlay` in the dedicated master identifies a paired history. On Existing,
+the configured staging file and matching stream must exist. Reconciliation
+precedes V2 replay, even when switching routing modes. Legacy `V2` files
+remain dedicated-only until replaced. The hosted layer still manages the
+dedicated names by [file replacement](#durable-full-copy-log-replacement),
+not by the standalone `OverlayLog` catalog. Native alias management remains
+separate. No collection, transaction or provider API changes are required.
+
 ### Persisted Role None and interrupted removal
 
 The State Manager directory and log are siblings under the application work
 directory. Native SF resolves `Log_<partition>_<replica ID>` through a shared
-logger and creates a GUID-named `.SFLog` file. This single-stream profile
-uses the alias itself as the `.SFLog` file stem. It does not use or delete
-a shared container.
+logger and creates a GUID-named `.SFLog` file. Fube uses the alias itself
+as the `.SFLog` file stem. Removal retires only the matching staging streams
+and removes the empty private staging file. Custom shared containers remain.
 
 1. Stop checkpoint work and mark `RemovingState` before asking providers to
    change role or remove state. Keep the container and registry locks.

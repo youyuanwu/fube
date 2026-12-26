@@ -101,6 +101,7 @@ pub struct RvdWriter {
     reclaimed: u64,
     last: Option<Location>,
     faulted: bool,
+    pub(super) staging: Option<(std::sync::Arc<SharedLog>, bool)>,
 }
 
 impl RvdWriter {
@@ -179,16 +180,24 @@ impl RvdWriter {
             reclaimed: 0,
             last: None,
             faulted: false,
+            staging: None,
         }
     }
 
     /// Create a KTL default-type stream, forcing a physical directory checkpoint.
     pub fn create_stream(&mut self, id: Uuid) -> Result<()> {
+        if self.staging.is_some() {
+            return Err(ErrorKind::InvalidInput.into());
+        }
         self.create_typed_stream(id, DEFAULT_STREAM)
     }
 
     pub(super) fn geometry(&self) -> Geometry {
         self.log.master.geometry
+    }
+
+    pub(super) fn has_streams(&self) -> bool {
+        !self.streams.is_empty()
     }
 
     pub(super) fn create_typed_stream(&mut self, id: Uuid, kind: Uuid) -> Result<()> {

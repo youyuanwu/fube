@@ -1,7 +1,7 @@
 # Replication, storage and Reliable Collections roadmap
 
-**Next: hosted V2 overlay integration.** Hosted V2 replicas currently use
-dedicated logs. Native backup and restore interoperability remains unverified.
+**Next: KTL alias management.** New hosted V2 replicas use paired staging
+and dedicated logs. Native backup and restore interoperability remains unverified.
 
 Keep this backlog in priority order. When a milestone passes its acceptance
 checks, move it to the implemented list and link the component documentation
@@ -13,10 +13,11 @@ and tests. Record native interoperability separately from Rust-only results.
 |---|---|
 | [Classic replication](FubeData.md) | V1 replication, acknowledgments, catch-up, copy and persisted copy context. [Native V1 qualification](FubeData.md#executed-qualification) does not establish V2 interoperability. |
 | [Transactional replication](FubeTxn.md) | Ordinary and [atomic operations](FubeTxn.md#atomic-operations), State Manager, checkpoints, recovery, [persisted Build and rejoin](FubeTxn.md#durable-secondary-build), promotion and failover. |
-| [KTL storage](FubeLog.md) | RVD containers, logical streams, marked recovery, truncation and exclusive resumption. Hosted V2 uses dedicated logs. |
+| [KTL storage](FubeLog.md) | RVD containers, logical streams, marked recovery, truncation and exclusive resumption. |
 | [K1: shared and dedicated recovery](FubeLog.md#shared-and-dedicated-log-recovery) | Offline reconciliation of existing logical streams. [Tests](../../crates/libs/fube-log/src/tests/logical/overlay.rs) cover interrupted destaging, duplicates, gaps, tail cuts, full logs and sibling isolation. |
-| [K2: shared and dedicated writes](FubeLog.md#shared-and-dedicated-writes) | Paired logical streams, asynchronous destaging and dedicated-only routing. [Tests](../../crates/libs/fube-log/src/writer/overlay/write/tests.rs) cover completion ordering, crash recovery, faults, size limits and shared pressure. No native coalescing or hosted integration yet. |
+| [K2: shared and dedicated writes](FubeLog.md#shared-and-dedicated-writes) | Paired logical streams, asynchronous destaging and dedicated-only routing. [Tests](../../crates/libs/fube-log/src/writer/overlay/write/tests.rs) cover completion ordering, crash recovery, faults, size limits and shared pressure. No native coalescing yet. |
 | [K3: overlay lifecycle](FubeLog.md#overlay-container-lifecycle) | Mirrored KTL `:MBInfo` sections, explicit path pairing and stream create, reopen and delete. [Tests](../../crates/libs/fube-log/src/writer/overlay/lifecycle/tests.rs) cover interrupted lifecycle and cleanup, damaged metadata, file identity and sibling isolation. |
+| [K4: hosted V2 staging](FubeTxn.md#hosted-ktl-staging) | Default Linux in-process staging, `SharedLogId`/`SharedLogPath` and `OptimizeForLocalSSD`. [Hosted tests](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/durable.rs) cover missing staging files, custom sharing, routing changes and stream removal. Dedicated filenames still stand in for aliases. |
 | [TStore](FubeStore.md) | Transactions, locking, snapshots, notifications, checkpoint files, lazy recovery, copy, sweeping, consolidation and compaction. |
 | [Reliable Collections](FubeStore.md#reliable-state-manager) | Typed dictionary registration, lookup, removal, enumeration, conditional operations and [Clear](FubeStore.md#clear). |
 | [Dictionary snapshots and serializers](FubeStore.md#reliable-dictionary) | Key-only and filtered cursors, enumeration modes, exact URI and type-wide serializers. [Public tests](../../crates/libs/fube-rc/tests/dictionary/enumeration.rs) verify custom `Ord` across checkpoint, copy and reopen. |
@@ -36,10 +37,7 @@ and tests. Record native interoperability separately from Rust-only results.
 
 ## Priority 1: KTL logging
 
-- [ ] **K4: hosted V2 integration.** Default persisted replicas to shared and
-  dedicated logging. Match SF's `SharedLogId`/`SharedLogPath` overrides and
-  `OptimizeForLocalSSD` write routing without changing collection APIs.
-- [ ] **Alias management.** Replace the [dedicated-file alias approximation](FubeTxn.md#durable-full-copy-log-replacement)
+- [ ] **K5: alias management.** Replace the [dedicated-file alias approximation](FubeTxn.md#durable-full-copy-log-replacement)
   with native alias semantics. Test interrupted replacement and removal
   without changing sibling streams.
 - [ ] **Pressure and reclamation.** Exercise multiple streams under shared-log
