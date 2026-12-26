@@ -531,7 +531,7 @@ impl OverlayLog {
 
     fn remove(&mut self, entry: &Entry, locked: Option<&RvdWriter>) -> Result<()> {
         let id = entry.id;
-        if self.shared.lock()?.active.contains(&id) {
+        if self.shared.lock()?.active.contains_key(&id) {
             return Err(ErrorKind::WouldBlock.into());
         }
         let opened;

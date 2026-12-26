@@ -1,6 +1,9 @@
 # Replication, storage and Reliable Collections roadmap
 
-**KTL milestones K1-K6 are implemented for Rust replicas.** Native KTL
+**KTL milestones K1-K6 are implemented for Rust replicas.** K7 now
+[coalesces whole blocks](FubeLog.md#dedicated-write-coalescing) on the live
+dedicated path. Native-style splitting across records and performance
+qualification remain open. Native KTL
 mounting and backup and restore interoperability remain unverified.
 
 Keep this backlog in priority order. When a milestone passes its acceptance
@@ -15,7 +18,7 @@ and tests. Record native interoperability separately from Rust-only results.
 | [Transactional replication](FubeTxn.md) | Ordinary and [atomic operations](FubeTxn.md#atomic-operations), State Manager, checkpoints, recovery, [persisted Build and rejoin](FubeTxn.md#durable-secondary-build), promotion and failover. |
 | [KTL storage](FubeLog.md) | RVD containers, logical streams, marked recovery, truncation and exclusive resumption. |
 | [K1: shared and dedicated recovery](FubeLog.md#shared-and-dedicated-log-recovery) | Offline reconciliation of existing logical streams. [Tests](../../crates/libs/fube-log/src/tests/logical/overlay.rs) cover interrupted destaging, duplicates, gaps, tail cuts, full logs and sibling isolation. |
-| [K2: shared and dedicated writes](FubeLog.md#shared-and-dedicated-writes) | Paired logical streams, asynchronous destaging and dedicated-only routing. [Tests](../../crates/libs/fube-log/src/writer/overlay/write/tests.rs) cover completion ordering, crash recovery, faults, size limits and shared pressure. No native coalescing yet. |
+| [K2: shared and dedicated writes](FubeLog.md#shared-and-dedicated-writes) | Paired logical streams, asynchronous destaging and dedicated-only routing. [Tests](../../crates/libs/fube-log/src/writer/overlay/write/tests.rs) cover completion ordering, crash recovery, faults, size limits and shared pressure. |
 | [K3: overlay lifecycle](FubeLog.md#overlay-container-lifecycle) | Mirrored KTL `:MBInfo` sections, explicit path pairing and stream create, reopen and delete. [Tests](../../crates/libs/fube-log/src/writer/overlay/lifecycle/tests.rs) cover interrupted lifecycle and cleanup, damaged metadata, file identity and sibling isolation. |
 | [K4: hosted V2 staging](FubeTxn.md#hosted-ktl-staging) | Default Linux in-process staging, `SharedLogId`/`SharedLogPath` and `OptimizeForLocalSSD`. [Hosted tests](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/durable.rs) cover missing staging files, custom sharing, routing changes and stream removal. |
 | [K5: stream aliases](FubeLog.md#persistent-stream-aliases) | Catalog-backed GUID files for [hosted full copy and restore](FubeTxn.md#durable-full-copy-log-replacement), retaining legacy filename recovery. [Crash cases](../../crates/libs/fube-log/src/writer/overlay/lifecycle/tests.rs) and [TStore scenarios](../../crates/libs/fube-store/tests/support/persistence.rs) cover publication, backup recovery and removal. |

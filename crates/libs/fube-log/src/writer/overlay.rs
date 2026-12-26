@@ -8,7 +8,7 @@ use crate::{
     invalid, logical::LogicalBlock, ErrorKind, Geometry, LogicalLogWriter, Path, Result, Uuid,
 };
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     ops::Bound::{Excluded, Unbounded},
     sync::{Arc, Mutex, MutexGuard},
 };
@@ -30,7 +30,7 @@ pub struct SharedLog {
 
 struct SharedContainer {
     writer: RvdWriter,
-    active: HashSet<Uuid>,
+    active: HashMap<Uuid, write::Flusher>,
     pressure: pressure::Pressure,
 }
 
@@ -132,7 +132,7 @@ impl SharedLog {
         Self {
             inner: Arc::new(Mutex::new(SharedContainer {
                 writer,
-                active: HashSet::new(),
+                active: HashMap::new(),
                 pressure: pressure::Pressure::default(),
             })),
         }
@@ -213,7 +213,7 @@ impl SharedLog {
 
     fn delete_shared_stream(&self, id: Uuid) -> Result<()> {
         let mut shared = self.lock()?;
-        if shared.active.contains(&id) {
+        if shared.active.contains_key(&id) {
             return Err(ErrorKind::WouldBlock.into());
         }
         let writer = &mut shared.writer;
@@ -284,7 +284,7 @@ impl SharedContainer {
 
     fn recover_stream(&mut self, id: Uuid, mut dedicated: RvdWriter) -> Result<RvdWriter> {
         self.writer.check_writer()?;
-        if self.active.contains(&id) {
+        if self.active.contains_key(&id) {
             return Err(ErrorKind::WouldBlock.into());
         }
         let slot = self
@@ -330,6 +330,7 @@ impl SharedContainer {
         let mut dest = target.asns.iter().peekable();
         let mut copy = Vec::new();
         let mut highest = 0;
+        let mut covering: Option<LogicalBlock> = None;
         let mut first = None;
         let mut end = None;
         let mut head = 0;
@@ -352,13 +353,19 @@ impl SharedContainer {
             if version == 0 {
                 return Err(invalid("invalid KTL overlay operation ID"));
             }
-            // A newer operation at a lower ASN has overwritten this suffix.
+            let read =
+                |writer: &RvdWriter| LogicalBlock::decode(writer.logical_block(id, asn)?.0, id);
+            // A coalesced dedicated record starts at an earlier ASN but
+            // shares its version with the final completed source operation.
             if version <= highest {
+                if let Some(batch) = covering.as_ref().filter(|_| staged == Some(highest)) {
+                    if !batch.covers_final_write(&read(&self.writer)?) {
+                        return Err(invalid("conflicting coalesced KTL overlay record"));
+                    }
+                }
                 continue;
             }
             highest = version;
-            let read =
-                |writer: &RvdWriter| LogicalBlock::decode(writer.logical_block(id, asn)?.0, id);
             let block = if staged > persisted {
                 copy.push(asn);
                 read(&self.writer)?
@@ -381,6 +388,7 @@ impl SharedContainer {
             } else {
                 unmarked.get_or_insert(block.start);
             }
+            covering = (persisted == Some(version) && source.peek().is_some()).then_some(block);
         }
         if first.unwrap_or(0) > head || head > tail || unmarked.is_some_and(|start| start < tail) {
             return Err(invalid("invalid KTL overlay recovery boundary"));

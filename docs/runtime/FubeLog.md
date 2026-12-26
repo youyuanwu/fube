@@ -222,19 +222,51 @@ dedicated completion. A full shared log retries while the dedicated write
 is outstanding. A shared I/O failure disables
 staging; a dedicated failure fences the stream even after a shared success.
 
-`drain()` waits for submitted work and reports late dedicated failures.
-Reads queue behind dedicated writes. Drop joins the workers but does not
-flush buffered bytes. `configure_writes_to_only_dedicated_log()` and
+`drain()` flushes submitted work and reports late dedicated failures.
+Reads can use pending dedicated blocks up to the published marker. Drop
+flushes submitted blocks and joins the workers but does not seal buffered
+bytes. `configure_writes_to_only_dedicated_log()` and
 `configure_writes_to_shared_and_dedicated_log()` drain before switching
 subsequent writes. Dedicated-only routing does not delete the shared stream.
 
 Shared records retire only after their dedicated writes complete. If
 staging has advanced, the latest version's completion retires the batch.
 The shared writer reserves checkpoint space for every nonempty stream.
-Unlike native coalescing, each sealed logical block has its own dedicated
-write. [Worker tests](../../crates/libs/fube-log/src/writer/overlay/write/tests.rs)
+[Worker tests](../../crates/libs/fube-log/src/writer/overlay/write/tests.rs)
 exercise both completion orders, process exit with dedicated writes pending,
 write failures, routing changes, tail cuts and shared-log exhaustion.
+
+### Dedicated write coalescing
+
+The live [dedicated worker](../../crates/libs/fube-log/src/writer/overlay/write/coalesce.rs)
+combines contiguous blocks with consecutive operation IDs. The shared log
+still receives each sealed block. As in OpenSF `da1d4462`
+`ktlshim/coalescerecords.cpp`, the dedicated record starts at the first ASN,
+carries the last completed operation ID and published head, and rebases the
+latest marker relative to the combined data. Unmarked bytes after the
+marker do not advance the recovered tail. Padding is added only after
+combining payloads. A crash after dedicated sync can leave multiple shared
+blocks covered by one dedicated version; reconciliation skips those blocks
+and copies any newer shared suffix.
+
+The first write and dedicated-only writes go directly to disk. A tail cut
+drains earlier blocks **before** staging the cut. A full or failed shared
+path requests a dedicated flush; Fube also requests one after three seconds
+without a completion. The idle timer uses the `inc/ktllogger.h` defaults
+(60 seconds idle, 10-second pressure checks). Each write retains its
+outstanding-byte charge through dedicated completion. Failed batches fence
+the stream without retiring their shared data.
+
+`disable_coalescing_writes()` and `enable_coalescing_writes()` mirror the
+KTL stream controls. Disabling forces every subsequent append to flush,
+including any pending prefix on the first such append. Neither call drains
+the batch itself or changes routing. Use `drain()` for a completion barrier.
+
+Unlike native KTL, Fube rolls over **between** source blocks rather than
+splitting one across dedicated records. It reserves room for both RVD
+checkpoints and limits each batch to 1,024 writes to bound completion
+state. Native allocator pressure and exact physical packing are not modeled.
+These Rust file tests do not qualify native KTL mounting.
 
 ### Shared pressure and reclamation
 
@@ -257,9 +289,9 @@ one write can proceed rather than waiting indefinitely. A stream at its own
 byte cap does not stall other streams. On `StorageFull`, the shared worker
 retries at three-second intervals until the dedicated operation finishes.
 
-Native accelerated flushing targets the stream holding the oldest physical
-record. Fube already submits dedicated blocks immediately, without a
-coalescing timer. Above the native 70% active threshold, a retirement
+Shared admission pressure requests a flush from the stream holding the
+oldest staged record. A per-stream byte limit targets that stream instead.
+Above the native 70% active threshold, a retirement
 checkpoint also releases the last empty checkpoints of fully drained
 siblings. It publishes their native `LowestLsn == HighestLsn == NextLsn`
 extents before removing those pins from memory. A stream with staged

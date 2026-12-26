@@ -1,0 +1,245 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+//! OverlayStream::CoalesceRecords. Only the dedicated worker owns the batch.
+
+use super::{
+    super::pressure::Permit, mpsc, Arc, Block, Duration, ErrorKind, Jobs, Notice, OnceLock, Result,
+    RvdWriter, SharedLog, UserRecord, Uuid, WriteMode, BLOCK, LOGICAL_STREAM,
+};
+use crate::{
+    directory::checkpoint_size,
+    logical::{INLINE, PREFIX},
+};
+use std::time::Instant;
+
+const IDLE: Duration = Duration::from_secs(60);
+const INTERVAL: Duration = Duration::from_secs(10);
+// Limit the number of retained completion channels even for one-byte writes.
+const MAX_WRITES: usize = 1024;
+
+pub(super) struct Write {
+    pub block: Arc<Block>,
+    pub new_head: Option<u64>,
+    pub wait_both: bool,
+    pub force_flush: bool,
+    pub staged: Option<mpsc::Receiver<bool>>,
+    pub dedicated_done: Option<mpsc::Sender<()>>,
+    pub complete: mpsc::Sender<Notice>,
+    pub _permit: Option<Permit>,
+}
+
+pub(super) struct Dedicated {
+    pub writer: RvdWriter,
+    id: Uuid,
+    log: SharedLog,
+    failure: Arc<OnceLock<ErrorKind>>,
+    limit: usize,
+    pending: Vec<Write>,
+    size: usize,
+    pub(super) deadline: Instant,
+}
+
+impl Dedicated {
+    pub(super) fn new(
+        writer: RvdWriter,
+        id: Uuid,
+        log: SharedLog,
+        failure: Arc<OnceLock<ErrorKind>>,
+    ) -> Self {
+        let geometry = writer.geometry();
+        // Native MaxCoreLoggerRecordSize reserves a quarter for the stream
+        // checkpoint, plus fixed metadata and the physical directory.
+        let directory = (checkpoint_size(geometry.max_streams) as usize).next_multiple_of(BLOCK);
+        let io = 3 * (geometry.max_record_size as usize / 4) - BLOCK - directory;
+        Self {
+            writer,
+            id,
+            log,
+            failure,
+            limit: io + INLINE - PREFIX,
+            pending: Vec::new(),
+            size: 0,
+            deadline: Instant::now(),
+        }
+    }
+
+    pub(super) fn run(&mut self, jobs: Jobs<Self>) {
+        loop {
+            let next = if self.pending.is_empty() {
+                jobs.recv().ok()
+            } else {
+                let remaining = self.deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    self.flush();
+                    continue;
+                }
+                match jobs.recv_timeout(remaining.min(INTERVAL)) {
+                    Ok(job) => Some(job),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => None,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if self.log.lock().is_ok_and(|shared| shared.has_waiters()) {
+                            self.flush();
+                        }
+                        continue;
+                    }
+                }
+            };
+            let Some(Some(job)) = next else {
+                self.flush();
+                return;
+            };
+            job(self);
+        }
+    }
+
+    pub(super) fn push(&mut self, write: Write) {
+        let direct = write.wait_both || write.staged.is_none();
+        let force = direct || write.force_flush;
+        let block = &write.block;
+        if direct || self.size + block.size > self.limit {
+            self.flush();
+        }
+        if let Some(&kind) = self.failure.get() {
+            let _ = write.complete.send(Notice::Done(Err(kind.into())));
+            return;
+        }
+        if let Some(last) = self.pending.last() {
+            let previous = &last.block;
+            if previous.header.asn + previous.size as u64 != block.header.asn
+                || previous.header.version.checked_add(1) != Some(block.header.version)
+            {
+                self.pending.push(write);
+                self.fail(ErrorKind::InvalidData);
+                return;
+            }
+        }
+        self.size += block.size;
+        self.pending.push(write);
+        self.deadline = Instant::now() + IDLE;
+        if force
+            || self.size == self.limit
+            || self.pending.len() == MAX_WRITES
+            || self
+                .log
+                .inner
+                .try_lock()
+                .is_ok_and(|shared| shared.has_waiters())
+        {
+            self.flush();
+        }
+    }
+
+    pub(super) fn persist(&mut self) -> Result<()> {
+        let first = &self.pending[0];
+        if self.pending.len() == 1 {
+            return first.block.append(
+                &mut self.writer,
+                self.id,
+                WriteMode::Logical {
+                    new_head: first.new_head,
+                },
+            );
+        }
+        let mut header = first.block.header;
+        let mut new_head = None;
+        let mut buffer = Vec::new();
+        buffer
+            .try_reserve_exact(PREFIX + self.size + BLOCK)
+            .map_err(|_| ErrorKind::OutOfMemory)?;
+        buffer.resize(PREFIX, 0);
+        for write in &self.pending {
+            let block = &write.block;
+            if let Some(marker) = block.header.marker {
+                header.marker = Some((buffer.len() - PREFIX) as u32 + marker);
+            }
+            header.version = block.header.version;
+            header.head = block.header.head;
+            new_head = write.new_head.or(new_head);
+            let inline = &block.metadata[PREFIX..];
+            buffer.extend_from_slice(inline);
+            buffer.extend_from_slice(&block.io[..block.size - inline.len()]);
+        }
+        let (metadata, io) = header.seal(self.id, &mut buffer);
+        self.writer.append_record(
+            (self.id, LOGICAL_STREAM),
+            header.asn,
+            header.version,
+            metadata,
+            io,
+            WriteMode::Logical { new_head },
+        )?;
+        Ok(())
+    }
+
+    fn fail(&mut self, kind: ErrorKind) {
+        let _ = self.failure.set(kind);
+        self.size = 0;
+        for write in self.pending.drain(..) {
+            let _ = write.complete.send(Notice::Done(Err(kind.into())));
+        }
+    }
+
+    pub(super) fn flush(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        if let Err(error) = self.persist() {
+            self.fail(error.kind());
+            return;
+        }
+        self.size = 0;
+        // Release full-log retries before waiting for staging. A newer
+        // staged version keeps the entire shared prefix.
+        for write in &mut self.pending {
+            write.dedicated_done.take();
+            if !write.wait_both {
+                let _ = write.complete.send(Notice::Done(Ok(())));
+            }
+        }
+        let mut staged = None;
+        for write in &mut self.pending {
+            if write
+                .staged
+                .take()
+                .is_some_and(|rx| rx.recv().unwrap_or(false))
+            {
+                staged = Some(write.block.header.version);
+            }
+            if write.wait_both {
+                let _ = write.complete.send(Notice::Done(Ok(())));
+            }
+        }
+        if let Some(version) = staged {
+            if let Ok(mut shared) = self.log.lock() {
+                let _ = shared.retire_completed(self.id, version);
+            }
+        }
+        self.pending.clear();
+    }
+
+    pub(super) fn read(&self, asn: u64) -> Result<(UserRecord, Option<u64>)> {
+        if let Some(&kind) = self.failure.get() {
+            return Err(kind.into());
+        }
+        let index = self
+            .pending
+            .partition_point(|write| write.block.header.asn <= asn);
+        let next = self.pending.get(index).map(|write| write.block.header.asn);
+        if index == 0 {
+            let (record, following) = self.writer.logical_block(self.id, asn)?;
+            return Ok((record, following.into_iter().chain(next).min()));
+        }
+        let block = &self.pending[index - 1].block;
+        Ok((
+            UserRecord {
+                asn: block.header.asn,
+                version: block.header.version,
+                lsn: 0,
+                metadata: block.metadata.clone(),
+                io_buffer: block.io.clone(),
+            },
+            next,
+        ))
+    }
+}

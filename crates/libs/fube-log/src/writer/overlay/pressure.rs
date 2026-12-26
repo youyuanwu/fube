@@ -39,6 +39,32 @@ impl Pressure {
 }
 
 impl SharedContainer {
+    pub(super) fn has_waiters(&self) -> bool {
+        !self.pressure.waiters.is_empty()
+    }
+
+    fn request_flush(&self, id: Uuid, stream_blocked: bool) {
+        let target = if stream_blocked {
+            id
+        } else {
+            // Accelerate the stream pinning the oldest shared user record.
+            self.writer
+                .streams
+                .iter()
+                .filter(|s| self.pressure.pending.contains_key(&s.id))
+                .filter_map(|s| {
+                    s.asns
+                        .first_key_value()
+                        .map(|(_, (_, loc))| (loc.lsn, s.id))
+                })
+                .min()
+                .map_or(id, |(_, stream)| stream)
+        };
+        if let Some(flusher) = self.active.get(&target) {
+            flusher.request();
+        }
+    }
+
     fn throttled(&self) -> bool {
         if self.pressure.limit == 100 || self.writer.faulted {
             return false;
@@ -108,9 +134,8 @@ impl SharedLog {
         let mut shared = self.lock()?;
         // Never wait for a completion that cannot arrive. An unrecoverable
         // shared backlog can still make progress through dedicated writes.
-        if (!shared.pressure.pending.is_empty() && shared.throttled())
-            || shared.pressure.stream_blocked(id, threshold)
-        {
+        let stream_blocked = shared.pressure.stream_blocked(id, threshold);
+        if (!shared.pressure.pending.is_empty() && shared.throttled()) || stream_blocked {
             let (ready, wait) = mpsc::channel();
             shared.pressure.waiters.push_back(Waiter {
                 id,
@@ -118,6 +143,7 @@ impl SharedLog {
                 threshold,
                 ready,
             });
+            shared.request_flush(id, stream_blocked);
             drop(shared);
             wait.recv().map_err(|_| ErrorKind::BrokenPipe)?;
         } else {

@@ -14,9 +14,43 @@ use std::ops::Bound::{Excluded, Unbounded};
 
 const METADATA_HEADER: usize = 8;
 const STREAM_HEADER: usize = 72;
-const PREFIX: usize = METADATA_HEADER + STREAM_HEADER;
-const INLINE: usize = BLOCK - RESERVED;
+pub(super) const PREFIX: usize = METADATA_HEADER + STREAM_HEADER;
+pub(super) const INLINE: usize = BLOCK - RESERVED;
 const SIGNATURE: u64 = 0xabcd_ef00_00fe_dcba;
+
+#[derive(Clone, Copy)]
+pub(super) struct BlockHeader {
+    pub asn: u64,
+    pub version: u64,
+    pub marker: Option<u32>,
+    pub head: Option<u64>,
+}
+
+impl BlockHeader {
+    pub fn seal(self, id: Uuid, buffer: &mut Vec<u8>) -> (&[u8], &[u8]) {
+        buffer[..4].copy_from_slice(&((RESERVED + METADATA_HEADER) as u32).to_le_bytes());
+        buffer[4..8].copy_from_slice(&self.marker.map_or(0, |n| n + 1).to_le_bytes());
+        let (prefix, data) = buffer.split_at_mut(PREFIX);
+        let header = &mut prefix[METADATA_HEADER..];
+        header.fill(0);
+        header[..8].copy_from_slice(&SIGNATURE.to_le_bytes());
+        header[8..24].copy_from_slice(&id.to_bytes_le());
+        header[24..32].copy_from_slice(&self.asn.to_le_bytes());
+        if PREFIX + data.len() > INLINE {
+            header[40..48].copy_from_slice(&crc64(0, data).to_le_bytes());
+        }
+        header[48..56].copy_from_slice(&self.version.to_le_bytes());
+        header[56..64].copy_from_slice(&self.head.unwrap_or(u64::MAX).to_le_bytes());
+        header[64..68].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        let checksum = crc64(0, header);
+        header[32..40].copy_from_slice(&checksum.to_le_bytes());
+        if buffer.len() > INLINE {
+            let padded = INLINE + (buffer.len() - INLINE).next_multiple_of(BLOCK);
+            buffer.resize(padded, 0);
+        }
+        buffer.split_at(buffer.len().min(INLINE))
+    }
+}
 
 /// Buffered logical stream. Drop waits for submitted overlay work but does
 /// not flush pending bytes. Use [`Self::drain`] to observe late failures.
@@ -198,6 +232,26 @@ impl<'a> LogicalLogWriter<'a> {
         Ok(())
     }
 
+    /// Force each subsequent overlay write to flush the dedicated batch.
+    /// Like KTL's DisableCoalescingWrites, this does not itself drain it.
+    pub fn disable_coalescing_writes(&mut self) -> Result<()> {
+        self.set_coalescing(false)
+    }
+
+    /// Restore the default batching of subsequent live overlay writes.
+    pub fn enable_coalescing_writes(&mut self) -> Result<()> {
+        self.set_coalescing(true)
+    }
+
+    fn set_coalescing(&mut self, enabled: bool) -> Result<()> {
+        self.check_writer()?;
+        let Target::Overlay(writer) = &mut self.writer else {
+            return Err(ErrorKind::Unsupported.into());
+        };
+        writer.coalescing = enabled;
+        Ok(())
+    }
+
     /// Set KTL's outstanding dedicated write threshold for a live overlay.
     /// `None` disables the byte limit. The native minimum is 16 MiB.
     pub fn set_write_throttle_threshold(&mut self, bytes: Option<u64>) -> Result<Option<u64>> {
@@ -325,41 +379,24 @@ impl<'a> LogicalLogWriter<'a> {
         // An unmarked replacement of the zero-byte record at the same ASN
         // must preserve its marker at the beginning, not mark the new bytes.
         let marker = if mark {
-            size as u32 + 1
+            Some(size as u32)
         } else {
-            u32::from(self.carry_marker)
+            self.carry_marker.then_some(0)
         };
         let head = if mark { self.head } else { self.published_head };
-        self.buffer[..4].copy_from_slice(&((RESERVED + METADATA_HEADER) as u32).to_le_bytes());
-        self.buffer[4..8].copy_from_slice(&marker.to_le_bytes());
-        let (prefix, data) = self.buffer.split_at_mut(PREFIX);
-        let header = &mut prefix[METADATA_HEADER..];
-        header.fill(0);
-        header[..8].copy_from_slice(&SIGNATURE.to_le_bytes());
-        header[8..24].copy_from_slice(&self.id.to_bytes_le());
-        header[24..32].copy_from_slice(&asn.to_le_bytes());
-        if PREFIX + size > INLINE {
-            header[40..48].copy_from_slice(&crc64(0, data).to_le_bytes());
-        }
-        header[48..56].copy_from_slice(&self.operation.to_le_bytes());
-        header[56..64].copy_from_slice(&head.unwrap_or(u64::MAX).to_le_bytes());
-        header[64..68].copy_from_slice(&(size as u32).to_le_bytes());
-        let checksum = crc64(0, header);
-        header[32..40].copy_from_slice(&checksum.to_le_bytes());
-
-        if self.buffer.len() > INLINE {
-            let padded = INLINE + (self.buffer.len() - INLINE).next_multiple_of(BLOCK);
-            self.buffer.resize(padded, 0);
-        }
-        let (metadata, io) = self.buffer.split_at(self.buffer.len().min(INLINE));
+        let header = BlockHeader {
+            asn,
+            version: self.operation,
+            marker,
+            head,
+        };
+        let (metadata, io) = header.seal(self.id, &mut self.buffer);
         let new_head = head.filter(|_| head != self.published_head);
         let result = match &mut self.writer {
             Target::Dedicated(writer) => {
                 writer.append_logical(self.id, asn, self.operation, metadata, io, new_head)
             }
-            Target::Overlay(writer) => {
-                writer.write(asn, self.operation, metadata, io, new_head, size)
-            }
+            Target::Overlay(writer) => writer.write(header, metadata, io, new_head, size),
         };
         self.buffer.truncate(PREFIX + size);
         if let Err(error) = result {
@@ -548,6 +585,23 @@ pub(super) struct LogicalBlock {
 }
 
 impl LogicalBlock {
+    pub(super) fn covers_final_write(&self, last: &Self) -> bool {
+        let Some(offset) = last.start.checked_sub(self.start) else {
+            return false;
+        };
+        let marker = self.marker.map(u64::from);
+        let marked = match last.marker {
+            Some(m) => marker == Some(offset + u64::from(m)),
+            None => marker.is_none_or(|m| m <= offset),
+        };
+        marked
+            && self.head == last.head
+            && self
+                .data
+                .get(offset as usize..)
+                .is_some_and(|data| data.starts_with(&last.data))
+    }
+
     pub(super) fn decode(record: UserRecord, id: Uuid) -> Result<Self> {
         let mut data = record.metadata;
         let offset = u32::from_le_bytes(data[..4].try_into().unwrap()) as usize;
