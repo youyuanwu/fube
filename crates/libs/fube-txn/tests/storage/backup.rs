@@ -88,6 +88,55 @@ fn record(lsn: i64, data: RecordBody) -> LogRecord {
 }
 
 #[test]
+fn checkpoint_history_is_authoritative_even_when_a_spanning_begin_replays_an_older_marker() {
+    let (_file, mut log) = File::new();
+    let mut writer = PhysicalLogWriter::create(&mut log, STREAM).unwrap();
+    let pending = writer.append(begin(42, false)).unwrap();
+    let history = History {
+        backup_id: FULL_ID,
+        version: BackupVersion {
+            epoch: ZERO,
+            lsn: 1,
+        },
+        count: 7,
+        size_kb: 1,
+    };
+    assert!(writer.append(RecordData::Backup(History::EMPTY)).is_err());
+    let marker = writer.append(RecordData::Backup(history)).unwrap();
+    assert_eq!(marker.lsn, pending.lsn + 1);
+    // A later checkpoint can have invalidated the incremental chain.
+    let prepare = writer.append(checkpoint(Some(pending.position))).unwrap();
+    writer
+        .append(RecordData::EndCheckpoint {
+            head: writer.head(),
+            begin: prepare.position,
+            stable: prepare.lsn,
+        })
+        .unwrap();
+    writer
+        .append(RecordData::CompleteCheckpoint(writer.head()))
+        .unwrap();
+    writer.flush().unwrap();
+    drop(writer);
+    let reader = PhysicalLogReader::new(log.recovered_logical_stream(STREAM).unwrap());
+    let plan = super::replay_plan(&reader);
+    assert_eq!(plan.info().replay_start, pending.position);
+    assert_eq!(plan.info().last_backup, History::EMPTY);
+    let dir = Directory::new();
+    write_log(
+        &dir.0,
+        LogRange::Full,
+        reader.records().map(|r| LogRecord::try_from(r?)),
+    )
+    .unwrap();
+    let records = LogReader::open(&dir.0, BackupOption::Full)
+        .unwrap()
+        .collect::<Result<Vec<_>>>()
+        .unwrap();
+    assert!(records.contains(&record(marker.lsn, RecordBody::Backup(history))));
+}
+
+#[test]
 fn full_and_incremental_files_match_opensf_writers() {
     let full = vec![
         record(10, RecordBody::Indexing(EPOCH)),

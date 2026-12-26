@@ -14,7 +14,7 @@ use super::{
     transaction::{own, RetryRuntime},
 };
 use crate::{
-    ApiFuture, ITransactionManager, OperationContext, OperationData, Result, SequenceNumber,
+    ApiFuture, Error, ITransactionManager, OperationContext, OperationData, Result, SequenceNumber,
     Transaction, TransactionBase, TransactionId,
 };
 #[cfg(test)]
@@ -184,6 +184,11 @@ impl TransactionManager {
         kernel.gate()?;
         kernel.preflight_routing(record)?;
         record.validate_execution()?;
+        if let RecordKind::Backup(history) = record.kind {
+            if history.version.lsn > kernel.tail() {
+                return Err(Error::InvalidInput("backup range exceeds the V2 tail"));
+            }
+        }
         if kernel.role() == ProcessingRole::Primary
             && matches!(
                 record.kind,

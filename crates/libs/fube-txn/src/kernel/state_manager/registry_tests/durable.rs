@@ -154,6 +154,7 @@ impl Disk {
                 vector,
                 earliest_pending: Some(pending.position),
                 epoch: writer.head().epoch,
+                history: crate::storage::backup::History::EMPTY,
                 periodic_times: (0, 0),
             })
             .unwrap();
@@ -953,6 +954,7 @@ async fn process_exit_during_copy_log_replacement() {
                 }],
                 earliest_pending: None,
                 epoch: epoch(3),
+                history: crate::storage::backup::History::EMPTY,
                 periodic_times: (0, 0),
             })
             .unwrap();
@@ -1424,6 +1426,70 @@ async fn durable_full_copy_after_restart_includes_checkpoint_providers_and_spann
     );
     copy.dispose().unwrap();
     f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn backup_history_survives_checkpoint_and_newer_marker_replay_on_hosted_restart() {
+    use crate::storage::backup::History;
+    let disk = Disk::interrupted(Uuid::new_v4());
+    let f = disk.primary(OpenMode::Existing, 2).await;
+    let logging = &f.runtime.logging;
+    until(|| logging.stable() >= 7).await;
+    let submit = || {
+        let history = History {
+            backup_id: Uuid::new_v4(),
+            version: crate::BackupVersion {
+                epoch: logging.epoch(),
+                lsn: logging.stable(),
+            },
+            count: 100,
+            size_kb: 8193,
+        };
+        let work = logging.observe_async(
+            Record {
+                lsn: -1,
+                kind: RecordKind::Backup(history),
+            },
+            None,
+            None,
+        );
+        (history, work)
+    };
+    let (first, work) = submit();
+    let marker = work.await.unwrap();
+    assert!(logging.stable() > marker);
+    let point = f.providers.state.lock().unwrap().objects[NAME]
+        .point
+        .clone();
+    write_padded_point(&f.runtime, &point, 20, 530_000).await;
+    let end = write_padded_point(&f.runtime, &point, 21, 530_000).await;
+    wait_for_checkpoint(&f.runtime, end).await;
+    let (second, work) = submit();
+    let next = work.await.unwrap();
+    f.close().await;
+    {
+        let log = disk.log();
+        let reader = disk.reader(&log);
+        let Recovery::Replay(plan) = reader.recover().unwrap() else {
+            panic!()
+        };
+        let begin = reader
+            .read_at(plan.info().begin_checkpoint)
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(begin.data, RecordData::BeginCheckpoint { history, .. } if history == first)
+        );
+        assert!(begin.lsn < next);
+        assert_eq!(plan.info().last_backup, second);
+    }
+    let reopened = disk.primary(OpenMode::Existing, 3).await;
+    let logging = &reopened.runtime.logging;
+    assert_eq!(
+        logging.operations.backups.checkpoint(logging.tail()),
+        Some(second)
+    );
+    reopened.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

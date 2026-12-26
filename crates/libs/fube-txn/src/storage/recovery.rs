@@ -50,6 +50,8 @@ pub struct RecoveryInfo {
     pub stable_lsn: i64,
     /// Last retained redo-only atomic operation, or zero if none was recovered.
     pub last_atomic_redo_lsn: i64,
+    /// Last backup from the selected checkpoint or a subsequent marker.
+    pub last_backup: super::backup::History,
     /// Checkpoint progress vector extended by subsequent epoch records.
     pub vector: Vec<ProgressEntry>,
     /// Open transactions mapped to (Begin, latest operation) byte positions.
@@ -59,7 +61,7 @@ pub struct RecoveryInfo {
 /// A validated replay range tied to the same locked, marked log.
 pub struct RecoveryPlan<'a> {
     reader: &'a PhysicalLogReader<'a>,
-    info: RecoveryInfo,
+    info: Box<RecoveryInfo>,
     highest_transaction_id: TransactionId,
 }
 
@@ -92,7 +94,7 @@ impl PhysicalLogReader<'_> {
         info.pending = state.pending;
         Ok(Recovery::Replay(RecoveryPlan {
             reader: self,
-            info,
+            info: Box::new(info),
             highest_transaction_id,
         }))
     }
@@ -141,6 +143,7 @@ impl PhysicalLogReader<'_> {
             earliest_pending,
             vector,
             epoch,
+            history,
             ..
         } = begin.data
         else {
@@ -162,6 +165,7 @@ impl PhysicalLogReader<'_> {
             tail_psn,
             stable_lsn,
             last_atomic_redo_lsn: 0,
+            last_backup: history,
             vector,
             pending: BTreeMap::new(),
         })
@@ -265,6 +269,9 @@ impl RecoveryInfo {
                 }
             }
             Indexing(index) if index != *epoch => return Err(invalid()),
+            Backup(history) if record.position > self.begin_checkpoint => {
+                self.last_backup = history
+            }
             Barrier(stable) if record.position > self.end_checkpoint => self.stable_lsn = stable,
             _ => {}
         }
@@ -279,7 +286,7 @@ impl RecoveryPlan<'_> {
     }
 
     pub(crate) fn into_info(self) -> RecoveryInfo {
-        self.info
+        *self.info
     }
 
     pub(crate) fn highest_transaction_id(&self) -> Result<TransactionId> {

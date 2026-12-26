@@ -132,10 +132,15 @@ impl LogRecordsDispatcher {
                     flush,
                 });
             }
-            let id = activity
-                .node
-                .transaction_id()
-                .expect("ordinary transaction");
+            // Backup is not a barrier. Serialize markers in a separate chain;
+            // zero is never a valid native transaction identity.
+            let id = match activity.node.record().kind {
+                RecordKind::Backup(_) => 0,
+                _ => activity
+                    .node
+                    .transaction_id()
+                    .expect("ordinary transaction"),
+            };
             queue.pending.push(id, activity);
         }
         queue.running = false;

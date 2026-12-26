@@ -346,11 +346,16 @@ impl State {
                 );
             }
             Barrier(stable) if !(0..=self.lsn).contains(stable) => return Err(invalid()),
+            Backup(history) => history.validate_marker(lsn)?,
             BeginCheckpoint {
                 vector,
                 earliest_pending,
+                history,
                 ..
             } => {
+                if *history != super::backup::History::EMPTY {
+                    history.validate_marker(lsn)?;
+                }
                 if self.preparing.is_some()
                     || self.ended.is_some()
                     || !valid_vector(vector)
@@ -483,6 +488,7 @@ impl RecordData {
                 | Self::Atomic { .. }
                 | Self::End { .. }
                 | Self::Barrier(_)
+                | Self::Backup(_)
                 | Self::UpdateEpoch { .. }
         )
     }
@@ -528,6 +534,7 @@ impl<'a> PhysicalLogWriter<'a> {
                 vector: zero_vector(),
                 earliest_pending: None,
                 epoch,
+                history: super::backup::History::EMPTY,
                 periodic_times: (
                     identity::native_system_time()?,
                     identity::native_system_time()?,

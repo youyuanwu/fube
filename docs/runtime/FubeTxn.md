@@ -201,8 +201,9 @@ before the initial epoch callback, even though the role is still Unknown.
 [Transaction IDs](../../crates/libs/fube-txn/src/kernel/identity.rs) use
 100 ns clock ticks and a monotonic high-water mark advanced by replay.
 [Logical records](../../crates/libs/fube-txn/src/kernel/record.rs) use
-little-endian sections: Begin (1), Operation (2), End (3), Barrier (4)
-and UpdateEpoch (5). Absent data, zero segments and one empty segment are
+little-endian sections: Begin (1), Operation (2), End (3), Barrier (4),
+UpdateEpoch (5) and [Backup](#backup-completion-records) (6).
+Absent data, zero segments and one empty segment are
 distinct. [Named routing](../../crates/libs/fube-txn/src/kernel/named.rs)
 appends a 16-byte metadata header or prepends a 12-byte copy header.
 Live replication uses V1's assigned LSN; copy preserves the embedded LSN.
@@ -511,8 +512,8 @@ and CompleteCheckpoint at the first marker, then marks Recovered separately.
 The resulting seven frames occupy 700 bytes. The memory log and standalone
 writer share the [physical frame codec](../../crates/libs/fube-txn/src/storage/codec.rs).
 V2 byte positions are offsets in the logical stream, **not** RVD physical
-addresses or ASNs. Every frame advances its PSN. Ordinary transaction records
-and barriers advance the LSN; UpdateEpoch and physical records reuse it.
+addresses or ASNs. Every frame advances its PSN. Transaction records,
+barriers and backup markers advance the LSN; UpdateEpoch and physical records reuse it.
 `append` returns the assigned record, not a commit receipt. `flush` returns
 the exclusive **byte** boundary of the marked batch. Dropping does not flush.
 An admitted I/O failure is uncertain and fences that writer.
@@ -1007,8 +1008,8 @@ SF's [backup frames](../../crates/libs/fube-txn/src/storage/backup/record.rs)
 omit the physical PSN/previous record, transaction parent, head position and
 EndCheckpoint's Begin position. The linked-physical and earliest-pending
 distances still refer to **source** log bytes. Neither is a backup file
-position. The codecs preserve type-6 completion records and checkpoint backup
-history; the live replicator does not yet produce or recover that history.
+position. The codecs preserve [completion records](#backup-completion-records)
+and checkpoint backup history.
 
 `LogReader::open` validates the version-1 footer, properties and records
 extent. **Drain the iterator** to validate the log. It checks the Utilities
@@ -1026,6 +1027,39 @@ OpenSF `da1d4462` C++ `LogRecord::WriteRecord`, derived record writers,
 `FileFooter`, `VarInt` and `CRC64`. An in-memory adapter supplied the KTL
 buffers and assembled one block per log. Multi-block, corrupt-file and KTL
 export tests run in Rust. This is not a native replica backup/restore run.
+
+### Backup completion records
+
+The [internal completion path](../../crates/libs/fube-txn/src/kernel/backup_manager.rs)
+follows OpenSF `da1d4462` `BackupManager.cpp:70-111,1477-1583`. Backup is
+a logical record, not a transaction or visibility barrier. Its 48-byte body
+contains the backup GUID, highest backed-up epoch and LSN, record count and
+accumulated size in KiB. The marker's own assigned LSN must be **later**
+than the backed-up LSN. The all-zero value means no backup in a checkpoint
+and is not a valid marker.
+
+On primary admission the completion owner submits a separate barrier after
+the marker, retrying barrier admission on ReconfigurationPending. It waits
+for both results even if quorum completions arrive out of order. Failure
+does not advance the live cache. A checkpoint cannot cover an unresolved
+primary marker. On secondaries the dispatcher processes markers in order
+within the normal group, without provider Apply, transaction Unlock or
+commit notification. The checkpoint Prepare fence drains that prefix.
+
+`RecordData::BeginCheckpoint` takes `history` (`History::EMPTY` for a new
+log). Recovery starts with the selected checkpoint's history and replaces
+it only with later retained markers, even when an outstanding transaction
+moves replay earlier. A Full copy resets local history. Rolling back a
+marker clears the live chain rather than falling back to an older parent.
+As in `LogRecordsMap.cpp:397-410`, recovery uses the retained log, not the
+previous caller's result: local durability alone does not prove quorum,
+and a divergent suffix still requires false-progress reconciliation.
+
+[Replication and failure traces](../../crates/libs/fube-txn/src/kernel/trace_tests.rs),
+[KTL rollback](../../crates/libs/fube-txn/src/kernel/trace_tests/durable.rs)
+and [hosted restart](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/durable.rs)
+exercise this internal path. The upload coordinator must still submit a
+marker only after successful upload; public backup and restore remain disabled.
 
 ### Standalone checkpoint recovery
 

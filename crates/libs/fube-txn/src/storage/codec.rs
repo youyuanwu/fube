@@ -4,7 +4,7 @@
 //! SF logrecordlib: LogRecord::WriteRecord and the physical sections added
 //! by TransactionLogRecord, PhysicalLogRecord and LogHeadRecord.
 
-use super::{InformationEvent, LogHead, Operation, PhysicalRecord, RecordData};
+use super::{backup::History, InformationEvent, LogHead, Operation, PhysicalRecord, RecordData};
 use crate::kernel::{
     copy_codec::read_vector,
     memory_log::vector_bytes,
@@ -63,6 +63,7 @@ pub(crate) fn buffered_size(kind: &RecordKind) -> u64 {
         }
         RecordKind::End { .. } => TRANSACTION,
         RecordKind::Barrier { .. } => LOGICAL + 12,
+        RecordKind::Backup(_) => LOGICAL + 52,
         RecordKind::UpdateEpoch { .. } => LOGICAL + 36,
         RecordKind::Information(_) => 8 + 16 + 20 + 12 + 8,
         RecordKind::BeginCheckpoint => unreachable!("checkpoint inserted by the durable drain"),
@@ -138,12 +139,13 @@ impl Layout {
                 vector,
                 earliest_pending,
                 epoch,
+                history,
                 periodic_times,
             } => {
                 fields = vector_bytes(vector);
                 fields.extend(self.offset(*earliest_pending)?);
                 put_epoch(&mut fields, *epoch);
-                fields.extend([0; 48]); // no backup GUID, epoch, LSN, count or size
+                history.write(&mut fields);
                 fields.extend(periodic_times.0.to_le_bytes());
                 fields.extend(periodic_times.1.to_le_bytes());
                 PhysicalRecordType::BeginCheckpoint
@@ -238,6 +240,7 @@ pub(crate) fn logical_kind(data: &RecordData) -> Result<RecordKind> {
         Barrier(last_stable_lsn) => RecordKind::Barrier {
             last_stable_lsn: *last_stable_lsn,
         },
+        Backup(history) => RecordKind::Backup(*history),
         UpdateEpoch {
             epoch,
             primary_replica_id,
@@ -374,6 +377,7 @@ pub(super) fn read_logical(
             committed: flag(&mut body)?,
         },
         4 => Barrier(body.i64()?),
+        6 => Backup(History::read(&mut body)?),
         5 => UpdateEpoch {
             epoch: body.epoch()?,
             primary_replica_id: body.i64()?,
@@ -398,8 +402,11 @@ pub(super) fn decode(position: u64, bytes: &[u8]) -> Result<PhysicalRecord> {
     }
     let mut parent = None;
     let mut linked_physical = None;
-    let data = if (1..=5).contains(&kind) {
+    let data = if (1..=6).contains(&kind) {
         let (data, previous) = read_logical(&mut reader, kind, Some(position))?;
+        if let Backup(history) = data {
+            history.validate_marker(lsn)?;
+        }
         parent = previous;
         data
     } else {
@@ -410,8 +417,9 @@ pub(super) fn decode(position: u64, bytes: &[u8]) -> Result<PhysicalRecord> {
                 let vector = read_vector(&mut body)?;
                 let earliest_pending = reference(&mut body, position)?;
                 let epoch = body.epoch()?;
-                if body.take(48)? != [0; 48] {
-                    return Err(unsupported("V2 checkpoint with backup history"));
+                let history = History::read(&mut body)?;
+                if history != History::EMPTY {
+                    history.validate_marker(lsn)?;
                 }
                 let periodic_times = if body.remaining() == 0 {
                     (0, 0)
@@ -422,6 +430,7 @@ pub(super) fn decode(position: u64, bytes: &[u8]) -> Result<PhysicalRecord> {
                     vector,
                     earliest_pending,
                     epoch,
+                    history,
                     periodic_times,
                 }
             }

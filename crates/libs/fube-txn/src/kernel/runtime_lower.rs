@@ -305,7 +305,8 @@ impl RuntimeLower {
     ) -> Result<Arc<Admission>> {
         let (publication, driver, election) = self.gate.reserve()?;
         let election = election.filter(|_| {
-            record.transaction_id().is_some() && !matches!(entry, Entry::InheritedAbort)
+            (record.transaction_id().is_some() || matches!(record.kind, RecordKind::Backup(_)))
+                && !matches!(entry, Entry::InheritedAbort)
         });
         let submission = self.prepare(&manager, record, transaction, context)?;
         let (synchronous, deadline) = match entry {

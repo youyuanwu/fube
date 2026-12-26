@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::{
-    storage::{AsyncPhysicalLogWriter, PhysicalLogReader, PhysicalLogWriter, Recovery},
+    storage::{AsyncPhysicalLogWriter, PhysicalLogReader, PhysicalLogWriter, RecordData, Recovery},
     ApplyContext,
 };
 
@@ -53,10 +53,10 @@ impl LoggingReplicator {
         let id = writer.id;
         let mut container = writer.close().await?;
         let plan = PhysicalLogWriter::prepare_tail_cut(&mut container, id, target)?;
-        {
+        let removed_backup = {
             let (reader, cut) = plan.suffix()?;
-            self.undo_suffix(&reader, cut).await?;
-        }
+            self.undo_suffix(&reader, cut).await?
+        };
         plan.apply()?;
 
         let reader = PhysicalLogReader::new(container.recovered_logical_stream(id)?);
@@ -69,6 +69,7 @@ impl LoggingReplicator {
         self.map.reuse();
         self.dispatcher.reset();
         self.restore_progress(&plan)?;
+        self.operations.backups.truncate(target, removed_backup);
         // The retained prefix was already applied before undoing the suffix.
         let pending_head = self.restore_chains(&plan, false).await?;
         let info = plan.into_info();
@@ -79,13 +80,15 @@ impl LoggingReplicator {
             .install_truncated(writer, &info, pending_head)
     }
 
-    async fn undo_suffix(&self, reader: &PhysicalLogReader<'_>, cut: u64) -> Result<()> {
+    async fn undo_suffix(&self, reader: &PhysicalLogReader<'_>, cut: u64) -> Result<bool> {
         let mut cursor = reader.end();
+        let mut removed_backup = false;
         while cursor > cut {
             let record = reader
                 .read_previous(cursor)?
                 .ok_or(Error::InvalidInput("missing V2 rollback record"))?;
             cursor = record.position;
+            removed_backup |= matches!(record.data, RecordData::Backup(_));
             let Some(batch) = reader.undo_batch(record)? else {
                 continue;
             };
@@ -96,6 +99,6 @@ impl LoggingReplicator {
             )
             .await?;
         }
-        Ok(())
+        Ok(removed_backup)
     }
 }

@@ -1,16 +1,134 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-//! BackupManager.cpp:113-129,418-555,668-695,1634-1747.
+//! BackupManager.cpp:70-129,418-555,668-695,1477-1583,1634-1747.
 
-use super::state_manager::StateManager;
-use crate::{Error, Result};
+use super::{
+    logging_replicator::{Activity, LoggingReplicator, ProcessingRole},
+    record::Record,
+    state_manager::StateManager,
+    status::Status,
+};
+use crate::{storage::backup::History, Error, Result};
 use std::{
+    collections::BTreeMap,
     fs::{self, File},
     io,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
 };
+
+#[derive(Default)]
+pub(super) struct Backups(Mutex<Progress>);
+
+#[derive(Default)]
+struct Progress {
+    completed: Option<(i64, History)>,
+    pending: BTreeMap<i64, (History, bool)>,
+}
+
+impl Backups {
+    pub(super) fn start(&self, lsn: i64, history: History, primary: bool) -> Result<()> {
+        history.validate_marker(lsn)?;
+        let mut state = self.0.lock().unwrap();
+        if state.pending.contains_key(&lsn) {
+            return Err(Error::InvalidInput("duplicate V2 backup marker"));
+        }
+        state.pending.insert(lsn, (history, primary));
+        Ok(())
+    }
+
+    pub(super) fn settle(&self, lsn: i64, success: bool) {
+        let mut state = self.0.lock().unwrap();
+        let (history, _) = state.pending.remove(&lsn).expect("admitted backup marker");
+        if success && state.completed.is_none_or(|(last, _)| last < lsn) {
+            state.completed = Some((lsn, history));
+        }
+    }
+
+    pub(super) fn reset(&self, lsn: i64, history: History) {
+        *self.0.lock().unwrap() = Progress {
+            completed: (history != History::EMPTY).then_some((lsn, history)),
+            pending: BTreeMap::new(),
+        };
+    }
+
+    pub(super) fn truncate(&self, target: i64, removed_backup: bool) {
+        let mut state = self.0.lock().unwrap();
+        // BackupManager::UndoLastCompletedBackupLogRecord never selects an older
+        // parent. A second cut without a marker must not resurrect it either.
+        if removed_backup {
+            state.completed = None;
+        } else if let Some((last, _)) = &mut state.completed {
+            // On recovery the checkpoint gives us an upper bound, not the
+            // original marker LSN. The suffix contained no backup records.
+            *last = (*last).min(target);
+        }
+    }
+
+    pub(super) fn checkpoint(&self, lsn: i64) -> Option<History> {
+        let state = self.0.lock().unwrap();
+        if state.completed.is_some_and(|(last, _)| last > lsn) {
+            return None;
+        }
+        if let Some((&pending, &(history, primary))) = state.pending.range(..=lsn).next_back() {
+            // A primary must not checkpoint an unconfirmed marker. A secondary's
+            // Prepare is fenced behind dispatch of the copied/replicated prefix.
+            if state.completed.is_none_or(|(last, _)| last < pending) {
+                return (!primary).then_some(history);
+            }
+        }
+        Some(
+            state
+                .completed
+                .map_or(History::EMPTY, |(_, history)| history),
+        )
+    }
+}
+
+impl LoggingReplicator {
+    // Admission of the marker has already succeeded. The completion owner
+    // outlives the observer and must settle both records even on barrier failure.
+    pub(super) async fn complete_backup(self: &Arc<Self>, marker: &Activity) -> Result<()> {
+        let mut delay = Duration::ZERO;
+        let barrier = loop {
+            if self.faults.is_closing() || self.role() != ProcessingRole::Primary {
+                break Err(Status::NotPrimary.error());
+            }
+            let record = Record::barrier(self.stable());
+            let result = if let Some(runtime) = self.runtime() {
+                runtime.admit_async(self.clone(), record, None, None).await
+            } else {
+                self.admit(record, None, None)
+            };
+            match result {
+                Err(error) if Status::ReconfigurationPending.matches(&error) => {
+                    delay = (delay + Duration::from_millis(100)).min(Duration::from_secs(5));
+                    tokio::time::sleep(delay).await;
+                }
+                _ => break result,
+            }
+        };
+        self.flush(Ok(()));
+        let result = match barrier {
+            Ok(barrier) => barrier.result.wait().await.as_ref().clone().map(|_| ()),
+            Err(error) => {
+                // There may be no further group boundary before demotion.
+                // A marker has no provider Apply or transaction locks to drain.
+                marker.flush.wait().await;
+                marker.apply.complete(Err(error.clone()));
+                Err(error)
+            }
+        };
+        let result = result.and(marker.primary_result().await);
+        self.operations
+            .backups
+            .settle(marker.node.lsn(), result.is_ok());
+        result
+    }
+}
 
 /// Presence, not contents, records an unfinished in-place restore. Dropping
 /// the file lock must never signal successful restoration.

@@ -351,8 +351,14 @@ impl CheckpointManager {
             }
             pending.checkpoint = None;
         }
+        let Some(history) = manager.operations.backups.checkpoint(lsn) else {
+            return Ok(None);
+        };
         let started = self.begin_checkpoint_at(lsn, first_copy, pending, |earliest| {
-            let cp = memory.lock().unwrap().begin_checkpoint(lsn, earliest)?;
+            let cp = memory
+                .lock()
+                .unwrap()
+                .begin_checkpoint_with_history(lsn, earliest, history)?;
             Ok((cp.begin_position, ()))
         })?;
         Ok(started.map(|cp| (cp.begin, cp.activity)))

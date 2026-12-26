@@ -68,7 +68,11 @@ impl LoggingReplicator {
         &self,
         plan: &RecoveryPlan<'_>,
     ) -> Result<Option<(i64, u64)>> {
-        self.restore_chains(plan, true).await
+        let pending_head = self.restore_chains(plan, true).await?;
+        self.operations
+            .backups
+            .reset(plan.info().tail_lsn, plan.info().last_backup);
+        Ok(pending_head)
     }
 
     pub(in crate::kernel) async fn finish_recovery(

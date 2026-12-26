@@ -1,9 +1,8 @@
 # Replication, storage and Reliable Collections roadmap
 
-**Next: B2, replicate and recover the V2 backup completion record.**
-Checkpoint transfer and backup file codecs are separate. The replicator
-does not yet track the last successful backup, and the public replica backup
-and restore methods still return `NotImplemented`.
+**Next: B3, coordinate full backup.** Checkpoint transfer, backup file
+codecs and completion records are implemented separately. The public
+replica backup and restore methods still return `NotImplemented`.
 
 Keep this backlog in priority order. When a milestone passes its acceptance
 checks, move it to the implemented list and link the component documentation
@@ -20,6 +19,7 @@ and tests. Record native interoperability separately from Rust-only results.
 | [Reliable Collections](FubeStore.md#reliable-state-manager) | Typed dictionary registration, lookup, removal, enumeration, conditional operations and [Clear](FubeStore.md#clear). |
 | [Checkpoint backup and restore](FubeTxn.md#state-manager-checkpoint-backup-and-restore) | [TStore file transfer](FubeStore.md#provider-checkpoint-backup-and-restore), registry and active-provider backup, in-place provider restore, restore token and interrupted-restore cleanup. |
 | [B1: backup files](FubeTxn.md#standalone-v2-backup-files) | Streaming `lr/backup.log`, `backup.metadata` and `incremental.metadata`. [Tests](../../crates/libs/fube-txn/tests/storage/backup.rs) compare OpenSF `da1d4462` C++ serializer fixtures and exercise Rust KTL export, multi-block reads and corrupt files. No native replica interoperability claim. |
+| [B2: backup completion](FubeTxn.md#backup-completion-records) | Type-6 replication, ordered barrier, checkpoint history, restart and false-progress invalidation. [Failure traces](../../crates/libs/fube-txn/src/kernel/trace_tests.rs) and [hosted recovery](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/durable.rs) exercise marker processing independently of upload. |
 
 ## Priority 1: replica backup and restore
 
@@ -31,7 +31,6 @@ below are relative to `src/prod/src/data/txnreplicator/` at SF revision
 
 | ID | Work and prerequisites | Acceptance checks | SF reference |
 |---|---|---|---|
-| B2 | Replicate and recover the backup completion record. | Verify the last completed backup ID, epoch, LSN and size across replication, checkpoint, restart and false progress. A failed marker must not incorrectly advance the chain. | `logrecordlib/BackupLogRecord.cpp`, `BackupManager.cpp:1477-1583` |
 | B3 | Coordinate full backup (B1, B2). | Capture `sm/` and pin the matching log range under the consistency lock. Include a transaction spanning the checkpoint. Test stability, upload acceptance, rejection and failure. Replicate the completion record only after successful upload. | `BackupManager.cpp:163-407,905-985,1151-1217` |
 | B4 | Produce incremental backups (B3). | Link to the last completed backup. Check missing full backup, epoch changes, unavailable log ranges and accumulated size limits. Verify continuation after restart. | `IncrementalBackupLogRecordsAsyncEnumerator.cpp`, `BackupManager.cpp:707-785,996-1150,1331-1382` |
 | B5 | Discover and validate restore chains (B1; use B3 and B4 for end-to-end fixtures). | Follow SF's selection and trimming rules. Require a self-linked full backup, matching parent IDs and increasing backup LSNs. Reject missing or corrupt files before replacing state. | `BackupFolderInfo.cpp:80-145,273-401,402-510`, `BackupFolderInfo.Test.cpp` |

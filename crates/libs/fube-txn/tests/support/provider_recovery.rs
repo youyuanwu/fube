@@ -199,6 +199,7 @@ fn interrupted(host: &Host, log: &mut RvdWriter) {
             }],
             earliest_pending: Some(first.position),
             epoch: zero,
+            history: fube_txn::storage::backup::History::EMPTY,
             periodic_times: (0, 0),
         })
         .unwrap();

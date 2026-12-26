@@ -33,7 +33,8 @@ pub struct History {
 }
 
 impl History {
-    const EMPTY: Self = Self {
+    /// Native zero backup record. Only valid as checkpoint history.
+    pub const EMPTY: Self = Self {
         backup_id: Uuid::nil(),
         version: BackupVersion {
             epoch: Epoch::ZERO,
@@ -43,7 +44,21 @@ impl History {
         size_kb: 0,
     };
 
-    fn read(reader: &mut Reader<'_>) -> Result<Self> {
+    pub(crate) fn validate_marker(&self, lsn: i64) -> Result<()> {
+        if self.backup_id.is_nil()
+            || self.version.epoch.data_loss_number < 0
+            || self.version.epoch.configuration_number < 0
+            || self.version.lsn < 0
+            || (lsn != -1 && self.version.lsn >= lsn)
+            || self.count == 0
+            || self.size_kb == 0
+        {
+            return Err(crate::Error::InvalidInput("invalid V2 backup completion"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
             backup_id: Uuid::from_bytes_le(reader.take(16)?.try_into().unwrap()),
             version: BackupVersion {
@@ -55,7 +70,7 @@ impl History {
         })
     }
 
-    fn write(&self, bytes: &mut Vec<u8>) {
+    pub(crate) fn write(&self, bytes: &mut Vec<u8>) {
         bytes.extend(self.backup_id.to_bytes_le());
         put_epoch(bytes, self.version.epoch);
         bytes.extend(self.version.lsn.to_le_bytes());
@@ -159,22 +174,21 @@ impl TryFrom<PhysicalRecord> for LogRecord {
             _ => Err(invalid()),
         };
         let data = match record.data {
+            RecordData::Backup(history) => RecordBody::Backup(history),
             RecordData::Indexing(epoch) => RecordBody::Indexing(epoch),
             RecordData::BeginCheckpoint {
                 vector,
                 earliest_pending,
                 epoch,
+                history,
                 periodic_times,
-            } => {
-                // The physical codec currently accepts only zero backup history.
-                RecordBody::BeginCheckpoint {
-                    vector,
-                    pending_offset: offset(earliest_pending)?,
-                    epoch,
-                    periodic_times,
-                    history: History::EMPTY,
-                }
-            }
+            } => RecordBody::BeginCheckpoint {
+                vector,
+                pending_offset: offset(earliest_pending)?,
+                epoch,
+                periodic_times,
+                history,
+            },
             RecordData::EndCheckpoint { head, stable, .. } => RecordBody::EndCheckpoint {
                 head: head.into(),
                 stable,
@@ -212,6 +226,7 @@ impl LogRecord {
         let kind = match &self.data {
             Logical(data) => {
                 match data {
+                    RecordData::Backup(_) => return Err(invalid()),
                     RecordData::Atomic { transaction_id, .. }
                         if *transaction_id >= 0 || *transaction_id == i64::MIN =>
                     {
@@ -233,8 +248,11 @@ impl LogRecord {
                 return frame(record.encode()?.to_segments());
             }
             Backup(history) => {
-                history.write(&mut body);
-                6
+                let record = Record {
+                    lsn: self.lsn,
+                    kind: crate::kernel::record::RecordKind::Backup(*history),
+                };
+                return frame(record.encode()?.to_segments());
             }
             Indexing(epoch) => {
                 put_epoch(&mut body, *epoch);
@@ -289,11 +307,7 @@ impl LogRecord {
         let mut common = kind.to_le_bytes().to_vec();
         common.extend(self.lsn.to_le_bytes());
         let mut sections = vec![section(&common)];
-        if self.data.is_logical() {
-            sections.push(section(&[]));
-        } else {
-            sections.push(section(&self.linked_offset.to_le_bytes()));
-        }
+        sections.push(section(&self.linked_offset.to_le_bytes()));
         if let Some(head) = head {
             let mut fields = Vec::new();
             put_epoch(&mut fields, head.epoch);
@@ -314,11 +328,13 @@ impl LogRecord {
         let lsn = common.i64()?;
         let mut linked_offset = 0;
         let data = match kind {
-            1..=5 => Logical(read_logical(&mut reader, kind, None)?.0),
-            6 => {
-                fields(&mut reader)?;
-                Backup(History::read(&mut fields(&mut reader)?)?)
-            }
+            1..=6 => match read_logical(&mut reader, kind, None)?.0 {
+                RecordData::Backup(history) => {
+                    history.validate_marker(lsn)?;
+                    Backup(history)
+                }
+                data => Logical(data),
+            },
             7..=13 => {
                 linked_offset = fields(&mut reader)?.i64()? as u64;
                 let mut body = fields(&mut reader)?;
