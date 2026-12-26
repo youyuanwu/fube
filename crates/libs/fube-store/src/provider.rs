@@ -52,11 +52,15 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
     ) -> Result<Option<Arc<dyn OperationContext>>> {
         let id = tx.get_transaction_id();
         let commit = tx.get_commit_sequence_number();
-        if id <= 0 || lsn <= 0 || commit < lsn {
+        if id == 0
+            || lsn <= 0
+            || commit < lsn
+            || (id < 0 && (commit != lsn || !tx.get_is_atomic_operation()))
+        {
             return Err(Error::InvalidInput("invalid TStore apply identity"));
         }
         if context == ApplyContext::SecondaryFalseProgress {
-            if data.is_some() {
+            if id < 0 || data.is_some() {
                 return Err(Error::InvalidInput("TStore undo requires null data"));
             }
             return self.undo_false_progress(tx, metadata).await;
@@ -91,6 +95,10 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
             ));
         }
         let data = data.ok_or(Error::InvalidInput("missing TStore redo"))?;
+        if id < 0 {
+            crate::codec::validate_clear(id, &metadata, &data)?;
+            return self.apply_clear(tx, context).await;
+        }
         let mut item = Item::decode(id, commit, metadata, data)?;
         let key = self.keys.read(&item.key)?;
         // Primary publication uses the final write-set item, but notifications
@@ -419,11 +427,35 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
             self.notify_rebuilt().await
         })
     }
-    fn backup_checkpoint(&self, _: PathBuf, _: Cancellation) -> ApiFuture<'_, ()> {
-        Box::pin(async { Err(Error::new(ErrorKind::Unsupported, "TStore backup")) })
+    fn backup_checkpoint(&self, directory: PathBuf, cancel: Cancellation) -> ApiFuture<'_, ()> {
+        Box::pin(async move {
+            check_cancel(&cancel)?;
+            if !self.persisted() {
+                return Err(Error::new(ErrorKind::Unsupported, "volatile TStore backup"));
+            }
+            let snapshot = {
+                let state = self.state.lock().unwrap();
+                if !state.ready() || self.worker.is_removing_state() {
+                    return Err(Error::Closed);
+                }
+                state.copy_snapshot.clone().ok_or(Error::Closed)?
+            };
+            self.worker
+                .run(async move { snapshot.backup(&directory, &cancel) })
+                .await
+        })
     }
-    fn restore_checkpoint(&self, _: PathBuf, _: Cancellation) -> ApiFuture<'_, ()> {
-        Box::pin(async { Err(Error::new(ErrorKind::Unsupported, "TStore restore")) })
+    fn restore_checkpoint(&self, directory: PathBuf, cancel: Cancellation) -> ApiFuture<'_, ()> {
+        Box::pin(async move {
+            check_cancel(&cancel)?;
+            if !self.persisted() {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    "volatile TStore restore",
+                ));
+            }
+            self.disk_action(Action::Restore(directory), cancel).await
+        })
     }
     fn get_current_state(&self) -> Result<Option<Arc<dyn IOperationDataStream>>> {
         let state = self.state.lock().unwrap();

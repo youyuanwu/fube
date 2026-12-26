@@ -12,8 +12,8 @@ use std::{
 
 /// A single-consumer snapshot cursor. Only the transaction's in-range write
 /// keys are copied; committed keys are sought lazily in the version index.
-pub struct KeyEnumerator<'a, K, V> {
-    view: &'a StoreTransaction<K, V>,
+pub struct KeyEnumerator<K, V> {
+    view: StoreTransaction<K, V>,
     visibility: i64,
     start: Bound<K>,
     end: Bound<K>,
@@ -22,8 +22,8 @@ pub struct KeyEnumerator<'a, K, V> {
 }
 
 /// Values are read at advancement, not materialized when the cursor opens.
-pub struct StoreEnumerator<'a, K, V> {
-    keys: KeyEnumerator<'a, K, V>,
+pub struct StoreEnumerator<K, V> {
+    keys: KeyEnumerator<K, V>,
     current: Option<(i64, V)>,
 }
 
@@ -33,7 +33,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreTransaction<K, V> 
         &self,
         first: Option<K>,
         last: Option<K>,
-    ) -> Result<KeyEnumerator<'_, K, V>> {
+    ) -> Result<KeyEnumerator<K, V>> {
         let _guard = self.enter()?;
         if self.read_isolation_level() != ReadIsolationLevel::Snapshot {
             return Err(Error::new(
@@ -59,7 +59,11 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreTransaction<K, V> 
             .map(|(key, _)| key.clone())
             .collect();
         Ok(KeyEnumerator {
-            view: self,
+            view: StoreTransaction {
+                store: self.store.clone(),
+                tx: self.tx.clone(),
+                lease: self.lease.clone(),
+            },
             visibility,
             start,
             end,
@@ -73,7 +77,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreTransaction<K, V> 
         &self,
         first: Option<K>,
         last: Option<K>,
-    ) -> Result<StoreEnumerator<'_, K, V>> {
+    ) -> Result<StoreEnumerator<K, V>> {
         Ok(StoreEnumerator {
             keys: self.create_key_enumerator(first, last).await?,
             current: None,
@@ -81,7 +85,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreTransaction<K, V> 
     }
 }
 
-impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> KeyEnumerator<'_, K, V> {
+impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> KeyEnumerator<K, V> {
     pub fn move_next(&mut self) -> Result<bool> {
         if self.done {
             return Ok(false);
@@ -137,7 +141,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> KeyEnumerator<'_, K, V>
     }
 }
 
-impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreEnumerator<'_, K, V> {
+impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreEnumerator<K, V> {
     pub async fn move_next(&mut self, cancel: Cancellation) -> Result<bool> {
         if self.keys.done {
             return Ok(false);

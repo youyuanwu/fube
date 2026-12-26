@@ -7,7 +7,8 @@
 //! 5634–5776.
 
 use super::{
-    api_dispatcher, checkpoint_manager::active_providers, LoggingReplicator, StateManager,
+    api_dispatcher, backup::Transfer, checkpoint_manager::active_providers, LoggingReplicator,
+    StateManager,
 };
 use crate::kernel::{
     named,
@@ -106,6 +107,9 @@ impl StateManager {
     ) -> Result<(Arc<LoggingReplicator>, Operation)> {
         let logging = self.logging()?;
         logging.writable()?;
+        if id < 0 && provider == REGISTRY_ID {
+            return Err(Status::InvalidParameter.error());
+        }
         self.registered(provider, id, false)?;
         #[cfg(test)]
         if provider == REGISTRY_ID {
@@ -229,24 +233,48 @@ impl ITransactionStateManager for StateManager {
     }
     fn add_atomic_operation(
         &self,
-        _: Arc<dyn AtomicOperation>,
-        _: StateProviderId,
-        _: Option<OperationData>,
-        _: Option<OperationData>,
-        _: Option<OperationData>,
-        _: Option<Arc<dyn OperationContext>>,
+        transaction: Arc<AtomicOperation>,
+        provider: StateProviderId,
+        metadata: Option<OperationData>,
+        undo: Option<OperationData>,
+        redo: Option<OperationData>,
+        context: Option<Arc<dyn OperationContext>>,
     ) -> ApiFuture<'_, SequenceNumber> {
-        Box::pin(async { Err(Status::NotImplemented.error()) })
+        transaction.0.clone().atomic(|| {
+            let (logging, operation) = self.prepare_operation(
+                provider,
+                transaction.get_transaction_id(),
+                metadata,
+                undo,
+                redo,
+                context,
+            )?;
+            Ok(logging
+                .transactions
+                .atomic(transaction.0.clone(), operation, false))
+        })
     }
     fn add_atomic_redo_operation(
         &self,
-        _: Arc<dyn AtomicRedoOperation>,
-        _: StateProviderId,
-        _: Option<OperationData>,
-        _: Option<OperationData>,
-        _: Option<Arc<dyn OperationContext>>,
+        transaction: Arc<AtomicRedoOperation>,
+        provider: StateProviderId,
+        metadata: Option<OperationData>,
+        redo: Option<OperationData>,
+        context: Option<Arc<dyn OperationContext>>,
     ) -> ApiFuture<'_, SequenceNumber> {
-        Box::pin(async { Err(Status::NotImplemented.error()) })
+        transaction.0.clone().atomic(|| {
+            let (logging, operation) = self.prepare_operation(
+                provider,
+                transaction.get_transaction_id(),
+                metadata,
+                None,
+                redo,
+                context,
+            )?;
+            Ok(logging
+                .transactions
+                .atomic(transaction.0.clone(), operation, true))
+        })
     }
 }
 
@@ -337,11 +365,29 @@ impl IStateProviderManager for StateManager {
             state_manager.complete_local_checkpoint(cancellation).await
         }))
     }
-    fn backup_checkpoint(&self, _: PathBuf, _: Cancellation) -> ApiFuture<'_, ()> {
-        Box::pin(async { Err(Status::NotImplemented.error()) })
+    fn backup_checkpoint(
+        &self,
+        directory: PathBuf,
+        cancellation: Cancellation,
+    ) -> ApiFuture<'_, ()> {
+        let manager = self.shared();
+        own(Box::pin(async move {
+            manager
+                .transfer_checkpoint(Transfer::Backup, directory, cancellation)
+                .await
+        }))
     }
-    fn restore_checkpoint(&self, _: PathBuf, _: Cancellation) -> ApiFuture<'_, ()> {
-        Box::pin(async { Err(Status::NotImplemented.error()) })
+    fn restore_checkpoint(
+        &self,
+        directory: PathBuf,
+        cancellation: Cancellation,
+    ) -> ApiFuture<'_, ()> {
+        let manager = self.shared();
+        own(Box::pin(async move {
+            manager
+                .transfer_checkpoint(Transfer::Restore, directory, cancellation)
+                .await
+        }))
     }
     fn get_current_state(&self, target: i64) -> Result<Arc<dyn IOperationDataStream>> {
         self.checkpoint_state(target)

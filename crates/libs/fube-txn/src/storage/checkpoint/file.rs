@@ -146,10 +146,9 @@ fn preceding<'a>(before: &mut &'a [u8], handle: BlockHandle, limit: usize) -> Re
 
 pub(super) fn decode(
     bytes: &[u8],
-    partition: Uuid,
-    replica: i64,
+    identity: Option<(Uuid, i64)>,
     expected: std::ops::RangeInclusive<i64>,
-) -> Result<Vec<RegistryMetadata>> {
+) -> Result<(i64, Vec<RegistryMetadata>)> {
     let (mut prefix, footer) = bytes
         .split_last_chunk::<FOOTER_SIZE>()
         .ok_or_else(invalid)?;
@@ -165,9 +164,9 @@ pub(super) fn decode(
     }
     let field = |name: &str| fields.get(name).copied().ok_or_else(invalid);
     let lsn = i64::from_le_bytes(field("checkpointlsn")?.try_into().map_err(|_| invalid())?);
-    if field("partitionid")? != partition.to_bytes_le()
-        || field("replicaid")? != replica.to_le_bytes()
-        || !expected.contains(&lsn)
+    let partition = Uuid::from_bytes_le(field("partitionid")?.try_into().map_err(|_| invalid())?);
+    let replica = i64::from_le_bytes(field("replicaid")?.try_into().map_err(|_| invalid())?);
+    if identity.is_some_and(|expected| expected != (partition, replica)) || !expected.contains(&lsn)
     {
         return Err(Error::InvalidInput(
             "State Manager checkpoint identity or LSN mismatch",
@@ -213,5 +212,5 @@ pub(super) fn decode(
     {
         return Err(invalid());
     }
-    Ok(rows)
+    Ok((lsn, rows))
 }

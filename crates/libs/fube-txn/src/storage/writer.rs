@@ -95,7 +95,16 @@ impl State {
         let mut highest = 0;
         for record in records {
             let record = record?;
-            highest = highest.max(record.data.transaction_id().unwrap_or(0));
+            highest = highest.max(record.data.transaction_id().unwrap_or(0).abs());
+            if matches!(
+                record.data,
+                Atomic {
+                    redo_only: true,
+                    ..
+                }
+            ) {
+                info.last_atomic_redo_lsn = record.lsn;
+            }
             if record.position == boundary {
                 retained = Some(state.clone());
             }
@@ -156,6 +165,13 @@ impl State {
         let mut complete = false;
         while record.lsn > target {
             match record.data {
+                Atomic {
+                    redo_only: true, ..
+                } => {
+                    return Err(Error::InvalidInput(
+                        "cannot undo a redo-only atomic operation",
+                    ));
+                }
                 UpdateEpoch { .. } if record.lsn != tail => {
                     return Err(Error::InvalidInput("cannot truncate across a V2 epoch"));
                 }
@@ -311,6 +327,11 @@ impl State {
         let (layout, lsn) = self.sequence(data)?;
         let mut parent = None;
         match data {
+            Atomic { transaction_id, .. }
+                if *transaction_id >= 0 || *transaction_id == i64::MIN =>
+            {
+                return Err(Error::InvalidInput("invalid V2 atomic identity"));
+            }
             Begin { transaction_id, .. } => {
                 if *transaction_id <= 0 || self.pending.contains_key(transaction_id) {
                     return Err(Error::InvalidInput("invalid or duplicate V2 Begin"));
@@ -459,6 +480,7 @@ impl RecordData {
             self,
             Self::Begin { .. }
                 | Self::Operation { .. }
+                | Self::Atomic { .. }
                 | Self::End { .. }
                 | Self::Barrier(_)
                 | Self::UpdateEpoch { .. }

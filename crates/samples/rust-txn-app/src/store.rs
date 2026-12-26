@@ -1,5 +1,6 @@
 //! Persisted qualification uses the public store and its notification contract.
 use super::{provider::LARGE, OpenMode, TIMEOUT};
+use fube_rc::{OperationOptions, ReliableDictionary};
 use fube_store::{
     BufferSerializer, IDictionaryChangeHandler, Int32Serializer, ReadIsolationLevel, RebuiltState,
     Store, StoreFactory,
@@ -46,6 +47,10 @@ fn record(rows: &mut Rows, key: i32, version: i64, bytes: &[u8]) -> Result<()> {
 }
 
 impl IDictionaryChangeHandler<i32, Vec<u8>> for Changes {
+    fn on_cleared(&self, _: i64) -> ApiFuture<'_, ()> {
+        Box::pin(async { Err(Error::InvalidInput("unexpected TStore clear")) })
+    }
+
     fn on_rebuilt<'a>(&'a self, rows: RebuiltState<'a, i32, Vec<u8>>) -> ApiFuture<'a, ()> {
         Box::pin(async move {
             let mut rebuilt = Rows::new();
@@ -166,13 +171,15 @@ pub async fn add(
     marker: u8,
     cancel: Cancellation,
 ) -> Result<()> {
-    Map::get(root, NAME)?
-        .create_or_find_transaction(tx)?
+    ReliableDictionary::get(root, NAME)?
         .add(
+            tx,
             i32::from(marker),
             vec![marker; LARGE],
-            Some(TIMEOUT),
-            cancel,
+            OperationOptions {
+                timeout: Some(TIMEOUT),
+                cancellation: cancel,
+            },
         )
         .await
 }

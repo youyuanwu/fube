@@ -73,6 +73,35 @@ impl TryFrom<u8> for Kind {
     }
 }
 
+const CLEAR: u8 = 5;
+
+fn metadata_header(transaction: i64, kind: u8, has_key: bool) -> Vec<u8> {
+    let mut header = 1u32.to_le_bytes().to_vec();
+    header.extend(transaction.to_le_bytes());
+    header.extend([kind, u8::from(has_key)]);
+    header
+}
+
+pub(crate) fn encode_clear(transaction: i64) -> Result<(OperationData, OperationData)> {
+    Ok((
+        OperationData::new(vec![metadata_header(transaction, CLEAR, false)])?,
+        OperationData::new(vec![vec![0; 8]])?,
+    ))
+}
+
+pub(crate) fn validate_clear(
+    transaction: i64,
+    metadata: &OperationData,
+    redo: &OperationData,
+) -> Result<()> {
+    if !matches!(metadata.segments(), [header] if **header == metadata_header(transaction, CLEAR, false))
+        || !matches!(redo.segments(), [counts] if **counts == [0; 8])
+    {
+        return Err(Error::InvalidInput("invalid TStore Clear operation"));
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub(crate) enum Value {
     Memory(Arc<[u8]>),
@@ -187,9 +216,7 @@ impl Item {
     }
 
     pub fn encode(&self, transaction: i64) -> Result<(OperationData, OperationData)> {
-        let mut header = 1u32.to_le_bytes().to_vec();
-        header.extend(transaction.to_le_bytes());
-        header.extend([self.kind as u8, 1]);
+        let header = metadata_header(transaction, self.kind as u8, true);
         let metadata = OperationData::new(vec![header, self.key.to_vec()])?;
         let mut counts = [0u8; 8];
         counts[0] = u8::from(self.value.is_some());
@@ -244,6 +271,18 @@ impl Item {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clear_requires_a_keyless_header_and_absent_values() {
+        let (metadata, redo) = encode_clear(-7).unwrap();
+        assert!(validate_clear(-8, &metadata, &redo).is_err());
+        let mut keyed = metadata.to_segments();
+        keyed[0][13] = 1;
+        keyed.push(vec![]);
+        assert!(validate_clear(-7, &OperationData::new(keyed).unwrap(), &redo).is_err());
+        let empty = OperationData::new(vec![1u64.to_le_bytes().to_vec(), vec![]]).unwrap();
+        assert!(validate_clear(-7, &metadata, &empty).is_err());
+    }
 
     #[test]
     fn absent_remove_payload_is_distinct_from_an_empty_value() {

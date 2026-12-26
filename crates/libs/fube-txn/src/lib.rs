@@ -78,3 +78,8 @@ pub use types::{
 pub fn is_retriable_admission_error(error: &Error) -> bool {
     !error.is_uncertain() && kernel::status::retryable(error)
 }
+
+/// Whether a provider lookup definitively returned NAME_DOES_NOT_EXIST.
+pub fn is_name_not_found_error(error: &Error) -> bool {
+    !error.is_uncertain() && kernel::status::Status::NameDoesNotExist.matches(error)
+}

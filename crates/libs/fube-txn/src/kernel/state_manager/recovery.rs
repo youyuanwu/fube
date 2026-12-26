@@ -5,8 +5,9 @@
 //! Hosted and standalone State Managers share checkpoint restoration.
 
 use super::{
-    api_dispatcher, checkpoint_manager::active_providers, Metadata, MetadataManager, Provider,
-    ProviderMode, StateManager,
+    api_dispatcher,
+    checkpoint_manager::{active_providers, CheckpointEntry},
+    Metadata, MetadataManager, Provider, ProviderMode, StateManager,
 };
 use crate::{
     kernel::{operation_processor::OperationProcessor, registry_codec::ApplyType},
@@ -105,7 +106,7 @@ impl StateManager {
         self.metadata.restore(rows)?;
         let mut worker = self.worker.clone();
         worker.removing_state = true;
-        self.restore_checkpoint(false, files.current()?.is_some(), &worker)
+        self.recover_tree(false, files.current()?.is_some(), &worker)
             .await?;
         Ok(Some(files))
     }
@@ -149,7 +150,7 @@ impl StateManager {
     ) -> Result<()> {
         let mut worker = self.worker.clone();
         worker.completing_copy = plan.completing_first_checkpoint()?;
-        self.restore_checkpoint(plan.info().complete_checkpoint.is_none(), rebuilt, &worker)
+        self.recover_tree(plan.info().complete_checkpoint.is_none(), rebuilt, &worker)
             .await
     }
 
@@ -184,12 +185,26 @@ impl StateManager {
         self.stage(row, provider)
     }
 
-    async fn restore_checkpoint(
+    async fn recover_tree(
         &self,
         complete: bool,
         rebuilt: bool,
         worker: &ProviderWorker,
     ) -> Result<()> {
+        let cancellation = Cancellation::default();
+        let tree = self.open_recovered(rebuilt, worker, &cancellation).await?;
+        if complete {
+            api_dispatcher::complete_checkpoint(active_providers(&tree), &cancellation).await?;
+        }
+        api_dispatcher::recover_checkpoint(active_providers(&tree), &cancellation).await
+    }
+
+    pub(super) async fn open_recovered(
+        &self,
+        rebuilt: bool,
+        worker: &ProviderWorker,
+        cancellation: &Cancellation,
+    ) -> Result<Vec<CheckpointEntry>> {
         let mut rows = self.rows();
         rows.sort_by(|a, b| b.name.encode_utf16().cmp(a.name.encode_utf16()));
         let mut tree = Vec::new();
@@ -212,18 +227,14 @@ impl StateManager {
                     .collect())
             })?;
         }
-        let cancellation = Cancellation::default();
-        self.open_providers(tree.iter().map(|(row, p)| (row, p)), &cancellation)
+        self.open_providers(tree.iter().map(|(row, p)| (row, p)), cancellation)
             .await?;
         // A restart can be a Full-copy source before its first new checkpoint.
         // Capture the recovered registry, never providers inserted by later redo.
         if !worker.is_removing_state() {
             self.checkpoints.publish(tree.clone());
         }
-        if complete {
-            api_dispatcher::complete_checkpoint(active_providers(&tree), &cancellation).await?;
-        }
-        api_dispatcher::recover_checkpoint(active_providers(&tree), &cancellation).await
+        Ok(tree)
     }
 
     pub(in crate::kernel) async fn recover_insert(

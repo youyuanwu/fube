@@ -97,7 +97,9 @@ impl IReplicator for Composite {
     ) -> ApiFuture<'_, ()> {
         let runtime = self.0.clone();
         self.owned(Box::pin(async move {
-            if runtime.removing_state() && role != ReplicaRole::None {
+            if runtime.logging.restoring.load(Ordering::Acquire)
+                || (runtime.removing_state() && role != ReplicaRole::None)
+            {
                 return Err(crate::Error::Closed);
             }
             if matches!(

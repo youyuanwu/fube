@@ -87,7 +87,6 @@ pub struct TransactionalReplicator {
     storage: RuntimeStorage,
     providers: Vec<(i64, Arc<dyn IStateProvider2>)>,
     data_loss: Arc<dyn IDataLossHandler>,
-    life: tokio::sync::Mutex<()>,
     terminal_started: AtomicBool,
     pub(crate) terminal: Completion<()>,
     pub(crate) cleanup_done: Completion<()>,
@@ -191,7 +190,6 @@ impl TransactionalReplicator {
                 storage: config.storage,
                 providers: config.providers,
                 data_loss: config.data_loss,
-                life: tokio::sync::Mutex::new(()),
                 terminal_started: AtomicBool::new(false),
                 terminal: Completion::new(),
                 cleanup_done: Completion::new(),
@@ -291,7 +289,7 @@ impl TransactionalReplicator {
         Ok(())
     }
     pub(super) fn copy_context(&self) -> Result<CopyContext> {
-        if self.removing_state() {
+        if self.log_unavailable() {
             return Err(Status::ObjectClosed.error());
         }
         self.logging
@@ -344,6 +342,10 @@ impl TransactionalReplicator {
             || self.logging.replica_role() == ReplicaRole::None
     }
 
+    pub(super) fn log_unavailable(&self) -> bool {
+        self.removing_state() || self.logging.restoring.load(Ordering::Acquire)
+    }
+
     async fn delete_local_state(&self) -> Result<()> {
         let pending = self
             .logging
@@ -368,7 +370,21 @@ impl TransactionalReplicator {
     // State Manager Open and logging replicator replay.
     async fn open_durable(&self, mode: OpenMode) -> Result<()> {
         let state = &self.state_manager;
-        let (container, stream) = self.log_files().open(&state.work_folder, mode)?;
+        let token = super::backup_manager::RestoreToken::incomplete(state)?;
+        let (container, stream) = if token.is_some() {
+            let fresh = self.log_files().reset_incomplete_restore()?;
+            self.open_for_callbacks();
+            state.cleanup_incomplete_restore().await?;
+            fresh
+        } else {
+            let log = self.log_files().open(&state.work_folder, mode)?;
+            // A previous owner could have started restore between our first
+            // token check and acquiring the exclusive log lock.
+            if super::backup_manager::RestoreToken::incomplete(state)?.is_some() {
+                return Err(Status::InvalidOperation.error());
+            }
+            log
+        };
         let reader = PhysicalLogReader::new(container.recovered_logical_stream(stream)?);
         let Recovery::Replay(plan) = reader.recover()? else {
             // Incomplete Role None still opens providers, but never resumes writes.
@@ -394,6 +410,9 @@ impl TransactionalReplicator {
             .recover_providers(&plan, !files.initialized_empty)
             .await
             .inspect_err(|_| self.abort_open())?;
+        if let Some(token) = token {
+            token.finish()?;
+        }
         let pending_head = self
             .logging
             .perform_recovery(&plan)
@@ -401,6 +420,7 @@ impl TransactionalReplicator {
             .inspect_err(|_| self.abort_open())?;
 
         let vector = info.vector.clone();
+        let last_atomic_redo_lsn = info.last_atomic_redo_lsn;
         let complete_checkpoint = info.complete_checkpoint.is_none();
         let storage = DurableLog {
             writer: AsyncPhysicalLogWriter::resume(container, stream).await?,
@@ -409,6 +429,7 @@ impl TransactionalReplicator {
             files,
             checkpoints: self.checkpoints().clone(),
             vector,
+            last_atomic_redo_lsn,
             pending_head,
         };
         self.logging
@@ -424,7 +445,7 @@ impl TransactionalReplicator {
     }
 
     pub(crate) async fn open(&self, cancellation: Cancellation) -> Result<()> {
-        let _life = self.life.lock().await;
+        let _life = self.logging.life.lock().await;
         match self.storage {
             RuntimeStorage::Memory(bytes) => self.logging.open_memory(bytes)?,
             RuntimeStorage::Ktl(mode) => {
@@ -457,7 +478,10 @@ impl TransactionalReplicator {
         result
     }
     pub(crate) async fn role(&self, role: ReplicaRole, cancellation: Cancellation) -> Result<()> {
-        let _life = self.life.lock().await;
+        let _life = self.logging.life.lock().await;
+        if self.logging.restoring.load(Ordering::Acquire) {
+            return Err(Status::InvalidOperation.error());
+        }
         self.ready.store(false, Ordering::Release);
         self.logging.fence_application();
         if self.terminal_started.load(Ordering::Acquire) || self.logging.faults.is_closing() {
@@ -654,7 +678,7 @@ impl TransactionalReplicator {
         result
     }
     async fn close_work(&self, cancellation: Cancellation) -> Result<()> {
-        let _life = self.life.lock().await;
+        let _life = self.logging.life.lock().await;
         self.ready.store(false, Ordering::Release);
         self.logging.fence_application();
         let drained = self.secondary.wait_for_drain().await;
@@ -673,7 +697,7 @@ impl TransactionalReplicator {
             // owner until ACTUAL cleanup/fencing. This is not completed drain.
             let runtime = self.shared();
             drop(own(Box::pin(async move {
-                let _life = runtime.life.lock().await;
+                let _life = runtime.logging.life.lock().await;
                 let cleanup = runtime.finish_cleanup(cancellation).await;
                 runtime.cleanup_done.complete(cleanup);
                 Ok(())
@@ -715,7 +739,7 @@ impl IStateProvider for Adapter {
     fn update_epoch(&self, epoch: Epoch, previous: i64, _: Cancellation) -> ApiFuture<'_, ()> {
         Box::pin(async move {
             let runtime = self.runtime()?;
-            if runtime.removing_state() {
+            if runtime.log_unavailable() {
                 return Err(Status::ObjectClosed.error());
             }
             runtime
@@ -737,7 +761,7 @@ impl IStateProvider for Adapter {
         context: Option<Arc<dyn fube_data::IOperationDataStream>>,
     ) -> Result<Arc<dyn fube_data::IOperationDataStream>> {
         let runtime = self.runtime()?;
-        if runtime.removing_state() {
+        if runtime.log_unavailable() {
             return Err(Status::ObjectClosed.error());
         }
         Ok(CopyStream::new(&runtime, upto, context))

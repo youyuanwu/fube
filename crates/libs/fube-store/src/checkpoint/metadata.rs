@@ -17,11 +17,29 @@ use std::{
 };
 use uuid::Uuid;
 
+mod backup;
 mod merge;
 mod recovery;
 use merge::RetiredPair;
 pub(crate) use merge::{MergePlan, PostMerge};
 use recovery::Recovery;
+
+const CURRENT: &str = "current_metadata.sfm";
+const TEMPORARY: &str = "temp_metadata.sfm";
+
+fn open_files(directory: &Path) -> Result<CheckpointFiles> {
+    CheckpointFiles::open(directory, CURRENT, TEMPORARY, "backup_metadata.sfm")
+}
+
+fn private_size(path: &Path) -> Result<u64> {
+    let meta = path.symlink_metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(Error::InvalidInput(
+            "expected private TStore checkpoint file",
+        ));
+    }
+    Ok(meta.len())
+}
 
 fn owned_name(name: &str) -> bool {
     name.starts_with('{') && name.ends_with('}') && Uuid::parse_str(name).is_ok()
@@ -193,12 +211,7 @@ impl FileSequence {
 impl<K: Ord + 'static> MetadataManager<K> {
     /// Take exclusive directory ownership without publishing or recovering.
     pub fn open(directory: &Path, keys: Arc<dyn StateSerializer<K>>) -> Result<Self> {
-        let files = CheckpointFiles::open(
-            directory,
-            "current_metadata.sfm",
-            "temp_metadata.sfm",
-            "backup_metadata.sfm",
-        )?;
+        let files = open_files(directory)?;
         Ok(Self {
             files,
             keys,

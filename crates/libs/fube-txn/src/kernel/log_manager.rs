@@ -46,6 +46,7 @@ pub(super) struct DurableLog {
     pub(super) files: StateManagerCheckpoint,
     pub(super) checkpoints: Arc<CheckpointManager>,
     pub(super) vector: Vec<ProgressEntry>,
+    pub(super) last_atomic_redo_lsn: i64,
     pub(super) pending_head: Option<(i64, u64)>,
 }
 
@@ -158,7 +159,7 @@ impl Writer {
             head_epoch: disk.head.epoch,
             head: disk.head.lsn,
             tail: self.flushed_lsn,
-            atomic_redo: 0,
+            atomic_redo: self.last_atomic_redo_lsn,
         })
     }
 }
@@ -169,6 +170,7 @@ struct Writer {
     flushed: usize,
     requested: usize,
     flushed_lsn: i64,
+    last_atomic_redo_lsn: i64,
     durable: Option<Box<KLogManager>>,
     removal: Option<Arc<PendingRemoval>>,
 }
@@ -200,6 +202,17 @@ impl Writer {
         if result.is_ok() {
             if let Some(last) = batch.last() {
                 self.flushed_lsn = last.node.lsn();
+            }
+            if let Some(redo) = batch.iter().rfind(|a| {
+                matches!(
+                    a.node.record().kind,
+                    super::record::RecordKind::Operation {
+                        redo_only: true,
+                        ..
+                    }
+                )
+            }) {
+                self.last_atomic_redo_lsn = redo.node.lsn();
             }
             if let Some(disk) = &mut self.durable {
                 disk.observe_epochs(&batch);
@@ -350,6 +363,7 @@ impl LogManager {
             .as_ref()
             .ok_or_else(|| Status::InvalidOperation.error())?;
         if state.flushed_lsn != tail
+            || target < state.last_atomic_redo_lsn
             || state.ordered.iter().any(|a| !a.processing.is_completed())
             || disk.copy.is_some()
             || disk.preparing.is_some()
@@ -385,6 +399,7 @@ impl LogManager {
         disk.vector = info.vector.clone();
         *state = Writer {
             flushed_lsn: info.tail_lsn,
+            last_atomic_redo_lsn: info.last_atomic_redo_lsn,
             durable: state.durable.take(),
             ..Writer::default()
         };
@@ -448,6 +463,7 @@ impl LogManager {
         );
         let registry = storage.state_manager.bind_checkpoint(storage.files);
         state.flushed_lsn = tail;
+        state.last_atomic_redo_lsn = storage.last_atomic_redo_lsn;
         state.durable = Some(Box::new(KLogManager {
             head: storage.writer.head(),
             marked_end: storage.writer.tail_position(),

@@ -637,6 +637,7 @@ type Rebuild = Vec<(i32, (i64, Vec<u8>))>;
 #[derive(Default)]
 struct Recorder {
     events: Mutex<Vec<(i64, i64, bool, Change)>>,
+    clears: Mutex<Vec<i64>>,
     rebuilds: Mutex<Vec<Rebuild>>,
     store: std::sync::Weak<Map>,
     counts: Mutex<Vec<usize>>,
@@ -672,6 +673,16 @@ impl Recorder {
 }
 
 impl IDictionaryChangeHandler<i32, Vec<u8>> for Recorder {
+    fn on_cleared(&self, lsn: i64) -> ApiFuture<'_, ()> {
+        Box::pin(async move {
+            if let Some(store) = self.store.upgrade() {
+                self.counts.lock().unwrap().push(store.count());
+            }
+            self.clears.lock().unwrap().push(lsn);
+            Ok(())
+        })
+    }
+
     fn on_added<'a>(
         &'a self,
         tx: &'a dyn TransactionBase,
@@ -710,6 +721,114 @@ impl IDictionaryChangeHandler<i32, Vec<u8>> for Recorder {
             Ok(())
         })
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clear_drains_readers_and_replicates_one_masked_notification_even_when_empty() {
+    let partition = Uuid::new_v4();
+    let source = Fixture::primary(partition).await;
+    let (tx, writes) = source.begin();
+    for key in 1..=3 {
+        writes
+            .add(key, vec![1], None, Cancellation::default())
+            .await
+            .unwrap();
+    }
+    let seed = commit(&tx).await;
+    let peer = Fixture::start(partition, 2, ReplicaRole::IdleSecondary).await;
+    source.build(&peer).await;
+    source.configure(INITIAL, &[&peer]).await;
+    let store = source.store();
+    let replica = peer.store();
+    let primary = Arc::new(Recorder {
+        store: Arc::downgrade(&store),
+        ..Default::default()
+    });
+    let secondary = Arc::new(Recorder {
+        store: Arc::downgrade(&replica),
+        ..Default::default()
+    });
+    store.set_dictionary_change_handler(Some(primary.clone()));
+    replica.set_dictionary_change_handler(Some(secondary.clone()));
+    assert_eq!(replica.count(), 3);
+    assert_eq!(
+        replica
+            .clear(None, Cancellation::default())
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotPrimary
+    );
+
+    let (read, view) = source.begin();
+    assert!(view
+        .contains_key(&1, None, Cancellation::default())
+        .await
+        .unwrap());
+    assert_eq!(
+        store
+            .clear(Some(Duration::ZERO), Cancellation::default())
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Timeout
+    );
+    let cancel = Cancellation::default();
+    let token = cancel.clone();
+    let pending = store.clear(None, token);
+    tokio::pin!(pending);
+    let queued = async {
+        loop {
+            let (later, read) = source.begin();
+            let result = read
+                .contains_key(&2, Some(Duration::ZERO), Cancellation::default())
+                .await;
+            later.dispose().unwrap();
+            match result {
+                Err(error) if error.kind() == ErrorKind::Timeout => break,
+                Ok(true) => tokio::task::yield_now().await,
+                other => panic!("unexpected later read: {other:?}"),
+            }
+        }
+    };
+    tokio::select! {
+        result = &mut pending => panic!("reader must exclude Clear: {result:?}"),
+        result = tokio::time::timeout(Duration::from_secs(5), queued) => {
+            result.expect("Clear did not block later readers");
+            cancel.cancel();
+        }
+    }
+    assert_eq!(pending.await.unwrap_err().kind(), ErrorKind::Canceled);
+    assert_eq!(store.count(), 3);
+    assert!(primary.clears.lock().unwrap().is_empty());
+    read.dispose().unwrap();
+    store.clear(None, Cancellation::default()).await.unwrap();
+    let lsn = primary.clears.lock().unwrap()[0];
+    assert!(lsn > seed);
+    store.set_dictionary_change_handler_mask(Mask::REMOVE);
+    store.clear(None, Cancellation::default()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while secondary.clears.lock().unwrap().len() < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(*primary.clears.lock().unwrap(), [lsn]);
+    assert_eq!(secondary.clears.lock().unwrap()[0], lsn);
+    assert!(secondary.clears.lock().unwrap()[1] > lsn);
+    assert_eq!(*primary.counts.lock().unwrap(), [0]);
+    assert_eq!(*secondary.counts.lock().unwrap(), [0, 0]);
+    assert!(
+        primary.events.lock().unwrap().is_empty() && secondary.events.lock().unwrap().is_empty()
+    );
+    let (tx, writes) = source.begin();
+    writes
+        .add(1, vec![2], None, Cancellation::default())
+        .await
+        .unwrap();
+    commit(&tx).await;
+    assert_eq!(store.count(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1608,6 +1727,29 @@ async fn volatile_copy_pins_the_prepare_generation_before_perform_or_complete() 
     for stream in [updated, capture()] {
         assert_eq!(rows(stream).await, [(1, second, 9)]);
     }
+    let (tx, writes) = f.begin();
+    writes
+        .add(3, vec![3], None, Cancellation::default())
+        .await
+        .unwrap();
+    let third = commit(&tx).await;
+    store.prepare_checkpoint(third).unwrap();
+    store.clear(None, Cancellation::default()).await.unwrap();
+    store
+        .perform_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    store
+        .complete_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    assert_eq!(store.count(), 0);
+    let prior = capture();
+    store
+        .prepare_checkpoint(f.owner.get_last_committed_sequence_number().unwrap())
+        .unwrap();
+    assert!(rows(capture()).await.is_empty());
+    assert_eq!(rows(prior).await, [(1, second, 9), (3, third, 3)]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

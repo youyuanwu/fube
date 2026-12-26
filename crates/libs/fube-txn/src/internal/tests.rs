@@ -37,8 +37,8 @@ fn state_provider_manager(
 fn transaction_state_manager(
     manager: &dyn ITransactionStateManager,
     transaction: Arc<Transaction>,
-    atomic: Arc<dyn AtomicOperation>,
-    atomic_redo: Arc<dyn AtomicRedoOperation>,
+    atomic: Arc<AtomicOperation>,
+    atomic_redo: Arc<AtomicRedoOperation>,
     context: Arc<dyn OperationContext>,
     data: OperationData,
 ) {

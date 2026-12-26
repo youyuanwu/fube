@@ -292,7 +292,7 @@ pub(crate) trait ITransactionStateManager: Send + Sync + 'static {
     /// [completion](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/loggingreplicator/TransactionManager.cpp#L480-L527).
     fn add_atomic_operation(
         &self,
-        atomic_operation: Arc<dyn AtomicOperation>,
+        atomic_operation: Arc<AtomicOperation>,
         state_provider_id: StateProviderId,
         metadata: Option<OperationData>,
         undo: Option<OperationData>,
@@ -309,7 +309,7 @@ pub(crate) trait ITransactionStateManager: Send + Sync + 'static {
     /// [completion](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/loggingreplicator/TransactionManager.cpp#L480-L527).
     fn add_atomic_redo_operation(
         &self,
-        atomic_redo_operation: Arc<dyn AtomicRedoOperation>,
+        atomic_redo_operation: Arc<AtomicRedoOperation>,
         state_provider_id: StateProviderId,
         metadata: Option<OperationData>,
         redo: Option<OperationData>,

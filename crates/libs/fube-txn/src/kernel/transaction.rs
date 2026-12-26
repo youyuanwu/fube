@@ -111,11 +111,16 @@ impl Transaction {
     pub(crate) fn create(
         manager: Weak<dyn ITransactionManager>,
         primary: bool,
+        kind: identity::IdentityKind,
         retry: Arc<RetryRuntime>,
     ) -> Result<Arc<Self>> {
+        let id = identity::generate()?;
         Ok(Self::allocate(
             Some(manager),
-            identity::generate()?,
+            match kind {
+                identity::IdentityKind::Ordinary => id,
+                identity::IdentityKind::Atomic => -id,
+            },
             primary,
             retry,
         ))
@@ -169,7 +174,7 @@ impl Transaction {
             .ok_or_else(|| Status::InvalidOperation.error())
     }
 
-    fn manager(&self) -> Result<Arc<dyn ITransactionManager>> {
+    pub(crate) fn manager(&self) -> Result<Arc<dyn ITransactionManager>> {
         self.manager
             .as_ref()
             .and_then(Weak::upgrade)
@@ -359,17 +364,19 @@ impl TransactionBase for Transaction {
         if self.is_disposed() {
             return Ok(());
         }
-        let transaction = self.shared()?;
-        let abort = self.state.dispose_begin_abort(|| {
-            let version = self.visibility.load(Ordering::Acquire);
-            if version == -1 {
-                Ok(())
-            } else {
-                self.manager()?.unregister(version)
+        if !self.get_is_atomic_operation() {
+            let transaction = self.shared()?;
+            let abort = self.state.dispose_begin_abort(|| {
+                let version = self.visibility.load(Ordering::Acquire);
+                if version == -1 {
+                    Ok(())
+                } else {
+                    self.manager()?.unregister(version)
+                }
+            });
+            if abort.is_ok() {
+                transaction.start_abort();
             }
-        });
-        if abort.is_ok() {
-            transaction.start_abort();
         }
         let locks = self.locks.lock().expect("locks poisoned");
         for (index, context) in locks.iter().enumerate() {
@@ -539,29 +546,31 @@ impl Transaction {
     }
 }
 
-#[cfg(test)]
-impl crate::AtomicOperation for Transaction {
-    fn add_operation(
-        &self,
-        _: Option<OperationData>,
-        _: Option<OperationData>,
-        _: Option<OperationData>,
-        _: StateProviderId,
-        _: Option<Arc<dyn OperationContext>>,
-    ) -> ApiFuture<'_, ()> {
-        Box::pin(async { Err(Status::NotImplemented.error()) })
-    }
-}
-
-#[cfg(test)]
-impl crate::AtomicRedoOperation for Transaction {
-    fn add_operation(
-        &self,
-        _: Option<OperationData>,
-        _: Option<OperationData>,
-        _: StateProviderId,
-        _: Option<Arc<dyn OperationContext>>,
-    ) -> ApiFuture<'_, ()> {
-        Box::pin(async { Err(Status::NotImplemented.error()) })
+impl Transaction {
+    pub(super) fn atomic(
+        self: Arc<Self>,
+        submit: impl FnOnce() -> Result<ApiFuture<'static, i64>>,
+    ) -> ApiFuture<'static, i64> {
+        if !self.primary || self.is_disposed() || !self.get_is_atomic_operation() {
+            return Box::pin(async { Err(Status::TransactionNotActive.error()) });
+        }
+        if let Err(error) = self.state.begin_atomic_operation() {
+            return Box::pin(async move { Err(error) });
+        }
+        let admitted = submit();
+        own(Box::pin(async move {
+            let result = match admitted {
+                Ok(completion) => completion.await,
+                Err(error) => Err(error),
+            };
+            match &result {
+                Ok(_) => self.state.commit_successful(),
+                Err(error) if crate::is_retriable_admission_error(error) => {
+                    self.state.atomic_retry()
+                }
+                Err(_) => self.state.commit_faulted(),
+            }
+            result
+        }))
     }
 }

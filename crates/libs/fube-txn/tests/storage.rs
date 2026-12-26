@@ -103,6 +103,54 @@ fn end(transaction_id: i64, committed: bool) -> RecordData {
 }
 
 #[test]
+fn atomic_frames_omit_only_redo_only_undo_and_fence_tail_cuts() {
+    let (_file, mut container) = File::new();
+    let atomic = |transaction_id, redo_only, undo| RecordData::Atomic {
+        transaction_id,
+        redo_only,
+        operation: Operation {
+            undo,
+            ..Default::default()
+        },
+    };
+    let (redo, undoable) = {
+        let mut writer = PhysicalLogWriter::create(&mut container, STREAM).unwrap();
+        for id in [0, 1, i64::MIN] {
+            assert!(writer.append(atomic(id, false, None)).is_err());
+        }
+        let empty = OperationData::new(vec![]).unwrap();
+        assert!(writer.append(atomic(-1, true, Some(empty))).is_err());
+        let redo = writer.append(atomic(-1, true, None)).unwrap();
+        let undoable = writer.append(atomic(-2, false, None)).unwrap();
+        assert_eq!((redo.lsn, undoable.lsn), (2, 3));
+        assert!(redo.parent.is_none() && undoable.parent.is_none());
+        assert_eq!(
+            undoable.next_position - undoable.position,
+            redo.next_position - redo.position + 4
+        );
+        writer.flush().unwrap();
+        (redo, undoable)
+    };
+    assert!(PhysicalLogWriter::truncate_tail(&mut container, STREAM, 1).is_err());
+    {
+        let reader = PhysicalLogReader::new(container.recovered_logical_stream(STREAM).unwrap());
+        assert_eq!(reader.read_at(redo.position).unwrap().unwrap(), redo);
+        assert_eq!(
+            reader.read_at(undoable.position).unwrap().unwrap(),
+            undoable
+        );
+        assert!(replay_plan(&reader).info().pending.is_empty());
+    }
+    PhysicalLogWriter::truncate_tail(&mut container, STREAM, 2).unwrap();
+    let reader = PhysicalLogReader::new(container.recovered_logical_stream(STREAM).unwrap());
+    let plan = replay_plan(&reader);
+    assert_eq!(
+        (plan.info().tail_lsn, plan.info().last_atomic_redo_lsn),
+        (2, 2)
+    );
+}
+
+#[test]
 fn recovery_replays_whole_chains_by_commit_and_restores_checkpoint_frontiers() {
     let (file, mut container) = File::new();
     let mut writer = PhysicalLogWriter::create(&mut container, STREAM).unwrap();

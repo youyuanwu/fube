@@ -53,11 +53,11 @@ impl<K: Ord + 'static> Disk<K> {
     }
 }
 
-#[derive(Clone, Copy)]
 pub(crate) enum Action {
     Open,
     Perform,
     Complete,
+    Restore(std::path::PathBuf),
     Recover,
     Remove,
 }
@@ -203,7 +203,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
                 // Accepted disk work can outlive observation of the callback.
                 let _prime = prime;
                 check_cancel(&cancel)?;
-                store.run_disk_action(action)
+                store.run_disk_action(action, &cancel)
             })
             .await
     }
@@ -240,7 +240,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
         Ok(())
     }
 
-    fn run_disk_action(&self, action: Action) -> Result<()> {
+    fn run_disk_action(&self, action: Action, cancel: &Cancellation) -> Result<()> {
         if matches!(action, Action::Open) {
             return self.open_disk();
         }
@@ -265,7 +265,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
             drop(disk.consolidation.take());
             return disk.manager.remove_state();
         }
-        let result = self.checkpoint_work(&mut disk, action, cold);
+        let result = self.checkpoint_work(&mut disk, action, cold, cancel);
         let mut state = self.state.lock().unwrap();
         if matches!(state.phase, Phase::Closed) {
             return result.and(Err(Error::Closed));
@@ -274,8 +274,17 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
         result
     }
 
-    fn checkpoint_work(&self, disk: &mut Disk<K>, action: Action, cold: bool) -> Result<()> {
+    fn checkpoint_work(
+        &self,
+        disk: &mut Disk<K>,
+        action: Action,
+        cold: bool,
+        cancel: &Cancellation,
+    ) -> Result<()> {
         match (action, cold, &disk.stage) {
+            (Action::Restore(directory), true, Stage::Idle) if !self.worker.is_removing_state() => {
+                disk.manager.restore(&directory, cancel)
+            }
             (Action::Complete, true, Stage::Idle) => disk
                 .manager
                 .publish_checkpoint(self.worker.is_completing_copy(), None),
@@ -298,30 +307,40 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
                 Ok(())
             }
             (Action::Perform, false, Stage::Prepared(lsn)) => {
-                if disk.merge.is_none() {
+                let lsn = *lsn;
+                let frozen = self.state.lock().unwrap().versions.prepared()?;
+                if frozen.clear_lsn.is_some() {
+                    disk.cancel_consolidation()?;
+                    if let Some(merge) = disk.merge.take() {
+                        disk.manager.discard_merge(merge);
+                    }
+                    disk.merge = Some(disk.manager.clear_prefix()?);
+                } else if disk.merge.is_none() {
                     disk.merge = Task::process(&mut disk.consolidation)?;
                 }
-                let delta = {
-                    let frozen = self.state.lock().unwrap().versions.prepared()?;
-                    frozen.checkpoint_delta()?
-                };
+                let delta = frozen.checkpoint_delta()?;
+                drop(frozen);
                 let file = disk.manager.stage_checkpoint(
-                    *lsn,
+                    lsn,
                     &delta,
                     &Serialized,
                     false,
                     disk.merge.as_ref(),
                 )?;
                 let owner = self.owner()?;
-                {
+                let cleared_after_prepare = {
                     let mut state = self.state.lock().unwrap();
                     if !state.ready() {
                         return Err(Error::Closed);
                     }
-                    state.versions.append_delta(owner.as_ref(), self.id)?;
-                    self.watch_snapshots(&mut state.versions);
-                }
-                if let Some(file) = file {
+                    let cleared = state.versions.discard_pre_clear_delta();
+                    if !cleared {
+                        state.versions.append_delta(owner.as_ref(), self.id)?;
+                        self.watch_snapshots(&mut state.versions);
+                    }
+                    cleared
+                };
+                if let Some(file) = file.filter(|_| !cleared_after_prepare) {
                     self.bind_delta(&file)?;
                 }
                 if disk.consolidation.is_none() {
@@ -331,7 +350,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
                         disk.consolidation = Some(self.start_consolidation(work, Some(merge))?);
                     }
                 }
-                self.state.lock().unwrap().performed_lsn = Some(*lsn);
+                self.state.lock().unwrap().performed_lsn = Some(lsn);
                 disk.stage = Stage::Performed;
                 Ok(())
             }

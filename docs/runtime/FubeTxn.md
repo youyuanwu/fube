@@ -1,6 +1,6 @@
 # Fube Txn: Service Fabric V2 transactional replicator
 
-`fube-txn` ports Service Fabric's ordinary transaction, logging and state
+`fube-txn` ports Service Fabric's ordinary and atomic transaction, logging and state
 provider algorithms to Rust. It runs **volatile stateful replicas**,
 [KTL primaries](#local-ktl-primary) and [KTL secondaries](#durable-secondary-build)
 on the [classic V1 replicator](FubeData.md).
@@ -134,6 +134,7 @@ quorum, provider Apply, snapshot visibility and stable progress are distinct.
 | Second write | Log Begin for the cached write, then Operation for the new write. |
 | Further writes | Log individual Operations. Independent transactions may interleave. |
 | Commit or abort a logged chain | Log End with the decision. Only a committed chain reaches provider Apply. |
+| Atomic or atomic redo-only write | Log one Operation with a negative transaction ID. Its LSN is the commit LSN. |
 
 The first write requires a primary transaction and checks the provider ID
 and the transaction's own pending deletion, not partition write status.
@@ -241,6 +242,30 @@ owner. The immutable record, transaction ID, creation role and chain links
 remain available for stable bookkeeping and copy. Thus retained log history
 alone cannot exhaust the 16 live owners before the first checkpoint.
 
+### Atomic operations
+
+`create_atomic_operation` and `create_atomic_redo_operation` return concrete
+`Arc<AtomicOperation>` and `Arc<AtomicRedoOperation>` handles, not trait
+objects. Both implement `TransactionBase` but not `ITransaction`. Call
+`add_operation` once and dispose the handle after completion, including on
+error. There is no Commit or Abort step. Both require primary creation and
+live write access. They target an existing provider, not registry changes.
+
+The [atomic handles](../../crates/libs/fube-txn/src/transaction.rs) follow
+`common/AtomicOperation.cpp:63-118` and `AtomicRedoOperation.cpp:65-120`.
+The operation enters Committing before admission. It waits for Apply,
+replication and Unlock invocation, then becomes Committed on success.
+Dropping the observer does not cancel accepted work. A retriable rejection
+does not loop: SF's `TransactionStateMachine::OnAtomicOperationRetry` leaves
+the state Committing rather than assigning Active. Other attempted-operation
+failures fault the handle. Disposal does not submit an ordinary abort.
+
+`RecordData::Atomic` represents the same OperationLogRecord on KTL, with
+no parent and no pending transaction chain. Undo-capable operations include
+the nullable undo field; redo-only records omit it entirely. Recovery
+restores the absolute transaction ID high-water mark and replays each
+uncovered atomic record at its own LSN.
+
 ### Change handlers
 
 The [replicator](../../crates/libs/fube-txn/src/replicator.rs) accepts one
@@ -255,7 +280,8 @@ The State Manager passes `TransactionBase` to the provider and borrows
 `ITransaction` for change handlers from that same object. Neither path
 requires a downcast or a second lookup by ID. This is
 the Rust equivalent of SF's interface casts in `StateManager.cpp:5846`
-and `OperationProcessor.cpp:628`. Atomic records remain unsupported.
+and `OperationProcessor.cpp:628`. Atomic records receive provider Apply and
+Unlock but do not emit ordinary transaction commit notifications.
 
 - **State Manager:** `on_added` and `on_removed` report only roots during
   registry Apply, before Unlock. Duplicate redo is silent. False-progress
@@ -713,7 +739,14 @@ checks those epochs against the recovered progress vector and continues its
 existing writer. Neither None nor Partial replaces the log or recopies providers.
 
 If the target advanced beyond the source's branch point, or made progress
-in an epoch unknown to the source, the source selects FalseProgress. It pins
+in an epoch unknown to the source, the source normally selects FalseProgress.
+The KTL target advertises its last redo-only atomic LSN in CopyContext.
+If that LSN is strictly above the proposed cut, the source selects Full
+instead (`CopyModeResult.cpp:75-94`). The target also rejects such a cut
+before undoing any later operations. An undo-capable atomic record uses
+its own metadata, undo data and commit LSN during rollback.
+
+FalseProgress pins
 the same range as Partial, starting at the earlier branch point. The native
 version-1 header uses stage **5**, followed by a separate operation containing
 the source starting LSN (little-endian i64) and a four-byte stage-5 trailer
@@ -919,6 +952,45 @@ registry or replica folder is not recreated. The restart tests exercise
 process exit after the marker, provider removal, registry cleanup and
 directory deletion, and verify that sibling replicas survive.
 
+### State Manager checkpoint backup and restore
+
+The [State Manager transfer](../../crates/libs/fube-txn/src/kernel/state_manager/backup.rs)
+implements the provider and registry phase of SF backup and restore. It is
+internal: this phase alone cannot recover the log or report a successful
+replica restore through the public API.
+
+Backup takes the copy/backup consistency lock and then the shared State
+Manager API lock (`BackupManager.cpp:905-985`). It serializes the checkpoint
+snapshot, **not** the live name map after redo, to `backup.chkpt`. The
+registry contains retained deletes as well as active metadata. Only active
+providers, including children, receive a
+[checkpoint backup](FubeStore.md#provider-checkpoint-backup-and-restore)
+in their decimal provider-ID directories. The dispatcher waits for all
+started providers before returning a failure. The caller must discard a
+failed backup, even if the registry file is already present.
+
+Restore replaces state **in place** on a quiescent persisted replica in
+Unknown role. It validates the registry and active directories before
+starting destructive work. The [restore token](../../crates/libs/fube-txn/src/kernel/backup_manager.rs)
+is an empty, synced file at
+`<work>/restore/<hyphenated-partition-guid>/<replica-id>/restore.token`.
+As in `StateManager.cpp:1558-1701`, old providers receive None, RemoveState
+and Close. The manager resets metadata, consumes `backup.chkpt` and
+initializes the restored hierarchy. Fube re-encodes the registry with the
+destination identity so ordinary Open retains strict identity checks.
+Rebuild precedes Open. All active RestoreCheckpoint calls finish before
+RecoverCheckpoint starts. A failed restore aborts opened providers.
+
+The token remains until log recovery and promotion finish. While it is
+pending the replica cannot admit transactions, serve copy or change roles.
+If the process exits, the next Open follows
+`LoggingReplicatorImpl.cpp:251-335` and `StateManager.cpp:3104-3155`:
+discard this replica's old log, bootstrap a fresh one, open and remove
+leftover provider state without replaying it, and recover an empty registry.
+Only then delete the token. Failed cleanup leaves it for another Open.
+This is distinct from finishing an interrupted ordinary checkpoint or
+rolling back a Full-copy alias switch.
+
 ### Standalone checkpoint recovery
 
 [`PhysicalLogReader::recover`](../../crates/libs/fube-txn/src/storage/recovery.rs)
@@ -1099,8 +1171,15 @@ sentinel (`TRConfigMacros.h`, `TransactionalReplicatorSettings::GetMinLogSizeInM
 Rust does not rescale explicit settings or guarantee progress at exhaustion:
 pending transactions and pinned readers can still prevent reclamation.
 
-Unsupported in the runtime: atomic and redo-only execution, managed formats,
-backup/restore and Reliable Collections.
+[Reliable State Manager](FubeStore.md#reliable-state-manager) uses the V2
+provider map for typed dictionary registration, lookup and removal.
+[Reliable Dictionary](FubeStore.md#reliable-dictionary) uses these transactions
+through TStore. [State Manager checkpoint transfer](#state-manager-checkpoint-backup-and-restore)
+does not yet include V2 log backup, upload, incremental chains or restored
+log replay. Public replica-level backup/restore, managed formats and queue
+collections remain unsupported.
+See the [runtime roadmap](Roadmap.md#priority-1-replica-backup-and-restore)
+for the remaining backup and restore milestones.
 [Dictionary notifications](FubeStore.md#dictionary-change-notifications) are
 provider callbacks, not replicator change handlers. The model-host failover
 tests do not establish native SF deployment or data-loss recovery.

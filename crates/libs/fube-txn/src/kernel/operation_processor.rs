@@ -228,6 +228,9 @@ impl OperationProcessor {
     }
 
     fn notify_commit(&self, node: &RecordNode) -> Result<()> {
+        if node.record().is_atomic() {
+            return Ok(());
+        }
         let handler = self.change_handler.lock().unwrap().clone();
         if let Some(handler) = handler {
             let source = self
@@ -426,8 +429,7 @@ impl OperationProcessor {
             ProcessingRole::Recovery => ApplyContext::RecoveryRedo,
             ProcessingRole::Inactive => return Err(Status::InvalidOperation.error()),
         };
-        let single = matches!(node.record().kind, RecordKind::Begin { single: true, .. });
-        if role == ProcessingRole::Primary || !single {
+        if role == ProcessingRole::Primary || matches!(node.record().kind, RecordKind::End { .. }) {
             node.transaction()
                 .expect("operation has transaction")
                 .set_commit_sequence_number(node.lsn())?;
@@ -488,10 +490,7 @@ impl OperationProcessor {
     }
 
     fn unlock_contexts(&self, node: &Arc<RecordNode>) -> Result<()> {
-        if !matches!(
-            node.record().kind,
-            RecordKind::Begin { single: true, .. } | RecordKind::End { .. }
-        ) {
+        if !node.record().is_terminal_transaction() {
             return Ok(());
         }
         self.unlock_chain(node, false)?;

@@ -2351,13 +2351,13 @@ async fn provider_role_callback_readiness_fence_and_native_transient_write_acces
 async fn failed_replication_flush_never_acks_and_invalid_copy_batch_preflights_all() {
     enum Failure {
         LiveFlush,
-        UnsupportedCopy,
+        MissingMetadata,
         CopyGap,
     }
     for root in [false, true] {
         for failure in [
             Failure::LiveFlush,
-            Failure::UnsupportedCopy,
+            Failure::MissingMetadata,
             Failure::CopyGap,
         ] {
             let partition = uuid::Uuid::new_v4();
@@ -2376,7 +2376,7 @@ async fn failed_replication_flush_never_acks_and_invalid_copy_batch_preflights_a
                         kind: RecordKind::Operation {
                             transaction_id: -601,
                             redo_only: true,
-                            metadata: Some(super::named::encode(10, None).unwrap()),
+                            metadata: None,
                             redo: Some(payload(2)),
                             undo: None,
                         },

@@ -47,6 +47,147 @@ rollback. `None` is an infinite timeout; zero allows an immediate lock attempt.
 Use finite timeouts for competing upgrades or transactions taking keys in
 different orders. There is no deadlock detector.
 
+## Reliable State Manager
+
+For typed dictionary registration, use the
+[Reliable State Manager](../../crates/libs/fube-rc/src/state_manager.rs) instead
+of calling `root.add` directly. Configure `ReliableStateFactory` **before Open**
+on every replica. Pass the same `Arc` to V2 and the manager:
+
+```rust
+use fube_rc::{BufferSerializer, Int32Serializer, ReliableStateFactory, ReliableStateManager};
+use std::sync::Arc;
+
+let mut schemas = ReliableStateFactory::default();
+schemas.register_dictionary("IntBuffer.v1", Arc::new(Int32Serializer), Arc::new(BufferSerializer))?;
+schemas.register_dictionary("IntInt.v1", Arc::new(Int32Serializer), Arc::new(Int32Serializer))?;
+let schemas = Arc::new(schemas);
+let root = TransactionalReplicator::create(
+    partition, integration, endpoint, settings, schemas.clone(), data_loss, txn_settings,
+)?;
+let manager = ReliableStateManager::new(root.clone(), schemas);
+let dictionary = manager.get_or_add_dictionary::<i32, Vec<u8>>(
+    "fabric:/store", Default::default(),
+).await?;
+```
+
+The schema table maps each Rust dictionary type to one versioned provider
+type name and serializer pair. Only the name travels in V2 metadata; the
+same mapping must be available for replay, copy and recovery. Duplicate
+types or names and unknown incoming schemas are errors. This replaces
+managed `StateManagerTypeCache.cs` reflection, not V2's live provider map.
+
+The operations follow `Microsoft.ServiceFabric.Data.Impl/ReliableStateManagerImpl.cs:123-136,169-327,416-449`:
+
+- Pass a URI directly. For SF's distinct string-name overload, use
+  `ReliableStateManager::uri_for_name("a/b")` to obtain `urn:a%2Fb`.
+  The string overload reserves the `urn:` prefix.
+- `try_get_dictionary` returns `None` only for a missing name. A type mismatch,
+  invalid name or unreadable replica is an error. `create_enumerator` snapshots
+  active roots. Both use V2 visibility: pending additions are hidden and a
+  pending removal stays visible until Apply.
+- `get_or_add_dictionary_in` and `remove_in` take a caller-owned transaction
+  from `create_transaction`. A newly created handle refers to the actual
+  pending provider; commit the registration before accessing its data. Abort
+  on failure and always dispose, even on a hit: V2 holds name locks until
+  disposal. `remove_in` reports an error for a missing name.
+- `get_or_add_dictionary` and `remove` own their transaction through commit
+  and disposal, even if the caller drops the future after submission. The
+  four-second default timeout applies to the registry operation, not commit.
+  Cancellation is checked before submission and passed to V2; it does not
+  interrupt an in-progress name-lock wait or imply rollback.
+- The manager's change-handler setters use the existing V2 state-manager and
+  transaction handler slots. They do not create a second notification stream.
+
+## Reliable Dictionary
+
+[fube-rc](../../crates/libs/fube-rc/src/lib.rs) implements
+the point and ordered enumeration subset of SF's `IReliableDictionary`.
+A dictionary is a typed handle to a TStore, not another provider or log.
+For an already registered store, lookup also works directly through V2:
+
+```rust
+use fube_rc::{LockMode, ReliableDictionary};
+use fube_txn::{ITransaction, ITransactionManager, TransactionBase};
+
+let dictionary = ReliableDictionary::<i32, Vec<u8>>::get(root.as_ref(), "fabric:/store")?;
+let tx = root.create_transaction()?;
+let result = async {
+    let value = dictionary.get_or_add(tx.clone(), 7, |_| Ok(vec![1]), Default::default()).await?;
+    let current = dictionary.try_get_value(tx.clone(), &7, LockMode::Default, Default::default()).await?;
+    assert_eq!(current, Some(value));
+    tx.commit().await
+}.await;
+let disposal = tx.dispose();
+result?;
+disposal?;
+```
+
+The API follows `Microsoft.ServiceFabric.Data.Impl/Collections/DistributedDictionary.cs`
+and `IsolationHelper.cs`. `OperationOptions` supplies the four-second default
+timeout and a cancellation token. `None` means infinite. Rust factories
+return `Result<V>` and take a borrowed key; the update factory receives the
+old value by ownership. Use `move |_| Ok(value)` for a constant factory.
+
+- `try_get_value` and `contains_key` select repeatable reads for transactions
+  created on a primary and snapshots otherwise. `LockMode::Update` requests
+  an update grant only for repeatable reads. The next point read sets its own
+  mode even when reusing a session.
+- `count` is best effort. `get_count` enumerates snapshot keys without loading
+  values. `create_enumerator` returns ordered key/value pairs at the transaction's
+  snapshot, not the version LSNs exposed by the underlying TStore cursor.
+- `add` reports a duplicate as a conflict; `try_add` returns false only for a
+  duplicate. `try_update` uses typed `PartialEq`, not a version comparison.
+  `try_remove` returns the prior value, or `None` for an absent key.
+- `get_or_add` requires write access even on a hit. It takes Update first
+  and converts to Exclusive on a miss using the remaining key-lock budget.
+  `add_or_update` chooses one factory under Exclusive; `set` uses the same
+  insert/replace path. A factory error releases the store session only when
+  it has no pending writes. Do not reenter a transaction from its factory.
+
+These [write operations](../../crates/libs/fube-store/src/transaction/write.rs)
+follow managed `ReplicatedStore/DifferentialStore/TStore.cs:1026-1151,1499-1894,2131-2340,5460-5474,6037-6190`.
+They use the existing native-style TStore lock budgets, write set and
+replication retry loop. A retry reuses serialized data without rerunning
+the factory. Dictionary [change notifications](#dictionary-change-notifications)
+share the provider's handler and mask. To observe recovery Rebuild, attach
+the handler during factory creation, before the dictionary is resolved.
+
+This is a Rust API over native-shaped storage, not managed format compatibility.
+Run `cargo test --locked -p fube-rc -- --test-threads=1` for the
+[public replica tests](../../crates/libs/fube-rc/tests/dictionary.rs).
+The [KTL restart test](../../crates/libs/fube-rc/tests/dictionary/persistence.rs)
+checkpoints two dictionary schemas, clears one dictionary, commits new
+values across dictionaries and exits without Close. After reopening and
+verifying checkpoint and redo values, it removes two dictionaries and
+reuses one URI with a different value type.
+A second process exit and reopen verify that the deleted name stays absent,
+the replacement has only its own data, and new writes commit.
+
+### Clear
+
+`dictionary.clear(Default::default()).await?` takes no caller transaction.
+Following managed `TStore.cs:1195-1311,4841-4865,5354-5397`, it takes the
+exclusive store lock and submits one [atomic redo-only operation](FubeTxn.md#atomic-operations),
+even for an empty dictionary. Dispose any transaction holding a shared
+store lock first. Timeout and cancellation apply to acquiring the lock,
+not to the outcome of an admitted write. There is no replication retry.
+Dropping the observer does not release the lock ahead of completion.
+
+The [Clear operation](../../crates/libs/fube-store/src/transaction/clear.rs)
+uses modification code 5, a negative transaction ID, no key segment, and
+zero value segment counts. Apply resets the live differential, consolidated
+state, snapshots and count without enumerating keys or emitting removes.
+Secondary and recovery Apply acquire their own exclusive grant.
+
+Prepare fixes the checkpoint boundary (`TStore.cs:4200-4379,4461-4523`).
+If Clear follows Prepare, Perform still publishes the earlier delta without
+installing it into the cleared live store. The first Prepare after Clear
+includes only subsequent writes. Complete retires all earlier checkpoint
+pairs, keeping them available to pinned copy readers. With no later writes,
+the new metadata table is empty. Volatile copy likewise retains its old
+view until the next Prepare.
+
 ## Native semantics and ownership
 
 | Native source | Rust behavior |
@@ -297,7 +438,9 @@ while cursor.move_next(Cancellation::default()).await? {
 
 The [cursors](../../crates/libs/fube-store/src/transaction/enumeration.rs)
 follow `Store.h:4708-4855`, `StoreKeysEnumerator.h` and
-`StoreKeyValueEnumerator.h`. Creation registers or reuses the transaction's
+`StoreKeyValueEnumerator.h`. Cursors own a binding to the same transaction
+and lease rather than borrowing the temporary view that created them.
+Creation registers or reuses the transaction's
 visibility LSN and captures the in-range write-set keys. Each advance merges
 these with active, frozen, consolidated and pinned keys, resolving duplicates and deletions in
 favor of local writes. Key-only advancement is synchronous and does not decode
@@ -342,7 +485,8 @@ Each replica can register one [IDictionaryChangeHandler](../../crates/libs/fube-
 per store. Use `set_dictionary_change_handler(Some(handler))` to register
 or replace it and `None` to detach it. `set_dictionary_change_handler_mask`
 selects events using the native `DictionaryChangeEventMask` bits. The default
-is `ALL`; `CLEAR` is reserved and does not enable a Clear operation.
+is `ALL`. `CLEAR` selects `on_cleared(commit_lsn)`, one event after the
+count resets, following managed `NotifyDictionaryClearEventArgs`.
 
 Add, Update and Remove run **during Apply**, before Unlock. Each operation
 reports its own key and value, the transaction, the commit LSN and whether
@@ -410,6 +554,29 @@ remain authoritative on disk until V2 promotes the copy log. The first
 Complete can publish a lower checkpoint LSN across histories. Cold Complete
 uses the same exception only when V2 identifies interrupted first-checkpoint
 publication; ordinary Complete still rejects regression.
+
+### Provider checkpoint backup and restore
+
+The [file transfer](../../crates/libs/fube-store/src/checkpoint/metadata/backup.rs)
+follows SF `Store.h:971-1249`. These callbacks apply to persisted providers
+only. They do not initiate a checkpoint, replay the log, or back up a replica.
+
+- `backup_checkpoint` takes an existing empty provider-specific directory.
+  It pins the published table and copies `current_metadata.sfm` and exactly
+  its referenced `.sfk` and `.sfv` pairs, preserving filenames and bytes.
+  Neither pending Perform output nor newer committed writes are included.
+  Before the first nonempty checkpoint, only the empty metadata file is copied.
+- `restore_checkpoint` runs **after Open and before RecoverCheckpoint** on a
+  fresh provider with an empty work directory. It checks the metadata and
+  every referenced file, leaving the backup intact. RecoverCheckpoint still
+  owns index validation and Rebuild; serialized values remain lazy.
+
+Both paths run on the provider worker and check cancellation between bounded
+copies. Unlike SF's direct metadata copy, Fube stages the metadata and syncs
+the copied pairs before publishing it. A pre-publication failure cleans up
+only files created by that attempt. An uncertain publication requires
+recovery, not another restore over the same directory. As with normal
+checkpoints, use trusted directories and private, single-link regular files.
 
 ### Sweeping persisted values
 
@@ -746,4 +913,4 @@ demoted replica recovers a write from the new primary. The [primary loss
 workload](FubeTxn.md#persisted-primary-loss) checks a commit by the two
 survivors before the failed primary rejoins. These runs do not
 establish mixed-native provider interoperability.
-`NoLock` and `ReadPast` hints, backup and restore are not implemented.
+`NoLock`, `ReadPast`, and replica-level V2 backup and restore are not implemented.

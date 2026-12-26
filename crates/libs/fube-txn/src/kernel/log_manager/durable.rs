@@ -548,6 +548,21 @@ fn data(kind: &RecordKind) -> Result<RecordData> {
         },
         RecordKind::Operation {
             transaction_id,
+            redo_only,
+            metadata,
+            redo,
+            undo,
+        } if transaction_id < 0 => RecordData::Atomic {
+            transaction_id,
+            redo_only,
+            operation: Operation {
+                metadata,
+                redo,
+                undo,
+            },
+        },
+        RecordKind::Operation {
+            transaction_id,
             redo_only: false,
             metadata,
             redo,

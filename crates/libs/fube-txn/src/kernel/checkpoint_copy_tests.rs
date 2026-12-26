@@ -2480,12 +2480,18 @@ fn pv_selection_validates_grouped_prefix_before_none_and_exact_partial_cases() {
     );
     let mut pressure = target.clone();
     pressure.tail = 6;
+    pressure.atomic_redo = 5;
     assert_eq!(
         find_copy_mode(&source, &pressure).unwrap(),
         CopyMode::FalseProgress {
             source: 5,
             target: 6
         }
+    );
+    pressure.atomic_redo = 6;
+    assert_eq!(
+        find_copy_mode(&source, &pressure).unwrap(),
+        CopyMode::Full(FullReason::AtomicRedo)
     );
     pressure.head = 6;
     assert_eq!(

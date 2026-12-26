@@ -97,7 +97,7 @@ pub(crate) struct CheckpointCoordinator {
     state_manager: Arc<dyn IStateProviderManager>,
     io: Arc<dyn CheckpointIo>,
     faults: Arc<FaultState>,
-    api_lock: tokio::sync::Mutex<()>,
+    api_lock: Arc<tokio::sync::Mutex<()>>,
     consistency_lock: Arc<tokio::sync::Mutex<()>>,
     pending: Mutex<Option<Arc<CheckpointActivity>>>,
 }
@@ -114,6 +114,7 @@ impl CheckpointCoordinator {
             io,
             faults,
             Arc::new(tokio::sync::Mutex::new(())),
+            Arc::new(tokio::sync::Mutex::new(())),
         )
     }
     pub(crate) fn with_consistency(
@@ -121,12 +122,13 @@ impl CheckpointCoordinator {
         io: Arc<dyn CheckpointIo>,
         faults: Arc<FaultState>,
         consistency_lock: Arc<tokio::sync::Mutex<()>>,
+        api_lock: Arc<tokio::sync::Mutex<()>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             state_manager,
             io,
             faults,
-            api_lock: tokio::sync::Mutex::new(()),
+            api_lock,
             consistency_lock,
             pending: Mutex::new(None),
         })

@@ -154,6 +154,25 @@ impl MetadataManager {
         Ok(())
     }
 
+    pub(super) fn check_quiescent(&self) -> Result<()> {
+        let state = self.state.lock().unwrap();
+        if !state.inflight.is_empty() || !state.pending.is_empty() || !state.staged.is_empty() {
+            return Err(Status::InvalidOperation.error());
+        }
+        Ok(())
+    }
+
+    pub(super) fn reset_after_close(&self) -> Result<()> {
+        let empty = Self::initial_state(Vec::new(), &[])?;
+        let providers = {
+            let mut state = self.state.lock().unwrap();
+            *state = empty;
+            std::mem::take(&mut *self.entries.lock().unwrap())
+        };
+        drop(providers);
+        Ok(())
+    }
+
     fn initial_state(
         metadata: Vec<Metadata>,
         providers: &[(i64, Arc<dyn IStateProvider2>)],

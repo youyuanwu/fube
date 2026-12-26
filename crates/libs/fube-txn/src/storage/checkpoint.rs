@@ -8,7 +8,12 @@ mod file;
 
 use super::{CheckpointFiles, PhysicalRecord, RecordData, RecoveryPlan, RegistryMetadata};
 use crate::{Error, Result};
-use std::{fs::File, io::Read, path::Path};
+use std::{
+    fs::{self, File},
+    io::{Read, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::Path,
+};
 use uuid::Uuid;
 
 /// Blocking State Manager registry storage, not a provider factory or replica.
@@ -25,6 +30,59 @@ pub struct StateManagerCheckpoint {
 }
 
 impl StateManagerCheckpoint {
+    pub(crate) fn backup(&self, directory: &Path, rows: &[RegistryMetadata]) -> Result<()> {
+        self.files.check()?;
+        if self.staged.is_some() || fs::read_dir(directory)?.next().transpose()?.is_some() {
+            return Err(Error::InvalidInput(
+                "invalid registry backup boundary or directory",
+            ));
+        }
+        let bytes = file::encode(self.partition, self.replica, self.lsn, rows)?;
+        let mut backup = File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(directory.join("backup.chkpt"))?;
+        backup.write_all(&bytes)?;
+        backup.sync_all()?;
+        File::open(directory)?.sync_all()?;
+        Ok(())
+    }
+
+    pub(crate) fn read_backup(directory: &Path) -> Result<(i64, Vec<RegistryMetadata>)> {
+        let path = directory.join("backup.chkpt");
+        let meta = path.symlink_metadata()?;
+        if !meta.is_file() || meta.nlink() != 1 {
+            return Err(Error::InvalidInput("expected private State Manager backup"));
+        }
+        file::decode(&Self::read_bytes(&path)?, None, 0..=i64::MAX)
+    }
+
+    pub(crate) fn clean_for_restore(&self, directory: &Path) -> Result<()> {
+        self.files.clean_for_removal(directory)
+    }
+
+    // Native RestoreCheckpointAsync consumes backup.chkpt. Rebind its file
+    // identity to the destination without relaxing ordinary reopen checks.
+    pub(crate) fn install_backup(
+        &mut self,
+        directory: &Path,
+        lsn: i64,
+        rows: Vec<RegistryMetadata>,
+    ) -> Result<()> {
+        let bytes = file::encode(self.partition, self.replica, lsn, &rows)?;
+        self.files.write_temporary(&bytes)?;
+        self.files.publish()?;
+        fs::remove_file(directory.join("backup.chkpt"))?;
+        File::open(directory)?.sync_all()?;
+        self.lsn = lsn;
+        self.begin = 0;
+        self.rows = rows;
+        self.staged = None;
+        self.initialized_empty = false;
+        Ok(())
+    }
+
     fn open_files(directory: &Path) -> Result<CheckpointFiles> {
         CheckpointFiles::open(
             directory,
@@ -219,6 +277,15 @@ impl StateManagerCheckpoint {
         replica: i64,
         expected: std::ops::RangeInclusive<i64>,
     ) -> Result<Vec<RegistryMetadata>> {
+        let (_, rows) = file::decode(
+            &Self::read_bytes(path)?,
+            Some((partition, replica)),
+            expected,
+        )?;
+        Ok(rows)
+    }
+
+    fn read_bytes(path: &Path) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
         File::open(path)?
             .take(file::max_size() as u64 + 1)
@@ -226,7 +293,7 @@ impl StateManagerCheckpoint {
         if bytes.len() > file::max_size() {
             return Err(Error::ResourceLimit("State Manager checkpoint size"));
         }
-        file::decode(&bytes, partition, replica, expected)
+        Ok(bytes)
     }
 
     fn read_temporary(&self, lsn: i64) -> Result<Vec<RegistryMetadata>> {

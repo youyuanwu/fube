@@ -111,6 +111,15 @@ pub enum RecordData {
         /// Additional operation.
         operation: Operation,
     },
+    /// A standalone OperationLogRecord, with no parent or subsequent End.
+    Atomic {
+        /// Negative, representable transaction identity.
+        transaction_id: TransactionId,
+        /// If true, the record omits the undo field and cannot be rolled back.
+        redo_only: bool,
+        /// Operation committed at the record's own LSN.
+        operation: Operation,
+    },
     /// End an open transaction.
     End {
         /// Positive transaction identity.

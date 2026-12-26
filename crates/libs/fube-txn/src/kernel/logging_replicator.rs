@@ -174,6 +174,8 @@ type PhysicalInsertionPause = (
     std::sync::mpsc::Receiver<()>,
 );
 pub(crate) struct LoggingReplicator {
+    pub(super) life: tokio::sync::Mutex<()>,
+    pub(super) restoring: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub(crate) physical_insertion_pause: Mutex<Option<PhysicalInsertionPause>>,
     #[cfg(test)]
@@ -224,6 +226,8 @@ impl LoggingReplicator {
         ));
         let faults = state_manager.faults.clone();
         let manager = Arc::new_cyclic(|self_weak| Self {
+            life: tokio::sync::Mutex::new(()),
+            restoring: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             flush_extracted: Mutex::new(None),
             self_weak: self_weak.clone(),
@@ -357,7 +361,11 @@ impl LoggingReplicator {
     }
     pub(crate) fn gate(&self) -> Result<()> {
         let access = self.access.lock().unwrap();
-        if access.application && !access.terminal && !access.faulted {
+        if access.application
+            && !access.terminal
+            && !access.faulted
+            && !self.restoring.load(Ordering::Acquire)
+        {
             Ok(())
         } else {
             Err(Status::ObjectClosed.error())
@@ -598,17 +606,7 @@ impl LoggingReplicator {
         Ok(())
     }
     pub(crate) fn preflight_replay(record: &Record) -> Result<()> {
-        if record.transaction_id().is_some_and(|id| id < 0)
-            || matches!(
-                record.kind,
-                RecordKind::Operation {
-                    redo_only: true,
-                    ..
-                }
-            )
-        {
-            return Err(Status::NotImplemented.error());
-        }
+        record.validate_execution()?;
         // Logical payloads stay opaque in the codec. Execution, including
         // covered-prefix replay, must preflight the native routing format
         // before append/map mutation. Decode-time ID advancement is separate.
@@ -619,8 +617,10 @@ impl LoggingReplicator {
                 .as_ref()
                 .ok_or(Error::InvalidInput("missing native named metadata"))?;
             let (provider, _) = super::named::decode(metadata)?;
-            if provider == 0 {
-                return Err(Error::InvalidInput("empty native provider identity"));
+            if provider == 0
+                || (record.is_atomic() && provider == super::state_manager::REGISTRY_ID)
+            {
+                return Err(Error::InvalidInput("invalid native provider identity"));
             }
         }
         Ok(())

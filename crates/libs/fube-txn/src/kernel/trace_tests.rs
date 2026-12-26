@@ -2067,64 +2067,84 @@ async fn only_delaydelete_apply_skips_and_primary_cannot_undo_false_progress() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn unsupported_atomic_redo_lifecycle_and_unknown_wire_reject_before_admission() {
+async fn atomic_operations_apply_at_their_own_lsn_and_unlock_after_quorum_without_commit_events() {
     let (manager, point) = fixture();
-    assert!(manager.create_atomic_operation().is_err());
-    assert!(manager.create_atomic_redo_operation().is_err());
-    let atomic = Transaction::replay(-900).unwrap();
-    assert!(atomic.get_is_atomic_operation() && atomic.get_is_valid_transaction());
-    code(
-        observe(crate::AtomicOperation::add_operation(
-            atomic.as_ref(),
-            None,
-            None,
-            None,
-            7,
-            None,
-        ))
-        .await,
-        Status::NotImplemented,
+    let atomic = manager.create_atomic_operation().unwrap();
+    let id = atomic.get_transaction_id();
+    assert!(id < 0 && atomic.get_is_atomic_operation());
+    let observer = atomic.add_operation(
+        None,
+        Some(PointProvider::payload(10, 0)),
+        Some(PointProvider::payload(10, 100)),
+        7,
+        None,
     );
+    assert_eq!(log(&manager), [('O', 2, Some(id))]);
+    assert!(manager.map.pending().is_empty() && manager.map.latest(id).is_none());
+    group_tick(&manager);
+    manager.flush(Ok(()));
+    assert!(manager.activity(2).apply.wait().await.is_ok());
+    assert_eq!(atomic.get_state(), TransactionState::Committing);
+    assert_eq!(atomic.get_commit_sequence_number(), 2);
+    assert_eq!(applies(&point), [(2, 2, id)]);
+    assert!(unlocks(&point).is_empty());
+    manager.replication(2, Ok(()));
+    observe(observer).await.unwrap();
+    assert_eq!(atomic.get_state(), TransactionState::Committed);
+    assert_eq!(unlocks(&point).len(), 1);
+    assert!(atomic
+        .add_operation(None, None, None, 7, None)
+        .await
+        .is_err());
+    atomic.dispose().unwrap();
+    assert!(manager.activity(2).node.transaction().is_none());
+    let redo = manager.create_atomic_redo_operation().unwrap();
+    assert!(redo.get_transaction_id() < id);
+    drop(redo.add_operation(None, Some(PointProvider::payload(11, 110)), 7, None));
+    group_tick(&manager);
+    finish(&manager).await;
+    assert_eq!(redo.get_state(), TransactionState::Committed);
+    assert_eq!(redo.get_commit_sequence_number(), 4);
+    assert_eq!(point.versions(11)[0].commit, 4);
+    assert_eq!(unlocks(&point).len(), 2);
+    assert!(manager.notifications().is_empty());
+    redo.dispose().unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn atomic_failure_classification_does_not_retry_or_restore_active() {
+    let (manager, _) = fixture();
+    let atomic = manager.create_atomic_operation().unwrap();
+    manager.script_throttle([Err(Status::ServiceTooBusy.error())]);
     code(
-        observe(crate::AtomicRedoOperation::add_operation(
-            atomic.as_ref(),
-            None,
-            None,
-            7,
-            None,
-        ))
-        .await,
-        Status::NotImplemented,
+        atomic.add_operation(None, None, None, 7, None).await,
+        Status::ServiceTooBusy,
     );
+    assert_eq!(atomic.get_state(), TransactionState::Committing);
+    assert!(atomic
+        .add_operation(None, None, None, 7, None)
+        .await
+        .is_err());
+    atomic.dispose().unwrap();
+    let redo = manager.create_atomic_redo_operation().unwrap();
+    assert!(redo.add_operation(None, None, 999, None).await.is_err());
+    assert_eq!(redo.get_state(), TransactionState::Faulted);
+    redo.dispose().unwrap();
+    assert!(manager.lower.attempts().is_empty());
+    manager.set_role(crate::ReplicaRole::ActiveSecondary);
+    let secondary = manager.create_atomic_operation().unwrap();
+    manager.set_role(crate::ReplicaRole::Primary);
     code(
-        observe(manager.add_atomic_operation(atomic.clone(), None, None, None, 7, None)).await,
-        Status::NotImplemented,
+        secondary.add_operation(None, None, None, 7, None).await,
+        Status::TransactionNotActive,
     );
-    code(
-        observe(manager.add_atomic_redo_operation(atomic.clone(), None, None, 7, None)).await,
-        Status::NotImplemented,
-    );
-    code(
-        observe(manager.state_manager.add_atomic_operation(
-            atomic.clone(),
-            7,
-            None,
-            None,
-            None,
-            None,
-        ))
-        .await,
-        Status::NotImplemented,
-    );
-    code(
-        observe(
-            manager
-                .state_manager
-                .add_atomic_redo_operation(atomic, 7, None, None, None),
-        )
-        .await,
-        Status::NotImplemented,
-    );
+    assert_eq!(secondary.get_state(), TransactionState::Active);
+    secondary.dispose().unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn unsupported_lifecycle_and_unknown_wire_reject_before_admission() {
+    let (manager, point) = fixture();
     point.prepare_checkpoint(1).unwrap();
     code(
         observe(point.open(Cancellation::default())).await,
@@ -2147,17 +2167,9 @@ async fn unsupported_atomic_redo_lifecycle_and_unknown_wire_reject_before_admiss
         .replay_record(OperationData::new(segments).unwrap(), Some(2))
         .is_err());
     assert!(log(&secondary).is_empty() && secondary.map.pending().is_empty());
-    let redo = RecordKind::Operation {
-        transaction_id: -901,
-        redo_only: true,
-        metadata: Some(named::encode(7, None).unwrap()),
-        undo: None,
-        redo: Some(PointProvider::payload(10, 100)),
-    };
-    code(
-        secondary.replay_record(replay_wire(redo, 2), Some(2)),
-        Status::NotImplemented,
-    );
+    assert!(secondary
+        .replay_record(replay_wire(begin_kind(-901, true, 10, 100), 2), Some(2))
+        .is_err());
     assert!(log(&secondary).is_empty());
 }
 

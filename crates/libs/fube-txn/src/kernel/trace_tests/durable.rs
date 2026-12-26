@@ -95,6 +95,7 @@ async fn durable_with_size(
         files,
         checkpoints: manager.checkpoints().unwrap().clone(),
         vector,
+        last_atomic_redo_lsn: 0,
         pending_head: None,
     });
     (manager, point, file)
@@ -790,6 +791,61 @@ async fn divergent_secondary() -> (Arc<LoggingReplicator>, Arc<PointProvider>, F
     assert_eq!(point.versions(1).len(), 2);
     assert_eq!(point.versions(3).len(), 1);
     (manager, point, file)
+}
+
+#[tokio::test]
+async fn atomic_rollback_rejects_redo_only_before_undoing_any_later_operation() {
+    let (manager, point, _file) = durable(ProcessingRole::Secondary).await;
+    for (lsn, redo_only) in [(2, true), (3, false)] {
+        manager
+            .replay_decoded(Record {
+                lsn,
+                kind: RecordKind::Operation {
+                    transaction_id: -lsn,
+                    redo_only,
+                    metadata: Some(named::encode(7, None).unwrap()),
+                    redo: Some(PointProvider::payload(lsn, lsn * 10)),
+                    undo: (!redo_only).then(|| PointProvider::payload(lsn, -lsn)),
+                },
+            })
+            .unwrap();
+    }
+    group_tick(&manager);
+    finish(&manager).await;
+    let before = point.events().len();
+    code(manager.truncate_tail(1).await, Status::InvalidOperation);
+    assert_eq!(point.events().len(), before);
+    manager.truncate_tail(2).await.unwrap();
+    assert!(point.versions(3).is_empty());
+    assert_eq!(point.versions(2)[0].value, 20);
+    assert_eq!(
+        &point.events()[before..],
+        [
+            PointEvent::Apply {
+                operation: 3,
+                commit: 3,
+                transaction: -3,
+                key: 3,
+                role: ApplyContext::SecondaryFalseProgress,
+                metadata: None,
+                value: -3,
+            },
+            PointEvent::Unlock {
+                capture: 3,
+                transaction: -3
+            },
+        ]
+    );
+    assert_eq!(manager.log.inner.copy_context(2, 2).unwrap().atomic_redo, 2);
+    manager
+        .information(InformationEvent::Closed)
+        .unwrap()
+        .result
+        .wait()
+        .await
+        .as_ref()
+        .clone()
+        .unwrap();
 }
 
 #[tokio::test]

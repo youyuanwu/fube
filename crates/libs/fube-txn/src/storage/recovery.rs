@@ -48,6 +48,8 @@ pub struct RecoveryInfo {
     pub tail_psn: i64,
     /// Last stability observation from EndCheckpoint or a later barrier.
     pub stable_lsn: i64,
+    /// Last retained redo-only atomic operation, or zero if none was recovered.
+    pub last_atomic_redo_lsn: i64,
     /// Checkpoint progress vector extended by subsequent epoch records.
     pub vector: Vec<ProgressEntry>,
     /// Open transactions mapped to (Begin, latest operation) byte positions.
@@ -64,7 +66,7 @@ pub struct RecoveryPlan<'a> {
 /// One committed operation. A multi-operation transaction shares one commit LSN.
 #[derive(Debug, PartialEq, Eq)]
 pub struct RecoveryOperation {
-    /// Original ordinary transaction identity.
+    /// Original signed transaction identity.
     pub transaction_id: TransactionId,
     /// LSN of the individual Begin or Operation.
     pub lsn: i64,
@@ -159,6 +161,7 @@ impl PhysicalLogReader<'_> {
             tail_lsn,
             tail_psn,
             stable_lsn,
+            last_atomic_redo_lsn: 0,
             vector,
             pending: BTreeMap::new(),
         })
@@ -174,7 +177,15 @@ impl PhysicalLogReader<'_> {
                 transaction_id,
                 single: true,
                 operation,
+            }
+            | RecordData::Atomic {
+                transaction_id,
+                redo_only: false,
+                operation,
             } => (transaction_id, Some(operation), Positions::Undo(None)),
+            RecordData::Atomic {
+                redo_only: true, ..
+            } => return Err(invalid()),
             RecordData::End {
                 transaction_id,
                 committed: true,
@@ -200,6 +211,7 @@ impl RecordData {
         match self {
             Self::Begin { transaction_id, .. }
             | Self::Operation { transaction_id, .. }
+            | Self::Atomic { transaction_id, .. }
             | Self::End { transaction_id, .. } => Some(*transaction_id),
             _ => None,
         }
@@ -280,7 +292,7 @@ impl RecoveryPlan<'_> {
                 if record.position >= self.info.head.position {
                     break;
                 }
-                highest = highest.max(record.data.transaction_id().unwrap_or(0));
+                highest = highest.max(record.data.transaction_id().unwrap_or(0).abs());
             }
         }
         Ok(highest)
@@ -331,6 +343,11 @@ impl RecoveryPlan<'_> {
                         transaction_id,
                         single: true,
                         operation,
+                    }
+                    | Atomic {
+                        transaction_id,
+                        operation,
+                        ..
                     } if !covered => (transaction_id, Some(operation), Vec::new()),
                     Begin {
                         transaction_id,

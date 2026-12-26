@@ -1352,14 +1352,14 @@ impl ITransactionManager for Owner {
     forward! {
         get_role() -> ReplicaRole;
         create_transaction() -> Result<Tx>;
-        create_atomic_operation() -> Result<Arc<dyn AtomicOperation>>;
-        create_atomic_redo_operation() -> Result<Arc<dyn AtomicRedoOperation>>;
+        create_atomic_operation() -> Result<Arc<AtomicOperation>>;
+        create_atomic_redo_operation() -> Result<Arc<AtomicRedoOperation>>;
         single_operation_transaction_abort_unlock(id: i64, context: &dyn OperationContext) -> Result<()>;
         begin_transaction(tx: &Transaction, m: Data, u: Data, r: Data, id: i64, c: Context) -> Result<()>;
         begin_transaction_async(tx: Tx, m: Data, u: Data, r: Data, id: i64, c: Context) -> ApiFuture<'_, i64>;
         add_operation(tx: &Transaction, m: Data, u: Data, r: Data, id: i64, c: Context) -> Result<()>;
-        add_atomic_operation(tx: Arc<dyn AtomicOperation>, m: Data, u: Data, r: Data, id: i64, c: Context) -> ApiFuture<'_, i64>;
-        add_atomic_redo_operation(tx: Arc<dyn AtomicRedoOperation>, m: Data, r: Data, id: i64, c: Context) -> ApiFuture<'_, i64>;
+        add_atomic_operation(tx: Arc<AtomicOperation>, m: Data, u: Data, r: Data, id: i64, c: Context) -> ApiFuture<'_, i64>;
+        add_atomic_redo_operation(tx: Arc<AtomicRedoOperation>, m: Data, r: Data, id: i64, c: Context) -> ApiFuture<'_, i64>;
         commit_transaction(tx: Tx) -> ApiFuture<'_, i64>;
         abort_transaction(tx: Tx) -> ApiFuture<'_, i64>;
     }
@@ -1635,6 +1635,29 @@ async fn lazy_restart_reads_only_requested_values() {
         .conditional_get(&7, None, Cancellation::default())
         .await
         .is_err());
+    // A conditional write must verify the old value before applying a
+    // predicate, invoking an update factory or returning a removed row.
+    for error in [
+        view.try_update(7, vec![71], &vec![70], None, Cancellation::default())
+            .await
+            .unwrap_err(),
+        view.add_or_update(
+            7,
+            |_, _| panic!("unverified value"),
+            None,
+            Cancellation::default(),
+        )
+        .await
+        .unwrap_err(),
+        view.try_remove(7, None, Cancellation::default())
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(matches!(
+            error,
+            Error::InvalidInput("TStore value checksum mismatch")
+        ));
+    }
     tx.dispose().unwrap();
     store.abort();
 }
@@ -1649,6 +1672,181 @@ async fn checkpoint(store: &Map, lsn: i64) {
         .complete_checkpoint(Cancellation::default())
         .await
         .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_ktl_backup_before_first_checkpoint_excludes_committed_log_tail() -> Result<()> {
+    let partition = Uuid::new_v4();
+    let work = std::env::temp_dir().join(format!("store-backup-{partition}"));
+    fs::create_dir(&work)?;
+    let primary = persisted_primary(partition, &work, None, INITIAL).await;
+    primary.add_store().await;
+    let source = primary.store();
+    let backup = work.join("backup");
+    fs::create_dir(&backup)?;
+    let (tx, writes) = primary.begin();
+    writes
+        .add(7, vec![70], None, Cancellation::default())
+        .await?;
+    commit(&tx).await;
+    assert_eq!(source.count(), 1);
+    source
+        .backup_checkpoint(backup.clone(), Cancellation::default())
+        .await?;
+    assert_eq!(fs::read_dir(&backup)?.count(), 1);
+    assert!(backup.join("current_metadata.sfm").is_file());
+
+    let owner = Owner::new(&primary);
+    let target = owner.open(&primary).await;
+    target
+        .restore_checkpoint(backup.clone(), Cancellation::default())
+        .await?;
+    target.recover_checkpoint(Cancellation::default()).await?;
+    assert_eq!(target.count(), 0);
+    target.close(Cancellation::default()).await?;
+    primary.host.drop_replica().await?;
+    fs::remove_file(backup.join("current_metadata.sfm"))?;
+    fs::remove_dir(backup)?;
+    fs::remove_dir(work)?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn backup_copies_only_the_published_pairs_and_restore_defers_rebuild() -> Result<()> {
+    let f = Fixture::primary(Uuid::new_v4()).await;
+    let owner = Owner::new(&f);
+    let source = owner.open(&f).await;
+    source.recover_checkpoint(Cancellation::default()).await?;
+    owner.replay(&source, 1, 1, Some(10)).await?;
+    owner.replay(&source, 2, 2, Some(20)).await?;
+    checkpoint(&source, 3).await;
+    owner.replay(&source, 4, 1, None).await?;
+    owner.replay(&source, 5, 3, Some(30)).await?;
+    checkpoint(&source, 6).await;
+
+    let files = |path: &std::path::Path| -> Result<BTreeMap<_, _>> {
+        fs::read_dir(path)?
+            .map(|entry| {
+                let entry = entry?;
+                Ok((entry.file_name(), fs::read(entry.path())?))
+            })
+            .collect()
+    };
+    let published = files(&owner.directory)?;
+    assert_eq!(published.len(), 5);
+    owner.replay(&source, 7, 4, Some(40)).await?;
+    source.prepare_checkpoint(8)?;
+    source.perform_checkpoint(Cancellation::default()).await?;
+    let backup = owner.directory.join("backup");
+    fs::create_dir(&backup)?;
+    let reads = || f.buffers.0.load(Ordering::Relaxed);
+    let before = reads();
+    source
+        .backup_checkpoint(backup.clone(), Cancellation::default())
+        .await?;
+    assert_eq!(files(&backup)?, published);
+    assert!(source
+        .backup_checkpoint(backup.clone(), Cancellation::default())
+        .await
+        .is_err());
+    source.complete_checkpoint(Cancellation::default()).await?;
+    source.close(Cancellation::default()).await?;
+
+    let target_owner = Owner::new(&f);
+    let target = target_owner.open(&f).await;
+    let changes = Arc::new(Recorder::default());
+    target.set_dictionary_change_handler(Some(changes.clone()));
+    target
+        .restore_checkpoint(backup.clone(), Cancellation::default())
+        .await?;
+    assert_eq!(files(&target_owner.directory)?, published);
+    assert_eq!(files(&backup)?, published);
+    assert_eq!(reads(), before);
+    assert!(changes.rebuilds.lock().unwrap().is_empty());
+    assert!(target.get_current_state().is_err());
+    target.recover_checkpoint(Cancellation::default()).await?;
+    assert_eq!(
+        *changes.rebuilds.lock().unwrap(),
+        [vec![(2, (2, vec![20])), (3, (5, vec![30]))]]
+    );
+    assert!(target
+        .restore_checkpoint(backup.clone(), Cancellation::default())
+        .await
+        .is_err());
+    target_owner.replay(&target, 7, 4, Some(40)).await?;
+    checkpoint(&target, 8).await;
+    assert_eq!(target.count(), 3);
+    assert_eq!(files(&backup)?, published);
+    target.close(Cancellation::default()).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restore_rejects_incomplete_or_linked_backups_without_publishing_partial_state(
+) -> Result<()> {
+    let f = Fixture::primary(Uuid::new_v4()).await;
+    let owner = Owner::new(&f);
+    let source = owner.open(&f).await;
+    source.recover_checkpoint(Cancellation::default()).await?;
+    owner.replay(&source, 1, 1, Some(10)).await?;
+    checkpoint(&source, 2).await;
+    let backup = owner.directory.join("backup");
+    fs::create_dir(&backup)?;
+    let canceled = Cancellation::default();
+    canceled.cancel();
+    assert_eq!(
+        source
+            .backup_checkpoint(backup.clone(), canceled.clone())
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Canceled
+    );
+    source
+        .backup_checkpoint(backup.clone(), Cancellation::default())
+        .await?;
+    let target_owner = Owner::new(&f);
+    let target = target_owner.open(&f).await;
+    let restore = || target.restore_checkpoint(backup.clone(), Cancellation::default());
+    let empty = || {
+        fs::read_dir(&target_owner.directory)
+            .unwrap()
+            .next()
+            .is_none()
+    };
+    assert_eq!(
+        target
+            .restore_checkpoint(backup.clone(), canceled)
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Canceled
+    );
+    let manifest = backup.join("current_metadata.sfm");
+    let original = fs::read(&manifest)?;
+    fs::write(&manifest, b"bad metadata")?;
+    assert!(restore().await.is_err() && empty());
+    fs::write(&manifest, original)?;
+    let value = fs::read_dir(&backup)?
+        .map(|entry| entry.unwrap().path())
+        .find(|p| p.extension().is_some_and(|e| e == "sfv"))
+        .unwrap();
+    let saved = backup.join("unreferenced");
+    fs::rename(&value, &saved)?;
+    assert!(restore().await.is_err() && empty());
+    std::os::unix::fs::symlink(&saved, &value)?;
+    assert!(restore().await.is_err() && empty());
+    fs::remove_file(&value)?;
+    fs::rename(saved, value)?;
+    let marker = target_owner.directory.join("unrelated");
+    fs::write(&marker, b"keep")?;
+    assert!(restore().await.is_err());
+    assert_eq!(fs::read(&marker)?, b"keep");
+    fs::remove_file(marker)?;
+    restore().await?;
+    target.recover_checkpoint(Cancellation::default()).await?;
+    assert_eq!(target.count(), 1);
+    target.close(Cancellation::default()).await?;
+    source.close(Cancellation::default()).await
 }
 
 #[tokio::test]
@@ -2793,6 +2991,110 @@ async fn background_merge_failure_surfaces_before_staging_another_checkpoint() {
         table.read_value(&8, &BufferSerializer).unwrap(),
         Some(vec![80])
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clear_between_prepare_and_perform_preserves_the_old_cut_then_retires_its_files(
+) -> Result<()> {
+    let f = Fixture::primary(Uuid::new_v4()).await;
+    let owner = Owner::new(&f);
+    let store = owner.open(&f).await;
+    store.recover_checkpoint(Cancellation::default()).await?;
+    owner.replay(&store, 1, 1, Some(10)).await?;
+    checkpoint(&store, 2).await;
+    owner.replay(&store, 3, 2, Some(20)).await?;
+    store.prepare_checkpoint(4)?;
+
+    let clear = |store: Arc<Map>, lsn| {
+        let tx = f.owner.create_atomic_redo_operation().unwrap();
+        async move {
+            let mut header = 1u32.to_le_bytes().to_vec();
+            header.extend(tx.get_transaction_id().to_le_bytes());
+            header.extend([5, 0]);
+            tx.set_commit_sequence_number(lsn)?;
+            let context = store
+                .apply(
+                    lsn,
+                    tx.clone(),
+                    ApplyContext::RecoveryRedo,
+                    Some(OperationData::new(vec![header])?),
+                    Some(OperationData::new(vec![vec![0; 8]])?),
+                )
+                .await?;
+            if let Some(context) = context {
+                store.unlock(context.as_ref())?;
+            }
+            tx.dispose()
+        }
+    };
+    clear(store.clone(), 5).await?;
+    owner.replay(&store, 6, 1, Some(11)).await?;
+    store.perform_checkpoint(Cancellation::default()).await?;
+    store.complete_checkpoint(Cancellation::default()).await?;
+    assert_eq!(store.count(), 1);
+    let prior = store.get_current_state()?.unwrap();
+    let first = prior.get_next(Cancellation::default()).await?.unwrap();
+    let files = || {
+        fs::read_dir(&owner.directory)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "sfv"))
+            .count()
+    };
+    assert_eq!(files(), 2);
+    checkpoint(&store, 7).await;
+    assert_eq!(files(), 3, "the earlier copy pins both old pairs");
+    let mut frames = vec![first];
+    while let Some(frame) = prior.get_next(Cancellation::default()).await? {
+        frames.push(frame);
+    }
+    prior.dispose()?;
+    let target_owner = Owner::new(&f);
+    let target = target_owner.open(&f).await;
+    target.recover_checkpoint(Cancellation::default()).await?;
+    receive(&target, &frames).await?;
+    assert_eq!(target.count(), 2);
+    let tx = f.owner.create_transaction()?;
+    let view = target.create_or_find_transaction(tx.clone())?;
+    assert_eq!(
+        view.conditional_get(&1, None, Cancellation::default())
+            .await?,
+        Some((1, vec![10]))
+    );
+    assert_eq!(
+        view.conditional_get(&2, None, Cancellation::default())
+            .await?,
+        Some((3, vec![20]))
+    );
+    tx.dispose()?;
+    target.close(Cancellation::default()).await?;
+    checkpoint(&store, 8).await;
+    assert_eq!(files(), 1);
+    clear(store.clone(), 5).await?;
+    assert_eq!(
+        store.count(),
+        1,
+        "covered Clear must not erase a later write"
+    );
+    store.close(Cancellation::default()).await?;
+    let reopened = owner.open(&f).await;
+    let changes = Arc::new(Recorder::default());
+    reopened.set_dictionary_change_handler(Some(changes.clone()));
+    reopened.recover_checkpoint(Cancellation::default()).await?;
+    assert_eq!(
+        *changes.rebuilds.lock().unwrap(),
+        [vec![(1, (6, vec![11]))]]
+    );
+    clear(reopened.clone(), 9).await?;
+    assert_eq!(*changes.clears.lock().unwrap(), [9]);
+    assert!(reopened.prepare_checkpoint(8).is_err());
+    checkpoint(&reopened, 10).await;
+    assert_eq!(files(), 0);
+    reopened.close(Cancellation::default()).await?;
+    let empty = owner.open(&f).await;
+    empty.recover_checkpoint(Cancellation::default()).await?;
+    assert_eq!(empty.count(), 0);
+    empty.close(Cancellation::default()).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
