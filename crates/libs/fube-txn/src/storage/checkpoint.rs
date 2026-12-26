@@ -50,12 +50,37 @@ impl StateManagerCheckpoint {
     }
 
     pub(crate) fn read_backup(directory: &Path) -> Result<(i64, Vec<RegistryMetadata>)> {
+        Self::read_backup_for(directory, None)
+    }
+
+    pub(super) fn read_backup_for(
+        directory: &Path,
+        source: Option<(Uuid, i64)>,
+    ) -> Result<(i64, Vec<RegistryMetadata>)> {
+        if !directory.symlink_metadata()?.is_dir() {
+            return Err(Error::InvalidInput(
+                "invalid State Manager backup directory",
+            ));
+        }
         let path = directory.join("backup.chkpt");
         let meta = path.symlink_metadata()?;
         if !meta.is_file() || meta.nlink() != 1 {
             return Err(Error::InvalidInput("expected private State Manager backup"));
         }
-        file::decode(&Self::read_bytes(&path)?, None, 0..=i64::MAX)
+        let (lsn, rows) = file::decode(&Self::read_bytes(&path)?, source, 0..=i64::MAX)?;
+        for row in rows
+            .iter()
+            .filter(|r| r.mode == super::ProviderMode::Active)
+        {
+            if !directory
+                .join(row.id.to_string())
+                .symlink_metadata()?
+                .is_dir()
+            {
+                return Err(Error::InvalidInput("invalid provider backup directory"));
+            }
+        }
+        Ok((lsn, rows))
     }
 
     pub(crate) fn clean_for_restore(&self, directory: &Path) -> Result<()> {

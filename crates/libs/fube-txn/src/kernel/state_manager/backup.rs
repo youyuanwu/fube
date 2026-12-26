@@ -140,15 +140,6 @@ impl StateManager {
                 check_cancel(&cancellation)?;
                 let lock = lock_directory(&directory, &state.work_folder)?;
                 let (lsn, rows) = StateManagerCheckpoint::read_backup(&directory)?;
-                for row in rows.iter().filter(|r| r.mode == ProviderMode::Active) {
-                    if !directory
-                        .join(row.id.to_string())
-                        .symlink_metadata()?
-                        .is_dir()
-                    {
-                        return Err(Error::InvalidInput("invalid provider backup directory"));
-                    }
-                }
                 check_cancel(&cancellation)?;
                 // Creation or fsync can fail after the token becomes visible.
                 // Fence before attempting either, not just on successful return.

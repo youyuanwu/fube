@@ -15,6 +15,8 @@ use uuid::Uuid;
 
 #[path = "incremental.rs"]
 mod incremental;
+#[path = "restore_chain.rs"]
+mod restore_chain;
 
 const NAME: &str = "fabric:/recovered";
 const EPOCH: Epoch = epoch(1);

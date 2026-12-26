@@ -2,11 +2,13 @@
 // Licensed under the MIT License.
 
 //! Blocking SF V2 backup files. Callers own a private backup directory and
-//! must discard a failed write. These codecs do not pin a log, select an
-//! incremental range, validate a chain or replace a replica.
+//! must discard a failed write. [`RestoreChain`] checks a private restore
+//! folder without modifying the files or replacing a replica.
 
+mod chain;
 mod record;
 
+pub use chain::{RestoreChain, RestoreLink};
 pub use record::{Head, History, LogRecord, RecordBody};
 
 use super::file_block::{crc64, properties, put_properties, verified, BlockHandle, FOOTER_SIZE};
@@ -26,6 +28,8 @@ use uuid::Uuid;
 const MAX_PROPERTIES: u64 = 4096;
 const BLOCK_TARGET: usize = 32 * 1024;
 const LOG: &str = "lr/backup.log";
+const FULL_METADATA: &str = "backup.metadata";
+const INCREMENTAL_METADATA: &str = "incremental.metadata";
 
 fn create(path: &Path) -> Result<File> {
     Ok(File::options()
@@ -103,8 +107,8 @@ fn version(fields: &Fields<'_>, epoch: &str, lsn: &str) -> Result<BackupVersion>
 
 fn metadata_name(option: BackupOption) -> Result<&'static str> {
     match option {
-        BackupOption::Full => Ok("backup.metadata"),
-        BackupOption::Incremental => Ok("incremental.metadata"),
+        BackupOption::Full => Ok(FULL_METADATA),
+        BackupOption::Incremental => Ok(INCREMENTAL_METADATA),
         BackupOption::Invalid => Err(invalid()),
     }
 }

@@ -22,7 +22,7 @@ use std::{
     time::Duration,
 };
 
-pub(super) fn check_cancel(cancel: &Cancellation) -> Result<()> {
+pub(crate) fn check_cancel(cancel: &Cancellation) -> Result<()> {
     if cancel.is_cancelled() {
         return Err(Status::Cancelled.error());
     }

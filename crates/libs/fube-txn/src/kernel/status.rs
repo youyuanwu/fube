@@ -49,8 +49,7 @@ pub(crate) enum Status {
     BackupInProgress,
     /// No eligible parent or retained log range for an incremental backup.
     MissingFullBackup,
-    /// Source copy corruption.
-    #[cfg(test)]
+    /// Corrupt copy or backup history.
     InternalDbCorruption,
     /// Native state-manager read/access refusal.
     NotReadable,
@@ -82,7 +81,6 @@ impl Status {
             Self::NotImplemented => 0x80004001,
             Self::BackupInProgress => 0x80071c38,
             Self::MissingFullBackup => 0x80071c37,
-            #[cfg(test)]
             Self::InternalDbCorruption => 0xc00000e4,
         };
         bits as i32 as i64
@@ -105,7 +103,6 @@ impl Status {
                 Self::InvalidParameter => 0xc000000d,
                 Self::InsufficientResources => 0xc000009a,
                 Self::NotImplemented => 0xc0000002,
-                #[cfg(test)]
                 Self::InternalDbCorruption => 0xc00000e4,
                 _ => (self.code() as u32 & 0xffff) | 0xe0430000,
             };

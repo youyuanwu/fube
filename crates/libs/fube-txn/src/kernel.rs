@@ -6,7 +6,7 @@
 //! Native authority: Service Fabric 51a7703a1f83749a9234d3ceb4296d8622e42cca.
 //! Controlled fixtures are compiled only for unit tests.
 
-mod backup_manager;
+pub(crate) mod backup_manager;
 pub(crate) mod checkpoint;
 mod checkpoint_manager;
 pub(crate) mod composite;

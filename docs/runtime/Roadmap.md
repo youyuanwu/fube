@@ -1,8 +1,8 @@
 # Replication, storage and Reliable Collections roadmap
 
-**Next: B5, discover and validate restore chains.** Persisted V2 primaries
-support full and incremental backup. Replica restore still returns
-`NotImplemented`.
+**Next: B6, reconstruct the KTL log from a validated restore chain.**
+Persisted V2 primaries support full and incremental backup. Restore-chain
+discovery is read-only; replica restore still returns `NotImplemented`.
 
 Keep this backlog in priority order. When a milestone passes its acceptance
 checks, move it to the implemented list and link the component documentation
@@ -22,6 +22,7 @@ and tests. Record native interoperability separately from Rust-only results.
 | [B2: backup completion](FubeTxn.md#backup-completion-records) | Type-6 replication, ordered barrier, checkpoint history, restart and false-progress invalidation. [Failure traces](../../crates/libs/fube-txn/src/kernel/trace_tests.rs) and [hosted recovery](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/durable.rs) exercise marker processing independently of upload. |
 | [B3: full backup](FubeTxn.md#full-replica-backup) | Consistent provider snapshot, pinned KTL export, stability barrier, upload and completion marker. [Hosted tests](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/durable.rs) cover a spanning transaction, staged checkpoint, callback outcomes, overlap and demotion. |
 | [B4: incremental backup](FubeTxn.md#incremental-replica-backup) | Parent-linked logical suffixes, retained epoch and log requirements, and accumulated size enforcement. [Hosted tests](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/incremental.rs) cover continuation after restart, same-LSN updates, rejection and truncation. |
+| [B5: restore-chain discovery](FubeTxn.md#restore-chain-discovery) | Select and verify the newest full-rooted chain without modifying files. [Hosted tests](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/restore_chain.rs) cover divergent retries, broken ancestry, shared-LSN epochs, missing files and corruption. |
 
 ## Priority 1: replica backup and restore
 
@@ -33,7 +34,6 @@ below are relative to `src/prod/src/data/txnreplicator/` at SF revision
 
 | ID | Work and prerequisites | Acceptance checks | SF reference |
 |---|---|---|---|
-| B5 | Discover and validate restore chains (B1; use B3 and B4 for end-to-end fixtures). | Follow SF's selection and trimming rules. Require a self-linked full backup, matching parent IDs and increasing backup LSNs. Reject missing or corrupt files before replacing state. | `BackupFolderInfo.cpp:80-145,273-401,402-510`, `BackupFolderInfo.Test.cpp` |
 | B6 | Reconstruct the KTL log from a validated chain (B5). | Restore a full backup alone and with incrementals. Verify epochs, progress vector, pending transactions and exactly-once replay of uncovered commits. Reopen and continue writing. | `LogManager.cpp`, `RecoveryManager.cpp`, `BackupManager.cpp:1585-1633` |
 | B7 | Complete in-place restore coordination (B6 and the existing State Manager transfer). | Require persisted state and an active `OnDataLoss` callback. Test Safe versus Force, interruption at each destructive stage and successful promotion. Delete `restore.token` only after log recovery and promotion. | `BackupManager.cpp:418-559,1840-1905`, `LoggingReplicatorImpl.cpp:251-335` |
 | B8 | Complete public V2 and Reliable State Manager APIs (B3, B4, B7). | Exercise the default and explicit options through a public consumer. Cover overlapping calls, role loss, timeout, cancellation, dropped observers and callback failures. Restore multiple dictionary schemas and verify subsequent replication. | `LoggingReplicatorImpl.cpp:458-575`, `common/BackupInfo.cpp`, `common/BackupVersion.cpp` |

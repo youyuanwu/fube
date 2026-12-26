@@ -1133,6 +1133,42 @@ cover parent linkage, rejected upload, restart, shared-LSN updates,
 epoch eligibility, range reclamation and size limits. They do not establish
 native restore interoperability.
 
+### Restore-chain discovery
+
+Use [`storage::backup::RestoreChain::discover(root, &cancel)`](../../crates/libs/fube-txn/src/storage/backup/chain.rs)
+on a private, immutable directory containing one full upload and its
+incrementals. This blocking, read-only operation neither creates `restore.token`
+nor changes a replica. It returns the selected `links()` in replay order,
+the full backup's `state_manager_directory()` and `checkpoint_lsn()`, and
+the newest `version()`. A link's `open_log()` reopens its streaming reader;
+discovery does not lock the files against later changes.
+
+Following OpenSF `da1d4462` `BackupFolderInfo.cpp:80-510`, discovery sorts
+metadata by data-loss number, configuration number and LSN, then follows
+parent IDs **backward from the newest version**. It does not choose the
+branch with the most files. Equal-version retries with different IDs are
+allowed; directory order breaks ties at the tip. Divergent links are
+excluded from the result, not deleted. A broken newest chain is an error,
+not a reason to fall back to older state. The oldest backup must be a
+self-linked full backup. Selected LSNs must strictly increase; replica IDs
+may change, but the data-loss number may not.
+
+Fube also requires one source partition, distinct nonempty backup IDs and
+unambiguous metadata. A leftover `lr/backup.log` without metadata fails
+discovery. The scan rejects symlinks and special files and is limited to
+32 directory levels below the root, 65,536 entries and 4,096 uploads.
+All metadata is checked before trimming. Only selected logs are streamed
+to EOF to verify checksums, framing, version ranges and continuous logical
+LSNs, including UpdateEpoch at a shared boundary. The full log must cover
+the registry checkpoint. Discovery checks `sm/backup.chkpt` against the
+source identity and requires every active provider directory. Providers
+remain responsible for their own file formats.
+
+The [hosted tests](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/restore_chain.rs)
+use full and incremental uploads plus divergent and damaged fixtures.
+Discovery does not reconstruct KTL links, replay transactions or enable
+the public replica restore methods.
+
 ### Standalone checkpoint recovery
 
 [`PhysicalLogReader::recover`](../../crates/libs/fube-txn/src/storage/recovery.rs)
