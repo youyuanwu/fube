@@ -20,7 +20,7 @@ use crate::{
     internal::{IStateProviderManager, ITransactionStateManager},
     ApiFuture, ApplyContext, AtomicOperation, AtomicRedoOperation, Cancellation, Error,
     IOperationDataStream, IStateProvider2, OperationContext, OperationData, ReplicaRole, Result,
-    SequenceNumber, StateProviderId, Transaction, TransactionId,
+    SequenceNumber, StateProviderId, Transaction, TransactionBase, TransactionId,
 };
 use std::{any::Any, path::PathBuf, sync::Arc};
 
@@ -59,7 +59,7 @@ pub(crate) trait RegistryCallbacks: Send + Sync {
     fn apply_local(
         &self,
         lsn: SequenceNumber,
-        transaction: Arc<dyn Transaction>,
+        transaction: Arc<Transaction>,
         context: ApplyContext,
         metadata: Option<OperationData>,
         data: Option<OperationData>,
@@ -243,7 +243,7 @@ impl ITransactionStateManager for StateManager {
     }
     fn begin_transaction_async(
         &self,
-        transaction: Arc<dyn Transaction>,
+        transaction: Arc<Transaction>,
         provider: StateProviderId,
         metadata: Option<OperationData>,
         undo: Option<OperationData>,
@@ -268,7 +268,7 @@ impl ITransactionStateManager for StateManager {
     }
     fn begin_transaction(
         &self,
-        transaction: &dyn Transaction,
+        transaction: &Transaction,
         provider: StateProviderId,
         metadata: Option<OperationData>,
         undo: Option<OperationData>,
@@ -285,11 +285,11 @@ impl ITransactionStateManager for StateManager {
         )?;
         logging
             .transactions
-            .admit_borrowed(transaction, Write::Begin, operation)
+            .admit(transaction, Write::Begin, operation)
     }
     fn add_operation(
         &self,
-        transaction: &dyn Transaction,
+        transaction: &Transaction,
         provider: StateProviderId,
         metadata: Option<OperationData>,
         undo: Option<OperationData>,
@@ -306,7 +306,7 @@ impl ITransactionStateManager for StateManager {
         )?;
         logging
             .transactions
-            .admit_borrowed(transaction, Write::Operation, operation)
+            .admit(transaction, Write::Operation, operation)
     }
     fn add_atomic_operation(
         &self,
@@ -335,7 +335,7 @@ impl IStateProviderManager for StateManager {
     fn apply(
         &self,
         lsn: SequenceNumber,
-        transaction: Arc<dyn Transaction>,
+        transaction: Arc<Transaction>,
         context: ApplyContext,
         metadata: Option<OperationData>,
         data: Option<OperationData>,

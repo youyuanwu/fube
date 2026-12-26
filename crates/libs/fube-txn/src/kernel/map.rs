@@ -18,7 +18,9 @@ use super::{
     record::{Record, RecordKind},
     status::Status,
 };
-use crate::{Error, OperationContext, Result, SequenceNumber, Transaction, TransactionId};
+use crate::{
+    Error, OperationContext, Result, SequenceNumber, Transaction, TransactionBase, TransactionId,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
@@ -49,7 +51,7 @@ pub(crate) struct RecordNode {
     record: Record,
     /// Creation role remains part of map identity after primary Unlock.
     creation_primary: Option<bool>,
-    transaction: Mutex<Option<Arc<dyn Transaction>>>,
+    transaction: Mutex<Option<Arc<Transaction>>>,
     /// Strong-parent/weak-child native links.
     links: Mutex<Links>,
     /// Original or nonnull replacement capture, explicitly taken before Unlock.
@@ -62,7 +64,7 @@ impl RecordNode {
     /// Create a shared native record with its optional transaction/capture owners.
     pub(crate) fn new(
         record: Record,
-        transaction: Option<Arc<dyn Transaction>>,
+        transaction: Option<Arc<Transaction>>,
         context: Option<Arc<dyn OperationContext>>,
     ) -> Result<Arc<Self>> {
         if let Some(transaction) = &transaction {
@@ -120,8 +122,16 @@ impl RecordNode {
     }
 
     /// Clone the retained transaction for actual provider Apply.
-    pub(crate) fn transaction(&self) -> Option<Arc<dyn Transaction>> {
+    pub(crate) fn transaction(&self) -> Option<Arc<Transaction>> {
         self.transaction.lock().unwrap().clone()
+    }
+
+    pub(super) fn primary_transaction(&self) -> Option<Arc<Transaction>> {
+        if self.creation_primary == Some(true) {
+            self.transaction()
+        } else {
+            None
+        }
     }
 
     /// Historical log and copy records need the ID and role, not the
@@ -667,7 +677,6 @@ mod tests {
         assert!(weak_begin.upgrade().is_none());
     }
     use super::*;
-    use crate::kernel::transaction::KernelTransaction;
 
     /// Opaque retained capture for slot-ownership tests.
     struct Capture;
@@ -685,7 +694,7 @@ mod tests {
                     undo: None,
                 },
             },
-            Some(KernelTransaction::replay_object(id)),
+            Some(Transaction::replay_object(id)),
             Some(Arc::new(Capture)),
         )
         .unwrap()
@@ -703,7 +712,7 @@ mod tests {
                     undo: None,
                 },
             },
-            Some(KernelTransaction::replay_object(id)),
+            Some(Transaction::replay_object(id)),
             Some(Arc::new(Capture)),
         )
         .unwrap()
@@ -718,7 +727,7 @@ mod tests {
                     committed,
                 },
             },
-            Some(KernelTransaction::replay_object(id)),
+            Some(Transaction::replay_object(id)),
             None,
         )
         .unwrap()

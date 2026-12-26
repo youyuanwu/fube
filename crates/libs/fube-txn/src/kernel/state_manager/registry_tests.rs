@@ -169,10 +169,7 @@ impl Provider {
 }
 macro_rules! delegate {
     ($name:ident ($($arg:ident:$ty:ty),* $(,)?) -> $ret:ty) => {
-        delegate!(point, $name($($arg:$ty),*) -> $ret);
-    };
-    ($field:ident, $name:ident ($($arg:ident:$ty:ty),* $(,)?) -> $ret:ty) => {
-        fn $name(&self,$($arg:$ty),*) -> $ret { self.$field.$name($($arg),*) }
+        fn $name(&self,$($arg:$ty),*) -> $ret { self.point.$name($($arg),*) }
     };
 }
 impl IStateProvider2 for Provider {
@@ -579,61 +576,22 @@ async fn until(condition: impl Fn() -> bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn change_handlers_accept_an_ordinary_transaction_without_a_kernel_downcast() {
+async fn change_handlers_use_the_decoded_single_operation_transaction() {
     use crate::kernel::{
         logging_replicator::Activity,
         map::RecordNode,
         record::{Record, RecordKind},
-        transaction::KernelTransaction,
     };
-
-    struct Projected {
-        inner: Arc<dyn Transaction>,
-    }
-    impl TransactionBase for Projected {
-        delegate!(inner, get_is_primary_transaction() -> bool);
-        delegate!(inner, get_transaction_id() -> i64);
-        delegate!(inner, get_is_atomic_operation() -> bool);
-        delegate!(inner, get_is_valid_transaction() -> bool);
-        delegate!(inner, get_state() -> TransactionState);
-        delegate!(inner, get_commit_sequence_number() -> i64);
-        delegate!(inner, set_commit_sequence_number(value: i64) -> Result<()>);
-        delegate!(
-            inner,
-            add_lock_context(context: Arc<dyn LockContext>) -> Result<()>
-        );
-        delegate!(inner, dispose() -> Result<()>);
-    }
-    impl ITransaction for Projected {
-        delegate!(inner, commit() -> ApiFuture<'_, ()>);
-        delegate!(
-            inner,
-            commit_with_options(
-                timeout: Option<Duration>,
-                cancel: Cancellation,
-            ) -> ApiFuture<'_, ()>
-        );
-        delegate!(inner, abort() -> Result<()>);
-    }
-    impl Transaction for Projected {
-        delegate!(
-            inner,
-            add_operation(
-                metadata: Option<OperationData>,
-                undo: Option<OperationData>,
-                redo: Option<OperationData>,
-                id: i64,
-                context: Option<Arc<dyn OperationContext>>,
-            ) -> Result<()>
-        );
-        delegate!(inner, get_visibility_sequence_number() -> ApiFuture<'_, i64>);
-    }
 
     let f = Fixture::replica(uuid::Uuid::new_v4(), 2, ReplicaRole::IdleSecondary).await;
     f.providers.subscribe(f.runtime.as_ref());
-    let tx = Arc::new(Projected {
-        inner: KernelTransaction::replay_object(42),
-    });
+    let tx = Transaction::replay_object(42);
+    let expected = Arc::downgrade(&tx);
+    f.runtime
+        .logging
+        .set_commit_callback(Some(Arc::new(move |actual| {
+            assert!(std::ptr::addr_eq(expected.as_ptr(), Arc::as_ptr(&actual)));
+        })));
     let row = StateManager::new_row(7, "fabric:/projection".into(), "fixture".into(), None, 0);
     let op = storage::Operation::insert_provider(&row).unwrap();
     let record = Record {
@@ -664,7 +622,7 @@ async fn change_handlers_accept_an_ordinary_transaction_without_a_kernel_downcas
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn change_handler_observes_original_commit_and_can_unregister_before_returning_an_error() {
-    struct Once(Weak<TransactionalReplicator>, Weak<dyn Transaction>);
+    struct Once(Weak<TransactionalReplicator>, Weak<Transaction>);
     impl ITransactionChangeHandler for Once {
         fn on_transaction_committed(
             &self,
@@ -1400,9 +1358,9 @@ async fn replay_registry(
 ) -> Result<Option<Arc<dyn OperationContext>>> {
     use crate::{
         internal::IStateProviderManager,
-        kernel::{named, state_manager::REGISTRY_ID, transaction::KernelTransaction},
+        kernel::{named, state_manager::REGISTRY_ID},
     };
-    let transaction = KernelTransaction::replay(1000 + lsn)?;
+    let transaction = Transaction::replay(1000 + lsn)?;
     transaction.set_commit_sequence_number(lsn)?;
     let metadata = RegistryOperation {
         id: 12,
@@ -1696,7 +1654,7 @@ async fn registry_rejects_bad_paths_before_mutation_and_preserves_raw_uri_identi
 async fn invalid_provider_uri_cannot_enter_through_replay_or_copy() {
     use crate::{
         internal::IStateProviderManager,
-        kernel::{named, state_manager::REGISTRY_ID, transaction::KernelTransaction},
+        kernel::{named, state_manager::REGISTRY_ID},
     };
 
     let f = Fixture::replica(uuid::Uuid::new_v4(), 2, ReplicaRole::IdleSecondary).await;
@@ -1711,7 +1669,7 @@ async fn invalid_provider_uri_cannot_enter_through_replay_or_copy() {
             .native_code(),
         invalid
     );
-    let transaction = KernelTransaction::replay_object(1002);
+    let transaction = Transaction::replay_object(1002);
     transaction.set_commit_sequence_number(2).unwrap();
     let replay = state
         .apply(

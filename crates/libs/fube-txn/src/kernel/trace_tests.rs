@@ -19,7 +19,7 @@ use super::{
     state_manager::StateManager,
     state_manager::{NamedContext, ProviderMode, RegistryCallbacks, REGISTRY_ID},
     status::Status,
-    transaction::{KernelTransaction, RetryRuntime},
+    transaction::RetryRuntime,
     version::Completion,
 };
 use crate::{
@@ -168,7 +168,7 @@ async fn finish(manager: &LoggingReplicator) {
 }
 fn add(
     point: &PointProvider,
-    transaction: &KernelTransaction,
+    transaction: &Transaction,
     key: i64,
     value: i64,
 ) -> Arc<PointContext> {
@@ -200,6 +200,27 @@ async fn read_only_commit_has_no_lsn_record_or_operation_unlock() {
     assert!(manager.versions.registered_versions().is_empty());
     assert!(transaction.is_disposed());
     transaction.dispose().unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn extracted_transaction_rejects_owned_work_before_changing_state() {
+    let (manager, _) = fixture();
+    let tx = Arc::try_unwrap(manager.new_transaction().unwrap())
+        .ok()
+        .unwrap();
+    code(
+        tx.add_operation(None, None, None, 7, None),
+        Status::InvalidOperation,
+    );
+    code(
+        tx.get_visibility_sequence_number().await,
+        Status::InvalidOperation,
+    );
+    code(tx.commit().await, Status::InvalidOperation);
+    code(tx.abort(), Status::InvalidOperation);
+    assert_eq!(tx.get_state(), TransactionState::Active);
+    assert!(!tx.has_cached_first());
+    assert!(manager.lower.attempts().is_empty());
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -320,6 +341,10 @@ async fn multi_incremental_map_mutates_at_end_admission_before_apply() {
     assert_eq!(lsns(manager.map.completed()), vec![2]);
     assert_eq!(lsns(manager.map.unstable()), vec![4]);
     assert_eq!(transaction.get_commit_sequence_number(), -1);
+    for lsn in 2..=4 {
+        let captured = manager.activity(lsn).node.transaction().unwrap();
+        assert!(Arc::ptr_eq(&transaction, &captured));
+    }
     let chain = manager.activity(4).node.constituents().unwrap();
     assert_eq!(lsns(chain), vec![2, 3]);
     manager.flush(Ok(()));
@@ -346,6 +371,9 @@ async fn multi_incremental_map_mutates_at_end_admission_before_apply() {
     finish(&manager).await;
     assert_eq!(manager.tail(), 5);
     transaction.dispose().unwrap();
+    for lsn in 2..=4 {
+        assert!(manager.activity(lsn).node.transaction().is_none());
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -2015,7 +2043,7 @@ async fn only_delaydelete_apply_skips_and_primary_cannot_undo_false_progress() {
         observe(IStateProviderManager::apply(
             manager.state_manager.as_ref(),
             2,
-            KernelTransaction::replay(901).unwrap(),
+            Transaction::replay(901).unwrap(),
             ApplyContext::SecondaryFalseProgress,
             Some(named::encode(7, None).unwrap()),
             Some(PointProvider::payload(10, 100)),
@@ -2042,7 +2070,7 @@ async fn unsupported_atomic_redo_lifecycle_and_unknown_wire_reject_before_admiss
     let (manager, point) = fixture();
     assert!(manager.create_atomic_operation().is_err());
     assert!(manager.create_atomic_redo_operation().is_err());
-    let atomic = KernelTransaction::replay(-900).unwrap();
+    let atomic = Transaction::replay(-900).unwrap();
     assert!(atomic.get_is_atomic_operation() && atomic.get_is_valid_transaction());
     code(
         observe(crate::AtomicOperation::add_operation(
@@ -2321,7 +2349,7 @@ impl RegistryCallbacks for OpaqueRegistry {
     fn apply_local(
         &self,
         lsn: i64,
-        transaction: Arc<dyn Transaction>,
+        transaction: Arc<Transaction>,
         _: ApplyContext,
         metadata: Option<OperationData>,
         data: Option<OperationData>,

@@ -1304,7 +1304,7 @@ struct Owner {
 
 type Data = Option<OperationData>;
 type Context = Option<Arc<dyn OperationContext>>;
-type Tx = Arc<dyn Transaction>;
+type Tx = Arc<Transaction>;
 type Time = Option<Duration>;
 
 macro_rules! forward {
@@ -1355,9 +1355,9 @@ impl ITransactionManager for Owner {
         create_atomic_operation() -> Result<Arc<dyn AtomicOperation>>;
         create_atomic_redo_operation() -> Result<Arc<dyn AtomicRedoOperation>>;
         single_operation_transaction_abort_unlock(id: i64, context: &dyn OperationContext) -> Result<()>;
-        begin_transaction(tx: &dyn Transaction, m: Data, u: Data, r: Data, id: i64, c: Context) -> Result<()>;
+        begin_transaction(tx: &Transaction, m: Data, u: Data, r: Data, id: i64, c: Context) -> Result<()>;
         begin_transaction_async(tx: Tx, m: Data, u: Data, r: Data, id: i64, c: Context) -> ApiFuture<'_, i64>;
-        add_operation(tx: &dyn Transaction, m: Data, u: Data, r: Data, id: i64, c: Context) -> Result<()>;
+        add_operation(tx: &Transaction, m: Data, u: Data, r: Data, id: i64, c: Context) -> Result<()>;
         add_atomic_operation(tx: Arc<dyn AtomicOperation>, m: Data, u: Data, r: Data, id: i64, c: Context) -> ApiFuture<'_, i64>;
         add_atomic_redo_operation(tx: Arc<dyn AtomicRedoOperation>, m: Data, r: Data, id: i64, c: Context) -> ApiFuture<'_, i64>;
         commit_transaction(tx: Tx) -> ApiFuture<'_, i64>;

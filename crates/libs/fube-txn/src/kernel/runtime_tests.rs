@@ -7,7 +7,7 @@ use super::{
     state_manager::StateManager,
     transaction::RetryRuntime,
 };
-use crate::{Cancellation, Epoch, ITransaction, OperationData, ReplicaRole, Result, Transaction};
+use crate::{Cancellation, Epoch, ITransaction, OperationData, ReplicaRole, Result};
 use fube_data::{extensions::ReplicationEndpointOptions, IStateProvider, IStateReplicator};
 use fube_rap_test_support as rap;
 use fube_runtime::{

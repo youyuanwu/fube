@@ -1787,7 +1787,7 @@ async fn recovered_registry_mutations_survive_reopen() {
     manager.open_activity_gate().unwrap();
     owner.ready.store(true, Ordering::Release);
 
-    let commit = |tx: Arc<dyn Transaction>| async move {
+    let commit = |tx: Arc<Transaction>| async move {
         let result = tx.commit();
         let barrier = manager.barrier(manager.stable()).unwrap();
         for activity in manager.records() {

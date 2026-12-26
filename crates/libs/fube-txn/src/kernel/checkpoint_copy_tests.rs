@@ -757,10 +757,7 @@ async fn role_none_demotes_retained_providers_before_removing_either_set() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn secondary_delete_replay_keeps_the_copied_commit_lsn_and_rejects_conflicts() {
-    use super::{
-        registry_codec::{ApplyType, RegistryOperation},
-        transaction::KernelTransaction,
-    };
+    use super::registry_codec::{ApplyType, RegistryOperation};
     let mut initial = rows();
     initial[1].mode = ProviderMode::DelayDelete;
     initial[1].delete_lsn = 9;
@@ -780,7 +777,7 @@ async fn secondary_delete_replay_keeps_the_copied_commit_lsn_and_rejects_conflic
     )
     .await;
     let registry = &target.runtime.state_manager;
-    let transaction = KernelTransaction::replay(1000).unwrap();
+    let transaction = Transaction::replay(1000).unwrap();
     transaction.set_commit_sequence_number(9).unwrap();
     registry
         .apply_local(
@@ -793,7 +790,7 @@ async fn secondary_delete_replay_keeps_the_copied_commit_lsn_and_rejects_conflic
         .await
         .unwrap();
     assert_eq!(registry.rows()[1].delete_lsn, 9);
-    let conflict = KernelTransaction::replay(1001).unwrap();
+    let conflict = Transaction::replay(1001).unwrap();
     conflict.set_commit_sequence_number(12).unwrap();
     assert!(registry
         .apply_local(
@@ -1228,7 +1225,7 @@ async fn full_copy_excludes_secondary_throttle_wait_and_reaches_first_checkpoint
         .clone()
         .unwrap();
 }
-async fn big_transaction(source: &Fixture, count: i64) -> Arc<dyn Transaction> {
+async fn big_transaction(source: &Fixture, count: i64) -> Arc<Transaction> {
     source.write(10, -1, -10).await;
     let logging = source.runtime.runtime_lower();
     logging.group_idle().await;

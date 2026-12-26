@@ -102,7 +102,7 @@ impl<K: Send + Sync + 'static, V: 'static> LockContext for Lease<K, V> {
 /// settings, locks and pending writes. As with V2, use a transaction serially.
 pub struct StoreTransaction<K, V> {
     store: Arc<Store<K, V>>,
-    tx: Arc<dyn Transaction>,
+    tx: Arc<Transaction>,
     lease: Arc<Lease<K, V>>,
 }
 
@@ -159,7 +159,7 @@ async fn replicate_operation<F: Future<Output = Result<()>>>(
 impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
     pub fn create_or_find_transaction(
         self: &Arc<Self>,
-        tx: Arc<dyn Transaction>,
+        tx: Arc<Transaction>,
     ) -> Result<StoreTransaction<K, V>> {
         active(tx.as_ref())?;
         self.owner()?

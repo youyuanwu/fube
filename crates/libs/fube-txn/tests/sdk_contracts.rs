@@ -20,7 +20,7 @@ use std::{
     time::Duration,
 };
 
-fn inheritance(root: Arc<dyn ITransactionalReplicator>, transaction: Arc<dyn Transaction>) {
+fn inheritance(root: Arc<dyn ITransactionalReplicator>, transaction: Arc<Transaction>) {
     let _: &dyn IStateProviderMap = root.as_ref();
     let _: &dyn ITransactionManager = root.as_ref();
     let _: &dyn ITransactionVersionManager = root.as_ref();
@@ -35,7 +35,7 @@ fn inheritance(root: Arc<dyn ITransactionalReplicator>, transaction: Arc<dyn Tra
 }
 
 fn transactions(
-    transaction: Arc<dyn Transaction>,
+    transaction: Arc<Transaction>,
     atomic: Arc<dyn AtomicOperation>,
     atomic_redo: Arc<dyn AtomicRedoOperation>,
     context: Arc<dyn OperationContext>,
@@ -68,14 +68,14 @@ fn transactions(
 
 fn manager(
     manager: &dyn ITransactionManager,
-    transaction: Arc<dyn Transaction>,
+    transaction: Arc<Transaction>,
     atomic: Arc<dyn AtomicOperation>,
     atomic_redo: Arc<dyn AtomicRedoOperation>,
     context: Arc<dyn OperationContext>,
     payload: OperationData,
 ) {
     let _: ReplicaRole = manager.get_role();
-    let _: Result<Arc<dyn Transaction>> = manager.create_transaction();
+    let _: Result<Arc<Transaction>> = manager.create_transaction();
     let _: Result<Arc<dyn AtomicOperation>> = manager.create_atomic_operation();
     let _: Result<Arc<dyn AtomicRedoOperation>> = manager.create_atomic_redo_operation();
     let _: Result<()> = manager.single_operation_transaction_abort_unlock(1, context.as_ref());
@@ -116,7 +116,7 @@ fn manager(
 
 fn registry(
     map: &dyn IStateProviderMap,
-    transaction: Arc<dyn Transaction>,
+    transaction: Arc<Transaction>,
     cancellation: Cancellation,
 ) {
     let _: Result<Arc<dyn IStateProvider2>> = map.get("fabric:/provider");
@@ -284,7 +284,7 @@ fn backup_and_loss(
 
 fn retained_async_inputs(
     root: &dyn ITransactionalReplicator,
-    transaction: Arc<dyn Transaction>,
+    transaction: Arc<Transaction>,
 ) -> ApiFuture<'_, SequenceNumber> {
     root.commit_transaction(transaction)
 }

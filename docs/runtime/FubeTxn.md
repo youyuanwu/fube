@@ -82,7 +82,7 @@ to obtain from it. Construction alone grants no access. Once the replica is
 ready, call the transaction and registry traits on the same instance:
 
 ```rust,ignore
-use fube_txn::{IStateProviderMap, ITransactionManager};
+use fube_txn::{IStateProviderMap, ITransaction, ITransactionManager, TransactionBase};
 
 let tx = replicator.create_transaction()?;
 let result = async {
@@ -112,6 +112,13 @@ calls outside service execution, enter the host execution lane with
 do this internally. See the [complete service](../../crates/samples/rust-txn-app/src/main.rs).
 
 ## Transaction and log ordering
+
+`ITransactionManager::create_transaction` returns `Arc<Transaction>`, matching
+the concrete ordinary class in SF `common/ITransactionManager.h`. Use that
+same handle for registration and TStore operations. Bring `ITransaction` into
+scope for Commit and Abort and `TransactionBase` for identity and Dispose.
+Synchronous Begin and Add borrow `&Transaction` and retain the original shared
+instance on admission. Neither admission nor cleanup looks it up by ID.
 
 An LSN identifies a log position, not a successful commit. The getter named
 `get_last_committed_sequence_number` reports the **log tail**. Local flush,
@@ -223,10 +230,10 @@ recovery. Each synchronous call borrows the original source and captures
 the handler without holding its registration lock. Unregister does not
 drain in-flight callbacks, and a handler can unregister itself.
 
-An ordinary log record retains `Arc<dyn Transaction>` through dispatch.
+An ordinary log record retains `Arc<Transaction>` through dispatch.
 The State Manager passes `TransactionBase` to the provider and borrows
 `ITransaction` for change handlers from that same object. Neither path
-requires a concrete transaction type or a second lookup by ID. This is
+requires a downcast or a second lookup by ID. This is
 the Rust equivalent of SF's interface casts in `StateManager.cpp:5846`
 and `OperationProcessor.cpp:628`. Atomic records remain unsupported.
 
@@ -358,7 +365,10 @@ owns barrier selection, the in-progress checkpoint, cancellation and retirement
 for both log types. It measures bytes since the last completed BeginCheckpoint.
 Past the interval, pending transactions older than half an interval defer
 the checkpoint. Only the primary requests their aborts through ordinary
-transaction processing. A secondary waits for the replicated End. Neither
+transaction processing. As in `CheckpointManager.cpp:1763-1781`, the abort
+work item retains the selected Begin records and uses their transactions
+after leaving checkpoint selection. Inherited chains reconcile separately
+during promotion. A secondary waits for the replicated End. Neither
 path removes the pending chain just to make room for a checkpoint.
 [Prepare](../../crates/libs/fube-txn/src/kernel/checkpoint.rs)
 runs in order. After stability permits Apply, Perform and Complete each

@@ -130,7 +130,7 @@ impl LoggingReplicator {
                 lsn: physical.lsn,
                 kind: logical_kind(&physical.data)?,
             };
-            let node = RecordNode::new(record, Some(KernelTransaction::replay_object(id)), None)?;
+            let node = RecordNode::new(record, Some(Transaction::replay_object(id)), None)?;
             node.set_epoch(epoch);
             self.map.admit(node.clone())?;
             if replay_commits && node.is_enlisted() && node.record().is_commit() {

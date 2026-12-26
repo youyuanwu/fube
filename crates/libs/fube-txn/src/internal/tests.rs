@@ -11,7 +11,7 @@ use super::*;
 )]
 fn state_provider_manager(
     manager: &dyn IStateProviderManager,
-    transaction: Arc<dyn Transaction>,
+    transaction: Arc<Transaction>,
     context: &dyn OperationContext,
     data: OperationData,
     path: PathBuf,
@@ -36,7 +36,7 @@ fn state_provider_manager(
 
 fn transaction_state_manager(
     manager: &dyn ITransactionStateManager,
-    transaction: Arc<dyn Transaction>,
+    transaction: Arc<Transaction>,
     atomic: Arc<dyn AtomicOperation>,
     atomic_redo: Arc<dyn AtomicRedoOperation>,
     context: Arc<dyn OperationContext>,

@@ -11,13 +11,12 @@ use super::{
     record::RecordKind,
     state_manager::StateManager,
     status::Status,
-    transaction::KernelTransaction,
     version::VersionManager,
 };
 use crate::{
     internal::IStateProviderManager, storage::RecoveryOperation, ApplyContext, Error,
     ITransactionChangeHandler, ITransactionalReplicator, OperationContext, OperationData, Result,
-    SequenceNumber, Transaction,
+    SequenceNumber, Transaction, TransactionBase,
 };
 use std::sync::{
     atomic::{AtomicI64, Ordering},
@@ -171,7 +170,7 @@ struct StreamedContexts<'a> {
 }
 
 struct Applied {
-    _transaction: Arc<KernelTransaction>,
+    _transaction: Arc<Transaction>,
     context: Option<Arc<dyn OperationContext>>,
 }
 
@@ -384,7 +383,7 @@ impl OperationProcessor {
         };
         for item in batch {
             let item = item?;
-            let transaction = KernelTransaction::replay_object(item.transaction_id);
+            let transaction = Transaction::replay_object(item.transaction_id);
             let returned = Self::apply_operation(
                 state_manager,
                 context,
@@ -453,7 +452,7 @@ impl OperationProcessor {
         context: ApplyContext,
         commit_lsn: SequenceNumber,
         operation_lsn: SequenceNumber,
-        transaction: Arc<dyn Transaction>,
+        transaction: Arc<Transaction>,
         metadata: Option<OperationData>,
         data: Option<OperationData>,
     ) -> Result<Option<Arc<dyn OperationContext>>> {

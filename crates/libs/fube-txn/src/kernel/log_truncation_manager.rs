@@ -8,7 +8,7 @@ use super::{
     memory_log::MemoryLog,
     status::Status,
 };
-use crate::{LogSettings, Result, TransactionId};
+use crate::{LogSettings, Result};
 use std::sync::Arc;
 
 pub(super) struct LogTruncationManager {
@@ -57,14 +57,13 @@ impl LogTruncationManager {
         tail: u64,
         map: &TransactionMap,
         position: impl Fn(&Arc<RecordNode>) -> Option<u64>,
-    ) -> Vec<TransactionId> {
+    ) -> Vec<Arc<RecordNode>> {
         let Some(cutoff) = tail.checked_sub(self.checkpoint / 2) else {
             return Vec::new();
         };
         map.pending()
             .into_iter()
             .take_while(|node| position(node).is_some_and(|pos| pos < cutoff))
-            .filter_map(|node| node.transaction_id())
             .collect()
     }
 

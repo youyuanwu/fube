@@ -461,6 +461,20 @@ impl CheckpointManager {
         coordinator.abort_first_copy(activity.clone()).await;
         self.retire_checkpoint(&activity, true);
     }
+    // CheckpointManager.cpp:1763-1781. Retain the selected Begins, not their
+    // IDs. Leave the writer lock before the abort can submit an End.
+    fn abort_old(begins: Vec<Arc<RecordNode>>) {
+        drop(own(Box::pin(async move {
+            tokio::task::yield_now().await;
+            for begin in begins {
+                if let Some(transaction) = begin.primary_transaction() {
+                    let _ = transaction.system_abort();
+                }
+            }
+            Ok(())
+        })));
+    }
+
     pub(crate) fn throttle(&self) -> Result<()> {
         let manager = self.manager();
         let Some(memory) = manager.memory() else {
@@ -481,7 +495,7 @@ impl CheckpointManager {
                 })
         };
         if !old.is_empty() {
-            manager.transactions.abort_old(old);
+            Self::abort_old(old);
         }
         Ok(())
     }
@@ -536,7 +550,7 @@ impl CheckpointManager {
             return true;
         }
         if manager.role() == ProcessingRole::Primary {
-            manager.transactions.abort_old(old);
+            Self::abort_old(old);
         }
         false
     }

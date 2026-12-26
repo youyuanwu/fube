@@ -26,6 +26,8 @@ then downcasts the returned provider. It does not cache an object merely
 because the factory created it. For a registered `i32` to `Vec<u8>` store:
 
 ```rust
+use fube_txn::{Cancellation, ITransaction, ITransactionManager, TransactionBase};
+
 let store = Store::<i32, Vec<u8>>::get(root.as_ref(), "fabric:/store")?;
 let tx = root.create_transaction()?;
 let result = async {
@@ -75,7 +77,8 @@ admission nor an uncertain result is retried.
 
 ## Store transaction lifetime
 
-`create_or_find_transaction` looks up the store session by transaction ID.
+`create_or_find_transaction` takes the `Arc<Transaction>` returned by V2
+and looks up the store session by transaction ID.
 On first use it registers the lock context directly on the supplied transaction.
 Repeated calls share `read_isolation_level()` and `locking_hints()` properties. Their setters
 affect subsequent operations through every binding. Closing a store transaction

@@ -322,7 +322,7 @@ impl Fixture {
     fn store(&self) -> Arc<Map> {
         Map::get(self.root().as_ref(), NAME).unwrap()
     }
-    fn begin(&self) -> (Arc<dyn Transaction>, StoreTransaction<i32, Vec<u8>>) {
+    fn begin(&self) -> (Arc<Transaction>, StoreTransaction<i32, Vec<u8>>) {
         let tx = self.root().create_transaction().unwrap();
         let bound = self.store().create_or_find_transaction(tx.clone()).unwrap();
         (tx, bound)
@@ -351,7 +351,7 @@ fn configuration(
     }
 }
 
-async fn commit(tx: &Arc<dyn Transaction>) -> i64 {
+async fn commit(tx: &Arc<Transaction>) -> i64 {
     tx.commit().await.unwrap();
     tx.dispose().unwrap();
     tx.get_commit_sequence_number()

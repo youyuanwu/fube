@@ -11,7 +11,9 @@ use crate::kernel::{
     registry_codec::{ApplyType, Metadata, RegistryOperation},
     status::Status,
 };
-use crate::{Error, IStateProvider2, LockContext, OperationContext, Result, Transaction};
+use crate::{
+    Error, IStateProvider2, LockContext, OperationContext, Result, Transaction, TransactionBase,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
@@ -410,10 +412,7 @@ impl MetadataManager {
             }
         }
     }
-    pub(super) fn retain_lock(
-        transaction: &dyn Transaction,
-        lock: &Arc<RegistryLock>,
-    ) -> Result<()> {
+    pub(super) fn retain_lock(transaction: &Transaction, lock: &Arc<RegistryLock>) -> Result<()> {
         if let Err(error) = transaction.add_lock_context(lock.clone()) {
             lock.manager.release(lock, false)?;
             return Err(error);

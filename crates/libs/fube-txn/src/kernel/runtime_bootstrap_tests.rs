@@ -3,7 +3,7 @@ use super::{
     logging_replicator::LoggingReplicator, record::InformationEvent, runtime_lower::RuntimeLower,
     state_manager::StateManager, transaction::RetryRuntime,
 };
-use crate::{ApiFuture, Cancellation, Epoch, Result};
+use crate::{ApiFuture, Cancellation, Epoch, ITransaction, Result, TransactionBase};
 use fube_data::{
     extensions::{ReplicationEndpointOptions, StateProviderCapabilities},
     IStateProvider, IStateReplicator,

@@ -56,11 +56,11 @@ impl ITransactionManager for TransactionalReplicator {
     fn get_role(&self) -> ReplicaRole {
         self.logging.replica_role()
     }
-    fn create_transaction(&self) -> Result<Arc<dyn Transaction>> {
+    fn create_transaction(&self) -> Result<Arc<Transaction>> {
         if self.logging.faults.is_closing() {
             return Err(Status::ObjectClosed.error());
         }
-        Ok(self.logging.transactions.create(self.weak.clone())?)
+        self.logging.transactions.create(self.weak.clone())
     }
     fn create_atomic_operation(&self) -> Result<Arc<dyn AtomicOperation>> {
         Err(Status::NotImplemented.error())
@@ -95,7 +95,7 @@ impl ITransactionManager for TransactionalReplicator {
     }
     fn begin_transaction(
         &self,
-        transaction: &dyn Transaction,
+        transaction: &Transaction,
         metadata: Option<OperationData>,
         undo: Option<OperationData>,
         redo: Option<OperationData>,
@@ -107,7 +107,7 @@ impl ITransactionManager for TransactionalReplicator {
     }
     fn begin_transaction_async(
         &self,
-        transaction: Arc<dyn Transaction>,
+        transaction: Arc<Transaction>,
         metadata: Option<OperationData>,
         undo: Option<OperationData>,
         redo: Option<OperationData>,
@@ -119,7 +119,7 @@ impl ITransactionManager for TransactionalReplicator {
     }
     fn add_operation(
         &self,
-        transaction: &dyn Transaction,
+        transaction: &Transaction,
         metadata: Option<OperationData>,
         undo: Option<OperationData>,
         redo: Option<OperationData>,
@@ -152,10 +152,10 @@ impl ITransactionManager for TransactionalReplicator {
         self.state_manager
             .add_atomic_redo_operation(transaction, id, metadata, redo, context)
     }
-    fn commit_transaction(&self, transaction: Arc<dyn Transaction>) -> ApiFuture<'_, i64> {
+    fn commit_transaction(&self, transaction: Arc<Transaction>) -> ApiFuture<'_, i64> {
         self.logging.transactions.end(transaction, true)
     }
-    fn abort_transaction(&self, transaction: Arc<dyn Transaction>) -> ApiFuture<'_, i64> {
+    fn abort_transaction(&self, transaction: Arc<Transaction>) -> ApiFuture<'_, i64> {
         self.logging.transactions.end(transaction, false)
     }
 }
@@ -166,7 +166,7 @@ impl IStateProviderMap for TransactionalReplicator {
     }
     fn add(
         &self,
-        transaction: Arc<dyn Transaction>,
+        transaction: Arc<Transaction>,
         name: String,
         type_name: String,
         initialization: Option<OperationData>,
@@ -187,7 +187,7 @@ impl IStateProviderMap for TransactionalReplicator {
     }
     fn remove(
         &self,
-        transaction: Arc<dyn Transaction>,
+        transaction: Arc<Transaction>,
         name: String,
         timeout: Option<Duration>,
         cancellation: Cancellation,
@@ -204,7 +204,7 @@ impl IStateProviderMap for TransactionalReplicator {
     }
     fn get_or_add(
         &self,
-        transaction: Arc<dyn Transaction>,
+        transaction: Arc<Transaction>,
         name: String,
         type_name: String,
         initialization: Option<OperationData>,

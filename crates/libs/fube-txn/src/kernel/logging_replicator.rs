@@ -19,7 +19,7 @@ use super::{
     runtime_lower::RuntimeLower,
     state_manager::StateManager,
     status::{self, Status},
-    transaction::{own, KernelTransaction, RetryRuntime},
+    transaction::{own, RetryRuntime},
     transaction_manager::TransactionManager,
     version::{Completion, VersionManager},
 };
@@ -484,7 +484,7 @@ impl LoggingReplicator {
         *self.replica_role.lock().unwrap()
     }
     #[cfg(test)]
-    pub(crate) fn new_transaction(&self) -> Result<Arc<KernelTransaction>> {
+    pub(crate) fn new_transaction(&self) -> Result<Arc<Transaction>> {
         let manager: Weak<dyn ITransactionManager> = match &self.replicator {
             Some(replicator) => replicator.clone(),
             None => self.self_weak.clone(),
@@ -544,7 +544,7 @@ impl LoggingReplicator {
     pub(super) fn admit(
         &self,
         mut record: Record,
-        transaction: Option<Arc<dyn Transaction>>,
+        transaction: Option<Arc<Transaction>>,
         context: Option<Arc<dyn OperationContext>>,
     ) -> Result<Arc<Activity>> {
         self.transactions.preflight(&record)?;
@@ -562,7 +562,7 @@ impl LoggingReplicator {
     fn admit_controlled(
         &self,
         mut record: Record,
-        transaction: Option<Arc<dyn Transaction>>,
+        transaction: Option<Arc<Transaction>>,
         context: Option<Arc<dyn OperationContext>>,
     ) -> Result<Arc<Activity>> {
         let _chain = self.map.reserve_primary(&record)?;
@@ -614,7 +614,7 @@ impl LoggingReplicator {
     pub(crate) fn observe_async(
         &self,
         mut record: Record,
-        transaction: Option<Arc<dyn Transaction>>,
+        transaction: Option<Arc<Transaction>>,
         context: Option<Arc<dyn OperationContext>>,
     ) -> ApiFuture<'static, SequenceNumber> {
         if let Some(runtime) = self.runtime() {
@@ -764,9 +764,8 @@ impl LoggingReplicator {
         self.preflight_routing(&record)?;
         let transaction = record
             .transaction_id()
-            .map(KernelTransaction::replay)
-            .transpose()?
-            .map(|transaction| transaction as Arc<dyn Transaction>);
+            .map(Transaction::replay)
+            .transpose()?;
         let retention = self.reserve_memory(&record)?;
         let node = RecordNode::new(record, transaction, None)?;
         if let Some(retention) = retention {
@@ -944,9 +943,8 @@ impl ITransactionManager for LoggingReplicator {
     fn get_role(&self) -> ReplicaRole {
         self.replica_role()
     }
-    fn create_transaction(&self) -> Result<Arc<dyn Transaction>> {
+    fn create_transaction(&self) -> Result<Arc<Transaction>> {
         self.new_transaction()
-            .map(|transaction| transaction as Arc<dyn Transaction>)
     }
     fn create_atomic_operation(&self) -> Result<Arc<dyn AtomicOperation>> {
         Err(Status::NotImplemented.error())
@@ -977,7 +975,7 @@ impl ITransactionManager for LoggingReplicator {
     }
     fn begin_transaction(
         &self,
-        transaction: &dyn Transaction,
+        transaction: &Transaction,
         metadata: Option<OperationData>,
         undo: Option<OperationData>,
         redo: Option<OperationData>,
@@ -989,7 +987,7 @@ impl ITransactionManager for LoggingReplicator {
     }
     fn begin_transaction_async(
         &self,
-        transaction: Arc<dyn Transaction>,
+        transaction: Arc<Transaction>,
         metadata: Option<OperationData>,
         undo: Option<OperationData>,
         redo: Option<OperationData>,
@@ -1007,7 +1005,7 @@ impl ITransactionManager for LoggingReplicator {
     }
     fn add_operation(
         &self,
-        transaction: &dyn Transaction,
+        transaction: &Transaction,
         metadata: Option<OperationData>,
         undo: Option<OperationData>,
         redo: Option<OperationData>,
@@ -1038,16 +1036,10 @@ impl ITransactionManager for LoggingReplicator {
     ) -> ApiFuture<'_, SequenceNumber> {
         Box::pin(async { Err(Status::NotImplemented.error()) })
     }
-    fn commit_transaction(
-        &self,
-        transaction: Arc<dyn Transaction>,
-    ) -> ApiFuture<'_, SequenceNumber> {
+    fn commit_transaction(&self, transaction: Arc<Transaction>) -> ApiFuture<'_, SequenceNumber> {
         self.transactions.end(transaction, true)
     }
-    fn abort_transaction(
-        &self,
-        transaction: Arc<dyn Transaction>,
-    ) -> ApiFuture<'_, SequenceNumber> {
+    fn abort_transaction(&self, transaction: Arc<Transaction>) -> ApiFuture<'_, SequenceNumber> {
         self.transactions.end(transaction, false)
     }
 }

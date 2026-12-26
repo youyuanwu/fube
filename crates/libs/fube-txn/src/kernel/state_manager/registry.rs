@@ -165,7 +165,7 @@ impl StateManager {
     }
     fn write_entry(
         &self,
-        transaction: &dyn Transaction,
+        transaction: &Transaction,
         name: &str,
     ) -> Result<(Arc<dyn ITransactionalReplicator>, CleanupEntry)> {
         let replicator = self.replicator()?;
@@ -250,7 +250,7 @@ impl StateManager {
     }
     async fn replicate(
         &self,
-        transaction: Arc<dyn Transaction>,
+        transaction: Arc<Transaction>,
         metadata: OperationData,
         redo: Option<OperationData>,
         timeout: Option<Duration>,
@@ -300,7 +300,7 @@ impl StateManager {
     }
     async fn add_single(
         &self,
-        transaction: &Arc<dyn Transaction>,
+        transaction: &Arc<Transaction>,
         row: Metadata,
         provider: Arc<dyn IStateProvider2>,
         take_lock: bool,
@@ -336,7 +336,7 @@ impl StateManager {
     }
     async fn add_tree(
         &self,
-        transaction: &Arc<dyn Transaction>,
+        transaction: &Arc<Transaction>,
         row: Metadata,
         provider: Arc<dyn IStateProvider2>,
         children: Vec<(Metadata, Arc<dyn IStateProvider2>)>,
@@ -382,7 +382,7 @@ impl IStateProviderMap for StateManager {
     }
     fn add(
         &self,
-        transaction: Arc<dyn Transaction>,
+        transaction: Arc<Transaction>,
         name: String,
         type_name: String,
         initialization: Option<OperationData>,
@@ -433,7 +433,7 @@ impl IStateProviderMap for StateManager {
     }
     fn get_or_add(
         &self,
-        transaction: Arc<dyn Transaction>,
+        transaction: Arc<Transaction>,
         name: String,
         type_name: String,
         initialization: Option<OperationData>,
@@ -512,7 +512,7 @@ impl IStateProviderMap for StateManager {
     }
     fn remove(
         &self,
-        transaction: Arc<dyn Transaction>,
+        transaction: Arc<Transaction>,
         name: String,
         timeout: Option<Duration>,
         cancellation: Cancellation,
@@ -684,7 +684,7 @@ impl StateManager {
     pub(in crate::kernel) async fn apply_local(
         &self,
         lsn: i64,
-        transaction: Arc<dyn Transaction>,
+        transaction: Arc<Transaction>,
         context: ApplyContext,
         metadata: Option<OperationData>,
         data: Option<OperationData>,
@@ -803,7 +803,7 @@ impl StateManager {
         &self,
         change: Change,
         context: ApplyContext,
-        transaction: &dyn Transaction,
+        transaction: &Transaction,
     ) -> Result<()> {
         let (action, id, parent) = match change {
             Change::Delete(op, lsn) => (
