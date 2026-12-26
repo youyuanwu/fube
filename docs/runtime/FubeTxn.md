@@ -222,6 +222,13 @@ recovery. Each synchronous call borrows the original source and captures
 the handler without holding its registration lock. Unregister does not
 drain in-flight callbacks, and a handler can unregister itself.
 
+An ordinary log record retains `Arc<dyn Transaction>` through dispatch.
+The State Manager passes `TransactionBase` to the provider and borrows
+`ITransaction` for change handlers from that same object. Neither path
+requires a concrete transaction type or a second lookup by ID. This is
+the Rust equivalent of SF's interface casts in `StateManager.cpp:5846`
+and `OperationProcessor.cpp:628`. Atomic records remain unsupported.
+
 - **State Manager:** `on_added` and `on_removed` report only roots during
   registry Apply, before Unlock. Duplicate redo is silent. False-progress
   undo reports the inverse change on the retained provider. Recovery sends
@@ -292,6 +299,9 @@ looks up the issuing transaction manager.
 
 As in SF `StateManager.h:18-32`, one `StateManager` implements
 `IStateProviderMap`, `ITransactionStateManager` and `IStateProviderManager`.
+The public transactional replicator creates transactions with a weak
+reference to itself as `ITransactionManager`. Only controlled tests use
+the logging component as a substitute transaction manager.
 The public replicator sends registration, cached-operation cleanup and
 ordinary Begin/Add directly to it. State Manager checks write access and
 wraps operations with the provider ID before transaction admission.
@@ -307,7 +317,11 @@ replica opened. Recovery opens without assigning a role; a later secondary
 insert must still receive its normal role callbacks. Persisted providers
 receive an existing per-ID work directory at Initialize.
 
-State Manager handles operations addressed to its own reserved ID locally.
+State Manager calls its own Apply, Unlock, checkpoint and copy methods
+directly for the reserved provider ID. Substitute registry and local
+callbacks exist only in controlled tests. Hosted recovery supplies the
+operation processor for commit notifications; standalone recovery replays
+provider operations without notifying an unrelated live replica.
 Its metadata manager owns the provider ID index, pending and deleted rows,
 child staging, checkpoint rows and name locks. The separate list of successful
 Opens determines which providers still need Close or Abort.

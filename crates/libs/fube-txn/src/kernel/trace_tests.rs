@@ -1923,7 +1923,7 @@ async fn abandoned_recovery_apply_drains_prior_contexts_and_latches_the_first_un
     tokio::select! {
         biased;
         result = OperationProcessor::process_streamed_batch(&manager.state_manager, ApplyContext::RecoveryRedo, batch) =>
-            panic!("third Apply should be pending: {result:?}"),
+            panic!("third Apply should be pending: {:?}", result.map(|_| ())),
         () = std::future::ready(()) => {}
     }
     assert_eq!(applies(&point), [(2, 5, 800), (3, 5, 800), (4, 5, 800)]);
@@ -2321,7 +2321,7 @@ impl RegistryCallbacks for OpaqueRegistry {
     fn apply_local(
         &self,
         lsn: i64,
-        transaction: Arc<dyn TransactionBase>,
+        transaction: Arc<dyn Transaction>,
         _: ApplyContext,
         metadata: Option<OperationData>,
         data: Option<OperationData>,

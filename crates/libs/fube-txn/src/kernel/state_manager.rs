@@ -186,12 +186,10 @@ impl StateManager {
             .expect("logging replicator already bound");
     }
 
-    pub(super) fn bound_manager(&self) -> Option<Arc<LoggingReplicator>> {
-        self.logging.get().and_then(Weak::upgrade)
-    }
-
     pub(super) fn logging(&self) -> Result<Arc<LoggingReplicator>> {
-        self.bound_manager()
+        self.logging
+            .get()
+            .and_then(Weak::upgrade)
             .ok_or_else(|| Status::ObjectClosed.error())
     }
 

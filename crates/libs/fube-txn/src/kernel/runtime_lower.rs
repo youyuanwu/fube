@@ -14,9 +14,7 @@ use super::{
     transaction_manager::TransactionManager,
     version::Completion,
 };
-use crate::{
-    ApiFuture, Cancellation, Error, OperationContext, OperationData, Result, TransactionBase,
-};
+use crate::{ApiFuture, Cancellation, Error, OperationContext, OperationData, Result, Transaction};
 use fube_data::{IStateReplicator, ReplicationAdmission};
 use fube_runtime::extensions::{
     CallLane, CallOrigin, DisposalTracker, ExecutionRuntime, ManagedObject, ObjectQuota,
@@ -60,7 +58,7 @@ pub(crate) struct RuntimeLower {
 
 struct Payload {
     record: Record,
-    transaction: Option<Arc<dyn TransactionBase>>,
+    transaction: Option<Arc<dyn Transaction>>,
     context: Option<Arc<dyn OperationContext>>,
     memory: Option<Arc<super::memory_log::Retention>>,
 }
@@ -177,7 +175,7 @@ impl RuntimeLower {
         self: &Arc<Self>,
         manager: Arc<LoggingReplicator>,
         record: Record,
-        transaction: Option<Arc<dyn TransactionBase>>,
+        transaction: Option<Arc<dyn Transaction>>,
         context: Option<Arc<dyn OperationContext>>,
     ) -> Result<Arc<Activity>> {
         let deadline = self.execution.blocking_deadline()?;
@@ -201,7 +199,7 @@ impl RuntimeLower {
         self: &Arc<Self>,
         manager: Arc<LoggingReplicator>,
         record: Record,
-        transaction: Option<Arc<dyn TransactionBase>>,
+        transaction: Option<Arc<dyn Transaction>>,
         context: Option<Arc<dyn OperationContext>>,
     ) -> ApiFuture<'static, Arc<Activity>> {
         let started = self.start(manager, record, transaction, context, Entry::Async);
@@ -230,7 +228,7 @@ impl RuntimeLower {
         &self,
         manager: &LoggingReplicator,
         record: Record,
-        transaction: Option<Arc<dyn TransactionBase>>,
+        transaction: Option<Arc<dyn Transaction>>,
         context: Option<Arc<dyn OperationContext>>,
     ) -> Result<Submission> {
         if record.transaction_id().is_some_and(|id| id <= 0) {
@@ -282,7 +280,7 @@ impl RuntimeLower {
         self: &Arc<Self>,
         manager: Arc<LoggingReplicator>,
         record: Record,
-        transaction: Option<Arc<dyn TransactionBase>>,
+        transaction: Option<Arc<dyn Transaction>>,
         context: Option<Arc<dyn OperationContext>>,
         entry: Entry,
     ) -> Result<Arc<Admission>> {
@@ -299,7 +297,7 @@ impl RuntimeLower {
         self: &Arc<Self>,
         manager: Arc<LoggingReplicator>,
         record: Record,
-        transaction: Option<Arc<dyn TransactionBase>>,
+        transaction: Option<Arc<dyn Transaction>>,
         context: Option<Arc<dyn OperationContext>>,
         entry: Entry,
     ) -> Result<Arc<Admission>> {

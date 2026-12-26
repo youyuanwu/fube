@@ -759,7 +759,6 @@ async fn role_none_demotes_retained_providers_before_removing_either_set() {
 async fn secondary_delete_replay_keeps_the_copied_commit_lsn_and_rejects_conflicts() {
     use super::{
         registry_codec::{ApplyType, RegistryOperation},
-        state_manager::RegistryCallbacks,
         transaction::KernelTransaction,
     };
     let mut initial = rows();

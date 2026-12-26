@@ -357,8 +357,12 @@ pub(crate) struct ReplayBatch<'a> {
 }
 
 impl ReplayBatch<'_> {
-    pub(crate) fn covered_transaction(&self) -> Option<TransactionId> {
-        matches!(self.positions, Positions::Covered).then_some(self.transaction_id)
+    // Covered decisions still notify, but Apply never assigned a commit LSN.
+    pub(crate) fn decision(&self) -> (TransactionId, Option<i64>) {
+        (
+            self.transaction_id,
+            (!matches!(self.positions, Positions::Covered)).then_some(self.commit_lsn),
+        )
     }
 }
 

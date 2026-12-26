@@ -11,7 +11,7 @@ use super::*;
 )]
 fn state_provider_manager(
     manager: &dyn IStateProviderManager,
-    transaction: Arc<dyn TransactionBase>,
+    transaction: Arc<dyn Transaction>,
     context: &dyn OperationContext,
     data: OperationData,
     path: PathBuf,

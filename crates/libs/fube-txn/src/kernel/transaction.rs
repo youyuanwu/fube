@@ -102,15 +102,6 @@ pub(crate) struct KernelTransaction {
 }
 
 impl KernelTransaction {
-    // Native notification sites project TransactionBase to ITransaction.
-    // Do not substitute a new transaction or look it up by ID.
-    pub(super) fn for_notification(transaction: &dyn TransactionBase) -> Result<&dyn ITransaction> {
-        (transaction as &dyn std::any::Any)
-            .downcast_ref::<Self>()
-            .map(|tx| tx as &dyn ITransaction)
-            .ok_or_else(|| Status::InvalidOperation.error())
-    }
-
     pub(crate) fn create(
         manager: Weak<dyn ITransactionManager>,
         primary: bool,

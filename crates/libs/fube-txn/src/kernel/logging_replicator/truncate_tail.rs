@@ -13,7 +13,7 @@ use crate::{
 impl LoggingReplicator {
     pub(in crate::kernel) async fn truncate_tail(&self, target: i64) -> Result<()> {
         let checkpoints = self.checkpoints().ok_or(Error::Closed)?;
-        if self.get_role() != ReplicaRole::IdleSecondary
+        if self.replica_role() != ReplicaRole::IdleSecondary
             || self.faults.is_closing()
             || target < self.stable()
             || checkpoints.checkpoint_active()

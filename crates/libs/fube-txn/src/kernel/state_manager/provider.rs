@@ -19,7 +19,7 @@ use crate::{
     internal::{IStateProviderManager, ITransactionStateManager},
     ApiFuture, ApplyContext, AtomicOperation, AtomicRedoOperation, Cancellation, Error,
     IOperationDataStream, IStateProvider2, OperationContext, OperationData, ReplicaRole, Result,
-    SequenceNumber, StateProviderId, Transaction, TransactionBase, TransactionId,
+    SequenceNumber, StateProviderId, Transaction, TransactionId,
 };
 use std::{any::Any, path::PathBuf, sync::Arc};
 
@@ -49,7 +49,8 @@ pub(crate) struct ProviderEntry {
     pub(crate) deleting_by: Option<TransactionId>,
 }
 
-/// Local operations addressed to the reserved State Manager ID.
+/// Opaque registry used by the controlled log tests.
+#[cfg(test)]
 pub(crate) trait RegistryCallbacks: Send + Sync {
     fn preflight(&self, _: Option<&OperationData>, _: Option<&OperationData>) -> Result<()> {
         Ok(())
@@ -57,7 +58,7 @@ pub(crate) trait RegistryCallbacks: Send + Sync {
     fn apply_local(
         &self,
         lsn: SequenceNumber,
-        transaction: Arc<dyn TransactionBase>,
+        transaction: Arc<dyn Transaction>,
         context: ApplyContext,
         metadata: Option<OperationData>,
         data: Option<OperationData>,
@@ -79,14 +80,9 @@ pub(crate) struct CopiedMetadata {
     pub(crate) mode: ProviderMode,
 }
 
-/// State Manager's own part of aggregate checkpoint and copy.
+/// Controlled checkpoint/copy callbacks for the aggregate ordering tests.
+#[cfg(test)]
 pub(crate) trait LocalStateCallbacks: Send + Sync + 'static {
-    fn publish(&self) -> Result<()> {
-        Ok(())
-    }
-    fn begins_in_set(&self) -> bool {
-        false
-    }
     fn prepare(&self, lsn: SequenceNumber, metadata: &[RegistryMetadata]) -> Result<()>;
     fn perform(&self, cancellation: Cancellation) -> ApiFuture<'_, ()>;
     fn complete(&self, cancellation: Cancellation) -> ApiFuture<'_, ()>;
@@ -115,6 +111,22 @@ pub(super) struct ControlledCallbacks {
     local: std::sync::OnceLock<Arc<dyn LocalStateCallbacks>>,
 }
 
+#[cfg(test)]
+impl ControlledCallbacks {
+    pub(super) fn local(&self) -> Result<&dyn LocalStateCallbacks> {
+        self.local
+            .get()
+            .map(Arc::as_ref)
+            .ok_or_else(|| Status::NotImplemented.error())
+    }
+
+    pub(super) fn registry(&self) -> Result<&dyn RegistryCallbacks> {
+        self.registry
+            .as_deref()
+            .ok_or_else(|| Status::NotImplemented.error())
+    }
+}
+
 impl StateManager {
     pub(crate) fn preflight_record(
         &self,
@@ -123,7 +135,7 @@ impl StateManager {
     ) -> Result<()> {
         let (id, user) = named::decode(metadata)?;
         if id == REGISTRY_ID {
-            self.registry_callbacks()?.preflight(user.as_ref(), data)?;
+            self.preflight(user.as_ref(), data)?;
         }
         Ok(())
     }
@@ -150,27 +162,6 @@ impl StateManager {
     #[cfg(test)]
     pub(crate) fn set_local_callbacks(&self, local: Arc<dyn LocalStateCallbacks>) {
         assert!(self.callbacks.get().unwrap().local.set(local).is_ok());
-    }
-    fn local(&self) -> Result<&dyn LocalStateCallbacks> {
-        #[cfg(test)]
-        if let Some(callbacks) = self.callbacks.get() {
-            return callbacks
-                .local
-                .get()
-                .map(Arc::as_ref)
-                .ok_or_else(|| Status::NotImplemented.error());
-        }
-        Ok(self)
-    }
-    fn registry_callbacks(&self) -> Result<&dyn RegistryCallbacks> {
-        #[cfg(test)]
-        if let Some(callbacks) = self.callbacks.get() {
-            return callbacks
-                .registry
-                .as_deref()
-                .ok_or_else(|| Status::NotImplemented.error());
-        }
-        Ok(self)
     }
     pub(crate) fn copy_progress(&self) -> Option<Vec<StateProviderId>> {
         self.copy_progress
@@ -227,8 +218,11 @@ impl StateManager {
         let logging = self.logging()?;
         logging.writable()?;
         self.registered(provider, id, false)?;
+        #[cfg(test)]
         if provider == REGISTRY_ID {
-            self.registry_callbacks()?;
+            if let Some(callbacks) = self.callbacks.get() {
+                callbacks.registry()?;
+            }
         }
         let metadata = named::encode(provider, metadata.as_ref())?;
         let context = context
@@ -249,7 +243,7 @@ impl StateManager {
         context: &dyn OperationContext,
     ) -> Result<()> {
         if provider == REGISTRY_ID {
-            self.registry_callbacks()?.unlock_local(context)
+            self.unlock_local(context)
         } else {
             self.metadata.entry(provider)?.provider.unlock(context)
         }
@@ -371,7 +365,7 @@ impl IStateProviderManager for StateManager {
     fn apply(
         &self,
         lsn: SequenceNumber,
-        transaction: Arc<dyn TransactionBase>,
+        transaction: Arc<dyn Transaction>,
         context: ApplyContext,
         metadata: Option<OperationData>,
         data: Option<OperationData>,
@@ -389,8 +383,7 @@ impl IStateProviderManager for StateManager {
         // provider contents never enter the record/processor interpretation.
         let routed = (|| {
             if context == ApplyContext::SecondaryFalseProgress
-                && crate::ITransactionManager::get_role(self.logging()?.as_ref())
-                    != ReplicaRole::IdleSecondary
+                && self.logging()?.replica_role() != ReplicaRole::IdleSecondary
             {
                 return Err(Status::InvalidOperation.error());
             }
@@ -417,8 +410,7 @@ impl IStateProviderManager for StateManager {
                     .apply(lsn, transaction, context, metadata, data)
                     .await?
             } else {
-                self.registry_callbacks()?
-                    .apply_local(lsn, transaction, context, metadata, data)
+                self.apply_local(lsn, transaction, context, metadata, data)
                     .await?
             };
             Ok(returned.map(|inner| {
@@ -436,7 +428,6 @@ impl IStateProviderManager for StateManager {
         if lsn < 0 {
             return Err(Status::InvalidParameter.error());
         }
-        let local = self.local()?;
         let metadata: Vec<_> = self
             .metadata
             .entries
@@ -460,7 +451,7 @@ impl IStateProviderManager for StateManager {
             checkpoint.performed = false;
             checkpoint.prepared = metadata.clone();
         }
-        local.prepare(lsn, &metadata)?;
+        self.prepare_local_checkpoint(lsn, &metadata)?;
         for entry in &metadata {
             if entry.mode == ProviderMode::Active {
                 entry.provider.prepare_checkpoint(lsn)?;
@@ -475,7 +466,6 @@ impl IStateProviderManager for StateManager {
     fn perform_checkpoint(&self, cancellation: Cancellation) -> ApiFuture<'_, ()> {
         let state_manager = self.shared();
         own(Box::pin(async move {
-            let local = state_manager.local()?;
             let metadata = {
                 let checkpoint = state_manager
                     .checkpoint
@@ -497,9 +487,9 @@ impl IStateProviderManager for StateManager {
                 })
                 .collect();
             await_all(work).await?;
-            local.perform(cancellation).await?;
+            state_manager.perform_local_checkpoint(cancellation).await?;
             let _snapshot = state_manager.snapshot_lock.write().unwrap();
-            local.publish()?;
+            state_manager.publish_local_checkpoint();
             let mut checkpoint = state_manager
                 .checkpoint
                 .lock()
@@ -512,7 +502,6 @@ impl IStateProviderManager for StateManager {
     fn complete_checkpoint(&self, cancellation: Cancellation) -> ApiFuture<'_, ()> {
         let state_manager = self.shared();
         own(Box::pin(async move {
-            let local = state_manager.local()?;
             let metadata = {
                 let checkpoint = state_manager
                     .checkpoint
@@ -533,8 +522,7 @@ impl IStateProviderManager for StateManager {
                 })
                 .collect();
             await_all(work).await?;
-            local.complete(cancellation.clone()).await?;
-            local.cleanup(cancellation).await
+            state_manager.complete_local_checkpoint(cancellation).await
         }))
     }
     fn backup_checkpoint(&self, _: PathBuf, _: Cancellation) -> ApiFuture<'_, ()> {
@@ -545,10 +533,9 @@ impl IStateProviderManager for StateManager {
     }
     fn get_current_state(&self, target: i64) -> Result<Arc<dyn IOperationDataStream>> {
         let _snapshot = self.snapshot_lock.read().unwrap();
-        let local = self.local()?;
         let mut metadata = self.checkpoint_metadata();
         metadata.sort_by(|left, right| right.name.encode_utf16().cmp(left.name.encode_utf16()));
-        let registry = local.get_local_state(target, &metadata)?;
+        let registry = self.get_local_state(target, &metadata)?;
         let mut streams = Vec::new();
         for entry in metadata {
             if entry.mode == ProviderMode::Active {
@@ -569,7 +556,6 @@ impl IStateProviderManager for StateManager {
     fn begin_setting_current_state(&self) -> ApiFuture<'_, ()> {
         let state_manager = self.shared();
         own(Box::pin(async move {
-            let local = state_manager.local()?;
             if state_manager.copy_progress().is_some() {
                 return Err(Status::InvalidOperation.error());
             }
@@ -586,7 +572,7 @@ impl IStateProviderManager for StateManager {
                 .copy_progress
                 .lock()
                 .expect("copy progress poisoned") = Some(Vec::new());
-            local.begin()
+            state_manager.begin_local_copy()
         }))
     }
     fn set_current_state(&self, number: i64, data: OperationData) -> ApiFuture<'_, ()> {
@@ -600,7 +586,7 @@ impl IStateProviderManager for StateManager {
                 return Err(Status::InvalidOperation.error());
             }
             if id == REGISTRY_ID {
-                for metadata in state_manager.local()?.set(number, payload).await? {
+                for metadata in state_manager.set_local_state(number, payload).await? {
                     if metadata.mode == ProviderMode::Stale {
                         return Err(Status::NotImplemented.error());
                     }
@@ -609,7 +595,7 @@ impl IStateProviderManager for StateManager {
                     }
                     // Registry must return actually initialized/opened, cleanup-
                     // owned entries; a missing lifecycle is never successful Begin.
-                    let entry = state_manager
+                    let _entry = state_manager
                         .metadata
                         .entry(metadata.id)
                         .map_err(|_| Status::NotImplemented.error())?;
@@ -623,8 +609,11 @@ impl IStateProviderManager for StateManager {
                         state_manager
                             .metadata
                             .set_mode(metadata.id, ProviderMode::Active, None);
-                        if !state_manager.local()?.begins_in_set() {
-                            entry.provider.begin_setting_current_state().await?;
+                        // The controlled decoder supplies rows without running
+                        // the real copy_row lifecycle.
+                        #[cfg(test)]
+                        if state_manager.callbacks.get().is_some() {
+                            _entry.provider.begin_setting_current_state().await?;
                         }
                         state_manager
                             .copy_progress
@@ -667,7 +656,7 @@ impl IStateProviderManager for StateManager {
             let progress = state_manager
                 .copy_progress()
                 .ok_or_else(|| Status::InvalidOperation.error())?;
-            state_manager.local()?.end().await?;
+            state_manager.end_local_copy().await?;
             let mut work = Vec::new();
             for id in progress {
                 let provider = state_manager.metadata.entry(id)?.provider;

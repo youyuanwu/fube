@@ -52,21 +52,22 @@ impl IVersionManager for TransactionalReplicator {
         self.logging.try_remove_version(id, commit, next)
     }
 }
-macro_rules! forward {
-    ($name:ident ($($arg:ident : $ty:ty),* $(,)?) -> $ret:ty) => {
-        fn $name(&self, $($arg: $ty),*) -> $ret { self.logging.$name($($arg),*) }
-    };
-}
 impl ITransactionManager for TransactionalReplicator {
-    forward!(get_role() -> ReplicaRole);
+    fn get_role(&self) -> ReplicaRole {
+        self.logging.replica_role()
+    }
     fn create_transaction(&self) -> Result<Arc<dyn Transaction>> {
         if self.logging.faults.is_closing() {
             return Err(Status::ObjectClosed.error());
         }
-        self.logging.create_transaction()
+        Ok(self.logging.transactions.create(self.weak.clone())?)
     }
-    forward!(create_atomic_operation() -> Result<Arc<dyn AtomicOperation>>);
-    forward!(create_atomic_redo_operation() -> Result<Arc<dyn AtomicRedoOperation>>);
+    fn create_atomic_operation(&self) -> Result<Arc<dyn AtomicOperation>> {
+        Err(Status::NotImplemented.error())
+    }
+    fn create_atomic_redo_operation(&self) -> Result<Arc<dyn AtomicRedoOperation>> {
+        Err(Status::NotImplemented.error())
+    }
     fn single_operation_transaction_abort_unlock(
         &self,
         id: i64,
@@ -128,27 +129,35 @@ impl ITransactionManager for TransactionalReplicator {
         self.state_manager
             .add_operation(transaction, id, metadata, undo, redo, context)
     }
-    forward!(
-        add_atomic_operation(
-            transaction: Arc<dyn AtomicOperation>,
-            metadata: Option<OperationData>,
-            undo: Option<OperationData>,
-            redo: Option<OperationData>,
-            id: i64,
-            context: Option<Arc<dyn OperationContext>>,
-        ) -> ApiFuture<'_, i64>
-    );
-    forward!(
-        add_atomic_redo_operation(
-            transaction: Arc<dyn AtomicRedoOperation>,
-            metadata: Option<OperationData>,
-            redo: Option<OperationData>,
-            id: i64,
-            context: Option<Arc<dyn OperationContext>>,
-        ) -> ApiFuture<'_, i64>
-    );
-    forward!(commit_transaction(transaction: Arc<dyn Transaction>) -> ApiFuture<'_, i64>);
-    forward!(abort_transaction(transaction: Arc<dyn Transaction>) -> ApiFuture<'_, i64>);
+    fn add_atomic_operation(
+        &self,
+        transaction: Arc<dyn AtomicOperation>,
+        metadata: Option<OperationData>,
+        undo: Option<OperationData>,
+        redo: Option<OperationData>,
+        id: i64,
+        context: Option<Arc<dyn OperationContext>>,
+    ) -> ApiFuture<'_, i64> {
+        self.state_manager
+            .add_atomic_operation(transaction, id, metadata, undo, redo, context)
+    }
+    fn add_atomic_redo_operation(
+        &self,
+        transaction: Arc<dyn AtomicRedoOperation>,
+        metadata: Option<OperationData>,
+        redo: Option<OperationData>,
+        id: i64,
+        context: Option<Arc<dyn OperationContext>>,
+    ) -> ApiFuture<'_, i64> {
+        self.state_manager
+            .add_atomic_redo_operation(transaction, id, metadata, redo, context)
+    }
+    fn commit_transaction(&self, transaction: Arc<dyn Transaction>) -> ApiFuture<'_, i64> {
+        self.logging.transactions.end(transaction, true)
+    }
+    fn abort_transaction(&self, transaction: Arc<dyn Transaction>) -> ApiFuture<'_, i64> {
+        self.logging.transactions.end(transaction, false)
+    }
 }
 impl IStateProviderMap for TransactionalReplicator {
     fn get(&self, name: &str) -> Result<Arc<dyn IStateProvider2>> {
@@ -225,7 +234,7 @@ impl ITransactionalReplicator for TransactionalReplicator {
         }
         // LoggingReplicatorImpl.cpp:422–432: primary native access; otherwise
         // last applied boundary versus recovery/copied consistency frontier.
-        if self.logging.get_role() == ReplicaRole::Primary {
+        if self.get_role() == ReplicaRole::Primary {
             self.partition
                 .get_read_status()
                 .is_ok_and(|status| status == Access::Granted)

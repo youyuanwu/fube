@@ -169,7 +169,10 @@ impl Provider {
 }
 macro_rules! delegate {
     ($name:ident ($($arg:ident:$ty:ty),* $(,)?) -> $ret:ty) => {
-        fn $name(&self,$($arg:$ty),*) -> $ret { self.point.$name($($arg),*) }
+        delegate!(point, $name($($arg:$ty),*) -> $ret);
+    };
+    ($field:ident, $name:ident ($($arg:ident:$ty:ty),* $(,)?) -> $ret:ty) => {
+        fn $name(&self,$($arg:$ty),*) -> $ret { self.$field.$name($($arg),*) }
     };
 }
 impl IStateProvider2 for Provider {
@@ -573,6 +576,90 @@ async fn until(condition: impl Fn() -> bool) {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn change_handlers_accept_an_ordinary_transaction_without_a_kernel_downcast() {
+    use crate::kernel::{
+        logging_replicator::Activity,
+        map::RecordNode,
+        record::{Record, RecordKind},
+        transaction::KernelTransaction,
+    };
+
+    struct Projected {
+        inner: Arc<dyn Transaction>,
+    }
+    impl TransactionBase for Projected {
+        delegate!(inner, get_is_primary_transaction() -> bool);
+        delegate!(inner, get_transaction_id() -> i64);
+        delegate!(inner, get_is_atomic_operation() -> bool);
+        delegate!(inner, get_is_valid_transaction() -> bool);
+        delegate!(inner, get_state() -> TransactionState);
+        delegate!(inner, get_commit_sequence_number() -> i64);
+        delegate!(inner, set_commit_sequence_number(value: i64) -> Result<()>);
+        delegate!(
+            inner,
+            add_lock_context(context: Arc<dyn LockContext>) -> Result<()>
+        );
+        delegate!(inner, dispose() -> Result<()>);
+    }
+    impl ITransaction for Projected {
+        delegate!(inner, commit() -> ApiFuture<'_, ()>);
+        delegate!(
+            inner,
+            commit_with_options(
+                timeout: Option<Duration>,
+                cancel: Cancellation,
+            ) -> ApiFuture<'_, ()>
+        );
+        delegate!(inner, abort() -> Result<()>);
+    }
+    impl Transaction for Projected {
+        delegate!(
+            inner,
+            add_operation(
+                metadata: Option<OperationData>,
+                undo: Option<OperationData>,
+                redo: Option<OperationData>,
+                id: i64,
+                context: Option<Arc<dyn OperationContext>>,
+            ) -> Result<()>
+        );
+        delegate!(inner, get_visibility_sequence_number() -> ApiFuture<'_, i64>);
+    }
+
+    let f = Fixture::replica(uuid::Uuid::new_v4(), 2, ReplicaRole::IdleSecondary).await;
+    f.providers.subscribe(f.runtime.as_ref());
+    let tx = Arc::new(Projected {
+        inner: KernelTransaction::replay_object(42),
+    });
+    let row = StateManager::new_row(7, "fabric:/projection".into(), "fixture".into(), None, 0);
+    let op = storage::Operation::insert_provider(&row).unwrap();
+    let record = Record {
+        lsn: 2,
+        kind: RecordKind::Begin {
+            transaction_id: tx.get_transaction_id(),
+            single: true,
+            metadata: op.metadata,
+            undo: op.undo,
+            redo: op.redo,
+        },
+    };
+    let node = RecordNode::new(record, Some(tx.clone()), None).unwrap();
+    let activity = Activity::new(node, false);
+    f.runtime
+        .logging
+        .operations
+        .process_logged_record(&activity)
+        .await;
+    assert_eq!(activity.result.wait().await.as_ref().clone().unwrap(), 2);
+    assert_eq!(tx.get_commit_sequence_number(), 2);
+    assert_eq!(
+        f.providers.changes(),
+        [(row.name, "added".into()), (String::new(), "commit".into()),]
+    );
+    f.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

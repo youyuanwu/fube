@@ -46,7 +46,7 @@ pub trait LockContext: OperationContext {
 /// Shared handles do not authorize concurrent state-changing use.
 /// [Native surface](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/common/TransactionBase.h#L10-L87);
 /// [state gates](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/common/TransactionStateMachine.h#L67-L120).
-pub trait TransactionBase: std::any::Any + Send + Sync {
+pub trait TransactionBase: Send + Sync + 'static {
     /// Observe creation-role snapshot, not current primary/write authority.
     /// [Inline getter](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/common/TransactionBase.h#L45-L83);
     /// [creation](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/common/Transaction.cpp#L24-L79).

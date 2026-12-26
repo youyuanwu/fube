@@ -17,7 +17,7 @@ use super::{
 use crate::{
     internal::IStateProviderManager, storage::RecoveryOperation, ApplyContext, Error,
     ITransactionChangeHandler, ITransactionalReplicator, OperationContext, OperationData, Result,
-    SequenceNumber, TransactionBase,
+    SequenceNumber, Transaction, TransactionBase,
 };
 use std::sync::{
     atomic::{AtomicI64, Ordering},
@@ -228,10 +228,7 @@ impl OperationProcessor {
         let _previous = std::mem::replace(&mut *self.change_handler.lock().unwrap(), handler);
     }
 
-    fn notify_commit(
-        &self,
-        decision: impl FnOnce() -> Result<Arc<dyn TransactionBase>>,
-    ) -> Result<()> {
+    fn notify_commit(&self, decision: impl FnOnce() -> Result<Arc<dyn Transaction>>) -> Result<()> {
         let handler = self.change_handler.lock().unwrap().clone();
         if let Some(handler) = handler {
             let source = self
@@ -239,29 +236,34 @@ impl OperationProcessor {
                 .as_ref()
                 .and_then(Weak::upgrade)
                 .ok_or_else(|| Status::ObjectClosed.error())?;
-            handler.on_transaction_committed(
-                source.as_ref(),
-                KernelTransaction::for_notification(decision()?.as_ref())?,
-            )?;
+            handler.on_transaction_committed(source.as_ref(), decision()?.as_ref())?;
         }
         Ok(())
     }
 
-    pub(super) fn notify_covered_commit(
-        state_manager: &StateManager,
+    pub(super) fn notify_recovered_commit(
+        &self,
         id: crate::TransactionId,
+        commit: Option<SequenceNumber>,
+        single: Option<Arc<KernelTransaction>>,
     ) -> Result<()> {
-        if let Some(manager) = state_manager.bound_manager() {
-            manager
-                .operations
-                .notify_commit(|| Ok(KernelTransaction::replay_object(id)))
-                .map_err(|error| {
-                    state_manager
-                        .faults
-                        .process_service_error(ProcessingRole::Recovery, error)
-                })?;
-        }
-        Ok(())
+        self.notify_commit(|| {
+            if let Some(single) = single {
+                return Ok(single);
+            }
+            // A multi-operation End has its own transaction, distinct
+            // from the constituents passed to Apply.
+            let decision = KernelTransaction::replay_object(id);
+            if let Some(lsn) = commit {
+                decision.set_commit_sequence_number(lsn)?;
+            }
+            Ok(decision)
+        })
+        .map_err(|error| {
+            self.state_manager
+                .faults
+                .process_service_error(ProcessingRole::Recovery, error)
+        })
     }
 
     pub(super) fn role(&self) -> ProcessingRole {
@@ -369,7 +371,7 @@ impl OperationProcessor {
         state_manager: &StateManager,
         context: ApplyContext,
         batch: impl Iterator<Item = Result<RecoveryOperation>>,
-    ) -> Result<()> {
+    ) -> Result<Option<Arc<KernelTransaction>>> {
         let role = match context {
             ApplyContext::RecoveryRedo => ProcessingRole::Recovery,
             ApplyContext::SecondaryFalseProgress => ProcessingRole::Secondary,
@@ -383,8 +385,8 @@ impl OperationProcessor {
         let mut single = false;
         for item in batch {
             let item = item?;
-            single = item.lsn == item.commit_lsn;
             let transaction = KernelTransaction::replay_object(item.transaction_id);
+            single = context == ApplyContext::RecoveryRedo && item.lsn == item.commit_lsn;
             let returned = Self::apply_operation(
                 state_manager,
                 context,
@@ -405,26 +407,9 @@ impl OperationProcessor {
                 context: returned,
             });
         }
-        let last = contexts.pending.last().map(|item| item.transaction.clone());
+        let decision = single.then(|| contexts.pending[0].transaction.clone());
         contexts.unlock()?;
-        if context == ApplyContext::RecoveryRedo {
-            if let (Some(last), Some(manager)) = (last, state_manager.bound_manager()) {
-                // A multi-operation End has its own transaction, distinct
-                // from each decoded constituent passed to Apply.
-                manager
-                    .operations
-                    .notify_commit(|| {
-                        if single {
-                            return Ok(last);
-                        }
-                        let end = KernelTransaction::replay_object(last.get_transaction_id());
-                        end.set_commit_sequence_number(last.get_commit_sequence_number())?;
-                        Ok(end)
-                    })
-                    .map_err(|error| state_manager.faults.process_service_error(role, error))?;
-            }
-        }
-        Ok(())
+        Ok(decision)
     }
 
     async fn apply(&self, node: &Arc<RecordNode>, role: ProcessingRole) -> Result<()> {
@@ -472,7 +457,7 @@ impl OperationProcessor {
         context: ApplyContext,
         commit_lsn: SequenceNumber,
         operation_lsn: SequenceNumber,
-        transaction: Arc<dyn TransactionBase>,
+        transaction: Arc<dyn Transaction>,
         metadata: Option<OperationData>,
         data: Option<OperationData>,
     ) -> Result<Option<Arc<dyn OperationContext>>> {

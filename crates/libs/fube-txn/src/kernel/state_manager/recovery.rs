@@ -8,8 +8,8 @@ use super::{Metadata, MetadataManager, Provider, ProviderMode, StateManager};
 use crate::{
     kernel::{operation_processor::OperationProcessor, registry_codec::ApplyType},
     storage::{CheckpointFiles, RecoveryPlan, StateManagerCheckpoint},
-    ApplyContext, Cancellation, Error, IStateProvider2, IStateProvider2Factory,
-    ITransactionalReplicator, ProviderWorker, Result, TransactionBase,
+    ApplyContext, Cancellation, Error, IStateProvider2, IStateProvider2Factory, ITransaction,
+    ITransactionalReplicator, ProviderWorker, Result,
 };
 use std::{path::Path, sync::Arc};
 use uuid::Uuid;
@@ -53,7 +53,7 @@ impl RecoveredProviders {
         };
         recovered
             .manager
-            .recover_providers(plan, !recovered._checkpoint.initialized_empty)
+            .recover_providers(plan, !recovered._checkpoint.initialized_empty, None)
             .await?;
         Ok(recovered)
     }
@@ -134,6 +134,7 @@ impl StateManager {
         &self,
         plan: &RecoveryPlan<'_>,
         rebuilt: bool,
+        processor: Option<&OperationProcessor>,
     ) -> Result<()> {
         let mut worker = self.worker.clone();
         worker.completing_copy = plan.completing_first_checkpoint()?;
@@ -141,12 +142,13 @@ impl StateManager {
             .await?;
         for batch in plan.commits() {
             let batch = batch?;
-            if let Some(id) = batch.covered_transaction() {
-                OperationProcessor::notify_covered_commit(self, id)?;
-                continue;
+            let (id, commit) = batch.decision();
+            let single =
+                OperationProcessor::process_streamed_batch(self, ApplyContext::RecoveryRedo, batch)
+                    .await?;
+            if let Some(processor) = processor {
+                processor.notify_recovered_commit(id, commit, single)?;
             }
-            OperationProcessor::process_streamed_batch(self, ApplyContext::RecoveryRedo, batch)
-                .await?;
             if self.metadata.has_staged() {
                 return Err(Error::InvalidInput(
                     "incomplete recovered provider hierarchy",
@@ -234,7 +236,7 @@ impl StateManager {
     pub(in crate::kernel) async fn recover_insert(
         &self,
         row: Metadata,
-        transaction: &dyn TransactionBase,
+        transaction: &dyn ITransaction,
     ) -> Result<()> {
         Self::validate_name(&row.name)?;
         let metadata = &self.metadata;

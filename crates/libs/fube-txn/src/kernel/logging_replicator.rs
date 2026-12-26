@@ -25,11 +25,15 @@ use super::{
 };
 #[cfg(test)]
 use super::{controlled_lower::ControlledLower, record::PhysicalRecordType};
+#[cfg(test)]
 use crate::{
-    internal::ITransactionStateManager, ApiFuture, AtomicOperation, AtomicRedoOperation, Epoch,
-    Error, ITransactionManager, ITransactionVersionManager, ITransactionalReplicator,
-    IVersionManager, OperationContext, OperationData, ReplicaRole, Result, SequenceNumber,
-    StateProviderId, Transaction, TransactionBase, TransactionId, TryRemoveVersionResult,
+    internal::ITransactionStateManager, AtomicOperation, AtomicRedoOperation, ITransactionManager,
+    TransactionId,
+};
+use crate::{
+    ApiFuture, Epoch, Error, ITransactionVersionManager, ITransactionalReplicator, IVersionManager,
+    OperationContext, OperationData, ReplicaRole, Result, SequenceNumber, StateProviderId,
+    Transaction, TryRemoveVersionResult,
 };
 use std::sync::{
     atomic::{AtomicI64, AtomicU64, Ordering},
@@ -476,6 +480,10 @@ impl LoggingReplicator {
     pub(crate) fn script_throttle(&self, outcomes: impl IntoIterator<Item = Result<()>>) {
         self.transactions.script_throttle(outcomes);
     }
+    pub(super) fn replica_role(&self) -> ReplicaRole {
+        *self.replica_role.lock().unwrap()
+    }
+    #[cfg(test)]
     pub(crate) fn new_transaction(&self) -> Result<Arc<KernelTransaction>> {
         let manager: Weak<dyn ITransactionManager> = match &self.replicator {
             Some(replicator) => replicator.clone(),
@@ -536,7 +544,7 @@ impl LoggingReplicator {
     pub(super) fn admit(
         &self,
         mut record: Record,
-        transaction: Option<Arc<dyn TransactionBase>>,
+        transaction: Option<Arc<dyn Transaction>>,
         context: Option<Arc<dyn OperationContext>>,
     ) -> Result<Arc<Activity>> {
         self.transactions.preflight(&record)?;
@@ -554,7 +562,7 @@ impl LoggingReplicator {
     fn admit_controlled(
         &self,
         mut record: Record,
-        transaction: Option<Arc<dyn TransactionBase>>,
+        transaction: Option<Arc<dyn Transaction>>,
         context: Option<Arc<dyn OperationContext>>,
     ) -> Result<Arc<Activity>> {
         let _chain = self.map.reserve_primary(&record)?;
@@ -606,7 +614,7 @@ impl LoggingReplicator {
     pub(crate) fn observe_async(
         &self,
         mut record: Record,
-        transaction: Option<Arc<dyn TransactionBase>>,
+        transaction: Option<Arc<dyn Transaction>>,
         context: Option<Arc<dyn OperationContext>>,
     ) -> ApiFuture<'static, SequenceNumber> {
         if let Some(runtime) = self.runtime() {
@@ -758,7 +766,7 @@ impl LoggingReplicator {
             .transaction_id()
             .map(KernelTransaction::replay)
             .transpose()?
-            .map(|transaction| transaction as Arc<dyn TransactionBase>);
+            .map(|transaction| transaction as Arc<dyn Transaction>);
         let retention = self.reserve_memory(&record)?;
         let node = RecordNode::new(record, transaction, None)?;
         if let Some(retention) = retention {
@@ -929,9 +937,12 @@ impl IVersionManager for LoggingReplicator {
     }
 }
 
+// Controlled log tests can run without a hosted TransactionalReplicator.
+// Production transactions always use the public replicator as their manager.
+#[cfg(test)]
 impl ITransactionManager for LoggingReplicator {
     fn get_role(&self) -> ReplicaRole {
-        *self.replica_role.lock().unwrap()
+        self.replica_role()
     }
     fn create_transaction(&self) -> Result<Arc<dyn Transaction>> {
         self.new_transaction()

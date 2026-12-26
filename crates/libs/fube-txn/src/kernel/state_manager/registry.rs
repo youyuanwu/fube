@@ -5,16 +5,14 @@
 //! StateManager.cpp:217-960,2092-2420,4074-4530,5264-5425.
 use super::{
     metadata_manager::{Change, LockKind, MetadataManager, RegistryLock},
-    provider::{
-        CopiedMetadata, LocalStateCallbacks, ProviderMode, RegistryCallbacks, RegistryMetadata,
-    },
+    provider::{CopiedMetadata, ProviderMode, RegistryMetadata},
     StateManager,
 };
 use crate::kernel::{
     logging_replicator::{CleanupEntry, ProcessingRole},
     registry_codec::{self, ApplyType, InsertRedo, Metadata, RegistryOperation, RegistryPacket},
     status::Status,
-    transaction::{own, KernelTransaction},
+    transaction::own,
 };
 use crate::*;
 use std::{
@@ -120,7 +118,7 @@ impl StateManager {
     }
     pub(super) fn notify_change(
         &self,
-        transaction: &dyn TransactionBase,
+        transaction: &dyn ITransaction,
         action: ApplyType,
         parent: i64,
         provider: impl FnOnce() -> Result<Arc<dyn IStateProvider2>>,
@@ -131,15 +129,14 @@ impl StateManager {
         let handler = self.change_handler.lock().unwrap().clone();
         if let Some(handler) = handler {
             let source = self.replicator()?;
-            let tx = KernelTransaction::for_notification(transaction)?;
             let provider = provider()?;
             let name = provider.get_name();
             match action {
                 ApplyType::Insert => {
-                    handler.on_added(source.as_ref(), tx, name, provider.as_ref())?
+                    handler.on_added(source.as_ref(), transaction, name, provider.as_ref())?
                 }
                 ApplyType::Delete => {
-                    handler.on_removed(source.as_ref(), tx, name, provider.as_ref())?
+                    handler.on_removed(source.as_ref(), transaction, name, provider.as_ref())?
                 }
             }
         }
@@ -367,7 +364,7 @@ impl StateManager {
         let source = self.replicator()?;
         let status = source.get_stateful_partition().get_read_status()?;
         if status == ServicePartitionAccessStatus::Granted
-            || (logging.get_role() == ReplicaRole::ActiveSecondary && source.get_is_readable())
+            || (logging.replica_role() == ReplicaRole::ActiveSecondary && source.get_is_readable())
         {
             Ok(())
         } else {
@@ -616,50 +613,66 @@ impl StateManager {
         Ok(())
     }
 }
-impl LocalStateCallbacks for StateManager {
-    fn prepare(&self, _: i64, metadata: &[RegistryMetadata]) -> Result<()> {
+impl StateManager {
+    pub(super) fn prepare_local_checkpoint(
+        &self,
+        _lsn: i64,
+        metadata: &[RegistryMetadata],
+    ) -> Result<()> {
+        #[cfg(test)]
+        if let Some(callbacks) = self.callbacks.get() {
+            return callbacks.local()?.prepare(_lsn, metadata);
+        }
         self.metadata.prepare(metadata)?;
         #[cfg(test)]
         self.events.lock().unwrap().push("registry-prepare");
         Ok(())
     }
-    fn perform(&self, _: Cancellation) -> ApiFuture<'_, ()> {
-        Box::pin(async move {
-            if let Some(disk) = self.durable.get() {
-                disk.checkpoint(Some(self.metadata.prepared())).await?;
-            }
-            #[cfg(test)]
-            self.events.lock().unwrap().push("registry-perform-ready");
-            Ok(())
-        })
+    pub(super) async fn perform_local_checkpoint(&self, _cancel: Cancellation) -> Result<()> {
+        #[cfg(test)]
+        if let Some(callbacks) = self.callbacks.get() {
+            return callbacks.local()?.perform(_cancel).await;
+        }
+        if let Some(disk) = self.durable.get() {
+            disk.checkpoint(Some(self.metadata.prepared())).await?;
+        }
+        #[cfg(test)]
+        self.events.lock().unwrap().push("registry-perform-ready");
+        Ok(())
     }
-    fn publish(&self) -> Result<()> {
+    pub(super) fn publish_local_checkpoint(&self) {
+        #[cfg(test)]
+        if self.callbacks.get().is_some() {
+            return;
+        }
         self.metadata.publish();
         #[cfg(test)]
         self.events.lock().unwrap().push("registry-perform");
-        Ok(())
     }
-    fn complete(&self, _: Cancellation) -> ApiFuture<'_, ()> {
-        Box::pin(async move {
-            if let Some(disk) = self.durable.get() {
-                disk.checkpoint(None).await?;
-            }
-            #[cfg(test)]
-            self.events.lock().unwrap().push("registry-complete");
-            Ok(())
-        })
+    pub(super) async fn complete_local_checkpoint(&self, _cancel: Cancellation) -> Result<()> {
+        #[cfg(test)]
+        if let Some(callbacks) = self.callbacks.get() {
+            let local = callbacks.local()?;
+            local.complete(_cancel.clone()).await?;
+            return local.cleanup(_cancel).await;
+        }
+        if let Some(disk) = self.durable.get() {
+            disk.checkpoint(None).await?;
+        }
+        #[cfg(test)]
+        self.events.lock().unwrap().push("registry-complete");
+        let safe = self.logging()?.log.inner.provider_cleanup_lsn()?;
+        self.cleanup_before(safe).await
     }
-    fn cleanup(&self, _: Cancellation) -> ApiFuture<'_, ()> {
-        Box::pin(async move {
-            let safe = self.logging()?.log.inner.provider_cleanup_lsn()?;
-            self.cleanup_before(safe).await
-        })
-    }
-    fn get_local_state(
+    pub(super) fn get_local_state(
         &self,
-        _: i64,
-        _: &[RegistryMetadata],
+        _target: i64,
+        _metadata: &[RegistryMetadata],
     ) -> Result<Arc<dyn IOperationDataStream>> {
+        #[cfg(test)]
+        if let Some(callbacks) = self.callbacks.get() {
+            return callbacks.local()?.get_local_state(_target, _metadata);
+        }
         let rows = self.metadata.snapshot();
         let (operation_segments, operation_bytes) = self
             .logging()?
@@ -678,51 +691,63 @@ impl LocalStateCallbacks for StateManager {
             index: Mutex::new(0),
         }))
     }
-    fn begin(&self) -> Result<()> {
+    pub(super) fn begin_local_copy(&self) -> Result<()> {
+        #[cfg(test)]
+        if let Some(callbacks) = self.callbacks.get() {
+            return callbacks.local()?.begin();
+        }
         self.metadata.begin_copy()?;
         #[cfg(test)]
         self.events.lock().unwrap().push("registry-begin");
         Ok(())
     }
-    fn begins_in_set(&self) -> bool {
-        true
-    }
-    fn set(&self, _: i64, data: OperationData) -> ApiFuture<'_, Vec<CopiedMetadata>> {
-        let manager = self.shared();
-        own(Box::pin(async move {
-            match registry_codec::decode_copy(&data)? {
-                RegistryPacket::Version => {
-                    manager.metadata.accept_version()?;
-                    Ok(Vec::new())
-                }
-                RegistryPacket::Metadata(rows) => {
-                    manager.metadata.accept_rows(&rows)?;
-                    let mut result = Vec::new();
-                    for row in rows {
-                        result.extend(manager.copy_row(row, true).await?);
-                    }
-                    Ok(result)
-                }
+    pub(super) async fn set_local_state(
+        &self,
+        _number: i64,
+        data: OperationData,
+    ) -> Result<Vec<CopiedMetadata>> {
+        #[cfg(test)]
+        if let Some(callbacks) = self.callbacks.get() {
+            return callbacks.local()?.set(_number, data).await;
+        }
+        match registry_codec::decode_copy(&data)? {
+            RegistryPacket::Version => {
+                self.metadata.accept_version()?;
+                Ok(Vec::new())
             }
-        }))
-    }
-    fn end(&self) -> ApiFuture<'_, ()> {
-        Box::pin(async move {
-            if self.metadata.has_staged() {
-                return Err(Status::InvalidOperation.error());
+            RegistryPacket::Metadata(rows) => {
+                self.metadata.accept_rows(&rows)?;
+                let mut result = Vec::new();
+                for row in rows {
+                    result.extend(self.copy_row(row, true).await?);
+                }
+                Ok(result)
             }
-            #[cfg(test)]
-            self.events.lock().unwrap().push("registry-end");
-            self.notify_rebuilt(|| self.entries(true))
-        })
+        }
+    }
+    pub(super) async fn end_local_copy(&self) -> Result<()> {
+        #[cfg(test)]
+        if let Some(callbacks) = self.callbacks.get() {
+            return callbacks.local()?.end().await;
+        }
+        if self.metadata.has_staged() {
+            return Err(Status::InvalidOperation.error());
+        }
+        #[cfg(test)]
+        self.events.lock().unwrap().push("registry-end");
+        self.notify_rebuilt(|| self.entries(true))
     }
 }
-impl RegistryCallbacks for StateManager {
-    fn preflight(
+impl StateManager {
+    pub(super) fn preflight(
         &self,
         metadata: Option<&OperationData>,
         data: Option<&OperationData>,
     ) -> Result<()> {
+        #[cfg(test)]
+        if let Some(callbacks) = self.callbacks.get() {
+            return callbacks.registry()?.preflight(metadata, data);
+        }
         let op =
             RegistryOperation::decode(metadata.ok_or_else(|| Status::InvalidParameter.error())?)?;
         if let Change::Insert(insert) = Change::decode(op, data, -1)? {
@@ -732,88 +757,97 @@ impl RegistryCallbacks for StateManager {
         }
         Ok(())
     }
-    fn apply_local(
+    pub(in crate::kernel) async fn apply_local(
         &self,
         lsn: i64,
-        transaction: Arc<dyn TransactionBase>,
+        transaction: Arc<dyn Transaction>,
         context: ApplyContext,
         metadata: Option<OperationData>,
         data: Option<OperationData>,
-    ) -> ApiFuture<'_, Option<Arc<dyn OperationContext>>> {
-        Box::pin(async move {
-            if !matches!(
-                context,
-                ApplyContext::PrimaryRedo
-                    | ApplyContext::SecondaryRedo
-                    | ApplyContext::RecoveryRedo
-                    | ApplyContext::SecondaryFalseProgress
-            ) || transaction.get_is_atomic_operation()
-            {
-                return Err(Status::NotImplemented.error());
-            }
-            let op = RegistryOperation::decode(
-                metadata
-                    .as_ref()
-                    .ok_or_else(|| Status::InvalidParameter.error())?,
-            )?;
-            if context == ApplyContext::SecondaryFalseProgress {
-                if data.is_some() {
-                    return Err(Status::InvalidParameter.error());
-                }
-                let commit = transaction.get_commit_sequence_number();
-                let (parent, provider) = self.metadata.undo(&op, lsn, commit)?;
-                let action = if op.kind == ApplyType::Delete {
-                    provider
-                        .change_role(ReplicaRole::IdleSecondary, Cancellation::default())
-                        .await?;
-                    ApplyType::Insert
-                } else {
-                    ApplyType::Delete
-                };
-                self.notify_change(transaction.as_ref(), action, parent, || Ok(provider))?;
-                return Ok(None);
-            }
-            let change = Change::decode(op, data.as_ref(), lsn)?;
-            let id = transaction.get_transaction_id();
-            if context == ApplyContext::PrimaryRedo {
-                // Primary name locks already belong to the SDK transaction until Dispose.
-                self.apply_change(change, context, transaction.as_ref())
-                    .await?;
-                return Ok(None);
+    ) -> Result<Option<Arc<dyn OperationContext>>> {
+        #[cfg(test)]
+        if let Some(callbacks) = self.callbacks.get() {
+            return callbacks
+                .registry()?
+                .apply_local(lsn, transaction, context, metadata, data)
+                .await;
+        }
+        if !matches!(
+            context,
+            ApplyContext::PrimaryRedo
+                | ApplyContext::SecondaryRedo
+                | ApplyContext::RecoveryRedo
+                | ApplyContext::SecondaryFalseProgress
+        ) || transaction.get_is_atomic_operation()
+        {
+            return Err(Status::NotImplemented.error());
+        }
+        let op = RegistryOperation::decode(
+            metadata
+                .as_ref()
+                .ok_or_else(|| Status::InvalidParameter.error())?,
+        )?;
+        if context == ApplyContext::SecondaryFalseProgress {
+            if data.is_some() {
+                return Err(Status::InvalidParameter.error());
             }
             let commit = transaction.get_commit_sequence_number();
-            if self.metadata.replayed(&change, commit)? {
+            let (parent, provider) = self.metadata.undo(&op, lsn, commit)?;
+            let action = if op.kind == ApplyType::Delete {
+                provider
+                    .change_role(ReplicaRole::IdleSecondary, Cancellation::default())
+                    .await?;
+                ApplyType::Insert
+            } else {
+                ApplyType::Delete
+            };
+            self.notify_change(transaction.as_ref(), action, parent, || Ok(provider))?;
+            return Ok(None);
+        }
+        let change = Change::decode(op, data.as_ref(), lsn)?;
+        let id = transaction.get_transaction_id();
+        if context == ApplyContext::PrimaryRedo {
+            // Primary name locks already belong to the SDK transaction until Dispose.
+            self.apply_change(change, context, transaction.as_ref())
+                .await?;
+            return Ok(None);
+        }
+        let commit = transaction.get_commit_sequence_number();
+        if self.metadata.replayed(&change, commit)? {
+            return Ok(None);
+        }
+        let (name, provider, kind) = match &change {
+            Change::Insert(row) => (&row.name, row.id, LockKind::Add),
+            Change::Delete(op, _) => (&op.name, op.id, LockKind::Remove),
+        };
+        let lock = self
+            .metadata
+            .acquire(name, provider, id, kind, None)
+            .await?;
+        // The name may have changed while acquiring. Only a successful
+        // mutation transfers this context to OperationProcessor::Unlock.
+        let result = match self.metadata.replayed(&change, commit) {
+            Ok(false) => {
+                self.apply_change(change, context, transaction.as_ref())
+                    .await
+            }
+            Ok(true) => {
+                self.metadata.release(&lock, true)?;
                 return Ok(None);
             }
-            let (name, provider, kind) = match &change {
-                Change::Insert(row) => (&row.name, row.id, LockKind::Add),
-                Change::Delete(op, _) => (&op.name, op.id, LockKind::Remove),
-            };
-            let lock = self
-                .metadata
-                .acquire(name, provider, id, kind, None)
-                .await?;
-            // The name may have changed while acquiring. Only a successful
-            // mutation transfers this context to OperationProcessor::Unlock.
-            let result = match self.metadata.replayed(&change, commit) {
-                Ok(false) => {
-                    self.apply_change(change, context, transaction.as_ref())
-                        .await
-                }
-                Ok(true) => {
-                    self.metadata.release(&lock, true)?;
-                    return Ok(None);
-                }
-                Err(error) => Err(error),
-            };
-            if let Err(error) = result {
-                self.metadata.release(&lock, true)?;
-                return Err(error);
-            }
-            Ok(Some(lock as Arc<dyn OperationContext>))
-        })
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
+            self.metadata.release(&lock, true)?;
+            return Err(error);
+        }
+        Ok(Some(lock as Arc<dyn OperationContext>))
     }
-    fn unlock_local(&self, context: &dyn OperationContext) -> Result<()> {
+    pub(super) fn unlock_local(&self, context: &dyn OperationContext) -> Result<()> {
+        #[cfg(test)]
+        if let Some(callbacks) = self.callbacks.get() {
+            return callbacks.registry()?.unlock_local(context);
+        }
         let lock = (context as &dyn std::any::Any)
             .downcast_ref::<RegistryLock>()
             .ok_or_else(|| Status::InvalidParameter.error())?;
@@ -849,7 +883,7 @@ impl StateManager {
         &self,
         change: Change,
         context: ApplyContext,
-        transaction: &dyn TransactionBase,
+        transaction: &dyn Transaction,
     ) -> Result<()> {
         let (action, id, parent) = match change {
             Change::Delete(op, lsn) => (

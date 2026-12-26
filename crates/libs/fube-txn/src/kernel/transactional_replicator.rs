@@ -261,7 +261,7 @@ impl TransactionalReplicator {
     }
     pub(super) fn validate_secondary_role(&self, role: ReplicaRole) -> Result<()> {
         use ReplicaRole::{ActiveSecondary, IdleSecondary, Primary, Unknown};
-        let previous = crate::ITransactionManager::get_role(self.logging.as_ref());
+        let previous = self.logging.replica_role();
         match (self.storage, previous, role) {
             (RuntimeStorage::Memory(_), _, _)
             | (RuntimeStorage::Ktl(_), Unknown | IdleSecondary, IdleSecondary)
@@ -276,8 +276,7 @@ impl TransactionalReplicator {
     }
     pub(super) fn validate_full_copy_target(&self) -> Result<()> {
         if matches!(self.storage, RuntimeStorage::Ktl(_))
-            && crate::ITransactionManager::get_role(self.logging.as_ref())
-                != ReplicaRole::IdleSecondary
+            && self.logging.replica_role() != ReplicaRole::IdleSecondary
         {
             return Err(Status::InvalidOperation.error());
         }
@@ -285,8 +284,7 @@ impl TransactionalReplicator {
     }
     pub(super) fn validate_false_progress_target(&self) -> Result<()> {
         if !matches!(self.storage, RuntimeStorage::Ktl(OpenMode::Existing))
-            || crate::ITransactionManager::get_role(self.logging.as_ref())
-                != ReplicaRole::IdleSecondary
+            || self.logging.replica_role() != ReplicaRole::IdleSecondary
         {
             return Err(Status::NotImplemented.error());
         }
@@ -343,7 +341,7 @@ impl TransactionalReplicator {
 
     pub(super) fn removing_state(&self) -> bool {
         self.logging.log.inner.pending_removal().is_some()
-            || crate::ITransactionManager::get_role(self.logging.as_ref()) == ReplicaRole::None
+            || self.logging.replica_role() == ReplicaRole::None
     }
 
     async fn delete_local_state(&self) -> Result<()> {
@@ -395,7 +393,11 @@ impl TransactionalReplicator {
         self.open_for_callbacks();
         // Abort failed callbacks before releasing either exclusive lock.
         state
-            .recover_providers(&plan, !files.initialized_empty)
+            .recover_providers(
+                &plan,
+                !files.initialized_empty,
+                Some(&self.logging.operations),
+            )
             .await
             .inspect_err(|_| self.abort_open())?;
 
@@ -462,7 +464,7 @@ impl TransactionalReplicator {
         if self.terminal_started.load(Ordering::Acquire) || self.logging.faults.is_closing() {
             return Err(Status::ObjectClosed.error());
         }
-        let previous = crate::ITransactionManager::get_role(self.logging.as_ref());
+        let previous = self.logging.replica_role();
         let resume_removal = self.logging.log.inner.pending_removal().is_some();
         // Partial copy replays directly into the bootstrap log. Even without
         // a Full-copy state stage, do not expose a partially replayed registry.
