@@ -66,7 +66,7 @@ pub trait IDictionaryChangeHandler<K, V>: Send + Sync + 'static {
 /// Ordered live (key, (commit LSN, value)) rows borrowed for one rebuild
 /// callback. Persistent rows load verified bytes only when advanced.
 pub struct RebuiltState<'a, K, V> {
-    rows: std::slice::Iter<'a, Item>,
+    rows: Box<dyn Iterator<Item = &'a Item> + Send + Sync + 'a>,
     keys: &'a dyn StateSerializer<K>,
     values: &'a dyn StateSerializer<V>,
 }
@@ -112,7 +112,7 @@ impl<K, V> Store<K, V> {
     }
 }
 
-impl<K: Ord + Clone + 'static, V: 'static> Store<K, V> {
+impl<K: Ord + Clone + Sync + 'static, V: 'static> Store<K, V> {
     pub(crate) async fn notify_rebuilt(&self) -> Result<()> {
         let (handler, rows) = {
             let state = self.state.lock().unwrap();
@@ -123,11 +123,11 @@ impl<K: Ord + Clone + 'static, V: 'static> Store<K, V> {
             else {
                 return Ok(());
             };
-            (handler.clone(), state.versions.checkpoint_image())
+            (handler.clone(), state.versions.checkpoint_view())
         };
         handler
             .on_rebuilt(RebuiltState {
-                rows: rows.iter(),
+                rows: Box::new(rows.live_rows()),
                 keys: self.keys.as_ref(),
                 values: self.values.as_ref(),
             })

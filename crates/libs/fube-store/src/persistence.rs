@@ -94,7 +94,7 @@ impl<K: Ord + Clone, V> State<K, V> {
 impl<K: Ord + Clone> DifferentialStoreComponent<K> {
     fn checkpoint_delta(&self) -> Result<Delta<K>> {
         let mut delta = BTreeMap::new();
-        for (key, item) in &self.current {
+        for (key, item) in self.current.iter() {
             let record = match (item.kind, item.memory_value()?) {
                 (Kind::Add, Some(value)) => Record::Inserted(value.clone()),
                 (Kind::Update, Some(value)) => Record::Updated(value.clone()),

@@ -1529,6 +1529,88 @@ async fn enumeration_pins_visibility_at_creation_and_rejects_disposed_transactio
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn volatile_copy_pins_the_prepare_generation_before_perform_or_complete() {
+    async fn rows(stream: Arc<dyn IOperationDataStream>) -> Vec<(i32, i64, u8)> {
+        let mut result = Vec::new();
+        while let Some(frame) = stream.get_next(Cancellation::default()).await.unwrap() {
+            if let [keys, values] = frame.segments() {
+                let (keys, extra) = keys.strip_suffix(&[2]).unwrap().as_chunks::<22>();
+                assert!(extra.is_empty());
+                let (values, extra) = values.as_chunks::<5>();
+                assert!(extra.is_empty());
+                assert_eq!(keys.len(), values.len());
+                for (key, value) in keys.iter().zip(values) {
+                    result.push((
+                        Int32Serializer.read(&key[18..]).unwrap(),
+                        i64::from_le_bytes(key[5..13].try_into().unwrap()),
+                        BufferSerializer.read(value).unwrap()[0],
+                    ));
+                }
+            }
+        }
+        stream.dispose().unwrap();
+        result
+    }
+
+    let f = Fixture::primary(Uuid::new_v4()).await;
+    let store = f.store();
+    let capture = || store.get_current_state().unwrap().unwrap();
+    let (tx, writes) = f.begin();
+    for key in [2, 1] {
+        writes
+            .add(key, vec![key as u8], None, Cancellation::default())
+            .await
+            .unwrap();
+    }
+    let first = commit(&tx).await;
+    let empty = capture();
+    store.prepare_checkpoint(first).unwrap();
+    let prepared = capture();
+    let (tx, writes) = f.begin();
+    assert!(writes
+        .conditional_update(1, vec![9], None, None, Cancellation::default())
+        .await
+        .unwrap());
+    assert!(writes
+        .conditional_remove(2, None, None, Cancellation::default())
+        .await
+        .unwrap());
+    let second = commit(&tx).await;
+    store
+        .perform_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    let performed = capture();
+    assert!(store.prepare_checkpoint(second).is_err());
+    store
+        .complete_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    store.prepare_checkpoint(second).unwrap();
+    let updated = capture();
+    store
+        .perform_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    store
+        .complete_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    assert!(store
+        .complete_checkpoint(Cancellation::default())
+        .await
+        .is_err());
+
+    assert!(rows(empty).await.is_empty());
+    for stream in [prepared, performed] {
+        assert_eq!(rows(stream).await, [(1, first, 1), (2, first, 2)]);
+    }
+    for stream in [updated, capture()] {
+        assert_eq!(rows(stream).await, [(1, second, 9)]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retained_provider_replaces_its_copy_image_and_fences_an_aborted_transfer() {
     let partition = Uuid::new_v4();
     let source = Fixture::primary(partition).await;
@@ -1583,6 +1665,11 @@ async fn retained_provider_replaces_its_copy_image_and_fences_an_aborted_transfe
         .await
         .is_err());
     for complete in [true, false, true] {
+        let pinned = if complete {
+            None
+        } else {
+            retained.get_current_state().unwrap()
+        };
         retained.begin_setting_current_state().await.unwrap();
         assert_eq!(retained.count(), 0);
         assert!(retained.get_current_state().is_err());
@@ -1601,6 +1688,17 @@ async fn retained_provider_replaces_its_copy_image_and_fences_an_aborted_transfe
             assert_eq!(retained.count(), 0);
             assert!(retained.get_current_state().is_err());
             assert!(retained.prepare_checkpoint(99).is_err());
+            let old = pinned.unwrap();
+            for frame in &frames {
+                assert_eq!(
+                    old.get_next(Cancellation::default())
+                        .await
+                        .unwrap()
+                        .as_ref(),
+                    Some(frame)
+                );
+            }
+            old.dispose().unwrap();
             continue;
         }
         end.unwrap();

@@ -117,7 +117,7 @@ impl<K> VersionIndex<K> {
             .chain(
                 std::iter::once(&self.differential)
                     .chain(manager.frozen.as_deref())
-                    .flat_map(|d| [(&d.current, Differential), (&d.previous, Previous)]),
+                    .flat_map(|d| [(d.current.as_ref(), Differential), (&d.previous, Previous)]),
             )
             .chain(
                 self.snapshots

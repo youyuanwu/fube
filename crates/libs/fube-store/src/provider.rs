@@ -340,8 +340,8 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
             self.stop();
             let mut state = self.state.lock().unwrap();
             state.versions = VersionIndex::new(Default::default());
-            state.prepared = None;
-            state.completed = Arc::default();
+            state.volatile_prepare_lsn = None;
+            state.performed_lsn = None;
             Ok(())
         })
     }
@@ -355,7 +355,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
         if self.persisted() {
             state.prepare_disk(owner.as_ref(), self.id, lsn)?;
         } else {
-            if state.prepared.is_some() {
+            if state.performed_lsn.is_some() {
                 return Err(Error::InvalidInput("TStore checkpoint awaiting Complete"));
             }
             state.versions.prepare(owner.as_ref(), self.id, lsn)?;
@@ -386,7 +386,6 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
                     state.volatile_consolidation = Some(self.start_consolidation(work, None)?);
                 }
             }
-            state.prepared = Some(state.versions.checkpoint_image());
             state.performed_lsn = state.volatile_prepare_lsn.take();
             Ok(())
         })
@@ -398,11 +397,11 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
                 return self.disk_action(Action::Complete, cancel).await;
             }
             let mut state = self.state.lock().unwrap();
-            state.completed = state
-                .prepared
+            let lsn = state
+                .performed_lsn
                 .take()
                 .ok_or(Error::InvalidInput("missing TStore checkpoint"))?;
-            state.checkpoint_lsn = state.checkpoint_lsn.max(state.performed_lsn);
+            state.checkpoint_lsn = state.checkpoint_lsn.max(Some(lsn));
             Ok(())
         })
     }
@@ -436,7 +435,9 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
                 self.this.upgrade().ok_or(Error::Closed)?,
             ))));
         }
-        Ok(Some(Arc::new(copy::Stream::new(state.completed.clone()))))
+        Ok(Some(Arc::new(copy::VolatileStoreCopyStream::new(
+            state.versions.checkpoint_view(),
+        ))))
     }
     fn begin_setting_current_state(&self) -> ApiFuture<'_, ()> {
         Box::pin(async move {
@@ -470,8 +471,6 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
             state.checkpoint_lsn = None;
             state.performed_lsn = None;
             state.volatile_prepare_lsn = None;
-            state.prepared = None;
-            state.completed = Arc::default();
             let task = state.volatile_consolidation.take();
             let disk = state.disk.take();
             drop(state);
@@ -525,7 +524,6 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
             let receiver = state.take_receiver(Phase::CopyFailed)?;
             check_cancel(&cancel)?;
             state.versions = VersionIndex::new(receiver.finish()?);
-            state.completed = state.versions.checkpoint_image();
             state.phase = Phase::Ready;
             Ok(())
         })

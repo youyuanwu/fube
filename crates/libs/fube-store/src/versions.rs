@@ -9,7 +9,12 @@ use crate::{
     codec::{Item, Kind, Value},
 };
 use fube_txn::{Cancellation, EnumerationCompletionResult, Error, IVersionManager, Result};
-use std::{collections::BTreeMap, fs::File, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    ops::Bound::{Excluded, Unbounded},
+    sync::Arc,
+};
 
 mod sweep;
 pub(crate) use sweep::SweepManager;
@@ -94,7 +99,7 @@ impl<K> VersionIndex<K> {
 
 #[derive(Clone)]
 pub(crate) struct DifferentialStoreComponent<K> {
-    pub(crate) current: BTreeMap<K, Item>,
+    pub(crate) current: Arc<BTreeMap<K, Item>>,
     previous: BTreeMap<K, Item>,
     highest: i64,
 }
@@ -102,7 +107,7 @@ pub(crate) struct DifferentialStoreComponent<K> {
 impl<K> Default for DifferentialStoreComponent<K> {
     fn default() -> Self {
         Self {
-            current: BTreeMap::new(),
+            current: Arc::default(),
             previous: BTreeMap::new(),
             highest: 0,
         }
@@ -113,6 +118,39 @@ struct ConsolidationManager<K> {
     consolidated: Arc<BTreeMap<K, Item>>,
     deltas: Vec<Arc<BTreeMap<K, Item>>>,
     frozen: Option<Arc<DifferentialStoreComponent<K>>>,
+}
+
+pub(crate) struct CheckpointView<K> {
+    components: Vec<Arc<BTreeMap<K, Item>>>,
+}
+
+impl<K: Ord> CheckpointView<K> {
+    pub fn live_rows(&self) -> impl Iterator<Item = &Item> {
+        self.rows_after(None)
+            .map(|(_, item)| item)
+            .filter(|item| item.value.is_some())
+    }
+
+    // AggregatedStoreComponent::GetKeysAndValuesEnumerator, with one seek
+    // per component per frame. Consume all equal keys, including tombstones.
+    pub fn rows_after(&self, after: Option<&K>) -> impl Iterator<Item = (&K, &Item)> {
+        let bounds = (after.map_or(Unbounded, Excluded), Unbounded);
+        let mut sources: Vec<_> = self
+            .components
+            .iter()
+            .map(|rows| rows.range::<K, _>(bounds).peekable())
+            .collect();
+        std::iter::from_fn(move || {
+            let key = sources
+                .iter_mut()
+                .filter_map(|s| s.peek().map(|(key, _)| *key))
+                .min()?;
+            sources
+                .iter_mut()
+                .filter_map(|s| s.next_if(|(candidate, _)| *candidate == key))
+                .max_by_key(|(_, item)| item.version)
+        })
+    }
 }
 
 pub(crate) struct Consolidation<K> {
@@ -171,9 +209,9 @@ impl<K: Ord + Clone> VersionIndex<K> {
 
     pub fn key_sources(&self, visibility: i64) -> impl Iterator<Item = &BTreeMap<K, Item>> {
         let manager = &self.consolidation;
-        std::iter::once(&self.differential.current)
+        std::iter::once(self.differential.current.as_ref())
             .chain(self.snapshot(visibility))
-            .chain(manager.frozen.iter().map(|delta| &delta.current))
+            .chain(manager.frozen.iter().map(|delta| delta.current.as_ref()))
             .chain(manager.deltas.iter().map(Arc::as_ref))
             .chain(std::iter::once(manager.consolidated.as_ref()))
     }
@@ -211,7 +249,7 @@ impl<K: Ord + Clone> DifferentialStoreComponent<K> {
             }
         }
         self.highest = self.highest.max(item.version);
-        self.current.insert(key, item);
+        Arc::make_mut(&mut self.current).insert(key, item);
         Ok(())
     }
 
@@ -230,9 +268,9 @@ impl<K: Ord + Clone> DifferentialStoreComponent<K> {
         if previous.is_some() {
             self.previous.remove(key);
         } else if let Some(old) = self.previous.remove(key) {
-            self.current.insert(key.clone(), old);
+            Arc::make_mut(&mut self.current).insert(key.clone(), old);
         } else {
-            self.current.remove(key);
+            Arc::make_mut(&mut self.current).remove(key);
         }
         Ok(true)
     }
@@ -412,7 +450,7 @@ impl<K: Ord + Clone> VersionIndex<K> {
             // Double Prepare after an abandoned checkpoint. Merge in version
             // order, preserving both components if a retention query fails.
             let mut merged = previous.as_ref().clone();
-            for (key, current) in &self.differential.current {
+            for (key, current) in self.differential.current.iter() {
                 for item in self
                     .differential
                     .previous
@@ -446,9 +484,7 @@ impl<K: Ord + Clone> VersionIndex<K> {
                 .preserve(owner, id, key, old, frozen.current[key].version)?;
         }
         self.consolidation.frozen = None;
-        self.consolidation
-            .deltas
-            .push(Arc::new(Arc::unwrap_or_clone(frozen).current));
+        self.consolidation.deltas.push(frozen.current.clone());
         Ok(())
     }
 
@@ -521,20 +557,17 @@ impl<K: Ord + Clone> VersionIndex<K> {
         Ok(())
     }
 
-    /// Ordered volatile copy or Rebuild image; exclude post-Prepare Apply.
-    pub fn checkpoint_image(&self) -> Arc<[Item]> {
+    /// Store.h:1837 makes the frozen delta visible at Prepare. Pin only
+    /// current rows, never the active differential or reader history.
+    pub fn checkpoint_view(&self) -> CheckpointView<K> {
         let manager = &self.consolidation;
-        if manager.deltas.is_empty() {
-            return manager.consolidated.values().cloned().collect();
+        CheckpointView {
+            components: std::iter::once(&manager.consolidated)
+                .chain(&manager.deltas)
+                .chain(manager.frozen.iter().map(|delta| &delta.current))
+                .cloned()
+                .collect(),
         }
-        let mut rows = BTreeMap::new();
-        for component in std::iter::once(&manager.consolidated).chain(&manager.deltas) {
-            rows.extend(component.iter());
-        }
-        rows.into_values()
-            .filter(|row| row.value.is_some())
-            .cloned()
-            .collect()
     }
 }
 
@@ -774,24 +807,31 @@ mod tests {
         let mut index = VersionIndex::new(BTreeMap::new());
         index.apply(&reader, 7, 1, item(1, 3), Kind::Add).unwrap();
         index.prepare(&reader, 7, 4).unwrap();
+        let original = index.checkpoint_view();
         let mut delete = item(1, 6);
         delete.kind = Kind::Remove;
         delete.value = None;
         index.apply(&reader, 7, 1, delete, Kind::Remove).unwrap();
         index.consolidate(&reader, 7).unwrap();
-        assert_eq!(index.checkpoint_image()[0].version, 3);
+        assert_eq!(
+            index.checkpoint_view().live_rows().next().unwrap().version,
+            3
+        );
         assert_eq!(index.read(&1, 5).unwrap().version, 3);
         assert!(!reader.notified.load(Ordering::SeqCst));
         index.prepare(&reader, 7, 7).unwrap();
+        let removed = index.checkpoint_view();
         index.consolidate(&reader, 7).unwrap();
-        assert!(index.checkpoint_image().is_empty());
+        assert!(index.checkpoint_view().live_rows().next().is_none());
+        assert_eq!(original.live_rows().next().unwrap().version, 3);
+        assert!(removed.live_rows().next().is_none());
         assert!(!reader.notified.load(Ordering::SeqCst));
         index.prepare(&reader, 7, 8).unwrap();
         index.consolidate(&reader, 7).unwrap();
         assert!(reader.notified.load(Ordering::SeqCst));
         assert_eq!(index.read(&1, 5).unwrap().version, 3);
         assert!(index.read(&1, 6).is_none());
-        assert!(index.checkpoint_image().is_empty());
+        assert!(index.checkpoint_view().live_rows().next().is_none());
     }
 
     #[test]
@@ -822,12 +862,15 @@ mod tests {
         index.consolidate(&reader, 7).unwrap();
         assert_eq!(index.read(&1, 5).unwrap().version, 5);
         assert_eq!(index.read(&1, i64::MAX).unwrap().version, 9);
-        assert_eq!(index.checkpoint_image()[0].version, 7);
+        assert_eq!(
+            index.checkpoint_view().live_rows().next().unwrap().version,
+            7
+        );
         assert_eq!(index.count(), 1);
     }
 
     #[test]
-    fn sparse_prepare_does_not_compare_or_clone_consolidated_keys() {
+    fn sparse_prepare_copy_capture_and_perform_do_not_visit_consolidated_keys() {
         use std::sync::atomic::AtomicUsize;
         static ACCESSES: AtomicUsize = AtomicUsize::new(0);
         #[derive(Eq, PartialEq)]
@@ -859,5 +902,17 @@ mod tests {
         assert_eq!(ACCESSES.load(Ordering::Relaxed), 0);
         assert_eq!(index.prepared().unwrap().current.len(), 1);
         assert_eq!(index.count(), 4096);
+        let frozen = index.checkpoint_view();
+        index.append_delta(&reader, 7).unwrap();
+        let performed = index.checkpoint_view();
+        assert_eq!(ACCESSES.load(Ordering::Relaxed), 0);
+        for view in [frozen, performed] {
+            let rows: Vec<_> = view
+                .rows_after(Some(&Key(101)))
+                .take(3)
+                .map(|(key, item)| (key.0, item.version))
+                .collect();
+            assert_eq!(rows, [(102, 1), (103, 2), (104, 1)]);
+        }
     }
 }

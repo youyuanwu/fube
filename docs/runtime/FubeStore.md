@@ -56,7 +56,7 @@ different orders. There is no deadlock detector.
 | `Store.h:4427-4516` | A synchronous V2 admission runs on the service execution lane. Only accepted operations enter the write set. Retry uses V2's four transient admission statuses, not generic exhaustion or uncertain results. |
 | `MetadataOperationData.cpp`, `RedoUndoOperationData.cpp` | [Operation data](../../crates/libs/fube-store/src/codec.rs) uses version 1, transaction ID, modification byte, key-presence flag and a separate serialized key. Redo carries two segment counts and, except for removal, one value segment. |
 | `Store.h:2251-2393,3428-3477,3553-3625` | [Provider Apply](../../crates/libs/fube-store/src/provider.rs) publishes the primary's final write-set item or replays secondary redo in order. The version is the transaction commit LSN, not an individual operation position. Apply can precede quorum. |
-| `VolatileStoreCopyStream.h`, `StoreApi.h` | [Volatile copy](../../crates/libs/fube-store/src/copy.rs) streams the completed checkpoint in protocol-2 version, metadata, ordered key/value data and completion stages. Installation is private until successful End. V2 owns subsequent log replay. |
+| `VolatileStoreCopyStream.h`, `StoreApi.h` | [Volatile copy](../../crates/libs/fube-store/src/copy.rs) pins checkpoint components and streams protocol-2 version, metadata, ordered key/value data and completion stages. Installation is private until successful End. V2 owns subsequent log replay. |
 
 Pending writes have version zero. Duplicate Add reports write conflict.
 Conditional update and remove return false for a missing key or a mismatched
@@ -185,8 +185,27 @@ lock, leaving later deltas, any pending Prepare and active writes in place.
 The next Perform that observes completion consumes the result or propagates
 the worker error. It never waits for a running fold. Copy reset and shutdown
 cancel and join the worker before reusing or releasing the directory.
-Volatile Perform builds the ordered live copy image without the new active
-differential. Complete publishes it. Later writes cannot enter that image.
+
+### Volatile checkpoint copy
+
+`Store.h:1837,2395-2416` adds the frozen differential to the volatile copy
+source at **Prepare**, not Complete. `GetCurrentState` pins the consolidated
+base, older deltas and any frozen delta at stream creation. It excludes the
+new active differential and reader snapshots. Perform transfers the frozen
+map to the delta list without copying its rows. Complete advances the
+checkpoint LSN. Neither stage builds a second ordered image of the store.
+Later writes, double Prepare, background folds and replacement copy cannot
+change an already captured stream.
+
+The [checkpoint view](../../crates/libs/fube-store/src/versions.rs) merges
+the pinned maps in key order. For each key it consumes all candidates,
+selects the highest commit LSN and suppresses a winning tombstone. Each
+frame resumes strictly after the last consumed key. The stream reuses
+serialized key and value bytes with 18 bytes of metadata per row. As in
+`VolatileStoreCopyStream.h:183-230`, the last row can cross the 512 KiB
+target. A row that would exceed the 1 MiB operation ceiling including
+the Data tag, named header and V2 stage starts a new frame, or fails if
+it cannot fit alone. Smaller configured transport limits still apply.
 
 ## False-progress undo
 
@@ -219,10 +238,10 @@ recovery, not a retry against the partially undone store.
 
 V2 may reuse a retained provider without another Open or RecoverCheckpoint.
 Following `Store.h:2435-2490`, BeginSettingCurrentState discards the old
-in-memory versions, transaction bindings and copy image. The volatile
+in-memory versions and transaction bindings. The volatile
 receiver stages ordered rows privately. Only End after a protocol-2 Complete
 frame publishes the new rows and makes them available for subsequent copy.
-No old or partial image can be exported during transfer. A malformed frame,
+No new stream can be opened during transfer. A malformed frame,
 cancellation or incomplete End requires a fresh Begin before the store can
 accept Apply or checkpoint work again.
 
@@ -338,7 +357,8 @@ transaction to complete inside its own callback.
 To receive recovery notifications, wrap `StoreFactory::create_store` in an
 `IStateProvider2Factory` and attach the handler before returning the provider.
 RecoverCheckpoint calls `on_rebuilt` with a callback-scoped iterator over
-ordered live `(key, (commit LSN, value))` rows. For a new volatile replica
+ordered live `(key, (commit LSN, value))` rows. It uses the same lazy
+checkpoint view without materializing a second key index. For a new volatile replica
 this is empty. Native `Store.h:2015-2070,2586-2625,4654-4697` only runs copy
 recovery for persisted stores. Volatile copy installs the snapshot without
 another Rebuild or per-row Adds. Subsequent log replay delivers item changes.
@@ -696,7 +716,7 @@ codec tests retain its checksums and cover tables spanning multiple chunks.
 
 The three-replica pressure test commits two batches of 42 writes of 200 KiB
 across six keys. Each batch exceeds the default 8 MiB log. All three stores'
-ordered snapshot reads and completed checkpoint rows are checked against
+ordered snapshot reads and volatile checkpoint rows are checked against
 caller commit LSNs and payloads. Between batches, the RAP model sends
 full-membership demotion and promotion requests, then Current. The new
 primary must establish stable progress without an application write, and
