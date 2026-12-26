@@ -469,6 +469,7 @@ impl TransactionMap {
                 }
             }
             RecordKind::Barrier { .. }
+            | RecordKind::Backup(_)
             | RecordKind::UpdateEpoch { .. }
             | RecordKind::BeginCheckpoint
             | RecordKind::Information(_) => {

@@ -13,6 +13,8 @@ use std::{
 };
 use uuid::Uuid;
 
+#[path = "storage/backup.rs"]
+mod backup;
 #[path = "storage/checkpoint.rs"]
 mod registry_checkpoint;
 
@@ -91,6 +93,7 @@ fn checkpoint(earliest_pending: Option<u64>) -> RecordData {
         }],
         earliest_pending,
         epoch: ZERO,
+        history: fube_txn::storage::backup::History::EMPTY,
         periodic_times: (0, 0),
     }
 }
@@ -537,6 +540,7 @@ fn checkpoint_and_truncation_links_use_positions_not_repeated_lsns() {
             ],
             earliest_pending: Some(transaction.position),
             epoch,
+            history: fube_txn::storage::backup::History::EMPTY,
             periodic_times: (12, 13),
         })
         .unwrap();

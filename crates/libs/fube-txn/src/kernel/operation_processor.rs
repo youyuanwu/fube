@@ -155,6 +155,7 @@ pub(super) struct OperationProcessor {
     last_barrier: Arc<AtomicI64>,
     pub(super) versions: VersionManager,
     stable: AtomicI64,
+    pub(super) backups: super::backup_manager::Backups,
     #[cfg(test)]
     notifications: Mutex<Vec<(crate::TransactionId, SequenceNumber)>>,
     #[cfg(test)]
@@ -216,6 +217,7 @@ impl OperationProcessor {
             last_barrier,
             versions: VersionManager::new(Arc::new(move || Ok(sample.load(Ordering::Acquire)))),
             stable: AtomicI64::new(0),
+            backups: Default::default(),
             #[cfg(test)]
             notifications: Mutex::default(),
             #[cfg(test)]
@@ -341,6 +343,9 @@ impl OperationProcessor {
         }
         activity.apply.complete(result.clone());
         if !activity.primary {
+            if matches!(activity.node.record().kind, RecordKind::Backup(_)) {
+                self.backups.settle(activity.node.lsn(), result.is_ok());
+            }
             if result.is_ok() {
                 if let RecordKind::Barrier { last_stable_lsn } = activity.node.record().kind {
                     self.advance_stable(last_stable_lsn);
@@ -370,7 +375,11 @@ impl OperationProcessor {
         };
         activity.apply.complete(result.clone());
         if !activity.primary {
-            self.unlock(&activity.node);
+            if matches!(activity.node.record().kind, RecordKind::Backup(_)) {
+                self.backups.settle(activity.node.lsn(), result.is_ok());
+            } else {
+                self.unlock(&activity.node);
+            }
             activity.processing.complete(Ok(()));
             activity
                 .result

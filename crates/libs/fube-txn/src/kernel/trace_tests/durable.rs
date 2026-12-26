@@ -752,6 +752,41 @@ async fn durable_partial_copy_preserves_epoch_and_only_sends_the_missing_suffix(
         .is_ok());
 }
 
+#[tokio::test]
+async fn backup_false_progress_invalidates_the_chain_only_when_the_marker_is_cut() {
+    for cut in [3, 4] {
+        let (manager, point, _file) = durable(ProcessingRole::Secondary).await;
+        let first = backup(1);
+        let second = backup(3);
+        for history in [first, second] {
+            manager
+                .replay_decoded(Record {
+                    lsn: manager.tail() + 1,
+                    kind: RecordKind::Backup(history),
+                })
+                .unwrap();
+            group_tick(&manager);
+        }
+        finish(&manager).await;
+        assert_eq!(manager.operations.backups.checkpoint(5), Some(second));
+        manager.truncate_tail(cut).await.unwrap();
+        let expected = if cut == 4 {
+            second
+        } else {
+            crate::storage::backup::History::EMPTY
+        };
+        assert_eq!(manager.operations.backups.checkpoint(cut), Some(expected));
+        assert!(point.events().is_empty());
+        assert!(manager
+            .information(InformationEvent::Closed)
+            .unwrap()
+            .result
+            .wait()
+            .await
+            .is_ok());
+    }
+}
+
 async fn divergent_secondary() -> (Arc<LoggingReplicator>, Arc<PointProvider>, File) {
     let (manager, point, file) = durable(ProcessingRole::Secondary).await;
     let kinds = [

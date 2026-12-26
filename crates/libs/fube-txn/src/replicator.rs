@@ -430,6 +430,10 @@ pub trait IBackupCallbackHandler: Send + Sync + 'static {
 pub trait IDataLossHandler: Send + Sync + 'static {
     /// Report state-changed boolean while native caller enables restore for callback scope.
     ///
+    /// On a persisted primary, await [`ITransactionalReplicator::restore`] here
+    /// and return `Ok(true)` on success. Do not wait for a new write in this
+    /// callback: V1 must first accept the restored progress after it returns.
+    ///
     /// Native logging supplies None-token and disables eligibility in finally.
     /// False is unchanged state, not error; exceptions/Err fail data-loss call.
     /// Completion does not itself prove provider/log recovery or promotion finished.
@@ -555,6 +559,11 @@ pub trait ITransactionalReplicator:
     fn backup(&self, handler: Arc<dyn IBackupCallbackHandler>) -> ApiFuture<'_, BackupInfo>;
     /// Full checkpoint/log or incremental chain backup with owned upload handler/token.
     ///
+    /// The callback must copy each backup to its own durable folder before
+    /// reporting success. Incrementals require a retained, completed parent.
+    /// By default a configuration epoch change requires another full backup;
+    /// see [`crate::LogSettings::enable_incremental_backups_across_replicas`].
+    ///
     /// Persisted/primary and incremental prior-chain/epoch gates apply. None timeout
     /// is infinite; token/deadline cover selected locks/provider/log/callback paths,
     /// not whole-call interruption. Full parent ID=self, incremental=previous backup.
@@ -573,6 +582,11 @@ pub trait ITransactionalReplicator:
         cancellation: Cancellation,
     ) -> ApiFuture<'_, BackupInfo>;
     /// Default Safe restore with infinite timeout/no token, within persisted data-loss callback.
+    ///
+    /// Supply a private working copy of the downloaded chain, outside the
+    /// replica state directory. Restore consumes the full `sm/backup.chkpt`.
+    /// Release transaction handles and version readers before calling. The
+    /// replica remains fenced until the outer data-loss control completes.
     ///
     /// Owned folder identifies backup chain; replaces registry/providers/log,
     /// recovers and restarts primary before deleting restore token. Not provider

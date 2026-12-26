@@ -104,7 +104,9 @@ impl LogManager {
                 disk.registry.mark(record, false);
             }
             PhysicalRecord::CompleteCheckpoint => {
-                disk.completed = Some(disk.preparing.take().ok_or(Error::Closed)?);
+                let completed = disk.preparing.take().ok_or(Error::Closed)?;
+                disk.backup_start = KLogManager::backup_index(writer, &completed);
+                disk.completed = Some(completed);
             }
         }
         Ok(())
@@ -156,6 +158,9 @@ impl LogManager {
             if first_copy && disk.copy.as_ref().is_none_or(|copy| copy.checkpoint != lsn) {
                 return Err(Error::InvalidInput("wrong first copy checkpoint LSN"));
             }
+            let Some(history) = manager.operations.backups.checkpoint(lsn) else {
+                return Ok(None);
+            };
             let Some((begin, checkpoint)) = disk.checkpoints.durable_checkpoint(
                 lsn,
                 writer,
@@ -175,11 +180,12 @@ impl LogManager {
             Ok(Some((
                 begin,
                 checkpoint,
+                history,
                 first_copy,
                 log.durable.as_ref().unwrap().registry.clone(),
             )))
         })?;
-        let Some((begin, checkpoint, first_copy, registry)) = selected else {
+        let Some((begin, checkpoint, history, first_copy, registry)) = selected else {
             return Ok(());
         };
         let result = async {
@@ -188,6 +194,7 @@ impl LogManager {
                 earliest_pending: (checkpoint.reader_position != position)
                     .then_some(checkpoint.reader_position),
                 epoch: checkpoint.starting_epoch,
+                history,
                 periodic_times: (0, 0),
             };
             let (record, receipt) = writer.submit_ordered(data, Some(begin.node.lsn()), None)?;
@@ -583,6 +590,7 @@ fn data(kind: &RecordKind) -> Result<RecordData> {
             committed,
         },
         RecordKind::Barrier { last_stable_lsn } => RecordData::Barrier(last_stable_lsn),
+        RecordKind::Backup(history) => RecordData::Backup(history),
         RecordKind::UpdateEpoch {
             epoch,
             primary_replica_id,

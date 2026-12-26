@@ -1,12 +1,39 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-//! Native SF Utilities file blocks shared by State Manager and TStore.
+//! Native SF Utilities file blocks shared by State Manager, backup and TStore.
 
 use crate::{
     kernel::native_bytes::{invalid, put_string, unsupported, Reader},
     Error, Result,
 };
+use std::collections::BTreeMap;
+
+pub(super) fn put_properties(bytes: &mut Vec<u8>, fields: &[(&str, &[u8])]) -> Result<()> {
+    for &(name, value) in fields {
+        put_string(bytes, name)?;
+        // All fixed-width properties fit a one-byte VarInt.
+        if value.len() >= 128 {
+            return Err(invalid());
+        }
+        bytes.push(value.len() as u8);
+        bytes.extend(value);
+    }
+    Ok(())
+}
+
+pub(super) fn properties(bytes: &[u8]) -> Result<BTreeMap<String, &[u8]>> {
+    let mut reader = Reader::new(bytes);
+    let mut fields = BTreeMap::new();
+    while reader.remaining() != 0 {
+        let name = reader.string()?;
+        let size = reader.varint()? as usize;
+        if fields.insert(name, reader.take(size)?).is_some() {
+            return Err(invalid());
+        }
+    }
+    Ok(fields)
+}
 
 /// Consume one Utilities VarInt property length without reading past the block.
 pub fn read_varint(bytes: &mut &[u8]) -> Result<u32> {

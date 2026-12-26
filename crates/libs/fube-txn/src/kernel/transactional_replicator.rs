@@ -84,9 +84,10 @@ pub struct TransactionalReplicator {
     lower_primary: OnceLock<Arc<dyn IPrimaryReplicator>>,
     pub(crate) closing_lower: AtomicBool,
     pub(super) native: NativeRuntimeIntegration,
+    pub(super) log_settings: LogSettings,
     storage: RuntimeStorage,
     providers: Vec<(i64, Arc<dyn IStateProvider2>)>,
-    data_loss: Arc<dyn IDataLossHandler>,
+    pub(super) data_loss: Arc<dyn IDataLossHandler>,
     terminal_started: AtomicBool,
     pub(crate) terminal: Completion<()>,
     pub(crate) cleanup_done: Completion<()>,
@@ -126,6 +127,9 @@ impl TransactionalReplicator {
         config: RuntimeConfig,
     ) -> Result<Arc<Self>> {
         let policy = LogTruncationManager::new(&config.log_settings)?;
+        if config.log_settings.max_accumulated_backup_log_mb == 0 {
+            return Err(Status::InvalidParameter.error());
+        }
         let mut names = std::collections::BTreeSet::new();
         if config
             .providers
@@ -187,6 +191,7 @@ impl TransactionalReplicator {
                 lower_primary: OnceLock::new(),
                 closing_lower: AtomicBool::new(false),
                 native,
+                log_settings: config.log_settings,
                 storage: config.storage,
                 providers: config.providers,
                 data_loss: config.data_loss,
@@ -484,6 +489,7 @@ impl TransactionalReplicator {
         }
         self.ready.store(false, Ordering::Release);
         self.logging.fence_application();
+        self.logging.operations.backups.drain().await;
         if self.terminal_started.load(Ordering::Acquire) || self.logging.faults.is_closing() {
             return Err(Status::ObjectClosed.error());
         }
@@ -681,10 +687,15 @@ impl TransactionalReplicator {
         let _life = self.logging.life.lock().await;
         self.ready.store(false, Ordering::Release);
         self.logging.fence_application();
+        self.logging.operations.backups.drain().await;
         let drained = self.secondary.wait_for_drain().await;
         self.checkpoints().stop().await;
         // LoggingReplicatorImpl::CloseAsync leaves RemovingState as the final record.
-        let processed = if !self.opened.load(Ordering::Acquire) || self.removing_state() {
+        let processed = if !self.opened.load(Ordering::Acquire)
+            || self.removing_state()
+            || (self.logging.restoring.load(Ordering::Acquire)
+                && !self.logging.log.inner.has_writer())
+        {
             Ok(())
         } else {
             self.runtime_lower()
@@ -749,7 +760,7 @@ impl IStateProvider for Adapter {
         })
     }
     fn on_data_loss(&self, cancellation: Cancellation) -> ApiFuture<'_, bool> {
-        Box::pin(async move { self.runtime()?.data_loss.data_loss(cancellation).await })
+        Box::pin(async move { self.runtime()?.invoke_data_loss(cancellation).await })
     }
     fn get_copy_context(&self) -> Result<Arc<dyn fube_data::IOperationDataStream>> {
         let runtime = self.runtime()?;

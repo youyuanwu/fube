@@ -14,7 +14,7 @@ use super::{
     transaction::{own, RetryRuntime},
 };
 use crate::{
-    ApiFuture, ITransactionManager, OperationContext, OperationData, Result, SequenceNumber,
+    ApiFuture, Error, ITransactionManager, OperationContext, OperationData, Result, SequenceNumber,
     Transaction, TransactionBase, TransactionId,
 };
 #[cfg(test)]
@@ -94,6 +94,13 @@ impl TransactionManager {
         self.limits.get_or_init(Limits::new);
     }
 
+    pub(super) fn reserve_for_restore(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        self.limits
+            .get()
+            .ok_or_else(|| Status::ObjectClosed.error())?
+            .reserve_all_owners()
+    }
+
     pub(super) fn create(
         &self,
         manager: Weak<dyn ITransactionManager>,
@@ -109,6 +116,7 @@ impl TransactionManager {
         )?;
         if let Some(limits) = self.limits.get() {
             transaction.bind_limits(limits.clone())?;
+            kernel.gate()?;
         }
         Ok(transaction)
     }
@@ -184,6 +192,11 @@ impl TransactionManager {
         kernel.gate()?;
         kernel.preflight_routing(record)?;
         record.validate_execution()?;
+        if let RecordKind::Backup(history) = record.kind {
+            if history.version.lsn > kernel.tail() {
+                return Err(Error::InvalidInput("backup range exceeds the V2 tail"));
+            }
+        }
         if kernel.role() == ProcessingRole::Primary
             && matches!(
                 record.kind,

@@ -109,6 +109,9 @@ impl LoggingReplicator {
         self.map.set_covered(metadata.checkpoint);
         self.dispatcher.reset();
         self.operations
+            .backups
+            .reset(0, crate::storage::backup::History::EMPTY);
+        self.operations
             .reset_progress(metadata.starting, metadata.checkpoint);
         Ok(())
     }
@@ -360,7 +363,9 @@ impl LoggingReplicator {
         Ok(())
     }
     pub(crate) fn gate(&self) -> Result<()> {
-        let access = self.access.lock().unwrap();
+        self.check_access(&self.access.lock().unwrap())
+    }
+    fn check_access(&self, access: &AccessState) -> Result<()> {
         if access.application
             && !access.terminal
             && !access.faulted
@@ -370,6 +375,14 @@ impl LoggingReplicator {
         } else {
             Err(Status::ObjectClosed.error())
         }
+    }
+    // Serialize the last version registration with the restore fence. A
+    // pending registration samples an LSN later, after its dispatch barrier.
+    pub(super) fn fence_restore(&self) -> Result<()> {
+        let _access = self.access.lock().unwrap();
+        self.versions.check_quiescent()?;
+        self.restoring.store(true, Ordering::Release);
+        Ok(())
     }
     pub(crate) fn fence_application(&self) {
         self.access.lock().unwrap().application = false;
@@ -481,10 +494,24 @@ impl LoggingReplicator {
     }
 
     pub(crate) fn append(&self, activity: Arc<Activity>) -> Result<()> {
-        self.log.append(activity, &self.map, &self.faults, |lsn| {
-            self.checkpoints()
-                .map_or(Ok(None), |manager| manager.checkpoint_on_barrier(lsn))
-        })
+        let marker = if let RecordKind::Backup(history) = activity.node.record().kind {
+            self.operations
+                .backups
+                .start(activity.node.lsn(), history, activity.primary)?;
+            Some(activity.node.lsn())
+        } else {
+            None
+        };
+        self.log
+            .append(activity, &self.map, &self.faults, |lsn| {
+                self.checkpoints()
+                    .map_or(Ok(None), |manager| manager.checkpoint_on_barrier(lsn))
+            })
+            .inspect_err(|_| {
+                if let Some(lsn) = marker {
+                    self.operations.backups.settle(lsn, false);
+                }
+            })
     }
 
     /// Local dispatch boundary; no lower LSN is assigned.
@@ -672,7 +699,11 @@ impl LoggingReplicator {
         }
         let manager = self.shared();
         drop(own(Box::pin(async move {
-            let result = activity.primary_result().await;
+            let result = if matches!(activity.node.record().kind, RecordKind::Backup(_)) {
+                manager.complete_backup(&activity).await
+            } else {
+                activity.primary_result().await
+            };
             if result.is_ok() && matches!(activity.node.record().kind, RecordKind::Barrier { .. }) {
                 manager.operations.advance_stable(activity.node.lsn());
             }
@@ -756,7 +787,8 @@ impl LoggingReplicator {
 
 impl ITransactionVersionManager for LoggingReplicator {
     fn register(&self) -> ApiFuture<'_, SequenceNumber> {
-        if let Err(error) = self.gate() {
+        let access = self.access.lock().unwrap();
+        if let Err(error) = self.check_access(&access) {
             return Box::pin(async move { Err(error) });
         }
         self.versions.register()

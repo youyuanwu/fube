@@ -350,6 +350,14 @@ impl MemoryLog {
         lsn: i64,
         earliest: Option<&Arc<RecordNode>>,
     ) -> Result<Checkpoint> {
+        self.begin_checkpoint_with_history(lsn, earliest, crate::storage::backup::History::EMPTY)
+    }
+    pub(super) fn begin_checkpoint_with_history(
+        &mut self,
+        lsn: i64,
+        earliest: Option<&Arc<RecordNode>>,
+        history: crate::storage::backup::History,
+    ) -> Result<Checkpoint> {
         let position = self.tail_position;
         if self.pending.is_some()
             || self.vector.is_empty()
@@ -392,6 +400,7 @@ impl MemoryLog {
                 vector: self.vector.clone(),
                 earliest_pending: earliest.map(|_| reader_position),
                 epoch,
+                history,
                 periodic_times: self.periodic_times,
             },
         )?;

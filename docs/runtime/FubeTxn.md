@@ -201,8 +201,9 @@ before the initial epoch callback, even though the role is still Unknown.
 [Transaction IDs](../../crates/libs/fube-txn/src/kernel/identity.rs) use
 100 ns clock ticks and a monotonic high-water mark advanced by replay.
 [Logical records](../../crates/libs/fube-txn/src/kernel/record.rs) use
-little-endian sections: Begin (1), Operation (2), End (3), Barrier (4)
-and UpdateEpoch (5). Absent data, zero segments and one empty segment are
+little-endian sections: Begin (1), Operation (2), End (3), Barrier (4),
+UpdateEpoch (5) and [Backup](#backup-completion-records) (6).
+Absent data, zero segments and one empty segment are
 distinct. [Named routing](../../crates/libs/fube-txn/src/kernel/named.rs)
 appends a 16-byte metadata header or prepends a 12-byte copy header.
 Live replication uses V1's assigned LSN; copy preserves the embedded LSN.
@@ -511,8 +512,8 @@ and CompleteCheckpoint at the first marker, then marks Recovered separately.
 The resulting seven frames occupy 700 bytes. The memory log and standalone
 writer share the [physical frame codec](../../crates/libs/fube-txn/src/storage/codec.rs).
 V2 byte positions are offsets in the logical stream, **not** RVD physical
-addresses or ASNs. Every frame advances its PSN. Ordinary transaction records
-and barriers advance the LSN; UpdateEpoch and physical records reuse it.
+addresses or ASNs. Every frame advances its PSN. Transaction records,
+barriers and backup markers advance the LSN; UpdateEpoch and physical records reuse it.
 `append` returns the assigned record, not a commit receipt. `flush` returns
 the exclusive **byte** boundary of the marked batch. Dropping does not flush.
 An admitted I/O failure is uncertain and fences that writer.
@@ -991,6 +992,273 @@ Only then delete the token. Failed cleanup leaves it for another Open.
 This is distinct from finishing an interrupted ordinary checkpoint or
 rolling back a Full-copy alias switch.
 
+### Standalone V2 backup files
+
+The blocking [backup codecs](../../crates/libs/fube-txn/src/storage/backup.rs)
+operate on a private backup directory, not a live replica. `write_log` creates
+`lr/backup.log` from a fallible stream of `LogRecord`s. For a full backup,
+convert the selected `PhysicalLogReader` records with `LogRecord::try_from`,
+starting at the required indexing record. Incremental input must already be
+filtered to logical records. Supply the first LSN's epoch from the progress
+vector and the previous backup's epoch; an UpdateEpoch can share an LSN and
+changes the ending epoch. `Metadata::write` creates `backup.metadata` or
+`incremental.metadata` separately. Discard the directory on any failure.
+
+SF's [backup frames](../../crates/libs/fube-txn/src/storage/backup/record.rs)
+omit the physical PSN/previous record, transaction parent, head position and
+EndCheckpoint's Begin position. The linked-physical and earliest-pending
+distances still refer to **source** log bytes. Neither is a backup file
+position. The codecs preserve [completion records](#backup-completion-records)
+and checkpoint backup history.
+
+`LogReader::open` validates the version-1 footer, properties and records
+extent. **Drain the iterator** to validate the log. It checks the Utilities
+CRC64 over each block including its length before yielding any records from
+it, then checks frame lengths, record count and observable version boundaries.
+Blocks flush after a complete record crosses 32 KiB. Memory is bounded by
+that target plus one V2 record, not the length of the log. Properties are
+limited to 4 KiB. Incremental ancestry and epochs not represented in the
+stream require separate chain validation.
+
+The [storage tests](../../crates/libs/fube-txn/tests/storage/backup.rs)
+compare full and incremental files byte-for-byte with fixtures generated from
+OpenSF `da1d4462` C++ `LogRecord::WriteRecord`, derived record writers,
+`BackupLogFileProperties`, `BackupMetadataFileProperties`, `BlockHandle`,
+`FileFooter`, `VarInt` and `CRC64`. An in-memory adapter supplied the KTL
+buffers and assembled one block per log. Multi-block, corrupt-file and KTL
+export tests run in Rust. This is not a native replica backup/restore run.
+
+### Backup completion records
+
+The [internal completion path](../../crates/libs/fube-txn/src/kernel/backup_manager.rs)
+follows OpenSF `da1d4462` `BackupManager.cpp:70-111,1477-1583`. Backup is
+a logical record, not a transaction or visibility barrier. Its 48-byte body
+contains the backup GUID, highest backed-up epoch and LSN, record count and
+accumulated size in KiB. The marker's own assigned LSN must be **later**
+than the backed-up LSN. The all-zero value means no backup in a checkpoint
+and is not a valid marker.
+
+On primary admission the completion owner submits a separate barrier after
+the marker, retrying barrier admission on ReconfigurationPending. It waits
+for both results even if quorum completions arrive out of order. Failure
+does not advance the live cache. A checkpoint cannot cover an unresolved
+primary marker. On secondaries the dispatcher processes markers in order
+within the normal group, without provider Apply, transaction Unlock or
+commit notification. The checkpoint Prepare fence drains that prefix.
+
+`RecordData::BeginCheckpoint` takes `history` (`History::EMPTY` for a new
+log). Recovery starts with the selected checkpoint's history and replaces
+it only with later retained markers, even when an outstanding transaction
+moves replay earlier. A Full copy resets local history. Rolling back a
+marker clears the live chain rather than falling back to an older parent.
+As in `LogRecordsMap.cpp:397-410`, recovery uses the retained log, not the
+previous caller's result: local durability alone does not prove quorum,
+and a divergent suffix still requires false-progress reconciliation.
+
+[Replication and failure traces](../../crates/libs/fube-txn/src/kernel/trace_tests.rs),
+[KTL rollback](../../crates/libs/fube-txn/src/kernel/trace_tests/durable.rs)
+and [hosted restart](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/durable.rs)
+exercise this path independently of the upload callback.
+
+### Full replica backup
+
+On a persisted primary, call `ITransactionalReplicator::backup(handler)` or
+`backup_with_options(handler, BackupOption::Full, timeout, cancellation)`.
+The default has no timeout. The [coordinator](../../crates/libs/fube-txn/src/kernel/backup_manager/capture.rs)
+follows OpenSF `da1d4462` `BackupManager.cpp:163-407,905-985,1102-1217`.
+See [in-place restore](#in-place-replica-restore) for the V2 restore path.
+[Reliable State Manager](FubeStore.md#reliable-state-backup-and-restore)
+forwards both operations to this same replica.
+
+1. Serialize backups per replica. The working directory is
+   `<work>/<hyphenated-partition-guid>/<replica-id>/trbackup`. **The next
+   backup reuses this directory.** A failed attempt can leave partial files.
+2. Hold the consistency and State Manager API locks while copying `sm/`.
+   If Perform has staged a new registry, release the locks and wait for
+   Complete rather than mixing the new provider list with the old log anchor.
+   Under the consistency lock, pin the marked byte range starting at the
+   last index strictly before the earliest pending Begin, or before the
+   completed BeginCheckpoint if no transaction spans the checkpoint.
+3. Stream the pinned range to `lr/backup.log` outside both locks. Release
+   the pin, write self-parented `backup.metadata` and, if needed, replicate
+   and await a barrier to stabilize the captured tail.
+4. `IBackupCallbackHandler::upload_backup` receives the local `BackupInfo`
+   and cancellation token. Copy the complete directory to external storage
+   before returning `true`. Returning `false` gives InvalidOperation; callback
+   errors propagate. Only an accepted upload on a still-writable primary
+   can submit a [completion marker](#backup-completion-records). Success
+   requires that marker and its barrier, not just a successful upload.
+
+Timeouts bound individual lock and capture waits, not the whole operation.
+Entry timeout reports BackupInProgress. Cancellation is cooperative and
+does not revoke an admitted marker. Dropping the observer does not abandon
+the work; role changes and close fence new work and drain the active call.
+The [hosted tests](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/durable.rs)
+exercise spanning transactions, publication races, stabilization, overlap,
+upload outcomes and demotion. These are Rust model tests, not native restore
+qualification.
+
+### Incremental replica backup
+
+Call `backup_with_options(handler, BackupOption::Incremental, timeout, cancellation)`
+after a successful full backup. Keep every accepted upload in a distinct
+folder. The working directory is reused and now contains only
+`incremental.metadata` and `lr/backup.log`. The parent ID comes from the
+last completed marker, not from the last attempted upload. A rejected or
+failed callback leaves the parent unchanged.
+
+`MissingFullBackup` (`0x80071c37`) means the caller needs a new full backup.
+The [log settings](../../crates/libs/fube-txn/src/runtime.rs) follow OpenSF
+`TRConfigMacros.h` and `BackupManager.cpp:707-785`:
+
+- The parent epoch must match the current epoch by default. Set
+  `enable_incremental_backups_across_replicas` to allow a configuration
+  change only when the data-loss number is unchanged and the progress
+  vector still contains the parent epoch. This applies after restart too.
+- The log must retain a physical anchor strictly before the last backed-up
+  LSN. Capture waits for the exact ordered tail's flush, not just its LSN.
+  The pin freezes the marked end and progress vector. The reader consumes
+  the previous tail, skips physical records and already-backed-up epoch
+  updates, and retains a new UpdateEpoch sharing the boundary LSN. The
+  starting epoch is the last vector entry **strictly below** the first
+  exported LSN (`ProgressVector.cpp:542-565`).
+- Each marker carries the prior rounded KiB total plus this log's bytes,
+  rounded up to KiB. Before upload, the rounded-up MiB total must be below
+  both `max_accumulated_backup_log_mb` (default 800) and this profile's
+  256 MiB dedicated log size. Full backup resets the total. OpenSF
+  `da1d4462` `BackupManager.cpp:1331-1382` checks only Full despite the
+  method name. Fube checks **incrementals**, following the managed
+  `BackupManager.cs:1410-1455` guard so a new full can restart the chain.
+
+The [hosted incremental tests](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/incremental.rs)
+cover parent linkage, rejected upload, restart, shared-LSN updates,
+epoch eligibility, range reclamation and size limits. They do not establish
+native restore interoperability.
+
+### Restore-chain discovery
+
+Use [`storage::backup::RestoreChain::discover(root, &cancel)`](../../crates/libs/fube-txn/src/storage/backup/chain.rs)
+on a private, immutable directory containing one full upload and its
+incrementals. This blocking, read-only operation neither creates `restore.token`
+nor changes a replica. It returns the selected `links()` in replay order,
+the full backup's `state_manager_directory()` and `checkpoint_lsn()`, and
+the newest `version()`. A link's `open_log()` reopens its streaming reader;
+discovery does not lock the files against later changes.
+
+Following OpenSF `da1d4462` `BackupFolderInfo.cpp:80-510`, discovery sorts
+metadata by data-loss number, configuration number and LSN, then follows
+parent IDs **backward from the newest version**. It does not choose the
+branch with the most files. Equal-version retries with different IDs are
+allowed; directory order breaks ties at the tip. Divergent links are
+excluded from the result, not deleted. A broken newest chain is an error,
+not a reason to fall back to older state. The oldest backup must be a
+self-linked full backup. Selected LSNs must strictly increase; replica IDs
+may change, but the data-loss number may not.
+
+Fube also requires one source partition, distinct nonempty backup IDs and
+unambiguous metadata. A leftover `lr/backup.log` without metadata fails
+discovery. The scan rejects symlinks and special files and is limited to
+32 directory levels below the root, 65,536 entries and 4,096 uploads.
+All metadata is checked before trimming. Only selected logs are streamed
+to EOF to verify checksums, framing, version ranges and continuous logical
+LSNs, including UpdateEpoch at a shared boundary. The full log must cover
+the registry checkpoint. Discovery checks `sm/backup.chkpt` against the
+source identity and requires every active provider directory. Providers
+remain responsible for their own file formats.
+
+The [hosted tests](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/restore_chain.rs)
+use full and incremental uploads plus divergent and damaged fixtures.
+Discovery does not reconstruct KTL links, replay transactions or authorize
+an in-place restore.
+
+### Rebuilding a KTL log from backups
+
+After [discovery](#restore-chain-discovery), call
+[`chain.rebuild_log(&mut container, stream_id, &cancel)`](../../crates/libs/fube-txn/src/storage/writer/restore.rs)
+with a private staging `RvdWriter` and a **new** stream ID. This blocking
+operation returns `RecoveryInfo` for the reconstructed, marked log. It
+refuses to overwrite an existing stream. Discard the staging container on
+error or cancellation: earlier batches may already be durable but are not
+evidence that the full chain was restored.
+
+The writer follows OpenSF `da1d4462` `LogManager.cpp:344-516` and
+`LogRecordsMap.cpp:268-593`. It rechecks each selected metadata file and
+streams the logs in replay order. The first index becomes byte zero with
+its original epoch and LSN. The writer assigns new PSNs and recomputes
+transaction parents, physical links, the earliest pending Begin and the
+checkpoint offsets. EndCheckpoint, CompleteCheckpoint and historical
+TruncateHead records name that first index. A historical trim does not
+reclaim bytes in the new stream. Nonempty batches are marked at 64 KiB
+record boundaries and at each file end; the receipt must cover the exact
+byte position, including records sharing the last LSN.
+
+A full backup can start at a nonzero LSN after an older transaction's
+Begin. Fube omits superseded checkpoint frames before the selected
+checkpoint in that clipped prefix. A missing transaction parent is legal
+only in the historical prefix and the chain must end before the checkpoint.
+Transactions still pending at the checkpoint must have their actual Begin.
+Normal live appends still require a parent.
+
+Reconstruction runs [checkpoint recovery](#standalone-checkpoint-recovery)
+to verify the head, checkpoint LSN, tail and progress vector. It does not
+install provider files or run Apply. After installing the matching provider
+snapshot, use `PhysicalLogReader::recover` and the returned plan's `replay`
+to visit uncovered commits. `PhysicalLogWriter::resume` can continue the
+marked log, including pending transactions.
+
+The [reconstruction tests](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/rebuild.rs)
+use hosted Rust uploads and a clipped-prefix fixture. They cover full-only
+and multi-file replay, commits spanning checkpoints and files, reopen and
+continued writes, cancellation and damaged inputs. This is standalone
+storage recovery, not in-place replica restore or native KTL qualification.
+
+### In-place replica restore
+
+Use `ITransactionalReplicator::restore(folder)` inside this persisted
+primary's `IDataLossHandler::data_loss` callback. The default is Safe with
+no timeout. `restore_with_options(folder, policy, timeout, cancellation)`
+accepts Safe or Force. **Use a private working copy** of the downloaded
+backup chain outside the replica state directory: State Manager consumes
+`sm/backup.chkpt`. Release transaction handles, version readers and copy
+pins first. Return `Ok(true)` after successful restore; do not wait for a
+write inside the callback.
+
+The [coordinator](../../crates/libs/fube-txn/src/kernel/backup_manager/restore.rs)
+follows OpenSF `da1d4462` `BackupManager.cpp:418-559,1585-1633,1840-1905`
+and `LoggingReplicatorImpl.cpp:1565-1592`:
+
+1. [Validate the chain](#restore-chain-discovery) and serialize against
+   lifecycle and backup work. Safe requires the backup's ending `(epoch, LSN)`
+   to be strictly newer than the current tail. Its epoch is the progress
+   vector entry strictly **before** that LSN, not an UpdateEpoch sharing it.
+   Force skips only that comparison. Neither policy can install a backup
+   from an epoch newer than the incoming data-loss epoch.
+2. Fence application access and copy, sync `restore.token`, stop checkpoint
+   work and drain the old replication generation. Replace the provider
+   objects and [restore their checkpoints](#state-manager-checkpoint-backup-and-restore)
+   in Unknown role.
+3. [Rebuild the KTL log](#rebuilding-a-ktl-log-from-backups) in the staged
+   copy file and replay uncovered commits into the restored providers. Switch
+   the dedicated log, discard the old fallback and rebind the registry to
+   the rebuilt BeginCheckpoint. Mark recovery, apply the incoming epoch and
+   flush `RestoredFromBackup` before promoting providers.
+4. Rust V1 resets its queue from the provider's new tail **after** the
+   callback returns. The composite waits for that response before starting
+   the new primary generation, deleting the token and reopening application
+   access. The callback's restore future cannot itself wait for this outer
+   step. A dropped observer does not abandon accepted work. A completed
+   replacement always reports changed state to V1.
+
+The timeout bounds lock acquisition, not the entire restore. Cancellation
+or failure after the token is created is not rollback. Close and reopen the
+replica; [interrupted-restore cleanup](#state-manager-checkpoint-backup-and-restore)
+discards partial history rather than serving it or retrying in place.
+The [hosted Rust tests](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/restore.rs)
+cover policy gates, callback lifetime, provider replay failure, subsequent
+writes and restart. Nine process-exit windows cover the token, provider and
+registry replacement, KTL reconstruction and publication, the restored
+marker and promotion. This is not native onebox restore qualification.
+
 ### Standalone checkpoint recovery
 
 [`PhysicalLogReader::recover`](../../crates/libs/fube-txn/src/storage/recovery.rs)
@@ -1174,12 +1442,14 @@ pending transactions and pinned readers can still prevent reclamation.
 [Reliable State Manager](FubeStore.md#reliable-state-manager) uses the V2
 provider map for typed dictionary registration, lookup and removal.
 [Reliable Dictionary](FubeStore.md#reliable-dictionary) uses these transactions
-through TStore. [State Manager checkpoint transfer](#state-manager-checkpoint-backup-and-restore)
-does not yet include V2 log backup, upload, incremental chains or restored
-log replay. Public replica-level backup/restore, managed formats and queue
-collections remain unsupported.
-See the [runtime roadmap](Roadmap.md#priority-1-replica-backup-and-restore)
-for the remaining backup and restore milestones.
+through TStore. [Full replica backup](#full-replica-backup) combines
+[State Manager checkpoint transfer](#state-manager-checkpoint-backup-and-restore)
+and [backup files](#standalone-v2-backup-files) on persisted primaries.
+[Incremental backup](#incremental-replica-backup) exports the logical
+suffix. [Replica restore](#in-place-replica-restore) requires `OnDataLoss`.
+Managed formats and queue collections remain unsupported.
+See the [runtime roadmap](Roadmap.md#priority-1-reliable-collections)
+for the remaining collection work.
 [Dictionary notifications](FubeStore.md#dictionary-change-notifications) are
 provider callbacks, not replicator change handlers. The model-host failover
 tests do not establish native SF deployment or data-loss recovery.

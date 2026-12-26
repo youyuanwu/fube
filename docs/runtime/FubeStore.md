@@ -99,6 +99,42 @@ The operations follow `Microsoft.ServiceFabric.Data.Impl/ReliableStateManagerImp
 - The manager's change-handler setters use the existing V2 state-manager and
   transaction handler slots. They do not create a second notification stream.
 
+### Reliable state backup and restore
+
+Like OpenSF `ReliableStateManagerImpl.cs:517-580`, the manager forwards
+these calls to V2. They cover **all** reliable state on a persisted primary,
+not a single dictionary. The manager returns V2's `BackupInfo` on success.
+
+```rust
+let full = manager.backup(upload.clone()).await?;
+// Commit changes, then save the next link in the same chain.
+let next = manager.backup_with_options(
+    upload, BackupOption::Incremental, OperationOptions::default(),
+).await?;
+```
+
+`backup` selects [Full](FubeTxn.md#full-replica-backup) without a timeout.
+The `IBackupCallbackHandler` must save each directory under a distinct name
+outside the replica before returning `Ok(true)`. The directory is reused.
+Only a completed backup can be the parent of an
+[incremental](FubeTxn.md#incremental-replica-backup). Dropping the returned
+future does not cancel the upload or release the backup slot.
+
+During `IDataLossHandler::data_loss`, pass a private copy of the downloaded
+chain to `manager.restore(folder).await?` and return `Ok(true)` on success.
+The default is Safe with no timeout. Use
+`manager.restore_with_options(folder, RestorePolicy::Force, options)` to
+allow an older backup. Force does not bypass chain validation or the
+[data-loss requirement](FubeTxn.md#in-place-replica-restore). Both explicit
+methods use `OperationOptions` (four seconds by default) for selected V2
+waits, not as an end-to-end deadline.
+
+Restore consumes the full registry file. Register the same schemas before
+Open and look up dictionaries again after promotion: old handles still
+refer to the replaced providers. The [public replica tests](../../crates/libs/fube-rc/tests/dictionary/backup.rs)
+restore integer and buffer dictionaries, build a persisted secondary and
+verify a subsequent transaction across both dictionaries on that secondary.
+
 ## Reliable Dictionary
 
 [fube-rc](../../crates/libs/fube-rc/src/lib.rs) implements
@@ -913,4 +949,6 @@ demoted replica recovers a write from the new primary. The [primary loss
 workload](FubeTxn.md#persisted-primary-loss) checks a commit by the two
 survivors before the failed primary rejoins. These runs do not
 establish mixed-native provider interoperability.
-`NoLock`, `ReadPast`, and replica-level V2 backup and restore are not implemented.
+[Full](FubeTxn.md#full-replica-backup) and [incremental](FubeTxn.md#incremental-replica-backup)
+replica backups are available on KTL primaries. [In-place V2 restore](FubeTxn.md#in-place-replica-restore)
+requires an active data-loss callback. `NoLock` and `ReadPast` are not implemented.

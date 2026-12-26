@@ -17,6 +17,9 @@ pub use fube_store::{
     RebuiltState, StateSerializer, StoreFactory,
 };
 use fube_store::{LockingHints, ReadIsolationLevel, Store, StoreEnumerator, StoreTransaction};
+pub use fube_txn::{
+    BackupInfo, BackupOption, BackupVersion, IBackupCallbackHandler, RestorePolicy,
+};
 use fube_txn::{
     Cancellation, Error, ErrorKind, ITransactionalReplicator, Result, Transaction, TransactionBase,
 };

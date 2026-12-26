@@ -8,7 +8,10 @@ use super::{
     StateManager,
 };
 use crate::{
-    kernel::{backup_manager::RestoreToken, status::Status},
+    kernel::{
+        backup_manager::{check_cancel, RestoreToken},
+        status::Status,
+    },
     storage::StateManagerCheckpoint,
     Cancellation, Error, ReplicaRole, Result,
 };
@@ -25,11 +28,12 @@ pub(super) enum Transfer {
     Restore,
 }
 
-fn check_cancel(cancel: &Cancellation) -> Result<()> {
-    if cancel.is_cancelled() {
-        return Err(Status::Cancelled.error());
-    }
-    Ok(())
+pub(in crate::kernel) struct RestoreInput {
+    directory: PathBuf,
+    _lock: File,
+    lsn: i64,
+    rows: Vec<crate::storage::RegistryMetadata>,
+    token: RestoreToken,
 }
 
 async fn acquire<'a>(
@@ -74,15 +78,10 @@ impl StateManager {
         if logging.restoring.load(Ordering::Acquire) || self.copy_progress().is_some() {
             return Err(Status::InvalidOperation.error());
         }
-        let storage = self
-            .checkpoints
-            .storage
-            .get()
-            .ok_or_else(|| Status::NotImplemented.error())?
-            .clone();
         match transfer {
-            Transfer::Backup => self.backup_state(storage, directory, cancel).await,
+            Transfer::Backup => self.backup_state(directory, cancel).await,
             Transfer::Restore => {
+                self.checkpoint_storage()?;
                 if logging.replica_role() != ReplicaRole::Unknown
                     || logging.gate().is_ok()
                     || checkpoints.checkpoint_active()
@@ -91,17 +90,27 @@ impl StateManager {
                     return Err(Status::InvalidOperation.error());
                 }
                 self.metadata.check_quiescent()?;
-                self.restore_state(storage, directory, cancel).await
+                let input = self.prepare_restore(directory, cancel.clone()).await?;
+                self.restore_state(input, cancel).await.map(drop)
             }
         }
     }
 
-    async fn backup_state(
+    fn checkpoint_storage(&self) -> Result<Arc<CheckpointStorage>> {
+        self.checkpoints
+            .storage
+            .get()
+            .cloned()
+            .ok_or_else(|| Status::NotImplemented.error())
+    }
+
+    // Caller owns the consistency and State Manager API locks, in that order.
+    pub(in crate::kernel) async fn backup_state(
         &self,
-        storage: Arc<CheckpointStorage>,
         directory: PathBuf,
         cancel: Cancellation,
     ) -> Result<()> {
+        let storage = self.checkpoint_storage()?;
         let entries = self.checkpoints.backup_snapshot();
         let work = self.work_folder.clone();
         let rows: Vec<_> = entries.iter().map(|(row, _)| row.clone()).collect();
@@ -124,50 +133,75 @@ impl StateManager {
         check_cancel(&cancel)
     }
 
-    // The logging restore coordinator must quiesce the replica first. Its
-    // later log reconstruction and promotion, not provider recovery, finish
-    // the restore and authorize removal of the token.
-    async fn restore_state(
+    pub(in crate::kernel) async fn prepare_restore(
         &self,
-        storage: Arc<CheckpointStorage>,
         directory: PathBuf,
         cancel: Cancellation,
-    ) -> Result<()> {
+    ) -> Result<RestoreInput> {
         let state = self.shared();
-        let cancellation = cancel.clone();
-        let (directory, _lock, _token, lsn, rows) =
-            tokio::task::spawn_blocking(move || -> Result<_> {
-                check_cancel(&cancellation)?;
-                let lock = lock_directory(&directory, &state.work_folder)?;
-                let (lsn, rows) = StateManagerCheckpoint::read_backup(&directory)?;
-                for row in rows.iter().filter(|r| r.mode == ProviderMode::Active) {
-                    if !directory
-                        .join(row.id.to_string())
-                        .symlink_metadata()?
-                        .is_dir()
-                    {
-                        return Err(Error::InvalidInput("invalid provider backup directory"));
-                    }
-                }
-                check_cancel(&cancellation)?;
-                // Creation or fsync can fail after the token becomes visible.
-                // Fence before attempting either, not just on successful return.
-                state.logging()?.restoring.store(true, Ordering::Release);
-                let token = RestoreToken::create(&state)?;
-                Ok((directory, lock, token, lsn, rows))
+        tokio::task::spawn_blocking(move || {
+            check_cancel(&cancel)?;
+            let lock = lock_directory(&directory, &state.work_folder)?;
+            let (lsn, rows) = StateManagerCheckpoint::read_backup(&directory)?;
+            check_cancel(&cancel)?;
+            // Creation or fsync can fail after the token becomes visible.
+            // Fence before attempting either, not just on successful return.
+            state.logging()?.fence_restore()?;
+            let token = RestoreToken::create(&state)?;
+            Ok(RestoreInput {
+                directory,
+                _lock: lock,
+                lsn,
+                rows,
+                token,
             })
-            .await
-            .map_err(|_| Error::Closed.uncertain())??;
+        })
+        .await
+        .map_err(|_| Error::Closed.uncertain())?
+    }
+
+    // Only the logging coordinator may finish the token after promotion.
+    pub(in crate::kernel) async fn restore_state(
+        &self,
+        input: RestoreInput,
+        cancel: Cancellation,
+    ) -> Result<RestoreToken> {
+        let RestoreInput {
+            directory,
+            _lock,
+            lsn,
+            rows,
+            token,
+        } = input;
+        let storage = self.checkpoint_storage()?;
         let state = self.shared();
         let result = async {
+            check_cancel(&cancel)?;
             self.remove_for_restore(&cancel).await?;
+            #[cfg(test)]
+            self.logging()?
+                .operations
+                .backups
+                .stage("providers-removed");
             check_cancel(&cancel)?;
             let directory = tokio::task::spawn_blocking(move || -> Result<_> {
                 let mut files = storage.files.lock().unwrap();
                 let files = files.as_mut().ok_or(Error::Closed)?;
                 files.clean_for_restore(&state.work_folder)?;
                 state.remove_provider_folders()?;
+                #[cfg(test)]
+                state
+                    .logging()?
+                    .operations
+                    .backups
+                    .stage("registry-removed");
                 files.install_backup(&directory, lsn, rows)?;
+                #[cfg(test)]
+                state
+                    .logging()?
+                    .operations
+                    .backups
+                    .stage("registry-installed");
                 state.metadata.restore(files.metadata().to_vec())?;
                 Ok(directory)
             })
@@ -182,7 +216,8 @@ impl StateManager {
             check_cancel(&cancel)
         }
         .await;
-        result.inspect_err(|_| self.abort_providers())
+        result.inspect_err(|_| self.abort_providers())?;
+        Ok(token)
     }
 
     async fn remove_for_restore(&self, cancel: &Cancellation) -> Result<()> {

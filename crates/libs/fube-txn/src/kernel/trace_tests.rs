@@ -64,6 +64,129 @@ fn fixture() -> (Arc<LoggingReplicator>, Arc<PointProvider>) {
         Arc::new(RetryRuntime::default()),
     )
 }
+
+fn backup(lsn: i64) -> crate::storage::backup::History {
+    crate::storage::backup::History {
+        backup_id: uuid::Uuid::new_v4(),
+        version: crate::BackupVersion {
+            epoch: crate::Epoch::ZERO,
+            lsn,
+        },
+        count: 17,
+        size_kb: 1025,
+    }
+}
+
+#[tokio::test]
+async fn backup_marker_is_ordered_before_its_barrier_and_never_applies_to_providers() {
+    let (primary, point) = fixture();
+    let history = backup(1);
+    let result = primary.observe_async(
+        Record {
+            lsn: -1,
+            kind: RecordKind::Backup(history),
+        },
+        None,
+        None,
+    );
+    let attempts = primary.lower.attempts();
+    assert_eq!(log(&primary), [('K', 2, None), ('|', 3, None)]);
+    let wire = &attempts[0].wire;
+    assert_eq!(
+        wire.segments().iter().map(|s| s.len()).collect::<Vec<_>>(),
+        [16, 4, 52]
+    );
+    assert_eq!(Record::decode(wire).unwrap().lsn, -1);
+    primary.replication(3, Ok(()));
+    primary.activity(3).processing.wait().await;
+    assert!(!primary.activity(2).processing.is_completed());
+    assert_eq!(primary.operations.backups.checkpoint(3), None);
+    primary.replication(2, Ok(()));
+    assert_eq!(observe(result).await.unwrap(), 2);
+    assert_eq!(primary.operations.backups.checkpoint(3), Some(history));
+    assert!(point.events().is_empty() && primary.notifications().is_empty());
+
+    let (secondary, point) = fixture_with(
+        ProcessingRole::Secondary,
+        0,
+        Arc::new(RetryRuntime::default()),
+    );
+    let marker = secondary.replay_record(wire.clone(), Some(2)).unwrap();
+    secondary.flush(Ok(()));
+    marker.flush.wait().await;
+    assert!(!marker.apply.is_completed());
+    assert_eq!(secondary.version(), 1);
+    let barrier = secondary
+        .replay_record(attempts[1].wire.clone(), Some(3))
+        .unwrap();
+    secondary.flush(Ok(()));
+    assert!(barrier.result.wait().await.is_ok());
+    assert!(marker.processing.is_completed());
+    assert_eq!(secondary.operations.backups.checkpoint(3), Some(history));
+    assert!(point.events().is_empty() && secondary.notifications().is_empty());
+}
+
+#[tokio::test]
+async fn failed_backup_marker_or_barrier_does_not_advance_history_or_strand_processing() {
+    for (marker_result, barrier_result, reject_barrier) in [
+        (Err(Status::NoWriteQuorum.error()), Ok(()), false),
+        (Ok(()), Err(Status::NoWriteQuorum.error()), false),
+        (Ok(()), Ok(()), true),
+    ] {
+        let (manager, _) = fixture();
+        let submit = |history| {
+            manager.observe_async(
+                Record {
+                    lsn: -1,
+                    kind: RecordKind::Backup(history),
+                },
+                None,
+                None,
+            )
+        };
+        assert!(observe(submit(backup(2))).await.is_err());
+        assert!(manager.lower.attempts().is_empty());
+        let first = backup(1);
+        let result = submit(first);
+        manager.replication(2, Ok(()));
+        manager.replication(3, Ok(()));
+        observe(result).await.unwrap();
+        if reject_barrier {
+            manager
+                .lower
+                .script([Ok(4), Err(Status::NotPrimary.error())]);
+        }
+        let result = submit(backup(3));
+        manager.replication(4, marker_result);
+        if !reject_barrier {
+            manager.replication(5, barrier_result);
+        }
+        assert!(observe(result).await.is_err());
+        assert!(manager.activity(4).processing.is_completed());
+        assert_eq!(
+            manager.operations.backups.checkpoint(manager.tail()),
+            Some(first)
+        );
+    }
+}
+
+#[tokio::test]
+async fn backup_secondary_flush_failure_retires_the_marker_without_publishing_it() {
+    let (manager, _) = fixture_with(
+        ProcessingRole::Secondary,
+        0,
+        Arc::new(RetryRuntime::default()),
+    );
+    let wire = replay_wire(RecordKind::Backup(backup(1)), -1);
+    let marker = manager.replay_record(wire, Some(2)).unwrap();
+    manager.flush(Err(Status::InvalidOperation.error()));
+    assert!(marker.result.wait().await.is_err());
+    assert_eq!(
+        manager.operations.backups.checkpoint(2),
+        Some(crate::storage::backup::History::EMPTY)
+    );
+}
+
 fn lsns(nodes: Vec<Arc<RecordNode>>) -> Vec<i64> {
     nodes.iter().map(|node| node.lsn()).collect()
 }
@@ -84,6 +207,7 @@ fn log(manager: &LoggingReplicator) -> Vec<(char, i64, Option<i64>)> {
                     committed: false, ..
                 } => 'A',
                 RecordKind::Barrier { .. } => '|',
+                RecordKind::Backup(_) => 'K',
                 RecordKind::UpdateEpoch { .. } => 'E',
                 RecordKind::BeginCheckpoint | RecordKind::Information(_) => 'P',
             };
@@ -2162,7 +2286,7 @@ async fn unsupported_lifecycle_and_unknown_wire_reject_before_admission() {
     );
     let wire = replay_wire(begin_kind(900, true, 10, 100), 2);
     let mut segments = wire.to_segments();
-    segments[0][4..8].copy_from_slice(&6i32.to_le_bytes()); // Backup recognized codec kind, excluded.
+    segments[0][4..8].copy_from_slice(&14i32.to_le_bytes());
     assert!(secondary
         .replay_record(OperationData::new(segments).unwrap(), Some(2))
         .is_err());

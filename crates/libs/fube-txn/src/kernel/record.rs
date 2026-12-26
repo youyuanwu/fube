@@ -4,7 +4,7 @@
 //! Native little-endian logical records, without the physical record envelope.
 //!
 //! Layout authority: SF 51a7703 `logrecordlib/LogRecord.cpp:486–595,845–873`,
-//! the five concrete logical record writers, and
+//! the concrete logical record writers, and
 //! `utilities/OperationData.cpp:121–294`. Each inherited section and each
 //! payload count/length occupies its own segment. Section sizes permit unknown
 //! trailing fields, not a universal schema-version field.
@@ -15,7 +15,7 @@
 //! from pinned source, not produced by a native binary or interoperability test.
 //! Atomic identities and redo-only layout are recognized, not execution support.
 
-use crate::{Epoch, Error, OperationData, Result};
+use crate::{storage::backup::History, Epoch, Error, OperationData, Result};
 use fube_data::Settings;
 use fube_runtime::ErrorKind;
 use std::sync::Arc;
@@ -33,7 +33,7 @@ pub(crate) enum PhysicalRecordType {
     CompleteCheckpoint = 13,
 }
 
-/// InformationEvent.h; the volatile profile does not restore backups.
+/// InformationEvent.h.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i32)]
 pub enum InformationEvent {
@@ -47,6 +47,8 @@ pub enum InformationEvent {
     Closed = 4,
     /// Primary swap boundary.
     PrimarySwap = 5,
+    /// Log reconstruction from a backup finished.
+    RestoredFromBackup = 6,
     /// Final record before state removal.
     RemovingState = 7,
 }
@@ -94,6 +96,8 @@ pub(crate) enum RecordKind {
         /// Advertised stable frontier, not necessarily this record's LSN.
         last_stable_lsn: i64,
     },
+    /// Native type 6. The record's own LSN follows the backed-up range.
+    Backup(History),
     /// Native type 5; the timestamp is native DateTime ticks, not Unix time.
     UpdateEpoch {
         /// Data-loss version precedes configuration version on the wire.
@@ -131,6 +135,7 @@ impl Record {
             RecordKind::End { .. } => 3,
             RecordKind::Barrier { .. } => 4,
             RecordKind::UpdateEpoch { .. } => 5,
+            RecordKind::Backup(_) => 6,
             RecordKind::BeginCheckpoint | RecordKind::Information(_) => {
                 return Err(Error::new(
                     ErrorKind::Unsupported,
@@ -176,6 +181,11 @@ impl Record {
             }
             RecordKind::Barrier { last_stable_lsn } => {
                 wire.section(&[&last_stable_lsn.to_le_bytes()])?;
+            }
+            RecordKind::Backup(history) => {
+                let mut bytes = Vec::with_capacity(48);
+                history.write(&mut bytes);
+                wire.section(&[&bytes])?;
             }
             RecordKind::UpdateEpoch {
                 epoch,
@@ -233,7 +243,7 @@ impl Record {
         let native_type = read_u32(&common[..4])? as i32;
         let lsn = read_i64(&common[4..12])?;
         match native_type {
-            1..=5 => {}
+            1..=6 => {}
             0 => return Err(Error::InvalidInput("invalid native record sentinel")),
             _ => {
                 return Err(Error::new(
@@ -278,6 +288,9 @@ impl Record {
             4 => RecordKind::Barrier {
                 last_stable_lsn: read_i64(&reader.section(12)?[..8])?,
             },
+            6 => RecordKind::Backup(History::read(&mut super::native_bytes::Reader::new(
+                reader.section(52)?,
+            ))?),
             5 => {
                 let fields = reader.section(36)?;
                 RecordKind::UpdateEpoch {
@@ -340,6 +353,9 @@ impl Record {
     }
 
     fn validate(&self) -> Result<()> {
+        if let RecordKind::Backup(history) = self.kind {
+            history.validate_marker(self.lsn)?;
+        }
         if self.transaction_id() == Some(0) {
             return Err(Error::InvalidInput("zero native transaction identity"));
         }
@@ -857,7 +873,7 @@ mod tests {
 
     #[test]
     fn unsupported_logical_and_physical_kinds_reject_before_body_decode() {
-        for kind in [6i32, 7, 8, 9, 10, 11, 12, 13, 14, -1] {
+        for kind in [7i32, 8, 9, 10, 11, 12, 13, 14, -1] {
             let mut header = begin_fixture().to_segments().remove(0);
             header[4..8].copy_from_slice(&kind.to_le_bytes());
             let error = Record::decode(&OperationData::new(vec![header]).unwrap()).unwrap_err();

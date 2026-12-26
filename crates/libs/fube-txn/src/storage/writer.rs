@@ -4,6 +4,7 @@
 //! Standalone PhysicalLogWriter, with byte-position flush receipts.
 
 mod asynchronous;
+mod restore;
 pub use asynchronous::AsyncPhysicalLogWriter;
 pub(crate) use asynchronous::LogReader;
 
@@ -278,7 +279,7 @@ impl State {
             };
             self.set_start(epoch, record.lsn)?;
         }
-        let (layout, lsn, parent) = self.plan(&record.data)?;
+        let (layout, lsn, parent) = self.plan(&record.data, true)?;
         Self::check(record, layout, lsn, parent)?;
         self.advance(record);
         Ok(())
@@ -322,7 +323,7 @@ impl State {
         Ok((layout, lsn))
     }
 
-    fn plan(&self, data: &RecordData) -> Result<(Layout, i64, Option<u64>)> {
+    fn plan(&self, data: &RecordData, historical: bool) -> Result<(Layout, i64, Option<u64>)> {
         use RecordData::*;
         let (layout, lsn) = self.sequence(data)?;
         let mut parent = None;
@@ -338,21 +339,33 @@ impl State {
                 }
             }
             Operation { transaction_id, .. } | End { transaction_id, .. } => {
-                parent = Some(
-                    self.pending
-                        .get(transaction_id)
-                        .ok_or(Error::InvalidInput("missing V2 transaction Begin"))?
-                        .1,
-                );
+                parent = self.pending.get(transaction_id).map(|p| p.1);
+                // A restored index can follow the Begin of a chain that
+                // ends before the first checkpoint. Live appends never can.
+                if parent.is_none()
+                    && !(historical
+                        && self.head.is_some_and(|h| h.position == 0 && h.lsn > 0)
+                        && self.preparing.is_none()
+                        && self.ended.is_none()
+                        && self.completed.is_none())
+                {
+                    return Err(Error::InvalidInput("missing V2 transaction Begin"));
+                }
             }
             Barrier(stable) if !(0..=self.lsn).contains(stable) => return Err(invalid()),
+            Backup(history) => history.validate_marker(lsn)?,
             BeginCheckpoint {
                 vector,
                 earliest_pending,
+                history,
                 ..
             } => {
+                if *history != super::backup::History::EMPTY {
+                    history.validate_marker(lsn)?;
+                }
                 if self.preparing.is_some()
                     || self.ended.is_some()
+                    || *earliest_pending == Some(0)
                     || !valid_vector(vector)
                     || vector.last().is_some_and(|entry| entry.lsn > lsn)
                     || *earliest_pending != self.pending.values().map(|&(begin, _)| begin).min()
@@ -376,6 +389,10 @@ impl State {
             CompleteCheckpoint(head) if self.head != Some(*head) || self.ended.is_none() => {
                 return Err(Error::InvalidInput("invalid V2 CompleteCheckpoint"));
             }
+            // LogRecordsMap rebinds old TruncateHead records to the first
+            // restored index. They no longer request physical reclamation.
+            TruncateHead { head, .. }
+                if historical && head.position == 0 && self.head == Some(*head) => {}
             TruncateHead { head, .. }
                 if self.indices.get(&head.position) != Some(head)
                     || self.head.is_none_or(|old| head.position <= old.position)
@@ -389,7 +406,15 @@ impl State {
     }
 
     fn encode(&self, data: RecordData) -> Result<(PhysicalRecord, Vec<u8>)> {
-        let (layout, lsn, parent) = self.plan(&data)?;
+        self.encode_frame(data, false)
+    }
+
+    fn encode_frame(
+        &self,
+        data: RecordData,
+        historical: bool,
+    ) -> Result<(PhysicalRecord, Vec<u8>)> {
+        let (layout, lsn, parent) = self.plan(&data, historical)?;
         let bytes = codec::frame(layout.sections(lsn, &data, parent)?)?;
         let next_position = layout
             .position
@@ -437,7 +462,9 @@ impl State {
                 self.pending.insert(*transaction_id, (position, position));
             }
             Operation { transaction_id, .. } => {
-                self.pending.get_mut(transaction_id).unwrap().1 = position
+                // Byte zero is always the index, never a Begin. A missing
+                // prefix must close before checkpoint or validation fails.
+                self.pending.entry(*transaction_id).or_default().1 = position
             }
             End { transaction_id, .. } => {
                 self.pending.remove(transaction_id);
@@ -483,6 +510,7 @@ impl RecordData {
                 | Self::Atomic { .. }
                 | Self::End { .. }
                 | Self::Barrier(_)
+                | Self::Backup(_)
                 | Self::UpdateEpoch { .. }
         )
     }
@@ -528,6 +556,7 @@ impl<'a> PhysicalLogWriter<'a> {
                 vector: zero_vector(),
                 earliest_pending: None,
                 epoch,
+                history: super::backup::History::EMPTY,
                 periodic_times: (
                     identity::native_system_time()?,
                     identity::native_system_time()?,
@@ -610,10 +639,14 @@ impl<'a> PhysicalLogWriter<'a> {
     /// Assign a PSN, logical sequence number and backward references, then
     /// buffer one frame. Success does not imply durability or replication.
     pub fn append(&mut self, data: RecordData) -> Result<PhysicalRecord> {
+        self.append_frame(data, false)
+    }
+
+    fn append_frame(&mut self, data: RecordData, historical: bool) -> Result<PhysicalRecord> {
         if self.failed {
             return Err(Error::Closed);
         }
-        let (record, bytes) = self.state.encode(data)?;
+        let (record, bytes) = self.state.encode_frame(data, historical)?;
         if let Err(error) = self.stream.append(&bytes) {
             self.failed = true;
             return Err(Error::from(error).uncertain());

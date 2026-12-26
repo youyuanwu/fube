@@ -10,6 +10,7 @@
 //! stream bytes, not RVD addresses. File work is blocking unless submitted
 //! through [`AsyncPhysicalLogWriter`].
 
+pub mod backup;
 mod checkpoint;
 mod checkpoint_files;
 pub(crate) mod codec;
@@ -129,6 +130,8 @@ pub enum RecordData {
     },
     /// Replicated barrier and its previously stable LSN.
     Barrier(i64),
+    /// Logical completion of a previously uploaded backup.
+    Backup(backup::History),
     /// Epoch update at the current logical tail.
     UpdateEpoch {
         /// New epoch.
@@ -140,7 +143,7 @@ pub enum RecordData {
     },
     /// Physical index at this epoch.
     Indexing(Epoch),
-    /// Checkpoint snapshot with no backup history.
+    /// Checkpoint snapshot and last completed backup.
     BeginCheckpoint {
         /// Epoch progress at prepare.
         vector: Vec<ProgressEntry>,
@@ -148,6 +151,8 @@ pub enum RecordData {
         earliest_pending: Option<u64>,
         /// Epoch at the replay start.
         epoch: Epoch,
+        /// Last completed backup, or [`backup::History::EMPTY`].
+        history: backup::History,
         /// Periodic checkpoint and truncation timestamps.
         periodic_times: (i64, i64),
     },

@@ -25,6 +25,7 @@ use tokio::sync::oneshot;
 
 #[derive(Default)]
 struct FactoryState {
+    data_loss: Option<Arc<dyn IDataLossHandler>>,
     arguments: Vec<FactoryArguments>,
     events: Vec<(String, String)>,
     objects: BTreeMap<String, Arc<Provider>>,
@@ -402,20 +403,29 @@ impl IDataLossHandler for DataLoss {
         Box::pin(async { Ok(false) })
     }
 }
+impl IDataLossHandler for Factory {
+    fn data_loss(&self, cancel: Cancellation) -> ApiFuture<'_, bool> {
+        let handler = self.state.lock().unwrap().data_loss.clone();
+        Box::pin(async move {
+            match handler {
+                Some(handler) => handler.data_loss(cancel).await,
+                None => Ok(false),
+            }
+        })
+    }
+}
 type Created = Arc<Mutex<Option<oneshot::Sender<Arc<TransactionalReplicator>>>>>;
 struct ServiceFactory {
     native: NativeIntegrationProvider,
     providers: Arc<Factory>,
     created: Created,
-    storage: RuntimeStorage,
-    work_folder: PathBuf,
+    settings: TransactionalReplicatorSettings,
 }
 struct Service {
     native: NativeRuntimeIntegration,
     providers: Arc<Factory>,
     created: Created,
-    storage: RuntimeStorage,
-    work_folder: PathBuf,
+    settings: TransactionalReplicatorSettings,
 }
 impl IStatefulServiceFactory for ServiceFactory {
     fn create_replica(
@@ -430,8 +440,7 @@ impl IStatefulServiceFactory for ServiceFactory {
             native: self.native.capture(partition, id)?,
             providers: self.providers.clone(),
             created: self.created.clone(),
-            storage: self.storage,
-            work_folder: self.work_folder.clone(),
+            settings: self.settings.clone(),
         }))
     }
 }
@@ -453,12 +462,8 @@ impl IStatefulServiceReplica for Service {
                 },
                 fube_data::Settings::default(),
                 self.providers.clone(),
-                Arc::new(DataLoss),
-                TransactionalReplicatorSettings {
-                    work_folder: self.work_folder.clone(),
-                    storage: self.storage,
-                    ..Default::default()
-                },
+                self.providers.clone(),
+                self.settings.clone(),
             )?;
             let lower = runtime.composite();
             self.created
@@ -522,10 +527,30 @@ impl Fixture {
         storage: RuntimeStorage,
         work_folder: PathBuf,
     ) -> Self {
+        Self::with_settings(
+            partition,
+            id,
+            role,
+            epoch,
+            TransactionalReplicatorSettings {
+                storage,
+                work_folder,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+    async fn with_settings(
+        partition: uuid::Uuid,
+        id: i64,
+        role: ReplicaRole,
+        epoch: Epoch,
+        settings: TransactionalReplicatorSettings,
+    ) -> Self {
         let providers = Factory::new();
         let input = providers.clone();
         let (send, receive) = oneshot::channel();
-        let start = match storage {
+        let start = match settings.storage {
             RuntimeStorage::Memory(_) => rap::ReplicaStart::Volatile,
             RuntimeStorage::Ktl(_) => rap::ReplicaStart::Persisted,
         };
@@ -535,8 +560,7 @@ impl Fixture {
                     native,
                     providers: input,
                     created: Arc::new(Mutex::new(Some(send))),
-                    storage,
-                    work_folder,
+                    settings,
                 })
             })
             .await;

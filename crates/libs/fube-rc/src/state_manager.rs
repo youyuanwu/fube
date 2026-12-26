@@ -1,17 +1,20 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-//! ReliableStateManagerImpl.cs:123-136,169-327,416-449 and StateManagerTypeCache.cs.
+//! ReliableStateManagerImpl.cs:123-136,169-327,416-449,517-580 and StateManagerTypeCache.cs.
 
-use super::{OperationOptions, ReliableDictionary, StateSerializer, StoreFactory};
+use super::{
+    BackupInfo, BackupOption, IBackupCallbackHandler, OperationOptions, ReliableDictionary,
+    RestorePolicy, StateSerializer, StoreFactory,
+};
 use fube_store::Store;
 use fube_txn::{
-    is_name_not_found_error, Error, ErrorKind, FactoryArguments, IStateManagerChangeHandler,
-    IStateProvider2, IStateProvider2Factory, IStateProviderEnumerator, ITransaction,
-    ITransactionChangeHandler, ITransactionalReplicator, Result, Transaction, TransactionBase,
-    TransactionState,
+    is_name_not_found_error, ApiFuture, Error, ErrorKind, FactoryArguments,
+    IStateManagerChangeHandler, IStateProvider2, IStateProvider2Factory, IStateProviderEnumerator,
+    ITransaction, ITransactionChangeHandler, ITransactionalReplicator, Result, Transaction,
+    TransactionBase, TransactionState,
 };
-use std::{any::TypeId, future::Future, sync::Arc};
+use std::{any::TypeId, future::Future, path::PathBuf, sync::Arc};
 
 struct Schema {
     collection: TypeId,
@@ -103,6 +106,42 @@ impl ReliableStateManager {
 
     pub fn create_transaction(&self) -> Result<Arc<Transaction>> {
         self.owner.create_transaction()
+    }
+
+    /// Back up all reliable state on a persisted primary (Full, no timeout).
+    /// Upload the working directory before returning `true`; V2 reuses it.
+    pub fn backup(&self, handler: Arc<dyn IBackupCallbackHandler>) -> ApiFuture<'_, BackupInfo> {
+        self.owner.backup(handler)
+    }
+
+    /// Incremental backups require a completed parent. The timeout bounds V2
+    /// waits, not the upload callback. Dropping the future does not cancel it.
+    pub fn backup_with_options(
+        &self,
+        handler: Arc<dyn IBackupCallbackHandler>,
+        option: BackupOption,
+        options: OperationOptions,
+    ) -> ApiFuture<'_, BackupInfo> {
+        self.owner
+            .backup_with_options(handler, option, options.timeout, options.cancellation)
+    }
+
+    /// Restore a newer backup during the persisted replica's data-loss callback
+    /// (Safe, no timeout). Supply a private copy: restore consumes its registry.
+    pub fn restore(&self, folder: PathBuf) -> ApiFuture<'_, ()> {
+        self.owner.restore(folder)
+    }
+
+    /// Like [`Self::restore`], but Force permits an older backup. Reacquire
+    /// dictionary handles after restore because V2 replaces the providers.
+    pub fn restore_with_options(
+        &self,
+        folder: PathBuf,
+        policy: RestorePolicy,
+        options: OperationOptions,
+    ) -> ApiFuture<'_, ()> {
+        self.owner
+            .restore_with_options(folder, policy, options.timeout, options.cancellation)
     }
 
     /// A snapshot of active roots only, not pending creates or child providers.

@@ -13,6 +13,11 @@ use fube_runtime::IReplicator;
 use std::{fs, sync::atomic::Ordering};
 use uuid::Uuid;
 
+#[path = "incremental.rs"]
+mod incremental;
+#[path = "restore_chain.rs"]
+mod restore_chain;
+
 const NAME: &str = "fabric:/recovered";
 const EPOCH: Epoch = epoch(1);
 
@@ -154,6 +159,7 @@ impl Disk {
                 vector,
                 earliest_pending: Some(pending.position),
                 epoch: writer.head().epoch,
+                history: crate::storage::backup::History::EMPTY,
                 periodic_times: (0, 0),
             })
             .unwrap();
@@ -304,6 +310,268 @@ async fn remove(f: &Fixture) -> Result<()> {
             Cancellation::default(),
         )
         .await
+}
+
+#[derive(Default)]
+struct Upload {
+    entered: Completion<crate::BackupInfo>,
+    decision: Completion<bool>,
+}
+
+impl crate::IBackupCallbackHandler for Upload {
+    fn upload_backup(&self, info: crate::BackupInfo, _: Cancellation) -> ApiFuture<'_, bool> {
+        Box::pin(async move {
+            assert!(self.entered.complete(Ok(info)));
+            self.decision.wait().await.as_ref().clone()
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_backup_stabilizes_a_spanning_checkpoint_and_marks_only_after_upload() {
+    use crate::storage::backup::{History, LogReader, Metadata as BackupMetadata, RecordBody};
+    use crate::BackupOption;
+
+    let disk = Disk::interrupted(Uuid::new_v4());
+    disk.append([RecordData::End {
+        transaction_id: 12,
+        committed: true,
+    }]);
+    let f = disk.primary(OpenMode::Existing, 2).await;
+    let owner = &f.runtime;
+    let logging = &owner.logging;
+    let lower = owner.runtime_lower();
+    lower.group_idle().await;
+    let start = logging.tail();
+    let pause = Completion::new();
+    *lower.group_pause.lock().unwrap() = Some(pause.clone());
+    let point = f.providers.state.lock().unwrap().objects[NAME]
+        .point
+        .clone();
+    let tx = owner.create_transaction().unwrap();
+    point.write(&tx, 7, 22, 220).unwrap();
+    let commit = tx.commit();
+    until(|| logging.tail() > start).await;
+    let tail = logging.tail();
+    assert!(logging.stable() < tail);
+
+    let upload = Arc::new(Upload::default());
+    let work = owner.backup(upload.clone());
+    until(|| upload.entered.is_completed()).await;
+    let info = upload.entered.wait().await.as_ref().clone().unwrap();
+    assert_eq!(info.option, BackupOption::Full);
+    assert_eq!(info.parent_backup_id, info.backup_id);
+    assert_eq!(info.version.lsn, tail);
+    assert!(logging.stable() >= tail);
+    assert!(owner.checkpoints().consistency.try_lock().is_ok());
+    assert!(owner.checkpoints().state_manager_api.try_lock().is_ok());
+    assert_eq!(
+        logging.operations.backups.checkpoint(logging.tail()),
+        Some(History::EMPTY)
+    );
+    assert_eq!(
+        info.directory,
+        disk.folder
+            .join(disk.partition.to_string())
+            .join("1/trbackup")
+    );
+    let meta = BackupMetadata::read(&info.directory, info.option).unwrap();
+    assert_eq!((meta.partition_id, meta.replica_id), (disk.partition, 1));
+    assert_eq!(meta.backup_id, info.backup_id);
+    assert_eq!(meta.parent_backup_id, info.backup_id);
+    assert_eq!(meta.start_version, info.start_version);
+    assert_eq!(meta.version, info.version);
+    let sm = info.directory.join("sm");
+    let (checkpoint, rows) = StateManagerCheckpoint::read_backup(&sm).unwrap();
+    assert_eq!(checkpoint, 4);
+    assert_eq!(rows[0].name, NAME);
+    assert_eq!(fs::read(sm.join("7/current")).unwrap(), b"checkpoint");
+    let reader = LogReader::open(&info.directory, info.option).unwrap();
+    let props = reader.properties();
+    assert_eq!(props.start_version, info.start_version);
+    assert_eq!(props.version, info.version);
+    let records = reader.collect::<Result<Vec<_>>>().unwrap();
+    assert!(matches!(records[0].data, RecordBody::Indexing(_)));
+    assert_eq!(records.last().unwrap().lsn, tail);
+    assert!(records.iter().any(|r| r.lsn < checkpoint
+        && matches!(
+            r.data,
+            RecordBody::Logical(RecordData::Begin {
+                transaction_id: 12,
+                ..
+            })
+        )));
+    assert!(records.iter().any(|r| r.lsn > checkpoint
+        && matches!(
+            r.data,
+            RecordBody::Logical(RecordData::End {
+                transaction_id: 12,
+                committed: true
+            })
+        )));
+    assert!(!records
+        .iter()
+        .any(|r| matches!(r.data, RecordBody::Backup(_))));
+    let size = fs::metadata(info.directory.join("lr/backup.log"))
+        .unwrap()
+        .len();
+    let busy = owner
+        .backup_with_options(
+            Arc::new(Upload::default()),
+            BackupOption::Full,
+            Some(std::time::Duration::ZERO),
+            Cancellation::default(),
+        )
+        .await
+        .unwrap_err();
+    assert!(Status::BackupInProgress.matches(&busy));
+    upload.decision.complete(Ok(true));
+    let returned = work.await.unwrap();
+    assert_eq!(returned.backup_id, info.backup_id);
+    assert_eq!(
+        logging.operations.backups.checkpoint(logging.tail()),
+        Some(History {
+            backup_id: info.backup_id,
+            version: info.version,
+            count: props.count,
+            size_kb: size.div_ceil(1024) as u32,
+        })
+    );
+    pause.complete(Ok(()));
+    commit.await.unwrap();
+    tx.dispose().unwrap();
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_backup_waits_for_staged_registry_publication_and_uses_the_preceding_index() {
+    use crate::storage::backup::{LogReader, RecordBody};
+
+    let disk = Disk::interrupted(Uuid::new_v4());
+    let f = disk.primary(OpenMode::Existing, 2).await;
+    let owner = &f.runtime;
+    owner.runtime_lower().group_idle().await;
+    let point = f.providers.state.lock().unwrap().objects[NAME]
+        .point
+        .clone();
+    let consistent = owner.checkpoints().consistency.lock().await;
+    let upload = Arc::new(Upload::default());
+    let timeout = owner
+        .backup_with_options(
+            upload.clone(),
+            crate::BackupOption::Full,
+            Some(std::time::Duration::ZERO),
+            Cancellation::default(),
+        )
+        .await
+        .unwrap_err();
+    assert!(Status::Timeout.matches(&timeout));
+    let sm = disk
+        .folder
+        .join(disk.partition.to_string())
+        .join("1/trbackup/sm");
+    fs::remove_dir(&sm).unwrap();
+    let work = owner.backup(upload.clone());
+    until(|| sm.exists()).await;
+    write_padded_point(owner, &point, 20, 530_000).await;
+    let end = write_padded_point(owner, &point, 21, 530_000).await;
+    until(|| {
+        owner
+            .checkpoints()
+            .pending_checkpoint()
+            .is_some_and(|cp| cp.lsn >= end && cp.perform_done.is_completed())
+    })
+    .await;
+    let cp = owner.checkpoints().pending_checkpoint().unwrap();
+    assert!(cp.perform_done.wait().await.is_ok());
+    assert!(!cp.finished.is_completed());
+    assert!(!upload.entered.is_completed());
+    drop(consistent);
+    upload.decision.complete(Ok(true));
+    let info = work.await.unwrap();
+    assert_eq!(StateManagerCheckpoint::read_backup(&sm).unwrap().0, cp.lsn);
+    let records = LogReader::open(&info.directory, info.option)
+        .unwrap()
+        .collect::<Result<Vec<_>>>()
+        .unwrap();
+    assert!(info.start_version.lsn > 0);
+    assert!(matches!(records[0].data, RecordBody::Indexing(_)));
+    let begin = records
+        .iter()
+        .position(|r| r.lsn == cp.lsn && matches!(r.data, RecordBody::BeginCheckpoint { .. }))
+        .unwrap();
+    assert!(!records[1..begin]
+        .iter()
+        .any(|r| matches!(r.data, RecordBody::Indexing(_))));
+    assert!(records[begin..]
+        .iter()
+        .any(|r| matches!(r.data, RecordBody::CompleteCheckpoint(_))));
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_backup_upload_rejection_error_and_cancellation_never_submit_a_marker() {
+    let disk = Disk::empty(Uuid::new_v4());
+    let f = disk.primary(OpenMode::New, 1).await;
+    let owner = &f.runtime;
+    owner.runtime_lower().group_idle().await;
+    let tail = owner.logging.tail();
+    for (decision, expected) in [
+        (Ok(false), Status::InvalidOperation),
+        (Err(Status::NoWriteQuorum.error()), Status::NoWriteQuorum),
+        (Ok(true), Status::Cancelled),
+    ] {
+        let upload = Arc::new(Upload::default());
+        let cancel = Cancellation::default();
+        let work = owner.backup_with_options(
+            upload.clone(),
+            crate::BackupOption::Full,
+            None,
+            cancel.clone(),
+        );
+        until(|| upload.entered.is_completed()).await;
+        if decision.as_ref().is_ok_and(|accepted| *accepted) {
+            cancel.cancel();
+        }
+        upload.decision.complete(decision);
+        assert!(expected.matches(&work.await.unwrap_err()));
+        assert_eq!(owner.logging.tail(), tail);
+    }
+    let upload = Arc::new(Upload::default());
+    upload.decision.complete(Ok(true));
+    let info = owner.backup(upload).await.unwrap();
+    assert_eq!(info.version.lsn, tail);
+    assert!(owner.logging.stable() > tail);
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_backup_drains_a_dropped_observer_on_demotion_without_a_marker() {
+    let disk = Disk::empty(Uuid::new_v4());
+    let f = disk.primary(OpenMode::New, 1).await;
+    f.runtime.runtime_lower().group_idle().await;
+    let upload = Arc::new(Upload::default());
+    drop(f.runtime.backup(upload.clone()));
+    until(|| upload.entered.is_completed()).await;
+    let host = f.host.clone();
+    let demote = tokio::spawn(async move { host.change_role(ReplicaRole::ActiveSecondary).await });
+    until(|| f.runtime.logging.gate().is_err()).await;
+    assert!(!demote.is_finished());
+    upload.decision.complete(Ok(true));
+    demote.await.unwrap().unwrap();
+    assert!(!f
+        .runtime
+        .logging
+        .records()
+        .iter()
+        .any(|a| matches!(a.node.record().kind, RecordKind::Backup(_))));
+    assert!(Status::NotPrimary.matches(
+        &f.runtime
+            .backup(Arc::new(Upload::default()))
+            .await
+            .unwrap_err()
+    ));
+    f.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -953,6 +1221,7 @@ async fn process_exit_during_copy_log_replacement() {
                 }],
                 earliest_pending: None,
                 epoch: epoch(3),
+                history: crate::storage::backup::History::EMPTY,
                 periodic_times: (0, 0),
             })
             .unwrap();
@@ -1424,6 +1693,70 @@ async fn durable_full_copy_after_restart_includes_checkpoint_providers_and_spann
     );
     copy.dispose().unwrap();
     f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn backup_history_survives_checkpoint_and_newer_marker_replay_on_hosted_restart() {
+    use crate::storage::backup::History;
+    let disk = Disk::interrupted(Uuid::new_v4());
+    let f = disk.primary(OpenMode::Existing, 2).await;
+    let logging = &f.runtime.logging;
+    until(|| logging.stable() >= 7).await;
+    let submit = || {
+        let history = History {
+            backup_id: Uuid::new_v4(),
+            version: crate::BackupVersion {
+                epoch: logging.epoch(),
+                lsn: logging.stable(),
+            },
+            count: 100,
+            size_kb: 8193,
+        };
+        let work = logging.observe_async(
+            Record {
+                lsn: -1,
+                kind: RecordKind::Backup(history),
+            },
+            None,
+            None,
+        );
+        (history, work)
+    };
+    let (first, work) = submit();
+    let marker = work.await.unwrap();
+    assert!(logging.stable() > marker);
+    let point = f.providers.state.lock().unwrap().objects[NAME]
+        .point
+        .clone();
+    write_padded_point(&f.runtime, &point, 20, 530_000).await;
+    let end = write_padded_point(&f.runtime, &point, 21, 530_000).await;
+    wait_for_checkpoint(&f.runtime, end).await;
+    let (second, work) = submit();
+    let next = work.await.unwrap();
+    f.close().await;
+    {
+        let log = disk.log();
+        let reader = disk.reader(&log);
+        let Recovery::Replay(plan) = reader.recover().unwrap() else {
+            panic!()
+        };
+        let begin = reader
+            .read_at(plan.info().begin_checkpoint)
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(begin.data, RecordData::BeginCheckpoint { history, .. } if history == first)
+        );
+        assert!(begin.lsn < next);
+        assert_eq!(plan.info().last_backup, second);
+    }
+    let reopened = disk.primary(OpenMode::Existing, 3).await;
+    let logging = &reopened.runtime.logging;
+    assert_eq!(
+        logging.operations.backups.checkpoint(logging.tail()),
+        Some(second)
+    );
+    reopened.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2616,8 +2949,11 @@ async fn rejected_primary(
                 native,
                 providers,
                 created: Arc::new(Mutex::new(Some(send))),
-                storage,
-                work_folder,
+                settings: TransactionalReplicatorSettings {
+                    storage,
+                    work_folder,
+                    ..Default::default()
+                },
             })
         },
     )

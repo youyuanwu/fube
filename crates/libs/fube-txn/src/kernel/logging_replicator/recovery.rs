@@ -51,6 +51,14 @@ impl Checkpoint {
 }
 
 impl LoggingReplicator {
+    pub(in crate::kernel) fn reset_for_restore(&self) {
+        self.cleanup_pending_operations();
+        self.map.reuse();
+        self.dispatcher.reset();
+        self.set_role(ReplicaRole::Unknown);
+        self.operations.set_role(ProcessingRole::Recovery);
+    }
+
     pub(in crate::kernel) fn restore_progress(&self, plan: &RecoveryPlan<'_>) -> Result<()> {
         let highest = plan.highest_transaction_id()?;
         if highest > 0 {
@@ -68,7 +76,11 @@ impl LoggingReplicator {
         &self,
         plan: &RecoveryPlan<'_>,
     ) -> Result<Option<(i64, u64)>> {
-        self.restore_chains(plan, true).await
+        let pending_head = self.restore_chains(plan, true).await?;
+        self.operations
+            .backups
+            .reset(plan.info().tail_lsn, plan.info().last_backup);
+        Ok(pending_head)
     }
 
     pub(in crate::kernel) async fn finish_recovery(
@@ -76,14 +88,25 @@ impl LoggingReplicator {
         mut storage: DurableLog,
         complete_checkpoint: bool,
     ) -> Result<()> {
-        if complete_checkpoint {
-            let writer = &mut storage.writer;
+        Self::complete_recovery_checkpoint(&mut storage.writer, complete_checkpoint).await?;
+        self.log.install_durable(storage);
+        self.mark_recovered().await
+    }
+
+    pub(in crate::kernel) async fn complete_recovery_checkpoint(
+        writer: &mut crate::storage::AsyncPhysicalLogWriter,
+        complete: bool,
+    ) -> Result<()> {
+        if complete {
             let (record, receipt) = writer.submit(RecordData::CompleteCheckpoint(writer.head()))?;
             if receipt.await? != record.next_position {
                 return Err(Error::InvalidInput("invalid recovery completion marker").uncertain());
             }
         }
-        self.log.install_durable(storage);
+        Ok(())
+    }
+
+    pub(in crate::kernel) async fn mark_recovered(&self) -> Result<()> {
         let recovered = self.information(InformationEvent::Recovered)?;
         recovered.flush.wait().await.as_ref().clone()?;
         recovered.processing.wait().await.as_ref().clone()?;

@@ -4,7 +4,7 @@
 //! SF logrecordlib: LogRecord::WriteRecord and the physical sections added
 //! by TransactionLogRecord, PhysicalLogRecord and LogHeadRecord.
 
-use super::{InformationEvent, LogHead, Operation, PhysicalRecord, RecordData};
+use super::{backup::History, InformationEvent, LogHead, Operation, PhysicalRecord, RecordData};
 use crate::kernel::{
     copy_codec::read_vector,
     memory_log::vector_bytes,
@@ -21,7 +21,7 @@ pub(crate) struct Layout {
     pub linked: Option<u64>,
 }
 
-fn section(fields: &[u8]) -> Vec<u8> {
+pub(super) fn section(fields: &[u8]) -> Vec<u8> {
     [(fields.len() as u32 + 4).to_le_bytes().as_slice(), fields].concat()
 }
 
@@ -63,6 +63,7 @@ pub(crate) fn buffered_size(kind: &RecordKind) -> u64 {
         }
         RecordKind::End { .. } => TRANSACTION,
         RecordKind::Barrier { .. } => LOGICAL + 12,
+        RecordKind::Backup(_) => LOGICAL + 52,
         RecordKind::UpdateEpoch { .. } => LOGICAL + 36,
         RecordKind::Information(_) => 8 + 16 + 20 + 12 + 8,
         RecordKind::BeginCheckpoint => unreachable!("checkpoint inserted by the durable drain"),
@@ -138,12 +139,13 @@ impl Layout {
                 vector,
                 earliest_pending,
                 epoch,
+                history,
                 periodic_times,
             } => {
                 fields = vector_bytes(vector);
                 fields.extend(self.offset(*earliest_pending)?);
                 put_epoch(&mut fields, *epoch);
-                fields.extend([0; 48]); // no backup GUID, epoch, LSN, count or size
+                history.write(&mut fields);
                 fields.extend(periodic_times.0.to_le_bytes());
                 fields.extend(periodic_times.1.to_le_bytes());
                 PhysicalRecordType::BeginCheckpoint
@@ -238,6 +240,7 @@ pub(crate) fn logical_kind(data: &RecordData) -> Result<RecordKind> {
         Barrier(last_stable_lsn) => RecordKind::Barrier {
             last_stable_lsn: *last_stable_lsn,
         },
+        Backup(history) => RecordKind::Backup(*history),
         UpdateEpoch {
             epoch,
             primary_replica_id,
@@ -251,7 +254,7 @@ pub(crate) fn logical_kind(data: &RecordData) -> Result<RecordKind> {
     })
 }
 
-fn fields<'a>(reader: &mut Reader<'a>) -> Result<Reader<'a>> {
+pub(super) fn fields<'a>(reader: &mut Reader<'a>) -> Result<Reader<'a>> {
     let size = (reader.u32()? as usize)
         .checked_sub(4)
         .ok_or_else(invalid)?;
@@ -266,7 +269,7 @@ fn reference(reader: &mut Reader<'_>, position: u64) -> Result<Option<u64>> {
     Ok(Some(position.checked_sub(offset).ok_or_else(invalid)?))
 }
 
-fn flag(reader: &mut Reader<'_>) -> Result<bool> {
+pub(super) fn flag(reader: &mut Reader<'_>) -> Result<bool> {
     match reader.byte()? {
         0 => Ok(false),
         1 => Ok(true),
@@ -308,16 +311,83 @@ fn operation(reader: &mut Reader<'_>, redo_only: bool) -> Result<Operation> {
     })
 }
 
-fn event(code: i32) -> Result<InformationEvent> {
+pub(super) fn event(code: i32) -> Result<InformationEvent> {
     match code {
         1 => Ok(InformationEvent::Recovered),
         2 => Ok(InformationEvent::CopyFinished),
         3 => Ok(InformationEvent::ReplicationFinished),
         4 => Ok(InformationEvent::Closed),
         5 => Ok(InformationEvent::PrimarySwap),
+        6 => Ok(InformationEvent::RestoredFromBackup),
         7 => Ok(InformationEvent::RemovingState),
         _ => Err(unsupported("V2 information event")),
     }
+}
+
+// TransactionLogRecord includes its parent section only in a physical stream.
+pub(super) fn read_logical(
+    reader: &mut Reader<'_>,
+    kind: i32,
+    position: Option<u64>,
+) -> Result<(RecordData, Option<u64>)> {
+    use RecordData::*;
+    let mut parent = None;
+    fields(reader)?;
+    let transaction_id = if kind <= 3 {
+        let id = fields(reader)?.i64()?;
+        if id == 0 || id == i64::MIN || (id < 0 && kind != 2) {
+            return Err(invalid());
+        }
+        if let Some(position) = position {
+            parent = reference(&mut fields(reader)?, position)?;
+            // A restored, checkpoint-covered suffix may lack its original
+            // Begin. The history scan verifies where a null parent is legal.
+            if parent.is_some() && (kind == 1 || id < 0) {
+                return Err(invalid());
+            }
+        }
+        id
+    } else {
+        0
+    };
+    let mut body = fields(reader)?;
+    let data = match kind {
+        1 => Begin {
+            transaction_id,
+            single: flag(&mut body)?,
+            operation: operation(reader, false)?,
+        },
+        2 if transaction_id < 0 => {
+            let redo_only = flag(&mut body)?;
+            Atomic {
+                transaction_id,
+                redo_only,
+                operation: operation(reader, redo_only)?,
+            }
+        }
+        2 => {
+            if flag(&mut body)? {
+                return Err(invalid());
+            }
+            Operation {
+                transaction_id,
+                operation: operation(reader, false)?,
+            }
+        }
+        3 => End {
+            transaction_id,
+            committed: flag(&mut body)?,
+        },
+        4 => Barrier(body.i64()?),
+        6 => Backup(History::read(&mut body)?),
+        5 => UpdateEpoch {
+            epoch: body.epoch()?,
+            primary_replica_id: body.i64()?,
+            timestamp_ticks: body.i64()?,
+        },
+        _ => return Err(invalid()),
+    };
+    Ok((data, parent))
 }
 
 pub(super) fn decode(position: u64, bytes: &[u8]) -> Result<PhysicalRecord> {
@@ -334,57 +404,13 @@ pub(super) fn decode(position: u64, bytes: &[u8]) -> Result<PhysicalRecord> {
     }
     let mut parent = None;
     let mut linked_physical = None;
-    let data = if (1..=5).contains(&kind) {
-        fields(&mut reader)?;
-        let transaction_id = if kind <= 3 {
-            let id = fields(&mut reader)?.i64()?;
-            if id == 0 || id == i64::MIN || (id < 0 && kind != 2) {
-                return Err(invalid());
-            }
-            parent = reference(&mut fields(&mut reader)?, position)?;
-            if parent.is_some() != (kind != 1 && id > 0) {
-                return Err(invalid());
-            }
-            id
-        } else {
-            0
-        };
-        let mut body = fields(&mut reader)?;
-        match kind {
-            1 => Begin {
-                transaction_id,
-                single: flag(&mut body)?,
-                operation: operation(&mut reader, false)?,
-            },
-            2 if transaction_id < 0 => {
-                let redo_only = flag(&mut body)?;
-                Atomic {
-                    transaction_id,
-                    redo_only,
-                    operation: operation(&mut reader, redo_only)?,
-                }
-            }
-            2 => {
-                if flag(&mut body)? {
-                    return Err(invalid());
-                }
-                Operation {
-                    transaction_id,
-                    operation: operation(&mut reader, false)?,
-                }
-            }
-            3 => End {
-                transaction_id,
-                committed: flag(&mut body)?,
-            },
-            4 => Barrier(body.i64()?),
-            5 => UpdateEpoch {
-                epoch: body.epoch()?,
-                primary_replica_id: body.i64()?,
-                timestamp_ticks: body.i64()?,
-            },
-            _ => unreachable!(),
+    let data = if (1..=6).contains(&kind) {
+        let (data, previous) = read_logical(&mut reader, kind, Some(position))?;
+        if let Backup(history) = data {
+            history.validate_marker(lsn)?;
         }
+        parent = previous;
+        data
     } else {
         linked_physical = reference(&mut fields(&mut reader)?, position)?;
         let mut body = fields(&mut reader)?;
@@ -393,8 +419,9 @@ pub(super) fn decode(position: u64, bytes: &[u8]) -> Result<PhysicalRecord> {
                 let vector = read_vector(&mut body)?;
                 let earliest_pending = reference(&mut body, position)?;
                 let epoch = body.epoch()?;
-                if body.take(48)? != [0; 48] {
-                    return Err(unsupported("V2 checkpoint with backup history"));
+                let history = History::read(&mut body)?;
+                if history != History::EMPTY {
+                    history.validate_marker(lsn)?;
                 }
                 let periodic_times = if body.remaining() == 0 {
                     (0, 0)
@@ -405,6 +432,7 @@ pub(super) fn decode(position: u64, bytes: &[u8]) -> Result<PhysicalRecord> {
                     vector,
                     earliest_pending,
                     epoch,
+                    history,
                     periodic_times,
                 }
             }
