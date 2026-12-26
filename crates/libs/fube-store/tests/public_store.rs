@@ -1302,6 +1302,45 @@ async fn removal_reacquires_the_store_lock_even_for_its_own_reader() {
     assert!(root.get(NAME).is_err());
 }
 
+#[tokio::test]
+async fn key_wait_gets_a_fresh_timeout_after_waiting_for_the_prime_lock() {
+    let f = Fixture::primary(Uuid::new_v4()).await;
+    let store = f.store();
+    let (reader, read) = f.begin();
+    assert!(!read
+        .contains_key(&7, None, Cancellation::default())
+        .await
+        .unwrap());
+    let removal = f.root().create_transaction().unwrap();
+    let (writer, write) = f.begin();
+    tokio::time::pause();
+    let mut remove = store.prepare_for_remove(removal.clone(), Cancellation::default());
+    let mut update = std::pin::pin!(write.conditional_remove(
+        7,
+        None,
+        Some(Duration::from_millis(100)),
+        Cancellation::default()
+    ));
+    tokio::select! {
+        biased;
+        result = &mut remove => panic!("removal bypassed reader: {result:?}"),
+        result = &mut update => panic!("writer bypassed removal: {result:?}"),
+        _ = std::future::ready(()) => {}
+    }
+    tokio::time::advance(Duration::from_millis(60)).await;
+    drop(remove);
+    removal.dispose().unwrap();
+    tokio::select! {
+        biased;
+        result = &mut update => panic!("writer bypassed key lock: {result:?}"),
+        _ = std::future::ready(()) => {}
+    }
+    tokio::time::advance(Duration::from_millis(60)).await;
+    reader.dispose().unwrap();
+    assert!(!update.await.unwrap());
+    writer.dispose().unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn removal_waits_for_store_reader_then_rejects_stale_handles() {
     let f = Fixture::primary(Uuid::new_v4()).await;

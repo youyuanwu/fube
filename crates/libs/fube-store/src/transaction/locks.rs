@@ -109,6 +109,13 @@ impl<K: Ord + Clone, V> State<K, V> {
         {
             return Err(Error::Closed);
         }
+        if key.is_none() && mode == Mode::Shared {
+            if current.prime.is_none() && self.prime_writer_waiting_or_held() {
+                return Ok(false);
+            }
+            self.sessions.get_mut(&id).unwrap().prime = Some(Mode::Shared);
+            return Ok(true);
+        }
         let first = self
             .sessions
             .values()
@@ -120,20 +127,15 @@ impl<K: Ord + Clone, V> State<K, V> {
 
         // Unlike per-key conversions, the native prime lock is an ownerless
         // reader/writer lock. Removal must drain even its own earlier read.
-        if key.is_none() && mode == Mode::Exclusive {
+        let Some(key) = key else {
             if !turn || self.prime_held() {
                 return self.enqueue(id, None, false, until);
             }
             self.sessions.get_mut(&id).unwrap().prime = Some(Mode::Exclusive);
             return Ok(true);
-        }
-        if current.prime.is_none() && self.prime_writer_waiting_or_held() {
-            return Ok(false);
-        }
-        self.sessions.get_mut(&id).unwrap().prime = Some(Mode::Shared);
-        let Some(key) = key else { return Ok(true) };
+        };
 
-        let current = &self.sessions[&id];
+        debug_assert!(current.prime == Some(Mode::Shared));
         let own = current.locks.get(key);
         let other = self
             .sessions

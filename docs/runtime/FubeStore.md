@@ -63,6 +63,16 @@ nonnegative version; `None` skips the version check. `count` is best effort.
 same locks, pending writes and snapshot visibility as `conditional_get` but
 does not deserialize the value.
 
+The timeout is a budget per phase, not a deadline for the entire call.
+Serialization precedes locking. The shared prime lock and the key lock each
+get the full timeout. After the write condition succeeds, replication starts
+its own stopwatch (`Store.h:4427-4506`). After a definite transient admission
+failure, the store returns a timeout only if elapsed time **exceeds** the
+budget. If time remains or the two are equal, it waits 16 ms, doubling up to
+4096 ms on successive failures, and checks cancellation after each full delay.
+A retry can therefore succeed after the timeout. Neither a successful
+admission nor an uncertain result is retried.
+
 ## Store transaction lifetime
 
 `create_or_find_transaction` looks up the store session by transaction ID.

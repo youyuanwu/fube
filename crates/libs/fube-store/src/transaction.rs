@@ -20,6 +20,7 @@ use fube_txn::{
 };
 use std::{
     collections::BTreeMap,
+    future::Future,
     sync::{Arc, Mutex, Weak},
     time::Duration,
 };
@@ -130,6 +131,29 @@ fn deadline(timeout: Option<Duration>) -> Result<Option<Instant>> {
                 .ok_or(Error::InvalidInput("TStore timeout overflow"))
         })
         .transpose()
+}
+
+// Store.h:4427-4506. The stopwatch covers replication only. A timer can
+// cross the timeout; only another retriable failure tests the budget again.
+async fn replicate_operation<F: Future<Output = Result<()>>>(
+    timeout: Option<Duration>,
+    cancel: &Cancellation,
+    mut admit: impl FnMut() -> F,
+) -> Result<()> {
+    let started = Instant::now();
+    let mut backoff = Duration::from_millis(8);
+    loop {
+        match admit().await {
+            Err(error) if is_retriable_admission_error(&error) => {}
+            result => return result,
+        }
+        if timeout.is_some_and(|limit| started.elapsed() > limit) {
+            return Err(Error::Timeout);
+        }
+        backoff = (backoff * 2).min(Duration::from_millis(4096));
+        tokio::time::sleep(backoff).await;
+        check_cancel(cancel)?;
+    }
 }
 
 impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
@@ -274,6 +298,23 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreTransaction<K, V> 
         Ok(self.writes(&state)?.get(key).cloned())
     }
 
+    async fn acquire_key(
+        &self,
+        key: &K,
+        mode: Mode,
+        timeout: Option<Duration>,
+        cancel: &Cancellation,
+    ) -> Result<()> {
+        self.store
+            .acquire(&self.lease, None, Mode::Shared, deadline(timeout)?, cancel)
+            .await?;
+        check_cancel(cancel)?;
+        active(self.tx.as_ref())?;
+        self.store
+            .acquire(&self.lease, Some(key), mode, deadline(timeout)?, cancel)
+            .await
+    }
+
     fn check_readable(&self) -> Result<()> {
         let owner = self.store.owner()?;
         // Key cursors do not hold the prime lock. A retained handle may
@@ -326,9 +367,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreTransaction<K, V> 
                         LockingHints::None => Mode::Shared,
                         LockingHints::UpdateLock => Mode::Update,
                     };
-                    self.store
-                        .acquire(&self.lease, Some(key), mode, deadline(timeout)?, &cancel)
-                        .await?;
+                    self.acquire_key(key, mode, timeout, &cancel).await?;
                     i64::MAX
                 }
             };
@@ -452,7 +491,6 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreTransaction<K, V> 
         check_cancel(&cancel)?;
         self.store.check_writable()?;
         let lease = &self.lease;
-        let until = deadline(timeout)?;
         let item = Item {
             kind,
             version: 0,
@@ -467,8 +505,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreTransaction<K, V> 
                 .transpose()?,
         };
         let (metadata, redo) = item.encode(lease.id)?;
-        self.store
-            .acquire(lease, Some(&key), Mode::Exclusive, until, &cancel)
+        self.acquire_key(&key, Mode::Exclusive, timeout, &cancel)
             .await?;
         check_cancel(&cancel)?;
         active(self.tx.as_ref())?;
@@ -496,47 +533,105 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreTransaction<K, V> 
             return Ok(false);
         }
 
-        let mut backoff = 8;
-        loop {
-            check_cancel(&cancel)?;
+        replicate_operation(timeout, &cancel, || {
             let tx = self.tx.clone();
             let store = self.store.clone();
             let admission = guard.clone();
             let original = self.lease.clone();
             let (key, item, metadata, redo) =
                 (key.clone(), item.clone(), metadata.clone(), redo.clone());
-            let result = self
-                .store
-                .worker
-                .run(async move {
-                    let _guard = admission;
-                    store.check_writable()?;
-                    tx.add_operation(Some(metadata), None, Some(redo), store.id, None)?;
-                    let mut state = store.state.lock().unwrap();
-                    let session = state
-                        .sessions
-                        .get_mut(&tx.get_transaction_id())
-                        .filter(|session| Arc::ptr_eq(&session.lease, &original))
-                        .ok_or_else(|| Error::Closed.uncertain())?;
-                    session.writes.insert(key, item);
-                    Ok(())
+            self.store.worker.run(async move {
+                let _guard = admission;
+                store.check_writable()?;
+                tx.add_operation(Some(metadata), None, Some(redo), store.id, None)?;
+                let mut state = store.state.lock().unwrap();
+                let session = state
+                    .sessions
+                    .get_mut(&tx.get_transaction_id())
+                    .filter(|session| Arc::ptr_eq(&session.lease, &original))
+                    .ok_or_else(|| Error::Closed.uncertain())?;
+                session.writes.insert(key, item);
+                Ok(())
+            })
+        })
+        .await?;
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::ready;
+
+    fn busy() -> Error {
+        Error::new(ErrorKind::ReplicationQueueFull, "queue full")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replication_timeout_only_follows_a_retriable_failure() {
+        for (second, expected) in [
+            (Ok(()), None),
+            (Err(busy()), Some(ErrorKind::Timeout)),
+            (Err(Error::Closed), Some(Error::Closed.kind())),
+        ] {
+            let mut attempts = [Err(busy()), second].into_iter();
+            let started = Instant::now();
+            let result =
+                replicate_operation(Some(Duration::ZERO), &Cancellation::default(), || {
+                    ready(attempts.next().unwrap())
                 })
                 .await;
-            match result {
-                Ok(()) => return Ok(true),
-                Err(e) if is_retriable_admission_error(&e) => {
-                    backoff = (backoff * 2).min(4096);
-                    let retry = Instant::now() + Duration::from_millis(backoff);
-                    tokio::select! {
-                        _ = cancel.cancelled() => check_cancel(&cancel)?,
-                        _ = tokio::time::sleep_until(until.map_or(retry, |end| end.min(retry))) => {}
-                    }
-                    if until.is_some_and(|end| Instant::now() >= end) {
-                        return Err(Error::Timeout);
-                    }
-                }
-                Err(e) => return Err(e),
-            }
+            assert_eq!(result.err().map(|error| error.kind()), expected);
+            assert_eq!(attempts.len(), 0);
+            assert_eq!(started.elapsed(), Duration::from_millis(16));
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_admission_skips_backoff_but_cancellation_waits_for_the_timer() {
+        let cancel = Cancellation::default();
+        let started = Instant::now();
+        let result = replicate_operation(Some(Duration::from_millis(5)), &cancel, || async {
+            tokio::time::advance(Duration::from_millis(6)).await;
+            cancel.cancel();
+            Err(busy())
+        })
+        .await;
+        assert!(matches!(result, Err(Error::Timeout)));
+        assert_eq!(started.elapsed(), Duration::from_millis(6));
+
+        let cancel = Cancellation::default();
+        let started = Instant::now();
+        let result = replicate_operation(None, &cancel, || {
+            cancel.cancel();
+            ready(Err(busy()))
+        })
+        .await;
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::Canceled);
+        assert_eq!(started.elapsed(), Duration::from_millis(16));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replication_backoff_caps_without_retrying_uncertain_admission() {
+        let mut attempts = Vec::new();
+        let result = replicate_operation(None, &Cancellation::default(), || {
+            attempts.push(Instant::now());
+            assert!(attempts.len() <= 11);
+            ready(Err(if attempts.len() == 11 {
+                busy().uncertain()
+            } else {
+                busy()
+            }))
+        })
+        .await;
+        assert!(result.unwrap_err().is_uncertain());
+        assert_eq!(
+            attempts
+                .windows(2)
+                .map(|w| (w[1] - w[0]).as_millis())
+                .collect::<Vec<_>>(),
+            [16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 4096]
+        );
     }
 }
