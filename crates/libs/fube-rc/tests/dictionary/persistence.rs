@@ -4,10 +4,34 @@ use std::{env, fs, path::Path, process::Command};
 
 #[path = "backup.rs"]
 mod backup;
+#[path = "queue_persistence.rs"]
+mod queue;
 
 const BUFFERS: &str = "fabric:/buffers";
 const CLEARED: &str = "fabric:/cleared";
 const PAYLOAD: usize = 200 * 1024;
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Result<Self> {
+        let path = env::temp_dir().join(format!("rc-ktl-{}", Uuid::new_v4()));
+        fs::create_dir(&path)?;
+        Ok(Self(path))
+    }
+
+    fn folder(&self, name: &str) -> Result<PathBuf> {
+        let path = self.0.join(name);
+        fs::create_dir(&path)?;
+        Ok(path)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 
 async fn persisted_replica(
     partition: Uuid,
@@ -61,6 +85,42 @@ async fn persisted_primary(
     Ok((host, opened.manager.get().unwrap().clone()))
 }
 
+async fn join_secondary(
+    partition: Uuid,
+    primary: &Host,
+    folder: &Path,
+) -> Result<(Arc<Host>, Arc<Opened>, NativeReplicaSetConfiguration)> {
+    let (secondary, peer) =
+        persisted_replica(partition, folder, 1, ReplicaRole::IdleSecondary).await?;
+    let mut descriptor = build_secondary(primary, &secondary).await?;
+    descriptor.progress = progress(&peer)?;
+    let mut next = membership(1);
+    next.epoch.configuration_number += 1;
+    next.replicas.push(descriptor);
+    next.write_quorum = 2;
+    primary.catch_up(next.clone(), membership(1)).await?;
+    primary.configure(next.clone()).await?;
+    Ok((secondary, peer, next))
+}
+
+fn progress(opened: &Opened) -> Result<ReplicationProgress> {
+    let control = opened.control.get().unwrap();
+    Ok(ReplicationProgress {
+        first: control.get_catch_up_capability()?,
+        last: control.get_current_progress()?,
+    })
+}
+
+async fn wait_for_checkpoint(registry: &Path, empty: u64) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !fs::metadata(registry).is_ok_and(|m| m.len() > empty) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("collection checkpoint did not publish");
+}
+
 async fn seed(manager: &ReliableStateManager, registry: &Path) -> Result<()> {
     let empty = fs::metadata(registry)?.len();
     let numbers = manager
@@ -93,13 +153,7 @@ async fn seed(manager: &ReliableStateManager, registry: &Path) -> Result<()> {
     }
 
     // Publication of the nonempty registry follows both TStore Completes.
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !fs::metadata(registry).is_ok_and(|m| m.len() > empty) {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("dictionary checkpoint did not publish");
+    wait_for_checkpoint(registry, empty).await;
     let checkpoint = fs::read(registry)?;
     cleared.clear(Default::default()).await?;
     let tx = manager.create_transaction()?;

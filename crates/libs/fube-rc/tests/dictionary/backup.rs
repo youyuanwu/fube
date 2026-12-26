@@ -4,29 +4,7 @@ use tokio::{sync::Notify, time::timeout};
 
 const LIMIT: Duration = Duration::from_secs(10);
 
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new() -> Result<Self> {
-        let path = env::temp_dir().join(format!("rc-backup-{}", Uuid::new_v4()));
-        fs::create_dir(&path)?;
-        Ok(Self(path))
-    }
-
-    fn folder(&self, name: &str) -> Result<PathBuf> {
-        let path = self.0.join(name);
-        fs::create_dir(&path)?;
-        Ok(path)
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-struct Upload(PathBuf);
+pub(super) struct Upload(pub(super) PathBuf);
 
 impl IBackupCallbackHandler for Upload {
     fn upload_backup(&self, info: BackupInfo, _: Cancellation) -> ApiFuture<'_, bool> {
@@ -54,7 +32,7 @@ async fn write_pair(manager: &ReliableStateManager, value: u8) -> Result<i64> {
     Ok(tx.get_commit_sequence_number())
 }
 
-async fn restore(
+pub(super) async fn restore(
     host: &Host,
     opened: &Opened,
     chain: PathBuf,
@@ -106,25 +84,8 @@ async fn restore_dictionary_chain_then_build_and_replicate() -> Result<()> {
     restore(&primary, &opened, chain, RestorePolicy::Safe).await?;
     verify_seed(manager, 81).await?;
 
-    let (secondary, peer) = persisted_replica(
-        partition,
-        &scratch.folder("secondary")?,
-        1,
-        ReplicaRole::IdleSecondary,
-    )
-    .await?;
-    let mut descriptor = build_secondary(&primary, &secondary).await?;
-    let control = peer.control.get().unwrap();
-    descriptor.progress = ReplicationProgress {
-        first: control.get_catch_up_capability()?,
-        last: control.get_current_progress()?,
-    };
-    let mut next = membership(1);
-    next.epoch.configuration_number += 1;
-    next.replicas.push(descriptor);
-    next.write_quorum = 2;
-    primary.catch_up(next.clone(), membership(1)).await?;
-    primary.configure(next).await?;
+    let (secondary, peer, _) =
+        join_secondary(partition, &primary, &scratch.folder("secondary")?).await?;
     let reader = peer.manager.get().unwrap();
     verify_seed(reader, 81).await?;
     assert!(write_pair(manager, 92).await? > tip.version.lsn);

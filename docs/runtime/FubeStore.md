@@ -182,6 +182,22 @@ writes, not arithmetic on the pointers. The cursor yields values in FIFO
 order. Queue Clear is not exposed: OpenSF's `DistributedQueue.cs` leaves
 `IReliableCollection<T>.ClearAsync` unimplemented.
 
+The [persisted queue tests](../../crates/libs/fube-rc/tests/dictionary/queue_persistence.rs)
+advance the head before checkpoint, then change both pointers after
+publication. Each scenario checks the head, count and every item in FIFO
+order through the public manager:
+
+- Exit with an unfinished dequeue and enqueue followed by an independent
+  committed dictionary registration. On reopen, the registration survives
+  but the unfinished queue changes do not.
+- Build a persisted secondary, replicate a transaction and swap primary
+  roles. The old primary rejects writes and reads the new primary's commit.
+- Restore a full and incremental chain over a different queue type at the
+  same URI. The old handle is invalid, writes beyond the backup tip are
+  absent, and a new secondary receives the next quorum write.
+
+These scenarios use Rust replicas and the RAP model, not native SF peers.
+
 ## Reliable Dictionary
 
 [fube-rc](../../crates/libs/fube-rc/src/lib.rs) implements

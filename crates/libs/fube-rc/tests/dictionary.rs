@@ -176,20 +176,24 @@ fn membership(generation: i64) -> NativeReplicaSetConfiguration {
     }
 }
 
-async fn build_secondary(source: &Host, target: &Host) -> Result<NativeReplicaDescriptor> {
-    let mut peer = NativeReplicaDescriptor {
-        node_id: [2; 16],
+fn descriptor(host: &Host, id: i64, role: ReplicaRole) -> Result<NativeReplicaDescriptor> {
+    Ok(NativeReplicaDescriptor {
+        node_id: [id as u8; 16],
         node_instance: 1,
-        replica_id: 2,
-        incarnation: 12,
-        role: ReplicaRole::IdleSecondary,
+        replica_id: id,
+        incarnation: 10 + id,
+        role,
         previous_role: ReplicaRole::None,
         up: true,
         ready: true,
-        address: target.replication_address()?,
+        address: host.replication_address()?,
         progress: ReplicationProgress::EMPTY,
-        must_catch_up: false,
-    };
+        must_catch_up: role == ReplicaRole::Primary,
+    })
+}
+
+async fn build_secondary(source: &Host, target: &Host) -> Result<NativeReplicaDescriptor> {
+    let mut peer = descriptor(target, 2, ReplicaRole::IdleSecondary)?;
     source.build(peer.clone(), Cancellation::default()).await?;
     peer.role = ReplicaRole::ActiveSecondary;
     target.change_role(peer.role).await?;
