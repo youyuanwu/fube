@@ -154,17 +154,39 @@ share the provider's handler and mask. To observe recovery Rebuild, attach
 the handler during factory creation, before the dictionary is resolved.
 
 This is a Rust API over native-shaped storage, not managed format compatibility.
-V2 supports [atomic redo-only records](FubeTxn.md#atomic-operations), but
-TStore does not yet implement the `ClearAsync` operation. The dictionary
-does not emulate it by issuing a series of removes.
 Run `cargo test --locked -p fube-rc -- --test-threads=1` for the
 [public replica tests](../../crates/libs/fube-rc/tests/dictionary.rs).
 The [KTL restart test](../../crates/libs/fube-rc/tests/dictionary/persistence.rs)
-checkpoints two dictionary schemas, updates both in one transaction and exits
-without Close. After reopening and verifying checkpoint and redo values, it
-removes both dictionaries and reuses one URI with a different value type.
+checkpoints two dictionary schemas, clears one dictionary, commits new
+values across dictionaries and exits without Close. After reopening and
+verifying checkpoint and redo values, it removes two dictionaries and
+reuses one URI with a different value type.
 A second process exit and reopen verify that the deleted name stays absent,
 the replacement has only its own data, and new writes commit.
+
+### Clear
+
+`dictionary.clear(Default::default()).await?` takes no caller transaction.
+Following managed `TStore.cs:1195-1311,4841-4865,5354-5397`, it takes the
+exclusive store lock and submits one [atomic redo-only operation](FubeTxn.md#atomic-operations),
+even for an empty dictionary. Dispose any transaction holding a shared
+store lock first. Timeout and cancellation apply to acquiring the lock,
+not to the outcome of an admitted write. There is no replication retry.
+Dropping the observer does not release the lock ahead of completion.
+
+The [Clear operation](../../crates/libs/fube-store/src/transaction/clear.rs)
+uses modification code 5, a negative transaction ID, no key segment, and
+zero value segment counts. Apply resets the live differential, consolidated
+state, snapshots and count without enumerating keys or emitting removes.
+Secondary and recovery Apply acquire their own exclusive grant.
+
+Prepare fixes the checkpoint boundary (`TStore.cs:4200-4379,4461-4523`).
+If Clear follows Prepare, Perform still publishes the earlier delta without
+installing it into the cleared live store. The first Prepare after Clear
+includes only subsequent writes. Complete retires all earlier checkpoint
+pairs, keeping them available to pinned copy readers. With no later writes,
+the new metadata table is empty. Volatile copy likewise retains its old
+view until the next Prepare.
 
 ## Native semantics and ownership
 
@@ -463,7 +485,8 @@ Each replica can register one [IDictionaryChangeHandler](../../crates/libs/fube-
 per store. Use `set_dictionary_change_handler(Some(handler))` to register
 or replace it and `None` to detach it. `set_dictionary_change_handler_mask`
 selects events using the native `DictionaryChangeEventMask` bits. The default
-is `ALL`; `CLEAR` is reserved and does not enable a Clear operation.
+is `ALL`. `CLEAR` selects `on_cleared(commit_lsn)`, one event after the
+count resets, following managed `NotifyDictionaryClearEventArgs`.
 
 Add, Update and Remove run **during Apply**, before Unlock. Each operation
 reports its own key and value, the transaction, the commit LSN and whether

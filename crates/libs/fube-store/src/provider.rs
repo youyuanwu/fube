@@ -52,11 +52,15 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
     ) -> Result<Option<Arc<dyn OperationContext>>> {
         let id = tx.get_transaction_id();
         let commit = tx.get_commit_sequence_number();
-        if id <= 0 || lsn <= 0 || commit < lsn {
+        if id == 0
+            || lsn <= 0
+            || commit < lsn
+            || (id < 0 && (commit != lsn || !tx.get_is_atomic_operation()))
+        {
             return Err(Error::InvalidInput("invalid TStore apply identity"));
         }
         if context == ApplyContext::SecondaryFalseProgress {
-            if data.is_some() {
+            if id < 0 || data.is_some() {
                 return Err(Error::InvalidInput("TStore undo requires null data"));
             }
             return self.undo_false_progress(tx, metadata).await;
@@ -91,6 +95,10 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
             ));
         }
         let data = data.ok_or(Error::InvalidInput("missing TStore redo"))?;
+        if id < 0 {
+            crate::codec::validate_clear(id, &metadata, &data)?;
+            return self.apply_clear(tx, context).await;
+        }
         let mut item = Item::decode(id, commit, metadata, data)?;
         let key = self.keys.read(&item.key)?;
         // Primary publication uses the final write-set item, but notifications

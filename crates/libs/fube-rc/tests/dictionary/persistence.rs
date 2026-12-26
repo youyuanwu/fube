@@ -3,6 +3,7 @@ use fube_rap_test_support::{ReplicaSource, ReplicaStart};
 use std::{env, fs, path::Path, process::Command};
 
 const BUFFERS: &str = "fabric:/buffers";
+const CLEARED: &str = "fabric:/cleared";
 const PAYLOAD: usize = 200 * 1024;
 
 async fn persisted_primary(
@@ -51,8 +52,14 @@ async fn seed(manager: &ReliableStateManager, registry: &Path) -> Result<()> {
     let buffers = manager
         .get_or_add_dictionary::<i32, Vec<u8>>(BUFFERS, Default::default())
         .await?;
+    let cleared = manager
+        .get_or_add_dictionary::<i32, i32>(CLEARED, Default::default())
+        .await?;
     for key in 1..=6 {
         let tx = manager.create_transaction()?;
+        cleared
+            .add(tx.clone(), key, key, Default::default())
+            .await?;
         numbers
             .add(tx.clone(), key, key * 10, Default::default())
             .await?;
@@ -77,7 +84,9 @@ async fn seed(manager: &ReliableStateManager, registry: &Path) -> Result<()> {
     .await
     .expect("dictionary checkpoint did not publish");
     let checkpoint = fs::read(registry)?;
+    cleared.clear(Default::default()).await?;
     let tx = manager.create_transaction()?;
+    cleared.add(tx.clone(), 1, 99, Default::default()).await?;
     numbers.set(tx.clone(), 1, 77, Default::default()).await?;
     buffers
         .set(tx.clone(), 1, vec![77], Default::default())
@@ -93,12 +102,20 @@ async fn seed(manager: &ReliableStateManager, registry: &Path) -> Result<()> {
 }
 
 async fn replace(manager: &ReliableStateManager) -> Result<()> {
+    let cleared = manager.try_get_dictionary::<i32, i32>(CLEARED)?.unwrap();
+    assert_eq!(cleared.count(), 1);
     let numbers = manager.try_get_dictionary::<i32, i32>(NAME)?.unwrap();
     let buffers = manager
         .try_get_dictionary::<i32, Vec<u8>>(BUFFERS)?
         .unwrap();
     assert_eq!((numbers.count(), buffers.count()), (6, 6));
     let tx = manager.create_transaction()?;
+    assert_eq!(
+        cleared
+            .try_get_value(tx.clone(), &1, LockMode::Default, immediate())
+            .await?,
+        Some(99)
+    );
     for key in 1..=6 {
         let n = numbers
             .try_get_value(tx.clone(), &key, LockMode::Default, immediate())

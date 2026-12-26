@@ -146,6 +146,15 @@ impl<K: Ord + 'static> MetadataManager<K> {
         }
     }
 
+    /// Retire the entire published prefix at Complete, using the same reader
+    /// pins as compaction but without reading or rewriting cleared values.
+    pub(crate) fn clear_prefix(&self) -> Result<PostMerge> {
+        Ok(PostMerge {
+            inputs: self.current()?.files().values().cloned().collect(),
+            output: None,
+        })
+    }
+
     pub(crate) fn background_merge(&self) -> Result<MergePlan<K>> {
         let staged = self
             .staged

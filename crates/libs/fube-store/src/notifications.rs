@@ -11,7 +11,7 @@ use fube_txn::{ApiFuture, Error, Result, TransactionBase};
 use std::sync::Arc;
 
 bitflags::bitflags! {
-    /// Native dictionary change mask. Clear is reserved by SF's interface.
+    /// Native dictionary change mask.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct DictionaryChangeEventMask: u32 {
         const NONE = 0;
@@ -60,6 +60,8 @@ pub trait IDictionaryChangeHandler<K, V>: Send + Sync + 'static {
         sequence_number: i64,
         is_primary: bool,
     ) -> ApiFuture<'a, ()>;
+    /// Managed NotifyDictionaryClearEventArgs carries only the commit LSN.
+    fn on_cleared(&self, sequence_number: i64) -> ApiFuture<'_, ()>;
     fn on_rebuilt<'a>(&'a self, state: RebuiltState<'a, K, V>) -> ApiFuture<'a, ()>;
 }
 

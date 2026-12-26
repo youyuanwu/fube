@@ -47,6 +47,10 @@ fn record(rows: &mut Rows, key: i32, version: i64, bytes: &[u8]) -> Result<()> {
 }
 
 impl IDictionaryChangeHandler<i32, Vec<u8>> for Changes {
+    fn on_cleared(&self, _: i64) -> ApiFuture<'_, ()> {
+        Box::pin(async { Err(Error::InvalidInput("unexpected TStore clear")) })
+    }
+
     fn on_rebuilt<'a>(&'a self, rows: RebuiltState<'a, i32, Vec<u8>>) -> ApiFuture<'a, ()> {
         Box::pin(async move {
             let mut rebuilt = Rows::new();

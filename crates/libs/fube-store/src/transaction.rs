@@ -4,6 +4,7 @@
 //! Store.h: CreateOrFindTransaction, conditional point operations and
 //! ReplicateOperationAsync. StoreTransaction.h owns locks through Unlock.
 
+mod clear;
 mod enumeration;
 mod locks;
 mod write;

@@ -64,6 +64,14 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> ReliableDictionary<K, V
         self.store.count()
     }
 
+    /// Remove all entries with one atomic redo-only write. The timeout bounds
+    /// the exclusive store lock, not replication of the accepted operation.
+    pub async fn clear(&self, options: OperationOptions) -> Result<()> {
+        self.store
+            .clear(options.timeout, options.cancellation)
+            .await
+    }
+
     /// Replace the replica-local Apply/Rebuild handler shared by all handles.
     pub fn set_dictionary_change_handler(
         &self,

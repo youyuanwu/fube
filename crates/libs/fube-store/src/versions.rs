@@ -100,6 +100,7 @@ impl<K> VersionIndex<K> {
 #[derive(Clone)]
 pub(crate) struct DifferentialStoreComponent<K> {
     pub(crate) current: Arc<BTreeMap<K, Item>>,
+    pub(crate) clear_lsn: Option<i64>,
     previous: BTreeMap<K, Item>,
     highest: i64,
 }
@@ -108,6 +109,7 @@ impl<K> Default for DifferentialStoreComponent<K> {
     fn default() -> Self {
         Self {
             current: Arc::default(),
+            clear_lsn: None,
             previous: BTreeMap::new(),
             highest: 0,
         }
@@ -167,6 +169,7 @@ pub(crate) struct Folded<K> {
 pub(crate) struct VersionIndex<K> {
     differential: DifferentialStoreComponent<K>,
     consolidation: ConsolidationManager<K>,
+    before_clear: Option<ConsolidationManager<K>>,
     snapshots: SnapshotContainer<K>,
     count: usize,
 }
@@ -177,6 +180,7 @@ impl<K: Ord + Clone> VersionIndex<K> {
         Self {
             count: current.len(),
             differential: DifferentialStoreComponent::default(),
+            before_clear: None,
             consolidation: ConsolidationManager {
                 consolidated: Arc::new(current),
                 deltas: Vec::new(),
@@ -190,6 +194,28 @@ impl<K: Ord + Clone> VersionIndex<K> {
 
     pub fn count(&self) -> usize {
         self.count
+    }
+
+    pub fn clear(&mut self, lsn: i64, persisted: bool) {
+        let old = std::mem::replace(self, Self::new(BTreeMap::new()));
+        self.differential.clear_lsn = Some(lsn);
+        // Prepare, not Apply, moves the copy horizon. Keep an earlier frozen
+        // delta for Perform, but never consult these components for live reads.
+        let mut prepared = old.before_clear.unwrap_or(old.consolidation);
+        if persisted {
+            // File copy already pins the published metadata table.
+            if prepared.frozen.is_none() {
+                return;
+            }
+            prepared.consolidated = Arc::default();
+            prepared.deltas.clear();
+        }
+        self.before_clear = Some(prepared);
+    }
+
+    /// Once the old cut is staged on disk, it needs no in-memory delta.
+    pub fn discard_pre_clear_delta(&mut self) -> bool {
+        self.before_clear.take().is_some()
     }
 
     fn snapshot(&self, visibility: i64) -> Option<&BTreeMap<K, Item>> {
@@ -278,7 +304,8 @@ impl<K: Ord + Clone> DifferentialStoreComponent<K> {
     fn exceeds(&self, lsn: i64) -> bool {
         // After rollback highest is an upper bound. Only a checkpoint
         // below that bound needs to inspect the remaining active rows.
-        self.highest > lsn && self.current.values().any(|row| row.version > lsn)
+        self.clear_lsn.is_some_and(|clear| clear > lsn)
+            || (self.highest > lsn && self.current.values().any(|row| row.version > lsn))
     }
 }
 
@@ -466,19 +493,28 @@ impl<K: Ord + Clone> VersionIndex<K> {
         } else {
             *frozen = Some(Arc::new(std::mem::take(&mut self.differential)));
         }
+        self.before_clear = None;
         Ok(())
     }
 
     pub fn prepared(&self) -> Result<Arc<DifferentialStoreComponent<K>>> {
-        self.consolidation
+        self.before_clear
+            .as_ref()
+            .unwrap_or(&self.consolidation)
             .frozen
             .clone()
             .ok_or(Error::InvalidInput("missing TStore PrepareCheckpoint"))
     }
 
     pub fn append_delta(&mut self, owner: &dyn IVersionManager, id: i64) -> Result<()> {
-        self.snapshots.reap(owner, id)?;
         let frozen = self.prepared()?;
+        if let Some(previous) = &mut self.before_clear {
+            // Volatile copy retains the old view until the next Prepare.
+            previous.frozen = None;
+            previous.deltas.push(frozen.current.clone());
+            return Ok(());
+        }
+        self.snapshots.reap(owner, id)?;
         for (key, old) in &frozen.previous {
             self.snapshots
                 .preserve(owner, id, key, old, frozen.current[key].version)?;
@@ -560,7 +596,7 @@ impl<K: Ord + Clone> VersionIndex<K> {
     /// Store.h:1837 makes the frozen delta visible at Prepare. Pin only
     /// current rows, never the active differential or reader history.
     pub fn checkpoint_view(&self) -> CheckpointView<K> {
-        let manager = &self.consolidation;
+        let manager = self.before_clear.as_ref().unwrap_or(&self.consolidation);
         CheckpointView {
             components: std::iter::once(&manager.consolidated)
                 .chain(&manager.deltas)
@@ -582,6 +618,10 @@ impl<K: Ord + Clone> ConsolidationManager<K> {
 }
 
 impl<K: Ord + Clone> Consolidation<K> {
+    pub fn is_current(&self, versions: &VersionIndex<K>) -> bool {
+        Arc::ptr_eq(&self.base, &versions.consolidation.consolidated)
+    }
+
     pub fn fold(
         &self,
         owner: &dyn IVersionManager,

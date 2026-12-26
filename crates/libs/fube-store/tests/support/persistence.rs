@@ -2819,6 +2819,110 @@ async fn background_merge_failure_surfaces_before_staging_another_checkpoint() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clear_between_prepare_and_perform_preserves_the_old_cut_then_retires_its_files(
+) -> Result<()> {
+    let f = Fixture::primary(Uuid::new_v4()).await;
+    let owner = Owner::new(&f);
+    let store = owner.open(&f).await;
+    store.recover_checkpoint(Cancellation::default()).await?;
+    owner.replay(&store, 1, 1, Some(10)).await?;
+    checkpoint(&store, 2).await;
+    owner.replay(&store, 3, 2, Some(20)).await?;
+    store.prepare_checkpoint(4)?;
+
+    let clear = |store: Arc<Map>, lsn| {
+        let tx = f.owner.create_atomic_redo_operation().unwrap();
+        async move {
+            let mut header = 1u32.to_le_bytes().to_vec();
+            header.extend(tx.get_transaction_id().to_le_bytes());
+            header.extend([5, 0]);
+            tx.set_commit_sequence_number(lsn)?;
+            let context = store
+                .apply(
+                    lsn,
+                    tx.clone(),
+                    ApplyContext::RecoveryRedo,
+                    Some(OperationData::new(vec![header])?),
+                    Some(OperationData::new(vec![vec![0; 8]])?),
+                )
+                .await?;
+            if let Some(context) = context {
+                store.unlock(context.as_ref())?;
+            }
+            tx.dispose()
+        }
+    };
+    clear(store.clone(), 5).await?;
+    owner.replay(&store, 6, 1, Some(11)).await?;
+    store.perform_checkpoint(Cancellation::default()).await?;
+    store.complete_checkpoint(Cancellation::default()).await?;
+    assert_eq!(store.count(), 1);
+    let prior = store.get_current_state()?.unwrap();
+    let first = prior.get_next(Cancellation::default()).await?.unwrap();
+    let files = || {
+        fs::read_dir(&owner.directory)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "sfv"))
+            .count()
+    };
+    assert_eq!(files(), 2);
+    checkpoint(&store, 7).await;
+    assert_eq!(files(), 3, "the earlier copy pins both old pairs");
+    let mut frames = vec![first];
+    while let Some(frame) = prior.get_next(Cancellation::default()).await? {
+        frames.push(frame);
+    }
+    prior.dispose()?;
+    let target_owner = Owner::new(&f);
+    let target = target_owner.open(&f).await;
+    target.recover_checkpoint(Cancellation::default()).await?;
+    receive(&target, &frames).await?;
+    assert_eq!(target.count(), 2);
+    let tx = f.owner.create_transaction()?;
+    let view = target.create_or_find_transaction(tx.clone())?;
+    assert_eq!(
+        view.conditional_get(&1, None, Cancellation::default())
+            .await?,
+        Some((1, vec![10]))
+    );
+    assert_eq!(
+        view.conditional_get(&2, None, Cancellation::default())
+            .await?,
+        Some((3, vec![20]))
+    );
+    tx.dispose()?;
+    target.close(Cancellation::default()).await?;
+    checkpoint(&store, 8).await;
+    assert_eq!(files(), 1);
+    clear(store.clone(), 5).await?;
+    assert_eq!(
+        store.count(),
+        1,
+        "covered Clear must not erase a later write"
+    );
+    store.close(Cancellation::default()).await?;
+    let reopened = owner.open(&f).await;
+    let changes = Arc::new(Recorder::default());
+    reopened.set_dictionary_change_handler(Some(changes.clone()));
+    reopened.recover_checkpoint(Cancellation::default()).await?;
+    assert_eq!(
+        *changes.rebuilds.lock().unwrap(),
+        [vec![(1, (6, vec![11]))]]
+    );
+    clear(reopened.clone(), 9).await?;
+    assert_eq!(*changes.clears.lock().unwrap(), [9]);
+    assert!(reopened.prepare_checkpoint(8).is_err());
+    checkpoint(&reopened, 10).await;
+    assert_eq!(files(), 0);
+    reopened.close(Cancellation::default()).await?;
+    let empty = owner.open(&f).await;
+    empty.recover_checkpoint(Cancellation::default()).await?;
+    assert_eq!(empty.count(), 0);
+    empty.close(Cancellation::default()).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn double_prepare_retries_only_the_frozen_delta_and_restarts_at_its_horizon() {
     let f = Fixture::primary(Uuid::new_v4()).await;
     let owner = Owner::new(&f);

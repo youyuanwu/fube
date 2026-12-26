@@ -87,6 +87,15 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
                         Err(error) => return Err(error),
                     }
                 };
+                // A queued fold can acquire its shared grant after Clear
+                // replaced the base. Never install or merge that old prefix.
+                let Some(current) = store.upgrade() else {
+                    return Ok(None);
+                };
+                if !work.is_current(&current.state.lock().unwrap().versions) {
+                    return Ok(None);
+                }
+                drop(current);
                 let mut folded = work.fold(owner.as_ref(), id, &token)?;
                 let result = match merge {
                     Some(plan) => plan.run(Some(&mut folded.rows), &token)?,
