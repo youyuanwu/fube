@@ -10,7 +10,10 @@ use super::{
     PhysicalRecord, ProgressEntry, RecordKind, Status, Writer,
 };
 use crate::{
-    kernel::{copy_codec::epoch_key, logging_replicator::LoggingReplicator},
+    kernel::{
+        copy_codec::epoch_key,
+        logging_replicator::{LoggingReplicator, ProcessingRole},
+    },
     storage::{AsyncPhysicalLogWriter, Operation, RecordData},
     Error, Result,
 };
@@ -24,6 +27,7 @@ impl Writer {
         } else if start == self.requested {
             return Flush::Idle;
         }
+        durable.pending_flush_bytes += std::mem::take(&mut durable.buffered_bytes);
         if let (Err(error), Some(first)) = (result, self.ordered.get(start)) {
             first.io_error.lock().unwrap().get_or_insert(error);
         }
@@ -52,6 +56,12 @@ impl LogManager {
             return Err(Status::InvalidOperation.error());
         }
         let completion = Completion::new();
+        // Physical frame with a LogHead section and, for End, stable LSN
+        // and offset to BeginCheckpoint.
+        disk.buffered_bytes += match kind {
+            PhysicalRecord::EndCheckpoint => 120,
+            PhysicalRecord::CompleteCheckpoint => 104,
+        };
         disk.frame = Some(Frame {
             after,
             requested: false,
@@ -87,7 +97,7 @@ impl LogManager {
             log.release_before(position);
         }
         let disk = log.durable.as_mut().unwrap();
-        disk.marked_end = record.next_position;
+        disk.mark(record.next_position);
         match frame.kind {
             PhysicalRecord::EndCheckpoint => {
                 disk.preparing.as_mut().ok_or(Error::Closed)?.stable = frame.stable;
@@ -116,6 +126,17 @@ impl LogManager {
                 .await;
         }
         result
+    }
+
+    // These maintenance records bypass the buffered queue. Count their
+    // encoded bytes until the same marker that makes them visible to readers.
+    fn track_maintenance(&self, record: &crate::storage::PhysicalRecord) {
+        let mut log = self.state.lock().unwrap();
+        let disk = log.durable.as_mut().unwrap();
+        disk.pending_flush_bytes += record.next_position - record.position;
+        if let RecordData::TruncateHead { head, .. } = record.data {
+            disk.pending_head = Some((record.lsn, head.position));
+        }
     }
 
     // The writer has submitted exactly through the selected barrier. Later
@@ -170,6 +191,7 @@ impl LogManager {
                 periodic_times: (0, 0),
             };
             let (record, receipt) = writer.submit_ordered(data, Some(begin.node.lsn()), None)?;
+            self.track_maintenance(&record);
             if record.position != position || receipt.await? != record.next_position {
                 return Err(Error::InvalidInput("invalid BeginCheckpoint marker").uncertain());
             }
@@ -190,7 +212,11 @@ impl LogManager {
 
     // Only called between fully settled batches. Thus every index visible
     // here has a byte receipt, including one inserted in this call.
-    async fn maintain_head(&self, writer: &mut AsyncPhysicalLogWriter) -> Result<()> {
+    async fn maintain_head(
+        &self,
+        manager: &Arc<LoggingReplicator>,
+        writer: &mut AsyncPhysicalLogWriter,
+    ) -> Result<()> {
         let epoch = {
             let log = self.state.lock().unwrap();
             let disk = log.durable.as_ref().unwrap();
@@ -203,9 +229,17 @@ impl LogManager {
         };
         if let Some(epoch) = epoch {
             let (index, receipt) = writer.submit(RecordData::Indexing(epoch))?;
+            self.track_maintenance(&index);
             if receipt.await? != index.next_position {
                 return Err(Error::InvalidInput("invalid indexing marker").uncertain());
             }
+            self.state
+                .lock()
+                .unwrap()
+                .durable
+                .as_mut()
+                .unwrap()
+                .mark(index.next_position);
         }
         let Some(anchor) = writer.completed_anchor() else {
             return Ok(());
@@ -229,13 +263,21 @@ impl LogManager {
                 stable: false,
                 ticks: 0,
             })?;
+            self.track_maintenance(&trim);
             if receipt.await? != trim.next_position {
                 return Err(Error::InvalidInput("invalid TruncateHead marker").uncertain());
             }
-            let mut state = self.state.lock().unwrap();
-            let disk = state.durable.as_mut().unwrap();
-            disk.head = writer.head();
-            disk.pending_head = Some((trim.lsn, position));
+            {
+                let mut state = self.state.lock().unwrap();
+                let disk = state.durable.as_mut().unwrap();
+                disk.mark(trim.next_position);
+                disk.head = writer.head();
+            }
+            if trim.lsn > manager.stable() && manager.role() == ProcessingRole::Primary {
+                if let Some(runtime) = manager.runtime() {
+                    runtime.request_group(manager.clone());
+                }
+            }
         }
         Ok(())
     }
@@ -260,13 +302,8 @@ impl LogManager {
                 // needed to make the selected head eligible for reclamation.
                 let reclaim = durable
                     .pending_head
-                    .filter(|(lsn, _)| manager.stable() >= *lsn && !manager.faults.is_closing())
-                    .filter(|(_, position)| {
-                        durable
-                            .readers
-                            .iter()
-                            .filter_map(|r| r.upgrade())
-                            .all(|r| r.start >= *position)
+                    .filter(|_| {
+                        !manager.faults.is_closing() && !durable.head_blocked(manager.stable())
                     })
                     .map(|(_, position)| position);
                 let boundary = durable
@@ -320,7 +357,12 @@ impl LogManager {
                 });
                 match submitted {
                     Ok((record, receipt)) => {
+                        debug_assert_eq!(
+                            record.next_position - record.position,
+                            crate::storage::codec::buffered_size(&activity.node.record().kind)
+                        );
                         activity
+                            .node
                             .physical_position
                             .store(record.position, Ordering::Release);
                         receipts.push((record.next_position, receipt));
@@ -414,7 +456,7 @@ impl LogManager {
                     self.begin_checkpoint(manager, active, position).await?;
                 }
                 if !manager.faults.is_closing() {
-                    self.maintain_head(active).await?;
+                    self.maintain_head(manager, active).await?;
                 }
                 Ok(())
             }
@@ -432,7 +474,7 @@ impl LogManager {
     fn publish_durable(&self, manager: &LoggingReplicator, count: usize, result: Result<u64>) {
         let launch = {
             let mut log = self.state.lock().unwrap();
-            let result = result.map(|end| log.durable.as_mut().unwrap().marked_end = end);
+            let result = result.map(|end| log.durable.as_mut().unwrap().mark(end));
             log.publish(manager, count, result)
         };
         self.changed.notify_waiters();

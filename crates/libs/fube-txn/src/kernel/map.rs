@@ -24,7 +24,7 @@ use crate::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, Weak,
     },
 };
@@ -45,6 +45,7 @@ struct Links {
 /// The immutable record has the authoritative assigned/replayed LSN. Context
 /// ownership is independent of map state and never silently erased on failure.
 pub(crate) struct RecordNode {
+    pub(super) physical_position: AtomicU64,
     epoch: Mutex<crate::Epoch>,
     retention: Mutex<Option<Arc<super::memory_log::Retention>>>,
     /// Native logical fields; links and captures are not wire metadata.
@@ -81,6 +82,7 @@ impl RecordNode {
             return Err(Error::InvalidInput("capture on nonoperation record"));
         }
         Ok(Arc::new(Self {
+            physical_position: AtomicU64::new(u64::MAX),
             epoch: Mutex::new(crate::Epoch {
                 data_loss_number: 0,
                 configuration_number: 0,

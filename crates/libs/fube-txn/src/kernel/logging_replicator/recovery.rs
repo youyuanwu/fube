@@ -131,6 +131,8 @@ impl LoggingReplicator {
                 kind: logical_kind(&physical.data)?,
             };
             let node = RecordNode::new(record, Some(Transaction::replay_object(id)), None)?;
+            node.physical_position
+                .store(physical.position, std::sync::atomic::Ordering::Release);
             node.set_epoch(epoch);
             self.map.admit(node.clone())?;
             if replay_commits && node.is_enlisted() && node.record().is_commit() {

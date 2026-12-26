@@ -4,7 +4,10 @@
 //! StateManager.cpp:2421-2750,2982-3060,3160-3210,3462-3482,3524-3584.
 //! Hosted and standalone State Managers share checkpoint restoration.
 
-use super::{Metadata, MetadataManager, Provider, ProviderMode, StateManager};
+use super::{
+    api_dispatcher, checkpoint_manager::active_providers, Metadata, MetadataManager, Provider,
+    ProviderMode, StateManager,
+};
 use crate::{
     kernel::{operation_processor::OperationProcessor, registry_codec::ApplyType},
     storage::{CheckpointFiles, RecoveryPlan, StateManagerCheckpoint},
@@ -200,27 +203,18 @@ impl StateManager {
                     .collect())
             })?;
         }
-        for (row, provider) in &tree {
-            self.open_tracked(row, provider, Cancellation::default())
-                .await?;
-        }
+        let cancellation = Cancellation::default();
+        self.open_providers(tree.iter().map(|(row, p)| (row, p)), &cancellation)
+            .await?;
         // A restart can be a Full-copy source before its first new checkpoint.
         // Capture the recovered registry, never providers inserted by later redo.
         if !worker.is_removing_state() {
             self.checkpoints.publish(tree.clone());
         }
-        tree.retain(|(row, _)| row.mode == ProviderMode::Active);
         if complete {
-            for (_, provider) in &tree {
-                provider
-                    .complete_checkpoint(Cancellation::default())
-                    .await?;
-            }
+            api_dispatcher::complete_checkpoint(active_providers(&tree), &cancellation).await?;
         }
-        for (_, provider) in tree {
-            provider.recover_checkpoint(Cancellation::default()).await?;
-        }
-        Ok(())
+        api_dispatcher::recover_checkpoint(active_providers(&tree), &cancellation).await
     }
 
     pub(in crate::kernel) async fn recover_insert(

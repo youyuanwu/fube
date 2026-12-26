@@ -36,7 +36,7 @@ use crate::{
     Transaction, TryRemoveVersionResult,
 };
 use std::sync::{
-    atomic::{AtomicI64, AtomicU64, Ordering},
+    atomic::{AtomicI64, Ordering},
     Arc, Mutex, OnceLock, Weak,
 };
 
@@ -121,7 +121,6 @@ impl LoggingReplicator {
 }
 
 pub(crate) struct Activity {
-    pub(crate) physical_position: AtomicU64,
     pub(crate) checkpoint_entered: Completion<()>,
     pub(crate) checkpoint_prepared: Mutex<Option<Completion<()>>>,
     pub(super) io_error: Mutex<Option<Error>>,
@@ -144,7 +143,6 @@ impl Activity {
 
     pub(crate) fn new(node: Arc<RecordNode>, primary: bool) -> Arc<Self> {
         Arc::new(Self {
-            physical_position: AtomicU64::new(u64::MAX),
             checkpoint_entered: Completion::new(),
             checkpoint_prepared: Mutex::new(None),
             io_error: Mutex::new(None),
@@ -366,6 +364,7 @@ impl LoggingReplicator {
                     .is_some_and(|node| node.record() == activity.node.record())
                 {
                     activity
+                        .node
                         .physical_position
                         .store(entry.position, Ordering::Release);
                     entry.logical = Some(activity.node.clone());

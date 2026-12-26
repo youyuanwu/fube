@@ -4,7 +4,7 @@
 //! State Manager CheckpointManager.cpp:37-275,537-665. Logging chooses the
 //! physical boundary; this manager owns the provider snapshot and registry files.
 
-use super::{Metadata, Provider, ProviderMode, StateManager};
+use super::{api_dispatcher, Metadata, Provider, ProviderMode, StateManager};
 use crate::{
     kernel::{copy::NamedStateStream, registry_codec, status::Status},
     storage::{CheckpointFiles, PhysicalRecord, StateManagerCheckpoint},
@@ -13,6 +13,12 @@ use crate::{
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 pub(in crate::kernel) type CheckpointEntry = (Metadata, Provider);
+
+pub(super) fn active_providers(entries: &[CheckpointEntry]) -> impl Iterator<Item = &Provider> {
+    entries
+        .iter()
+        .filter_map(|(row, provider)| (row.mode == ProviderMode::Active).then_some(provider))
+}
 
 #[derive(Default)]
 pub(super) struct CheckpointManager {
@@ -106,13 +112,8 @@ impl CheckpointManager {
         if !matches!(*self.stage.lock().unwrap(), Stage::Performed) {
             return Err(Status::InvalidOperation.error());
         }
-        Ok(self
-            .published
-            .read()
-            .unwrap()
-            .iter()
-            .filter(|(row, _)| row.mode == ProviderMode::Active)
-            .map(|(_, provider)| provider.clone())
+        Ok(active_providers(&self.published.read().unwrap())
+            .cloned()
             .collect())
     }
 }
@@ -153,11 +154,7 @@ impl StateManager {
         } else {
             self.events.lock().unwrap().push("registry-prepare");
         }
-        for (row, provider) in &entries {
-            if row.mode == ProviderMode::Active {
-                provider.prepare_checkpoint(lsn)?;
-            }
-        }
+        api_dispatcher::prepare_checkpoint(active_providers(&entries), lsn)?;
         *self.checkpoints.stage.lock().unwrap() = Stage::Prepared(lsn, entries);
         Ok(())
     }

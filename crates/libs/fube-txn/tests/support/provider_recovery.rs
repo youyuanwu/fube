@@ -25,6 +25,7 @@ pub(super) struct Host {
     path: PathBuf,
     partition: Uuid,
     owner: Weak<dyn ITransactionalReplicator>,
+    fail_open: AtomicBool,
     fail_root_unlock: AtomicBool,
 }
 
@@ -45,6 +46,7 @@ impl Host {
             path,
             partition,
             owner: Arc::downgrade(owner),
+            fail_open: AtomicBool::new(false),
             fail_root_unlock: AtomicBool::new(false),
         });
         (host, log)
@@ -77,6 +79,20 @@ impl Host {
         assert!(owner.ptr_eq(&self.owner));
         assert_eq!(folder, self.path.join(id.to_string()));
         assert!(folder.is_dir());
+    }
+
+    pub(super) async fn open(&self, id: i64) -> Result<()> {
+        if id == 1 {
+            tokio::task::yield_now().await;
+        }
+        if self.fail_open.load(Ordering::Acquire) {
+            match id {
+                1 => return Err(fube_txn::Error::InvalidInput("delayed active Open")),
+                3 => return Err(fube_txn::Error::InvalidInput("immediate deleted Open")),
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn complete(&self, id: i64) -> Result<()> {
@@ -160,18 +176,14 @@ fn begin(transaction_id: i64, single: bool, operation: Operation) -> RecordData 
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn interrupted_publication_opens_all_before_active_recovery_and_chain_apply() {
-    let partition = Uuid::new_v4();
-    let caller = Fixture::start(partition, 1, ReplicaRole::Primary, false).await;
-    let owner: Arc<dyn ITransactionalReplicator> = caller.owner.clone();
-    let (host, mut log) = Host::start(partition, &owner);
+fn interrupted(host: &Host, log: &mut RvdWriter) {
     let reader = PhysicalLogReader::new(log.recovered_logical_stream(STREAM).unwrap());
     let Recovery::Replay(plan) = reader.recover().unwrap() else {
         panic!()
     };
-    let mut registry = StateManagerCheckpoint::recover(&host.path, partition, 1, &plan).unwrap();
-    let mut writer = PhysicalLogWriter::resume(&mut log, STREAM).unwrap();
+    let mut registry =
+        StateManagerCheckpoint::recover(&host.path, host.partition, 1, &plan).unwrap();
+    let mut writer = PhysicalLogWriter::resume(log, STREAM).unwrap();
     let first = writer.append(begin(77, false, write(1, 21))).unwrap();
     let zero = Epoch {
         data_loss_number: 0,
@@ -221,11 +233,79 @@ async fn interrupted_publication_opens_all_before_active_recovery_and_chain_appl
         .unwrap();
     writer.append(begin(78, true, write(3, 99))).unwrap();
     writer.flush().unwrap();
-    drop(registry);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn abandoned_or_failed_open_aborts_only_successes_before_releasing_the_registry() {
+    let partition = Uuid::new_v4();
+    let caller = Fixture::start(partition, 1, ReplicaRole::Primary, false).await;
+    let owner: Arc<dyn ITransactionalReplicator> = caller.owner.clone();
+    let (host, mut log) = Host::start(partition, &owner);
+    interrupted(&host, &mut log);
+    for fail in [false, true] {
+        host.fail_open.store(fail, Ordering::Release);
+        let factory = host.factory();
+        let mut restore = Box::pin(host.restore(&log, factory.clone()));
+        assert!(futures_util::poll!(&mut restore).is_pending());
+        {
+            let events = factory.events.lock().unwrap();
+            assert_eq!(events.iter().filter(|e| e.ends_with(":open")).count(), 3);
+            assert!(!events.iter().any(|e| e.ends_with(":abort")));
+        }
+        if fail {
+            assert!(matches!(
+                restore.await,
+                Err(fube_txn::Error::InvalidInput("delayed active Open"))
+            ));
+        } else {
+            drop(restore);
+        }
+        let events = factory.events.lock().unwrap();
+        assert!(!events
+            .iter()
+            .any(|e| e.ends_with(":complete") || e.ends_with(":recover") || e.ends_with(":close")));
+        let aborted: Vec<_> = events.iter().filter(|e| e.ends_with(":abort")).collect();
+        assert_eq!(aborted.len(), if fail { 1 } else { 2 });
+        assert!(aborted
+            .iter()
+            .any(|e| e.as_str() == "fabric:/public/child:abort"));
+        assert_eq!(
+            aborted
+                .iter()
+                .any(|e| e.as_str() == "fabric:/deleted:abort"),
+            !fail
+        );
+    }
+    host.fail_open.store(false, Ordering::Release);
+    host.restore(&log, host.factory())
+        .await
+        .unwrap()
+        .close()
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupted_publication_opens_all_before_active_recovery_and_chain_apply() {
+    let partition = Uuid::new_v4();
+    let caller = Fixture::start(partition, 1, ReplicaRole::Primary, false).await;
+    let owner: Arc<dyn ITransactionalReplicator> = caller.owner.clone();
+    let (host, mut log) = Host::start(partition, &owner);
+    interrupted(&host, &mut log);
     drop(log);
     let mut log = RvdWriter::resume(&host.path.join("log"), partition).unwrap();
     let factory = host.factory();
-    let recovered = host.restore(&log, factory.clone()).await.unwrap();
+    let mut restore = Box::pin(host.restore(&log, factory.clone()));
+    for (stage, count, next) in [
+        (":open", 3, ":complete"),
+        (":complete", 2, ":recover"),
+        (":recover", 2, ":redo-"),
+    ] {
+        assert!(futures_util::poll!(&mut restore).is_pending());
+        let events = factory.events.lock().unwrap();
+        assert_eq!(events.iter().filter(|e| e.ends_with(stage)).count(), count);
+        assert!(!events.iter().any(|e| e.contains(next)));
+    }
+    let recovered = restore.await.unwrap();
     assert!(recovered.get(ROOT).is_ok());
     assert!(recovered.get("fabric:/deleted").is_err());
     assert!(owner.get(ROOT).is_err());

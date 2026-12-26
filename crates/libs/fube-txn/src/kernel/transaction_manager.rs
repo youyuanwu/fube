@@ -174,10 +174,12 @@ impl TransactionManager {
         {
             return Err(Status::NotImplemented.error());
         }
-        if matches!(
-            record.kind,
-            RecordKind::Begin { .. } | RecordKind::Operation { .. }
-        ) {
+        if kernel.role() == ProcessingRole::Primary
+            && matches!(
+                record.kind,
+                RecordKind::Begin { .. } | RecordKind::Operation { .. }
+            )
+        {
             if let Some(checkpoints) = kernel.checkpoints() {
                 checkpoints.throttle()?;
             }

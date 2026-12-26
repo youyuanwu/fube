@@ -6,11 +6,11 @@
 //! and provider lifetime. MetadataManager indexes providers and name locks.
 
 use super::{
-    checkpoint::await_all, logging_replicator::LoggingReplicator, operation_processor::FaultState,
+    logging_replicator::LoggingReplicator, operation_processor::FaultState,
     registry_codec::Metadata, status::Status,
 };
 use crate::{
-    ApiFuture, Cancellation, FactoryArguments, IStateManagerChangeHandler, IStateProvider2,
+    Cancellation, FactoryArguments, IStateManagerChangeHandler, IStateProvider2,
     IStateProvider2Factory, ITransactionalReplicator, ProviderWorker, ReplicaRole, Result,
     StateProviderId,
 };
@@ -24,6 +24,7 @@ use std::{
 
 type Provider = Arc<dyn IStateProvider2>;
 
+mod api_dispatcher;
 mod checkpoint_manager;
 mod metadata_manager;
 mod provider;
@@ -268,15 +269,27 @@ impl StateManager {
             self.initialize(row.id, &objects[&row.id], &children)?;
         }
         ordered.sort_by_key(|(depth, _)| *depth);
-        for (_, row) in ordered {
-            let provider = &objects[&row.id];
-            self.open_tracked(row, provider, cancellation.clone())
-                .await?;
-            if row.mode == ProviderMode::Active {
-                provider.recover_checkpoint(cancellation.clone()).await?;
-            }
-        }
-        Ok(())
+        let providers = ordered.iter().map(|(_, row)| (*row, &objects[&row.id]));
+        self.open_providers(providers.clone(), &cancellation)
+            .await?;
+        api_dispatcher::recover_checkpoint(
+            providers.filter_map(|(row, p)| (row.mode == ProviderMode::Active).then_some(p)),
+            &cancellation,
+        )
+        .await
+    }
+
+    async fn open_providers<'a>(
+        &self,
+        providers: impl Iterator<Item = (&'a Metadata, &'a Provider)> + Clone,
+        cancellation: &Cancellation,
+    ) -> Result<()> {
+        // StateManager.cpp:3198-3209 starts both groups, active errors first.
+        let active = providers
+            .clone()
+            .filter(|(row, _)| row.mode == ProviderMode::Active);
+        let deleted = providers.filter(|(row, _)| row.mode != ProviderMode::Active);
+        api_dispatcher::open(self, active.chain(deleted), cancellation).await
     }
 
     fn initialization_order(rows: &[Metadata]) -> Vec<(usize, &Metadata)> {
@@ -321,12 +334,6 @@ impl StateManager {
         Ok(())
     }
 
-    async fn close_one(provider: &Provider, cancellation: Cancellation) {
-        if provider.close(cancellation).await.is_err() {
-            provider.abort();
-        }
-    }
-
     async fn open_tracked(
         &self,
         row: &Metadata,
@@ -335,7 +342,7 @@ impl StateManager {
     ) -> Result<()> {
         provider.open(cancellation).await?;
         if let Err(error) = self.adopt(row, provider) {
-            Self::close_one(provider, Cancellation::default()).await;
+            api_dispatcher::close_one(provider, Cancellation::default()).await;
             return Err(error);
         }
         Ok(())
@@ -360,7 +367,7 @@ impl StateManager {
         }
         .await;
         if ready.is_err() {
-            Self::close_one(provider, Cancellation::default()).await;
+            api_dispatcher::close_one(provider, Cancellation::default()).await;
         }
         ready
     }
@@ -425,25 +432,6 @@ impl StateManager {
         Ok(())
     }
 
-    async fn change_roles(
-        providers: &[Provider],
-        role: ReplicaRole,
-        cancellation: &Cancellation,
-    ) -> Result<()> {
-        await_all(
-            providers
-                .iter()
-                .map(|provider| {
-                    let provider = provider.clone();
-                    let cancellation = cancellation.clone();
-                    Box::pin(async move { provider.change_role(role, cancellation).await })
-                        as ApiFuture<'static, ()>
-                })
-                .collect(),
-        )
-        .await
-    }
-
     pub(super) async fn change_provider_roles(
         &self,
         role: ReplicaRole,
@@ -458,23 +446,12 @@ impl StateManager {
                 deleted.push(entry.provider.clone());
             }
         }
-        Self::change_roles(&active, role, &cancellation).await?;
+        api_dispatcher::change_role(&active, role, &cancellation).await?;
         if role != ReplicaRole::None {
             return Ok(());
         }
-        Self::change_roles(&deleted, role, &cancellation).await?;
-        await_all(
-            active
-                .into_iter()
-                .chain(deleted)
-                .map(|provider| {
-                    let cancellation = cancellation.clone();
-                    Box::pin(async move { provider.remove_state(cancellation).await })
-                        as ApiFuture<'static, ()>
-                })
-                .collect(),
-        )
-        .await
+        api_dispatcher::change_role(&deleted, role, &cancellation).await?;
+        api_dispatcher::remove_state(active.iter().chain(&deleted), &cancellation).await
     }
 
     pub(super) async fn retire(&self, id: StateProviderId) -> Result<()> {
@@ -487,7 +464,7 @@ impl StateManager {
             .change_role(ReplicaRole::None, Cancellation::default())
             .await?;
         provider.remove_state(Cancellation::default()).await?;
-        Self::close_one(&provider, Cancellation::default()).await;
+        api_dispatcher::close_one(&provider, Cancellation::default()).await;
         self.metadata.entries.lock().unwrap().remove(&id);
         self.opened
             .lock()
@@ -517,21 +494,9 @@ impl StateManager {
 
     pub(super) async fn close(&self, cancellation: Cancellation) -> Result<()> {
         let opened = std::mem::take(&mut *self.opened.lock().unwrap());
-        let result = await_all(
-            opened
-                .into_iter()
-                .map(|(_, provider)| {
-                    let cancellation = cancellation.clone();
-                    Box::pin(async move {
-                        Self::close_one(&provider, cancellation).await;
-                        Ok(())
-                    }) as ApiFuture<'static, ()>
-                })
-                .collect(),
-        )
-        .await;
+        api_dispatcher::close(opened.iter().map(|(_, p)| p), &cancellation).await;
         self.release_checkpoint();
-        result
+        Ok(())
     }
 
     async fn close_standalone(&self) {
@@ -540,7 +505,7 @@ impl StateManager {
         loop {
             let next = self.opened.lock().unwrap().last().cloned();
             let Some((_, provider)) = next else { return };
-            Self::close_one(&provider, Cancellation::default()).await;
+            api_dispatcher::close_one(&provider, Cancellation::default()).await;
             self.opened.lock().unwrap().pop();
         }
     }

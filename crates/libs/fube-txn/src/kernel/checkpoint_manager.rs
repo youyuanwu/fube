@@ -163,7 +163,7 @@ impl CheckpointIo for Io {
         self.manager.tail()
     }
     fn append(&self, record: PhysicalRecord) -> Result<()> {
-        let position = self.begin.physical_position.load(Ordering::Acquire);
+        let position = self.begin.node.physical_position.load(Ordering::Acquire);
         let receipt = self
             .manager
             .log
@@ -383,7 +383,10 @@ impl CheckpointManager {
             None,
         )?;
         let begin = Activity::new(node, manager.role() == ProcessingRole::Primary);
-        begin.physical_position.store(position, Ordering::Release);
+        begin
+            .node
+            .physical_position
+            .store(position, Ordering::Release);
         *begin.checkpoint_prepared.lock().unwrap() = Some(Completion::new());
         let coordinator = CheckpointCoordinator::with_consistency(
             manager.state_manager.clone(),
@@ -476,26 +479,35 @@ impl CheckpointManager {
     }
 
     pub(crate) fn throttle(&self) -> Result<()> {
+        // LogManager::DefaultWriteCacheSizeMB applies independently of the
+        // retained log limit and only to records requested for flush.
+        const WRITE_CACHE_BYTES: u64 = 300 << 20;
         let manager = self.manager();
-        let Some(memory) = manager.memory() else {
+        let Some(pressure) = manager.log.inner.primary_pressure(manager.stable()) else {
             return Ok(());
         };
-        let old = {
+        if self
+            .policy
+            .should_throttle_range(pressure.head, pressure.tail)
+        {
             let pending = self.pending.lock().unwrap();
-            let log = memory.lock().unwrap();
-            if !self.policy.should_throttle(&log) {
-                return Ok(());
-            }
-            if pending.checkpoint.is_some() || pending.truncate.is_some() {
+            if pressure.truncating
+                || pending.truncate.is_some()
+                || pending
+                    .checkpoint
+                    .as_ref()
+                    .is_some_and(|(_, cp)| !cp.finished.is_completed())
+            {
                 return Err(Status::ServiceTooBusy.error());
             }
-            self.policy
-                .old_transactions(log.tail_position, &manager.map, |node| {
-                    log.position_of(node)
-                })
-        };
-        if !old.is_empty() {
-            Self::abort_old(old);
+            drop(pending);
+            let old = self.policy.old_transactions(pressure.tail, &manager.map);
+            if !old.is_empty() {
+                Self::abort_old(old);
+            }
+        }
+        if pressure.pending_flush_bytes > WRITE_CACHE_BYTES {
+            return Err(Status::ServiceTooBusy.error());
         }
         Ok(())
     }
@@ -527,13 +539,7 @@ impl CheckpointManager {
         manager.index_if_needed(self.policy.index_interval())?;
         self.check_truncation()
     }
-    fn should_checkpoint(
-        &self,
-        pending: &Pending,
-        tail: u64,
-        last_begin: u64,
-        position: impl Fn(&Arc<RecordNode>) -> Option<u64>,
-    ) -> bool {
+    fn should_checkpoint(&self, pending: &Pending, tail: u64, last_begin: u64) -> bool {
         let manager = self.manager();
         if pending.cancel.is_cancelled()
             || manager.faults.is_closing()
@@ -545,7 +551,7 @@ impl CheckpointManager {
         {
             return false;
         }
-        let old = self.policy.old_transactions(tail, &manager.map, position);
+        let old = self.policy.old_transactions(tail, &manager.map);
         if old.is_empty() {
             return true;
         }
@@ -565,9 +571,7 @@ impl CheckpointManager {
             let Some(cp) = &log.completed else {
                 return Ok(None);
             };
-            if !self.should_checkpoint(&pending, log.tail_position, cp.begin_position, |node| {
-                log.position_of(node)
-            }) {
+            if !self.should_checkpoint(&pending, log.tail_position, cp.begin_position) {
                 return Ok(None);
             }
         }
@@ -589,7 +593,7 @@ impl CheckpointManager {
         };
         let tail = writer.tail_position();
         if let Some(last_begin) = last_begin {
-            if !self.should_checkpoint(&pending, tail, last_begin, position) {
+            if !self.should_checkpoint(&pending, tail, last_begin) {
                 return Ok(None);
             }
         } else if pending.cancel.is_cancelled()

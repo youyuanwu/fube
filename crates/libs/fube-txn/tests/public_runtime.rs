@@ -173,7 +173,15 @@ impl IStateProvider2 for Provider {
         self.event("initialize");
         Ok(())
     }
-    callback!(open, "open");
+    fn open(&self, _: Cancellation) -> ApiFuture<'_, ()> {
+        Box::pin(async move {
+            self.event("open");
+            if let Some(host) = &self.recovery {
+                host.open(self.id).await?;
+            }
+            Ok(())
+        })
+    }
     fn change_role(&self, role: ReplicaRole, _: Cancellation) -> ApiFuture<'_, ()> {
         Box::pin(async move {
             self.event(format!("role-{role:?}"));
@@ -205,6 +213,9 @@ impl IStateProvider2 for Provider {
             }
             *self.completed.lock().unwrap() = self.prepared.lock().unwrap().clone();
             self.event("complete");
+            if self.recovery.is_some() && self.id == 1 {
+                tokio::task::yield_now().await;
+            }
             Ok(())
         })
     }
@@ -212,6 +223,9 @@ impl IStateProvider2 for Provider {
         Box::pin(async move {
             self.event("recover");
             if let Some(host) = &self.recovery {
+                if self.id == 1 {
+                    tokio::task::yield_now().await;
+                }
                 *self.state.lock().unwrap() = host.recover(self.id)?;
             }
             Ok(())

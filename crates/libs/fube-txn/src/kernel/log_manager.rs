@@ -74,11 +74,39 @@ struct KLogManager {
     preparing: Option<Checkpoint>,
     head: LogHead,
     marked_end: u64,
+    buffered_bytes: u64,
+    pending_flush_bytes: u64,
     reader: LogReader,
     readers: Vec<Weak<DurableReader>>,
     vector: Vec<ProgressEntry>,
     pending_head: Option<(i64, u64)>,
     frame: Option<Frame>,
+}
+
+pub(super) struct LogPressure {
+    pub(super) head: u64,
+    pub(super) tail: u64,
+    pub(super) pending_flush_bytes: u64,
+    pub(super) truncating: bool,
+}
+
+impl KLogManager {
+    fn head_blocked(&self, stable: i64) -> bool {
+        self.pending_head.is_some_and(|(lsn, position)| {
+            self.head.position != position
+                || stable < lsn
+                || self
+                    .readers
+                    .iter()
+                    .filter_map(Weak::upgrade)
+                    .any(|r| r.start < position)
+        })
+    }
+
+    fn mark(&mut self, end: u64) {
+        self.pending_flush_bytes -= end - self.marked_end;
+        self.marked_end = end;
+    }
 }
 
 struct CopyLog {
@@ -144,7 +172,7 @@ impl Writer {
     fn release_before(&mut self, position: u64) {
         let old = self.ordered.len();
         self.ordered.retain(|activity| {
-            activity.physical_position.load(Ordering::Acquire) >= position
+            activity.node.physical_position.load(Ordering::Acquire) >= position
                 || !activity.flush.is_completed()
                 || !activity.processing.is_completed()
         });
@@ -373,6 +401,27 @@ impl LogManager {
             })
     }
 
+    pub(super) fn primary_pressure(&self, stable: i64) -> Option<LogPressure> {
+        if let Some(memory) = self.memory() {
+            let log = memory.lock().unwrap();
+            return Some(LogPressure {
+                head: log.head_identity().0,
+                tail: log.tail_position,
+                pending_flush_bytes: 0,
+                truncating: false,
+            });
+        }
+        let log = self.state.lock().unwrap();
+        let disk = log.durable.as_ref()?;
+        Some(LogPressure {
+            head: disk.head.position,
+            tail: disk.marked_end + disk.pending_flush_bytes + disk.buffered_bytes,
+            pending_flush_bytes: disk.pending_flush_bytes,
+            // Once eligible, reclamation needs the next write's marker.
+            truncating: disk.head_blocked(stable),
+        })
+    }
+
     pub(super) fn install_memory(&self, memory: MemoryLog) {
         let mut state = self.state.lock().unwrap();
         assert!(state.durable.is_none());
@@ -399,6 +448,8 @@ impl LogManager {
         state.durable = Some(Box::new(KLogManager {
             head: storage.writer.head(),
             marked_end: storage.writer.tail_position(),
+            buffered_bytes: 0,
+            pending_flush_bytes: 0,
             reader: storage.writer.reader(),
             readers: Vec::new(),
             completed: Some(storage.completed),
@@ -419,7 +470,12 @@ impl LogManager {
     }
 
     pub(super) fn insert_buffered_record(&self, activity: Arc<Activity>) {
-        self.state.lock().unwrap().ordered.push(activity);
+        let mut state = self.state.lock().unwrap();
+        if let Some(disk) = &mut state.durable {
+            disk.buffered_bytes +=
+                crate::storage::codec::buffered_size(&activity.node.record().kind);
+        }
+        state.ordered.push(activity);
     }
 
     pub(super) fn insert_checkpoint(
@@ -466,6 +522,7 @@ impl LogManager {
         let position = memory.tail_position;
         match memory.append_logical(activity.node.clone()) {
             Ok(()) => activity
+                .node
                 .physical_position
                 .store(position, Ordering::Release),
             Err(error) => {
@@ -479,6 +536,7 @@ impl LogManager {
         if let Some(memory) = self.memory() {
             let mut memory = memory.lock().unwrap();
             activity
+                .node
                 .physical_position
                 .store(memory.tail_position, Ordering::Release);
             memory.information(event)?;

@@ -8,9 +8,10 @@
 
 #[cfg(test)]
 use super::CheckpointEntry;
-use super::{LoggingReplicator, StateManager};
+use super::{
+    api_dispatcher, checkpoint_manager::active_providers, LoggingReplicator, StateManager,
+};
 use crate::kernel::{
-    checkpoint::await_all,
     named,
     status::Status,
     transaction::own,
@@ -404,17 +405,7 @@ impl IStateProviderManager for StateManager {
         let state_manager = self.shared();
         own(Box::pin(async move {
             let (lsn, metadata) = state_manager.checkpoints.take_prepared()?;
-            let work = metadata
-                .iter()
-                .filter(|(row, _)| row.mode == ProviderMode::Active)
-                .map(|(_, provider)| {
-                    let provider = provider.clone();
-                    let cancellation = cancellation.clone();
-                    Box::pin(async move { provider.perform_checkpoint(cancellation).await })
-                        as ApiFuture<'static, ()>
-                })
-                .collect();
-            await_all(work).await?;
+            api_dispatcher::perform_checkpoint(active_providers(&metadata), &cancellation).await?;
             state_manager
                 .perform_local_checkpoint(lsn, metadata, cancellation)
                 .await
@@ -423,17 +414,8 @@ impl IStateProviderManager for StateManager {
     fn complete_checkpoint(&self, cancellation: Cancellation) -> ApiFuture<'_, ()> {
         let state_manager = self.shared();
         own(Box::pin(async move {
-            let work = state_manager
-                .checkpoints
-                .completing_providers()?
-                .into_iter()
-                .map(|provider| {
-                    let cancellation = cancellation.clone();
-                    Box::pin(async move { provider.complete_checkpoint(cancellation).await })
-                        as ApiFuture<'static, ()>
-                })
-                .collect();
-            await_all(work).await?;
+            let providers = state_manager.checkpoints.completing_providers()?;
+            api_dispatcher::complete_checkpoint(providers.iter(), &cancellation).await?;
             state_manager.complete_local_checkpoint(cancellation).await
         }))
     }
@@ -550,16 +532,11 @@ impl IStateProviderManager for StateManager {
                 .copy_progress()
                 .ok_or_else(|| Status::InvalidOperation.error())?;
             state_manager.end_local_copy().await?;
-            let mut work = Vec::new();
-            for id in progress {
-                let provider = state_manager.metadata.entry(id)?.provider;
-                work.push(Box::pin(async move {
-                    provider
-                        .end_setting_current_state(Cancellation::default())
-                        .await
-                }) as ApiFuture<'static, ()>);
-            }
-            await_all(work).await?;
+            let providers = progress
+                .into_iter()
+                .map(|id| state_manager.metadata.entry(id).map(|entry| entry.provider))
+                .collect::<Result<Vec<_>>>()?;
+            api_dispatcher::end_setting_current_state(&providers).await?;
             *state_manager
                 .copy_progress
                 .lock()

@@ -98,9 +98,10 @@ pub trait IStateProvider2: std::any::Any + Send + Sync {
 
     /// Await open after initialize and before recovery/ready metadata publication.
     ///
-    /// Token is forwarded even where outer lifecycle supplies native None. Failure
-    /// prevents successful initialization and triggers close/abort cleanup for
-    /// already opened providers; it is not a recovered checkpoint.
+    /// Token is forwarded even where outer lifecycle supplies native None.
+    /// Checkpoint recovery opens active and deleted providers concurrently.
+    /// A failed aggregate Open drains all callbacks and aborts successful peers
+    /// without starting checkpoint completion or recovery.
     /// [Ordering](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/statemanager/StateManager.cpp#L4797-L4966).
     fn open(&self, cancellation: Cancellation) -> ApiFuture<'_, ()>;
     /// Await ordered role callback before manager publishes transition completion.

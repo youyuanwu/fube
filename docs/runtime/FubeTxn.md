@@ -41,6 +41,7 @@ and normal construction, never private engine hooks or queue resets.
 | Primary establishment and barrier scheduling | [Primary election](../../crates/libs/fube-txn/src/kernel/primary_election.rs), [group commit](../../crates/libs/fube-txn/src/kernel/group_commit_manager.rs) |
 | Dispatch, Apply, Unlock and visibility | [Dispatcher](../../crates/libs/fube-txn/src/kernel/log_records_dispatcher.rs), [operation processor](../../crates/libs/fube-txn/src/kernel/operation_processor.rs), [version manager](../../crates/libs/fube-txn/src/kernel/version.rs) |
 | Provider lifetime, name locks and routing | [State manager](../../crates/libs/fube-txn/src/kernel/state_manager.rs), [registration and replay](../../crates/libs/fube-txn/src/kernel/state_manager/registry.rs), [metadata manager](../../crates/libs/fube-txn/src/kernel/state_manager/metadata_manager.rs), [named dispatch](../../crates/libs/fube-txn/src/kernel/state_manager/provider.rs) |
+| Provider callback fan-out and failure cleanup | [State Manager API dispatcher](../../crates/libs/fube-txn/src/kernel/state_manager/api_dispatcher.rs) |
 | Checkpoints and retention | [Logging checkpoint manager](../../crates/libs/fube-txn/src/kernel/checkpoint_manager.rs), [State Manager checkpoint manager](../../crates/libs/fube-txn/src/kernel/state_manager/checkpoint_manager.rs), [size policy](../../crates/libs/fube-txn/src/kernel/log_truncation_manager.rs) |
 | Replica build | [Copy stream](../../crates/libs/fube-txn/src/kernel/copy_stream.rs), [secondary drain](../../crates/libs/fube-txn/src/kernel/secondary_drain_manager.rs) |
 
@@ -143,6 +144,15 @@ the next Operation does not undo it. A per-transaction guard rejects an
 overlap, duplicate pending Begin or orphan Operation/End before V1 assigns
 an LSN. It releases on rejection or publication, not quorum. Throttling
 applies to Begin and Operation; End and Barrier still use the ordinary queue.
+
+For both memory and KTL primaries, the [checkpoint manager](../../crates/libs/fube-txn/src/kernel/checkpoint_manager.rs)
+checks pressure before V1 assignment (`CheckpointManager.cpp:882-927`).
+The limit is `max(checkpoint_mb, min_log_mb) * throttle_factor` MiB.
+Only **above** that limit does a pending checkpoint or head truncation
+return `ServiceTooBusy`. Without either, the primary schedules aborts of
+old transactions instead of rejecting the write. Independently, more than
+300 MiB awaiting flush triggers the native writer-cache throttle. This is
+not reserved capacity or a guarantee against physical log exhaustion.
 
 The map links records at admission. The writer takes only the contiguous
 prefix, inserting a selected checkpoint at its barrier before draining later
@@ -349,14 +359,25 @@ name locks survive until Dispose. Secondary inserts and deletes retain their
 name lock through Unlock. A duplicate replay matches the original operation
 or commit LSN and returns no context without rewriting the stored LSN.
 
-Initialize children before parents and open parents before children.
-Ordinary insert replay publishes only after Recover and ChangeRole succeed;
+Initialize children before parents. For an incoming provider tree, complete
+the parent's Open before opening its children. Ordinary insert replay
+publishes only after Recover and ChangeRole succeed;
 failure after Open closes the provider immediately, with Abort as fallback.
 Full copy instead tracks each Open before recovery for terminal cleanup.
 Physical deletion waits for the [provider retirement frontier](#provider-retirement).
 Role None demotes active and then retained deleted providers before removing
 state from both sets. RemovingState is the final log record: subsequent
 Close or Abort still cleans up providers but must not append Closed.
+
+For aggregate callbacks, State Manager selects the providers and the API
+dispatcher starts the whole stage, drains it and returns the first error
+in provider order, not completion order. Prepare is synchronous and stops
+at the first failure. During checkpoint recovery, Open includes active and
+retained deleted providers, with active errors taking precedence. A failed
+Open aborts only successful peers, exactly once. After all Opens succeed,
+only active providers participate in any required Complete and then Recover.
+Each stage finishes before the next starts (`StateManager.cpp:3021-3058,3160-3210`,
+`ApiDispatcher.cpp:324-630`).
 
 ## Checkpoints, truncation and copy
 
@@ -569,6 +590,13 @@ Later flush requests extend the requested prefix without starting another
 drain. An epoch or Information record can share an LSN with a transaction;
 its own byte receipt still gates dispatch.
 
+Admission measures the marked byte end plus buffered and pending flush
+bytes, relative to the logical head. Requesting a flush transfers buffered
+bytes to pending; a marker retires those bytes as it advances the end.
+Neither writer handoff nor an outstanding receipt hides the backlog.
+Each Begin retains its physical position once assigned, including during
+recovery. An unpositioned Begin cannot qualify for an old-transaction abort.
+
 As in `LoggingReplicatorImpl.cpp:1279-1339`, a failed group reports the
 log error before settling flush waiters and dispatching failures. Earlier
 marked groups keep their success. Primary transactions still require Apply
@@ -597,8 +625,11 @@ checkpoint's replay start. The progress vector survives retirement of the
 original UpdateEpoch records.
 
 The marked TruncateHead changes the V2 head, not the KTL storage boundary.
-The drain keeps writing while it waits for stability to cover that record's
-LSN. Only then can the next nonempty batch publish the head through
+The primary requests group commit if stability does not yet cover that
+record's LSN. A pending marker, insufficient stability or a reader pinned
+before the selected head keeps truncation in progress for admission.
+Once eligible, truncation no longer throttles the next write: the drain
+needs a nonempty batch to publish the head through
 [KTL](FubeLog.md). After its marker succeeds, processed activities before
 the new head can be released. The standalone writer never initiates this
 policy on its own.
@@ -981,8 +1012,10 @@ As in SF `StateManager::OnServiceOpenAsync`, recover the registry first.
 Initialize children before parents using the recorded IDs and per-ID work
 directories. Open active and soft-deleted objects before completing any
 interrupted checkpoint on **active** objects, then recover their checkpoints.
-The Rust path runs callbacks sequentially within these stages. Unlike hosted
-recovery, this standalone API does not delete unreferenced provider directories.
+The same API dispatcher runs these stages for hosted and standalone recovery.
+Dropping a standalone Open cancels pending callback futures and aborts its
+successful peers before releasing the registry lock. Unlike hosted recovery,
+this standalone API does not delete unreferenced provider directories.
 
 `Operation::named` wraps provider metadata for log writes. Registry insert
 and remove operations use `Operation::insert_provider` and `remove_provider`.

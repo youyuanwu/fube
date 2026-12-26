@@ -9,7 +9,7 @@ use super::{
     status::Status,
 };
 use crate::{LogSettings, Result};
-use std::sync::Arc;
+use std::sync::{atomic::Ordering, Arc};
 
 pub(super) struct LogTruncationManager {
     checkpoint: u64,
@@ -52,18 +52,14 @@ impl LogTruncationManager {
         tail.saturating_sub(begin) > self.checkpoint
     }
 
-    pub(super) fn old_transactions(
-        &self,
-        tail: u64,
-        map: &TransactionMap,
-        position: impl Fn(&Arc<RecordNode>) -> Option<u64>,
-    ) -> Vec<Arc<RecordNode>> {
+    pub(super) fn old_transactions(&self, tail: u64, map: &TransactionMap) -> Vec<Arc<RecordNode>> {
         let Some(cutoff) = tail.checked_sub(self.checkpoint / 2) else {
             return Vec::new();
         };
         map.pending()
             .into_iter()
-            .take_while(|node| position(node).is_some_and(|pos| pos < cutoff))
+            // An unassigned or out-of-order Begin has no physical position yet.
+            .filter(|node| node.physical_position.load(Ordering::Acquire) < cutoff)
             .collect()
     }
 

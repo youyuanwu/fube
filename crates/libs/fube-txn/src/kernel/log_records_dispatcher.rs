@@ -6,10 +6,10 @@
 //! the queue; only independent transaction chains within a group overlap.
 
 use super::{
-    checkpoint::await_all, logging_replicator::Activity, operation_processor::OperationProcessor,
-    record::RecordKind, version::Completion,
+    logging_replicator::Activity, operation_processor::OperationProcessor, record::RecordKind,
+    transaction::own, version::Completion,
 };
-use crate::{ApiFuture, Result, TransactionId};
+use crate::{Result, TransactionId};
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::{Arc, Mutex},
@@ -125,18 +125,20 @@ impl LogRecordsDispatcher {
             Self::process_chain(processor, chains.next().unwrap()).await;
             return;
         }
-        let work = chains
-            .map(|chain| -> ApiFuture<'static, ()> {
+        let work: Vec<_> = chains
+            .map(|chain| {
                 let processor = processor.clone();
-                Box::pin(async move {
+                own(Box::pin(async move {
                     Self::process_chain(&processor, chain).await;
                     Ok(())
-                })
+                }))
             })
             .collect();
-        await_all(work)
-            .await
-            .expect("record errors are published on their activities");
+        for chain in work {
+            chain
+                .await
+                .expect("record errors are published on their activities");
+        }
     }
 
     async fn process_chain(processor: &OperationProcessor, chain: Vec<Arc<Activity>>) {
