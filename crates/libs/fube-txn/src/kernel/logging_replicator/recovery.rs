@@ -1,13 +1,13 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-//! RecoveryManager.cpp:524-649. Restore the same registry, transaction map
-//! and writer that will own the next ordered record, without resubmitting redo.
+//! RecoveryManager.cpp:349-649, LogRecordsMap.cpp:276-401. Recover into the
+//! live transaction map without resubmitting recovered records to the writer.
 
 use super::*;
 use crate::{
     kernel::{identity, memory_log::Checkpoint},
-    storage::{codec::logical_kind, PhysicalLogReader, RecordData, RecoveryInfo},
+    storage::{codec::logical_kind, PhysicalLogReader, RecordData, RecoveryInfo, RecoveryPlan},
 };
 
 impl Checkpoint {
@@ -51,17 +51,24 @@ impl Checkpoint {
 }
 
 impl LoggingReplicator {
-    pub(in crate::kernel) fn restore_log(
-        &self,
-        reader: &PhysicalLogReader<'_>,
-        info: &RecoveryInfo,
-    ) -> Result<Option<(i64, u64)>> {
+    pub(in crate::kernel) fn restore_progress(&self, plan: &RecoveryPlan<'_>) -> Result<()> {
+        let highest = plan.highest_transaction_id()?;
+        if highest > 0 {
+            identity::replay(highest)?;
+        }
+        let info = plan.info();
         self.map.set_covered(info.checkpoint_lsn);
-        let pending_head = self.restore_chains(reader, info)?;
         self.log.restore_progress(info.tail_lsn, &info.vector);
-        self.operations.reset_progress(info.tail_lsn, 0);
-        self.operations.advance_stable(info.stable_lsn);
-        Ok(pending_head)
+        self.operations
+            .reset_progress(info.tail_lsn, info.stable_lsn);
+        Ok(())
+    }
+
+    pub(in crate::kernel) async fn perform_recovery(
+        &self,
+        plan: &RecoveryPlan<'_>,
+    ) -> Result<Option<(i64, u64)>> {
+        self.restore_chains(plan, true).await
     }
 
     pub(in crate::kernel) async fn finish_recovery(
@@ -86,15 +93,15 @@ impl LoggingReplicator {
         Ok(())
     }
 
-    fn restore_chains(
+    pub(super) async fn restore_chains(
         &self,
-        reader: &PhysicalLogReader<'_>,
-        info: &RecoveryInfo,
+        plan: &RecoveryPlan<'_>,
+        replay_commits: bool,
     ) -> Result<Option<(i64, u64)>> {
+        let info = plan.info();
         let mut pending_head = None;
         let mut epoch = info.replay_epoch;
-        let mut highest = 0;
-        for physical in reader.records() {
+        for physical in plan.records() {
             let physical = physical?;
             let id = match physical.data {
                 RecordData::Begin { transaction_id, .. }
@@ -106,19 +113,17 @@ impl LoggingReplicator {
                     epoch = next;
                     continue;
                 }
-                // A selected V2 head need not have reached a stable KTL marker.
-                RecordData::TruncateHead { head, .. }
-                    if head == info.head && head.position > reader.start() =>
-                {
+                RecordData::Barrier(stable) if physical.position >= info.replay_start => {
+                    self.map.remove_stable(stable);
+                    continue;
+                }
+                RecordData::TruncateHead { head, .. } if plan.pending_head(head) => {
                     pending_head = Some((physical.lsn, head.position));
                     continue;
                 }
                 _ => continue,
             };
-            highest = highest.max(id);
-            if physical.position < info.replay_start
-                || matches!(physical.data, RecordData::Begin { single: true, .. })
-            {
+            if physical.position < info.replay_start {
                 continue;
             }
             let record = Record {
@@ -127,8 +132,13 @@ impl LoggingReplicator {
             };
             let node = RecordNode::new(record, Some(KernelTransaction::replay_object(id)), None)?;
             node.set_epoch(epoch);
-            self.map.admit(node)?;
+            self.map.admit(node.clone())?;
+            if replay_commits && node.is_enlisted() && node.record().is_commit() {
+                self.operations.process_recovered_commit(&node).await?;
+                self.state_manager.check_recovered_hierarchy()?;
+            }
         }
+        self.map.remove_stable(info.stable_lsn);
         let pending = self.map.pending();
         if pending.len() != info.pending.len()
             || pending.iter().any(|node| {
@@ -137,9 +147,6 @@ impl LoggingReplicator {
             })
         {
             return Err(Error::InvalidInput("missing recovered transaction Begin"));
-        }
-        if highest > 0 {
-            identity::replay(highest)?;
         }
         Ok(pending_head)
     }

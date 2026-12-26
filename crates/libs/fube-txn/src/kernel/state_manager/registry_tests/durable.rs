@@ -1940,7 +1940,36 @@ async fn change_handlers_rebuild_before_open_then_notify_once_per_recovered_comm
     disk.replace_provider(&inserted);
     let replica = disk.existing(&f).unwrap();
     f.providers.subscribe(replica.as_ref());
+    let decisions = Arc::new(Mutex::new(Vec::new()));
+    let captured = decisions.clone();
+    replica
+        .logging
+        .set_commit_callback(Some(Arc::new(move |tx| {
+            captured.lock().unwrap().push(tx);
+        })));
     replica.open(Cancellation::default()).await.unwrap();
+    replica.logging.set_commit_callback(None);
+    let decisions = std::mem::take(&mut *decisions.lock().unwrap());
+    assert_eq!(
+        decisions
+            .iter()
+            .map(|tx| (tx.get_transaction_id(), tx.get_commit_sequence_number()))
+            .collect::<Vec<_>>(),
+        [(16, -1), (13, 7), (12, 8), (14, 9), (15, 10)]
+    );
+    let ends = replica.logging.map.unstable();
+    assert_eq!(ends.len(), 1);
+    let end = &ends[0];
+    let decision: Arc<dyn TransactionBase> = end.transaction().unwrap();
+    assert!(Arc::ptr_eq(&decision, &decisions[2]));
+    let chain = end.constituents().unwrap();
+    assert_eq!(chain.len(), 2);
+    for node in chain {
+        let operation: Arc<dyn TransactionBase> = node.transaction().unwrap();
+        assert!(!Arc::ptr_eq(&decision, &operation));
+        assert_eq!(operation.get_commit_sequence_number(), 8);
+        assert!(node.context().is_none());
+    }
     assert_eq!(
         f.providers.changes(),
         [
@@ -2143,6 +2172,60 @@ async fn rejected_primary(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_unlock_failure_drains_the_mapped_chain_and_stops_before_notification() {
+    use crate::kernel::point_provider::PointEvent;
+
+    let f = Fixture::start().await;
+    let disk = Disk::interrupted(f.runtime.identity().0);
+    disk.replace_provider(&StateManager::new_row(
+        8,
+        "fabric:/next".into(),
+        "fixture".into(),
+        None,
+        0,
+    ));
+    let replica = disk.existing(&f).unwrap();
+    let providers = f.providers.clone();
+    replica
+        .logging
+        .set_commit_callback(Some(Arc::new(move |tx| {
+            assert_eq!(tx.get_transaction_id(), 13);
+            let point = &providers.state.lock().unwrap().objects[NAME].point;
+            point.inject_unlock(Err(Error::InvalidInput("first Unlock failed")));
+            point.inject_unlock(Err(Error::InvalidInput("second Unlock failed")));
+        })));
+    assert!(matches!(
+        replica.open(Cancellation::default()).await,
+        Err(Error::InvalidInput("first Unlock failed"))
+    ));
+    assert_eq!(replica.logging.notifications(), [(13, 6)]);
+    assert!(replica.logging.faults.reported().is_empty());
+    let events = f.providers.state.lock().unwrap().objects[NAME]
+        .point
+        .events();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(
+                event,
+                PointEvent::Unlock {
+                    transaction: 12,
+                    ..
+                }
+            ))
+            .count(),
+        2
+    );
+    let log = disk.log();
+    let reader = disk.reader(&log);
+    let Recovery::Replay(plan) = reader.recover().unwrap() else {
+        panic!()
+    };
+    assert!(plan.info().complete_checkpoint.is_none());
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn durable_redo_latches_apply_failure_and_unlocks_the_spanning_chain_without_reporting() {
     use crate::kernel::point_provider::PointEvent;
 
@@ -2227,6 +2310,7 @@ async fn provider_failure_aborts_opened_objects_without_marking_completion() {
     providers.state.lock().unwrap().fail_recover = true;
     let runtime = rejected_primary(&disk, providers.clone(), OpenMode::Existing, 2).await;
     assert!(runtime.get_last_committed_sequence_number().is_err());
+    assert!(runtime.logging.map.pending().is_empty());
     assert_eq!(
         providers
             .state

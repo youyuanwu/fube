@@ -319,9 +319,9 @@ receive an existing per-ID work directory at Initialize.
 
 State Manager calls its own Apply, Unlock, checkpoint and copy methods
 directly for the reserved provider ID. Substitute registry and local
-callbacks exist only in controlled tests. Hosted recovery supplies the
-operation processor for commit notifications; standalone recovery replays
-provider operations without notifying an unrelated live replica.
+callbacks exist only in controlled tests. Hosted replay belongs to logging,
+not State Manager Open. Standalone recovery replays provider operations
+without notifying an unrelated live replica.
 Its metadata manager owns the provider ID index, pending and deleted rows,
 child staging, checkpoint rows and name locks. The separate list of successful
 Opens determines which providers still need Close or Abort.
@@ -756,18 +756,23 @@ construction nor opens recovered providers a second time.
 As in `TransactionalReplicator.cpp:257-335`, the transactional replicator
 coordinates log discovery, State Manager Open and recovery. It keeps the KTL
 container locked throughout. The [logging replicator](../../crates/libs/fube-txn/src/kernel/logging_replicator/recovery.rs)
-restores the selected checkpoint, epoch,
-progress vector, tail and stable frontier before continuing the log. It
-rebuilds transaction links from the replay range without dispatching old
-records as new writes. The resumed writer retains pending Begin positions
+restores the epoch, progress vector, tail, stable frontier and transaction
+ID high-water mark before opening providers. The State Manager restores its
+registry, opens providers and completes and recovers their checkpoints.
+Only then does logging rebuild transaction links and process enlisted
+decisions in one forward pass, without submitting old records as new writes.
+The resumed writer retains pending Begin positions
 for the next checkpoint. A selected but not yet reclaimed head still waits
 for stability and a marker.
 
 Providers initialize against the same transactional replicator during recovery.
-They share its registry, transaction manager and version manager. After
-Complete and Recover, hosted and standalone recovery use the [operation
-processor](../../crates/libs/fube-txn/src/kernel/operation_processor.rs)
-for the same commit-LSN assignment, Apply and Unlock as live records. A
+They share its registry, transaction manager and version manager. Hosted
+recovery uses the same mapped Begin, Operation and End objects for
+[Apply, Unlock and notification](../../crates/libs/fube-txn/src/kernel/operation_processor.rs)
+as live processing. A covered decision can notify without assigning a
+commit LSN; an End whose Begin precedes the replay range is not enlisted.
+Unlike native parallel dispatch, hosted recovery processes decisions
+serially. It drains returned contexts even when Apply or Unlock fails. A
 recovery callback error latches the first service error without reporting
 a partition fault. Only after success does hosted Open mark a missing CompleteCheckpoint
 and append Recovered. A provider failure aborts opened objects and leaves the

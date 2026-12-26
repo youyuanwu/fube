@@ -2,7 +2,7 @@
 // Licensed under the MIT License.
 
 //! StateManager.cpp:2421-2750,2982-3060,3160-3210,3462-3482,3524-3584.
-//! Hosted and standalone State Managers share checkpoint restoration and redo.
+//! Hosted and standalone State Managers share checkpoint restoration.
 
 use super::{Metadata, MetadataManager, Provider, ProviderMode, StateManager};
 use crate::{
@@ -53,8 +53,17 @@ impl RecoveredProviders {
         };
         recovered
             .manager
-            .recover_providers(plan, !recovered._checkpoint.initialized_empty, None)
+            .recover_providers(plan, !recovered._checkpoint.initialized_empty)
             .await?;
+        for batch in plan.commits() {
+            OperationProcessor::process_streamed_batch(
+                &recovered.manager,
+                ApplyContext::RecoveryRedo,
+                batch?,
+            )
+            .await?;
+            recovered.manager.check_recovered_hierarchy()?;
+        }
         Ok(recovered)
     }
 
@@ -101,6 +110,7 @@ impl StateManager {
         &self,
         plan: &RecoveryPlan<'_>,
     ) -> Result<StateManagerCheckpoint> {
+        self.ensure_replica_folder()?;
         let files = StateManagerCheckpoint::recover(
             &self.work_folder,
             self.identity.0,
@@ -108,15 +118,13 @@ impl StateManager {
             plan,
         )?;
         self.metadata.restore(files.metadata().to_vec())?;
+        self.remove_unreferenced(&files)?;
         Ok(files)
     }
 
     // StateManager.cpp:3572,5443. Only the hosted replica owns this directory.
     // A provider inserted after the checkpoint must start clean on redo.
-    pub(in crate::kernel) fn remove_unreferenced(
-        &self,
-        files: &StateManagerCheckpoint,
-    ) -> Result<()> {
+    fn remove_unreferenced(&self, files: &StateManagerCheckpoint) -> Result<()> {
         files.check_directory(&self.work_folder)?;
         for entry in std::fs::read_dir(&self.work_folder)? {
             let entry = entry?;
@@ -134,26 +142,18 @@ impl StateManager {
         &self,
         plan: &RecoveryPlan<'_>,
         rebuilt: bool,
-        processor: Option<&OperationProcessor>,
     ) -> Result<()> {
         let mut worker = self.worker.clone();
         worker.completing_copy = plan.completing_first_checkpoint()?;
         self.restore_checkpoint(plan.info().complete_checkpoint.is_none(), rebuilt, &worker)
-            .await?;
-        for batch in plan.commits() {
-            let batch = batch?;
-            let (id, commit) = batch.decision();
-            let single =
-                OperationProcessor::process_streamed_batch(self, ApplyContext::RecoveryRedo, batch)
-                    .await?;
-            if let Some(processor) = processor {
-                processor.notify_recovered_commit(id, commit, single)?;
-            }
-            if self.metadata.has_staged() {
-                return Err(Error::InvalidInput(
-                    "incomplete recovered provider hierarchy",
-                ));
-            }
+            .await
+    }
+
+    pub(in crate::kernel) fn check_recovered_hierarchy(&self) -> Result<()> {
+        if self.metadata.has_staged() {
+            return Err(Error::InvalidInput(
+                "incomplete recovered provider hierarchy",
+            ));
         }
         Ok(())
     }

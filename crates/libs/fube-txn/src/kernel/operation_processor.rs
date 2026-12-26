@@ -17,7 +17,7 @@ use super::{
 use crate::{
     internal::IStateProviderManager, storage::RecoveryOperation, ApplyContext, Error,
     ITransactionChangeHandler, ITransactionalReplicator, OperationContext, OperationData, Result,
-    SequenceNumber, Transaction, TransactionBase,
+    SequenceNumber, Transaction,
 };
 use std::sync::{
     atomic::{AtomicI64, Ordering},
@@ -162,7 +162,7 @@ pub(super) struct OperationProcessor {
     commit_callback: Mutex<Option<CommitCallback>>,
 }
 
-// Recovery and rollback stream one operation at a time. Keep transaction
+// Standalone recovery and rollback stream one operation at a time. Keep transaction
 // locks, not the decoded payloads, through the commit's last Unlock.
 struct StreamedContexts<'a> {
     state_manager: &'a StateManager,
@@ -171,7 +171,7 @@ struct StreamedContexts<'a> {
 }
 
 struct Applied {
-    transaction: Arc<KernelTransaction>,
+    _transaction: Arc<KernelTransaction>,
     context: Option<Arc<dyn OperationContext>>,
 }
 
@@ -228,7 +228,7 @@ impl OperationProcessor {
         let _previous = std::mem::replace(&mut *self.change_handler.lock().unwrap(), handler);
     }
 
-    fn notify_commit(&self, decision: impl FnOnce() -> Result<Arc<dyn Transaction>>) -> Result<()> {
+    fn notify_commit(&self, node: &RecordNode) -> Result<()> {
         let handler = self.change_handler.lock().unwrap().clone();
         if let Some(handler) = handler {
             let source = self
@@ -236,34 +236,34 @@ impl OperationProcessor {
                 .as_ref()
                 .and_then(Weak::upgrade)
                 .ok_or_else(|| Status::ObjectClosed.error())?;
-            handler.on_transaction_committed(source.as_ref(), decision()?.as_ref())?;
+            let decision = node
+                .transaction()
+                .ok_or_else(|| Status::InvalidOperation.error())?;
+            handler.on_transaction_committed(source.as_ref(), decision.as_ref())?;
+        }
+        #[cfg(test)]
+        {
+            self.notifications.lock().unwrap().push((
+                node.transaction_id().expect("transaction notification"),
+                node.lsn(),
+            ));
+            let callback = self.commit_callback.lock().unwrap().clone();
+            if let Some(callback) = callback {
+                callback(node.transaction().expect("notification owns transaction"));
+            }
         }
         Ok(())
     }
 
-    pub(super) fn notify_recovered_commit(
-        &self,
-        id: crate::TransactionId,
-        commit: Option<SequenceNumber>,
-        single: Option<Arc<KernelTransaction>>,
-    ) -> Result<()> {
-        self.notify_commit(|| {
-            if let Some(single) = single {
-                return Ok(single);
-            }
-            // A multi-operation End has its own transaction, distinct
-            // from the constituents passed to Apply.
-            let decision = KernelTransaction::replay_object(id);
-            if let Some(lsn) = commit {
-                decision.set_commit_sequence_number(lsn)?;
-            }
-            Ok(decision)
-        })
-        .map_err(|error| {
-            self.state_manager
-                .faults
-                .process_service_error(ProcessingRole::Recovery, error)
-        })
+    pub(super) async fn process_recovered_commit(&self, node: &Arc<RecordNode>) -> Result<()> {
+        let role = ProcessingRole::Recovery;
+        let fault = |error| self.state_manager.faults.process_service_error(role, error);
+        let apply = self.apply(node, role).await.map_err(fault);
+        // Failed Open has no subsequent live processing to release leftover slots.
+        let unlock = self.unlock_chain(node, true).map_err(fault);
+        apply?;
+        unlock?;
+        self.notify_commit(node).map_err(fault)
     }
 
     pub(super) fn role(&self) -> ProcessingRole {
@@ -371,7 +371,7 @@ impl OperationProcessor {
         state_manager: &StateManager,
         context: ApplyContext,
         batch: impl Iterator<Item = Result<RecoveryOperation>>,
-    ) -> Result<Option<Arc<KernelTransaction>>> {
+    ) -> Result<()> {
         let role = match context {
             ApplyContext::RecoveryRedo => ProcessingRole::Recovery,
             ApplyContext::SecondaryFalseProgress => ProcessingRole::Secondary,
@@ -382,11 +382,9 @@ impl OperationProcessor {
             role,
             pending: Vec::new(),
         };
-        let mut single = false;
         for item in batch {
             let item = item?;
             let transaction = KernelTransaction::replay_object(item.transaction_id);
-            single = context == ApplyContext::RecoveryRedo && item.lsn == item.commit_lsn;
             let returned = Self::apply_operation(
                 state_manager,
                 context,
@@ -403,13 +401,11 @@ impl OperationProcessor {
             .await
             .map_err(|error| state_manager.faults.process_service_error(role, error))?;
             contexts.pending.push(Applied {
-                transaction,
+                _transaction: transaction,
                 context: returned,
             });
         }
-        let decision = single.then(|| contexts.pending[0].transaction.clone());
-        contexts.unlock()?;
-        Ok(decision)
+        contexts.unlock()
     }
 
     async fn apply(&self, node: &Arc<RecordNode>, role: ProcessingRole) -> Result<()> {
@@ -490,30 +486,21 @@ impl OperationProcessor {
         ) {
             return Ok(());
         }
+        self.unlock_chain(node, false)?;
+        if node.record().is_commit() {
+            self.notify_commit(node)?;
+        }
+        Ok(())
+    }
+
+    fn unlock_chain(&self, node: &Arc<RecordNode>, drain_on_error: bool) -> Result<()> {
         if node.lsn() > self.map.covered_prefix() {
             let chain = node.constituents()?;
             Self::unlock_operations(
                 &self.state_manager,
                 chain.iter().filter_map(|record| record.take_context()),
-                false,
+                drain_on_error,
             )?;
-        }
-        if node.record().is_commit() {
-            self.notify_commit(|| {
-                node.transaction()
-                    .ok_or_else(|| Status::InvalidOperation.error())
-            })?;
-            #[cfg(test)]
-            {
-                self.notifications.lock().unwrap().push((
-                    node.transaction_id().expect("transaction notification"),
-                    node.lsn(),
-                ));
-                let callback = self.commit_callback.lock().unwrap().clone();
-                if let Some(callback) = callback {
-                    callback(node.transaction().expect("notification owns transaction"));
-                }
-            }
         }
         Ok(())
     }
@@ -526,8 +513,7 @@ impl OperationProcessor {
         let mut result = Ok(());
         for context in contexts {
             result = result.and(state_manager.unlock(context.as_ref()));
-            // Live records retain untouched slots. A streamed batch
-            // has no other owner to release later contexts on failure.
+            // Only live processing retains untouched slots for later cleanup.
             if result.is_err() && !drain_on_error {
                 break;
             }

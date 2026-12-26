@@ -38,7 +38,7 @@ impl State {
         if reader.start() != 0 {
             let tail = reader.read_previous(reader.end())?.ok_or_else(invalid)?;
             let mut info = reader.discover(tail)?;
-            return Self::restore(reader, reader.start(), &mut info);
+            return Self::restore(reader, reader.start(), &mut info).map(|(state, _)| state);
         }
         let mut state = Self::default();
         for record in reader.records() {
@@ -59,7 +59,7 @@ impl State {
         reader: &PhysicalLogReader<'_>,
         start: u64,
         info: &mut RecoveryInfo,
-    ) -> Result<Self> {
+    ) -> Result<(Self, i64)> {
         Self::restore_at(reader, start, info, reader.end())
     }
 
@@ -70,7 +70,7 @@ impl State {
         start: u64,
         info: &mut RecoveryInfo,
         boundary: u64,
-    ) -> Result<Self> {
+    ) -> Result<(Self, i64)> {
         use RecordData::*;
         let mut state = Self::default();
         let mut records = reader.records_from(start);
@@ -92,8 +92,10 @@ impl State {
         let mut found_end = false;
         let mut complete = None;
         let mut retained = None;
+        let mut highest = 0;
         for record in records {
             let record = record?;
+            highest = highest.max(record.data.transaction_id().unwrap_or(0));
             if record.position == boundary {
                 retained = Some(state.clone());
             }
@@ -132,11 +134,10 @@ impl State {
         {
             return Err(invalid());
         }
-        if boundary == reader.end() {
-            Ok(state)
-        } else {
-            retained.ok_or_else(invalid)
+        if boundary != reader.end() {
+            state = retained.ok_or_else(invalid)?;
         }
+        Ok((state, highest))
     }
 
     // TruncateTailManager.cpp:82-138,537-789. Stop at the *last* record
@@ -179,7 +180,7 @@ impl State {
         if info.complete_checkpoint.is_none() || target < info.checkpoint_lsn {
             return Err(Error::InvalidInput("invalid V2 tail checkpoint boundary"));
         }
-        let mut state = Self::restore_at(reader, reader.start(), &mut info, cut)?;
+        let (mut state, _) = Self::restore_at(reader, reader.start(), &mut info, cut)?;
         if target < info.stable_lsn {
             return Err(Error::InvalidInput("cannot truncate stable V2 history"));
         }

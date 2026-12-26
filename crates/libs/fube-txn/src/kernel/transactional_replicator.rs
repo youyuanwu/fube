@@ -364,8 +364,8 @@ impl TransactionalReplicator {
         Ok(())
     }
 
-    // Run on a blocking worker. The recovery plan borrows the locked log
-    // until the State Manager has finished provider recovery and redo.
+    // Run on a blocking worker. The plan borrows the locked log through
+    // State Manager Open and logging replicator replay.
     async fn open_durable(&self, mode: OpenMode) -> Result<()> {
         let state = &self.state_manager;
         let (container, stream) = self.log_files().open(&state.work_folder, mode)?;
@@ -385,19 +385,18 @@ impl TransactionalReplicator {
         };
 
         let info = plan.info();
-        state.ensure_replica_folder()?;
-        let files = state.recover_registry(&plan)?;
-        let pending_head = self.logging.restore_log(&reader, info)?;
+        self.logging.restore_progress(&plan)?;
         let completed = Checkpoint::recovered(&reader, info)?;
-        state.remove_unreferenced(&files)?;
+        let files = state.recover_registry(&plan)?;
         self.open_for_callbacks();
         // Abort failed callbacks before releasing either exclusive lock.
         state
-            .recover_providers(
-                &plan,
-                !files.initialized_empty,
-                Some(&self.logging.operations),
-            )
+            .recover_providers(&plan, !files.initialized_empty)
+            .await
+            .inspect_err(|_| self.abort_open())?;
+        let pending_head = self
+            .logging
+            .perform_recovery(&plan)
             .await
             .inspect_err(|_| self.abort_open())?;
 

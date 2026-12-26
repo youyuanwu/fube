@@ -58,6 +58,7 @@ pub struct RecoveryInfo {
 pub struct RecoveryPlan<'a> {
     reader: &'a PhysicalLogReader<'a>,
     info: RecoveryInfo,
+    highest_transaction_id: TransactionId,
 }
 
 /// One committed operation. A multi-operation transaction shares one commit LSN.
@@ -85,9 +86,13 @@ impl PhysicalLogReader<'_> {
             return Ok(Recovery::RemovingState);
         }
         let mut info = self.discover(tail)?;
-        let state = State::restore(self, info.head.position, &mut info)?;
+        let (state, highest_transaction_id) = State::restore(self, info.head.position, &mut info)?;
         info.pending = state.pending;
-        Ok(Recovery::Replay(RecoveryPlan { reader: self, info }))
+        Ok(Recovery::Replay(RecoveryPlan {
+            reader: self,
+            info,
+            highest_transaction_id,
+        }))
     }
 
     pub(super) fn discover(&self, tail: PhysicalRecord) -> Result<RecoveryInfo> {
@@ -190,6 +195,17 @@ impl PhysicalLogReader<'_> {
     }
 }
 
+impl RecordData {
+    pub(super) fn transaction_id(&self) -> Option<TransactionId> {
+        match self {
+            Self::Begin { transaction_id, .. }
+            | Self::Operation { transaction_id, .. }
+            | Self::End { transaction_id, .. } => Some(*transaction_id),
+            _ => None,
+        }
+    }
+}
+
 impl RecoveryInfo {
     pub(super) fn observe(&mut self, record: &PhysicalRecord, epoch: &mut Epoch) -> Result<()> {
         use RecordData::*;
@@ -254,6 +270,30 @@ impl RecoveryPlan<'_> {
         self.info
     }
 
+    pub(crate) fn highest_transaction_id(&self) -> Result<TransactionId> {
+        let mut highest = self.highest_transaction_id;
+        // A selected head may still await physical reclamation. Its retained
+        // prefix also contributes to the hosted replica's identity frontier.
+        if self.reader.start() < self.info.head.position {
+            for record in self.reader.records() {
+                let record = record?;
+                if record.position >= self.info.head.position {
+                    break;
+                }
+                highest = highest.max(record.data.transaction_id().unwrap_or(0));
+            }
+        }
+        Ok(highest)
+    }
+
+    pub(crate) fn records(&self) -> impl Iterator<Item = Result<PhysicalRecord>> + '_ {
+        self.reader.records_from(self.info.head.position)
+    }
+
+    pub(crate) fn pending_head(&self, head: LogHead) -> bool {
+        head == self.info.head && head.position > self.reader.start()
+    }
+
     pub(crate) fn completing_first_checkpoint(&self) -> Result<bool> {
         Ok(self.info.complete_checkpoint.is_none()
             && self
@@ -291,7 +331,7 @@ impl RecoveryPlan<'_> {
                         transaction_id,
                         single: true,
                         operation,
-                    } => (transaction_id, Some(operation), Vec::new()),
+                    } if !covered => (transaction_id, Some(operation), Vec::new()),
                     Begin {
                         transaction_id,
                         single: false,
@@ -313,7 +353,7 @@ impl RecoveryPlan<'_> {
                         committed,
                     } => {
                         let chain = pending.remove(&transaction_id);
-                        if !committed || (covered && chain.is_none()) {
+                        if !committed || covered {
                             return None;
                         }
                         let Some(chain) = chain else {
@@ -327,12 +367,8 @@ impl RecoveryPlan<'_> {
                     reader: self.reader,
                     transaction_id,
                     commit_lsn: record.lsn,
-                    single: if covered { None } else { single },
-                    positions: if covered {
-                        Positions::Covered
-                    } else {
-                        Positions::Redo(positions.into_iter())
-                    },
+                    single,
+                    positions: Positions::Redo(positions.into_iter()),
                 }))
             })
     }
@@ -341,9 +377,6 @@ impl RecoveryPlan<'_> {
 // Forward replay collects positions until End; undo follows parent links
 // directly, including any constituents before the retained tail.
 enum Positions {
-    // A decision inside the replay range can be eligible for Unlock
-    // notification without having any provider operations to redo.
-    Covered,
     Redo(std::vec::IntoIter<u64>),
     Undo(Option<u64>),
 }
@@ -356,16 +389,6 @@ pub(crate) struct ReplayBatch<'a> {
     positions: Positions,
 }
 
-impl ReplayBatch<'_> {
-    // Covered decisions still notify, but Apply never assigned a commit LSN.
-    pub(crate) fn decision(&self) -> (TransactionId, Option<i64>) {
-        (
-            self.transaction_id,
-            (!matches!(self.positions, Positions::Covered)).then_some(self.commit_lsn),
-        )
-    }
-}
-
 impl Iterator for ReplayBatch<'_> {
     type Item = Result<RecoveryOperation>;
 
@@ -374,7 +397,6 @@ impl Iterator for ReplayBatch<'_> {
             Ok((self.commit_lsn, operation))
         } else {
             let position = match &mut self.positions {
-                Positions::Covered => return None,
                 Positions::Redo(chain) => chain.next()?,
                 Positions::Undo(parent) => parent.take()?,
             };

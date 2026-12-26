@@ -63,13 +63,15 @@ impl LoggingReplicator {
         let Recovery::Replay(plan) = reader.recover()? else {
             return Err(Error::Closed.uncertain());
         };
-        let info = plan.into_info();
-        if info.tail_lsn != target || info.complete_checkpoint.is_none() {
+        if plan.info().tail_lsn != target || plan.info().complete_checkpoint.is_none() {
             return Err(Error::InvalidInput("invalid V2 rollback boundary").uncertain());
         }
         self.map.reuse();
         self.dispatcher.reset();
-        let pending_head = self.restore_log(&reader, &info)?;
+        self.restore_progress(&plan)?;
+        // The retained prefix was already applied before undoing the suffix.
+        let pending_head = self.restore_chains(&plan, false).await?;
+        let info = plan.into_info();
         self.operations.advance_stable(target);
         let writer = AsyncPhysicalLogWriter::resume(container, id).await?;
         self.log
