@@ -202,7 +202,10 @@ enum Action {
         previous: NativeReplicaSetConfiguration,
         new_role: Option<ReplicaRole>,
     },
-    Build(NativeReplicaDescriptor),
+    Build {
+        replica: NativeReplicaDescriptor,
+        retry: bool,
+    },
     Remove(NativeReplicaDescriptor),
     Role(ReplicaRole),
     Epoch(fube_runtime::Epoch),
@@ -215,6 +218,7 @@ struct Command {
 struct Pending {
     action: &'static str,
     request: ProxyRequest,
+    retry: bool,
     result: oneshot::Sender<Result<()>>,
 }
 
@@ -537,6 +541,16 @@ impl Host {
         self.request(Action::RemoveReplica(NativeProxyFlags::DROP))
             .await
     }
+    /// Send one Build frame when the first failure reply must be observed.
+    /// A retransmission can start cleanup and revoke that reply. Use
+    /// [`Self::build`] for the subsequent cleanup and rebuild.
+    pub async fn build_once(&self, replica: NativeReplicaDescriptor) -> Result<()> {
+        self.request(Action::Build {
+            replica,
+            retry: false,
+        })
+        .await
+    }
     pub async fn build(
         &self,
         peer: NativeReplicaDescriptor,
@@ -544,7 +558,7 @@ impl Host {
     ) -> Result<()> {
         tokio::select! {
             biased;
-            result = self.request(Action::Build(peer.clone())) => result,
+            result = self.request(Action::Build { replica: peer.clone(), retry: true }) => result,
             _ = cancellation.cancelled() => {
                 // Native Remove while Build is busy signals its advisory
                 // cancellation. No completed-disposal or rollback is claimed.
@@ -838,6 +852,7 @@ async fn serve(
                 }
                 assert!(pending.len() < 32, "model native command bound");
                 let closing = matches!(command.action, Action::Close);
+                let mut retransmit = true;
                 let mut request = match command.action { Action::Open | Action::OpenIdle | Action::Close | Action::RemoveReplica(_) => local.as_ref().unwrap().clone(), _ => control(local.as_ref().unwrap()) };
                 let action = match command.action {
                     Action::Open => {
@@ -903,7 +918,11 @@ async fn serve(
                         request.unit.target = cc as i32;
                         "UpdateConfiguration"
                     },
-                    Action::Build(replica) => { request.remote.0.push(peer(replica, &request.local.version)); "ReplicatorBuildIdleReplica" },
+                    Action::Build { replica, retry } => {
+                        retransmit = retry;
+                        request.remote.0.push(peer(replica, &request.local.version));
+                        "ReplicatorBuildIdleReplica"
+                    },
                     Action::Remove(replica) => { request.remote.0.push(peer(replica, &request.local.version)); "ReplicatorRemoveIdleReplica" },
                     Action::Role(role) => {
                         request.local.current_role = native_role(role); request.local.state = NativeReplicaState::Ready;
@@ -928,11 +947,13 @@ async fn serve(
                 };
                 send(&connection, action, &request).await.unwrap();
                 if closing { let _ = events.send(HostEvent::CloseFrameSent); }
-                if !command.result.is_closed() { pending.push(Pending { action, request, result: command.result }); }
+                if !command.result.is_closed() { pending.push(Pending { action, request, retry: retransmit, result: command.result }); }
             }
             _ = retry.tick(), if !pending.is_empty() => {
                 pending.retain(|p| !p.result.is_closed());
-                for call in &pending { send(&connection, call.action, &call.request).await.unwrap(); }
+                for call in pending.iter().filter(|call| call.retry) {
+                    send(&connection, call.action, &call.request).await.unwrap();
+                }
             }
         }
     }

@@ -678,17 +678,21 @@ impl Fixture {
             root.get(name).is_err(),
             "first-cache is not active metadata"
         );
+        self.commit_and_wait_for_idle_barrier(&tx).await;
+        assert_eq!(root.get(name).unwrap().get_name(), name);
+    }
+    async fn commit_and_wait_for_idle_barrier(&self, tx: &Transaction) {
         tx.commit().await.unwrap();
         tx.dispose().unwrap();
         let committed = tx.get_commit_sequence_number();
         // Settle both the commit barrier and its idle stability advertisement
-        // before the next cached Add samples the tail.
+        // before the next operation checks that no LSN was assigned.
         until(|| {
-            root.get_last_stable_sequence_number()
+            self.owner
+                .get_last_stable_sequence_number()
                 .is_ok_and(|stable| stable >= committed + 2)
         })
         .await;
-        assert_eq!(root.get(name).unwrap().get_name(), name);
     }
     async fn write(&self, name: &str, markers: &[u8], bytes: usize) {
         let root = &self.owner;
@@ -1037,10 +1041,12 @@ async fn public_controls_and_progress_error(delegating: bool) {
         .calls
         .fail_after_build
         .store(true, Ordering::Release);
-    let first = primary
-        .host
-        .build(descriptor.clone(), Cancellation::default())
-        .await;
+    let first = primary.host.build_once(descriptor.clone()).await;
+    assert_eq!(
+        first.unwrap_err().native_code(),
+        Some(0x80004005u32 as i32 as i64),
+        "only the public observer rejected actual completed Build"
+    );
     let second = primary
         .host
         .build(descriptor.clone(), Cancellation::default())
@@ -1068,10 +1074,6 @@ async fn public_controls_and_progress_error(delegating: bool) {
     let callbacks = primary.providers.events.clone();
     drop(primary.host);
     drop(idle.host);
-    assert!(
-        first.is_err(),
-        "only the public observer rejected actual completed Build"
-    );
     assert!(second.is_ok());
     let build_rows: Vec<_> = retry_trace
         .iter()
