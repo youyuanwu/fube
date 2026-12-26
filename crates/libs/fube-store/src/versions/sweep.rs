@@ -101,15 +101,13 @@ impl<K> VersionIndex<K> {
         let manager = &self.consolidation;
         // SweepEnumerator.h:97-111 skips the newest delta. Count it, active
         // and frozen rows and snapshots for pressure, but never sweep them.
-        std::iter::once((&manager.consolidated, Consolidated))
-            .chain(
-                manager
-                    .deltas
-                    .iter()
-                    .rev()
-                    .enumerate()
-                    .map(|(i, rows)| (rows, if i == 0 { LatestDelta } else { Consolidated })),
-            )
+        std::iter::once((manager.consolidated.as_ref(), Consolidated))
+            .chain(manager.deltas.iter().rev().enumerate().map(|(i, rows)| {
+                (
+                    rows.as_ref(),
+                    if i == 0 { LatestDelta } else { Consolidated },
+                )
+            }))
             .chain(
                 std::iter::once(&self.differential)
                     .chain(manager.frozen.as_deref())

@@ -8,7 +8,7 @@ mod metadata;
 mod metadata_file;
 mod writer;
 
-pub(crate) use metadata::CopySnapshot;
+pub(crate) use metadata::{CopySnapshot, DeltaFile, MergePlan, PostMerge};
 pub use metadata::{MetadataManager, MetadataTable};
 pub use metadata_file::FileMetadata;
 pub(crate) use metadata_file::Manifest;

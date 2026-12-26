@@ -148,13 +148,18 @@ pending delta in that order (`Store.h:1799-1864,4265-4286`). Reads continue
 through the active differential, pinned snapshot, frozen delta, older deltas
 and consolidated state. A visible tombstone ends the search.
 
-Perform moves pinned previous versions into the snapshot container. Every
-third delta, including empty deltas, triggers synchronous in-memory
-consolidation (`Constants.h:47`, `ConsolidationManager.h:130-169`). Fube
-updates only affected keys in its ordered base map. Before discarding older
-versions it retains the newest version required by each reader, including
-file-backed values. For persisted stores this is also when the
-[file merge policy](#checkpoint-file-compaction) runs.
+Perform moves pinned previous versions into the snapshot container and
+appends the frozen delta. With at least three deltas, including empty ones,
+it starts one [background consolidation](../../crates/libs/fube-store/src/consolidation.rs)
+per store if none is running (`Store.h:3212-3367`, `ConsolidationManager.h:74-155,373-437`).
+The worker captures the base and an immutable prefix of deltas, folds them
+in order and asks V2 which displaced versions snapshots need. Persisted
+stores also run the [file merge policy](#checkpoint-file-compaction).
+The worker swaps in the new base and retained snapshots under the store
+lock, leaving later deltas, any pending Prepare and active writes in place.
+The next Perform that observes completion consumes the result or propagates
+the worker error. It never waits for a running fold. Copy reset and shutdown
+cancel and join the worker before reusing or releasing the directory.
 Volatile Perform builds the ordered live copy image without the new active
 differential. Complete publishes it. Later writes cannot enter that image.
 
@@ -296,7 +301,7 @@ complete any interrupted publication before Recover, as described below.
 
 Prepare freezes changed keys and tombstones at the checkpoint horizon.
 Perform stages only that delta outside the store lock without re-encoding
-application values, then consolidates in memory. Complete validates the
+application values, then schedules consolidation if due. Complete validates the
 selected checkpoint files and publishes the metadata. Recovery and
 secondary redo below the provider checkpoint are
 skipped by **commit** LSN, not operation LSN. An equal commit LSN violates
@@ -344,9 +349,10 @@ Close, Abort and RemoveState cancel it. The task holds no strong store
 reference while sleeping. It yields between batches of 256 rows and checks
 cancellation under the store lock before touching another batch.
 
-Complete attaches the published value file and extent to each new live
-version, including winners moved by compaction. The bytes stay resident
-initially. As in `ConsolidationManager.h:624-695,1139-1155` and
+Perform attaches each synced delta file and extent to its live versions
+before consolidation. Compaction binds relocated winners to the merged
+file. Complete checks file identity and reuses the same handles. New writes
+stay resident initially. As in `ConsolidationManager.h:624-695,1139-1155` and
 `SweepEnumerator.h`, a sweep visits the consolidated base and older deltas,
 skipping the newest delta, active and frozen writes, and snapshot rows.
 The first pass clears a recently used value's reference bit. A later pass
@@ -491,14 +497,22 @@ three pairs it applies the SF defaults in order (`MergeHelper.cpp:73-285`,
 3. Otherwise merge the entire table at 6,000 MiB or more if it has any
    invalid or deleted entries.
 
-Perform resolves winners across the entire pending table but writes only
+The worker resolves winners across the captured table but writes only
 selected winners. It verifies and copies serialized values one at a time
 without calling the application value serializer. A tombstone survives if
 an unselected file has an earlier logical timestamp. A merge with no rows
 produces no pair (`ConsolidationManager.h:850-1028`).
 
+The worker can use the synced output for reads but cannot publish it.
+A later Perform applies the completed merge to its own pending table,
+preserving intervening files and accounting for winners invalidated by
+newer writes. File IDs and timestamps are reserved from one sequence by
+both writers. Copy streams still use the last published table. Standalone
+`MetadataManager::perform_checkpoint` has no hosted worker and retains
+synchronous selection and merging within the same checkpoint.
+
 Inputs remain intact until Complete durably publishes the replacement
-metadata. Live file-backed values move to the merged file. Snapshots and
+metadata. Snapshots and
 in-flight reads keep their original file references; both files in a pinned
 pair remain on disk. Complete removes unpinned retired pairs and syncs the
 directory. Later checkpoints revisit deferred pairs. After process exit,

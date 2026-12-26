@@ -8,7 +8,7 @@ use crate::{
     checkpoint::ValueReference,
     codec::{Item, Kind, Value},
 };
-use fube_txn::{EnumerationCompletionResult, Error, IVersionManager, Result};
+use fube_txn::{Cancellation, EnumerationCompletionResult, Error, IVersionManager, Result};
 use std::{collections::BTreeMap, fs::File, sync::Arc};
 
 mod sweep;
@@ -53,9 +53,20 @@ impl<K> Default for DifferentialStoreComponent<K> {
 }
 
 struct ConsolidationManager<K> {
-    consolidated: BTreeMap<K, Item>,
-    deltas: Vec<BTreeMap<K, Item>>,
+    consolidated: Arc<BTreeMap<K, Item>>,
+    deltas: Vec<Arc<BTreeMap<K, Item>>>,
     frozen: Option<Arc<DifferentialStoreComponent<K>>>,
+}
+
+pub(crate) struct Consolidation<K> {
+    base: Arc<BTreeMap<K, Item>>,
+    deltas: Vec<Arc<BTreeMap<K, Item>>>,
+}
+
+pub(crate) struct Folded<K> {
+    pub rows: BTreeMap<K, Item>,
+    snapshots: SnapshotContainer<K>,
+    count: usize,
 }
 
 pub(crate) struct VersionIndex<K> {
@@ -72,7 +83,7 @@ impl<K: Ord + Clone> VersionIndex<K> {
             count: current.len(),
             differential: DifferentialStoreComponent::default(),
             consolidation: ConsolidationManager {
-                consolidated: current,
+                consolidated: Arc::new(current),
                 deltas: Vec::new(),
                 frozen: None,
             },
@@ -106,8 +117,8 @@ impl<K: Ord + Clone> VersionIndex<K> {
         std::iter::once(&self.differential.current)
             .chain(self.snapshot(visibility))
             .chain(manager.frozen.iter().map(|delta| &delta.current))
-            .chain(&manager.deltas)
-            .chain(std::iter::once(&manager.consolidated))
+            .chain(manager.deltas.iter().map(Arc::as_ref))
+            .chain(std::iter::once(manager.consolidated.as_ref()))
     }
 }
 
@@ -330,14 +341,58 @@ impl<K: Ord + Clone> VersionIndex<K> {
             .ok_or(Error::InvalidInput("missing TStore PrepareCheckpoint"))
     }
 
-    pub fn consolidate(&mut self, owner: &dyn IVersionManager, id: i64) -> Result<()> {
+    pub fn append_delta(&mut self, owner: &dyn IVersionManager, id: i64) -> Result<()> {
         self.snapshots.reap(owner, id)?;
+        let frozen = self.prepared()?;
+        for (key, old) in &frozen.previous {
+            self.snapshots
+                .preserve(owner, id, key, old, frozen.current[key].version)?;
+        }
+        self.consolidation.frozen = None;
         self.consolidation
-            .consolidate(owner, id, &mut self.snapshots)
+            .deltas
+            .push(Arc::new(Arc::unwrap_or_clone(frozen).current));
+        Ok(())
     }
 
-    // A merge occurs only when all deltas fold into the base. Never rebind
-    // a snapshot or a post-Prepare successor in the active differential.
+    pub fn consolidation(&self) -> Option<Consolidation<K>> {
+        let manager = &self.consolidation;
+        (manager.deltas.len() >= CONSOLIDATION_THRESHOLD).then(|| Consolidation {
+            base: manager.consolidated.clone(),
+            deltas: manager.deltas.clone(),
+        })
+    }
+
+    pub fn install(&mut self, folded: Folded<K>) {
+        for (vsn, snapshot) in folded.snapshots.by_visibility {
+            let live = self.snapshots.by_visibility.entry(vsn).or_default();
+            if live.released.is_none() {
+                live.released = snapshot.released;
+            }
+            for (key, row) in snapshot.rows {
+                if live
+                    .rows
+                    .get(&key)
+                    .is_none_or(|old| old.version < row.version)
+                {
+                    live.rows.insert(key, row);
+                }
+            }
+        }
+        self.consolidation.consolidated = Arc::new(folded.rows);
+        self.consolidation.deltas.drain(..folded.count);
+    }
+
+    #[cfg(test)]
+    fn consolidate(&mut self, owner: &dyn IVersionManager, id: i64) -> Result<()> {
+        self.append_delta(owner, id)?;
+        if let Some(work) = self.consolidation() {
+            self.install(work.fold(owner, id, &Cancellation::default())?);
+        }
+        Ok(())
+    }
+
+    // Perform binds the staged immutable pair before offering it for folding.
     pub fn bind_checkpoint(
         &mut self,
         key: &K,
@@ -345,11 +400,12 @@ impl<K: Ord + Clone> VersionIndex<K> {
         file: Arc<File>,
         reference: ValueReference,
     ) -> Result<()> {
-        let manager = &mut self.consolidation;
-        let rows = manager
+        let rows = self
+            .consolidation
             .deltas
             .last_mut()
-            .unwrap_or(&mut manager.consolidated);
+            .and_then(Arc::get_mut)
+            .ok_or(Error::InvalidInput("missing writable TStore delta"))?;
         let value = rows
             .get_mut(key)
             .filter(|item| item.version == version)
@@ -384,49 +440,37 @@ impl<K: Ord + Clone> ConsolidationManager<K> {
             .chain([&self.consolidated])
             .find_map(|rows| rows.get(key).filter(|row| row.version <= visibility))
     }
+}
 
-    fn consolidate(
-        &mut self,
+impl<K: Ord + Clone> Consolidation<K> {
+    pub fn fold(
+        &self,
         owner: &dyn IVersionManager,
         id: i64,
-        snapshots: &mut SnapshotContainer<K>,
-    ) -> Result<()> {
-        let frozen = self
-            .frozen
-            .as_ref()
-            .ok_or(Error::InvalidInput("missing TStore PrepareCheckpoint"))?;
-        for (key, old) in &frozen.previous {
-            snapshots.preserve(owner, id, key, old, frozen.current[key].version)?;
-        }
-        let merge = self.deltas.len() + 1 >= CONSOLIDATION_THRESHOLD;
-        if merge {
-            for (index, delta) in self.deltas.iter().chain([&frozen.current]).enumerate() {
-                for (key, next) in delta {
-                    let old = self.deltas[..index]
-                        .iter()
-                        .rev()
-                        .chain([&self.consolidated])
-                        .find_map(|rows| rows.get(key));
-                    if let Some(old) = old.filter(|row| row.version < next.version) {
-                        snapshots.preserve(owner, id, key, old, next.version)?;
-                    }
+        cancel: &Cancellation,
+    ) -> Result<Folded<K>> {
+        let mut snapshots = SnapshotContainer {
+            by_visibility: BTreeMap::new(),
+        };
+        crate::transaction::check_cancel(cancel)?;
+        let mut rows = self.base.as_ref().clone();
+        for delta in &self.deltas {
+            for (key, next) in delta.iter() {
+                crate::transaction::check_cancel(cancel)?;
+                if let Some(old) = rows.get(key).filter(|row| row.version < next.version) {
+                    snapshots.preserve(owner, id, key, old, next.version)?;
                 }
+                // Keep tombstones until all intervening snapshot intervals
+                // (including a delete followed by a reinsert) are accounted for.
+                rows.insert(key.clone(), next.clone());
             }
         }
-        self.deltas
-            .push(Arc::unwrap_or_clone(self.frozen.take().unwrap()).current);
-        if merge {
-            for delta in self.deltas.drain(..) {
-                for (key, item) in delta {
-                    if item.value.is_some() {
-                        self.consolidated.insert(key, item);
-                    } else {
-                        self.consolidated.remove(&key);
-                    }
-                }
-            }
-        }
-        Ok(())
+        rows.retain(|_, row| row.value.is_some());
+        Ok(Folded {
+            rows,
+            snapshots,
+            count: self.deltas.len(),
+        })
     }
 }
 

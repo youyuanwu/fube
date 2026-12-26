@@ -28,13 +28,16 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
         state.phase = Phase::Closed;
         state.sweep = None;
         state.sessions.clear();
-        state.disk = None;
+        let task = state.volatile_consolidation.take();
+        let disk = state.disk.take();
         state.copy_snapshot = None;
         if self.persisted() {
             state.versions = VersionIndex::new(Default::default());
         }
         drop(state);
         self.changed.notify_waiters();
+        drop(task);
+        drop(disk);
     }
 
     async fn apply_operation(
@@ -328,7 +331,13 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
             if !state.ready() {
                 return Err(Error::Closed);
             }
-            state.versions.consolidate(owner.as_ref(), self.id)?;
+            crate::consolidation::Task::process(&mut state.volatile_consolidation)?;
+            state.versions.append_delta(owner.as_ref(), self.id)?;
+            if state.volatile_consolidation.is_none() {
+                if let Some(work) = state.versions.consolidation() {
+                    state.volatile_consolidation = Some(self.start_consolidation(work, None)?);
+                }
+            }
             state.prepared = Some(state.versions.checkpoint_image());
             Ok(())
         })
@@ -410,8 +419,20 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
             state.versions = VersionIndex::new(Default::default());
             state.prepared = None;
             state.completed = Arc::default();
+            let task = state.volatile_consolidation.take();
+            let disk = state.disk.take();
             drop(state);
             self.changed.notify_waiters();
+            drop(task);
+            if let Some(mut disk) = disk {
+                let result = disk.cancel_consolidation();
+                let mut state = self.state.lock().unwrap();
+                if !matches!(state.phase, Phase::ReceivingFiles(_)) {
+                    return Err(Error::Closed);
+                }
+                state.disk = Some(disk);
+                result?;
+            }
             Ok(())
         })
     }

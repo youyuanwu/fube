@@ -1299,6 +1299,7 @@ struct Owner {
     partition: Arc<dyn IStatefulPartition>,
     provider: Mutex<Option<Weak<dyn IStateProvider2>>>,
     directory: PathBuf,
+    fold_gate: Mutex<Option<(oneshot::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
 }
 
 type Data = Option<OperationData>;
@@ -1323,7 +1324,14 @@ impl ITransactionVersionManager for Owner {
 impl IVersionManager for Owner {
     forward! {
         try_remove_checkpoint(old: i64, next: i64) -> ApiFuture<'_, ()>;
-        try_remove_version(id: i64, old: i64, next: i64) -> Result<TryRemoveVersionResult>;
+    }
+    fn try_remove_version(&self, id: i64, old: i64, next: i64) -> Result<TryRemoveVersionResult> {
+        let gate = self.fold_gate.lock().unwrap().take();
+        if let Some((started, release)) = gate {
+            started.send(()).unwrap();
+            release.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        self.inner.try_remove_version(id, old, next)
     }
 }
 impl ITransactionManager for Owner {
@@ -1414,6 +1422,7 @@ impl Owner {
             partition: f.owner.get_stateful_partition(),
             provider: Mutex::default(),
             directory,
+            fold_gate: Mutex::default(),
         })
     }
 
@@ -2068,8 +2077,15 @@ async fn persisted_copy_pins_first_read_across_merge_and_streams_native_file_chu
     ]) {
         assert_eq!(frame.to_segments(), [expected]);
     }
-    checkpoint(&source, 13).await;
-    assert!(!keys.exists() && !values.exists());
+    let mut horizon = 12;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while keys.exists() || values.exists() {
+            horizon += 1;
+            checkpoint(&source, horizon).await;
+        }
+    })
+    .await
+    .unwrap();
 
     let target = Owner::new(&f);
     let store = target.open(&f).await;
@@ -2301,6 +2317,8 @@ async fn merge_relocates_lazy_winners_but_retires_both_files_only_after_snapshot
         .unwrap();
     owner.replay(&store, 1, 7, Some(70)).await.unwrap();
     owner.replay(&store, 1, 8, Some(80)).await.unwrap();
+    owner.replay(&store, 1, 10, Some(100)).await.unwrap();
+    owner.replay(&store, 1, 11, Some(110)).await.unwrap();
     checkpoint(&store, 2).await;
     store.close(Cancellation::default()).await.unwrap();
     let original = fs::read_dir(&owner.directory)
@@ -2327,8 +2345,15 @@ async fn merge_relocates_lazy_winners_but_retires_both_files_only_after_snapshot
     view.set_read_isolation_level(ReadIsolationLevel::Snapshot);
     let visibility = snapshot.get_visibility_sequence_number().await.unwrap();
     let base = visibility.max(2);
+    let (started, folding) = oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    *owner.fold_gate.lock().unwrap() = Some((started, blocked));
     for step in 1..=3 {
         let lsn = base + 2 * step;
+        owner
+            .replay(&store, lsn, 10, Some(100 + step as u8))
+            .await
+            .unwrap();
         owner
             .replay(&store, lsn, 7, Some(70 + step as u8))
             .await
@@ -2337,8 +2362,28 @@ async fn merge_relocates_lazy_winners_but_retires_both_files_only_after_snapshot
         checkpoint(&store, lsn + 1).await;
         assert_eq!(f.buffers.0.load(Ordering::Relaxed), reads);
     }
-    // Two published pairs plus the pinned original; the other inputs are gone.
-    assert_eq!(fs::read_dir(&owner.directory).unwrap().count(), 7);
+    tokio::time::timeout(Duration::from_secs(5), folding)
+        .await
+        .unwrap()
+        .unwrap();
+    // The third Complete and a fourth delta both finish with the worker
+    // suspended in its first retention query. No input can be retired yet.
+    owner.replay(&store, base + 8, 9, Some(90)).await.unwrap();
+    owner.replay(&store, base + 8, 11, Some(111)).await.unwrap();
+    checkpoint(&store, base + 9).await;
+    assert_eq!(fs::read_dir(&owner.directory).unwrap().count(), 11);
+    release.send(()).unwrap();
+    let mut horizon = base + 9;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        // Three published pairs plus the pinned original. Publication is
+        // through a later Perform/Complete, never the worker itself.
+        while fs::read_dir(&owner.directory).unwrap().count() != 9 {
+            horizon += 1;
+            checkpoint(&store, horizon).await;
+        }
+    })
+    .await
+    .unwrap();
     assert!(original.iter().all(|path| path.exists()));
     assert_eq!(
         view.conditional_get(&7, None, Cancellation::default())
@@ -2347,12 +2392,24 @@ async fn merge_relocates_lazy_winners_but_retires_both_files_only_after_snapshot
         Some((1, vec![70]))
     );
     snapshot.dispose().unwrap();
-    checkpoint(&store, base + 8).await;
+    checkpoint(&store, horizon + 1).await;
     assert!(original.iter().all(|path| !path.exists()));
-    assert_eq!(fs::read_dir(&owner.directory).unwrap().count(), 5);
+    assert_eq!(fs::read_dir(&owner.directory).unwrap().count(), 7);
 
     let tx = owner.create_transaction().unwrap();
     let view = store.create_or_find_transaction(tx.clone()).unwrap();
+    assert_eq!(
+        view.conditional_get(&9, None, Cancellation::default())
+            .await
+            .unwrap(),
+        Some((base + 8, vec![90]))
+    );
+    assert_eq!(
+        view.conditional_get(&11, None, Cancellation::default())
+            .await
+            .unwrap(),
+        Some((base + 8, vec![111]))
+    );
     assert_eq!(
         view.conditional_get(&8, None, Cancellation::default())
             .await
@@ -2361,6 +2418,149 @@ async fn merge_relocates_lazy_winners_but_retires_both_files_only_after_snapshot
     );
     tx.dispose().unwrap();
     store.close(Cancellation::default()).await.unwrap();
+    let mut manager = MetadataManager::open(&owner.directory, Arc::new(Int32Serializer)).unwrap();
+    manager.recover_checkpoint().unwrap();
+    let table = manager.current().unwrap();
+    // The captured prefix excludes file 5, which invalidated key 11.
+    let merged = &table.files()[&6];
+    assert_eq!((merged.total_entries, merged.valid_entries), (2, 1));
+    assert_eq!(
+        table.read_value(&11, &BufferSerializer).unwrap(),
+        Some(vec![111])
+    );
+    assert_eq!(
+        table.read_value(&8, &BufferSerializer).unwrap(),
+        Some(vec![80])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unpublished_background_merge_cannot_replace_recovery_or_cross_copy_reset() {
+    let f = Fixture::primary(Uuid::new_v4()).await;
+    for reset in [false, true] {
+        let owner = Owner::new(&f);
+        let store = owner.open(&f).await;
+        store
+            .recover_checkpoint(Cancellation::default())
+            .await
+            .unwrap();
+        owner.replay(&store, 1, 7, Some(70)).await.unwrap();
+        owner.replay(&store, 1, 8, Some(80)).await.unwrap();
+        checkpoint(&store, 2).await;
+        store.close(Cancellation::default()).await.unwrap();
+        let store = owner.open(&f).await;
+        store
+            .recover_checkpoint(Cancellation::default())
+            .await
+            .unwrap();
+        for lsn in [3, 5, 7] {
+            owner.replay(&store, lsn, 7, Some(lsn as u8)).await.unwrap();
+            checkpoint(&store, lsn + 1).await;
+        }
+        // Four authoritative pairs plus the background output, without
+        // another Perform to consume it.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while fs::read_dir(&owner.directory).unwrap().count() != 11 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        if reset {
+            receive(&store, &[]).await.unwrap();
+            checkpoint(&store, 0).await;
+            assert_eq!(store.count(), 0);
+            assert_eq!(fs::read_dir(&owner.directory).unwrap().count(), 1);
+        }
+        store.close(Cancellation::default()).await.unwrap();
+        let mut manager =
+            MetadataManager::open(&owner.directory, Arc::new(Int32Serializer)).unwrap();
+        manager.recover_checkpoint().unwrap();
+        let table = manager.current().unwrap();
+        assert_eq!(table.files().len(), if reset { 0 } else { 4 });
+        assert_eq!(
+            table.read_value(&7, &BufferSerializer).unwrap(),
+            (!reset).then_some(vec![7])
+        );
+        assert_eq!(
+            fs::read_dir(&owner.directory).unwrap().count(),
+            1 + 2 * table.files().len()
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_merge_failure_surfaces_before_staging_another_checkpoint() {
+    let f = Fixture::primary(Uuid::new_v4()).await;
+    let owner = Owner::new(&f);
+    let store = owner.open(&f).await;
+    store
+        .recover_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    owner.replay(&store, 1, 7, Some(70)).await.unwrap();
+    owner.replay(&store, 1, 8, Some(80)).await.unwrap();
+    checkpoint(&store, 2).await;
+    store.close(Cancellation::default()).await.unwrap();
+    let path = fs::read_dir(&owner.directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "sfv"))
+        .unwrap();
+    let original = fs::read(&path).unwrap();
+    let mut damaged = original.clone();
+    damaged[9] ^= 1;
+    fs::write(&path, damaged).unwrap();
+    let store = owner.open(&f).await;
+    store
+        .recover_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    for lsn in [3, 5, 7] {
+        owner.replay(&store, lsn, 7, Some(lsn as u8)).await.unwrap();
+        checkpoint(&store, lsn + 1).await;
+    }
+    let prior = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut prior = 8;
+        loop {
+            store.prepare_checkpoint(prior + 1).unwrap();
+            match store.perform_checkpoint(Cancellation::default()).await {
+                Ok(()) => {
+                    store
+                        .complete_checkpoint(Cancellation::default())
+                        .await
+                        .unwrap();
+                    prior += 1;
+                }
+                Err(error) => {
+                    assert!(
+                        error.to_string().contains("TStore value checksum mismatch"),
+                        "{error}"
+                    );
+                    break prior;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(path.exists());
+    assert!(!owner.directory.join("temp_metadata.sfm").exists());
+    store.abort();
+    fs::write(&path, original).unwrap();
+    let mut manager = MetadataManager::open(&owner.directory, Arc::new(Int32Serializer)).unwrap();
+    manager.recover_checkpoint().unwrap();
+    let table = manager.current().unwrap();
+    assert_eq!(table.checkpoint_lsn(), prior);
+    assert_eq!(table.files().len(), 4);
+    assert_eq!(
+        table.read_value(&7, &BufferSerializer).unwrap(),
+        Some(vec![7])
+    );
+    assert_eq!(
+        table.read_value(&8, &BufferSerializer).unwrap(),
+        Some(vec![80])
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

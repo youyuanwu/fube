@@ -13,12 +13,13 @@ use std::{
     fs::{self, File},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 use uuid::Uuid;
 
 mod merge;
 use merge::RetiredPair;
+pub(crate) use merge::{MergePlan, PostMerge};
 
 fn owned_name(name: &str) -> bool {
     name.starts_with('{') && name.ends_with('}') && Uuid::parse_str(name).is_ok()
@@ -37,6 +38,28 @@ pub struct MetadataTable<K> {
     values: BTreeMap<u32, Arc<File>>,
 }
 
+struct Staged {
+    manifest: Manifest,
+    retired: Vec<RetiredPair>,
+    delta: Option<(u32, Arc<File>)>,
+}
+
+pub(crate) struct DeltaFile<K> {
+    keys: BTreeMap<K, KeyData>,
+    file: Arc<File>,
+}
+
+impl<K> DeltaFile<K> {
+    pub fn values(&self) -> impl Iterator<Item = (&K, i64, Arc<File>, ValueReference)> {
+        self.keys.iter().filter_map(|(key, row)| match row.record {
+            Record::Inserted(value) | Record::Updated(value) => {
+                Some((key, row.version, self.file.clone(), value))
+            }
+            Record::Deleted => None,
+        })
+    }
+}
+
 impl<K: Ord + 'static> MetadataTable<K> {
     /// Published provider checkpoint LSN, independent of the current V2 tail.
     pub fn checkpoint_lsn(&self) -> i64 {
@@ -46,24 +69,6 @@ impl<K: Ord + 'static> MetadataTable<K> {
     /// All referenced immutable pairs, keyed by file ID.
     pub fn files(&self) -> &BTreeMap<u32, FileMetadata> {
         &self.manifest.files
-    }
-
-    // Both the new differential and any merge output get fresh, increasing IDs.
-    pub(crate) fn published_values(
-        &self,
-        previous_id: u32,
-    ) -> impl Iterator<Item = (&K, i64, Arc<File>, ValueReference)> {
-        self.index.iter().filter_map(move |(key, (id, row))| {
-            if *id <= previous_id {
-                return None;
-            }
-            match row.record {
-                Record::Inserted(value) | Record::Updated(value) => {
-                    Some((key, row.version, self.values[id].clone(), value))
-                }
-                Record::Deleted => None,
-            }
-        })
     }
 
     /// Live keys in comparer order after resolving every version and deletion.
@@ -202,11 +207,32 @@ pub struct MetadataManager<K> {
     files: CheckpointFiles,
     keys: Arc<dyn StateSerializer<K>>,
     current: Option<MetadataTable<K>>,
-    staged: Option<(Manifest, Vec<RetiredPair>)>,
+    staged: Option<Staged>,
     retired: Vec<RetiredPair>,
     deltas: usize,
-    file_id: u32,
-    file_stamp: u64,
+    sequence: Arc<Mutex<FileSequence>>,
+}
+
+#[derive(Default)]
+struct FileSequence {
+    id: u32,
+    stamp: u64,
+}
+
+impl FileSequence {
+    fn reserve(&mut self) -> Result<(u32, u64)> {
+        let id = self
+            .id
+            .checked_add(1)
+            .ok_or(Error::ResourceLimit("TStore file ID exhausted"))?;
+        let stamp = self
+            .stamp
+            .checked_add(1)
+            .ok_or(Error::ResourceLimit("TStore file stamp exhausted"))?;
+        self.id = id;
+        self.stamp = stamp;
+        Ok((id, stamp))
+    }
 }
 
 impl<K: Ord + 'static> MetadataManager<K> {
@@ -225,8 +251,7 @@ impl<K: Ord + 'static> MetadataManager<K> {
             staged: None,
             retired: Vec::new(),
             deltas: 0,
-            file_id: 0,
-            file_stamp: 0,
+            sequence: Arc::default(),
         })
     }
 
@@ -315,13 +340,14 @@ impl<K: Ord + 'static> MetadataManager<K> {
 
     fn install_table(&mut self, table: MetadataTable<K>) {
         self.deltas = 0;
-        self.file_id = table.files().keys().next_back().copied().unwrap_or(0);
-        self.file_stamp = table
+        let id = table.files().keys().next_back().copied().unwrap_or(0);
+        let stamp = table
             .files()
             .values()
             .map(|row| row.logical_timestamp)
             .max()
             .unwrap_or(0);
+        self.sequence = Arc::new(Mutex::new(FileSequence { id, stamp }));
         self.current = Some(table);
     }
 
@@ -349,6 +375,18 @@ impl<K: Ord + 'static> MetadataManager<K> {
         delta: &BTreeMap<K, VersionedItem<V>>,
         values: &dyn StateSerializer<V>,
     ) -> Result<()> {
+        self.stage_checkpoint(prepared_lsn, delta, values, true, None)?;
+        Ok(())
+    }
+
+    pub(crate) fn stage_checkpoint<V: 'static>(
+        &mut self,
+        prepared_lsn: i64,
+        delta: &BTreeMap<K, VersionedItem<V>>,
+        values: &dyn StateSerializer<V>,
+        synchronous: bool,
+        completed: Option<&PostMerge>,
+    ) -> Result<Option<DeltaFile<K>>> {
         let current = self.current()?;
         if prepared_lsn < 0 || self.staged.is_some() || self.files.temporary()?.is_some() {
             return Err(Error::InvalidInput("invalid TStore checkpoint prepare"));
@@ -375,62 +413,65 @@ impl<K: Ord + 'static> MetadataManager<K> {
                     }
                 }
             }
-            let id = self.write_pair(&mut next, delta, |value| values.write(value))?;
-            new_pair = Some(next.files[&id].file_name.clone());
+            let identity = self.sequence.lock().unwrap().reserve()?;
+            let (row, pair) = Self::write_pair(
+                self.files.path(),
+                self.keys.as_ref(),
+                identity,
+                delta,
+                |value| values.write(value),
+            )?;
+            new_pair = Some((
+                row.file_id,
+                DeltaFile {
+                    keys: pair.keys,
+                    file: Arc::new(pair.values),
+                },
+            ));
+            next.files.insert(row.file_id, row);
         }
-        let (next, retired) = if self.deltas + 1 == crate::versions::CONSOLIDATION_THRESHOLD {
-            match self.merge(next) {
-                Ok(result) => result,
-                Err(error) => {
-                    // No temporary metadata has been written. A retry must
-                    // not accumulate unreferenced differentials.
-                    if let Some(name) = new_pair {
-                        self.unlink_pair(&name)?;
-                        File::open(self.files.path())?.sync_all()?;
-                    }
-                    return Err(error);
-                }
+        let merge = (|| {
+            let inline =
+                if synchronous && self.deltas + 1 == crate::versions::CONSOLIDATION_THRESHOLD {
+                    self.merge_plan(&next).run(None, &Default::default())?
+                } else {
+                    None
+                };
+            match completed.or(inline.as_ref()) {
+                Some(result) => result.apply(&mut next, self.current()?),
+                None => Ok(Vec::new()),
             }
-        } else {
-            (next, Vec::new())
+        })();
+        let retired = match merge {
+            Ok(retired) => retired,
+            Err(error) => {
+                if let Some((id, _)) = new_pair {
+                    self.unlink_pair(&next.files[&id].file_name)?;
+                    File::open(self.files.path())?.sync_all()?;
+                }
+                return Err(error);
+            }
         };
         self.files.write_temporary(&next.encode()?)?;
-        self.staged = Some((next, retired));
-        Ok(())
-    }
-
-    fn reserve_file(&mut self) -> Result<(u32, u64)> {
-        let id = self
-            .file_id
-            .checked_add(1)
-            .ok_or(Error::ResourceLimit("TStore file ID exhausted"))?;
-        let stamp = self
-            .file_stamp
-            .checked_add(1)
-            .ok_or(Error::ResourceLimit("TStore file stamp exhausted"))?;
-        self.file_id = id;
-        self.file_stamp = stamp;
-        Ok((id, stamp))
+        self.staged = Some(Staged {
+            manifest: next,
+            retired,
+            delta: new_pair.as_ref().map(|(id, pair)| (*id, pair.file.clone())),
+        });
+        Ok(new_pair.map(|(_, pair)| pair))
     }
 
     fn write_pair<V>(
-        &mut self,
-        next: &mut Manifest,
+        directory: &Path,
+        keys: &dyn StateSerializer<K>,
+        (id, stamp): (u32, u64),
         rows: &BTreeMap<K, VersionedItem<V>>,
         serialize: impl Fn(&V) -> Result<Vec<u8>>,
-    ) -> Result<u32> {
-        let (id, stamp) = self.reserve_file()?;
+    ) -> Result<(FileMetadata, CheckpointFile<K>)> {
         let name = Uuid::new_v4().braced().to_string();
-        CheckpointFile::create_with(
-            &self.files.path().join(&name),
-            id,
-            rows,
-            self.keys.as_ref(),
-            serialize,
-            stamp,
-        )?;
-        next.files.insert(
-            id,
+        let pair =
+            CheckpointFile::create_with(&directory.join(&name), id, rows, keys, serialize, stamp)?;
+        Ok((
             FileMetadata {
                 file_id: id,
                 file_name: name,
@@ -442,18 +483,22 @@ impl<K: Ord + 'static> MetadataManager<K> {
                     .count() as u64,
                 logical_timestamp: stamp,
             },
-        );
-        Ok(id)
+            pair,
+        ))
     }
 
     /// Finish publication after the caller's durable EndCheckpoint. On cold
     /// open this completes the file moves only; Recover loads the live index.
     pub fn complete_checkpoint(&mut self) -> Result<()> {
-        self.publish_checkpoint(false)?;
+        self.publish_checkpoint(false, None)?;
         self.reap_retired()
     }
 
-    pub(crate) fn publish_checkpoint(&mut self, replacing: bool) -> Result<()> {
+    pub(crate) fn publish_checkpoint(
+        &mut self,
+        replacing: bool,
+        completed: Option<&PostMerge>,
+    ) -> Result<()> {
         let Some(path) = self.files.temporary()? else {
             if self.staged.is_some() {
                 return Err(Error::InvalidInput("missing staged TStore metadata"));
@@ -461,7 +506,7 @@ impl<K: Ord + 'static> MetadataManager<K> {
             return Ok(());
         };
         let next = Manifest::read(path)?;
-        if self.current.is_some() && self.staged.as_ref().map(|(m, _)| m) != Some(&next) {
+        if self.current.is_some() && self.staged.as_ref().map(|s| &s.manifest) != Some(&next) {
             return Err(Error::InvalidInput("unexpected staged TStore metadata"));
         }
         for path in [self.files.current()?, self.files.backup()?]
@@ -478,7 +523,18 @@ impl<K: Ord + 'static> MetadataManager<K> {
             // Keep one file identity for all lazy values, including snapshots
             // retained across several metadata swaps.
             for (id, file) in &mut table.values {
-                if let Some(old) = current.values.get(id) {
+                let delta = self
+                    .staged
+                    .as_ref()
+                    .and_then(|s| s.delta.as_ref())
+                    .filter(|(file_id, _)| file_id == id)
+                    .map(|(_, file)| file);
+                if let Some(old) = current
+                    .values
+                    .get(id)
+                    .or(delta)
+                    .or_else(|| completed?.file(*id))
+                {
                     let a = old.metadata()?;
                     let b = file.metadata()?;
                     if (a.dev(), a.ino()) != (b.dev(), b.ino()) {
@@ -493,8 +549,8 @@ impl<K: Ord + 'static> MetadataManager<K> {
             self.current = Some(table);
             self.deltas = (self.deltas + 1) % crate::versions::CONSOLIDATION_THRESHOLD;
         }
-        if let Some((_, retired)) = self.staged.take() {
-            self.retired.extend(retired);
+        if let Some(staged) = self.staged.take() {
+            self.retired.extend(staged.retired);
         }
         Ok(())
     }

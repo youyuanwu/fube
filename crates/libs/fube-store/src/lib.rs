@@ -10,6 +10,7 @@
 
 pub mod checkpoint;
 mod codec;
+mod consolidation;
 mod copy;
 mod notifications;
 mod persistence;
@@ -95,6 +96,7 @@ impl<K: Ord + Clone, V> StoreFactory<K, V> {
                 next_ticket: 0,
                 versions: VersionIndex::new(BTreeMap::new()),
                 sweep: None,
+                volatile_consolidation: None,
                 prepared: None,
                 completed: Arc::default(),
                 disk: None,
@@ -144,6 +146,7 @@ struct State<K, V> {
     next_ticket: u64,
     versions: VersionIndex<K>,
     sweep: Option<versions::SweepManager>,
+    volatile_consolidation: Option<consolidation::Task>,
     prepared: Option<Arc<[Item]>>,
     completed: Arc<[Item]>,
     disk: Option<persistence::Disk<K>>,
