@@ -129,7 +129,7 @@ type Created =
 type PayloadStream = Arc<dyn IOperationDataStream>;
 #[derive(Default)]
 struct ControlCalls {
-    configurations: std::sync::atomic::AtomicUsize,
+    configurations: Mutex<Vec<NativeInvocation>>,
     builds: std::sync::atomic::AtomicUsize,
     removals: Mutex<Vec<NativeInvocation>>,
     fail_after_build: std::sync::atomic::AtomicBool,
@@ -413,18 +413,24 @@ impl IPrimaryReplicator for PublicComposite {
         cc: fube_runtime::ReplicaSetConfig,
         pc: fube_runtime::ReplicaSetConfig,
     ) -> Result<()> {
+        let invocation = self.native.capture_configuration(&cc, Some(&pc))?;
         self.controls
             .configurations
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            .lock()
+            .unwrap()
+            .push(invocation);
         self.lower.update_catch_up_replica_set_configuration(cc, pc)
     }
     fn update_current_replica_set_configuration(
         &self,
         cc: fube_runtime::ReplicaSetConfig,
     ) -> Result<()> {
+        let invocation = self.native.capture_configuration(&cc, None)?;
         self.controls
             .configurations
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            .lock()
+            .unwrap()
+            .push(invocation);
         self.lower.update_current_replica_set_configuration(cc)
     }
     fn wait_for_catch_up_quorum(
@@ -802,12 +808,25 @@ async fn first_primary_samples_actual_nonempty_provider_tail_after_construction(
         assert_eq!(fabric.snapshot().progress.committed, tail);
         host.get_status().await.unwrap();
         assert_eq!(native.status().unwrap().progress.last, tail);
-        host.configure(config(vec![], 1)).await.unwrap();
-        assert_eq!(
-            controls.configurations.load(Ordering::Acquire),
-            1,
-            "returned composite was bypassed/duplicated"
-        );
+        let expected = config(vec![], 1);
+        host.configure(expected.clone()).await.unwrap();
+        {
+            // RAP can retransmit while the reply is in flight. Each issued
+            // invocation owns a distinct frozen configuration across clones.
+            let calls = controls.configurations.lock().unwrap();
+            assert!(!calls.is_empty(), "returned composite was bypassed");
+            let mut seen = std::collections::HashSet::new();
+            for call in calls.iter() {
+                assert_eq!(call.kind(), NativeInvocationKind::CurrentConfiguration);
+                let (current, previous) = call.configuration().unwrap();
+                assert!(previous.is_none());
+                assert_eq!(current.descriptor().unwrap(), expected);
+                assert!(
+                    seen.insert(std::ptr::from_ref(current)),
+                    "duplicate configuration invocation"
+                );
+            }
+        }
         let data = OperationData::new(vec![vec![28]]).unwrap();
         let mut admitted = fabric
             .get_state_replicator()
