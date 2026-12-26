@@ -563,6 +563,7 @@ dependencies = [
  "fube-log",
  "fube-rap-test-support",
  "fube-runtime",
+ "futures-util",
  "tokio",
  "uuid",
 ]

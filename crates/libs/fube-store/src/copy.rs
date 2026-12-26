@@ -10,6 +10,7 @@ pub(crate) use persisted::{CopyManager, StoreCopyStream};
 use crate::{
     codec::{Item, Kind, Value},
     transaction::check_cancel,
+    versions::CheckpointView,
     StateSerializer,
 };
 use fube_txn::{ApiFuture, Cancellation, Error, IOperationDataStream, OperationData, Result};
@@ -23,6 +24,8 @@ const METADATA: &[u8] = &[18, 0, 0, 0, 1];
 const DATA: u8 = 2;
 const COMPLETE: &[u8] = &[3];
 const CHUNK: usize = 512 * 1024;
+// Leave room in the 1 MiB operation for the named header, V2 stage and Data tag.
+const MAX_DATA_BYTES: usize = (1 << 20) - 12 - 4 - 1;
 
 enum Stage {
     Version,
@@ -31,25 +34,68 @@ enum Stage {
     Complete,
 }
 
-pub(crate) struct Stream(Mutex<Option<Cursor>>);
+pub(crate) struct VolatileStoreCopyStream<K>(Mutex<Option<Cursor<K>>>);
 
-struct Cursor {
-    rows: Arc<[Item]>,
-    next: usize,
+struct Cursor<K> {
+    view: CheckpointView<K>,
+    after: Option<K>,
     stage: Stage,
 }
 
-impl Stream {
-    pub fn new(rows: Arc<[Item]>) -> Self {
+impl<K> VolatileStoreCopyStream<K> {
+    pub fn new(view: CheckpointView<K>) -> Self {
         Self(Mutex::new(Some(Cursor {
-            rows,
-            next: 0,
+            view,
+            after: None,
             stage: Stage::Version,
         })))
     }
 }
 
-impl IOperationDataStream for Stream {
+impl<K: Ord + Clone> Cursor<K> {
+    fn data(&mut self, cancel: &Cancellation) -> Result<OperationData> {
+        let mut keys = Vec::new();
+        let mut values = Vec::new();
+        let mut last = None;
+        for (key, item) in self.view.rows_after(self.after.as_ref()) {
+            check_cancel(cancel)?;
+            if let Some(value) = item.memory_value()? {
+                let size = 18 + item.key.len() + value.len();
+                if size > MAX_DATA_BYTES {
+                    return Err(Error::new(
+                        fube_txn::ErrorKind::ReplicationOperationTooLarge,
+                        "TStore volatile copy row",
+                    ));
+                }
+                if keys.len() + values.len() + size > MAX_DATA_BYTES {
+                    break;
+                }
+                keys.extend((item.key.len() as u32).to_le_bytes());
+                keys.push(item.kind as u8);
+                keys.extend(item.version.to_le_bytes());
+                keys.extend((value.len() as i32).to_le_bytes());
+                keys.push(0);
+                keys.extend_from_slice(&item.key);
+                values.extend_from_slice(value);
+            }
+            last = Some(key);
+            // Native protocol 2 lets the final row cross the chunk target.
+            if keys.len() + values.len() >= CHUNK {
+                break;
+            }
+        }
+        let Some(last) = last else {
+            self.stage = Stage::Complete;
+            return OperationData::new(vec![COMPLETE.to_vec()]);
+        };
+        keys.push(DATA);
+        let frame = OperationData::new(vec![keys, values])?;
+        self.after = Some(last.clone());
+        Ok(frame)
+    }
+}
+
+impl<K: Ord + Clone + Send + Sync + 'static> IOperationDataStream for VolatileStoreCopyStream<K> {
     fn get_next(&self, cancel: Cancellation) -> ApiFuture<'_, Option<OperationData>> {
         Box::pin(async move {
             check_cancel(&cancel)?;
@@ -64,34 +110,7 @@ impl IOperationDataStream for Stream {
                     c.stage = Stage::Data;
                     vec![METADATA.to_vec()]
                 }
-                Stage::Data if c.next == c.rows.len() => {
-                    c.stage = Stage::Complete;
-                    vec![COMPLETE.to_vec()]
-                }
-                Stage::Data => {
-                    let mut keys = Vec::new();
-                    let mut values = Vec::new();
-                    while let Some(item) = c.rows.get(c.next) {
-                        let value = item
-                            .memory_value()?
-                            .ok_or(Error::InvalidInput("tombstone in TStore snapshot"))?;
-                        if !keys.is_empty()
-                            && keys.len() + values.len() + 18 + item.key.len() + value.len() > CHUNK
-                        {
-                            break;
-                        }
-                        keys.extend((item.key.len() as u32).to_le_bytes());
-                        keys.push(item.kind as u8);
-                        keys.extend(item.version.to_le_bytes());
-                        keys.extend((value.len() as i32).to_le_bytes());
-                        keys.push(0);
-                        keys.extend_from_slice(&item.key);
-                        values.extend_from_slice(value);
-                        c.next += 1;
-                    }
-                    keys.push(DATA);
-                    vec![keys, values]
-                }
+                Stage::Data => return c.data(&cancel).map(Some),
                 Stage::Complete => return Ok(None),
             };
             OperationData::new(data).map(Some)
@@ -187,27 +206,78 @@ impl<K: Ord + 'static> Receiver<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BufferSerializer, Int32Serializer};
+    use crate::{BufferSerializer, Int32Serializer, VersionIndex};
+
+    fn stream(rows: &[(i32, usize)]) -> VolatileStoreCopyStream<i32> {
+        let rows = rows
+            .iter()
+            .map(|&(key, size)| {
+                (
+                    key,
+                    Item {
+                        kind: Kind::Update,
+                        version: 17,
+                        key: Arc::from(key.to_le_bytes()),
+                        value: Some(Value::Memory(
+                            BufferSerializer.write(&vec![8; size]).unwrap().into(),
+                        )),
+                    },
+                )
+            })
+            .collect();
+        VolatileStoreCopyStream::new(VersionIndex::new(rows).checkpoint_view())
+    }
+
+    #[tokio::test]
+    async fn chunk_crossing_defers_a_row_that_would_exceed_the_copy_envelope() {
+        let stream = stream(&[(1, 400 * 1024), (2, 700 * 1024)]);
+        for _ in 0..2 {
+            stream
+                .get_next(Cancellation::default())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        for size in [400, 700] {
+            let frame = stream
+                .get_next(Cancellation::default())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(frame.segments()[1].len(), size * 1024 + 4);
+            assert!(frame.bytes() + 16 <= 1 << 20);
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_pins_components_until_dispose_without_cloning_their_rows() {
+        let value: Arc<[u8]> = Arc::from([1]);
+        let item = Item {
+            kind: Kind::Add,
+            version: 3,
+            key: Arc::from([7]),
+            value: Some(Value::Memory(value.clone())),
+        };
+        let index = VersionIndex::new([(7, item)].into());
+        let stream = VolatileStoreCopyStream::new(index.checkpoint_view());
+        assert_eq!(Arc::strong_count(&value), 2);
+        drop(index);
+        assert_eq!(Arc::strong_count(&value), 2);
+        stream.dispose().unwrap();
+        assert_eq!(Arc::strong_count(&value), 1);
+        assert!(stream.get_next(Cancellation::default()).await.is_err());
+    }
 
     #[tokio::test]
     async fn multi_chunk_snapshot_requires_complete_ordered_frames() {
-        let rows: Vec<_> = [-1i32, 2]
-            .into_iter()
-            .map(|key| Item {
-                kind: Kind::Update,
-                version: 17,
-                key: Arc::from(key.to_le_bytes()),
-                value: Some(Value::Memory(
-                    BufferSerializer.write(&vec![8; 300 * 1024]).unwrap().into(),
-                )),
-            })
-            .collect();
-        let stream = Stream::new(rows.into());
+        let stream = stream(&[(-1, 300 * 1024), (2, 300 * 1024), (3, 1)]);
         let mut frames = Vec::new();
         while let Some(data) = stream.get_next(Cancellation::default()).await.unwrap() {
             frames.push(data);
         }
         stream.dispose().unwrap();
+        assert_eq!(frames.len(), 5);
+        assert_eq!(frames[2].segments()[1].len(), 2 * (300 * 1024 + 4));
         let install = |frames: &[OperationData]| {
             let mut receiver = Receiver::new();
             for frame in frames {
@@ -216,7 +286,7 @@ mod tests {
             receiver.finish()
         };
         let rows = install(&frames).unwrap();
-        assert_eq!(rows.keys().copied().collect::<Vec<_>>(), [-1, 2]);
+        assert_eq!(rows.keys().copied().collect::<Vec<_>>(), [-1, 2, 3]);
         assert_eq!(rows[&2].version, 17);
         assert!(install(&frames[..frames.len() - 1]).is_err());
         frames.swap(2, 3);

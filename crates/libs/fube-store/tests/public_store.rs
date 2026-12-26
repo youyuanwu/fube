@@ -322,7 +322,7 @@ impl Fixture {
     fn store(&self) -> Arc<Map> {
         Map::get(self.root().as_ref(), NAME).unwrap()
     }
-    fn begin(&self) -> (Arc<dyn Transaction>, StoreTransaction<i32, Vec<u8>>) {
+    fn begin(&self) -> (Arc<Transaction>, StoreTransaction<i32, Vec<u8>>) {
         let tx = self.root().create_transaction().unwrap();
         let bound = self.store().create_or_find_transaction(tx.clone()).unwrap();
         (tx, bound)
@@ -351,7 +351,7 @@ fn configuration(
     }
 }
 
-async fn commit(tx: &Arc<dyn Transaction>) -> i64 {
+async fn commit(tx: &Arc<Transaction>) -> i64 {
     tx.commit().await.unwrap();
     tx.dispose().unwrap();
     tx.get_commit_sequence_number()
@@ -638,6 +638,8 @@ type Rebuild = Vec<(i32, (i64, Vec<u8>))>;
 struct Recorder {
     events: Mutex<Vec<(i64, i64, bool, Change)>>,
     rebuilds: Mutex<Vec<Rebuild>>,
+    store: std::sync::Weak<Map>,
+    counts: Mutex<Vec<usize>>,
     fail: bool,
 }
 
@@ -653,6 +655,9 @@ impl Recorder {
             tokio::task::yield_now().await;
             if lsn != tx.get_commit_sequence_number() {
                 return Err(Error::InvalidInput("wrong notification LSN"));
+            }
+            if let Some(store) = self.store.upgrade() {
+                self.counts.lock().unwrap().push(store.count());
             }
             self.events
                 .lock()
@@ -711,7 +716,10 @@ impl IDictionaryChangeHandler<i32, Vec<u8>> for Recorder {
 async fn primary_notifications_follow_constituents_not_final_write_set_values() {
     let f = Fixture::primary(Uuid::new_v4()).await;
     let store = f.store();
-    let changes = Arc::new(Recorder::default());
+    let changes = Arc::new(Recorder {
+        store: Arc::downgrade(&store),
+        ..Default::default()
+    });
     store.set_dictionary_change_handler(Some(changes.clone()));
     let (tx, writes) = f.begin();
     writes
@@ -737,6 +745,7 @@ async fn primary_notifications_follow_constituents_not_final_write_set_values() 
             (id, end, true, Change::Remove(1)),
         ]
     );
+    assert_eq!(*changes.counts.lock().unwrap(), [1, 1, 0]);
     assert_eq!(store.count(), 0);
     changes.events.lock().unwrap().clear();
     store.set_dictionary_change_handler_mask(Mask::ALL & !Mask::UPDATE);
@@ -1293,6 +1302,45 @@ async fn removal_reacquires_the_store_lock_even_for_its_own_reader() {
     assert!(root.get(NAME).is_err());
 }
 
+#[tokio::test]
+async fn key_wait_gets_a_fresh_timeout_after_waiting_for_the_prime_lock() {
+    let f = Fixture::primary(Uuid::new_v4()).await;
+    let store = f.store();
+    let (reader, read) = f.begin();
+    assert!(!read
+        .contains_key(&7, None, Cancellation::default())
+        .await
+        .unwrap());
+    let removal = f.root().create_transaction().unwrap();
+    let (writer, write) = f.begin();
+    tokio::time::pause();
+    let mut remove = store.prepare_for_remove(removal.clone(), Cancellation::default());
+    let mut update = std::pin::pin!(write.conditional_remove(
+        7,
+        None,
+        Some(Duration::from_millis(100)),
+        Cancellation::default()
+    ));
+    tokio::select! {
+        biased;
+        result = &mut remove => panic!("removal bypassed reader: {result:?}"),
+        result = &mut update => panic!("writer bypassed removal: {result:?}"),
+        _ = std::future::ready(()) => {}
+    }
+    tokio::time::advance(Duration::from_millis(60)).await;
+    drop(remove);
+    removal.dispose().unwrap();
+    tokio::select! {
+        biased;
+        result = &mut update => panic!("writer bypassed key lock: {result:?}"),
+        _ = std::future::ready(()) => {}
+    }
+    tokio::time::advance(Duration::from_millis(60)).await;
+    reader.dispose().unwrap();
+    assert!(!update.await.unwrap());
+    writer.dispose().unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn removal_waits_for_store_reader_then_rejects_stale_handles() {
     let f = Fixture::primary(Uuid::new_v4()).await;
@@ -1481,6 +1529,88 @@ async fn enumeration_pins_visibility_at_creation_and_rejects_disposed_transactio
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn volatile_copy_pins_the_prepare_generation_before_perform_or_complete() {
+    async fn rows(stream: Arc<dyn IOperationDataStream>) -> Vec<(i32, i64, u8)> {
+        let mut result = Vec::new();
+        while let Some(frame) = stream.get_next(Cancellation::default()).await.unwrap() {
+            if let [keys, values] = frame.segments() {
+                let (keys, extra) = keys.strip_suffix(&[2]).unwrap().as_chunks::<22>();
+                assert!(extra.is_empty());
+                let (values, extra) = values.as_chunks::<5>();
+                assert!(extra.is_empty());
+                assert_eq!(keys.len(), values.len());
+                for (key, value) in keys.iter().zip(values) {
+                    result.push((
+                        Int32Serializer.read(&key[18..]).unwrap(),
+                        i64::from_le_bytes(key[5..13].try_into().unwrap()),
+                        BufferSerializer.read(value).unwrap()[0],
+                    ));
+                }
+            }
+        }
+        stream.dispose().unwrap();
+        result
+    }
+
+    let f = Fixture::primary(Uuid::new_v4()).await;
+    let store = f.store();
+    let capture = || store.get_current_state().unwrap().unwrap();
+    let (tx, writes) = f.begin();
+    for key in [2, 1] {
+        writes
+            .add(key, vec![key as u8], None, Cancellation::default())
+            .await
+            .unwrap();
+    }
+    let first = commit(&tx).await;
+    let empty = capture();
+    store.prepare_checkpoint(first).unwrap();
+    let prepared = capture();
+    let (tx, writes) = f.begin();
+    assert!(writes
+        .conditional_update(1, vec![9], None, None, Cancellation::default())
+        .await
+        .unwrap());
+    assert!(writes
+        .conditional_remove(2, None, None, Cancellation::default())
+        .await
+        .unwrap());
+    let second = commit(&tx).await;
+    store
+        .perform_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    let performed = capture();
+    assert!(store.prepare_checkpoint(second).is_err());
+    store
+        .complete_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    store.prepare_checkpoint(second).unwrap();
+    let updated = capture();
+    store
+        .perform_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    store
+        .complete_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    assert!(store
+        .complete_checkpoint(Cancellation::default())
+        .await
+        .is_err());
+
+    assert!(rows(empty).await.is_empty());
+    for stream in [prepared, performed] {
+        assert_eq!(rows(stream).await, [(1, first, 1), (2, first, 2)]);
+    }
+    for stream in [updated, capture()] {
+        assert_eq!(rows(stream).await, [(1, second, 9)]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retained_provider_replaces_its_copy_image_and_fences_an_aborted_transfer() {
     let partition = Uuid::new_v4();
     let source = Fixture::primary(partition).await;
@@ -1535,6 +1665,11 @@ async fn retained_provider_replaces_its_copy_image_and_fences_an_aborted_transfe
         .await
         .is_err());
     for complete in [true, false, true] {
+        let pinned = if complete {
+            None
+        } else {
+            retained.get_current_state().unwrap()
+        };
         retained.begin_setting_current_state().await.unwrap();
         assert_eq!(retained.count(), 0);
         assert!(retained.get_current_state().is_err());
@@ -1553,6 +1688,17 @@ async fn retained_provider_replaces_its_copy_image_and_fences_an_aborted_transfe
             assert_eq!(retained.count(), 0);
             assert!(retained.get_current_state().is_err());
             assert!(retained.prepare_checkpoint(99).is_err());
+            let old = pinned.unwrap();
+            for frame in &frames {
+                assert_eq!(
+                    old.get_next(Cancellation::default())
+                        .await
+                        .unwrap()
+                        .as_ref(),
+                    Some(frame)
+                );
+            }
+            old.dispose().unwrap();
             continue;
         }
         end.unwrap();
@@ -1560,6 +1706,30 @@ async fn retained_provider_replaces_its_copy_image_and_fences_an_aborted_transfe
             .complete_checkpoint(Cancellation::default())
             .await
             .is_err());
+        assert_eq!(retained.count(), receipts.current.len());
+        // A volatile copy has no table LSN. Even with a readable owner,
+        // an operation covered by the copied key must not be applied again.
+        assert!(source.root().get_is_readable());
+        let changes = Arc::new(Recorder::default());
+        retained.set_dictionary_change_handler(Some(changes.clone()));
+        let tx = source.root().create_transaction().unwrap();
+        let commit = receipts.commits[&1];
+        tx.set_commit_sequence_number(commit).unwrap();
+        let op = persistence::operation(tx.get_transaction_id(), Change::Remove(1)).unwrap();
+        let context = retained
+            .apply(
+                commit,
+                tx.clone(),
+                ApplyContext::SecondaryRedo,
+                op.metadata,
+                op.redo,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        retained.unlock(context.as_ref()).unwrap();
+        tx.dispose().unwrap();
+        assert!(changes.events.lock().unwrap().is_empty());
         assert_eq!(retained.count(), receipts.current.len());
         let installed = retained.get_current_state().unwrap().unwrap();
         for frame in &frames {

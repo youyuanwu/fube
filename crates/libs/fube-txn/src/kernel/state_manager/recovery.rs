@@ -2,13 +2,16 @@
 // Licensed under the MIT License.
 
 //! StateManager.cpp:2421-2750,2982-3060,3160-3210,3462-3482,3524-3584.
-//! Hosted and standalone State Managers share checkpoint restoration and redo.
+//! Hosted and standalone State Managers share checkpoint restoration.
 
-use super::{Metadata, Provider, ProviderDirectory, ProviderMode, Registry, StateManager};
+use super::{
+    api_dispatcher, checkpoint_manager::active_providers, Metadata, MetadataManager, Provider,
+    ProviderMode, StateManager,
+};
 use crate::{
-    kernel::operation_processor::OperationProcessor,
+    kernel::{operation_processor::OperationProcessor, registry_codec::ApplyType},
     storage::{CheckpointFiles, RecoveryPlan, StateManagerCheckpoint},
-    ApplyContext, Cancellation, Error, IStateProvider2, IStateProvider2Factory,
+    ApplyContext, Cancellation, Error, IStateProvider2, IStateProvider2Factory, ITransaction,
     ITransactionalReplicator, ProviderWorker, Result,
 };
 use std::{path::Path, sync::Arc};
@@ -38,13 +41,9 @@ impl RecoveredProviders {
     ) -> Result<Self> {
         let work_folder = directory.canonicalize()?;
         let checkpoint = StateManagerCheckpoint::recover(&work_folder, partition, replica, plan)?;
-        let registry = Registry::new(Some(checkpoint.metadata().to_vec()), &[])?;
-        let directory = ProviderDirectory::preinitialized([], Some(registry.clone()))?;
-        registry.metadata.bind(&directory);
         let manager = StateManager::new(
             Arc::downgrade(&replicator),
-            registry,
-            directory,
+            MetadataManager::new(Some(checkpoint.metadata().to_vec()), &[])?,
             Some(factory),
             Default::default(),
             (partition, replica),
@@ -55,18 +54,31 @@ impl RecoveredProviders {
             _checkpoint: checkpoint,
             _replicator: replicator,
         };
-        recovered.manager.recover_providers(plan).await?;
+        recovered
+            .manager
+            .recover_providers(plan, !recovered._checkpoint.initialized_empty)
+            .await?;
+        for batch in plan.commits() {
+            OperationProcessor::process_streamed_batch(
+                &recovered.manager,
+                ApplyContext::RecoveryRedo,
+                batch?,
+            )
+            .await?;
+            recovered.manager.check_recovered_hierarchy(None)?;
+        }
         Ok(recovered)
     }
 
     /// Lookup by active URI in the recovered map, excluding soft deletes.
     pub fn get(&self, name: &str) -> Result<Arc<dyn IStateProvider2>> {
-        self.manager.registry.lookup(name)
+        StateManager::validate_name(name)?;
+        self.manager.lookup(name)
     }
 
     /// Snapshot after redo, including retained deleted rows.
     pub fn metadata(&self) -> Vec<Metadata> {
-        self.manager.registry.rows()
+        self.manager.rows()
     }
 
     /// Close all opened objects, falling back to Abort on a failed Close.
@@ -90,10 +102,11 @@ impl StateManager {
             self.identity.0,
             self.identity.1,
         )?;
-        self.registry.metadata.restore(rows)?;
+        self.metadata.restore(rows)?;
         let mut worker = self.worker.clone();
         worker.removing_state = true;
-        self.restore_checkpoint(false, &worker).await?;
+        self.restore_checkpoint(false, files.current()?.is_some(), &worker)
+            .await?;
         Ok(Some(files))
     }
 
@@ -101,22 +114,21 @@ impl StateManager {
         &self,
         plan: &RecoveryPlan<'_>,
     ) -> Result<StateManagerCheckpoint> {
+        self.ensure_replica_folder()?;
         let files = StateManagerCheckpoint::recover(
             &self.work_folder,
             self.identity.0,
             self.identity.1,
             plan,
         )?;
-        self.registry.metadata.restore(files.metadata().to_vec())?;
+        self.metadata.restore(files.metadata().to_vec())?;
+        self.remove_unreferenced(&files)?;
         Ok(files)
     }
 
     // StateManager.cpp:3572,5443. Only the hosted replica owns this directory.
     // A provider inserted after the checkpoint must start clean on redo.
-    pub(in crate::kernel) fn remove_unreferenced(
-        &self,
-        files: &StateManagerCheckpoint,
-    ) -> Result<()> {
+    fn remove_unreferenced(&self, files: &StateManagerCheckpoint) -> Result<()> {
         files.check_directory(&self.work_folder)?;
         for entry in std::fs::read_dir(&self.work_folder)? {
             let entry = entry?;
@@ -130,23 +142,31 @@ impl StateManager {
         Ok(())
     }
 
-    pub(in crate::kernel) async fn recover_providers(&self, plan: &RecoveryPlan<'_>) -> Result<()> {
+    pub(in crate::kernel) async fn recover_providers(
+        &self,
+        plan: &RecoveryPlan<'_>,
+        rebuilt: bool,
+    ) -> Result<()> {
         let mut worker = self.worker.clone();
         worker.completing_copy = plan.completing_first_checkpoint()?;
-        self.restore_checkpoint(plan.info().complete_checkpoint.is_none(), &worker)
-            .await?;
-        for batch in plan.commits() {
-            OperationProcessor::process_streamed_batch(
-                &self.directory,
-                ApplyContext::RecoveryRedo,
-                batch?,
-            )
-            .await?;
-            if self.registry.metadata.has_staged() {
-                return Err(Error::InvalidInput(
-                    "incomplete recovered provider hierarchy",
-                ));
-            }
+        self.restore_checkpoint(plan.info().complete_checkpoint.is_none(), rebuilt, &worker)
+            .await
+    }
+
+    pub(in crate::kernel) fn check_recovered_hierarchy(
+        &self,
+        transaction: Option<i64>,
+    ) -> Result<()> {
+        // During parallel replay another transaction can still be between
+        // child and parent. Check our own name grants before Unlock.
+        let incomplete = match transaction {
+            Some(id) => self.metadata.has_staged_for(id),
+            None => self.metadata.has_staged(),
+        };
+        if incomplete {
+            return Err(Error::InvalidInput(
+                "incomplete recovered provider hierarchy",
+            ));
         }
         Ok(())
     }
@@ -164,8 +184,13 @@ impl StateManager {
         self.stage(row, provider)
     }
 
-    async fn restore_checkpoint(&self, complete: bool, worker: &ProviderWorker) -> Result<()> {
-        let mut rows = self.registry.rows();
+    async fn restore_checkpoint(
+        &self,
+        complete: bool,
+        rebuilt: bool,
+        worker: &ProviderWorker,
+    ) -> Result<()> {
+        let mut rows = self.rows();
         rows.sort_by(|a, b| b.name.encode_utf16().cmp(a.name.encode_utf16()));
         let mut tree = Vec::new();
         for (_, row) in Self::initialization_order(&rows) {
@@ -176,47 +201,42 @@ impl StateManager {
                 "incomplete checkpoint provider hierarchy",
             ));
         }
-        for (row, provider) in &tree {
-            self.open_tracked(row, provider, Cancellation::default())
-                .await?;
+        // StateManager.cpp:3576. Subscribers can attach provider handlers
+        // before the providers themselves open and recover.
+        if rebuilt {
+            self.notify_rebuilt(|| {
+                Ok(tree
+                    .iter()
+                    .filter(|(row, _)| row.parent == 0 && row.mode == ProviderMode::Active)
+                    .map(|(row, provider)| (row.name.clone(), provider.clone()))
+                    .collect())
+            })?;
         }
+        let cancellation = Cancellation::default();
+        self.open_providers(tree.iter().map(|(row, p)| (row, p)), &cancellation)
+            .await?;
         // A restart can be a Full-copy source before its first new checkpoint.
         // Capture the recovered registry, never providers inserted by later redo.
         if !worker.is_removing_state() {
-            let metadata = tree
-                .iter()
-                .map(
-                    |(row, provider)| crate::kernel::provider::RegistryMetadata {
-                        id: row.id,
-                        name: row.name.clone(),
-                        mode: row.mode,
-                        provider: provider.clone(),
-                    },
-                )
-                .collect::<Vec<_>>();
-            self.registry.metadata.prepare(&metadata)?;
-            self.registry.metadata.publish();
-            self.directory.restore_checkpoint_metadata(metadata);
+            self.checkpoints.publish(tree.clone());
         }
-        tree.retain(|(row, _)| row.mode == ProviderMode::Active);
         if complete {
-            for (_, provider) in &tree {
-                provider
-                    .complete_checkpoint(Cancellation::default())
-                    .await?;
-            }
+            api_dispatcher::complete_checkpoint(active_providers(&tree), &cancellation).await?;
         }
-        for (_, provider) in tree {
-            provider.recover_checkpoint(Cancellation::default()).await?;
-        }
-        Ok(())
+        api_dispatcher::recover_checkpoint(active_providers(&tree), &cancellation).await
     }
 
-    pub(in crate::kernel) async fn recover_insert(&self, row: Metadata) -> Result<()> {
-        Registry::validate_name(&row.name)?;
-        let metadata = &self.registry.metadata;
+    pub(in crate::kernel) async fn recover_insert(
+        &self,
+        row: Metadata,
+        transaction: &dyn ITransaction,
+    ) -> Result<()> {
+        let metadata = &self.metadata;
         metadata.check_recovery_insert(&row)?;
         for (row, provider) in self.stage_recovered(row, &self.worker)? {
+            self.notify_change(transaction, ApplyType::Insert, row.parent, || {
+                Ok(provider.clone())
+            })?;
             self.open_tracked(&row, &provider, Cancellation::default())
                 .await?;
             metadata.observe_id(row.id);

@@ -12,7 +12,7 @@ use crate::{
     kernel::{
         native_bytes::{invalid, put_string, Reader},
         record::check_size,
-        registry::Registry,
+        state_manager::StateManager,
     },
     Error, Result,
 };
@@ -36,7 +36,7 @@ fn validate(lsn: i64, rows: &[RegistryMetadata]) -> Result<u32> {
     let mut roots = 0;
     for row in rows {
         row.validate()?;
-        Registry::validate_name(&row.name)?;
+        StateManager::validate_name(&row.name)?;
         if let Some(data) = &row.initialization {
             check_size(data.segments().len(), data.bytes())?;
         }

@@ -58,6 +58,7 @@ pub struct RecoveryInfo {
 pub struct RecoveryPlan<'a> {
     reader: &'a PhysicalLogReader<'a>,
     info: RecoveryInfo,
+    highest_transaction_id: TransactionId,
 }
 
 /// One committed operation. A multi-operation transaction shares one commit LSN.
@@ -85,9 +86,13 @@ impl PhysicalLogReader<'_> {
             return Ok(Recovery::RemovingState);
         }
         let mut info = self.discover(tail)?;
-        let state = State::restore(self, info.head.position, &mut info)?;
+        let (state, highest_transaction_id) = State::restore(self, info.head.position, &mut info)?;
         info.pending = state.pending;
-        Ok(Recovery::Replay(RecoveryPlan { reader: self, info }))
+        Ok(Recovery::Replay(RecoveryPlan {
+            reader: self,
+            info,
+            highest_transaction_id,
+        }))
     }
 
     pub(super) fn discover(&self, tail: PhysicalRecord) -> Result<RecoveryInfo> {
@@ -190,6 +195,17 @@ impl PhysicalLogReader<'_> {
     }
 }
 
+impl RecordData {
+    pub(super) fn transaction_id(&self) -> Option<TransactionId> {
+        match self {
+            Self::Begin { transaction_id, .. }
+            | Self::Operation { transaction_id, .. }
+            | Self::End { transaction_id, .. } => Some(*transaction_id),
+            _ => None,
+        }
+    }
+}
+
 impl RecoveryInfo {
     pub(super) fn observe(&mut self, record: &PhysicalRecord, epoch: &mut Epoch) -> Result<()> {
         use RecordData::*;
@@ -252,6 +268,30 @@ impl RecoveryPlan<'_> {
 
     pub(crate) fn into_info(self) -> RecoveryInfo {
         self.info
+    }
+
+    pub(crate) fn highest_transaction_id(&self) -> Result<TransactionId> {
+        let mut highest = self.highest_transaction_id;
+        // A selected head may still await physical reclamation. Its retained
+        // prefix also contributes to the hosted replica's identity frontier.
+        if self.reader.start() < self.info.head.position {
+            for record in self.reader.records() {
+                let record = record?;
+                if record.position >= self.info.head.position {
+                    break;
+                }
+                highest = highest.max(record.data.transaction_id().unwrap_or(0));
+            }
+        }
+        Ok(highest)
+    }
+
+    pub(crate) fn records(&self) -> impl Iterator<Item = Result<PhysicalRecord>> + '_ {
+        self.reader.records_from(self.info.head.position)
+    }
+
+    pub(crate) fn pending_head(&self, head: LogHead) -> bool {
+        head == self.info.head && head.position > self.reader.start()
     }
 
     pub(crate) fn completing_first_checkpoint(&self) -> Result<bool> {

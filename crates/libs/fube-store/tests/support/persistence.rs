@@ -1299,11 +1299,12 @@ struct Owner {
     partition: Arc<dyn IStatefulPartition>,
     provider: Mutex<Option<Weak<dyn IStateProvider2>>>,
     directory: PathBuf,
+    fold_gate: Mutex<Option<(oneshot::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
 }
 
 type Data = Option<OperationData>;
 type Context = Option<Arc<dyn OperationContext>>;
-type Tx = Arc<dyn Transaction>;
+type Tx = Arc<Transaction>;
 type Time = Option<Duration>;
 
 macro_rules! forward {
@@ -1323,7 +1324,14 @@ impl ITransactionVersionManager for Owner {
 impl IVersionManager for Owner {
     forward! {
         try_remove_checkpoint(old: i64, next: i64) -> ApiFuture<'_, ()>;
-        try_remove_version(id: i64, old: i64, next: i64) -> Result<TryRemoveVersionResult>;
+    }
+    fn try_remove_version(&self, id: i64, old: i64, next: i64) -> Result<TryRemoveVersionResult> {
+        let gate = self.fold_gate.lock().unwrap().take();
+        if let Some((started, release)) = gate {
+            started.send(()).unwrap();
+            release.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        self.inner.try_remove_version(id, old, next)
     }
 }
 impl ITransactionManager for Owner {
@@ -1347,9 +1355,9 @@ impl ITransactionManager for Owner {
         create_atomic_operation() -> Result<Arc<dyn AtomicOperation>>;
         create_atomic_redo_operation() -> Result<Arc<dyn AtomicRedoOperation>>;
         single_operation_transaction_abort_unlock(id: i64, context: &dyn OperationContext) -> Result<()>;
-        begin_transaction(tx: &dyn Transaction, m: Data, u: Data, r: Data, id: i64, c: Context) -> Result<()>;
+        begin_transaction(tx: &Transaction, m: Data, u: Data, r: Data, id: i64, c: Context) -> Result<()>;
         begin_transaction_async(tx: Tx, m: Data, u: Data, r: Data, id: i64, c: Context) -> ApiFuture<'_, i64>;
-        add_operation(tx: &dyn Transaction, m: Data, u: Data, r: Data, id: i64, c: Context) -> Result<()>;
+        add_operation(tx: &Transaction, m: Data, u: Data, r: Data, id: i64, c: Context) -> Result<()>;
         add_atomic_operation(tx: Arc<dyn AtomicOperation>, m: Data, u: Data, r: Data, id: i64, c: Context) -> ApiFuture<'_, i64>;
         add_atomic_redo_operation(tx: Arc<dyn AtomicRedoOperation>, m: Data, r: Data, id: i64, c: Context) -> ApiFuture<'_, i64>;
         commit_transaction(tx: Tx) -> ApiFuture<'_, i64>;
@@ -1414,6 +1422,7 @@ impl Owner {
             partition: f.owner.get_stateful_partition(),
             provider: Mutex::default(),
             directory,
+            fold_gate: Mutex::default(),
         })
     }
 
@@ -1475,7 +1484,7 @@ impl Owner {
     }
 }
 
-fn operation(id: i64, change: Change) -> Result<Operation> {
+pub(super) fn operation(id: i64, change: Change) -> Result<Operation> {
     let (key, kind, value) = match change {
         Change::Add(key, value) => (key, 0, Some(value)),
         Change::Remove(key) => (key, 1, None),
@@ -1642,6 +1651,208 @@ async fn checkpoint(store: &Map, lsn: i64) {
         .unwrap();
 }
 
+#[tokio::test]
+async fn sweep_reloads_live_checkpoint_values_only_after_their_second_chance() {
+    async fn tick() {
+        tokio::time::advance(Duration::from_secs(301)).await;
+        tokio::task::yield_now().await;
+    }
+
+    let f = Fixture::primary(Uuid::new_v4()).await;
+    let owner = Owner::new(&f);
+    let store = owner.open(&f).await;
+    store
+        .recover_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    for key in [7, 8] {
+        owner.replay(&store, 1, key, Some(key as u8)).await.unwrap();
+    }
+    checkpoint(&store, 2).await;
+    let path = fs::read_dir(&owner.directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|p| p.extension().unwrap() == "sfv")
+        .unwrap();
+    let original = fs::read(&path).unwrap();
+    let mut damaged = original.clone();
+    damaged[4] ^= 1;
+    damaged[9] ^= 1;
+    fs::write(&path, &damaged).unwrap();
+
+    tokio::time::pause();
+    tick().await; // The newest delta is not eligible.
+    owner.replay(&store, 3, 9, Some(9)).await.unwrap();
+    checkpoint(&store, 4).await;
+    tick().await; // Both values in the older delta get a second chance.
+    let tx = owner.create_transaction().unwrap();
+    let view = store.create_or_find_transaction(tx.clone()).unwrap();
+    let get = |key| view.conditional_get(key, None, Cancellation::default());
+    assert_eq!(get(&7).await.unwrap(), Some((1, vec![7])));
+    tick().await; // Below half the budget, no growth means no sweep.
+    owner.replay(&store, 5, 10, Some(10)).await.unwrap();
+    checkpoint(&store, 6).await;
+    tick().await;
+    assert_eq!(get(&7).await.unwrap(), Some((1, vec![7])));
+    assert!(get(&8).await.is_err());
+    fs::write(&path, original).unwrap();
+    assert_eq!(get(&8).await.unwrap(), Some((1, vec![8])));
+    fs::write(&path, damaged).unwrap();
+    assert_eq!(get(&8).await.unwrap(), Some((1, vec![8])));
+    tx.dispose().unwrap();
+    store.close(Cancellation::default()).await.unwrap();
+    tokio::time::resume();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_redo_skips_checkpointed_keys_but_not_same_commit_operations() {
+    let f = Fixture::primary(Uuid::new_v4()).await;
+    let owner = Owner::new(&f);
+    let store = owner.open(&f).await;
+    store
+        .recover_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    owner.replay(&store, 4, 7, Some(70)).await.unwrap();
+    store.prepare_checkpoint(5).unwrap();
+    let changes = Arc::new(Recorder::default());
+    store.set_dictionary_change_handler(Some(changes.clone()));
+
+    // Prepare has rotated key 7, but the published table still has LSN 0.
+    let tx = owner.create_transaction().unwrap();
+    tx.set_commit_sequence_number(4).unwrap();
+    let duplicate = operation(tx.get_transaction_id(), Change::Add(7, vec![99])).unwrap();
+    let context = store
+        .apply(
+            4,
+            tx.clone(),
+            ApplyContext::RecoveryRedo,
+            duplicate.metadata,
+            duplicate.redo,
+        )
+        .await
+        .unwrap()
+        .expect("per-key skip still owns Unlock");
+    store.unlock(context.as_ref()).unwrap();
+    tx.dispose().unwrap();
+    assert!(changes.events.lock().unwrap().is_empty());
+    assert_eq!(store.count(), 1);
+
+    let tx = owner.create_transaction().unwrap();
+    let id = tx.get_transaction_id();
+    tx.set_commit_sequence_number(8).unwrap();
+    let mut context = None;
+    for (lsn, change) in [
+        (6, Change::Add(8, vec![80])),
+        (7, Change::Update(8, vec![81])),
+    ] {
+        let op = operation(id, change).unwrap();
+        let returned = store
+            .apply(
+                lsn,
+                tx.clone(),
+                ApplyContext::RecoveryRedo,
+                op.metadata,
+                op.redo,
+            )
+            .await
+            .unwrap();
+        assert_eq!(returned.is_some(), lsn == 6);
+        context = context.or(returned);
+    }
+    let context = context.unwrap();
+    store.unlock(context.as_ref()).unwrap();
+    store.unlock(context.as_ref()).unwrap();
+    tx.dispose().unwrap();
+    assert_eq!(store.count(), 2);
+    assert_eq!(
+        *changes.events.lock().unwrap(),
+        [
+            (id, 8, false, Change::Add(8, vec![80])),
+            (id, 8, false, Change::Update(8, vec![81])),
+        ]
+    );
+    store
+        .perform_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    owner.replay(&store, 3, 7, Some(77)).await.unwrap();
+    assert_eq!(changes.events.lock().unwrap().len(), 2);
+    store
+        .complete_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    let tx = owner.create_transaction().unwrap();
+    let view = store.create_or_find_transaction(tx.clone()).unwrap();
+    for (key, version, value) in [(7, 4, 70), (8, 8, 81)] {
+        assert_eq!(
+            view.conditional_get(&key, None, Cancellation::default())
+                .await
+                .unwrap(),
+            Some((version, vec![value]))
+        );
+    }
+    tx.dispose().unwrap();
+    store.close(Cancellation::default()).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readable_secondary_rejects_inconsistent_redo_and_skips_published_commits() {
+    let f = Fixture::primary(Uuid::new_v4()).await;
+    let owner = Owner::new(&f);
+    let store = owner.open(&f).await;
+    store
+        .recover_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    owner.replay(&store, 2, 7, Some(70)).await.unwrap();
+    store.prepare_checkpoint(3).unwrap();
+    store
+        .perform_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    let changes = Arc::new(Recorder::default());
+    store.set_dictionary_change_handler(Some(changes.clone()));
+    assert!(owner.get_is_readable());
+    let redo = async |commit, change| {
+        let tx = owner.create_transaction().unwrap();
+        tx.set_commit_sequence_number(commit).unwrap();
+        let op = operation(tx.get_transaction_id(), change).unwrap();
+        let result = store
+            .apply(
+                commit,
+                tx.clone(),
+                ApplyContext::SecondaryRedo,
+                op.metadata,
+                op.redo,
+            )
+            .await;
+        if let Ok(Some(context)) = &result {
+            store.unlock(context.as_ref()).unwrap();
+        }
+        tx.dispose().unwrap();
+        result
+    };
+    assert!(redo(3, Change::Add(8, vec![80])).await.is_err());
+    store
+        .complete_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    assert!(redo(2, Change::Remove(7)).await.unwrap().is_none());
+    for change in [
+        Change::Add(7, vec![71]),
+        Change::Update(8, vec![80]),
+        Change::Remove(8),
+    ] {
+        assert!(redo(4, change).await.is_err());
+    }
+    assert!(changes.events.lock().unwrap().is_empty());
+    assert_eq!(store.count(), 1);
+    assert!(redo(4, Change::Remove(7)).await.unwrap().is_some());
+    assert_eq!(store.count(), 0);
+    store.abort();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn false_progress_undo_restores_checkpoint_and_differential_once_per_key() {
     let f = Fixture::primary(Uuid::new_v4()).await;
@@ -1675,6 +1886,7 @@ async fn false_progress_undo_restores_checkpoint_and_differential_once_per_key()
     let id = tx.get_transaction_id();
     tx.set_commit_sequence_number(20).unwrap();
     let mut undo = Vec::new();
+    let mut redo_context = None;
     for change in [
         Change::Update(7, vec![71]),
         Change::Update(7, vec![72]),
@@ -1689,7 +1901,7 @@ async fn false_progress_undo_restores_checkpoint_and_differential_once_per_key()
     ] {
         let op = operation(id, change).unwrap();
         let lsn = undo.len() as i64 + 1;
-        store
+        let returned = store
             .apply(
                 lsn,
                 tx.clone(),
@@ -1699,8 +1911,11 @@ async fn false_progress_undo_restores_checkpoint_and_differential_once_per_key()
             )
             .await
             .unwrap();
+        assert_eq!(returned.is_some(), undo.is_empty());
+        redo_context = redo_context.or(returned);
         undo.push((lsn, op.metadata));
     }
+    store.unlock(redo_context.unwrap().as_ref()).unwrap();
     assert_eq!(store.count(), 4);
     let changes = Arc::new(Recorder::default());
     store.set_dictionary_change_handler(Some(changes.clone()));
@@ -1787,8 +2002,9 @@ async fn false_progress_undo_validates_metadata_and_honors_inverse_masks() {
     let id = tx.get_transaction_id();
     let delete = operation(id, Change::Remove(7)).unwrap();
     let add = operation(id, Change::Add(8, vec![80])).unwrap();
+    let mut redo_context = None;
     for (lsn, op) in [(3, &delete), (4, &add)] {
-        store
+        let returned = store
             .apply(
                 lsn,
                 tx.clone(),
@@ -1798,7 +2014,9 @@ async fn false_progress_undo_validates_metadata_and_honors_inverse_masks() {
             )
             .await
             .unwrap();
+        redo_context = redo_context.or(returned);
     }
+    store.unlock(redo_context.unwrap().as_ref()).unwrap();
     changes.events.lock().unwrap().clear();
     for (metadata, data) in [
         (add.metadata.clone(), add.redo),
@@ -1875,7 +2093,7 @@ async fn false_progress_undo_propagates_lazy_checksum_and_callback_failures() {
         let tx = owner.create_transaction().unwrap();
         tx.set_commit_sequence_number(3).unwrap();
         let op = operation(tx.get_transaction_id(), Change::Remove(7)).unwrap();
-        store
+        let redo_context = store
             .apply(
                 3,
                 tx.clone(),
@@ -1884,7 +2102,9 @@ async fn false_progress_undo_propagates_lazy_checksum_and_callback_failures() {
                 op.redo,
             )
             .await
+            .unwrap()
             .unwrap();
+        store.unlock(redo_context.as_ref()).unwrap();
         let changes = Arc::new(Recorder {
             fail: true,
             ..Default::default()
@@ -2015,8 +2235,15 @@ async fn persisted_copy_pins_first_read_across_merge_and_streams_native_file_chu
     ]) {
         assert_eq!(frame.to_segments(), [expected]);
     }
-    checkpoint(&source, 13).await;
-    assert!(!keys.exists() && !values.exists());
+    let mut horizon = 12;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while keys.exists() || values.exists() {
+            horizon += 1;
+            checkpoint(&source, horizon).await;
+        }
+    })
+    .await
+    .unwrap();
 
     let target = Owner::new(&f);
     let store = target.open(&f).await;
@@ -2238,6 +2465,54 @@ async fn persisted_copy_process_exit_before_and_after_first_perform() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkpoint_prime_wait_can_cancel_or_time_out_without_consuming_prepare() {
+    let f = Fixture::primary(Uuid::new_v4()).await;
+    let owner = Owner::new(&f);
+    let store = owner.open(&f).await;
+    store
+        .recover_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    owner.replay(&store, 1, 7, Some(70)).await.unwrap();
+    store.prepare_checkpoint(2).unwrap();
+    let tx = owner.create_transaction().unwrap();
+    store
+        .prepare_for_remove(tx.clone(), Cancellation::default())
+        .await
+        .unwrap();
+    let cancel = Cancellation::default();
+    let mut waiting = store.perform_checkpoint(cancel.clone());
+    tokio::select! {
+        biased;
+        result = &mut waiting => panic!("Perform bypassed removal: {result:?}"),
+        _ = std::future::ready(()) => {}
+    }
+    cancel.cancel();
+    assert_eq!(waiting.await.unwrap_err().kind(), ErrorKind::Canceled);
+    let start = tokio::time::Instant::now();
+    let failure = tokio::time::timeout(
+        Duration::from_secs(3),
+        store.perform_checkpoint(Cancellation::default()),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(failure.kind(), ErrorKind::Timeout);
+    assert!(start.elapsed() >= Duration::from_secs(1));
+    assert!(!owner.directory.join("temp_metadata.sfm").exists());
+    tx.dispose().unwrap();
+    store
+        .perform_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    store
+        .complete_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    store.close(Cancellation::default()).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn merge_relocates_lazy_winners_but_retires_both_files_only_after_snapshot_release() {
     let f = Fixture::primary(Uuid::new_v4()).await;
     let owner = Owner::new(&f);
@@ -2248,6 +2523,8 @@ async fn merge_relocates_lazy_winners_but_retires_both_files_only_after_snapshot
         .unwrap();
     owner.replay(&store, 1, 7, Some(70)).await.unwrap();
     owner.replay(&store, 1, 8, Some(80)).await.unwrap();
+    owner.replay(&store, 1, 10, Some(100)).await.unwrap();
+    owner.replay(&store, 1, 11, Some(110)).await.unwrap();
     checkpoint(&store, 2).await;
     store.close(Cancellation::default()).await.unwrap();
     let original = fs::read_dir(&owner.directory)
@@ -2274,8 +2551,15 @@ async fn merge_relocates_lazy_winners_but_retires_both_files_only_after_snapshot
     view.set_read_isolation_level(ReadIsolationLevel::Snapshot);
     let visibility = snapshot.get_visibility_sequence_number().await.unwrap();
     let base = visibility.max(2);
+    let (started, folding) = oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    *owner.fold_gate.lock().unwrap() = Some((started, blocked));
     for step in 1..=3 {
         let lsn = base + 2 * step;
+        owner
+            .replay(&store, lsn, 10, Some(100 + step as u8))
+            .await
+            .unwrap();
         owner
             .replay(&store, lsn, 7, Some(70 + step as u8))
             .await
@@ -2284,8 +2568,54 @@ async fn merge_relocates_lazy_winners_but_retires_both_files_only_after_snapshot
         checkpoint(&store, lsn + 1).await;
         assert_eq!(f.buffers.0.load(Ordering::Relaxed), reads);
     }
-    // Two published pairs plus the pinned original; the other inputs are gone.
-    assert_eq!(fs::read_dir(&owner.directory).unwrap().count(), 7);
+    tokio::time::timeout(Duration::from_secs(5), folding)
+        .await
+        .unwrap()
+        .unwrap();
+    // The third Complete and a fourth delta both finish with the worker
+    // suspended in its first retention query. No input can be retired yet.
+    owner.replay(&store, base + 8, 9, Some(90)).await.unwrap();
+    owner.replay(&store, base + 8, 11, Some(111)).await.unwrap();
+    checkpoint(&store, base + 9).await;
+    assert_eq!(fs::read_dir(&owner.directory).unwrap().count(), 11);
+    let removing = owner.create_transaction().unwrap();
+    let mut remove = store.prepare_for_remove(removing.clone(), Cancellation::default());
+    tokio::select! {
+        biased;
+        result = &mut remove => panic!("removal passed the suspended fold: {result:?}"),
+        _ = std::future::ready(()) => {}
+    }
+    store.prepare_checkpoint(base + 10).unwrap();
+    let mut perform = store.perform_checkpoint(Cancellation::default());
+    tokio::select! {
+        biased;
+        result = &mut perform => panic!("checkpoint overtook queued removal: {result:?}"),
+        _ = std::future::ready(()) => {}
+    }
+    release.send(()).unwrap();
+    remove.await.unwrap();
+    tokio::select! {
+        biased;
+        result = &mut perform => panic!("checkpoint passed exclusive removal: {result:?}"),
+        _ = std::future::ready(()) => {}
+    }
+    removing.dispose().unwrap();
+    perform.await.unwrap();
+    store
+        .complete_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    let mut horizon = base + 10;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        // Three published pairs plus the pinned original. Publication is
+        // through a later Perform/Complete, never the worker itself.
+        while fs::read_dir(&owner.directory).unwrap().count() != 9 {
+            horizon += 1;
+            checkpoint(&store, horizon).await;
+        }
+    })
+    .await
+    .unwrap();
     assert!(original.iter().all(|path| path.exists()));
     assert_eq!(
         view.conditional_get(&7, None, Cancellation::default())
@@ -2294,12 +2624,24 @@ async fn merge_relocates_lazy_winners_but_retires_both_files_only_after_snapshot
         Some((1, vec![70]))
     );
     snapshot.dispose().unwrap();
-    checkpoint(&store, base + 8).await;
+    checkpoint(&store, horizon + 1).await;
     assert!(original.iter().all(|path| !path.exists()));
-    assert_eq!(fs::read_dir(&owner.directory).unwrap().count(), 5);
+    assert_eq!(fs::read_dir(&owner.directory).unwrap().count(), 7);
 
     let tx = owner.create_transaction().unwrap();
     let view = store.create_or_find_transaction(tx.clone()).unwrap();
+    assert_eq!(
+        view.conditional_get(&9, None, Cancellation::default())
+            .await
+            .unwrap(),
+        Some((base + 8, vec![90]))
+    );
+    assert_eq!(
+        view.conditional_get(&11, None, Cancellation::default())
+            .await
+            .unwrap(),
+        Some((base + 8, vec![111]))
+    );
     assert_eq!(
         view.conditional_get(&8, None, Cancellation::default())
             .await
@@ -2308,6 +2650,149 @@ async fn merge_relocates_lazy_winners_but_retires_both_files_only_after_snapshot
     );
     tx.dispose().unwrap();
     store.close(Cancellation::default()).await.unwrap();
+    let mut manager = MetadataManager::open(&owner.directory, Arc::new(Int32Serializer)).unwrap();
+    manager.recover_checkpoint().unwrap();
+    let table = manager.current().unwrap();
+    // The captured prefix excludes file 5, which invalidated key 11.
+    let merged = &table.files()[&6];
+    assert_eq!((merged.total_entries, merged.valid_entries), (2, 1));
+    assert_eq!(
+        table.read_value(&11, &BufferSerializer).unwrap(),
+        Some(vec![111])
+    );
+    assert_eq!(
+        table.read_value(&8, &BufferSerializer).unwrap(),
+        Some(vec![80])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unpublished_background_merge_cannot_replace_recovery_or_cross_copy_reset() {
+    let f = Fixture::primary(Uuid::new_v4()).await;
+    for reset in [false, true] {
+        let owner = Owner::new(&f);
+        let store = owner.open(&f).await;
+        store
+            .recover_checkpoint(Cancellation::default())
+            .await
+            .unwrap();
+        owner.replay(&store, 1, 7, Some(70)).await.unwrap();
+        owner.replay(&store, 1, 8, Some(80)).await.unwrap();
+        checkpoint(&store, 2).await;
+        store.close(Cancellation::default()).await.unwrap();
+        let store = owner.open(&f).await;
+        store
+            .recover_checkpoint(Cancellation::default())
+            .await
+            .unwrap();
+        for lsn in [3, 5, 7] {
+            owner.replay(&store, lsn, 7, Some(lsn as u8)).await.unwrap();
+            checkpoint(&store, lsn + 1).await;
+        }
+        // Four authoritative pairs plus the background output, without
+        // another Perform to consume it.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while fs::read_dir(&owner.directory).unwrap().count() != 11 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        if reset {
+            receive(&store, &[]).await.unwrap();
+            checkpoint(&store, 0).await;
+            assert_eq!(store.count(), 0);
+            assert_eq!(fs::read_dir(&owner.directory).unwrap().count(), 1);
+        }
+        store.close(Cancellation::default()).await.unwrap();
+        let mut manager =
+            MetadataManager::open(&owner.directory, Arc::new(Int32Serializer)).unwrap();
+        manager.recover_checkpoint().unwrap();
+        let table = manager.current().unwrap();
+        assert_eq!(table.files().len(), if reset { 0 } else { 4 });
+        assert_eq!(
+            table.read_value(&7, &BufferSerializer).unwrap(),
+            (!reset).then_some(vec![7])
+        );
+        assert_eq!(
+            fs::read_dir(&owner.directory).unwrap().count(),
+            1 + 2 * table.files().len()
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_merge_failure_surfaces_before_staging_another_checkpoint() {
+    let f = Fixture::primary(Uuid::new_v4()).await;
+    let owner = Owner::new(&f);
+    let store = owner.open(&f).await;
+    store
+        .recover_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    owner.replay(&store, 1, 7, Some(70)).await.unwrap();
+    owner.replay(&store, 1, 8, Some(80)).await.unwrap();
+    checkpoint(&store, 2).await;
+    store.close(Cancellation::default()).await.unwrap();
+    let path = fs::read_dir(&owner.directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "sfv"))
+        .unwrap();
+    let original = fs::read(&path).unwrap();
+    let mut damaged = original.clone();
+    damaged[9] ^= 1;
+    fs::write(&path, damaged).unwrap();
+    let store = owner.open(&f).await;
+    store
+        .recover_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    for lsn in [3, 5, 7] {
+        owner.replay(&store, lsn, 7, Some(lsn as u8)).await.unwrap();
+        checkpoint(&store, lsn + 1).await;
+    }
+    let prior = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut prior = 8;
+        loop {
+            store.prepare_checkpoint(prior + 1).unwrap();
+            match store.perform_checkpoint(Cancellation::default()).await {
+                Ok(()) => {
+                    store
+                        .complete_checkpoint(Cancellation::default())
+                        .await
+                        .unwrap();
+                    prior += 1;
+                }
+                Err(error) => {
+                    assert!(
+                        error.to_string().contains("TStore value checksum mismatch"),
+                        "{error}"
+                    );
+                    break prior;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(path.exists());
+    assert!(!owner.directory.join("temp_metadata.sfm").exists());
+    store.abort();
+    fs::write(&path, original).unwrap();
+    let mut manager = MetadataManager::open(&owner.directory, Arc::new(Int32Serializer)).unwrap();
+    manager.recover_checkpoint().unwrap();
+    let table = manager.current().unwrap();
+    assert_eq!(table.checkpoint_lsn(), prior);
+    assert_eq!(table.files().len(), 4);
+    assert_eq!(
+        table.read_value(&7, &BufferSerializer).unwrap(),
+        Some(vec![7])
+    );
+    assert_eq!(
+        table.read_value(&8, &BufferSerializer).unwrap(),
+        Some(vec![80])
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

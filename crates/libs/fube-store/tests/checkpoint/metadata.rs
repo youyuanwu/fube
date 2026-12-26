@@ -1,7 +1,7 @@
 use super::item;
 use fube_store::{
-    checkpoint::{MetadataManager, Record, VersionedItem},
-    Int32Serializer,
+    checkpoint::{CheckpointFile, MetadataManager, Record, VersionedItem},
+    Int32Serializer, StateSerializer,
 };
 use std::{collections::BTreeMap, fs, path::PathBuf, sync::Arc};
 use uuid::Uuid;
@@ -49,6 +49,138 @@ fn perform(manager: &mut MetadataManager<i32>, lsn: i64, rows: &[(i32, Versioned
 }
 
 #[test]
+fn recovery_and_compaction_hold_only_cursor_keys_beyond_the_published_index() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    static LIVE: AtomicUsize = AtomicUsize::new(0);
+    static PEAK: AtomicUsize = AtomicUsize::new(0);
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    struct Key(i32);
+    impl Drop for Key {
+        fn drop(&mut self) {
+            LIVE.fetch_sub(1, Relaxed);
+        }
+    }
+    struct Keys;
+    impl StateSerializer<Key> for Keys {
+        fn write(&self, key: &Key) -> fube_txn::Result<Vec<u8>> {
+            Int32Serializer.write(&key.0)
+        }
+        fn read(&self, bytes: &[u8]) -> fube_txn::Result<Key> {
+            let key = Int32Serializer.read(bytes)?;
+            PEAK.fetch_max(LIVE.fetch_add(1, Relaxed) + 1, Relaxed);
+            Ok(Key(key))
+        }
+    }
+
+    let dir = Directory::new();
+    let mut manager = dir.recover();
+    // Each pair has 256 overlapping keys and 128 unique keys. Only the
+    // first three pairs qualify for compaction after the fourth commits.
+    for generation in 1..=4 {
+        let start = 256 + (generation - 1) * 128;
+        let rows = (0..256)
+            .chain(start..start + 128)
+            .map(|key| (key, item(generation.into(), Record::Updated(generation))))
+            .collect::<Vec<_>>();
+        perform(&mut manager, generation.into(), &rows);
+        manager.complete_checkpoint().unwrap();
+    }
+    // The selected file's old value is shadowed by an unselected winner.
+    let path = dir
+        .0
+        .join(&manager.current().unwrap().files()[&1].file_name)
+        .with_added_extension("sfv");
+    let mut values = fs::read(&path).unwrap();
+    values[0] ^= 1;
+    fs::write(path, values).unwrap();
+    perform(&mut manager, 5, &[]);
+    drop(manager);
+
+    let mut manager = MetadataManager::open(&dir.0, Arc::new(Keys)).unwrap();
+    manager.complete_checkpoint().unwrap();
+    assert_eq!(LIVE.load(Relaxed), 0);
+    assert!(PEAK.load(Relaxed) <= 8);
+    manager.recover_checkpoint().unwrap();
+    assert_eq!(LIVE.load(Relaxed), 768);
+    assert!(PEAK.load(Relaxed) <= 768 + 8);
+    for lsn in 6..=8 {
+        PEAK.store(LIVE.load(Relaxed), Relaxed);
+        manager
+            .perform_checkpoint(lsn, &BTreeMap::new(), &Int32Serializer)
+            .unwrap();
+        assert!(PEAK.load(Relaxed) <= 768 + 8);
+        manager.complete_checkpoint().unwrap();
+    }
+    assert_eq!(manager.current().unwrap().files().len(), 2);
+    drop(manager);
+    assert_eq!(LIVE.load(Relaxed), 0);
+    let manager = dir.recover();
+    let table = manager.current().unwrap();
+    assert_eq!(table.keys().count(), 768);
+    for key in 0..768 {
+        let expected = if key < 256 { 4 } else { 1 + (key - 256) / 128 };
+        assert_eq!(
+            table.read_value(&key, &Int32Serializer).unwrap(),
+            Some(expected)
+        );
+    }
+}
+
+#[test]
+fn recovery_uses_commit_order_not_file_order_and_rejects_equal_live_versions() {
+    let dir = Directory::new();
+    let mut manager = dir.recover();
+    for lsn in [10, 20] {
+        perform(
+            &mut manager,
+            lsn,
+            &[(7, item(lsn - 2, Record::Updated(lsn as i32)))],
+        );
+        manager.complete_checkpoint().unwrap();
+    }
+    let base = dir
+        .0
+        .join(&manager.current().unwrap().files()[&1].file_name);
+    drop(manager);
+
+    // A compacted pair can have a later file ID but contain an older version.
+    for version in [19, 18] {
+        for extension in ["sfk", "sfv"] {
+            fs::remove_file(base.with_added_extension(extension)).unwrap();
+        }
+        CheckpointFile::create(
+            &base,
+            1,
+            &[(7, item(version, Record::Updated(70)))].into(),
+            &Int32Serializer,
+            &Int32Serializer,
+            1,
+        )
+        .unwrap();
+        let mut manager = dir.open();
+        if version == 19 {
+            manager.recover_checkpoint().unwrap();
+            assert_eq!(
+                manager
+                    .current()
+                    .unwrap()
+                    .read_value(&7, &Int32Serializer)
+                    .unwrap(),
+                Some(70)
+            );
+        } else {
+            assert!(matches!(
+                manager.recover_checkpoint(),
+                Err(fube_txn::Error::InvalidInput(
+                    "duplicate live TStore checkpoint version"
+                ))
+            ));
+        }
+    }
+}
+
+#[test]
 fn partial_merge_keeps_deletes_over_older_unselected_files_until_publication() {
     for publish in [false, true] {
         let dir = Directory::new();
@@ -65,7 +197,8 @@ fn partial_merge_keeps_deletes_over_older_unselected_files_until_publication() {
         );
         manager.complete_checkpoint().unwrap();
         for lsn in 2..=4 {
-            perform(&mut manager, lsn, &[(1, item(lsn, Record::Deleted))]);
+            // The same delete can be checkpointed again following replay.
+            perform(&mut manager, lsn, &[(1, item(2, Record::Deleted))]);
             manager.complete_checkpoint().unwrap();
         }
         perform(&mut manager, 5, &[]);
@@ -138,9 +271,10 @@ fn file_count_merge_checks_winning_values_before_publishing() {
     }
     let table = manager.current().unwrap();
     assert_eq!(table.files().len(), 16);
+    // Fail after the streaming writer has already emitted earlier winners.
     let path = dir
         .0
-        .join(&table.files()[&1].file_name)
+        .join(&table.files()[&16].file_name)
         .with_added_extension("sfv");
     let original = fs::read(&path).unwrap();
     let mut corrupt = original.clone();

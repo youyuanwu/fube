@@ -4,7 +4,7 @@
 //! FUBE ADAPTATION for SDK construction, not a second control or logging engine.
 
 use crate::{
-    kernel::{registry::RegistrySettings, transactional_replicator::RuntimeConfig},
+    kernel::{state_manager::RegistrySettings, transactional_replicator::RuntimeConfig},
     Error, IDataLossHandler, IStateProvider2Factory, IStatefulServicePartition, OpenMode, Result,
     TransactionalReplicator,
 };

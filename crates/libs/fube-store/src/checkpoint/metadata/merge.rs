@@ -3,21 +3,22 @@
 
 //! MergeHelper.cpp:73-285 and ConsolidationManager.h:722-1032.
 
-use super::{paths, FileMetadata, Manifest, MetadataManager, MetadataTable, Record, VersionedItem};
-use crate::checkpoint::ValueReference;
-use fube_txn::{Error, Result};
+use super::{
+    invalid, paths, FileMetadata, Manifest, MetadataManager, MetadataTable, Record, Recovery,
+};
+use crate::{
+    checkpoint::writer::{write_rows, SerializedRow},
+    transaction::check_cancel,
+    Item, StateSerializer,
+};
+use fube_txn::{Cancellation, Error, Result};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     os::unix::fs::MetadataExt,
-    path::Path,
-    sync::{Arc, Weak},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, Weak},
 };
-
-pub(super) struct Merge {
-    pub(super) retired: Vec<RetiredPair>,
-    pub(super) output: Option<u32>,
-}
 
 pub(super) struct RetiredPair {
     pub(super) name: String,
@@ -70,79 +71,205 @@ fn private_size(path: &Path) -> Result<u64> {
     Ok(meta.len())
 }
 
-impl<K: Ord + 'static> MetadataManager<K> {
-    pub(super) fn merge(&mut self, next: Manifest) -> Result<(Manifest, Option<Merge>)> {
-        let selected = select(&next.files, |row| {
-            let (keys, values) = paths(&self.files.path().join(&row.file_name))?;
-            Ok(private_size(&keys)? + private_size(&values)?)
-        })?;
-        if selected.is_empty() {
-            return Ok((next, None));
-        }
+pub(crate) struct MergePlan<K> {
+    directory: PathBuf,
+    keys: Arc<dyn StateSerializer<K>>,
+    sequence: Arc<Mutex<super::FileSequence>>,
+    manifest: Manifest,
+}
 
-        // Resolve winners across *all* pairs, including unselected successors.
-        // Keep only extents here; the writer verifies one serialized value at a time.
-        let MetadataTable {
-            mut manifest,
-            index,
-            values,
-        } = MetadataTable::load(self.files.path(), next, self.keys.as_ref(), false)?;
+pub(crate) struct PostMerge {
+    inputs: Vec<FileMetadata>,
+    output: Option<(FileMetadata, Arc<File>)>,
+}
+
+impl PostMerge {
+    pub(super) fn file(&self, id: u32) -> Option<&Arc<File>> {
+        self.output
+            .as_ref()
+            .filter(|(row, _)| row.file_id == id)
+            .map(|(_, file)| file)
+    }
+
+    pub(super) fn apply<K>(
+        &self,
+        next: &mut Manifest,
+        current: &MetadataTable<K>,
+    ) -> Result<Vec<RetiredPair>> {
         let mut retired = Vec::new();
-        for id in &selected {
-            let name = manifest.files.remove(id).unwrap().file_name;
-            if !super::owned_name(&name) {
-                return Err(Error::InvalidInput("unexpected TStore merge input"));
-            }
+        let mut invalidated = 0;
+        for input in &self.inputs {
+            let row = next
+                .files
+                .get(&input.file_id)
+                .filter(|row| {
+                    row.file_name == input.file_name && row.valid_entries <= input.valid_entries
+                })
+                .ok_or(Error::InvalidInput("stale TStore merge input"))?;
+            // Writes in checkpoints after the captured prefix can supersede
+            // live merge winners. Charge those invalidations to the output.
+            invalidated += input.valid_entries - row.valid_entries;
             retired.push(RetiredPair {
-                name,
-                readers: self
-                    .current()?
+                name: row.file_name.clone(),
+                readers: current
                     .values
-                    .get(id)
+                    .get(&row.file_id)
                     .map(Arc::downgrade)
                     .unwrap_or_default(),
             });
+        }
+        if let Some((output, _)) = &self.output {
+            let mut row = output.clone();
+            row.valid_entries = row
+                .valid_entries
+                .checked_sub(invalidated)
+                .ok_or(Error::InvalidInput("invalid TStore merge count"))?;
+            if next.files.contains_key(&row.file_id) {
+                return Err(Error::InvalidInput("duplicate TStore merge file"));
+            }
+            next.files.insert(row.file_id, row);
+        }
+        for input in &self.inputs {
+            next.files.remove(&input.file_id);
+        }
+        Ok(retired)
+    }
+}
+
+impl<K: Ord + 'static> MetadataManager<K> {
+    pub(crate) fn discard_merge(&mut self, merge: PostMerge) {
+        if let Some((row, file)) = merge.output {
+            self.retired.push(RetiredPair {
+                name: row.file_name,
+                readers: Arc::downgrade(&file),
+            });
+        }
+    }
+
+    pub(crate) fn background_merge(&self) -> Result<MergePlan<K>> {
+        let staged = self
+            .staged
+            .as_ref()
+            .ok_or(Error::InvalidInput("missing TStore merge table"))?;
+        Ok(self.merge_plan(&staged.manifest))
+    }
+
+    pub(super) fn merge_plan(&self, next: &Manifest) -> MergePlan<K> {
+        MergePlan {
+            directory: self.files.path().to_owned(),
+            keys: self.keys.clone(),
+            sequence: self.sequence.clone(),
+            manifest: next.clone(),
+        }
+    }
+}
+
+impl<K: Ord + 'static> MergePlan<K> {
+    pub(crate) fn run(
+        self,
+        mut folded: Option<&mut BTreeMap<K, Item>>,
+        cancel: &Cancellation,
+    ) -> Result<Option<PostMerge>> {
+        check_cancel(cancel)?;
+        let selected = select(&self.manifest.files, |row| {
+            check_cancel(cancel)?;
+            let (keys, values) = paths(&self.directory.join(&row.file_name))?;
+            Ok(private_size(&keys)? + private_size(&values)?)
+        })?;
+        if selected.is_empty() {
+            return Ok(None);
+        }
+        let (file_id, logical_timestamp) = self.sequence.lock().unwrap().reserve()?;
+        // Unselected successors can invalidate selected keys. Prime every
+        // cursor before removing the selected pairs from the captured table.
+        let mut manifest = self.manifest;
+        let keys = self.keys.as_ref();
+        let mut recovery =
+            Recovery::open(&self.directory, &manifest, keys, false, cancel)?.ok_or_else(invalid)?;
+        let mut inputs = Vec::new();
+        for id in &selected {
+            let row = manifest.files.remove(id).unwrap();
+            if !super::owned_name(&row.file_name) {
+                return Err(Error::InvalidInput("unexpected TStore merge input"));
+            }
+            inputs.push(row);
         }
         let oldest = manifest
             .files
             .values()
             .map(|row| row.logical_timestamp)
             .min();
-        let mut rows = BTreeMap::new();
-        for (key, (id, row)) in index {
-            if !selected.contains(&id) {
-                continue;
-            }
-            let record = match row.record {
-                Record::Inserted(value) => Record::Inserted((id, value)),
-                Record::Updated(value) => Record::Updated((id, value)),
-                Record::Deleted if oldest.is_some_and(|stamp| stamp < row.logical_timestamp) => {
-                    Record::Deleted
+        let mut next_row = || -> Result<Option<SerializedRow>> {
+            while let Some((key, id, row)) = recovery.next()? {
+                if !selected.contains(&id) {
+                    continue;
                 }
-                Record::Deleted => continue,
-            };
-            rows.insert(
-                key,
-                VersionedItem {
-                    version: row.version,
-                    record,
-                },
-            );
-        }
-        let output = if rows.is_empty() {
-            // SF assigns the merge ID and timestamp before writing any keys.
-            self.reserve_file()?;
-            None
-        } else {
-            Some(self.write_pair(
-                &mut manifest,
-                &rows,
-                |(id, value): &(u32, ValueReference)| value.read_bytes(&values[id]),
-            )?)
+                if matches!(row.record, Record::Deleted)
+                    && oldest.is_none_or(|stamp| stamp >= row.logical_timestamp)
+                {
+                    continue;
+                }
+                return SerializedRow::new(&key, row.version, &row.record, keys, |value| {
+                    check_cancel(cancel)?;
+                    value.read_bytes(&recovery.values[&id])
+                })
+                .map(Some);
+            }
+            Ok(None)
         };
-        Ok((manifest, Some(Merge { retired, output })))
+        let Some(first) = next_row()? else {
+            return Ok(Some(PostMerge {
+                inputs,
+                output: None,
+            }));
+        };
+        let rows = std::iter::once(Ok(first)).chain(std::iter::from_fn(|| next_row().transpose()));
+        let file_name = uuid::Uuid::new_v4().braced().to_string();
+        let output = write_rows(
+            &self.directory.join(&file_name),
+            file_id,
+            rows,
+            logical_timestamp,
+            |mut reader, values| {
+                let file = Arc::new(values);
+                let total_entries = reader.remaining_keys;
+                let deleted_entries = total_entries - reader.remaining_values;
+                let mut previous = None;
+                while let Some((key, row)) = reader.next(keys, previous.as_ref())? {
+                    check_cancel(cancel)?;
+                    if let (Some(base), Record::Inserted(reference) | Record::Updated(reference)) =
+                        (folded.as_mut(), row.record)
+                    {
+                        let value = base
+                            .get_mut(&key)
+                            .filter(|item| item.version == row.version)
+                            .and_then(|item| item.value.as_mut())
+                            .ok_or(Error::InvalidInput("merged TStore version mismatch"))?;
+                        value.relocate(file.clone(), reference);
+                    }
+                    previous = Some(key);
+                }
+                Ok((
+                    FileMetadata {
+                        file_id,
+                        file_name,
+                        total_entries,
+                        valid_entries: total_entries,
+                        deleted_entries,
+                        logical_timestamp,
+                    },
+                    file,
+                ))
+            },
+        )?;
+        Ok(Some(PostMerge {
+            inputs,
+            output: Some(output),
+        }))
     }
+}
 
+impl<K: Ord + 'static> MetadataManager<K> {
     pub(super) fn unlink_pair(&self, name: &str) -> Result<()> {
         let (keys, values) = paths(&self.files.path().join(name))?;
         for path in [keys, values] {
@@ -172,25 +299,6 @@ impl<K: Ord + 'static> MetadataManager<K> {
         }
 
         Ok(())
-    }
-}
-
-impl<K> MetadataTable<K> {
-    pub(crate) fn merged_values(
-        &self,
-        output: u32,
-    ) -> impl Iterator<Item = (&K, i64, Arc<File>, ValueReference)> {
-        self.index.iter().filter_map(move |(key, (id, row))| {
-            if *id != output {
-                return None;
-            }
-            match row.record {
-                Record::Inserted(value) | Record::Updated(value) => {
-                    Some((key, row.version, self.values[id].clone(), value))
-                }
-                Record::Deleted => None,
-            }
-        })
     }
 }
 

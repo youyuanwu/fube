@@ -5,7 +5,7 @@
 //! StoreTransaction.h:310-358 guide locks, own writes, Apply and Unlock.
 //! Payloads, fault injection and initialization are not product TStore.
 
-use super::{status::Status, transaction::own, version::Completion};
+use crate::kernel::{status::Status, transaction::own, version::Completion};
 use crate::*;
 use std::{
     any::Any,
@@ -336,7 +336,7 @@ impl PointProvider {
 
     pub(crate) fn stage(
         &self,
-        transaction: &dyn Transaction,
+        transaction: &Transaction,
         key: i64,
         value: i64,
     ) -> Result<Arc<PointContext>> {
@@ -345,7 +345,7 @@ impl PointProvider {
 
     fn stage_write(
         &self,
-        transaction: &dyn Transaction,
+        transaction: &Transaction,
         key: i64,
         value: Option<i64>,
     ) -> Result<Arc<PointContext>> {
@@ -376,7 +376,7 @@ impl PointProvider {
 
     pub(crate) fn write(
         &self,
-        transaction: &dyn Transaction,
+        transaction: &Transaction,
         provider: StateProviderId,
         key: i64,
         value: i64,

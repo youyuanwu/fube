@@ -321,6 +321,7 @@ impl ReplicatedLogManager {
         map.admit(activity.node.clone())?;
         if let Some(memory) = memory.as_mut() {
             activity
+                .node
                 .physical_position
                 .store(memory.tail_position, Ordering::Release);
             memory.append_logical(activity.node.clone())?;

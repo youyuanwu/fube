@@ -53,7 +53,7 @@ pub use fube_runtime::{
     ApiFuture, Cancellation, Epoch, Error, ErrorKind, FaultType, IStatefulServicePartition,
     OpenMode, ReplicaRole, Result, ServicePartitionAccessStatus, ServicePartitionInformation,
 };
-pub use kernel::transactional_replicator::TransactionalReplicator;
+pub use kernel::{transaction::Transaction, transactional_replicator::TransactionalReplicator};
 pub use provider::{
     IOperationDataStream, IStateProvider2, IStateProvider2Factory, IStateProviderEnumerator,
 };
@@ -64,7 +64,7 @@ pub use replicator::{
 };
 pub use runtime::{LogSettings, ProviderWorker, RuntimeStorage, TransactionalReplicatorSettings};
 pub use transaction::{
-    AtomicOperation, AtomicRedoOperation, ITransaction, LockContext, OperationContext, Transaction,
+    AtomicOperation, AtomicRedoOperation, ITransaction, LockContext, OperationContext,
     TransactionBase,
 };
 pub use types::{

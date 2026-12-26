@@ -147,47 +147,6 @@ pub trait ITransaction: Send + Sync + 'static {
     fn abort(&self) -> Result<()>;
 }
 
-/// Application/provider surface of native common/Transaction.h. AddOperation
-/// is synchronous (including first-operation caching); it is not a new quorum
-/// wait or serial admission fence. Core-only abort helpers/stopwatch are excluded.
-/// Native captures weak manager ownership; shared Rust handles do not permit
-/// overlapping async read/commit/abort state use.
-/// [Type](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/common/Transaction.h#L10-L51);
-/// [creation](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/common/Transaction.cpp#L24-L79);
-/// [weak owner storage](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/common/TransactionBase.cpp#L35-L57).
-pub trait Transaction: TransactionBase + ITransaction {
-    /// Synchronously admit write under Active-state lock and creation-primary checks.
-    ///
-    /// Expired weak manager fails object-closed; nonprimary-origin fails not-active.
-    /// First operation validates registration and caches nullable payloads/capture;
-    /// next submits cached begin then new record. A later failure does not undo
-    /// earlier accepted records. Incremental records may interleave with other
-    /// transactions; success is neither Apply nor quorum/commit.
-    /// [Admission](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/common/Transaction.cpp#L238-L308);
-    /// [expired manager](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/common/TransactionBase.cpp#L140-L158);
-    /// [creation-role rejection](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/common/TransactionBase.cpp#L249-L257);
-    /// [log ordering](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/loggingreplicator/ReplicatedLogManager.cpp#L638-L845).
-    fn add_operation(
-        &self,
-        metadata: Option<OperationData>,
-        undo: Option<OperationData>,
-        redo: Option<OperationData>,
-        state_provider_id: StateProviderId,
-        operation_context: Option<Arc<dyn OperationContext>>,
-    ) -> Result<()>;
-    /// Enter Reading, lazily register/cache one snapshot VSN, then restore Active.
-    ///
-    /// Registration waits dispatching barrier and samples last applied barrier;
-    /// not this transaction's commit LSN. Repeated calls reuse registration.
-    /// Explicit disposal attempts unregister; dropping this observer does not release it.
-    /// State/manager failures remain distinct from an absent/zero version.
-    /// [Read](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/common/Transaction.cpp#L387-L404);
-    /// [read state gate](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/common/Transaction.cpp#L192-L206);
-    /// [register](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/loggingreplicator/VersionManager.cpp#L276-L319);
-    /// [version sample](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/loggingreplicator/LoggingReplicatorImpl.cpp#L577-L588).
-    fn get_visibility_sequence_number(&self) -> ApiFuture<'_, SequenceNumber>;
-}
-
 /// Trait projection of native common/AtomicOperation.h. One operation per
 /// instance; unlike AtomicRedoOperation this signature includes undo data.
 /// Does not inherit ITransaction's commit/abort. Native false-progress uses undo;

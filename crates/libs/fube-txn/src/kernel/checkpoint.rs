@@ -363,16 +363,3 @@ impl CheckpointCoordinator {
         activity.finished.complete(result);
     }
 }
-
-/// Native ApiDispatcher eagerly starts every provider awaitable and then drains
-/// all, retaining the first error in array order, not first completion order.
-pub(crate) async fn await_all(work: Vec<ApiFuture<'static, ()>>) -> Result<()> {
-    let work: Vec<_> = work.into_iter().map(own).collect();
-    let mut first_error = None;
-    for future in work {
-        if let Err(error) = future.await {
-            first_error.get_or_insert(error);
-        }
-    }
-    first_error.map_or(Ok(()), Err)
-}

@@ -25,6 +25,39 @@ fn section(fields: &[u8]) -> Vec<u8> {
     [(fields.len() as u32 + 4).to_le_bytes().as_slice(), fields].concat()
 }
 
+// Size of a buffered kernel record without re-encoding its payload. Includes
+// both frame lengths, the physical section and transaction parent offset.
+pub(crate) fn buffered_size(kind: &RecordKind) -> u64 {
+    const LOGICAL: u64 = 8 + 16 + 20 + 4;
+    const TRANSACTION: u64 = LOGICAL + 12 + 12 + 5;
+    match kind {
+        RecordKind::Begin {
+            metadata,
+            redo,
+            undo,
+            ..
+        }
+        | RecordKind::Operation {
+            metadata,
+            redo,
+            undo,
+            ..
+        } => {
+            let payload = |data: &Option<OperationData>| {
+                4 + data
+                    .as_ref()
+                    .map_or(0, |d| d.bytes() + 4 * d.segments().len()) as u64
+            };
+            TRANSACTION + payload(metadata) + payload(redo) + payload(undo)
+        }
+        RecordKind::End { .. } => TRANSACTION,
+        RecordKind::Barrier { .. } => LOGICAL + 12,
+        RecordKind::UpdateEpoch { .. } => LOGICAL + 36,
+        RecordKind::Information(_) => 8 + 16 + 20 + 12 + 8,
+        RecordKind::BeginCheckpoint => unreachable!("checkpoint inserted by the durable drain"),
+    }
+}
+
 pub(crate) fn frame(sections: Vec<Vec<u8>>) -> Result<Vec<u8>> {
     let length: usize = sections.iter().map(Vec::len).sum();
     let size = u32::try_from(length)

@@ -13,12 +13,16 @@ async fn initial_state_eos_before_first_data_keeps_native_success_without_begin_
         .unwrap();
     let generation = target.runtime.secondary.generation().unwrap();
     generation.copy_done.wait().await.as_ref().clone().unwrap();
-    assert!(target.runtime.logging.directory.copy_progress().is_none());
+    assert!(target
+        .runtime
+        .logging
+        .state_manager
+        .copy_progress()
+        .is_none());
     assert!(!target.spy.point.events().iter().any(|e| matches!(
         e,
-        super::point_provider::PointEvent::Callback {
-            kind: super::point_provider::CallbackKind::BeginCopy
-                | super::point_provider::CallbackKind::EndCopy,
+        PointEvent::Callback {
+            kind: CallbackKind::BeginCopy | CallbackKind::EndCopy,
             ..
         }
     )));
@@ -40,7 +44,7 @@ async fn interrupted_after_begin_state_eos_is_cancelled_without_replication_end_
     let target = Fixture::start(partition, 2, ReplicaRole::IdleSecondary, false, Spy::new()).await;
     let version = OperationData::new(vec![vec![1, 0, 0, 0, 0]]).unwrap();
     let mut state = super::copy_codec::CopyMessage::State(
-        super::named::encode_copy(super::provider::REGISTRY_ID, &version).unwrap(),
+        super::named::encode_copy(super::state_manager::REGISTRY_ID, &version).unwrap(),
     )
     .encode()
     .unwrap()
@@ -67,11 +71,16 @@ async fn interrupted_after_begin_state_eos_is_cancelled_without_replication_end_
     assert!(!target.runtime.ready.load(Ordering::Acquire));
     assert!(!target.runtime.get_is_readable());
     assert!(target.runtime.create_transaction().is_err());
-    assert!(target.runtime.logging.directory.copy_progress().is_some());
+    assert!(target
+        .runtime
+        .logging
+        .state_manager
+        .copy_progress()
+        .is_some());
     assert!(!target.spy.point.events().iter().any(|e| matches!(
         e,
-        super::point_provider::PointEvent::Callback {
-            kind: super::point_provider::CallbackKind::EndCopy,
+        PointEvent::Callback {
+            kind: CallbackKind::EndCopy,
             ..
         }
     )));
@@ -688,8 +697,8 @@ async fn native_transient_write_revocation_allows_cache_then_original_lower_retr
     }
 }
 use super::{
-    point_provider::PointProvider,
     record::{InformationEvent, Record, RecordKind},
+    test_support::{CallbackKind, PointEvent, PointProvider},
     transactional_replicator::{RuntimeConfig, TransactionalReplicator},
     version::Completion,
 };
@@ -1374,7 +1383,12 @@ async fn typed_copy_stage_admission_preserves_header_and_exact_log_trailer_rejec
             .lock()
             .unwrap()
             .clone();
-        let began = target.runtime.logging.directory.copy_progress().is_some();
+        let began = target
+            .runtime
+            .logging
+            .state_manager
+            .copy_progress()
+            .is_some();
         cancel.cancel();
         let _ = building.await.unwrap();
         source.host.remove(descriptor(&target)).await.unwrap();
@@ -1825,7 +1839,7 @@ async fn log_batch_copy_preserves_lsns_and_copy_processing_fence_before_active_r
             .events()
             .into_iter()
             .filter_map(|event| match event {
-                super::point_provider::PointEvent::Apply {
+                PointEvent::Apply {
                     operation, commit, ..
                 } => Some((operation, commit)),
                 _ => None,
@@ -2569,8 +2583,8 @@ async fn copied_log_flush_failure_settles_then_acks_batch_but_never_ends_state_o
         assert!(!target.spy.has("apply-start"));
         assert!(!target.spy.point.events().iter().any(|e| matches!(
             e,
-            super::point_provider::PointEvent::Callback {
-                kind: super::point_provider::CallbackKind::EndCopy,
+            PointEvent::Callback {
+                kind: CallbackKind::EndCopy,
                 ..
             }
         )));

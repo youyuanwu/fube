@@ -2,8 +2,8 @@
 //! MetadataOperationData/RedoOperationData. No snapshot/root envelope.
 use super::{
     native_bytes::{invalid, put_string, single, unsupported, Reader},
-    provider::ProviderMode,
     record::check_size,
+    state_manager::ProviderMode,
 };
 use crate::{OperationData, Result};
 /// Native State Manager metadata shared by copy and checkpoint files.
@@ -27,6 +27,10 @@ pub struct Metadata {
     pub mode: ProviderMode,
 }
 impl Metadata {
+    pub(crate) fn copy_order(&self, other: &Self) -> std::cmp::Ordering {
+        other.name.encode_utf16().cmp(self.name.encode_utf16())
+    }
+
     pub(crate) fn insert_data(&self) -> Result<(OperationData, OperationData)> {
         let metadata = RegistryOperation {
             id: self.id,
@@ -54,9 +58,9 @@ impl Metadata {
 
     pub(crate) fn validate(&self) -> Result<()> {
         if self.id == 0
-            || self.id == super::provider::REGISTRY_ID
+            || self.id == super::state_manager::REGISTRY_ID
             || self.parent == self.id
-            || self.parent == super::provider::REGISTRY_ID
+            || self.parent == super::state_manager::REGISTRY_ID
             || self.name.is_empty()
             || self.type_name.is_empty()
             || self.create_lsn < -1
@@ -181,18 +185,18 @@ pub(crate) fn decode_copy(data: &OperationData) -> Result<RegistryPacket> {
     }
 }
 #[cfg(test)]
-pub(crate) fn encode_copy(rows: Vec<Metadata>) -> Result<Vec<OperationData>> {
-    encode_copy_with_limits(rows, &fube_data::Settings::default())
+pub(crate) fn encode_copy(mut rows: Vec<Metadata>) -> Result<Vec<OperationData>> {
+    rows.sort_by(Metadata::copy_order);
+    encode_ordered_copy(rows.iter(), &fube_data::Settings::default())
 }
-pub(crate) fn encode_copy_with_limits(
-    mut rows: Vec<Metadata>,
+pub(crate) fn encode_ordered_copy<'a>(
+    rows: impl ExactSizeIterator<Item = &'a Metadata>,
     limits: &fube_data::Settings,
 ) -> Result<Vec<OperationData>> {
     limits.validate()?;
     if rows.len() > 64 {
         return Err(invalid());
     }
-    rows.sort_by(|left, right| right.name.encode_utf16().cmp(left.name.encode_utf16()));
     let mut result = vec![OperationData::new(vec![vec![1, 0, 0, 0, 0]])?];
     let mut chunk = Vec::new();
     for row in rows {
@@ -231,7 +235,7 @@ pub(crate) struct RegistryOperation {
 }
 impl RegistryOperation {
     pub(crate) fn encode(&self) -> Result<OperationData> {
-        if self.id == 0 || self.id == super::provider::REGISTRY_ID || self.name.is_empty() {
+        if self.id == 0 || self.id == super::state_manager::REGISTRY_ID || self.name.is_empty() {
             return Err(invalid());
         }
         let mut bytes = 1u32.to_le_bytes().to_vec();
@@ -254,7 +258,7 @@ impl RegistryOperation {
             _ => return Err(unsupported("native registry ApplyType")),
         };
         reader.finish()?;
-        if id == 0 || id == super::provider::REGISTRY_ID || name.is_empty() {
+        if id == 0 || id == super::state_manager::REGISTRY_ID || name.is_empty() {
             return Err(invalid());
         }
         Ok(Self { id, name, kind })

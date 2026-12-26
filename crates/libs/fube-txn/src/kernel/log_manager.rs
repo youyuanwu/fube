@@ -20,7 +20,7 @@ use super::{
     memory_log::{Checkpoint, MemoryLog, ProgressEntry, MAX_READERS},
     operation_processor::FaultState,
     record::{InformationEvent, RecordKind},
-    registry::{DurableRegistry, Registry},
+    state_manager::{CheckpointStorage, StateManager},
     status::Status,
     version::Completion,
 };
@@ -42,7 +42,7 @@ pub(super) enum Flush {
 pub(super) struct DurableLog {
     pub(super) writer: AsyncPhysicalLogWriter,
     pub(super) completed: Checkpoint,
-    pub(super) registry: Arc<Registry>,
+    pub(super) state_manager: Arc<StateManager>,
     pub(super) files: StateManagerCheckpoint,
     pub(super) checkpoints: Arc<CheckpointManager>,
     pub(super) vector: Vec<ProgressEntry>,
@@ -68,17 +68,43 @@ struct KLogManager {
     writer: Option<AsyncPhysicalLogWriter>,
     running: bool,
     checkpoints: Arc<CheckpointManager>,
-    registry: Arc<DurableRegistry>,
+    registry: Arc<CheckpointStorage>,
     completed: Option<Checkpoint>,
     copy: Option<CopyLog>,
     preparing: Option<Checkpoint>,
     head: LogHead,
     marked_end: u64,
+    buffered_bytes: u64,
+    pending_flush_bytes: u64,
     reader: LogReader,
     readers: Vec<Weak<DurableReader>>,
     vector: Vec<ProgressEntry>,
     pending_head: Option<(i64, u64)>,
     frame: Option<Frame>,
+}
+
+pub(super) struct LogPressure {
+    pub(super) head: u64,
+    pub(super) tail: u64,
+    pub(super) pending_flush_bytes: u64,
+    pub(super) has_checkpoint: bool,
+    pub(super) blocked_head: Option<(i64, u64)>,
+}
+
+impl KLogManager {
+    fn head_blocked(&self, position: u64) -> bool {
+        self.head.position != position
+            || self
+                .readers
+                .iter()
+                .filter_map(Weak::upgrade)
+                .any(|r| r.start < position)
+    }
+
+    fn mark(&mut self, end: u64) {
+        self.pending_flush_bytes -= end - self.marked_end;
+        self.marked_end = end;
+    }
 }
 
 struct CopyLog {
@@ -96,6 +122,13 @@ pub(super) struct DurableReader {
     false_progress: bool,
     pub(super) end: u64,
     reader: LogReader,
+    changed: Arc<Notify>,
+}
+
+impl Drop for DurableReader {
+    fn drop(&mut self) {
+        self.changed.notify_waiters();
+    }
 }
 
 impl DurableReader {
@@ -144,7 +177,7 @@ impl Writer {
     fn release_before(&mut self, position: u64) {
         let old = self.ordered.len();
         self.ordered.retain(|activity| {
-            activity.physical_position.load(Ordering::Acquire) >= position
+            activity.node.physical_position.load(Ordering::Acquire) >= position
                 || !activity.flush.is_completed()
                 || !activity.processing.is_completed()
         });
@@ -182,7 +215,7 @@ pub(super) struct LogManager {
     // Checkpoint and copy callbacks also need the memory reader while the
     // writer is selecting a barrier. Keep reader acquisition independent.
     memory: Mutex<Option<Arc<Mutex<MemoryLog>>>>,
-    changed: Notify,
+    changed: Arc<Notify>,
 }
 
 impl LogManager {
@@ -253,6 +286,7 @@ impl LogManager {
             false_progress: matches!(mode, CopyMode::FalseProgress { .. }),
             end: disk.marked_end,
             reader: disk.reader.clone(),
+            changed: self.changed.clone(),
         });
         disk.readers.push(Arc::downgrade(&reader));
         Ok(Some(reader))
@@ -267,8 +301,7 @@ impl LogManager {
         let log = self.state.lock().unwrap();
         let disk = log.durable.as_ref().ok_or(Error::Closed)?;
         let checkpoint = disk.preparing.as_ref().ok_or(Error::Closed)?;
-        let files = disk.registry.files.lock().unwrap();
-        if files.as_ref().ok_or(Error::Closed)?.begin_position() != checkpoint.begin_position {
+        if disk.registry.begin_position()? != checkpoint.begin_position {
             return Err(Error::InvalidInput(
                 "unpublished provider cleanup checkpoint",
             ));
@@ -359,19 +392,37 @@ impl LogManager {
         Ok(())
     }
 
-    pub(super) fn should_throttle_secondary(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap()
-            .durable
-            .as_ref()
-            .is_some_and(|disk| {
-                disk.completed.is_some()
-                    && disk
-                        .checkpoints
-                        .policy
-                        .should_throttle_range(disk.head.position, disk.marked_end)
-            })
+    pub(super) fn pressure(&self, stable: i64) -> Option<LogPressure> {
+        if let Some(memory) = self.memory() {
+            let log = memory.lock().unwrap();
+            return Some(LogPressure {
+                head: log.head_identity().0,
+                tail: log.tail_position,
+                pending_flush_bytes: 0,
+                has_checkpoint: log.completed.is_some(),
+                blocked_head: None,
+            });
+        }
+        let log = self.state.lock().unwrap();
+        let disk = log.durable.as_ref()?;
+        Some(LogPressure {
+            head: disk.head.position,
+            tail: disk.marked_end + disk.pending_flush_bytes + disk.buffered_bytes,
+            pending_flush_bytes: disk.pending_flush_bytes,
+            has_checkpoint: disk.completed.is_some(),
+            // Once eligible, reclamation needs the next write's marker.
+            blocked_head: disk
+                .pending_head
+                .filter(|&(lsn, position)| stable < lsn || disk.head_blocked(position)),
+        })
+    }
+
+    pub(super) async fn wait_for_head(&self, head: (i64, u64), faults: &FaultState) -> Result<()> {
+        self.wait_for_progress(faults, |state| {
+            let disk = state.durable.as_ref().unwrap();
+            disk.pending_head != Some(head) || !disk.head_blocked(head.1)
+        })
+        .await
     }
 
     pub(super) fn install_memory(&self, memory: MemoryLog) {
@@ -395,18 +446,13 @@ impl LogManager {
             storage.completed.begin_position,
             storage.files.begin_position()
         );
-        let registry = Arc::new(DurableRegistry {
-            files: Mutex::new(Some(storage.files)),
-            marked: Mutex::new(None),
-        });
-        assert!(
-            storage.registry.durable.set(registry.clone()).is_ok(),
-            "registry already bound"
-        );
+        let registry = storage.state_manager.bind_checkpoint(storage.files);
         state.flushed_lsn = tail;
         state.durable = Some(Box::new(KLogManager {
             head: storage.writer.head(),
             marked_end: storage.writer.tail_position(),
+            buffered_bytes: 0,
+            pending_flush_bytes: 0,
             reader: storage.writer.reader(),
             readers: Vec::new(),
             completed: Some(storage.completed),
@@ -427,7 +473,12 @@ impl LogManager {
     }
 
     pub(super) fn insert_buffered_record(&self, activity: Arc<Activity>) {
-        self.state.lock().unwrap().ordered.push(activity);
+        let mut state = self.state.lock().unwrap();
+        if let Some(disk) = &mut state.durable {
+            disk.buffered_bytes +=
+                crate::storage::codec::buffered_size(&activity.node.record().kind);
+        }
+        state.ordered.push(activity);
     }
 
     pub(super) fn insert_checkpoint(
@@ -474,6 +525,7 @@ impl LogManager {
         let position = memory.tail_position;
         match memory.append_logical(activity.node.clone()) {
             Ok(()) => activity
+                .node
                 .physical_position
                 .store(position, Ordering::Release),
             Err(error) => {
@@ -487,6 +539,7 @@ impl LogManager {
         if let Some(memory) = self.memory() {
             let mut memory = memory.lock().unwrap();
             activity
+                .node
                 .physical_position
                 .store(memory.tail_position, Ordering::Release);
             memory.information(event)?;
@@ -518,13 +571,37 @@ impl LogManager {
         Ok(true)
     }
 
+    // Snapshot the current marker before posting the group worker. Buffered
+    // records alone don't start a flush, and a later request can't extend it.
+    pub(super) fn current_flush(&self) -> Option<u64> {
+        let state = self.state.lock().unwrap();
+        let disk = state.durable.as_ref()?;
+        (disk.pending_flush_bytes != 0).then_some(disk.marked_end)
+    }
+
+    pub(super) async fn wait_for_marker(&self, position: u64, faults: &FaultState) -> Result<()> {
+        self.wait_for_progress(faults, |state| {
+            state.durable.as_ref().unwrap().marked_end > position
+        })
+        .await
+    }
+
     pub(super) async fn wait_flushed(&self, upto: i64, faults: &FaultState) -> Result<()> {
+        self.wait_for_progress(faults, |state| state.flushed_lsn >= upto)
+            .await
+    }
+
+    async fn wait_for_progress(
+        &self,
+        faults: &FaultState,
+        done: impl Fn(&Writer) -> bool,
+    ) -> Result<()> {
         loop {
             let changed = self.changed.notified();
             if let Some(error) = faults.log_error() {
                 return Err(error);
             }
-            if self.state.lock().unwrap().flushed_lsn >= upto {
+            if done(&self.state.lock().unwrap()) {
                 return Ok(());
             }
             changed.await;

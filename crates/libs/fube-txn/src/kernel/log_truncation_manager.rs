@@ -8,8 +8,8 @@ use super::{
     memory_log::MemoryLog,
     status::Status,
 };
-use crate::{LogSettings, Result, TransactionId};
-use std::sync::Arc;
+use crate::{LogSettings, Result};
+use std::sync::{atomic::Ordering, Arc};
 
 pub(super) struct LogTruncationManager {
     checkpoint: u64,
@@ -52,24 +52,15 @@ impl LogTruncationManager {
         tail.saturating_sub(begin) > self.checkpoint
     }
 
-    pub(super) fn old_transactions(
-        &self,
-        tail: u64,
-        map: &TransactionMap,
-        position: impl Fn(&Arc<RecordNode>) -> Option<u64>,
-    ) -> Vec<TransactionId> {
+    pub(super) fn old_transactions(&self, tail: u64, map: &TransactionMap) -> Vec<Arc<RecordNode>> {
         let Some(cutoff) = tail.checked_sub(self.checkpoint / 2) else {
             return Vec::new();
         };
         map.pending()
             .into_iter()
-            .take_while(|node| position(node).is_some_and(|pos| pos < cutoff))
-            .filter_map(|node| node.transaction_id())
+            // An unassigned or out-of-order Begin has no physical position yet.
+            .filter(|node| node.physical_position.load(Ordering::Acquire) < cutoff)
             .collect()
-    }
-
-    pub(super) fn should_throttle(&self, log: &MemoryLog) -> bool {
-        self.should_throttle_range(log.head_identity().0, log.tail_position)
     }
 
     pub(super) fn should_throttle_range(&self, head: u64, tail: u64) -> bool {

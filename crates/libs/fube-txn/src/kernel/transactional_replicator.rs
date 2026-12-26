@@ -12,17 +12,16 @@ use super::{
     log_truncation_manager::LogTruncationManager,
     logging_replicator::LoggingReplicator,
     memory_log::Checkpoint,
-    provider::ProviderDirectory,
     record::InformationEvent,
-    registry::{Registry, RegistrySettings},
     runtime_lower::RuntimeLower,
     secondary_drain_manager::SecondaryDrainManager,
-    state_manager::StateManager,
+    state_manager::{MetadataManager, RegistrySettings, StateManager},
     status::Status,
     transaction::{own, RetryRuntime},
     version::Completion,
 };
 use crate::{
+    internal::IStateProviderManager,
     storage::{AsyncPhysicalLogWriter, PhysicalLogReader, Recovery},
     ApiFuture, Cancellation, Epoch, Error, FaultType, IDataLossHandler, IStateProvider2,
     IStatefulPartition, LogSettings, ReplicaRole, Result, RuntimeStorage,
@@ -150,17 +149,22 @@ impl TransactionalReplicator {
                 "durable Open requires a factory and an empty registry",
             ));
         }
-        let registry = Registry::new(metadata, &config.providers)?;
-        let directory = ProviderDirectory::preinitialized(
-            config.providers.iter().cloned(),
-            Some(registry.clone()),
-        )?;
-        registry.metadata.bind(&directory);
-        directory.set_local_callbacks(registry.clone());
+        let metadata = MetadataManager::new(metadata, &config.providers)?;
         let identity = (native.identity().partition_id, native.identity().replica_id);
         Ok(Arc::new_cyclic(|weak: &Weak<Self>| {
+            let state_manager = StateManager::new(
+                weak.clone(),
+                metadata,
+                factory,
+                crate::ProviderWorker {
+                    execution: Some(native.execution()),
+                    ..Default::default()
+                },
+                identity,
+                StateManager::replica_folder(&config.work_folder, identity),
+            );
             let logging = LoggingReplicator::fresh(
-                directory.clone(),
+                state_manager.clone(),
                 Arc::new(RetryRuntime::default()),
                 Some(weak.clone()),
             );
@@ -172,18 +176,7 @@ impl TransactionalReplicator {
                 #[cfg(test)]
                 copy_selection_pause: Mutex::new(None),
                 secondary: SecondaryDrainManager::new(logging.clone()),
-                state_manager: StateManager::new(
-                    weak.clone(),
-                    registry,
-                    directory,
-                    factory,
-                    crate::ProviderWorker {
-                        execution: Some(native.execution()),
-                        ..Default::default()
-                    },
-                    identity,
-                    StateManager::replica_folder(&config.work_folder, identity),
-                ),
+                state_manager,
                 logging,
                 partition,
                 opened: AtomicBool::new(false),
@@ -268,7 +261,7 @@ impl TransactionalReplicator {
     }
     pub(super) fn validate_secondary_role(&self, role: ReplicaRole) -> Result<()> {
         use ReplicaRole::{ActiveSecondary, IdleSecondary, Primary, Unknown};
-        let previous = crate::ITransactionManager::get_role(self.logging.as_ref());
+        let previous = self.logging.replica_role();
         match (self.storage, previous, role) {
             (RuntimeStorage::Memory(_), _, _)
             | (RuntimeStorage::Ktl(_), Unknown | IdleSecondary, IdleSecondary)
@@ -283,8 +276,7 @@ impl TransactionalReplicator {
     }
     pub(super) fn validate_full_copy_target(&self) -> Result<()> {
         if matches!(self.storage, RuntimeStorage::Ktl(_))
-            && crate::ITransactionManager::get_role(self.logging.as_ref())
-                != ReplicaRole::IdleSecondary
+            && self.logging.replica_role() != ReplicaRole::IdleSecondary
         {
             return Err(Status::InvalidOperation.error());
         }
@@ -292,8 +284,7 @@ impl TransactionalReplicator {
     }
     pub(super) fn validate_false_progress_target(&self) -> Result<()> {
         if !matches!(self.storage, RuntimeStorage::Ktl(OpenMode::Existing))
-            || crate::ITransactionManager::get_role(self.logging.as_ref())
-                != ReplicaRole::IdleSecondary
+            || self.logging.replica_role() != ReplicaRole::IdleSecondary
         {
             return Err(Status::NotImplemented.error());
         }
@@ -350,7 +341,7 @@ impl TransactionalReplicator {
 
     pub(super) fn removing_state(&self) -> bool {
         self.logging.log.inner.pending_removal().is_some()
-            || crate::ITransactionManager::get_role(self.logging.as_ref()) == ReplicaRole::None
+            || self.logging.replica_role() == ReplicaRole::None
     }
 
     async fn delete_local_state(&self) -> Result<()> {
@@ -373,8 +364,8 @@ impl TransactionalReplicator {
         Ok(())
     }
 
-    // Run on a blocking worker. The recovery plan borrows the locked log
-    // until the State Manager has finished provider recovery and redo.
+    // Run on a blocking worker. The plan borrows the locked log through
+    // State Manager Open and logging replicator replay.
     async fn open_durable(&self, mode: OpenMode) -> Result<()> {
         let state = &self.state_manager;
         let (container, stream) = self.log_files().open(&state.work_folder, mode)?;
@@ -394,15 +385,18 @@ impl TransactionalReplicator {
         };
 
         let info = plan.info();
-        state.ensure_replica_folder()?;
-        let files = state.recover_registry(&plan)?;
-        let pending_head = self.logging.restore_log(&reader, info)?;
+        self.logging.restore_progress(&plan)?;
         let completed = Checkpoint::recovered(&reader, info)?;
-        state.remove_unreferenced(&files)?;
+        let files = state.recover_registry(&plan)?;
         self.open_for_callbacks();
         // Abort failed callbacks before releasing either exclusive lock.
         state
-            .recover_providers(&plan)
+            .recover_providers(&plan, !files.initialized_empty)
+            .await
+            .inspect_err(|_| self.abort_open())?;
+        let pending_head = self
+            .logging
+            .perform_recovery(&plan)
             .await
             .inspect_err(|_| self.abort_open())?;
 
@@ -411,7 +405,7 @@ impl TransactionalReplicator {
         let storage = DurableLog {
             writer: AsyncPhysicalLogWriter::resume(container, stream).await?,
             completed,
-            registry: state.registry.clone(),
+            state_manager: state.clone(),
             files,
             checkpoints: self.checkpoints().clone(),
             vector,
@@ -469,7 +463,7 @@ impl TransactionalReplicator {
         if self.terminal_started.load(Ordering::Acquire) || self.logging.faults.is_closing() {
             return Err(Status::ObjectClosed.error());
         }
-        let previous = crate::ITransactionManager::get_role(self.logging.as_ref());
+        let previous = self.logging.replica_role();
         let resume_removal = self.logging.log.inner.pending_removal().is_some();
         // Partial copy replays directly into the bootstrap log. Even without
         // a Full-copy state stage, do not expose a partially replayed registry.

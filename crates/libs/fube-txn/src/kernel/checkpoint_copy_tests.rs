@@ -95,8 +95,8 @@ async fn full_waits_checkpoint_complete_before_selecting_state_and_log() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn full_snapshot_capture_blocks_deletion_checkpoint_publication_atomically() {
     use super::{
-        provider::REGISTRY_ID,
         registry_codec::{ApplyType, RegistryOperation},
+        state_manager::REGISTRY_ID,
     };
     let partition = uuid::Uuid::new_v4();
     let source = Fixture::start(partition, 1, ReplicaRole::Primary, false, rows()).await;
@@ -151,7 +151,6 @@ async fn full_snapshot_capture_blocks_deletion_checkpoint_publication_atomically
     let before = source
         .runtime
         .state_manager
-        .registry
         .events()
         .iter()
         .filter(|e| **e == "registry-perform")
@@ -166,7 +165,6 @@ async fn full_snapshot_capture_blocks_deletion_checkpoint_publication_atomically
         source
             .runtime
             .state_manager
-            .registry
             .events()
             .iter()
             .filter(|e| **e == "registry-perform-ready")
@@ -415,7 +413,7 @@ async fn full_registry_large_individual_rows_split_before_packet_overflow() {
         .await
         .unwrap();
     target.copied().await;
-    let copied = target.runtime.state_manager.registry.rows();
+    let copied = target.runtime.state_manager.rows();
     assert_eq!(copied.len(), 2);
     assert_eq!(
         copied
@@ -759,11 +757,7 @@ async fn role_none_demotes_retained_providers_before_removing_either_set() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn secondary_delete_replay_keeps_the_copied_commit_lsn_and_rejects_conflicts() {
-    use super::{
-        provider::RegistryCallbacks,
-        registry_codec::{ApplyType, RegistryOperation},
-        transaction::KernelTransaction,
-    };
+    use super::registry_codec::{ApplyType, RegistryOperation};
     let mut initial = rows();
     initial[1].mode = ProviderMode::DelayDelete;
     initial[1].delete_lsn = 9;
@@ -782,11 +776,11 @@ async fn secondary_delete_replay_keeps_the_copied_commit_lsn_and_rejects_conflic
         initial,
     )
     .await;
-    let registry = &target.runtime.state_manager.registry;
-    let transaction = KernelTransaction::replay(1000).unwrap();
+    let registry = &target.runtime.state_manager;
+    let transaction = Transaction::replay(1000).unwrap();
     transaction.set_commit_sequence_number(9).unwrap();
     registry
-        .apply(
+        .apply_local(
             7,
             transaction,
             ApplyContext::SecondaryRedo,
@@ -796,10 +790,10 @@ async fn secondary_delete_replay_keeps_the_copied_commit_lsn_and_rejects_conflic
         .await
         .unwrap();
     assert_eq!(registry.rows()[1].delete_lsn, 9);
-    let conflict = KernelTransaction::replay(1001).unwrap();
+    let conflict = Transaction::replay(1001).unwrap();
     conflict.set_commit_sequence_number(12).unwrap();
     assert!(registry
-        .apply(
+        .apply_local(
             10,
             conflict,
             ApplyContext::SecondaryRedo,
@@ -823,9 +817,9 @@ async fn secondary_delete_replay_keeps_the_copied_commit_lsn_and_rejects_conflic
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_registry_log_insert_resets_stale_retained_state_and_deleted_insert_is_noop() {
     use super::{
-        provider::REGISTRY_ID,
         record::{Record, RecordKind},
         registry_codec::{ApplyType, InsertRedo, RegistryOperation},
+        state_manager::REGISTRY_ID,
     };
     let partition = uuid::Uuid::new_v4();
     let source = Fixture::start(partition, 1, ReplicaRole::Primary, false, rows()).await;
@@ -971,7 +965,6 @@ async fn native_registry_log_insert_resets_stale_retained_state_and_deleted_inse
         target
             .runtime
             .state_manager
-            .registry
             .rows()
             .into_iter()
             .find(|r| r.id == 12)
@@ -1232,7 +1225,7 @@ async fn full_copy_excludes_secondary_throttle_wait_and_reaches_first_checkpoint
         .clone()
         .unwrap();
 }
-async fn big_transaction(source: &Fixture, count: i64) -> Arc<dyn Transaction> {
+async fn big_transaction(source: &Fixture, count: i64) -> Arc<Transaction> {
     source.write(10, -1, -10).await;
     let logging = source.runtime.runtime_lower();
     logging.group_idle().await;
@@ -1701,8 +1694,8 @@ async fn applied_checkpoint_survives_healthy_role_transition_without_fault() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn registry_delete_delay_copy_and_strict_cleanup_frontier() {
     use super::{
-        provider::REGISTRY_ID,
         registry_codec::{ApplyType, RegistryOperation},
+        state_manager::REGISTRY_ID,
     };
     let partition = uuid::Uuid::new_v4();
     let source = Fixture::start(partition, 1, ReplicaRole::Primary, false, rows()).await;
@@ -1749,7 +1742,6 @@ async fn registry_delete_delay_copy_and_strict_cleanup_frontier() {
     let deleted = source
         .runtime
         .state_manager
-        .registry
         .rows()
         .iter()
         .find(|r| r.id == 10)
@@ -1758,7 +1750,6 @@ async fn registry_delete_delay_copy_and_strict_cleanup_frontier() {
     source
         .runtime
         .state_manager
-        .registry
         .cleanup_before(deleted)
         .await
         .unwrap();
@@ -1766,7 +1757,6 @@ async fn registry_delete_delay_copy_and_strict_cleanup_frontier() {
         source
             .runtime
             .state_manager
-            .registry
             .rows()
             .iter()
             .any(|r| r.id == 10),
@@ -1776,7 +1766,6 @@ async fn registry_delete_delay_copy_and_strict_cleanup_frontier() {
     assert!(source
         .runtime
         .state_manager
-        .registry
         .rows()
         .iter()
         .all(|r| r.mode == ProviderMode::DelayDelete));
@@ -1798,7 +1787,7 @@ async fn registry_delete_delay_copy_and_strict_cleanup_frontier() {
     }
     holder.dispose().unwrap();
     source.checkpoint().await;
-    assert!(source.runtime.state_manager.registry.rows().is_empty());
+    assert!(source.runtime.state_manager.rows().is_empty());
     drop(source.host);
     drop(target.host);
     target
@@ -1812,10 +1801,10 @@ async fn registry_delete_delay_copy_and_strict_cleanup_frontier() {
 }
 use super::{
     copy_codec::{find_copy_mode, CopyContext, CopyMode, FullReason},
-    point_provider::{CallbackKind, CallbackPlan, PointEvent, PointProvider},
-    provider::ProviderMode,
-    registry::RegistrySettings,
     registry_codec::Metadata,
+    state_manager::ProviderMode,
+    state_manager::RegistrySettings,
+    test_support::{ApplyPlan, CallbackKind, CallbackPlan, PointEvent, PointProvider},
     transactional_replicator::{RuntimeConfig, TransactionalReplicator},
     version::Completion,
 };
@@ -1908,12 +1897,10 @@ impl IStateProvider2Factory for Providers {
             .insert(provider.id, provider.clone());
         if provider.id == 10 {
             if let Some(gate) = self.apply_gate.lock().unwrap().clone() {
-                provider
-                    .point
-                    .inject_apply(super::point_provider::ApplyPlan {
-                        gate: Some(gate),
-                        ..Default::default()
-                    });
+                provider.point.inject_apply(ApplyPlan {
+                    gate: Some(gate),
+                    ..Default::default()
+                });
             }
             if let Some(kind) = *self.checkpoint_failure.lock().unwrap() {
                 provider.point.inject_callback(
@@ -2937,7 +2924,6 @@ async fn checkpoint_and_history_reclamation_waits_reader_then_retires_old_owners
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn runtime_checkpoint_prepare_fence_and_abort_retains_actual_perform_owner() {
-    use super::point_provider::ApplyPlan;
     let source = Fixture::start(uuid::Uuid::new_v4(), 1, ReplicaRole::Primary, true, rows()).await;
     source.configure(vec![]).await;
     let apply = Completion::new();
@@ -3275,14 +3261,14 @@ async fn full_resurrects_retained_objects_and_checkpoint_cleans_stale_in_native_
     assert!(!target
         .runtime
         .state_manager
-        .registry
         .rows()
         .iter()
         .any(|r| r.id == 12));
     assert!(!target
         .runtime
         .logging
-        .directory
+        .state_manager
+        .metadata
         .entries
         .lock()
         .unwrap()

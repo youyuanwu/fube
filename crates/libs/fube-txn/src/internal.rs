@@ -23,7 +23,7 @@ use crate::{
     Cancellation, Epoch, IBackupCallbackHandler, IOperationDataStream, IStateManagerChangeHandler,
     IStateProviderMap, ITransactionChangeHandler, ITransactionManager, ITransactionalReplicator,
     IVersionManager, OperationContext, OperationData, ReplicaRole, RestorePolicy, Result,
-    SequenceNumber, StateProviderId, Transaction, TransactionBase, TransactionId,
+    SequenceNumber, StateProviderId, Transaction, TransactionId,
 };
 
 /// Log-open instructions consumed by state-manager open and subsequent replay.
@@ -64,7 +64,10 @@ pub(crate) type StateManagerBecomeSecondaryDelegate =
 pub(crate) trait IStateProviderManager: Send + Sync + 'static {
     /// Apply at the operation LSN with the transaction's separately stored commit LSN.
     ///
-    /// Single-operation/atomic records can have equal operation and commit LSNs;
+    /// The kernel admits ordinary transactions only. Retain both native
+    /// interfaces until routing: providers borrow TransactionBase and change
+    /// handlers borrow ITransaction from the same object.
+    /// Single-operation records have equal operation and commit LSNs;
     /// multi-operation commits use the end-record LSN for every operation's commit.
     ///
     /// Header metadata is nullable, but concrete StateManager requires a nonnull
@@ -81,7 +84,7 @@ pub(crate) trait IStateProviderManager: Send + Sync + 'static {
     fn apply(
         &self,
         logical_sequence_number: SequenceNumber,
-        transaction: Arc<dyn TransactionBase>,
+        transaction: Arc<Transaction>,
         apply_context: ApplyContext,
         metadata: Option<OperationData>,
         data: Option<OperationData>,
@@ -237,7 +240,7 @@ pub(crate) trait ITransactionStateManager: Send + Sync + 'static {
     /// [completion](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/loggingreplicator/TransactionManager.cpp#L480-L527).
     fn begin_transaction_async(
         &self,
-        transaction: Arc<dyn Transaction>,
+        transaction: Arc<Transaction>,
         state_provider_id: StateProviderId,
         metadata: Option<OperationData>,
         undo: Option<OperationData>,
@@ -254,7 +257,7 @@ pub(crate) trait ITransactionStateManager: Send + Sync + 'static {
     /// [owned completion](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/loggingreplicator/TransactionManager.cpp#L480-L527).
     fn begin_transaction(
         &self,
-        transaction: &dyn Transaction,
+        transaction: &Transaction,
         state_provider_id: StateProviderId,
         metadata: Option<OperationData>,
         undo: Option<OperationData>,
@@ -271,7 +274,7 @@ pub(crate) trait ITransactionStateManager: Send + Sync + 'static {
     /// [completion](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/loggingreplicator/TransactionManager.cpp#L480-L527).
     fn add_operation(
         &self,
-        transaction: &dyn Transaction,
+        transaction: &Transaction,
         state_provider_id: StateProviderId,
         metadata: Option<OperationData>,
         undo: Option<OperationData>,

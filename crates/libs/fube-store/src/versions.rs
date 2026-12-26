@@ -4,9 +4,20 @@
 //! Store.h:1799-1864,4265-4286, DifferentialStoreComponent.h:116-228 and
 //! ConsolidationManager.h:130-169,537-625,1072-1100.
 
-use crate::codec::{Item, Kind, Value};
-use fube_txn::{EnumerationCompletionResult, Error, IVersionManager, Result};
-use std::{collections::BTreeMap, sync::Arc};
+use crate::{
+    checkpoint::ValueReference,
+    codec::{Item, Kind, Value},
+};
+use fube_txn::{Cancellation, EnumerationCompletionResult, Error, IVersionManager, Result};
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    ops::Bound::{Excluded, Unbounded},
+    sync::Arc,
+};
+
+mod sweep;
+pub(crate) use sweep::SweepManager;
 
 // Constants::DefaultNumberOfDeltasTobeConsolidated.
 pub(crate) const CONSOLIDATION_THRESHOLD: usize = 3;
@@ -14,6 +25,15 @@ pub(crate) const CONSOLIDATION_THRESHOLD: usize = 3;
 struct Snapshot<K> {
     rows: BTreeMap<K, Item>,
     released: Option<Arc<dyn EnumerationCompletionResult>>,
+    wait: Option<ReleaseWait>,
+}
+
+struct ReleaseWait(tokio::task::JoinHandle<()>);
+
+impl Drop for ReleaseWait {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl<K> Default for Snapshot<K> {
@@ -21,6 +41,7 @@ impl<K> Default for Snapshot<K> {
         Self {
             rows: BTreeMap::new(),
             released: None,
+            wait: None,
         }
     }
 }
@@ -29,9 +50,56 @@ struct SnapshotContainer<K> {
     by_visibility: BTreeMap<i64, Snapshot<K>>,
 }
 
+impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> crate::Store<K, V> {
+    // Folded snapshots are private until install. Subscribe only after the
+    // retained rows and their completion source are visible together.
+    pub(crate) fn watch_snapshots(&self, versions: &mut VersionIndex<K>) {
+        for (&vsn, snapshot) in &mut versions.snapshots.by_visibility {
+            if snapshot.wait.is_some() {
+                continue;
+            }
+            let Some(signal) = snapshot.released.clone() else {
+                continue;
+            };
+            let store = self.this.clone();
+            let runtime = self.runtime.get().expect("opened TStore");
+            snapshot.wait = Some(ReleaseWait(runtime.spawn(async move {
+                match signal.get_notification().await {
+                    Ok(released) if released == vsn => {}
+                    result => {
+                        eprintln!("TStore: unexpected snapshot release for {vsn}: {result:?}");
+                        return;
+                    }
+                }
+                let Some(store) = store.upgrade() else { return };
+                let retired = {
+                    let mut state = store.state.lock().unwrap();
+                    let snapshots = &mut state.versions.snapshots.by_visibility;
+                    // A new reader or a replacement copy can reuse this VSN.
+                    if !snapshots
+                        .get(&vsn)
+                        .and_then(|s| s.released.as_ref())
+                        .is_some_and(|current| Arc::ptr_eq(current, &signal))
+                    {
+                        return;
+                    }
+                    snapshots.remove(&vsn)
+                };
+                drop(retired);
+            })));
+        }
+    }
+}
+
+impl<K> VersionIndex<K> {
+    pub fn clear_snapshots(&mut self) {
+        self.snapshots.by_visibility.clear();
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct DifferentialStoreComponent<K> {
-    pub(crate) current: BTreeMap<K, Item>,
+    pub(crate) current: Arc<BTreeMap<K, Item>>,
     previous: BTreeMap<K, Item>,
     highest: i64,
 }
@@ -39,7 +107,7 @@ pub(crate) struct DifferentialStoreComponent<K> {
 impl<K> Default for DifferentialStoreComponent<K> {
     fn default() -> Self {
         Self {
-            current: BTreeMap::new(),
+            current: Arc::default(),
             previous: BTreeMap::new(),
             highest: 0,
         }
@@ -47,9 +115,53 @@ impl<K> Default for DifferentialStoreComponent<K> {
 }
 
 struct ConsolidationManager<K> {
-    consolidated: BTreeMap<K, Item>,
-    deltas: Vec<BTreeMap<K, Item>>,
+    consolidated: Arc<BTreeMap<K, Item>>,
+    deltas: Vec<Arc<BTreeMap<K, Item>>>,
     frozen: Option<Arc<DifferentialStoreComponent<K>>>,
+}
+
+pub(crate) struct CheckpointView<K> {
+    components: Vec<Arc<BTreeMap<K, Item>>>,
+}
+
+impl<K: Ord> CheckpointView<K> {
+    pub fn live_rows(&self) -> impl Iterator<Item = &Item> {
+        self.rows_after(None)
+            .map(|(_, item)| item)
+            .filter(|item| item.value.is_some())
+    }
+
+    // AggregatedStoreComponent::GetKeysAndValuesEnumerator, with one seek
+    // per component per frame. Consume all equal keys, including tombstones.
+    pub fn rows_after(&self, after: Option<&K>) -> impl Iterator<Item = (&K, &Item)> {
+        let bounds = (after.map_or(Unbounded, Excluded), Unbounded);
+        let mut sources: Vec<_> = self
+            .components
+            .iter()
+            .map(|rows| rows.range::<K, _>(bounds).peekable())
+            .collect();
+        std::iter::from_fn(move || {
+            let key = sources
+                .iter_mut()
+                .filter_map(|s| s.peek().map(|(key, _)| *key))
+                .min()?;
+            sources
+                .iter_mut()
+                .filter_map(|s| s.next_if(|(candidate, _)| *candidate == key))
+                .max_by_key(|(_, item)| item.version)
+        })
+    }
+}
+
+pub(crate) struct Consolidation<K> {
+    base: Arc<BTreeMap<K, Item>>,
+    deltas: Vec<Arc<BTreeMap<K, Item>>>,
+}
+
+pub(crate) struct Folded<K> {
+    pub rows: BTreeMap<K, Item>,
+    snapshots: SnapshotContainer<K>,
+    count: usize,
 }
 
 pub(crate) struct VersionIndex<K> {
@@ -66,7 +178,7 @@ impl<K: Ord + Clone> VersionIndex<K> {
             count: current.len(),
             differential: DifferentialStoreComponent::default(),
             consolidation: ConsolidationManager {
-                consolidated: current,
+                consolidated: Arc::new(current),
                 deltas: Vec::new(),
                 frozen: None,
             },
@@ -97,11 +209,11 @@ impl<K: Ord + Clone> VersionIndex<K> {
 
     pub fn key_sources(&self, visibility: i64) -> impl Iterator<Item = &BTreeMap<K, Item>> {
         let manager = &self.consolidation;
-        std::iter::once(&self.differential.current)
+        std::iter::once(self.differential.current.as_ref())
             .chain(self.snapshot(visibility))
-            .chain(manager.frozen.iter().map(|delta| &delta.current))
-            .chain(&manager.deltas)
-            .chain(std::iter::once(&manager.consolidated))
+            .chain(manager.frozen.iter().map(|delta| delta.current.as_ref()))
+            .chain(manager.deltas.iter().map(Arc::as_ref))
+            .chain(std::iter::once(manager.consolidated.as_ref()))
     }
 }
 
@@ -137,7 +249,7 @@ impl<K: Ord + Clone> DifferentialStoreComponent<K> {
             }
         }
         self.highest = self.highest.max(item.version);
-        self.current.insert(key, item);
+        Arc::make_mut(&mut self.current).insert(key, item);
         Ok(())
     }
 
@@ -156,9 +268,9 @@ impl<K: Ord + Clone> DifferentialStoreComponent<K> {
         if previous.is_some() {
             self.previous.remove(key);
         } else if let Some(old) = self.previous.remove(key) {
-            self.current.insert(key.clone(), old);
+            Arc::make_mut(&mut self.current).insert(key.clone(), old);
         } else {
-            self.current.remove(key);
+            Arc::make_mut(&mut self.current).remove(key);
         }
         Ok(true)
     }
@@ -210,7 +322,9 @@ impl<K: Ord + Clone> SnapshotContainer<K> {
                 .flatten()
             {
                 let vsn = signal.get_visibility_sequence_number();
-                self.by_visibility.entry(vsn).or_default().released = Some(signal);
+                let snapshot = self.by_visibility.entry(vsn).or_default();
+                snapshot.wait = None;
+                snapshot.released = Some(signal);
             }
             // Native enumeration can include a reader at `next`. It sees
             // the successor, never this item (even if the successor is a delete).
@@ -232,23 +346,61 @@ impl<K: Ord + Clone> SnapshotContainer<K> {
 }
 
 impl<K: Ord + Clone> VersionIndex<K> {
+    // Store.h:3815-3830,3898-3915,3979-3995,4288-4301. The frozen
+    // differential is already a delta in SF. Never deduplicate against
+    // active writes: several operations can share the same End LSN.
+    pub fn should_redo(&self, key: &K, item: &Item, idempotent: bool) -> Result<bool> {
+        let checkpointed = || {
+            self.consolidation
+                .frozen
+                .as_ref()
+                .and_then(|delta| delta.current.get(key))
+                .or_else(|| self.consolidation.read(key, i64::MAX))
+        };
+        if idempotent {
+            return Ok(checkpointed().is_none_or(|row| row.version < item.version));
+        }
+        let present = self
+            .differential
+            .current
+            .get(key)
+            .or_else(checkpointed)
+            .is_some_and(|row| row.value.is_some());
+        match (item.kind, present) {
+            (Kind::Add, true) => Err(Error::InvalidInput(
+                "TStore secondary Add requires an absent key",
+            )),
+            (Kind::Update | Kind::Remove, false) => Err(Error::InvalidInput(
+                "TStore secondary change requires a live key",
+            )),
+            _ => Ok(true),
+        }
+    }
+
     pub fn apply(
         &mut self,
         owner: &dyn IVersionManager,
         id: i64,
         key: K,
         item: Item,
+        modification: Kind,
     ) -> Result<()> {
         self.snapshots.reap(owner, id)?;
         let current = self.read(&key, i64::MAX);
-        let present = current.is_some_and(|row| row.value.is_some());
         if current.is_some_and(|row| row.version > item.version) {
             return Err(Error::InvalidInput("regressing TStore version"));
         }
-        let live = item.value.is_some();
+        // The primary publishes the final write-set item on every Apply,
+        // but count and callbacks follow each constituent modification.
+        let count = match modification {
+            Kind::Add => self.count.checked_add(1),
+            Kind::Remove => self.count.checked_sub(1),
+            Kind::Update => Some(self.count),
+        }
+        .ok_or(Error::InvalidInput("invalid TStore item count"))?;
         self.differential
             .add(owner, id, &mut self.snapshots, key, item)?;
-        self.count = self.count + usize::from(live) - usize::from(present);
+        self.count = count;
         Ok(())
     }
 
@@ -298,7 +450,7 @@ impl<K: Ord + Clone> VersionIndex<K> {
             // Double Prepare after an abandoned checkpoint. Merge in version
             // order, preserving both components if a retention query fails.
             let mut merged = previous.as_ref().clone();
-            for (key, current) in &self.differential.current {
+            for (key, current) in self.differential.current.iter() {
                 for item in self
                     .differential
                     .previous
@@ -324,46 +476,98 @@ impl<K: Ord + Clone> VersionIndex<K> {
             .ok_or(Error::InvalidInput("missing TStore PrepareCheckpoint"))
     }
 
-    pub fn consolidate(&mut self, owner: &dyn IVersionManager, id: i64) -> Result<()> {
+    pub fn append_delta(&mut self, owner: &dyn IVersionManager, id: i64) -> Result<()> {
         self.snapshots.reap(owner, id)?;
-        self.consolidation
-            .consolidate(owner, id, &mut self.snapshots)
+        let frozen = self.prepared()?;
+        for (key, old) in &frozen.previous {
+            self.snapshots
+                .preserve(owner, id, key, old, frozen.current[key].version)?;
+        }
+        self.consolidation.frozen = None;
+        self.consolidation.deltas.push(frozen.current.clone());
+        Ok(())
     }
 
-    // Only the consolidated winners move. Snapshots and outstanding reads
-    // retain their original immutable file until they release it.
-    pub fn relocate(
+    pub fn consolidation(&self) -> Option<Consolidation<K>> {
+        let manager = &self.consolidation;
+        (manager.deltas.len() >= CONSOLIDATION_THRESHOLD).then(|| Consolidation {
+            base: manager.consolidated.clone(),
+            deltas: manager.deltas.clone(),
+        })
+    }
+
+    pub fn install(
         &mut self,
-        table: &crate::checkpoint::MetadataTable<K>,
-        output: u32,
+        mut folded: Folded<K>,
+        owner: &dyn IVersionManager,
+        id: i64,
     ) -> Result<()> {
-        for (key, version, file, reference) in table.merged_values(output) {
-            let value = self
-                .consolidation
-                .consolidated
-                .get_mut(key)
-                .filter(|item| item.version == version)
-                .and_then(|item| item.value.as_mut())
-                .ok_or(Error::InvalidInput("merged TStore version mismatch"))?;
-            value.relocate(file, reference);
+        // A release task can have removed the live VSN while the worker
+        // held a private row for it without a second notification.
+        folded.snapshots.reap(owner, id)?;
+        for (vsn, snapshot) in folded.snapshots.by_visibility {
+            let live = self.snapshots.by_visibility.entry(vsn).or_default();
+            if live.released.is_none() {
+                live.released = snapshot.released;
+            }
+            for (key, row) in snapshot.rows {
+                if live
+                    .rows
+                    .get(&key)
+                    .is_none_or(|old| old.version < row.version)
+                {
+                    live.rows.insert(key, row);
+                }
+            }
+        }
+        self.consolidation.consolidated = Arc::new(folded.rows);
+        self.consolidation.deltas.drain(..folded.count);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn consolidate(&mut self, owner: &dyn IVersionManager, id: i64) -> Result<()> {
+        self.append_delta(owner, id)?;
+        if let Some(work) = self.consolidation() {
+            self.install(work.fold(owner, id, &Cancellation::default())?, owner, id)?;
         }
         Ok(())
     }
 
-    /// Ordered volatile copy or Rebuild image; exclude post-Prepare Apply.
-    pub fn checkpoint_image(&self) -> Arc<[Item]> {
+    // Perform binds the staged immutable pair before offering it for folding.
+    pub fn bind_checkpoint(
+        &mut self,
+        key: &K,
+        version: i64,
+        file: Arc<File>,
+        reference: ValueReference,
+    ) -> Result<()> {
+        let rows = self
+            .consolidation
+            .deltas
+            .last_mut()
+            .and_then(Arc::get_mut)
+            .ok_or(Error::InvalidInput("missing writable TStore delta"))?;
+        let value = rows
+            .get_mut(key)
+            .filter(|item| item.version == version)
+            .and_then(|item| item.value.as_mut())
+            .ok_or(Error::InvalidInput("published TStore version mismatch"))?;
+        value.relocate(file, reference);
+        Ok(())
+    }
+
+    /// Store.h:1837 makes the frozen delta visible at Prepare. Pin only
+    /// current rows, never the active differential or reader history.
+    pub fn checkpoint_view(&self) -> CheckpointView<K> {
         let manager = &self.consolidation;
-        if manager.deltas.is_empty() {
-            return manager.consolidated.values().cloned().collect();
+        CheckpointView {
+            components: std::iter::once(&manager.consolidated)
+                .chain(&manager.deltas)
+                .chain(manager.frozen.iter().map(|delta| &delta.current))
+                .cloned()
+                .collect(),
         }
-        let mut rows = BTreeMap::new();
-        for component in std::iter::once(&manager.consolidated).chain(&manager.deltas) {
-            rows.extend(component.iter());
-        }
-        rows.into_values()
-            .filter(|row| row.value.is_some())
-            .cloned()
-            .collect()
     }
 }
 
@@ -375,49 +579,37 @@ impl<K: Ord + Clone> ConsolidationManager<K> {
             .chain([&self.consolidated])
             .find_map(|rows| rows.get(key).filter(|row| row.version <= visibility))
     }
+}
 
-    fn consolidate(
-        &mut self,
+impl<K: Ord + Clone> Consolidation<K> {
+    pub fn fold(
+        &self,
         owner: &dyn IVersionManager,
         id: i64,
-        snapshots: &mut SnapshotContainer<K>,
-    ) -> Result<()> {
-        let frozen = self
-            .frozen
-            .as_ref()
-            .ok_or(Error::InvalidInput("missing TStore PrepareCheckpoint"))?;
-        for (key, old) in &frozen.previous {
-            snapshots.preserve(owner, id, key, old, frozen.current[key].version)?;
-        }
-        let merge = self.deltas.len() + 1 >= CONSOLIDATION_THRESHOLD;
-        if merge {
-            for (index, delta) in self.deltas.iter().chain([&frozen.current]).enumerate() {
-                for (key, next) in delta {
-                    let old = self.deltas[..index]
-                        .iter()
-                        .rev()
-                        .chain([&self.consolidated])
-                        .find_map(|rows| rows.get(key));
-                    if let Some(old) = old.filter(|row| row.version < next.version) {
-                        snapshots.preserve(owner, id, key, old, next.version)?;
-                    }
+        cancel: &Cancellation,
+    ) -> Result<Folded<K>> {
+        let mut snapshots = SnapshotContainer {
+            by_visibility: BTreeMap::new(),
+        };
+        crate::transaction::check_cancel(cancel)?;
+        let mut rows = self.base.as_ref().clone();
+        for delta in &self.deltas {
+            for (key, next) in delta.iter() {
+                crate::transaction::check_cancel(cancel)?;
+                if let Some(old) = rows.get(key).filter(|row| row.version < next.version) {
+                    snapshots.preserve(owner, id, key, old, next.version)?;
                 }
+                // Keep tombstones until all intervening snapshot intervals
+                // (including a delete followed by a reinsert) are accounted for.
+                rows.insert(key.clone(), next.clone());
             }
         }
-        self.deltas
-            .push(Arc::unwrap_or_clone(self.frozen.take().unwrap()).current);
-        if merge {
-            for delta in self.deltas.drain(..) {
-                for (key, item) in delta {
-                    if item.value.is_some() {
-                        self.consolidated.insert(key, item);
-                    } else {
-                        self.consolidated.remove(&key);
-                    }
-                }
-            }
-        }
-        Ok(())
+        rows.retain(|_, row| row.value.is_some());
+        Ok(Folded {
+            rows,
+            snapshots,
+            count: self.deltas.len(),
+        })
     }
 }
 
@@ -427,6 +619,30 @@ mod tests {
     use crate::codec::Kind;
     use fube_txn::{ApiFuture, Cancellation, TryRemoveVersionResult};
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    pub(super) fn store() -> Arc<crate::Store<i32, Vec<u8>>> {
+        let store = crate::StoreFactory::new(
+            "map".into(),
+            Arc::new(crate::Int32Serializer),
+            Arc::new(crate::BufferSerializer),
+        )
+        .create_store(&fube_txn::FactoryArguments {
+            name: "fabric:/map".into(),
+            type_name: "map".into(),
+            partition_id: uuid::Uuid::new_v4(),
+            replica_id: 1,
+            state_provider_id: 1,
+            initialization_parameters: None,
+            worker: Default::default(),
+        })
+        .unwrap();
+        store
+            .runtime
+            .set(tokio::runtime::Handle::current())
+            .unwrap();
+        store.state.lock().unwrap().phase = crate::Phase::Ready;
+        store
+    }
 
     #[derive(Clone, Default)]
     struct Reader {
@@ -488,29 +704,81 @@ mod tests {
         for key in [1, 2] {
             let first = item(key, 3);
             pinned.push(Arc::downgrade(first.memory_value().unwrap().unwrap()));
-            index.apply(&reader, 7, key, first).unwrap();
+            index.apply(&reader, 7, key, first, Kind::Add).unwrap();
             let second = item(key, 6);
             let unpinned = Arc::downgrade(second.memory_value().unwrap().unwrap());
-            index.apply(&reader, 7, key, second).unwrap();
-            index.apply(&reader, 7, key, item(key, 8)).unwrap();
-            index.apply(&reader, 7, key, item(key, 8)).unwrap();
+            index.apply(&reader, 7, key, second, Kind::Update).unwrap();
+            index
+                .apply(&reader, 7, key, item(key, 8), Kind::Update)
+                .unwrap();
+            index
+                .apply(&reader, 7, key, item(key, 8), Kind::Update)
+                .unwrap();
             assert!(unpinned.upgrade().is_some());
-            index.apply(&reader, 7, key, item(key, 9)).unwrap();
+            index
+                .apply(&reader, 7, key, item(key, 9), Kind::Update)
+                .unwrap();
             assert!(unpinned.upgrade().is_none());
             assert_eq!(index.read(&key, 5).unwrap().version, 3);
             assert!(index.snapshot(6).is_none());
         }
         reader.released.cancel();
-        index.apply(&reader, 7, 3, item(3, 10)).unwrap();
+        index.apply(&reader, 7, 3, item(3, 10), Kind::Add).unwrap();
         assert!(pinned.iter().all(|value| value.upgrade().is_none()));
+    }
+
+    #[tokio::test]
+    async fn last_reader_releases_pinned_bytes_without_another_write_or_checkpoint() {
+        let store = store();
+        let reader = Reader::default();
+        let first = item(1, 3);
+        let pinned = Arc::downgrade(first.memory_value().unwrap().unwrap());
+        let work = {
+            let mut state = store.state.lock().unwrap();
+            let index = &mut state.versions;
+            index.apply(&reader, 1, 2, item(2, 1), Kind::Add).unwrap();
+            index.prepare(&reader, 1, 2).unwrap();
+            index.append_delta(&reader, 1).unwrap();
+            index.apply(&reader, 1, 1, first, Kind::Add).unwrap();
+            index
+                .apply(&reader, 1, 2, item(2, 6), Kind::Update)
+                .unwrap();
+            for version in [6, 8] {
+                index
+                    .apply(&reader, 1, 1, item(1, version), Kind::Update)
+                    .unwrap();
+            }
+            store.watch_snapshots(index);
+            assert_eq!(index.read(&1, 5).unwrap().version, 3);
+            for lsn in [9, 10] {
+                index.prepare(&reader, 1, lsn).unwrap();
+                index.append_delta(&reader, 1).unwrap();
+            }
+            index.consolidation().unwrap()
+        };
+        let folded = work.fold(&reader, 1, &Cancellation::default()).unwrap();
+        assert!(folded.snapshots.by_visibility[&5].released.is_none());
+        assert!(pinned.upgrade().is_some());
+        reader.released.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while pinned.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut state = store.state.lock().unwrap();
+        assert!(state.versions.snapshot(5).is_none());
+        state.versions.install(folded, &reader, 1).unwrap();
+        assert!(state.versions.snapshot(5).is_none());
     }
 
     #[test]
     fn false_progress_removes_only_the_matching_version_and_preserves_pinned_history() {
         let reader = Reader::default();
         let mut index = VersionIndex::new(BTreeMap::new());
-        for version in [3, 6, 8] {
-            index.apply(&reader, 7, 1, item(1, version)).unwrap();
+        for (version, kind) in [(3, Kind::Add), (6, Kind::Update), (8, Kind::Update)] {
+            index.apply(&reader, 7, 1, item(1, version), kind).unwrap();
         }
         assert!(index.undo(&1, 6, Kind::Remove).is_err());
         assert_eq!(index.read(&1, 6).unwrap().version, 6);
@@ -523,7 +791,7 @@ mod tests {
         assert!(index.read(&1, 6).is_none());
         assert_eq!(index.read(&1, 5).unwrap().version, 3);
         assert!(index.prepare(&reader, 7, 7).is_err());
-        index.apply(&reader, 7, 2, item(2, 10)).unwrap();
+        index.apply(&reader, 7, 2, item(2, 10), Kind::Add).unwrap();
         let (change, _) = index.undo(&2, 10, Kind::Update).unwrap().unwrap();
         index.finish_undo(change);
         assert!(index.prepare(&reader, 7, 7).is_err());
@@ -537,26 +805,33 @@ mod tests {
     fn consolidation_keeps_post_prepare_successors_out_of_the_copy() {
         let reader = Reader::default();
         let mut index = VersionIndex::new(BTreeMap::new());
-        index.apply(&reader, 7, 1, item(1, 3)).unwrap();
+        index.apply(&reader, 7, 1, item(1, 3), Kind::Add).unwrap();
         index.prepare(&reader, 7, 4).unwrap();
+        let original = index.checkpoint_view();
         let mut delete = item(1, 6);
         delete.kind = Kind::Remove;
         delete.value = None;
-        index.apply(&reader, 7, 1, delete).unwrap();
+        index.apply(&reader, 7, 1, delete, Kind::Remove).unwrap();
         index.consolidate(&reader, 7).unwrap();
-        assert_eq!(index.checkpoint_image()[0].version, 3);
+        assert_eq!(
+            index.checkpoint_view().live_rows().next().unwrap().version,
+            3
+        );
         assert_eq!(index.read(&1, 5).unwrap().version, 3);
         assert!(!reader.notified.load(Ordering::SeqCst));
         index.prepare(&reader, 7, 7).unwrap();
+        let removed = index.checkpoint_view();
         index.consolidate(&reader, 7).unwrap();
-        assert!(index.checkpoint_image().is_empty());
+        assert!(index.checkpoint_view().live_rows().next().is_none());
+        assert_eq!(original.live_rows().next().unwrap().version, 3);
+        assert!(removed.live_rows().next().is_none());
         assert!(!reader.notified.load(Ordering::SeqCst));
         index.prepare(&reader, 7, 8).unwrap();
         index.consolidate(&reader, 7).unwrap();
         assert!(reader.notified.load(Ordering::SeqCst));
         assert_eq!(index.read(&1, 5).unwrap().version, 3);
         assert!(index.read(&1, 6).is_none());
-        assert!(index.checkpoint_image().is_empty());
+        assert!(index.checkpoint_view().live_rows().next().is_none());
     }
 
     #[test]
@@ -564,27 +839,38 @@ mod tests {
         let reader = Reader::default();
         let mut index = VersionIndex::new([(1, item(1, 1))].into());
         for version in [2, 3] {
-            index.apply(&reader, 7, 1, item(1, version)).unwrap();
+            index
+                .apply(&reader, 7, 1, item(1, version), Kind::Update)
+                .unwrap();
             index.prepare(&reader, 7, version).unwrap();
             index.consolidate(&reader, 7).unwrap();
         }
-        index.apply(&reader, 7, 1, item(1, 4)).unwrap();
+        index
+            .apply(&reader, 7, 1, item(1, 4), Kind::Update)
+            .unwrap();
         index.prepare(&reader, 7, 4).unwrap();
         for version in [5, 6, 7] {
-            index.apply(&reader, 7, 1, item(1, version)).unwrap();
+            index
+                .apply(&reader, 7, 1, item(1, version), Kind::Update)
+                .unwrap();
         }
         index.prepare(&reader, 7, 8).unwrap();
         assert_eq!(index.read(&1, 5).unwrap().version, 5);
-        index.apply(&reader, 7, 1, item(1, 9)).unwrap();
+        index
+            .apply(&reader, 7, 1, item(1, 9), Kind::Update)
+            .unwrap();
         index.consolidate(&reader, 7).unwrap();
         assert_eq!(index.read(&1, 5).unwrap().version, 5);
         assert_eq!(index.read(&1, i64::MAX).unwrap().version, 9);
-        assert_eq!(index.checkpoint_image()[0].version, 7);
+        assert_eq!(
+            index.checkpoint_view().live_rows().next().unwrap().version,
+            7
+        );
         assert_eq!(index.count(), 1);
     }
 
     #[test]
-    fn sparse_prepare_does_not_compare_or_clone_consolidated_keys() {
+    fn sparse_prepare_copy_capture_and_perform_do_not_visit_consolidated_keys() {
         use std::sync::atomic::AtomicUsize;
         static ACCESSES: AtomicUsize = AtomicUsize::new(0);
         #[derive(Eq, PartialEq)]
@@ -608,11 +894,25 @@ mod tests {
         }
         let reader = Reader::default();
         let mut index = VersionIndex::new((0..4096).map(|k| (Key(k), item(1, 1))).collect());
-        index.apply(&reader, 7, Key(103), item(1, 2)).unwrap();
+        index
+            .apply(&reader, 7, Key(103), item(1, 2), Kind::Update)
+            .unwrap();
         ACCESSES.store(0, Ordering::Relaxed);
         index.prepare(&reader, 7, 3).unwrap();
         assert_eq!(ACCESSES.load(Ordering::Relaxed), 0);
         assert_eq!(index.prepared().unwrap().current.len(), 1);
         assert_eq!(index.count(), 4096);
+        let frozen = index.checkpoint_view();
+        index.append_delta(&reader, 7).unwrap();
+        let performed = index.checkpoint_view();
+        assert_eq!(ACCESSES.load(Ordering::Relaxed), 0);
+        for view in [frozen, performed] {
+            let rows: Vec<_> = view
+                .rows_after(Some(&Key(101)))
+                .take(3)
+                .map(|(key, item)| (key.0, item.version))
+                .collect();
+            assert_eq!(rows, [(102, 1), (103, 2), (104, 1)]);
+        }
     }
 }

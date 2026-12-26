@@ -9,6 +9,7 @@ description = "Service Fabric V2 transactional replication over the classic repl
 fube-data.workspace = true
 fube-log.workspace = true
 fube-runtime.workspace = true
+futures-util.workspace = true
 uuid.workspace = true
 tokio.workspace = true
 

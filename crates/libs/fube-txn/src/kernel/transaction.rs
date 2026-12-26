@@ -12,9 +12,9 @@ use super::{
     version::Completion,
 };
 use crate::{
-    ApiFuture, AtomicOperation, AtomicRedoOperation, Cancellation, Error, ITransaction,
-    ITransactionManager, LockContext, OperationContext, OperationData, Result, SequenceNumber,
-    StateProviderId, Transaction, TransactionBase, TransactionId, TransactionState,
+    ApiFuture, Cancellation, Error, ITransaction, ITransactionManager, LockContext,
+    OperationContext, OperationData, Result, SequenceNumber, StateProviderId, TransactionBase,
+    TransactionId, TransactionState,
 };
 use std::{
     sync::{
@@ -82,7 +82,13 @@ struct Writes {
     first: Option<FirstOperation>,
 }
 
-pub(crate) struct KernelTransaction {
+/// Ordinary Service Fabric transaction. Obtain a shared instance from
+/// [`ITransactionManager::create_transaction`]. It holds a weak manager reference.
+/// Keep the returned `Arc` intact, use one operation at a time and call
+/// [`TransactionBase::dispose`] explicitly.
+/// [`ITransaction`] supplies commit and abort.
+/// [Native class](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/common/Transaction.h#L10-L51).
+pub struct Transaction {
     limits: Mutex<Option<Arc<super::limits::Limits>>>,
     owner_capacity: Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
     lock_capacity: Mutex<Vec<Option<tokio::sync::OwnedSemaphorePermit>>>,
@@ -101,7 +107,7 @@ pub(crate) struct KernelTransaction {
     retry: Arc<RetryRuntime>,
 }
 
-impl KernelTransaction {
+impl Transaction {
     pub(crate) fn create(
         manager: Weak<dyn ITransactionManager>,
         primary: bool,
@@ -157,10 +163,10 @@ impl KernelTransaction {
         *self.limits.lock().unwrap() = Some(limits);
         Ok(())
     }
-    fn shared(&self) -> Arc<Self> {
+    pub(super) fn shared(&self) -> Result<Arc<Self>> {
         self.self_weak
             .upgrade()
-            .expect("activity has a shared transaction")
+            .ok_or_else(|| Status::InvalidOperation.error())
     }
 
     fn manager(&self) -> Result<Arc<dyn ITransactionManager>> {
@@ -195,17 +201,14 @@ impl KernelTransaction {
         }
     }
 
-    pub(crate) fn system_abort(&self) -> Result<()> {
+    pub(super) fn system_abort(self: Arc<Self>) -> Result<()> {
         self.state.system_begin_abort()?;
         self.start_abort();
         Ok(())
     }
 
-    fn start_abort(&self) {
-        let transaction = self.shared();
-        drop(own(Box::pin(
-            async move { transaction.abort_worker().await },
-        )));
+    fn start_abort(self: Arc<Self>) {
+        drop(own(Box::pin(self.abort_worker())));
     }
 
     async fn abort_worker(self: Arc<Self>) -> Result<()> {
@@ -311,7 +314,7 @@ impl KernelTransaction {
     }
 }
 
-impl TransactionBase for KernelTransaction {
+impl TransactionBase for Transaction {
     fn get_is_primary_transaction(&self) -> bool {
         self.primary
     }
@@ -356,6 +359,7 @@ impl TransactionBase for KernelTransaction {
         if self.is_disposed() {
             return Ok(());
         }
+        let transaction = self.shared()?;
         let abort = self.state.dispose_begin_abort(|| {
             let version = self.visibility.load(Ordering::Acquire);
             if version == -1 {
@@ -365,7 +369,7 @@ impl TransactionBase for KernelTransaction {
             }
         });
         if abort.is_ok() {
-            self.start_abort();
+            transaction.start_abort();
         }
         let locks = self.locks.lock().expect("locks poisoned");
         for (index, context) in locks.iter().enumerate() {
@@ -394,7 +398,7 @@ impl TransactionBase for KernelTransaction {
     }
 }
 
-impl Drop for KernelTransaction {
+impl Drop for Transaction {
     fn drop(&mut self) {
         if !self.disposed.load(Ordering::Acquire) {
             for context in self.locks.get_mut().expect("locks poisoned").iter() {
@@ -406,7 +410,7 @@ impl Drop for KernelTransaction {
     }
 }
 
-impl ITransaction for KernelTransaction {
+impl ITransaction for Transaction {
     fn commit(&self) -> ApiFuture<'_, ()> {
         self.commit_with_options(None, Cancellation::default())
     }
@@ -415,6 +419,10 @@ impl ITransaction for KernelTransaction {
         timeout: Option<Duration>,
         cancellation: Cancellation,
     ) -> ApiFuture<'_, ()> {
+        let transaction = match self.shared() {
+            Ok(transaction) => transaction,
+            Err(error) => return Box::pin(async move { Err(error) }),
+        };
         if let Err(error) = self.state.begin_commit() {
             return Box::pin(async move { Err(error) });
         }
@@ -422,7 +430,6 @@ impl ITransaction for KernelTransaction {
             Ok(manager) => manager,
             Err(error) => return Box::pin(async move { Err(error) }),
         };
-        let transaction = self.shared();
         own(Box::pin(async move {
             transaction
                 .commit_worker(manager, timeout, cancellation)
@@ -430,14 +437,21 @@ impl ITransaction for KernelTransaction {
         }))
     }
     fn abort(&self) -> Result<()> {
+        let transaction = self.shared()?;
         self.state.user_begin_abort()?;
-        self.start_abort();
+        transaction.start_abort();
         Ok(())
     }
 }
 
-impl Transaction for KernelTransaction {
-    fn add_operation(
+impl Transaction {
+    /// Synchronously admit a write under the Active-state and creation-role checks.
+    ///
+    /// The first write validates registration and caches the payload and context.
+    /// The second submits the cached Begin before its own Operation. Failure does
+    /// not undo earlier admissions; success is neither Apply nor quorum/commit.
+    /// [Admission](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/common/Transaction.cpp#L238-L308).
+    pub fn add_operation(
         &self,
         metadata: Option<OperationData>,
         undo: Option<OperationData>,
@@ -452,6 +466,7 @@ impl Transaction for KernelTransaction {
             let manager = self.manager()?;
             let mut writes = self.writes.lock().expect("writes poisoned");
             if !writes.write {
+                self.shared()?;
                 manager.error_if_state_provider_is_not_registered(provider, self.id)?;
                 let retention = self
                     .limits
@@ -493,11 +508,19 @@ impl Transaction for KernelTransaction {
             manager.add_operation(self, metadata, undo, redo, provider, context)
         })
     }
-    fn get_visibility_sequence_number(&self) -> ApiFuture<'_, SequenceNumber> {
+    /// Register and cache the snapshot version sampled at the dispatch barrier.
+    /// This is not the commit LSN. Disposal unregisters the version; dropping
+    /// the observation future does not release the registration.
+    /// [Read](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/common/Transaction.cpp#L387-L404);
+    /// [registration](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/loggingreplicator/VersionManager.cpp#L276-L319).
+    pub fn get_visibility_sequence_number(&self) -> ApiFuture<'_, SequenceNumber> {
+        let transaction = match self.shared() {
+            Ok(transaction) => transaction,
+            Err(error) => return Box::pin(async move { Err(error) }),
+        };
         if let Err(error) = self.state.begin_read() {
             return Box::pin(async move { Err(error) });
         }
-        let transaction = self.shared();
         own(Box::pin(async move {
             let result = async {
                 let manager = transaction.manager()?;
@@ -516,7 +539,8 @@ impl Transaction for KernelTransaction {
     }
 }
 
-impl AtomicOperation for KernelTransaction {
+#[cfg(test)]
+impl crate::AtomicOperation for Transaction {
     fn add_operation(
         &self,
         _: Option<OperationData>,
@@ -529,7 +553,8 @@ impl AtomicOperation for KernelTransaction {
     }
 }
 
-impl AtomicRedoOperation for KernelTransaction {
+#[cfg(test)]
+impl crate::AtomicRedoOperation for Transaction {
     fn add_operation(
         &self,
         _: Option<OperationData>,

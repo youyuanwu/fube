@@ -1,6 +1,7 @@
 //! TransactionalReplicator.cpp:552-893. Service API and provider callbacks.
 use super::TransactionalReplicator;
-use crate::kernel::{registry::Registry, status::Status};
+use crate::internal::ITransactionStateManager;
+use crate::kernel::status::Status;
 use crate::*;
 use fube_runtime::ServicePartitionAccessStatus as Access;
 use std::{
@@ -17,20 +18,6 @@ impl TransactionalReplicator {
         self.opened.store(true, Ordering::Release);
     }
 
-    fn readable(&self) -> Result<()> {
-        self.logging.gate()?;
-        if self.logging.faults.is_closing() {
-            return Err(Status::ObjectClosed.error());
-        }
-        let status = self.partition.get_read_status()?;
-        if status == Access::Granted
-            || (self.logging.get_role() == ReplicaRole::ActiveSecondary && self.get_is_readable())
-        {
-            Ok(())
-        } else {
-            Err(Status::NotReadable.error())
-        }
-    }
     fn api(&self) -> Result<()> {
         if self.opened.load(Ordering::Acquire) {
             Ok(())
@@ -65,27 +52,34 @@ impl IVersionManager for TransactionalReplicator {
         self.logging.try_remove_version(id, commit, next)
     }
 }
-macro_rules! forward {
-    ($name:ident ($($arg:ident : $ty:ty),* $(,)?) -> $ret:ty) => {
-        fn $name(&self, $($arg: $ty),*) -> $ret { self.logging.$name($($arg),*) }
-    };
-}
 impl ITransactionManager for TransactionalReplicator {
-    forward!(get_role() -> ReplicaRole);
-    fn create_transaction(&self) -> Result<Arc<dyn Transaction>> {
+    fn get_role(&self) -> ReplicaRole {
+        self.logging.replica_role()
+    }
+    fn create_transaction(&self) -> Result<Arc<Transaction>> {
         if self.logging.faults.is_closing() {
             return Err(Status::ObjectClosed.error());
         }
-        self.logging.create_transaction()
+        self.logging.transactions.create(self.weak.clone())
     }
-    forward!(create_atomic_operation() -> Result<Arc<dyn AtomicOperation>>);
-    forward!(create_atomic_redo_operation() -> Result<Arc<dyn AtomicRedoOperation>>);
-    forward!(
-        single_operation_transaction_abort_unlock(
-            id: i64,
-            context: &dyn OperationContext,
-        ) -> Result<()>
-    );
+    fn create_atomic_operation(&self) -> Result<Arc<dyn AtomicOperation>> {
+        Err(Status::NotImplemented.error())
+    }
+    fn create_atomic_redo_operation(&self) -> Result<Arc<dyn AtomicRedoOperation>> {
+        Err(Status::NotImplemented.error())
+    }
+    fn single_operation_transaction_abort_unlock(
+        &self,
+        id: i64,
+        context: &dyn OperationContext,
+    ) -> Result<()> {
+        let _activity = self.logging.cleanup_entry()?;
+        // StateManager reports the provider fault; the public wrapper masks it.
+        let _ = self
+            .state_manager
+            .single_operation_transaction_abort_unlock(id, context);
+        Ok(())
+    }
     fn error_if_state_provider_is_not_registered(&self, id: i64, transaction: i64) -> Result<()> {
         self.api()?;
         // A suspended PrepareForRemove may resume after lower Close has started.
@@ -95,72 +89,84 @@ impl ITransactionManager for TransactionalReplicator {
         {
             return Err(Status::ObjectClosed.error());
         }
-        self.logging
+        let _activity = self.logging.cleanup_entry()?;
+        self.state_manager
             .error_if_state_provider_is_not_registered(id, transaction)
     }
-    forward!(
-        begin_transaction(
-            transaction: &dyn Transaction,
-            metadata: Option<OperationData>,
-            undo: Option<OperationData>,
-            redo: Option<OperationData>,
-            id: i64,
-            context: Option<Arc<dyn OperationContext>>,
-        ) -> Result<()>
-    );
-    forward!(
-        begin_transaction_async(
-            transaction: Arc<dyn Transaction>,
-            metadata: Option<OperationData>,
-            undo: Option<OperationData>,
-            redo: Option<OperationData>,
-            id: i64,
-            context: Option<Arc<dyn OperationContext>>,
-        ) -> ApiFuture<'_, i64>
-    );
-    forward!(
-        add_operation(
-            transaction: &dyn Transaction,
-            metadata: Option<OperationData>,
-            undo: Option<OperationData>,
-            redo: Option<OperationData>,
-            id: i64,
-            context: Option<Arc<dyn OperationContext>>,
-        ) -> Result<()>
-    );
-    forward!(
-        add_atomic_operation(
-            transaction: Arc<dyn AtomicOperation>,
-            metadata: Option<OperationData>,
-            undo: Option<OperationData>,
-            redo: Option<OperationData>,
-            id: i64,
-            context: Option<Arc<dyn OperationContext>>,
-        ) -> ApiFuture<'_, i64>
-    );
-    forward!(
-        add_atomic_redo_operation(
-            transaction: Arc<dyn AtomicRedoOperation>,
-            metadata: Option<OperationData>,
-            redo: Option<OperationData>,
-            id: i64,
-            context: Option<Arc<dyn OperationContext>>,
-        ) -> ApiFuture<'_, i64>
-    );
-    forward!(commit_transaction(transaction: Arc<dyn Transaction>) -> ApiFuture<'_, i64>);
-    forward!(abort_transaction(transaction: Arc<dyn Transaction>) -> ApiFuture<'_, i64>);
+    fn begin_transaction(
+        &self,
+        transaction: &Transaction,
+        metadata: Option<OperationData>,
+        undo: Option<OperationData>,
+        redo: Option<OperationData>,
+        id: i64,
+        context: Option<Arc<dyn OperationContext>>,
+    ) -> Result<()> {
+        self.state_manager
+            .begin_transaction(transaction, id, metadata, undo, redo, context)
+    }
+    fn begin_transaction_async(
+        &self,
+        transaction: Arc<Transaction>,
+        metadata: Option<OperationData>,
+        undo: Option<OperationData>,
+        redo: Option<OperationData>,
+        id: i64,
+        context: Option<Arc<dyn OperationContext>>,
+    ) -> ApiFuture<'_, i64> {
+        self.state_manager
+            .begin_transaction_async(transaction, id, metadata, undo, redo, context)
+    }
+    fn add_operation(
+        &self,
+        transaction: &Transaction,
+        metadata: Option<OperationData>,
+        undo: Option<OperationData>,
+        redo: Option<OperationData>,
+        id: i64,
+        context: Option<Arc<dyn OperationContext>>,
+    ) -> Result<()> {
+        self.state_manager
+            .add_operation(transaction, id, metadata, undo, redo, context)
+    }
+    fn add_atomic_operation(
+        &self,
+        transaction: Arc<dyn AtomicOperation>,
+        metadata: Option<OperationData>,
+        undo: Option<OperationData>,
+        redo: Option<OperationData>,
+        id: i64,
+        context: Option<Arc<dyn OperationContext>>,
+    ) -> ApiFuture<'_, i64> {
+        self.state_manager
+            .add_atomic_operation(transaction, id, metadata, undo, redo, context)
+    }
+    fn add_atomic_redo_operation(
+        &self,
+        transaction: Arc<dyn AtomicRedoOperation>,
+        metadata: Option<OperationData>,
+        redo: Option<OperationData>,
+        id: i64,
+        context: Option<Arc<dyn OperationContext>>,
+    ) -> ApiFuture<'_, i64> {
+        self.state_manager
+            .add_atomic_redo_operation(transaction, id, metadata, redo, context)
+    }
+    fn commit_transaction(&self, transaction: Arc<Transaction>) -> ApiFuture<'_, i64> {
+        self.logging.transactions.end(transaction, true)
+    }
+    fn abort_transaction(&self, transaction: Arc<Transaction>) -> ApiFuture<'_, i64> {
+        self.logging.transactions.end(transaction, false)
+    }
 }
 impl IStateProviderMap for TransactionalReplicator {
     fn get(&self, name: &str) -> Result<Arc<dyn IStateProvider2>> {
-        let _activity = self.logging.cleanup_entry()?;
         self.api()?;
-        Registry::validate_name(name)?;
-        self.readable()?;
-        self.state_manager.registry.lookup(name)
+        self.state_manager.get(name)
     }
     fn add(
         &self,
-        transaction: Arc<dyn Transaction>,
+        transaction: Arc<Transaction>,
         name: String,
         type_name: String,
         initialization: Option<OperationData>,
@@ -170,7 +176,7 @@ impl IStateProviderMap for TransactionalReplicator {
         if let Err(error) = self.api() {
             return Box::pin(async move { Err(error) });
         }
-        self.state_manager.registry.add(
+        self.state_manager.add(
             transaction,
             name,
             type_name,
@@ -181,7 +187,7 @@ impl IStateProviderMap for TransactionalReplicator {
     }
     fn remove(
         &self,
-        transaction: Arc<dyn Transaction>,
+        transaction: Arc<Transaction>,
         name: String,
         timeout: Option<Duration>,
         cancellation: Cancellation,
@@ -190,20 +196,15 @@ impl IStateProviderMap for TransactionalReplicator {
             return Box::pin(async move { Err(error) });
         }
         self.state_manager
-            .registry
             .remove(transaction, name, timeout, cancellation)
     }
     fn create_enumerator(&self, parents_only: bool) -> Result<Arc<dyn IStateProviderEnumerator>> {
-        let _activity = self.logging.cleanup_entry()?;
         self.api()?;
-        self.readable()?;
-        self.state_manager
-            .registry
-            .enumerator(&self.logging.directory, parents_only)
+        self.state_manager.create_enumerator(parents_only)
     }
     fn get_or_add(
         &self,
-        transaction: Arc<dyn Transaction>,
+        transaction: Arc<Transaction>,
         name: String,
         type_name: String,
         initialization: Option<OperationData>,
@@ -213,7 +214,7 @@ impl IStateProviderMap for TransactionalReplicator {
         if let Err(error) = self.api() {
             return Box::pin(async move { Err(error) });
         }
-        self.state_manager.registry.get_or_add(
+        self.state_manager.get_or_add(
             transaction,
             name,
             type_name,
@@ -233,7 +234,7 @@ impl ITransactionalReplicator for TransactionalReplicator {
         }
         // LoggingReplicatorImpl.cpp:422–432: primary native access; otherwise
         // last applied boundary versus recovery/copied consistency frontier.
-        if self.logging.get_role() == ReplicaRole::Primary {
+        if self.get_role() == ReplicaRole::Primary {
             self.partition
                 .get_read_status()
                 .is_ok_and(|status| status == Access::Granted)
@@ -261,21 +262,25 @@ impl ITransactionalReplicator for TransactionalReplicator {
     }
     fn register_transaction_change_handler(
         &self,
-        _: Arc<dyn ITransactionChangeHandler>,
+        handler: Arc<dyn ITransactionChangeHandler>,
     ) -> Result<()> {
-        Err(Status::NotImplemented.error())
+        self.logging.operations.set_change_handler(Some(handler));
+        Ok(())
     }
     fn unregister_transaction_change_handler(&self) -> Result<()> {
-        Err(Status::NotImplemented.error())
+        self.logging.operations.set_change_handler(None);
+        Ok(())
     }
     fn register_state_manager_change_handler(
         &self,
-        _: Arc<dyn IStateManagerChangeHandler>,
+        handler: Arc<dyn IStateManagerChangeHandler>,
     ) -> Result<()> {
-        Err(Status::NotImplemented.error())
+        self.state_manager.set_change_handler(Some(handler));
+        Ok(())
     }
     fn unregister_state_manager_change_handler(&self) -> Result<()> {
-        Err(Status::NotImplemented.error())
+        self.state_manager.set_change_handler(None);
+        Ok(())
     }
     fn backup(&self, _: Arc<dyn IBackupCallbackHandler>) -> ApiFuture<'_, BackupInfo> {
         Box::pin(async { Err(Status::NotImplemented.error()) })

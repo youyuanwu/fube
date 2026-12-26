@@ -26,20 +26,26 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
     pub(crate) fn stop(&self) {
         let mut state = self.state.lock().unwrap();
         state.phase = Phase::Closed;
+        state.sweep = None;
         state.sessions.clear();
-        state.disk = None;
+        let task = state.volatile_consolidation.take();
+        let disk = state.disk.take();
         state.copy_snapshot = None;
         if self.persisted() {
             state.versions = VersionIndex::new(Default::default());
+        } else {
+            state.versions.clear_snapshots();
         }
         drop(state);
         self.changed.notify_waiters();
+        drop(task);
+        drop(disk);
     }
 
     async fn apply_operation(
         &self,
         lsn: i64,
-        tx: &dyn TransactionBase,
+        tx: Arc<dyn TransactionBase>,
         context: ApplyContext,
         metadata: OperationData,
         data: Option<OperationData>,
@@ -55,13 +61,14 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
             }
             return self.undo_false_progress(tx, metadata).await;
         }
-        let data = data.ok_or(Error::InvalidInput("missing TStore redo"))?;
-        if self.persisted() {
+        let (checkpoint, performed) = {
             let state = self.state.lock().unwrap();
             if !state.ready() {
                 return Err(Error::Closed);
             }
-            let checkpoint = state.checkpoint_lsn.ok_or(Error::Closed)?;
+            (state.checkpoint_lsn, state.performed_lsn)
+        };
+        if let Some(checkpoint) = checkpoint {
             // Store::IsDuplicateApply uses the transaction commit, not the
             // constituent LSN. The checkpoint boundary itself is not a commit.
             if commit < checkpoint
@@ -78,6 +85,12 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
                 ));
             }
         }
+        if context == ApplyContext::SecondaryRedo && performed.is_some_and(|lsn| commit <= lsn) {
+            return Err(Error::InvalidInput(
+                "TStore secondary redo precedes performed checkpoint",
+            ));
+        }
+        let data = data.ok_or(Error::InvalidInput("missing TStore redo"))?;
         let mut item = Item::decode(id, commit, metadata, data)?;
         let key = self.keys.read(&item.key)?;
         // Primary publication uses the final write-set item, but notifications
@@ -87,27 +100,44 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
             .memory_value()?
             .map(|v| self.values.read(v))
             .transpose()?;
-        let (lease, notification) = {
+        let owner = self.owner()?;
+        let primary = context == ApplyContext::PrimaryRedo;
+        let idempotent = match context {
+            ApplyContext::PrimaryRedo => false,
+            ApplyContext::RecoveryRedo => true,
+            ApplyContext::SecondaryRedo => !owner.get_is_readable() || checkpoint.is_none(),
+            _ => return Err(Error::new(ErrorKind::Unsupported, "TStore requires redo")),
+        };
+        let replay = if primary {
+            None
+        } else {
+            Some(self.session(tx.clone())?)
+        };
+        let (lease, unlock, notification) = {
             let mut state = self.state.lock().unwrap();
             if !state.ready() {
                 return Err(Error::Closed);
             }
-            let lease = match context {
-                ApplyContext::PrimaryRedo => {
-                    let session = state
-                        .sessions
-                        .get(&id)
-                        .ok_or(Error::InvalidInput("missing TStore transaction"))?;
-                    item = session
-                        .writes
-                        .get(&key)
-                        .ok_or(Error::InvalidInput("missing TStore write"))?
-                        .clone();
-                    item.version = commit;
-                    Some(session.lease.clone() as Arc<dyn OperationContext>)
+            let session = state
+                .sessions
+                .get(&id)
+                .ok_or(Error::InvalidInput("missing TStore transaction"))?;
+            let (lease, unlock) = if let Some((lease, created)) = replay {
+                if !Arc::ptr_eq(&lease, &session.lease) {
+                    return Err(Error::Closed);
                 }
-                ApplyContext::SecondaryRedo | ApplyContext::RecoveryRedo => None,
-                _ => return Err(Error::new(ErrorKind::Unsupported, "TStore requires redo")),
+                if !state.versions.should_redo(&key, &item, idempotent)? {
+                    return Ok(created.then_some(lease));
+                }
+                (lease, created)
+            } else {
+                item = session
+                    .writes
+                    .get(&key)
+                    .ok_or(Error::InvalidInput("missing TStore write"))?
+                    .clone();
+                item.version = commit;
+                (session.lease.clone(), true)
             };
             let notification = state
                 .handler
@@ -116,28 +146,37 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
                 .map(|handler| (handler.clone(), key.clone()));
             state
                 .versions
-                .apply(self.owner()?.as_ref(), self.id, key, item)?;
-            (lease, notification)
+                .apply(owner.as_ref(), self.id, key, item, kind)?;
+            self.watch_snapshots(&mut state.versions);
+            (lease, unlock, notification)
         };
         if let Some((handler, key)) = notification {
-            let primary = context == ApplyContext::PrimaryRedo;
-            Self::notify_change(handler.as_ref(), tx, kind, key, value, primary).await?;
+            let transaction = lease.transaction()?;
+            Self::notify_change(
+                handler.as_ref(),
+                transaction.as_ref(),
+                kind,
+                key,
+                value,
+                primary,
+            )
+            .await?;
         }
-        Ok(lease)
+        Ok(unlock.then_some(lease))
     }
 
     // Store.h:3624-3781,5073-5140. The first constituent owns Unlock for
     // this store, even when multiple operations on one key share the End.
     async fn undo_false_progress(
         &self,
-        tx: &dyn TransactionBase,
+        tx: Arc<dyn TransactionBase>,
         metadata: OperationData,
     ) -> Result<Option<Arc<dyn OperationContext>>> {
         let id = tx.get_transaction_id();
         let commit = tx.get_commit_sequence_number();
         let (kind, bytes) = Item::decode_metadata(id, &metadata)?;
         let key = self.keys.read(bytes)?;
-        let (lease, created) = self.session(tx)?;
+        let (lease, created) = self.session(tx.clone())?;
         let (change, restored, handler) = {
             let mut state = self.state.lock().unwrap();
             if !state.ready() {
@@ -163,14 +202,23 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
         };
         let bytes = match restored {
             Some(value) => Some(match value.resident() {
-                Some(bytes) => bytes.clone(),
+                Some(bytes) => bytes,
                 None => self.worker.run(async move { value.bytes(true) }).await?,
             }),
             None => None,
         };
         if let Some(handler) = handler {
             let value = bytes.map(|bytes| self.values.read(&bytes)).transpose()?;
-            Self::notify_change(handler.as_ref(), tx, change, key, value, false).await?;
+            let transaction = lease.transaction()?;
+            Self::notify_change(
+                handler.as_ref(),
+                transaction.as_ref(),
+                change,
+                key,
+                value,
+                false,
+            )
+            .await?;
         }
         let mut state = self.state.lock().unwrap();
         if !state.ready()
@@ -231,10 +279,13 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
         Box::pin(async move {
             check_cancel(&cancel)?;
             self.owner()?;
+            self.runtime.get_or_init(tokio::runtime::Handle::current);
             if self.persisted() {
                 return self.disk_action(Action::Open, cancel).await;
             }
-            self.state.lock().unwrap().phase = Phase::Ready;
+            let mut state = self.state.lock().unwrap();
+            state.checkpoint_lsn = Some(0);
+            state.phase = Phase::Ready;
             Ok(())
         })
     }
@@ -250,19 +301,16 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
         Box::pin(async move {
             // Store.h:1737-1778 fences entry before draining prime holders.
             // Native Close proceeds even when the ten-second drain expires.
-            self.state.lock().unwrap().phase = Phase::Closed;
+            {
+                let mut state = self.state.lock().unwrap();
+                state.phase = Phase::Closed;
+                state.sweep = None;
+            }
             self.changed.notify_waiters();
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
             loop {
                 let changed = self.changed.notified();
-                if !self
-                    .state
-                    .lock()
-                    .unwrap()
-                    .sessions
-                    .values()
-                    .any(|s| s.holds_prime_lock())
-                {
+                if !self.state.lock().unwrap().prime_held() {
                     break;
                 }
                 if tokio::time::timeout_at(deadline, changed).await.is_err() {
@@ -292,8 +340,8 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
             self.stop();
             let mut state = self.state.lock().unwrap();
             state.versions = VersionIndex::new(Default::default());
-            state.prepared = None;
-            state.completed = Arc::default();
+            state.volatile_prepare_lsn = None;
+            state.performed_lsn = None;
             Ok(())
         })
     }
@@ -305,26 +353,40 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
             return Err(Error::Closed);
         }
         if self.persisted() {
-            return state.prepare_disk(owner.as_ref(), self.id, lsn);
+            state.prepare_disk(owner.as_ref(), self.id, lsn)?;
+        } else {
+            if state.performed_lsn.is_some() {
+                return Err(Error::InvalidInput("TStore checkpoint awaiting Complete"));
+            }
+            state.versions.prepare(owner.as_ref(), self.id, lsn)?;
+            state.volatile_prepare_lsn = Some(lsn);
         }
-        if state.prepared.is_some() {
-            return Err(Error::InvalidInput("TStore checkpoint awaiting Complete"));
-        }
-        state.versions.prepare(owner.as_ref(), self.id, lsn)
+        self.watch_snapshots(&mut state.versions);
+        Ok(())
     }
     fn perform_checkpoint(&self, cancel: Cancellation) -> ApiFuture<'_, ()> {
         Box::pin(async move {
             if self.persisted() {
                 return self.disk_action(Action::Perform, cancel).await;
             }
+            let _prime = self
+                .maintenance_read(std::time::Duration::from_secs(1), &cancel)
+                .await?;
             check_cancel(&cancel)?;
             let owner = self.owner()?;
             let mut state = self.state.lock().unwrap();
             if !state.ready() {
                 return Err(Error::Closed);
             }
-            state.versions.consolidate(owner.as_ref(), self.id)?;
-            state.prepared = Some(state.versions.checkpoint_image());
+            crate::consolidation::Task::process(&mut state.volatile_consolidation)?;
+            state.versions.append_delta(owner.as_ref(), self.id)?;
+            self.watch_snapshots(&mut state.versions);
+            if state.volatile_consolidation.is_none() {
+                if let Some(work) = state.versions.consolidation() {
+                    state.volatile_consolidation = Some(self.start_consolidation(work, None)?);
+                }
+            }
+            state.performed_lsn = state.volatile_prepare_lsn.take();
             Ok(())
         })
     }
@@ -335,10 +397,11 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
                 return self.disk_action(Action::Complete, cancel).await;
             }
             let mut state = self.state.lock().unwrap();
-            state.completed = state
-                .prepared
+            let lsn = state
+                .performed_lsn
                 .take()
                 .ok_or(Error::InvalidInput("missing TStore checkpoint"))?;
+            state.checkpoint_lsn = state.checkpoint_lsn.max(Some(lsn));
             Ok(())
         })
     }
@@ -372,7 +435,9 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
                 self.this.upgrade().ok_or(Error::Closed)?,
             ))));
         }
-        Ok(Some(Arc::new(copy::Stream::new(state.completed.clone()))))
+        Ok(Some(Arc::new(copy::VolatileStoreCopyStream::new(
+            state.versions.checkpoint_view(),
+        ))))
     }
     fn begin_setting_current_state(&self) -> ApiFuture<'_, ()> {
         Box::pin(async move {
@@ -394,18 +459,32 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
             // requiring a second Open or RecoverCheckpoint.
             state.phase = if self.persisted() {
                 state.disk.as_ref().ok_or(Error::Closed)?.check_idle()?;
+                state.sweep = Some(crate::versions::SweepManager::start(self.this.clone()));
                 state.copy_snapshot = None;
-                state.checkpoint_lsn = None;
                 Phase::ReceivingFiles(Box::new(copy::CopyManager::new()))
             } else {
                 Phase::Receiving(copy::Receiver::new())
             };
             state.sessions.clear();
             state.versions = VersionIndex::new(Default::default());
-            state.prepared = None;
-            state.completed = Arc::default();
+            // Protocol 2 carries per-key versions but no checkpoint LSN.
+            state.checkpoint_lsn = None;
+            state.performed_lsn = None;
+            state.volatile_prepare_lsn = None;
+            let task = state.volatile_consolidation.take();
+            let disk = state.disk.take();
             drop(state);
             self.changed.notify_waiters();
+            drop(task);
+            if let Some(mut disk) = disk {
+                let result = disk.cancel_consolidation();
+                let mut state = self.state.lock().unwrap();
+                if !matches!(state.phase, Phase::ReceivingFiles(_)) {
+                    return Err(Error::Closed);
+                }
+                state.disk = Some(disk);
+                result?;
+            }
             Ok(())
         })
     }
@@ -445,7 +524,6 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
             let receiver = state.take_receiver(Phase::CopyFailed)?;
             check_cancel(&cancel)?;
             state.versions = VersionIndex::new(receiver.finish()?);
-            state.completed = state.versions.checkpoint_image();
             state.phase = Phase::Ready;
             Ok(())
         })
@@ -461,7 +539,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
         Box::pin(async move {
             self.apply_operation(
                 lsn,
-                tx.as_ref(),
+                tx,
                 context,
                 metadata.ok_or(Error::InvalidInput("missing TStore metadata"))?,
                 data,

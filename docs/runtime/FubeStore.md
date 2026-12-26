@@ -26,6 +26,8 @@ then downcasts the returned provider. It does not cache an object merely
 because the factory created it. For a registered `i32` to `Vec<u8>` store:
 
 ```rust
+use fube_txn::{Cancellation, ITransaction, ITransactionManager, TransactionBase};
+
 let store = Store::<i32, Vec<u8>>::get(root.as_ref(), "fabric:/store")?;
 let tx = root.create_transaction()?;
 let result = async {
@@ -54,7 +56,7 @@ different orders. There is no deadlock detector.
 | `Store.h:4427-4516` | A synchronous V2 admission runs on the service execution lane. Only accepted operations enter the write set. Retry uses V2's four transient admission statuses, not generic exhaustion or uncertain results. |
 | `MetadataOperationData.cpp`, `RedoUndoOperationData.cpp` | [Operation data](../../crates/libs/fube-store/src/codec.rs) uses version 1, transaction ID, modification byte, key-presence flag and a separate serialized key. Redo carries two segment counts and, except for removal, one value segment. |
 | `Store.h:2251-2393,3428-3477,3553-3625` | [Provider Apply](../../crates/libs/fube-store/src/provider.rs) publishes the primary's final write-set item or replays secondary redo in order. The version is the transaction commit LSN, not an individual operation position. Apply can precede quorum. |
-| `VolatileStoreCopyStream.h`, `StoreApi.h` | [Volatile copy](../../crates/libs/fube-store/src/copy.rs) streams the completed checkpoint in protocol-2 version, metadata, ordered key/value data and completion stages. Installation is private until successful End. V2 owns subsequent log replay. |
+| `VolatileStoreCopyStream.h`, `StoreApi.h` | [Volatile copy](../../crates/libs/fube-store/src/copy.rs) pins checkpoint components and streams protocol-2 version, metadata, ordered key/value data and completion stages. Installation is private until successful End. V2 owns subsequent log replay. |
 
 Pending writes have version zero. Duplicate Add reports write conflict.
 Conditional update and remove return false for a missing key or a mismatched
@@ -63,9 +65,20 @@ nonnegative version; `None` skips the version check. `count` is best effort.
 same locks, pending writes and snapshot visibility as `conditional_get` but
 does not deserialize the value.
 
+The timeout is a budget per phase, not a deadline for the entire call.
+Serialization precedes locking. The shared prime lock and the key lock each
+get the full timeout. After the write condition succeeds, replication starts
+its own stopwatch (`Store.h:4427-4506`). After a definite transient admission
+failure, the store returns a timeout only if elapsed time **exceeds** the
+budget. If time remains or the two are equal, it waits 16 ms, doubling up to
+4096 ms on successive failures, and checks cancellation after each full delay.
+A retry can therefore succeed after the timeout. Neither a successful
+admission nor an uncertain result is retried.
+
 ## Store transaction lifetime
 
-`create_or_find_transaction` looks up the store session by transaction ID.
+`create_or_find_transaction` takes the `Arc<Transaction>` returned by V2
+and looks up the store session by transaction ID.
 On first use it registers the lock context directly on the supplied transaction.
 Repeated calls share `read_isolation_level()` and `locking_hints()` properties. Their setters
 affect subsequent operations through every binding. Closing a store transaction
@@ -117,6 +130,13 @@ may continue, but a queued removal blocks new readers. An earlier point read
 or write in the removing transaction itself also prevents exclusive access.
 Dispose that transaction and retry removal in a fresh transaction.
 
+Checkpoint Perform and background consolidation take independent shared
+prime grants, with one-second and 256-second acquisition budgets respectively
+(`Store.h:3028-3052`, `ConsolidationManager.h:88-113`). They can overlap
+each other and ordinary readers but cannot overtake a queued removal.
+An admitted disk operation keeps its grant even if the caller drops the
+future. Close includes these grants in its ten-second drain.
+
 ## Visibility and retention
 
 The primary defaults to repeatable reads. Call
@@ -136,9 +156,14 @@ the successor sees the new value or deletion.
 
 Keys pinned at the same visibility LSN share a snapshot and a V2 completion
 notification. Duplicate readers keep that notification pending until the
-last one unregisters. Rather than spawn a task per notification, the store
-reclaims completed snapshots on the next Apply or checkpoint consolidation.
-An idle store can therefore retain released snapshots until work resumes.
+last one unregisters. A task waits on each new completion source and
+releases retained rows even if no more writes arrive. It matches both
+the visibility LSN and the source, so a delayed task cannot remove a new
+generation. A fold rechecks privately retained versions at installation
+in case the live snapshot was released while it ran. This follows
+`DifferentialStoreComponent.h:191-213` and `ConsolidationManager.h:1117-1133`.
+Physical deletion of unpinned checkpoint pairs still waits for checkpoint
+cleanup.
 
 At the V2 dispatch fence, Prepare rotates the active differential into the
 consolidation manager and installs an empty one. The usual Prepare neither
@@ -148,15 +173,39 @@ pending delta in that order (`Store.h:1799-1864,4265-4286`). Reads continue
 through the active differential, pinned snapshot, frozen delta, older deltas
 and consolidated state. A visible tombstone ends the search.
 
-Perform moves pinned previous versions into the snapshot container. Every
-third delta, including empty deltas, triggers synchronous in-memory
-consolidation (`Constants.h:47`, `ConsolidationManager.h:130-169`). Fube
-updates only affected keys in its ordered base map. Before discarding older
-versions it retains the newest version required by each reader, including
-file-backed values. For persisted stores this is also when the
-[file merge policy](#checkpoint-file-compaction) runs.
-Volatile Perform builds the ordered live copy image without the new active
-differential. Complete publishes it. Later writes cannot enter that image.
+Perform moves pinned previous versions into the snapshot container and
+appends the frozen delta. With at least three deltas, including empty ones,
+it starts one [background consolidation](../../crates/libs/fube-store/src/consolidation.rs)
+per store if none is running (`Store.h:3212-3367`, `ConsolidationManager.h:74-155,373-437`).
+The worker captures the base and an immutable prefix of deltas, folds them
+in order and asks V2 which displaced versions snapshots need. Persisted
+stores also run the [file merge policy](#checkpoint-file-compaction).
+The worker swaps in the new base and retained snapshots under the store
+lock, leaving later deltas, any pending Prepare and active writes in place.
+The next Perform that observes completion consumes the result or propagates
+the worker error. It never waits for a running fold. Copy reset and shutdown
+cancel and join the worker before reusing or releasing the directory.
+
+### Volatile checkpoint copy
+
+`Store.h:1837,2395-2416` adds the frozen differential to the volatile copy
+source at **Prepare**, not Complete. `GetCurrentState` pins the consolidated
+base, older deltas and any frozen delta at stream creation. It excludes the
+new active differential and reader snapshots. Perform transfers the frozen
+map to the delta list without copying its rows. Complete advances the
+checkpoint LSN. Neither stage builds a second ordered image of the store.
+Later writes, double Prepare, background folds and replacement copy cannot
+change an already captured stream.
+
+The [checkpoint view](../../crates/libs/fube-store/src/versions.rs) merges
+the pinned maps in key order. For each key it consumes all candidates,
+selects the highest commit LSN and suppresses a winning tombstone. Each
+frame resumes strictly after the last consumed key. The stream reuses
+serialized key and value bytes with 18 bytes of metadata per row. As in
+`VolatileStoreCopyStream.h:183-230`, the last row can cross the 512 KiB
+target. A row that would exceed the 1 MiB operation ceiling including
+the Data tag, named header and V2 stage starts a new frame, or fails if
+it cannot fit alone. Smaller configured transport limits still apply.
 
 ## False-progress undo
 
@@ -189,10 +238,10 @@ recovery, not a retry against the partially undone store.
 
 V2 may reuse a retained provider without another Open or RecoverCheckpoint.
 Following `Store.h:2435-2490`, BeginSettingCurrentState discards the old
-in-memory versions, transaction bindings and copy image. The volatile
+in-memory versions and transaction bindings. The volatile
 receiver stages ordered rows privately. Only End after a protocol-2 Complete
 frame publishes the new rows and makes them available for subsequent copy.
-No old or partial image can be exported during transfer. A malformed frame,
+No new stream can be opened during transfer. A malformed frame,
 cancellation or incomplete End requires a fresh Begin before the store can
 accept Apply or checkpoint work again.
 
@@ -259,6 +308,34 @@ having its settings overwritten by the scan. `current` is valid only after
 a successful advance. Dropping a cursor does not release the transaction's
 snapshot; dispose the transaction when finished.
 
+## Apply and Unlock
+
+The [provider](../../crates/libs/fube-store/src/provider.rs) checks the
+transaction's **commit** LSN, not its constituent operation LSN, against
+the current checkpoint. Recovery and secondary redo below that boundary
+return no context and do no work. Equality is invalid. Secondary redo must
+also be newer than the last performed checkpoint (`Store.h:2283-2337`).
+
+For each remaining recovery or secondary transaction, the first operation
+in this store creates the store session and returns its Unlock context.
+Later operations with the same transaction ID reuse the session and
+return no context. The first transaction object supplies the notification
+argument even when V2 decoded distinct objects for subsequent operations.
+V2 retains these objects through Unlock. Primary Apply instead uses the
+existing write session and may return its context repeatedly; Unlock is
+idempotent (`Store.h:2372-2387,3428-3622`).
+
+Recovery, an unreadable secondary, and a secondary with no checkpoint LSN
+after volatile copy use `ShouldValueBeAddedToDifferentialState`
+(`Store.h:4288-4301`). If the frozen delta, an older delta or the consolidated
+base already has an equal or newer version, skip publication, count changes
+and notification. Unlike a checkpoint-wide skip, the first such operation
+still returns a context. The active differential is deliberately excluded:
+multiple changes in one transaction can share an End LSN. For ordinary
+readable secondary redo, Add requires an absent key, and Update and Remove
+require a live key. Fube reports invalid input for inconsistent redo instead
+of asserting.
+
 ## Dictionary change notifications
 
 Each replica can register one [IDictionaryChangeHandler](../../crates/libs/fube-store/src/notifications.rs)
@@ -270,8 +347,8 @@ is `ALL`; `CLEAR` is reserved and does not enable a Clear operation.
 Add, Update and Remove run **during Apply**, before Unlock. Each operation
 reports its own key and value, the transaction, the commit LSN and whether
 Apply ran on the primary. Even when several operations on a key share one
-End LSN and the primary publishes only the final value, callbacks see the
-original operations in order. Independent transactions can run concurrently.
+End LSN and the primary publishes only the final value, count changes and
+callbacks follow the original operations in order. Independent transactions can run concurrently.
 The handler is captured without holding a mutex across user code. V2 awaits
 it and treats errors as provider failures. A notification is not a caller
 commit receipt or a guarantee of quorum. Do not wait for the notifying
@@ -280,7 +357,8 @@ transaction to complete inside its own callback.
 To receive recovery notifications, wrap `StoreFactory::create_store` in an
 `IStateProvider2Factory` and attach the handler before returning the provider.
 RecoverCheckpoint calls `on_rebuilt` with a callback-scoped iterator over
-ordered live `(key, (commit LSN, value))` rows. For a new volatile replica
+ordered live `(key, (commit LSN, value))` rows. It uses the same lazy
+checkpoint view without materializing a second key index. For a new volatile replica
 this is empty. Native `Store.h:2015-2070,2586-2625,4654-4697` only runs copy
 recovery for persisted stores. Volatile copy installs the snapshot without
 another Rebuild or per-row Adds. Subsequent log replay delivers item changes.
@@ -296,11 +374,9 @@ complete any interrupted publication before Recover, as described below.
 
 Prepare freezes changed keys and tombstones at the checkpoint horizon.
 Perform stages only that delta outside the store lock without re-encoding
-application values, then consolidates in memory. Complete validates the
-selected checkpoint files and publishes the metadata. Recovery and
-secondary redo below the provider checkpoint are
-skipped by **commit** LSN, not operation LSN. An equal commit LSN violates
-the native checkpoint boundary invariant (`Store.h:4031`).
+application values, then schedules consolidation if due. Complete validates the
+selected checkpoint files and publishes the metadata, advancing the
+[Apply checkpoint boundary](#apply-and-unlock).
 
 Recover builds a key index with file-backed value references. Count, key
 enumeration and `contains_key` do not fetch values. A point read verifies
@@ -334,6 +410,39 @@ remain authoritative on disk until V2 promotes the copy log. The first
 Complete can publish a lower checkpoint LSN across histories. Cold Complete
 uses the same exception only when V2 identifies interrupted first-checkpoint
 publication; ordinary Complete still rejects regression.
+
+### Sweeping persisted values
+
+The [SweepManager](../../crates/libs/fube-store/src/versions/sweep.rs) runs
+only for persisted stores, not volatile or removal-only opens. Open starts
+a five-minute timer. BeginCopy replaces it with a fresh sweep history;
+Close, Abort and RemoveState cancel it. The task holds no strong store
+reference while sleeping. It yields between batches of 256 rows and checks
+cancellation under the store lock before touching another batch.
+Each pass pins its eligible base and older deltas once. New deltas and
+consolidation swaps cannot shift the cursor or give a value two eviction
+visits in the same pass.
+
+Perform attaches each synced delta file and extent to its live versions
+before consolidation. Compaction binds relocated winners to the merged
+file. Complete checks file identity and reuses the same handles. New writes
+stay resident initially. As in `ConsolidationManager.h:624-695,1139-1155` and
+`SweepEnumerator.h`, a sweep visits the consolidated base and older deltas,
+skipping the newest delta, active and frozen writes, and snapshot rows.
+The first pass clears a recently used value's reference bit. A later pass
+can evict the bytes if there has been no intervening read. Readers keep
+their own byte references; eviction never invalidates an in-flight read
+or drops the version's file reference. A cache miss verifies the value CRC
+again, including on a non-caching cursor read.
+
+`SweepManager.h` uses a 600 MiB pressure threshold, not a hard memory cap.
+Fube estimates usage from resident serialized values, serialized key lengths
+and SF's 24-byte version allowance (two versions per differential key).
+This is not process RSS. Below 50%, sweep once only if the base and deltas
+grew since the previous sample. From 50% to 75%, sweep once, or twice on
+growth. From 75% to the threshold, sweep twice. At or above the threshold,
+stop after falling below it, a pass with no evictions after the first two
+passes, or six passes.
 
 ## Standalone checkpoint files
 
@@ -376,6 +485,10 @@ as State Manager, not the KTL log CRC.
 
 Open verifies both file IDs, extents, counts, key chunks, typed ordering
 and value references. It retains the ordered key index, not value payloads.
+The [key reader](../../crates/libs/fube-store/src/checkpoint/reader.rs)
+checks one chunk at a time, carrying the previous typed key and next value
+offset across page boundaries. It checks both remaining counts and the
+final value extent at EOF.
 `read_value` verifies the referenced bytes before deserialization. A missing
 or deleted key returns `None`; use `keys()` to distinguish those cases.
 This profile requires positive versions, nonempty serialized keys, keys and
@@ -434,13 +547,16 @@ are eight-byte aligned. Unlike key chunks, a metadata chunk's length excludes
 the CRC; unlike key/value file properties, metadata properties are **not**
 aligned. This profile requires the checkpoint LSN property.
 
-As in `RecoveryStoreComponent.h:85-264`, recovery chooses the highest commit
-LSN per typed key, not the highest file ID. Equal winning versions must both
-be tombstones; the greater logical timestamp wins. Tombstones hide older
-values before live enumeration. File IDs and timestamps resume from the
-respective maxima. A corrupt winning value fails on read, without fallback.
-The Rust implementation merges into an ordered map instead of keeping a
-priority queue of file enumerators.
+As in `RecoveryStoreComponent.h:85-264`, [recovery](../../crates/libs/fube-store/src/checkpoint/metadata/recovery.rs)
+primes one key cursor per pair and merges them with a priority queue. It
+orders typed keys ascending, commit LSNs descending and equal-version
+tombstones by descending logical timestamp. Equal versions involving a
+live value are invalid. Every cursor advances through its losing rows too,
+so a newer version cannot hide a damaged key chunk or invalid extent.
+Recovery retains the winning index, including tombstones, without building
+per-file key maps. Cold Complete runs the same checks without retaining the
+index. File IDs and timestamps resume from the respective maxima. A corrupt
+winning value fails on read, without fallback.
 
 Use an exclusive work directory: after validating all current references,
 Recover trims unreferenced GUID-named `.sfk` and `.sfv` files there. It does
@@ -462,14 +578,25 @@ three pairs it applies the SF defaults in order (`MergeHelper.cpp:73-285`,
 3. Otherwise merge the entire table at 6,000 MiB or more if it has any
    invalid or deleted entries.
 
-Perform resolves winners across the entire pending table but writes only
-selected winners. It verifies and copies serialized values one at a time
-without calling the application value serializer. A tombstone survives if
+The worker runs the same priority queue across the captured table, including
+unselected files that can supersede selected rows. It streams selected
+winners directly into the pair writer, verifying and copying one serialized
+value at a time without calling the application value serializer. It scans
+the synced output to validate and relocate the folded rows, without building
+an input or output key map. A tombstone survives if
 an unselected file has an earlier logical timestamp. A merge with no rows
 produces no pair (`ConsolidationManager.h:850-1028`).
 
+The worker can use the synced output for reads but cannot publish it.
+A later Perform applies the completed merge to its own pending table,
+preserving intervening files and accounting for winners invalidated by
+newer writes. File IDs and timestamps are reserved from one sequence by
+both writers. Copy streams still use the last published table. Standalone
+`MetadataManager::perform_checkpoint` has no hosted worker and retains
+synchronous selection and merging within the same checkpoint.
+
 Inputs remain intact until Complete durably publishes the replacement
-metadata. Live file-backed values move to the merged file. Snapshots and
+metadata. Snapshots and
 in-flight reads keep their original file references; both files in a pinned
 pair remain on disk. Complete removes unpinned retired pairs and syncs the
 directory. Later checkpoints revisit deferred pairs. After process exit,
@@ -519,7 +646,7 @@ checks every value and commit LSN, then commits another update.
 replicas. It checks the retained snapshot and provider instances, write
 rejection on the demoted replica, election without a client write, later
 checkpoints on all three logs and restart of the demoted replica. The
-[V2 checkpoint tests](../../crates/libs/fube-txn/src/kernel/registry_tests/durable.rs)
+[V2 checkpoint tests](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/durable.rs)
 also hold Perform across demotion and promote a secondary whose prepared
 checkpoint is waiting for stability.
 
@@ -599,7 +726,7 @@ codec tests retain its checksums and cover tables spanning multiple chunks.
 
 The three-replica pressure test commits two batches of 42 writes of 200 KiB
 across six keys. Each batch exceeds the default 8 MiB log. All three stores'
-ordered snapshot reads and completed checkpoint rows are checked against
+ordered snapshot reads and volatile checkpoint rows are checked against
 caller commit LSNs and payloads. Between batches, the RAP model sends
 full-membership demotion and promotion requests, then Current. The new
 primary must establish stable progress without an application write, and

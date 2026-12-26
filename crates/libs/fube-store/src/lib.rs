@@ -10,6 +10,7 @@
 
 pub mod checkpoint;
 mod codec;
+mod consolidation;
 mod copy;
 mod notifications;
 mod persistence;
@@ -85,6 +86,7 @@ impl<K: Ord + Clone, V> StoreFactory<K, V> {
             keys: self.keys.clone(),
             values: self.values.clone(),
             owner: OnceLock::new(),
+            runtime: OnceLock::new(),
             changed: Notify::new(),
             state: Mutex::new(State {
                 phase: Phase::New,
@@ -92,12 +94,15 @@ impl<K: Ord + Clone, V> StoreFactory<K, V> {
                 handler: None,
                 mask: DictionaryChangeEventMask::ALL,
                 sessions: BTreeMap::new(),
+                maintenance_readers: 0,
                 next_ticket: 0,
                 versions: VersionIndex::new(BTreeMap::new()),
-                prepared: None,
-                completed: Arc::default(),
+                sweep: None,
+                volatile_consolidation: None,
+                volatile_prepare_lsn: None,
                 disk: None,
                 checkpoint_lsn: None,
+                performed_lsn: None,
                 copy_snapshot: None,
             }),
         }))
@@ -113,6 +118,7 @@ pub struct Store<K, V> {
     keys: Arc<dyn StateSerializer<K>>,
     values: Arc<dyn StateSerializer<V>>,
     owner: OnceLock<Binding>,
+    runtime: OnceLock<tokio::runtime::Handle>,
     changed: Notify,
     state: Mutex<State<K, V>>,
 }
@@ -140,12 +146,15 @@ struct State<K, V> {
     handler: Option<Arc<dyn IDictionaryChangeHandler<K, V>>>,
     mask: DictionaryChangeEventMask,
     sessions: BTreeMap<i64, Session<K, V>>,
+    maintenance_readers: usize,
     next_ticket: u64,
     versions: VersionIndex<K>,
-    prepared: Option<Arc<[Item]>>,
-    completed: Arc<[Item]>,
+    sweep: Option<versions::SweepManager>,
+    volatile_consolidation: Option<consolidation::Task>,
+    volatile_prepare_lsn: Option<i64>,
     disk: Option<persistence::Disk<K>>,
     checkpoint_lsn: Option<i64>,
+    performed_lsn: Option<i64>,
     copy_snapshot: Option<Arc<checkpoint::CopySnapshot>>,
 }
 

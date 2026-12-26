@@ -45,7 +45,7 @@ impl ControlledLower {
     pub(crate) fn attempts(&self) -> Vec<LowerAttempt> {
         self.state.lock().expect("lower poisoned").attempts.clone()
     }
-    pub(super) fn admit(&self, wire: OperationData) -> Result<SequenceNumber> {
+    pub(in crate::kernel) fn admit(&self, wire: OperationData) -> Result<SequenceNumber> {
         let mut lower = self.state.lock().expect("lower poisoned");
         let assigned = match lower.scripted.pop_front() {
             Some(outcome) => outcome,

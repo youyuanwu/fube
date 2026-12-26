@@ -19,8 +19,8 @@ mod recovery;
 mod writer;
 
 pub use crate::kernel::{
-    memory_log::ProgressEntry, provider::ProviderMode, record::InformationEvent,
-    registry_codec::Metadata as RegistryMetadata, RecoveredProviders,
+    memory_log::ProgressEntry, record::InformationEvent,
+    registry_codec::Metadata as RegistryMetadata, state_manager::ProviderMode, RecoveredProviders,
 };
 pub use checkpoint::StateManagerCheckpoint;
 pub use checkpoint_files::CheckpointFiles;
@@ -53,7 +53,7 @@ impl Operation {
             redo: Some(redo),
             undo: None,
         }
-        .named(crate::kernel::provider::REGISTRY_ID)
+        .named(crate::kernel::state_manager::REGISTRY_ID)
     }
 
     /// Encode a State Manager soft delete by provider name and identity.
@@ -62,7 +62,7 @@ impl Operation {
             metadata: Some(row.remove_data()?),
             ..Self::default()
         }
-        .named(crate::kernel::provider::REGISTRY_ID)
+        .named(crate::kernel::state_manager::REGISTRY_ID)
     }
 
     /// Wrap the user metadata in the native envelope for State Manager Apply.

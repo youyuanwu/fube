@@ -1416,8 +1416,7 @@ async fn returned_composite_build_idle_remove_and_native_retry_cleanup_are_once_
         .store(true, Ordering::Release);
     let node = primary.host.clone();
     let build_target = target.clone();
-    let first =
-        tokio::spawn(async move { node.build(build_target, Cancellation::default()).await });
+    let first = tokio::spawn(async move { node.build_once(build_target).await });
     for _ in 0..2 {
         let operation = next(&*copy).await;
         idle.provider
@@ -1426,8 +1425,9 @@ async fn returned_composite_build_idle_remove_and_native_retry_cleanup_are_once_
             .unwrap();
         operation.acknowledge().unwrap();
     }
-    assert!(
-        first.await.unwrap().is_err(),
+    assert_eq!(
+        first.await.unwrap().unwrap_err().native_code(),
+        Some(0x80004005u32 as i32 as i64),
         "actual completed lower result was deliberately rejected"
     );
     assert!(copy

@@ -4,34 +4,36 @@
 //! MetadataManager.cpp:167-205,547-819,928-1100. One critical section
 //! protects name grants, transient rows, hierarchy and delete frontiers.
 
-use super::{
-    provider::{ProviderDirectory, ProviderMode, RegistryMetadata},
+use super::checkpoint_manager::CheckpointEntry;
+use super::provider::{ProviderEntry, ProviderMode, REGISTRY_ID};
+use super::StateManager;
+use crate::kernel::{
     registry_codec::{ApplyType, Metadata, RegistryOperation},
     status::Status,
 };
-use crate::{Error, IStateProvider2, LockContext, OperationContext, Result, Transaction};
+use crate::{
+    Error, IStateProvider2, LockContext, OperationContext, Result, Transaction, TransactionBase,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex, OnceLock, Weak},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::sync::Notify;
 
-pub(super) struct MetadataManager {
+pub(in crate::kernel) struct MetadataManager {
     state: Mutex<State>,
-    directory: OnceLock<Weak<ProviderDirectory>>,
+    pub(in crate::kernel) entries: Mutex<BTreeMap<i64, ProviderEntry>>,
     #[cfg(test)]
     pub(super) disposed_lock_pause: Mutex<
         Option<(
-            super::version::Completion<()>,
-            super::version::Completion<()>,
+            crate::kernel::version::Completion<()>,
+            crate::kernel::version::Completion<()>,
         )>,
     >,
 }
 struct State {
     rows: BTreeMap<i64, Metadata>,
-    prepared: Vec<Metadata>,
-    published: Vec<Metadata>,
     version: bool,
     seen: BTreeSet<i64>,
     staged: BTreeMap<i64, (Metadata, Arc<dyn IStateProvider2>)>,
@@ -100,7 +102,7 @@ impl RegistryLock {
 }
 
 impl MetadataManager {
-    pub(super) fn new(
+    pub(in crate::kernel) fn new(
         metadata: Option<Vec<Metadata>>,
         providers: &[(i64, Arc<dyn IStateProvider2>)],
     ) -> Result<Arc<Self>> {
@@ -119,11 +121,26 @@ impl MetadataManager {
                 })
                 .collect()
         });
+        let state = Self::initial_state(metadata, providers)?;
+        let mut entries = BTreeMap::new();
+        for (id, provider) in providers {
+            if *id == 0 || *id == REGISTRY_ID || entries.len() >= 64 || entries.contains_key(id) {
+                return Err(Error::InvalidInput("invalid bounded initialized directory"));
+            }
+            entries.insert(
+                *id,
+                ProviderEntry {
+                    provider: provider.clone(),
+                    mode: ProviderMode::Active,
+                    deleting_by: None,
+                },
+            );
+        }
         Ok(Arc::new(Self {
-            directory: OnceLock::new(),
+            entries: Mutex::new(entries),
             #[cfg(test)]
             disposed_lock_pause: Mutex::new(None),
-            state: Mutex::new(Self::initial_state(metadata, providers)?),
+            state: Mutex::new(state),
         }))
     }
 
@@ -144,6 +161,7 @@ impl MetadataManager {
         let mut rows = BTreeMap::new();
         for row in metadata {
             row.validate()?;
+            StateManager::validate_name(&row.name)?;
             if rows.len() >= 64 || rows.insert(row.id, row).is_some() {
                 return Err(Status::InvalidParameter.error());
             }
@@ -176,8 +194,6 @@ impl MetadataManager {
         Ok(State {
             high_water: rows.keys().copied().max().unwrap_or(0).max(0),
             rows,
-            prepared: Vec::new(),
-            published: Vec::new(),
             version: false,
             seen: BTreeSet::new(),
             staged: BTreeMap::new(),
@@ -187,25 +203,32 @@ impl MetadataManager {
         })
     }
 
-    pub(super) fn bind(&self, directory: &Arc<ProviderDirectory>) {
-        assert!(
-            self.directory.set(Arc::downgrade(directory)).is_ok(),
-            "directory already bound"
-        );
+    pub(in crate::kernel) fn entry(&self, id: i64) -> Result<ProviderEntry> {
+        self.entries
+            .lock()
+            .unwrap()
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| Status::InvalidParameter.error())
     }
 
-    pub(super) fn directory(&self) -> Result<Arc<ProviderDirectory>> {
-        self.directory
-            .get()
-            .and_then(Weak::upgrade)
-            .ok_or_else(|| Status::ObjectClosed.error())
+    pub(in crate::kernel) fn set_mode(
+        &self,
+        id: i64,
+        mode: ProviderMode,
+        deleting_by: Option<i64>,
+    ) {
+        let mut entries = self.entries.lock().unwrap();
+        let entry = entries.get_mut(&id).expect("registered provider");
+        entry.mode = mode;
+        entry.deleting_by = deleting_by;
     }
 
     pub(super) fn rows(&self) -> Vec<Metadata> {
         self.state.lock().unwrap().rows.values().cloned().collect()
     }
     pub(super) fn next_id(&self) -> Result<i64> {
-        let now = super::identity::native_system_time()?;
+        let now = crate::kernel::identity::native_system_time()?;
         let mut state = self.state.lock().unwrap();
         state.high_water = if now > state.high_water {
             now
@@ -227,9 +250,8 @@ impl MetadataManager {
         &self,
         name: &str,
     ) -> Result<(Metadata, Arc<dyn IStateProvider2>)> {
-        let directory = self.directory()?;
         // Capture native metadata and its provider together. Delete Apply uses
-        // this same registry→directory lock order; never look up the name twice.
+        // this same rows-before-entries lock order; never look up the name twice.
         let state = self.state.lock().unwrap();
         let row = state
             .rows
@@ -237,7 +259,7 @@ impl MetadataManager {
             .find(|row| row.mode == ProviderMode::Active && row.name == name)
             .cloned()
             .ok_or_else(|| Status::NameDoesNotExist.error())?;
-        let provider = directory.entry(row.id)?.provider;
+        let provider = self.entry(row.id)?.provider;
         Ok((row, provider))
     }
     pub(super) async fn acquire(
@@ -390,10 +412,7 @@ impl MetadataManager {
             }
         }
     }
-    pub(super) fn retain_lock(
-        transaction: &dyn Transaction,
-        lock: &Arc<RegistryLock>,
-    ) -> Result<()> {
+    pub(super) fn retain_lock(transaction: &Transaction, lock: &Arc<RegistryLock>) -> Result<()> {
         if let Err(error) = transaction.add_lock_context(lock.clone()) {
             lock.manager.release(lock, false)?;
             return Err(error);
@@ -428,8 +447,7 @@ impl MetadataManager {
                     }
                 }
                 LockKind::Remove => {
-                    let directory = self.directory()?;
-                    let mut entries = directory.entries.lock().unwrap();
+                    let mut entries = self.entries.lock().unwrap();
                     if let Some(entry) = entries.get_mut(&context.lock.id) {
                         if entry.deleting_by == Some(context.transaction) {
                             entry.deleting_by = None;
@@ -623,33 +641,25 @@ impl MetadataManager {
             .collect()
     }
     pub(super) fn retire(&self, id: i64) {
-        let mut state = self.state.lock().unwrap();
-        state.rows.remove(&id);
-        state.prepared.retain(|m| m.id != id);
-        state.published.retain(|m| m.id != id);
+        self.state.lock().unwrap().rows.remove(&id);
     }
-    pub(super) fn prepare(&self, metadata: &[RegistryMetadata]) -> Result<()> {
-        let mut s = self.state.lock().unwrap();
-        s.prepared = metadata
+    pub(super) fn checkpoint_entries(&self) -> Result<Vec<CheckpointEntry>> {
+        let state = self.state.lock().unwrap();
+        self.entries
+            .lock()
+            .unwrap()
             .iter()
-            .map(|m| {
-                s.rows
-                    .get(&m.id)
+            .filter(|(_, entry)| entry.mode != ProviderMode::Stale)
+            .map(|(id, entry)| {
+                let mut row = state
+                    .rows
+                    .get(id)
                     .cloned()
-                    .ok_or_else(|| Status::InvalidParameter.error())
+                    .ok_or_else(|| Status::InvalidParameter.error())?;
+                row.mode = entry.mode;
+                Ok((row, entry.provider.clone()))
             })
-            .collect::<Result<_>>()?;
-        Ok(())
-    }
-    pub(super) fn publish(&self) {
-        let mut state = self.state.lock().unwrap();
-        state.published = state.prepared.clone();
-    }
-    pub(super) fn prepared(&self) -> Vec<Metadata> {
-        self.state.lock().unwrap().prepared.clone()
-    }
-    pub(super) fn snapshot(&self) -> Vec<Metadata> {
-        self.state.lock().unwrap().published.clone()
+            .collect()
     }
     pub(super) fn begin_copy(&self) -> Result<()> {
         let mut s = self.state.lock().unwrap();
@@ -682,6 +692,7 @@ impl MetadataManager {
         let mut seen = s.seen.clone();
         for row in rows {
             row.validate()?;
+            StateManager::validate_name(&row.name)?;
             if !seen.insert(row.id) {
                 return Err(Status::InvalidOperation.error());
             }
@@ -703,6 +714,15 @@ impl MetadataManager {
     }
     pub(super) fn has_staged(&self) -> bool {
         !self.state.lock().unwrap().staged.is_empty()
+    }
+    pub(super) fn has_staged_for(&self, transaction: i64) -> bool {
+        let state = self.state.lock().unwrap();
+        state.inflight.get(&transaction).is_some_and(|names| {
+            state
+                .staged
+                .values()
+                .any(|(row, _)| names.contains(&row.name))
+        })
     }
     pub(super) fn check_recovery_insert(&self, row: &Metadata) -> Result<()> {
         let state = self.state.lock().unwrap();
@@ -779,8 +799,7 @@ impl MetadataManager {
         }
     }
 
-    pub(super) fn soft_delete(&self, op: &RegistryOperation, lsn: i64) -> Result<()> {
-        let directory = self.directory()?;
+    pub(super) fn soft_delete(&self, op: &RegistryOperation, lsn: i64) -> Result<i64> {
         let mut state = self.state.lock().unwrap();
         let row = state
             .rows
@@ -789,8 +808,8 @@ impl MetadataManager {
             .ok_or_else(|| Status::InvalidParameter.error())?;
         row.mode = ProviderMode::DelayDelete;
         row.delete_lsn = lsn;
-        directory.set_mode(op.id, ProviderMode::DelayDelete, None);
-        Ok(())
+        self.set_mode(op.id, ProviderMode::DelayDelete, None);
+        Ok(row.parent)
     }
 
     // StateManager.cpp:1957-2042. Undoing a delete restores the same instance,
@@ -800,8 +819,7 @@ impl MetadataManager {
         op: &RegistryOperation,
         lsn: i64,
         commit: i64,
-    ) -> Result<Option<Arc<dyn IStateProvider2>>> {
-        let directory = self.directory()?;
+    ) -> Result<(i64, Arc<dyn IStateProvider2>)> {
         let mut state = self.state.lock().unwrap();
         if state
             .rows
@@ -815,16 +833,15 @@ impl MetadataManager {
             .get_mut(&op.id)
             .filter(|row| row.name == op.name)
             .ok_or_else(|| Status::InvalidParameter.error())?;
-        let entry = directory.entry(op.id)?;
+        let entry = self.entry(op.id)?;
         if entry.mode != row.mode {
             return Err(Status::InvalidOperation.error());
         }
-        let restored = match op.kind {
+        match op.kind {
             ApplyType::Insert
                 if row.mode == ProviderMode::Active && [lsn, commit].contains(&row.create_lsn) =>
             {
                 row.mode = ProviderMode::Stale;
-                None
             }
             ApplyType::Delete
                 if row.mode == ProviderMode::DelayDelete
@@ -832,12 +849,11 @@ impl MetadataManager {
             {
                 row.mode = ProviderMode::Active;
                 row.delete_lsn = -1;
-                Some(entry.provider)
             }
             _ => return Err(Status::InvalidParameter.error()),
         };
-        directory.set_mode(op.id, row.mode, None);
-        Ok(restored)
+        self.set_mode(op.id, row.mode, None);
+        Ok((row.parent, entry.provider))
     }
 
     pub(super) fn pending_provider(
@@ -872,12 +888,11 @@ impl MetadataManager {
                 if existing.mode != ProviderMode::Stale || existing.name != row.name {
                     return Err(Status::InvalidParameter.error());
                 }
-                let directory = self.directory()?;
-                let provider = directory.entry(id)?.provider;
+                let provider = self.entry(id)?.provider;
                 existing.mode = ProviderMode::Active;
                 existing.create_lsn = row.create_lsn;
                 existing.delete_lsn = -1;
-                directory.set_mode(id, ProviderMode::Active, None);
+                self.set_mode(id, ProviderMode::Active, None);
                 Some(provider)
             } else {
                 None

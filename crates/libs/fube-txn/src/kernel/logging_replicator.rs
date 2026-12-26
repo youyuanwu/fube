@@ -6,6 +6,8 @@
 //! offline seams, not a transport, persistence or role-authority implementation.
 
 mod recovery;
+#[cfg(test)]
+mod test_support;
 mod truncate_tail;
 
 use super::{
@@ -14,27 +16,23 @@ use super::{
     log_records_dispatcher::LogRecordsDispatcher,
     map::{RecordNode, TransactionMap},
     operation_processor::{FaultState, OperationProcessor},
-    provider::ProviderDirectory,
     record::{InformationEvent, Record, RecordKind},
     replicated_log_manager::ReplicatedLogManager,
     runtime_lower::RuntimeLower,
+    state_manager::StateManager,
     status::{self, Status},
-    transaction::{own, KernelTransaction, RetryRuntime},
+    transaction::{own, RetryRuntime},
     transaction_manager::TransactionManager,
     version::{Completion, VersionManager},
 };
 #[cfg(test)]
-use super::{controlled_lower::ControlledLower, record::PhysicalRecordType};
+use super::{record::PhysicalRecordType, test_support::ControlledLower};
 use crate::{
-    internal::ITransactionStateManager, ApiFuture, AtomicOperation, AtomicRedoOperation, Epoch,
-    Error, ITransactionManager, ITransactionVersionManager, ITransactionalReplicator,
-    IVersionManager, OperationContext, OperationData, ReplicaRole, Result, SequenceNumber,
-    StateProviderId, Transaction, TransactionBase, TransactionId, TryRemoveVersionResult,
+    ApiFuture, Epoch, Error, ITransactionVersionManager, ITransactionalReplicator, IVersionManager,
+    OperationContext, OperationData, ReplicaRole, Result, SequenceNumber, StateProviderId,
+    Transaction, TryRemoveVersionResult,
 };
-use std::sync::{
-    atomic::{AtomicI64, AtomicU64, Ordering},
-    Arc, Mutex, OnceLock, Weak,
-};
+use std::sync::{atomic::Ordering, Arc, Mutex, OnceLock, Weak};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ProcessingRole {
@@ -117,11 +115,9 @@ impl LoggingReplicator {
 }
 
 pub(crate) struct Activity {
-    pub(crate) physical_position: AtomicU64,
     pub(crate) checkpoint_entered: Completion<()>,
     pub(crate) checkpoint_prepared: Mutex<Option<Completion<()>>>,
     pub(super) io_error: Mutex<Option<Error>>,
-    pub(crate) previous_stable: AtomicI64,
     pub(crate) node: Arc<RecordNode>,
     pub(crate) flush: Completion<()>,
     pub(crate) apply: Completion<()>,
@@ -140,11 +136,9 @@ impl Activity {
 
     pub(crate) fn new(node: Arc<RecordNode>, primary: bool) -> Arc<Self> {
         Arc::new(Self {
-            physical_position: AtomicU64::new(u64::MAX),
             checkpoint_entered: Completion::new(),
             checkpoint_prepared: Mutex::new(None),
             io_error: Mutex::new(None),
-            previous_stable: AtomicI64::new(-1),
             node,
             flush: Completion::new(),
             apply: Completion::new(),
@@ -195,7 +189,7 @@ pub(crate) struct LoggingReplicator {
     runtime: OnceLock<Arc<RuntimeLower>>,
     checkpoints: OnceLock<Arc<CheckpointManager>>,
     pub(super) transactions: TransactionManager,
-    pub(crate) directory: Arc<ProviderDirectory>,
+    pub(crate) state_manager: Arc<StateManager>,
     pub(crate) map: Arc<TransactionMap>,
     pub(crate) versions: VersionManager,
     pub(crate) faults: Arc<FaultState>,
@@ -211,21 +205,8 @@ pub(crate) struct LoggingReplicator {
 }
 
 impl LoggingReplicator {
-    /// Already-established bootstrap has logical tail/version1 (LogManager.cpp:
-    /// 286–336). Physical bootstrap and primary election are not synthesized here.
-    #[cfg(test)]
-    pub(crate) fn established(
-        directory: Arc<ProviderDirectory>,
-        lower: Arc<ControlledLower>,
-        role: ProcessingRole,
-        covered_prefix: SequenceNumber,
-        retry: Arc<RetryRuntime>,
-    ) -> Arc<Self> {
-        Self::with_tail(directory, lower, role, covered_prefix, retry, 1, None)
-    }
-
     fn with_tail(
-        directory: Arc<ProviderDirectory>,
+        state_manager: Arc<StateManager>,
         #[cfg(test)] lower: Arc<ControlledLower>,
         role: ProcessingRole,
         covered_prefix: SequenceNumber,
@@ -235,12 +216,13 @@ impl LoggingReplicator {
     ) -> Arc<Self> {
         let map = Arc::new(TransactionMap::new(covered_prefix));
         let operations = Arc::new(OperationProcessor::new(
-            directory.clone(),
+            state_manager.clone(),
             map.clone(),
             role,
             tail,
+            replicator.clone(),
         ));
-        let faults = directory.faults.clone();
+        let faults = state_manager.faults.clone();
         let manager = Arc::new_cyclic(|self_weak| Self {
             #[cfg(test)]
             flush_extracted: Mutex::new(None),
@@ -250,7 +232,7 @@ impl LoggingReplicator {
             runtime: OnceLock::new(),
             checkpoints: OnceLock::new(),
             transactions: TransactionManager::new(self_weak.clone(), retry),
-            directory: directory.clone(),
+            state_manager: state_manager.clone(),
             map,
             versions: operations.versions.clone(),
             faults,
@@ -277,7 +259,7 @@ impl LoggingReplicator {
             #[cfg(test)]
             unregister_error: Mutex::new(None),
         });
-        directory.bind(Arc::downgrade(&manager), role);
+        state_manager.bind_logging(Arc::downgrade(&manager));
         manager
     }
 
@@ -310,8 +292,6 @@ impl LoggingReplicator {
         };
         self.operations.set_role(processing);
         *self.replica_role.lock().unwrap() = role;
-        self.directory
-            .bind(Arc::downgrade(&self.shared()), processing);
     }
     pub(crate) fn memory(&self) -> Option<Arc<Mutex<super::memory_log::MemoryLog>>> {
         self.log.inner.memory()
@@ -328,12 +308,12 @@ impl LoggingReplicator {
         self.log.physical_truncate(position)
     }
     pub(super) fn fresh(
-        directory: Arc<ProviderDirectory>,
+        state_manager: Arc<StateManager>,
         retry: Arc<RetryRuntime>,
         replicator: Option<Weak<dyn ITransactionalReplicator>>,
     ) -> Arc<Self> {
         let manager = Self::with_tail(
-            directory,
+            state_manager,
             #[cfg(test)]
             Arc::new(ControlledLower::new(2)),
             ProcessingRole::Recovery,
@@ -363,6 +343,7 @@ impl LoggingReplicator {
                     .is_some_and(|node| node.record() == activity.node.record())
                 {
                     activity
+                        .node
                         .physical_position
                         .store(entry.position, Ordering::Release);
                     entry.logical = Some(activity.node.clone());
@@ -381,11 +362,6 @@ impl LoggingReplicator {
         } else {
             Err(Status::ObjectClosed.error())
         }
-    }
-    #[cfg(test)]
-    pub(crate) fn close_activity_gate(&self) {
-        self.fence_terminal();
-        self.cleanup.state.lock().unwrap().0 = false;
     }
     pub(crate) fn fence_application(&self) {
         self.access.lock().unwrap().application = false;
@@ -466,23 +442,8 @@ impl LoggingReplicator {
     pub(crate) async fn wait_flushed(&self, upto: i64) -> Result<()> {
         self.log.inner.wait_flushed(upto, &self.faults).await
     }
-    #[cfg(test)]
-    pub(crate) fn inject_unregister_error(&self, error: Error) {
-        *self
-            .unregister_error
-            .lock()
-            .expect("unregister seam poisoned") = Some(error);
-    }
-    #[cfg(test)]
-    pub(crate) fn script_throttle(&self, outcomes: impl IntoIterator<Item = Result<()>>) {
-        self.transactions.script_throttle(outcomes);
-    }
-    pub(crate) fn new_transaction(&self) -> Result<Arc<KernelTransaction>> {
-        let manager: Weak<dyn ITransactionManager> = match &self.replicator {
-            Some(replicator) => replicator.clone(),
-            None => self.self_weak.clone(),
-        };
-        self.transactions.create(manager)
+    pub(super) fn replica_role(&self) -> ReplicaRole {
+        *self.replica_role.lock().unwrap()
     }
     pub(crate) fn tail(&self) -> SequenceNumber {
         self.log.tail()
@@ -493,51 +454,11 @@ impl LoggingReplicator {
     pub(crate) fn version(&self) -> SequenceNumber {
         self.operations.version()
     }
-    #[cfg(test)]
-    pub(crate) fn records(&self) -> Vec<Arc<Activity>> {
-        self.log.ordered(|inner| inner.records())
-    }
-    #[cfg(test)]
-    pub(crate) fn queued_lsns(&self) -> Vec<SequenceNumber> {
-        self.log.queued_lsns()
-    }
-    #[cfg(test)]
-    pub(crate) fn notifications(&self) -> Vec<(TransactionId, SequenceNumber)> {
-        self.operations.notifications()
-    }
-    /// Nonthrowing notification observation seam. It does not manufacture the
-    /// full ITransactionalReplicator source needed by the public SDK handler.
-    #[cfg(test)]
-    pub(crate) fn set_commit_callback(
-        &self,
-        callback: Option<super::operation_processor::CommitCallback>,
-    ) {
-        self.operations.set_commit_callback(callback);
-    }
-    /// Recovery-role probes surface the original latched callback/log status;
-    /// they do not simulate persisted Open or ReportFault-driven recovery.
-    #[cfg(test)]
-    pub(crate) fn recovery_result(&self) -> Result<()> {
-        if self.role() != ProcessingRole::Recovery {
-            return Err(Status::NotImplemented.error());
-        }
-        self.faults
-            .service_error()
-            .or_else(|| self.faults.log_error())
-            .map_or(Ok(()), Err)
-    }
-    #[cfg(test)]
-    pub(crate) fn activity(&self, lsn: SequenceNumber) -> Arc<Activity> {
-        self.records()
-            .into_iter()
-            .find(|record| record.node.lsn() == lsn)
-            .expect("admitted LSN exists")
-    }
 
     pub(super) fn admit(
         &self,
         mut record: Record,
-        transaction: Option<Arc<dyn TransactionBase>>,
+        transaction: Option<Arc<Transaction>>,
         context: Option<Arc<dyn OperationContext>>,
     ) -> Result<Arc<Activity>> {
         self.transactions.preflight(&record)?;
@@ -551,46 +472,11 @@ impl LoggingReplicator {
         self.admit_controlled(record, transaction, context)
     }
 
-    #[cfg(test)]
-    fn admit_controlled(
-        &self,
-        mut record: Record,
-        transaction: Option<Arc<dyn TransactionBase>>,
-        context: Option<Arc<dyn OperationContext>>,
-    ) -> Result<Arc<Activity>> {
-        let _chain = self.map.reserve_primary(&record)?;
-        let wire = record.encode()?;
-        let lsn = self
-            .lower
-            .admit(wire)
-            .inspect_err(|error| self.faults.replication_error(error))?;
-        record.lsn = lsn;
-        let node = RecordNode::new(record, transaction, context)?;
-        let activity = Activity::new(node, true);
-        self.append(activity.clone())?;
-        self.start_completion(activity.clone());
-        Ok(activity)
-    }
-
     pub(crate) fn append(&self, activity: Arc<Activity>) -> Result<()> {
         self.log.append(activity, &self.map, &self.faults, |lsn| {
             self.checkpoints()
                 .map_or(Ok(None), |manager| manager.checkpoint_on_barrier(lsn))
         })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn observe_admission(
-        admitted: Result<Arc<Activity>>,
-    ) -> ApiFuture<'static, SequenceNumber> {
-        match admitted {
-            Err(error) => Box::pin(async move { Err(error) }),
-            Ok(activity) => Box::pin(async move { activity.result.wait().await.as_ref().clone() }),
-        }
-    }
-    #[cfg(test)]
-    pub(crate) fn barrier(&self, advertised: SequenceNumber) -> Result<Arc<Activity>> {
-        self.admit(Record::barrier(advertised), None, None)
     }
 
     /// Local dispatch boundary; no lower LSN is assigned.
@@ -607,7 +493,7 @@ impl LoggingReplicator {
     pub(crate) fn observe_async(
         &self,
         mut record: Record,
-        transaction: Option<Arc<dyn TransactionBase>>,
+        transaction: Option<Arc<Transaction>>,
         context: Option<Arc<dyn OperationContext>>,
     ) -> ApiFuture<'static, SequenceNumber> {
         if let Some(runtime) = self.runtime() {
@@ -630,19 +516,6 @@ impl LoggingReplicator {
         Self::observe_admission(self.admit(record, transaction, context))
     }
 
-    /// Progress-vector monotonicity is a narrow input seam. Same-epoch success
-    /// precedes native tail equality; a local marker retains the existing tail.
-    #[cfg(test)]
-    pub(crate) fn update_epoch(
-        &self,
-        epoch: Epoch,
-        previous_lsn: SequenceNumber,
-        replica_id: i64,
-        ticks: i64,
-    ) -> Result<Option<Arc<Activity>>> {
-        self.gate()?;
-        self.update_epoch_provider(epoch, previous_lsn, replica_id, ticks)
-    }
     fn update_epoch_provider(
         &self,
         epoch: Epoch,
@@ -719,7 +592,8 @@ impl LoggingReplicator {
             ..
         } = &record.kind
         {
-            self.directory.preflight_record(metadata, redo.as_ref())?;
+            self.state_manager
+                .preflight_record(metadata, redo.as_ref())?;
         }
         Ok(())
     }
@@ -756,9 +630,8 @@ impl LoggingReplicator {
         self.preflight_routing(&record)?;
         let transaction = record
             .transaction_id()
-            .map(KernelTransaction::replay)
-            .transpose()?
-            .map(|transaction| transaction as Arc<dyn TransactionBase>);
+            .map(Transaction::replay)
+            .transpose()?;
         let retention = self.reserve_memory(&record)?;
         let node = RecordNode::new(record, transaction, None)?;
         if let Some(retention) = retention {
@@ -801,9 +674,7 @@ impl LoggingReplicator {
         drop(own(Box::pin(async move {
             let result = activity.primary_result().await;
             if result.is_ok() && matches!(activity.node.record().kind, RecordKind::Barrier { .. }) {
-                let stable = activity.node.lsn();
-                let previous = manager.operations.advance_stable(stable);
-                activity.previous_stable.store(previous, Ordering::Release);
+                manager.operations.advance_stable(activity.node.lsn());
             }
             activity.processing.complete(Ok(()));
             activity
@@ -856,11 +727,6 @@ impl LoggingReplicator {
         })));
     }
 
-    #[cfg(test)]
-    pub(crate) fn replication(&self, lsn: SequenceNumber, result: Result<()>) {
-        self.complete_replication(&self.activity(lsn), result);
-    }
-
     pub(crate) fn complete_replication(&self, activity: &Arc<Activity>, result: Result<()>) {
         if let Err(error) = &result {
             self.faults.replication_error(error);
@@ -877,7 +743,7 @@ impl LoggingReplicator {
                 if matches!(node.record().kind, RecordKind::Operation { .. }) {
                     if let Some(context) = node.take_context() {
                         let _ = crate::internal::IStateProviderManager::unlock(
-                            self.directory.as_ref(),
+                            self.state_manager.as_ref(),
                             context.as_ref(),
                         );
                     }
@@ -926,116 +792,5 @@ impl IVersionManager for LoggingReplicator {
         next: SequenceNumber,
     ) -> Result<TryRemoveVersionResult> {
         self.versions.try_remove_version(provider, commit, next)
-    }
-}
-
-impl ITransactionManager for LoggingReplicator {
-    fn get_role(&self) -> ReplicaRole {
-        *self.replica_role.lock().unwrap()
-    }
-    fn create_transaction(&self) -> Result<Arc<dyn Transaction>> {
-        self.new_transaction()
-            .map(|transaction| transaction as Arc<dyn Transaction>)
-    }
-    fn create_atomic_operation(&self) -> Result<Arc<dyn AtomicOperation>> {
-        Err(Status::NotImplemented.error())
-    }
-    fn create_atomic_redo_operation(&self) -> Result<Arc<dyn AtomicRedoOperation>> {
-        Err(Status::NotImplemented.error())
-    }
-    fn single_operation_transaction_abort_unlock(
-        &self,
-        provider: StateProviderId,
-        context: &dyn OperationContext,
-    ) -> Result<()> {
-        let _activity = self.cleanup_entry()?;
-        // TransactionalReplicator.cpp:626–635 masks inner cleanup failure.
-        let _ = self
-            .directory
-            .single_operation_transaction_abort_unlock(provider, context);
-        Ok(())
-    }
-    fn error_if_state_provider_is_not_registered(
-        &self,
-        provider: StateProviderId,
-        id: TransactionId,
-    ) -> Result<()> {
-        let _activity = self.cleanup_entry()?;
-        self.directory
-            .error_if_state_provider_is_not_registered(provider, id)
-    }
-    fn begin_transaction(
-        &self,
-        transaction: &dyn Transaction,
-        metadata: Option<OperationData>,
-        undo: Option<OperationData>,
-        redo: Option<OperationData>,
-        provider: StateProviderId,
-        context: Option<Arc<dyn OperationContext>>,
-    ) -> Result<()> {
-        self.writable()?;
-        self.directory
-            .begin_transaction(transaction, provider, metadata, undo, redo, context)
-    }
-    fn begin_transaction_async(
-        &self,
-        transaction: Arc<dyn Transaction>,
-        metadata: Option<OperationData>,
-        undo: Option<OperationData>,
-        redo: Option<OperationData>,
-        provider: StateProviderId,
-        context: Option<Arc<dyn OperationContext>>,
-    ) -> ApiFuture<'_, SequenceNumber> {
-        if let Err(error) = self.writable() {
-            return Box::pin(async move { Err(error) });
-        }
-        self.directory
-            .begin_transaction_async(transaction, provider, metadata, undo, redo, context)
-    }
-    fn add_operation(
-        &self,
-        transaction: &dyn Transaction,
-        metadata: Option<OperationData>,
-        undo: Option<OperationData>,
-        redo: Option<OperationData>,
-        provider: StateProviderId,
-        context: Option<Arc<dyn OperationContext>>,
-    ) -> Result<()> {
-        self.writable()?;
-        self.directory
-            .add_operation(transaction, provider, metadata, undo, redo, context)
-    }
-    fn add_atomic_operation(
-        &self,
-        _: Arc<dyn AtomicOperation>,
-        _: Option<OperationData>,
-        _: Option<OperationData>,
-        _: Option<OperationData>,
-        _: StateProviderId,
-        _: Option<Arc<dyn OperationContext>>,
-    ) -> ApiFuture<'_, SequenceNumber> {
-        Box::pin(async { Err(Status::NotImplemented.error()) })
-    }
-    fn add_atomic_redo_operation(
-        &self,
-        _: Arc<dyn AtomicRedoOperation>,
-        _: Option<OperationData>,
-        _: Option<OperationData>,
-        _: StateProviderId,
-        _: Option<Arc<dyn OperationContext>>,
-    ) -> ApiFuture<'_, SequenceNumber> {
-        Box::pin(async { Err(Status::NotImplemented.error()) })
-    }
-    fn commit_transaction(
-        &self,
-        transaction: Arc<dyn Transaction>,
-    ) -> ApiFuture<'_, SequenceNumber> {
-        self.transactions.end(transaction, true)
-    }
-    fn abort_transaction(
-        &self,
-        transaction: Arc<dyn Transaction>,
-    ) -> ApiFuture<'_, SequenceNumber> {
-        self.transactions.end(transaction, false)
     }
 }

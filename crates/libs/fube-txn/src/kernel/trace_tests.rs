@@ -10,15 +10,17 @@
 mod durable;
 
 use super::{
-    controlled_lower::ControlledLower,
     logging_replicator::{LoggingReplicator, ProcessingRole},
     map::RecordNode,
     named,
-    point_provider::{ApplyPlan, CaptureResult, PointContext, PointEvent, PointProvider},
-    provider::{NamedContext, ProviderDirectory, ProviderMode, RegistryCallbacks, REGISTRY_ID},
     record::{Record, RecordKind},
+    state_manager::StateManager,
+    state_manager::{NamedContext, ProviderMode, RegistryCallbacks, REGISTRY_ID},
     status::Status,
-    transaction::{KernelTransaction, RetryRuntime},
+    test_support::{
+        ApplyPlan, CaptureResult, ControlledLower, PointContext, PointEvent, PointProvider,
+    },
+    transaction::RetryRuntime,
     version::Completion,
 };
 use crate::{
@@ -43,10 +45,10 @@ fn fixture_with(
 ) -> (Arc<LoggingReplicator>, Arc<PointProvider>) {
     let point = PointProvider::preinitialized("fabric:/point");
     let provider: Arc<dyn IStateProvider2> = point.clone();
-    let directory = ProviderDirectory::preinitialized([(7, provider)], None).unwrap();
+    let state_manager = StateManager::preinitialized([(7, provider)], None).unwrap();
     (
         LoggingReplicator::established(
-            directory,
+            state_manager,
             Arc::new(ControlledLower::new(2)),
             role,
             covered,
@@ -167,7 +169,7 @@ async fn finish(manager: &LoggingReplicator) {
 }
 fn add(
     point: &PointProvider,
-    transaction: &KernelTransaction,
+    transaction: &Transaction,
     key: i64,
     value: i64,
 ) -> Arc<PointContext> {
@@ -199,6 +201,27 @@ async fn read_only_commit_has_no_lsn_record_or_operation_unlock() {
     assert!(manager.versions.registered_versions().is_empty());
     assert!(transaction.is_disposed());
     transaction.dispose().unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn extracted_transaction_rejects_owned_work_before_changing_state() {
+    let (manager, _) = fixture();
+    let tx = Arc::try_unwrap(manager.new_transaction().unwrap())
+        .ok()
+        .unwrap();
+    code(
+        tx.add_operation(None, None, None, 7, None),
+        Status::InvalidOperation,
+    );
+    code(
+        tx.get_visibility_sequence_number().await,
+        Status::InvalidOperation,
+    );
+    code(tx.commit().await, Status::InvalidOperation);
+    code(tx.abort(), Status::InvalidOperation);
+    assert_eq!(tx.get_state(), TransactionState::Active);
+    assert!(!tx.has_cached_first());
+    assert!(manager.lower.attempts().is_empty());
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -319,6 +342,10 @@ async fn multi_incremental_map_mutates_at_end_admission_before_apply() {
     assert_eq!(lsns(manager.map.completed()), vec![2]);
     assert_eq!(lsns(manager.map.unstable()), vec![4]);
     assert_eq!(transaction.get_commit_sequence_number(), -1);
+    for lsn in 2..=4 {
+        let captured = manager.activity(lsn).node.transaction().unwrap();
+        assert!(Arc::ptr_eq(&transaction, &captured));
+    }
     let chain = manager.activity(4).node.constituents().unwrap();
     assert_eq!(lsns(chain), vec![2, 3]);
     manager.flush(Ok(()));
@@ -345,6 +372,9 @@ async fn multi_incremental_map_mutates_at_end_admission_before_apply() {
     finish(&manager).await;
     assert_eq!(manager.tail(), 5);
     transaction.dispose().unwrap();
+    for lsn in 2..=4 {
+        assert!(manager.activity(lsn).node.transaction().is_none());
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1705,7 +1735,7 @@ async fn registration_failure_and_own_transient_delete_never_set_write_or_log() 
     );
     assert!(!transaction.is_write() && !transaction.has_cached_first());
     assert!(manager.lower.attempts().is_empty());
-    manager.directory.set_mode(
+    manager.state_manager.metadata.set_mode(
         7,
         ProviderMode::Active,
         Some(transaction.get_transaction_id()),
@@ -1726,9 +1756,12 @@ async fn registration_failure_and_own_transient_delete_never_set_write_or_log() 
     )
     .unwrap();
     assert!(other.has_cached_first()); // another transaction cannot see transient delete.
-    manager.directory.set_mode(7, ProviderMode::Active, None);
+    manager
+        .state_manager
+        .metadata
+        .set_mode(7, ProviderMode::Active, None);
     add(&point, &transaction, 10, 100);
-    manager.directory.set_mode(
+    manager.state_manager.metadata.set_mode(
         7,
         ProviderMode::Active,
         Some(transaction.get_transaction_id()),
@@ -1918,8 +1951,8 @@ async fn abandoned_recovery_apply_drains_prior_contexts_and_latches_the_first_un
     });
     tokio::select! {
         biased;
-        result = OperationProcessor::process_streamed_batch(&manager.directory, ApplyContext::RecoveryRedo, batch) =>
-            panic!("third Apply should be pending: {result:?}"),
+        result = OperationProcessor::process_streamed_batch(&manager.state_manager, ApplyContext::RecoveryRedo, batch) =>
+            panic!("third Apply should be pending: {:?}", result.map(|_| ())),
         () = std::future::ready(()) => {}
     }
     assert_eq!(applies(&point), [(2, 5, 800), (3, 5, 800), (4, 5, 800)]);
@@ -1979,7 +2012,7 @@ async fn only_delaydelete_apply_skips_and_primary_cannot_undo_false_progress() {
         let transaction = manager.new_transaction().unwrap();
         let original = add(&point, &transaction, 10, 100);
         let observer = transaction.commit();
-        manager.directory.set_mode(7, mode, None);
+        manager.state_manager.metadata.set_mode(7, mode, None);
         group_tick(&manager);
         manager.flush(Ok(()));
         let result = manager.activity(2).apply.wait().await.as_ref().clone();
@@ -2004,13 +2037,14 @@ async fn only_delaydelete_apply_skips_and_primary_cannot_undo_false_progress() {
     }
     let (manager, point) = fixture();
     manager
-        .directory
+        .state_manager
+        .metadata
         .set_mode(7, ProviderMode::DelayDelete, None);
     code(
         observe(IStateProviderManager::apply(
-            manager.directory.as_ref(),
+            manager.state_manager.as_ref(),
             2,
-            KernelTransaction::replay(901).unwrap(),
+            Transaction::replay(901).unwrap(),
             ApplyContext::SecondaryFalseProgress,
             Some(named::encode(7, None).unwrap()),
             Some(PointProvider::payload(10, 100)),
@@ -2021,7 +2055,7 @@ async fn only_delaydelete_apply_skips_and_primary_cannot_undo_false_progress() {
     assert!(point.events().is_empty());
     let (manager, _) = fixture();
     manager
-        .directory
+        .state_manager
         .error_if_state_provider_is_not_registered(REGISTRY_ID, 900)
         .unwrap();
     let transaction = manager.new_transaction().unwrap();
@@ -2037,7 +2071,7 @@ async fn unsupported_atomic_redo_lifecycle_and_unknown_wire_reject_before_admiss
     let (manager, point) = fixture();
     assert!(manager.create_atomic_operation().is_err());
     assert!(manager.create_atomic_redo_operation().is_err());
-    let atomic = KernelTransaction::replay(-900).unwrap();
+    let atomic = Transaction::replay(-900).unwrap();
     assert!(atomic.get_is_atomic_operation() && atomic.get_is_valid_transaction());
     code(
         observe(crate::AtomicOperation::add_operation(
@@ -2071,18 +2105,21 @@ async fn unsupported_atomic_redo_lifecycle_and_unknown_wire_reject_before_admiss
         Status::NotImplemented,
     );
     code(
-        observe(
-            manager
-                .directory
-                .add_atomic_operation(atomic.clone(), 7, None, None, None, None),
-        )
+        observe(manager.state_manager.add_atomic_operation(
+            atomic.clone(),
+            7,
+            None,
+            None,
+            None,
+            None,
+        ))
         .await,
         Status::NotImplemented,
     );
     code(
         observe(
             manager
-                .directory
+                .state_manager
                 .add_atomic_redo_operation(atomic, 7, None, None, None),
         )
         .await,
@@ -2094,7 +2131,7 @@ async fn unsupported_atomic_redo_lifecycle_and_unknown_wire_reject_before_admiss
         Status::NotImplemented,
     );
     code(
-        IStateProviderManager::prepare_checkpoint(manager.directory.as_ref(), 1),
+        IStateProviderManager::prepare_checkpoint(manager.state_manager.as_ref(), 1),
         Status::NotImplemented,
     );
     assert!(manager.lower.attempts().is_empty() && log(&manager).is_empty());
@@ -2189,7 +2226,7 @@ async fn supported_version_traits_retain_and_signal_real_reader_release() {
 #[tokio::test(flavor = "current_thread")]
 async fn initial_epoch_flush_fault_is_reported_after_recovery_before_role_publication() {
     let manager = LoggingReplicator::fresh(
-        ProviderDirectory::preinitialized([], None).unwrap(),
+        StateManager::preinitialized([], None).unwrap(),
         Arc::new(RetryRuntime::default()),
         None,
     );
@@ -2310,10 +2347,10 @@ struct OpaqueRegistry {
     unlock: Mutex<Vec<u64>>,
 }
 impl RegistryCallbacks for OpaqueRegistry {
-    fn apply(
+    fn apply_local(
         &self,
         lsn: i64,
-        transaction: Arc<dyn TransactionBase>,
+        transaction: Arc<Transaction>,
         _: ApplyContext,
         metadata: Option<OperationData>,
         data: Option<OperationData>,
@@ -2330,7 +2367,7 @@ impl RegistryCallbacks for OpaqueRegistry {
             ))
         })
     }
-    fn unlock(&self, context: &dyn OperationContext) -> Result<()> {
+    fn unlock_local(&self, context: &dyn OperationContext) -> Result<()> {
         let capture = (context as &dyn Any)
             .downcast_ref::<RegistryCapture>()
             .unwrap();
@@ -2342,9 +2379,9 @@ impl RegistryCallbacks for OpaqueRegistry {
 #[tokio::test(flavor = "current_thread")]
 async fn reserved_registry_apply_unlock_routes_opaque_callbacks_without_metadata_interpretation() {
     let registry = Arc::new(OpaqueRegistry::default());
-    let directory = ProviderDirectory::preinitialized([], Some(registry.clone())).unwrap();
+    let state_manager = StateManager::preinitialized([], Some(registry.clone())).unwrap();
     let manager = LoggingReplicator::established(
-        directory,
+        state_manager,
         Arc::new(ControlledLower::new(2)),
         ProcessingRole::Primary,
         0,
@@ -3355,7 +3392,7 @@ async fn final_deleted_registration_rejects_before_cache_or_logged_admission() {
     ] {
         let (manager, point) = fixture();
         let tx = manager.new_transaction().unwrap();
-        manager.directory.set_mode(7, mode, None);
+        manager.state_manager.metadata.set_mode(7, mode, None);
         code(
             tx.add_operation(None, None, Some(PointProvider::payload(10, 100)), 7, None),
             expected,
@@ -3372,7 +3409,7 @@ async fn final_deleted_registration_rejects_before_cache_or_logged_admission() {
         let tx = manager.new_transaction().unwrap();
         tx.add_operation(None, None, Some(PointProvider::payload(10, 100)), 7, None)
             .unwrap();
-        manager.directory.set_mode(7, mode, None);
+        manager.state_manager.metadata.set_mode(7, mode, None);
         // Logged Begin repeats registration; rejected Begin keeps cached first.
         code(
             tx.add_operation(None, None, Some(PointProvider::payload(11, 110)), 7, None),
@@ -3395,7 +3432,7 @@ async fn final_deleted_registration_rejects_before_cache_or_logged_admission() {
             .unwrap();
         let prior = log(&manager);
         let attempts = manager.lower.attempts().len();
-        manager.directory.set_mode(7, mode, None);
+        manager.state_manager.metadata.set_mode(7, mode, None);
         code(
             tx.add_operation(None, None, Some(PointProvider::payload(12, 120)), 7, None),
             expected,
@@ -3408,7 +3445,10 @@ async fn final_deleted_registration_rejects_before_cache_or_logged_admission() {
         );
         assert!(point.events().is_empty() && manager.notifications().is_empty());
         assert!(manager.faults.reported().is_empty());
-        manager.directory.set_mode(7, ProviderMode::Active, None);
+        manager
+            .state_manager
+            .metadata
+            .set_mode(7, ProviderMode::Active, None);
         tx.abort().unwrap();
         group_tick(&manager);
         finish(&manager).await;

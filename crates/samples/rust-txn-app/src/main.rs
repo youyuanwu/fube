@@ -62,7 +62,7 @@ struct Route {
     settings: Value,
     replicator: Arc<TransactionalReplicator>,
     providers: Providers,
-    pending: Mutex<Option<Arc<dyn Transaction>>>,
+    pending: Mutex<Option<Arc<Transaction>>>,
     stopped: Cancellation,
 }
 
@@ -375,7 +375,7 @@ impl Route {
         }
     }
 
-    async fn commit(&self, tx: Arc<dyn Transaction>) -> Result<Value> {
+    async fn commit(&self, tx: Arc<Transaction>) -> Result<Value> {
         let result = tx
             .commit_with_options(Some(TIMEOUT), self.stopped.clone())
             .await;

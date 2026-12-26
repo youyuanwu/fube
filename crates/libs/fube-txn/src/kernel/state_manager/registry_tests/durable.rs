@@ -1,6 +1,8 @@
 use super::*;
 use crate::{
+    internal::IStateProviderManager,
     kernel::record::{Record, RecordKind},
+    kernel::test_support::{operation, ApplyPlan, CallbackKind, CallbackPlan, PointEvent},
     storage::{
         InformationEvent, Operation, PhysicalLogReader, PhysicalLogWriter, ProgressEntry,
         RecordData, Recovery, StateManagerCheckpoint,
@@ -64,6 +66,10 @@ impl Disk {
     }
 
     fn interrupted_with_points(partition: Uuid, point: impl Fn(i64) -> Operation) -> Self {
+        Self::interrupted_log(partition, point, false)
+    }
+
+    fn interrupted_log(partition: Uuid, point: impl Fn(i64) -> Operation, covered: bool) -> Self {
         let disk = Self::empty(partition);
         let folder = disk.state();
         fs::create_dir(&folder).unwrap();
@@ -115,6 +121,15 @@ impl Disk {
             })
             .unwrap();
         writer.append(RecordData::Barrier(3)).unwrap();
+        if covered {
+            writer
+                .append(RecordData::Begin {
+                    transaction_id: 16,
+                    single: true,
+                    operation: point(4),
+                })
+                .unwrap();
+        }
         let mut vector = crate::kernel::memory_log::zero_vector();
         vector.push(ProgressEntry {
             epoch: EPOCH,
@@ -137,7 +152,7 @@ impl Disk {
             .append(RecordData::EndCheckpoint {
                 begin: begin.position,
                 head: writer.head(),
-                stable: 4,
+                stable: begin.lsn,
             })
             .unwrap();
         writer
@@ -161,8 +176,18 @@ impl Disk {
         RvdWriter::resume(&self.log_path(), self.partition).unwrap()
     }
 
+    fn append(&self, records: impl IntoIterator<Item = RecordData>) {
+        let mut log = self.log();
+        let stream = log.dedicated_stream(&self.log_path()).unwrap();
+        let mut writer = PhysicalLogWriter::resume(&mut log, stream).unwrap();
+        for record in records {
+            writer.append(record).unwrap();
+        }
+        writer.flush().unwrap();
+    }
+
     fn replace_provider(&self, inserted: &Metadata) -> Uuid {
-        let original = Registry::new_row(7, NAME.into(), "fixture".into(), None, 0);
+        let original = StateManager::new_row(7, NAME.into(), "fixture".into(), None, 0);
         let mut log = self.log();
         let stream = log.dedicated_stream(&self.log_path()).unwrap();
         let mut writer = PhysicalLogWriter::resume(&mut log, stream).unwrap();
@@ -193,8 +218,8 @@ impl Disk {
         PhysicalLogReader::new(log.recovered_logical_stream(stream).unwrap())
     }
 
-    async fn recover(&self, f: &Fixture) -> Result<Arc<TransactionalReplicator>> {
-        let replicator = TransactionalReplicator::new(
+    fn existing(&self, f: &Fixture) -> Result<Arc<TransactionalReplicator>> {
+        TransactionalReplicator::new(
             f.runtime.get_stateful_partition(),
             f.runtime.native.clone(),
             RuntimeConfig {
@@ -208,7 +233,11 @@ impl Disk {
                 storage: RuntimeStorage::Ktl(OpenMode::Existing),
                 data_loss: Arc::new(DataLoss),
             },
-        )?;
+        )
+    }
+
+    async fn recover(&self, f: &Fixture) -> Result<Arc<TransactionalReplicator>> {
+        let replicator = self.existing(f)?;
         replicator.open(Cancellation::default()).await?;
         let manager = &replicator.logging;
         manager.lower.script([manager
@@ -280,7 +309,7 @@ async fn role_none_removes_only_this_replica_and_allows_fresh_creation() {
     );
     assert_eq!(fs::read(disk.folder.join("app")).unwrap(), b"untouched");
     let fresh = disk.primary(OpenMode::New, 3).await;
-    assert!(fresh.runtime.state_manager.registry.rows().is_empty());
+    assert!(fresh.runtime.state_manager.rows().is_empty());
     fresh.close().await;
 }
 
@@ -393,7 +422,7 @@ async fn process_exit_during_replica_removal() {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "kernel::registry::tests::durable::process_exit_during_replica_removal",
+                "kernel::state_manager::registry::tests::durable::process_exit_during_replica_removal",
             ])
             .env(CHILD, window)
             .env("FUBE_REMOVE_PARTITION", disk.partition.to_string())
@@ -656,7 +685,7 @@ async fn process_exit_during_copy_log_replacement() {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "kernel::registry::tests::durable::process_exit_during_copy_log_replacement",
+                "kernel::state_manager::registry::tests::durable::process_exit_during_copy_log_replacement",
             ])
             .env(CHILD, window)
             .env("FUBE_COPY_PARTITION", disk.partition.to_string())
@@ -756,13 +785,10 @@ async fn durable_copy_retries_an_abandoned_index_and_replaces_a_prior_copy_witho
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn durable_full_copy_restores_the_deleted_object_not_the_newer_uri_binding() {
-    use crate::{
-        internal::IStateProviderManager,
-        kernel::{copy_codec::CopyMetadata, named, provider::REGISTRY_ID},
-    };
+    use crate::kernel::{copy_codec::CopyMetadata, named, state_manager::REGISTRY_ID};
     let f = Fixture::start().await;
     let disk = Disk::interrupted(f.runtime.identity().0);
-    disk.replace_provider(&Registry::new_row(
+    disk.replace_provider(&StateManager::new_row(
         8,
         NAME.into(),
         "fixture".into(),
@@ -772,11 +798,11 @@ async fn durable_full_copy_restores_the_deleted_object_not_the_newer_uri_binding
     let replica = disk.recover(&f).await.unwrap();
     let manager = &replica.logging;
     manager.set_role(ReplicaRole::IdleSecondary);
-    let registry = &replica.state_manager.registry;
-    let directory = &manager.directory;
-    let original = directory.entry(7).unwrap().provider;
+    let registry = &replica.state_manager;
+    let directory = &manager.state_manager;
+    let original = directory.metadata.entry(7).unwrap().provider;
     assert!(!Arc::ptr_eq(&registry.lookup(NAME).unwrap(), &original));
-    let mut row = Registry::new_row(7, NAME.into(), "fixture".into(), None, 0);
+    let mut row = StateManager::new_row(7, NAME.into(), "fixture".into(), None, 0);
     row.create_lsn = 2;
     let before = f.providers.state.lock().unwrap().events.len();
     directory.begin_setting_current_state().await.unwrap();
@@ -824,7 +850,7 @@ async fn durable_full_copy_restores_the_deleted_object_not_the_newer_uri_binding
     let unrelated = disk.state().join("008");
     fs::create_dir(&unrelated).unwrap();
     let recovered = disk.recover(&f).await.unwrap();
-    assert_eq!(recovered.state_manager.registry.rows(), [row]);
+    assert_eq!(recovered.state_manager.rows(), [row]);
     assert!(!stale.exists());
     assert!(unrelated.is_dir());
     close_recovered(&recovered).await;
@@ -986,9 +1012,8 @@ async fn durable_full_copy_after_restart_includes_checkpoint_providers_and_spann
     use crate::kernel::{
         copy_codec::{CopyContext, CopyHeader, CopyMessage, CopyMetadata, Stage},
         copy_stream::CopyStream,
-        named,
-        provider::REGISTRY_ID,
-        registry_codec,
+        named, registry_codec,
+        state_manager::REGISTRY_ID,
     };
     let disk = Disk::interrupted(Uuid::new_v4());
     let f = disk.primary(OpenMode::Existing, 2).await;
@@ -1151,6 +1176,66 @@ async fn durable_false_progress_stream_sends_the_source_cut_then_the_bounded_suf
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn durable_group_commit_waits_only_for_the_flush_captured_at_arm() {
+    use crate::kernel::{log_manager::Flush, version::Completion};
+
+    let disk = Disk::empty(Uuid::new_v4());
+    let f = disk.primary(OpenMode::New, 1).await;
+    let manager = &f.runtime.logging;
+    let runtime = f.runtime.runtime_lower();
+    runtime.group_idle().await;
+    let tail = manager.tail();
+    assert_eq!(manager.stable(), tail);
+    runtime.group_attempts.lock().unwrap().clear();
+
+    // Hold the drain after a flush request. Epoch records advance the
+    // physical byte marker but deliberately share the existing tail LSN.
+    let hold_flush = |generation| {
+        let marker = manager
+            .update_epoch(epoch(generation), manager.tail(), 1, generation)
+            .unwrap()
+            .unwrap();
+        assert!(manager.log.inner.current_flush().is_none());
+        assert!(matches!(manager.log.flush(manager, Ok(())), Flush::Drain));
+        marker
+    };
+    let first = hold_flush(2);
+    runtime.request_group(manager.clone());
+    runtime.request_group(manager.clone());
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(manager.tail(), tail);
+    assert!(runtime.group_attempts.lock().unwrap().is_empty());
+    manager.log.inner.drain_durable(manager).await;
+    runtime.group_idle().await;
+    assert!(first.flush.wait().await.is_ok());
+    assert_eq!(manager.stable(), tail + 1);
+    assert_eq!(runtime.group_attempts.lock().unwrap().len(), 1);
+
+    // Let the observed flush finish and another start before the worker
+    // checks its snapshot. The second flush must not postpone admission.
+    let pause = Completion::new();
+    *runtime.group_pause.lock().unwrap() = Some(pause.clone());
+    hold_flush(3);
+    runtime.request_group(manager.clone());
+    manager.log.inner.drain_durable(manager).await;
+    let later = hold_flush(4);
+    pause.complete(Ok(()));
+    until(|| manager.tail() == tail + 2).await;
+    assert!(!later.flush.is_completed());
+    manager.log.inner.drain_durable(manager).await;
+    runtime.group_idle().await;
+    assert_eq!(manager.stable(), tail + 2);
+
+    hold_flush(5);
+    runtime.request_group(manager.clone());
+    runtime.fence_publication();
+    runtime.group_idle().await;
+    assert_eq!(manager.tail(), tail + 2);
+    manager.log.inner.drain_durable(manager).await;
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn durable_promotion_establishes_stability_for_the_secondary_checkpoint() {
     use crate::kernel::checkpoint::CheckpointState;
     let disk = Disk::interrupted(Uuid::new_v4());
@@ -1240,7 +1325,6 @@ async fn write_padded_point(
     let context = point.stage(tx.as_ref(), key, key * 10).unwrap();
     let (row, _) = owner
         .state_manager
-        .registry
         .metadata
         .lookup_metadata(point.get_name())
         .unwrap();
@@ -1278,7 +1362,7 @@ async fn durable_retirement_waits_for_spanning_begins_and_full_but_not_partial_r
         let f = disk.primary(OpenMode::Existing, 2).await;
         let owner = &f.runtime;
         until(|| owner.logging.stable() >= 7).await;
-        let registry = &owner.state_manager.registry;
+        let registry = &owner.state_manager;
         let point = f.providers.state.lock().unwrap().objects[NAME]
             .point
             .clone();
@@ -1359,8 +1443,7 @@ async fn durable_retirement_waits_for_spanning_begins_and_full_but_not_partial_r
         wait_for_checkpoint(owner, end).await;
         assert!(folder.join("owned").is_file());
         assert!(registry
-            .metadata
-            .snapshot()
+            .checkpoint_metadata()
             .iter()
             .any(|row| row.id == id && row.mode == ProviderMode::DelayDelete));
         drop(same_range);
@@ -1380,8 +1463,11 @@ async fn durable_retirement_waits_for_spanning_begins_and_full_but_not_partial_r
         wait_for_checkpoint(owner, end).await;
         assert!(!folder.exists());
         assert!(!registry.rows().iter().any(|row| row.id == id));
-        assert!(!registry.metadata.snapshot().iter().any(|row| row.id == id));
-        assert!(owner.logging.directory.entry(id).is_err());
+        assert!(!registry
+            .checkpoint_metadata()
+            .iter()
+            .any(|row| row.id == id));
+        assert!(owner.logging.state_manager.metadata.entry(id).is_err());
         drop(recent);
         drop(partial);
         let factory = f.providers.clone();
@@ -1403,7 +1489,7 @@ async fn durable_retirement_waits_for_spanning_begins_and_full_but_not_partial_r
 async fn durable_retirement_failure_leaves_the_published_tombstone_for_retry() {
     const KEEP: &str = "fabric:/replacement";
     let disk = Disk::interrupted(Uuid::new_v4());
-    disk.replace_provider(&Registry::new_row(
+    disk.replace_provider(&StateManager::new_row(
         8,
         KEEP.into(),
         "fixture".into(),
@@ -1422,7 +1508,7 @@ async fn durable_retirement_failure_leaves_the_published_tombstone_for_retry() {
     until(|| f.runtime.fault_reports.load(Ordering::Acquire) == 1).await;
     assert!(f.runtime.create_transaction().is_err());
     assert!(old.join("current").is_file());
-    assert!(f.runtime.logging.directory.entry(7).is_ok());
+    assert!(f.runtime.logging.state_manager.metadata.entry(7).is_ok());
     f.close().await;
     {
         let log = disk.log();
@@ -1449,8 +1535,6 @@ async fn durable_retirement_failure_leaves_the_published_tombstone_for_retry() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn durable_primary_swap_does_not_wait_for_checkpoint_perform() {
-    use crate::kernel::point_provider::{CallbackKind, CallbackPlan};
-
     let disk = Disk::interrupted(Uuid::new_v4());
     let f = disk.primary(OpenMode::Existing, 2).await;
     let owner = &f.runtime;
@@ -1655,7 +1739,7 @@ async fn restored_replica_continues_pending_chain_and_reopens_without_duplicate_
     manager.open_activity_gate().unwrap();
     owner.ready.store(true, Ordering::Release);
     assert!(Arc::ptr_eq(
-        &owner.state_manager.registry.lookup(NAME).unwrap(),
+        &owner.state_manager.lookup(NAME).unwrap(),
         &owner.get(NAME).unwrap()
     ));
     assert!(f.runtime.get(NAME).is_err());
@@ -1772,7 +1856,7 @@ async fn recovered_registry_mutations_survive_reopen() {
     manager.open_activity_gate().unwrap();
     owner.ready.store(true, Ordering::Release);
 
-    let commit = |tx: Arc<dyn Transaction>| async move {
+    let commit = |tx: Arc<Transaction>| async move {
         let result = tx.commit();
         let barrier = manager.barrier(manager.stable()).unwrap();
         for activity in manager.records() {
@@ -1838,7 +1922,7 @@ async fn recovered_registry_mutations_survive_reopen() {
     assert!(owner.get(REMOVE).is_ok());
     commit(tx).await;
     assert!(Status::NameDoesNotExist.matches(&owner.get(REMOVE).err().unwrap()));
-    let rows = owner.state_manager.registry.rows();
+    let rows = owner.state_manager.rows();
     let retained = rows.iter().find(|row| row.name == KEEP).unwrap();
     assert!(disk.state().join(retained.id.to_string()).is_dir());
     assert_eq!(
@@ -1856,9 +1940,9 @@ async fn recovered_registry_mutations_survive_reopen() {
     drop(owner);
 
     let owner = disk.recover(&f).await.unwrap();
-    assert_eq!(owner.state_manager.registry.rows(), rows);
-    assert!(owner.state_manager.registry.lookup(KEEP).is_ok());
-    assert!(owner.state_manager.registry.lookup(REMOVE).is_err());
+    assert_eq!(owner.state_manager.rows(), rows);
+    assert!(owner.state_manager.lookup(KEEP).is_ok());
+    assert!(owner.state_manager.lookup(REMOVE).is_err());
     let manager = &owner.logging;
     manager.set_role(ReplicaRole::ActiveSecondary);
     owner
@@ -1920,23 +2004,89 @@ async fn recovered_registry_mutations_survive_reopen() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn change_handlers_rebuild_before_open_then_notify_once_per_recovered_commit() {
+    let f = Fixture::start().await;
+    let disk = Disk::interrupted_log(f.runtime.identity().0, point, true);
+    let inserted = StateManager::new_row(8, "fabric:/next".into(), "fixture".into(), None, 0);
+    disk.replace_provider(&inserted);
+    let replica = disk.existing(&f).unwrap();
+    f.providers.subscribe(replica.as_ref());
+    let decisions = Arc::new(Mutex::new(Vec::new()));
+    let captured = decisions.clone();
+    replica
+        .logging
+        .set_commit_callback(Some(Arc::new(move |tx| {
+            captured.lock().unwrap().push(tx);
+        })));
+    replica.open(Cancellation::default()).await.unwrap();
+    replica.logging.set_commit_callback(None);
+    let decisions = std::mem::take(&mut *decisions.lock().unwrap());
+    assert_eq!(
+        decisions
+            .iter()
+            .map(|tx| (tx.get_transaction_id(), tx.get_commit_sequence_number()))
+            .collect::<Vec<_>>(),
+        [(16, -1), (13, 7), (12, 8), (14, 9), (15, 10)]
+    );
+    let ends = replica.logging.map.unstable();
+    assert_eq!(ends.len(), 1);
+    let end = &ends[0];
+    let decision: Arc<dyn TransactionBase> = end.transaction().unwrap();
+    assert!(Arc::ptr_eq(&decision, &decisions[2]));
+    let chain = end.constituents().unwrap();
+    assert_eq!(chain.len(), 2);
+    for node in chain {
+        let operation: Arc<dyn TransactionBase> = node.transaction().unwrap();
+        assert!(!Arc::ptr_eq(&decision, &operation));
+        assert_eq!(operation.get_commit_sequence_number(), 8);
+        assert!(node.context().is_none());
+    }
+    assert_eq!(
+        f.providers.changes(),
+        [
+            (NAME.into(), "rebuilt".into()),
+            (String::new(), "commit".into()), // Covered by the checkpoint, but in the replay range.
+            (String::new(), "commit".into()),
+            (String::new(), "commit".into()),
+            (NAME.into(), "removed".into()),
+            (String::new(), "commit".into()),
+            (inserted.name.clone(), "added".into()),
+            (String::new(), "commit".into()),
+        ]
+    );
+    let provider = f.providers.state.lock().unwrap().objects[NAME].clone();
+    assert!(provider.point.versions(4).is_empty());
+    let events = f.providers.state.lock().unwrap().events.clone();
+    for (name, event) in [(NAME, "rebuilt"), (&inserted.name, "added")] {
+        let position = |kind: &str| {
+            events
+                .iter()
+                .position(|(n, k)| n == name && k == kind)
+                .unwrap()
+        };
+        assert!(position("initialize") < position(event));
+        assert!(position(event) < position("open"));
+    }
+    close_recovered(&replica).await;
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn durable_rollback_restores_registry_before_undoing_checkpoint_spanning_redo() {
-    use crate::kernel::{
-        callback_tests::operation,
-        point_provider::{ApplyPlan, PointEvent},
-        secondary_drain_manager::SecondaryDrainManager,
-    };
+    use crate::kernel::secondary_drain_manager::SecondaryDrainManager;
     let f = Fixture::start().await;
     let disk = Disk::interrupted_with_points(f.runtime.identity().0, |key| Operation {
         undo: Some(PointProvider::payload(key, -key)),
         ..point(key)
     });
-    let inserted = Registry::new_row(8, "fabric:/discard".into(), "fixture".into(), None, 0);
+    let inserted = StateManager::new_row(8, "fabric:/discard".into(), "fixture".into(), None, 0);
     let stream = disk.replace_provider(&inserted);
     let replica = disk.recover(&f).await.unwrap();
+    let changes = Factory::new();
+    changes.subscribe(replica.as_ref());
     let manager = &replica.logging;
     manager.set_role(ReplicaRole::IdleSecondary);
-    let registry = &replica.state_manager.registry;
+    let registry = &replica.state_manager;
     assert!(registry.lookup(NAME).is_err());
     assert!(registry.lookup(&inserted.name).is_ok());
     let provider = f.providers.state.lock().unwrap().objects[NAME].clone();
@@ -1966,6 +2116,13 @@ async fn durable_rollback_restores_registry_before_undoing_checkpoint_spanning_r
     SecondaryDrainManager::truncate_tail(&replica, packet(5))
         .await
         .unwrap();
+    assert_eq!(
+        changes.changes(),
+        [
+            (inserted.name.clone(), "removed".into()),
+            (NAME.into(), "added".into()),
+        ]
+    );
     assert_eq!(replica.read_after.load(Ordering::Acquire), 5);
     assert_eq!(manager.map.covered_prefix(), 4);
     assert_eq!(manager.map.pending()[0].lsn(), 3);
@@ -2023,8 +2180,8 @@ async fn durable_rollback_restores_registry_before_undoing_checkpoint_spanning_r
     drop(replica);
 
     let replica = disk.recover(&f).await.unwrap();
-    assert_eq!(replica.state_manager.registry.rows().len(), 1);
-    assert!(replica.state_manager.registry.lookup(NAME).is_ok());
+    assert_eq!(replica.state_manager.rows().len(), 1);
+    assert!(replica.state_manager.lookup(NAME).is_ok());
     let point = f.providers.state.lock().unwrap().objects[NAME]
         .point
         .clone();
@@ -2082,9 +2239,287 @@ async fn rejected_primary(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn durable_redo_latches_apply_failure_and_unlocks_the_spanning_chain_without_reporting() {
-    use crate::kernel::point_provider::PointEvent;
+async fn recovery_overlaps_decisions_but_drains_before_the_next_barrier_group_and_open() {
+    let f = Fixture::start().await;
+    for fail in [false, true] {
+        let disk = Disk::interrupted_log(f.runtime.identity().0, point, true);
+        disk.append([
+            RecordData::End {
+                transaction_id: 12,
+                committed: true,
+            },
+            RecordData::Barrier(8),
+            RecordData::Begin {
+                transaction_id: 14,
+                single: true,
+                operation: point(10),
+            },
+        ]);
+        let replica = disk.existing(&f).unwrap();
+        let gate = Completion::new();
+        let release = gate.clone();
+        let providers = f.providers.clone();
+        replica
+            .logging
+            .set_commit_callback(Some(Arc::new(move |tx| {
+                if tx.get_transaction_id() == 16 {
+                    // Covered commit, before the recovered BeginCheckpoint boundary.
+                    let point = &providers.state.lock().unwrap().objects[NAME].point;
+                    point.inject_apply(ApplyPlan {
+                        gate: Some(gate.clone()),
+                        ..Default::default()
+                    });
+                    if fail {
+                        point.inject_apply(ApplyPlan::default());
+                        point.inject_apply(ApplyPlan {
+                            result: Err(Error::InvalidInput("peer Apply failed")),
+                            ..Default::default()
+                        });
+                    }
+                }
+            })));
+        let open = tokio::spawn({
+            let replica = replica.clone();
+            async move { replica.open(Cancellation::default()).await }
+        });
+        let logging = &replica.logging;
+        let progressed = tokio::time::timeout(Duration::from_secs(5), async {
+            while !open.is_finished()
+                && logging.faults.service_error().is_none()
+                && !logging.notifications().contains(&(12, 8))
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let pending = !open.is_finished();
+        let before = logging.notifications();
+        let locked = RvdWriter::resume(&disk.log_path(), disk.partition).is_err();
+        let point = f.providers.state.lock().unwrap().objects[NAME]
+            .point
+            .clone();
+        let events = point.events();
+        release.complete(Ok(()));
+        let result = open.await.unwrap();
+        progressed.expect("independent recovered commit stalled");
+        assert!(pending && locked);
+        assert!(logging.lower.attempts().is_empty());
+        let applied: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                PointEvent::Apply {
+                    operation,
+                    commit,
+                    role: ApplyContext::RecoveryRedo,
+                    ..
+                } => Some((*operation, *commit)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(applied, [(7, 7), (3, 8), (6, 8)]);
+        assert!(point.events().iter().any(|e| matches!(
+            e,
+            PointEvent::Unlock {
+                transaction: 13,
+                ..
+            }
+        )));
+        if fail {
+            assert_eq!(before, [(16, 5)]);
+            assert!(matches!(
+                result,
+                Err(Error::InvalidInput("peer Apply failed"))
+            ));
+            assert!(logging.faults.reported().is_empty());
+            assert!(point.versions(10).is_empty());
+            assert!(point.events().iter().any(|e| matches!(
+                e,
+                PointEvent::Unlock {
+                    transaction: 12,
+                    ..
+                }
+            )));
+            let log = disk.log();
+            let reader = disk.reader(&log);
+            let Recovery::Replay(plan) = reader.recover().unwrap() else {
+                panic!()
+            };
+            assert!(plan.info().complete_checkpoint.is_none());
+            assert!(matches!(
+                reader.read_previous(reader.end()).unwrap().unwrap().data,
+                RecordData::Begin {
+                    transaction_id: 14,
+                    ..
+                }
+            ));
+        } else {
+            result.unwrap();
+            assert_eq!(before, [(16, 5), (12, 8)]);
+            assert_eq!(
+                logging.notifications(),
+                [(16, 5), (12, 8), (13, 7), (14, 10)]
+            );
+            assert_eq!(point.versions(10)[0].commit, 10);
+            assert_eq!(logging.tail(), 10);
+            close_recovered(&replica).await;
+        }
+    }
+    f.close().await;
+}
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_checks_staged_children_only_for_the_deciding_transaction() {
+    let f = Fixture::start().await;
+    let disk = Disk::interrupted(f.runtime.identity().0);
+    let insert = |id, name: &str, parent| {
+        Operation::insert_provider(&StateManager::new_row(
+            id,
+            name.into(),
+            "fixture".into(),
+            None,
+            parent,
+        ))
+        .unwrap()
+    };
+    disk.append([
+        RecordData::Begin {
+            transaction_id: 17,
+            single: false,
+            operation: insert(8, "fabric:/root/child", 9),
+        },
+        RecordData::Operation {
+            transaction_id: 17,
+            operation: point(8),
+        },
+        RecordData::Operation {
+            transaction_id: 17,
+            operation: insert(9, "fabric:/root", 0),
+        },
+        RecordData::End {
+            transaction_id: 17,
+            committed: true,
+        },
+        RecordData::Begin {
+            transaction_id: 18,
+            single: true,
+            operation: point(11),
+        },
+    ]);
+    let replica = disk.existing(&f).unwrap();
+    let gate = Completion::new();
+    let release = gate.clone();
+    let providers = f.providers.clone();
+    replica
+        .logging
+        .set_commit_callback(Some(Arc::new(move |tx| {
+            if tx.get_transaction_id() == 13 {
+                providers.state.lock().unwrap().objects[NAME]
+                    .point
+                    .inject_apply(ApplyPlan {
+                        gate: Some(gate.clone()),
+                        ..Default::default()
+                    });
+            }
+        })));
+    let open = tokio::spawn({
+        let replica = replica.clone();
+        async move { replica.open(Cancellation::default()).await }
+    });
+    let peer = tokio::time::timeout(Duration::from_secs(5), async {
+        while !replica.logging.notifications().contains(&(18, 11))
+            && replica.logging.faults.service_error().is_none()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    release.complete(Ok(()));
+    open.await.unwrap().unwrap();
+    peer.unwrap();
+    assert_eq!(
+        replica.logging.notifications(),
+        [(13, 6), (18, 11), (17, 10)]
+    );
+    assert!(replica.state_manager.lookup("fabric:/root/child").is_ok());
+    assert!(replica
+        .logging
+        .information(InformationEvent::Closed)
+        .unwrap()
+        .result
+        .wait()
+        .await
+        .is_ok());
+    close_recovered(&replica).await;
+    drop(replica);
+
+    disk.append([RecordData::Begin {
+        transaction_id: 19,
+        single: true,
+        operation: insert(10, "fabric:/missing/child", 11),
+    }]);
+    assert!(matches!(
+        disk.recover(&f).await,
+        Err(Error::InvalidInput(
+            "incomplete recovered provider hierarchy"
+        ))
+    ));
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_unlock_failure_drains_the_mapped_chain_and_stops_before_notification() {
+    let f = Fixture::start().await;
+    let disk = Disk::interrupted(f.runtime.identity().0);
+    disk.replace_provider(&StateManager::new_row(
+        8,
+        "fabric:/next".into(),
+        "fixture".into(),
+        None,
+        0,
+    ));
+    let replica = disk.existing(&f).unwrap();
+    let providers = f.providers.clone();
+    replica
+        .logging
+        .set_commit_callback(Some(Arc::new(move |tx| {
+            assert_eq!(tx.get_transaction_id(), 13);
+            let point = &providers.state.lock().unwrap().objects[NAME].point;
+            point.inject_unlock(Err(Error::InvalidInput("first Unlock failed")));
+            point.inject_unlock(Err(Error::InvalidInput("second Unlock failed")));
+        })));
+    assert!(matches!(
+        replica.open(Cancellation::default()).await,
+        Err(Error::InvalidInput("first Unlock failed"))
+    ));
+    assert_eq!(replica.logging.notifications(), [(13, 6)]);
+    assert!(replica.logging.faults.reported().is_empty());
+    let events = f.providers.state.lock().unwrap().objects[NAME]
+        .point
+        .events();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(
+                event,
+                PointEvent::Unlock {
+                    transaction: 12,
+                    ..
+                }
+            ))
+            .count(),
+        2
+    );
+    let log = disk.log();
+    let reader = disk.reader(&log);
+    let Recovery::Replay(plan) = reader.recover().unwrap() else {
+        panic!()
+    };
+    assert!(plan.info().complete_checkpoint.is_none());
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn durable_redo_latches_apply_failure_and_unlocks_the_spanning_chain_without_reporting() {
     let disk = Disk::interrupted(Uuid::new_v4());
     {
         let mut log = disk.log();
@@ -2166,6 +2601,7 @@ async fn provider_failure_aborts_opened_objects_without_marking_completion() {
     providers.state.lock().unwrap().fail_recover = true;
     let runtime = rejected_primary(&disk, providers.clone(), OpenMode::Existing, 2).await;
     assert!(runtime.get_last_committed_sequence_number().is_err());
+    assert!(runtime.logging.map.pending().is_empty());
     assert_eq!(
         providers
             .state

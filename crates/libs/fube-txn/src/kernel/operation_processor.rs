@@ -8,19 +8,19 @@
 use super::{
     logging_replicator::{Activity, ProcessingRole},
     map::{RecordNode, TransactionMap},
-    provider::ProviderDirectory,
     record::RecordKind,
+    state_manager::StateManager,
     status::Status,
-    transaction::KernelTransaction,
     version::VersionManager,
 };
 use crate::{
     internal::IStateProviderManager, storage::RecoveryOperation, ApplyContext, Error,
-    OperationContext, OperationData, Result, SequenceNumber, TransactionBase,
+    ITransactionChangeHandler, ITransactionalReplicator, OperationContext, OperationData, Result,
+    SequenceNumber, Transaction, TransactionBase,
 };
 use std::sync::{
     atomic::{AtomicI64, Ordering},
-    Arc, Mutex, OnceLock,
+    Arc, Mutex, OnceLock, Weak,
 };
 use tokio::sync::Notify;
 
@@ -147,7 +147,9 @@ impl FaultState {
 pub(super) type CommitCallback = Arc<dyn Fn(Arc<dyn crate::TransactionBase>) + Send + Sync>;
 
 pub(super) struct OperationProcessor {
-    directory: Arc<ProviderDirectory>,
+    replicator: Option<Weak<dyn ITransactionalReplicator>>,
+    change_handler: Mutex<Option<Arc<dyn ITransactionChangeHandler>>>,
+    state_manager: Arc<StateManager>,
     map: Arc<TransactionMap>,
     role: Mutex<ProcessingRole>,
     last_barrier: Arc<AtomicI64>,
@@ -159,16 +161,16 @@ pub(super) struct OperationProcessor {
     commit_callback: Mutex<Option<CommitCallback>>,
 }
 
-// Recovery and rollback stream one operation at a time. Keep transaction
+// Standalone recovery and rollback stream one operation at a time. Keep transaction
 // locks, not the decoded payloads, through the commit's last Unlock.
 struct StreamedContexts<'a> {
-    directory: &'a ProviderDirectory,
+    state_manager: &'a StateManager,
     role: ProcessingRole,
     pending: Vec<Applied>,
 }
 
 struct Applied {
-    _transaction: Arc<KernelTransaction>,
+    _transaction: Arc<Transaction>,
     context: Option<Arc<dyn OperationContext>>,
 }
 
@@ -178,10 +180,10 @@ impl StreamedContexts<'_> {
             .pending
             .iter_mut()
             .filter_map(|item| item.context.take());
-        let result = OperationProcessor::unlock_operations(self.directory, contexts, true);
+        let result = OperationProcessor::unlock_operations(self.state_manager, contexts, true);
         self.pending.clear();
         result.map_err(|error| {
-            self.directory
+            self.state_manager
                 .faults
                 .process_service_error(self.role, error)
         })
@@ -197,15 +199,18 @@ impl Drop for StreamedContexts<'_> {
 
 impl OperationProcessor {
     pub(super) fn new(
-        directory: Arc<ProviderDirectory>,
+        state_manager: Arc<StateManager>,
         map: Arc<TransactionMap>,
         role: ProcessingRole,
         tail: SequenceNumber,
+        replicator: Option<Weak<dyn ITransactionalReplicator>>,
     ) -> Self {
         let last_barrier = Arc::new(AtomicI64::new(tail));
         let sample = last_barrier.clone();
         Self {
-            directory,
+            replicator,
+            change_handler: Mutex::default(),
+            state_manager,
             map,
             role: Mutex::new(role),
             last_barrier,
@@ -216,6 +221,58 @@ impl OperationProcessor {
             #[cfg(test)]
             commit_callback: Mutex::default(),
         }
+    }
+
+    pub(super) fn set_change_handler(&self, handler: Option<Arc<dyn ITransactionChangeHandler>>) {
+        let _previous = std::mem::replace(&mut *self.change_handler.lock().unwrap(), handler);
+    }
+
+    fn notify_commit(&self, node: &RecordNode) -> Result<()> {
+        let handler = self.change_handler.lock().unwrap().clone();
+        if let Some(handler) = handler {
+            let source = self
+                .replicator
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .ok_or_else(|| Status::ObjectClosed.error())?;
+            let decision = node
+                .transaction()
+                .ok_or_else(|| Status::InvalidOperation.error())?;
+            handler.on_transaction_committed(source.as_ref(), decision.as_ref())?;
+        }
+        #[cfg(test)]
+        {
+            self.notifications.lock().unwrap().push((
+                node.transaction_id().expect("transaction notification"),
+                node.lsn(),
+            ));
+            let callback = self.commit_callback.lock().unwrap().clone();
+            if let Some(callback) = callback {
+                callback(node.transaction().expect("notification owns transaction"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn process_recovered_commit(&self, node: &Arc<RecordNode>) -> Result<()> {
+        if let Some(error) = self.state_manager.faults.service_error() {
+            return Err(error);
+        }
+        let role = ProcessingRole::Recovery;
+        let fault = |error| self.state_manager.faults.process_service_error(role, error);
+        let apply = self
+            .apply(node, role)
+            .await
+            .and_then(|()| {
+                self.state_manager
+                    .check_recovered_hierarchy(node.transaction_id())
+            })
+            .map_err(fault);
+        // Failed Open has no subsequent live processing to release leftover slots.
+        let unlock = self.unlock_chain(node, true).map_err(fault);
+        apply?;
+        unlock?;
+        self.notify_commit(node).map_err(fault)
     }
 
     pub(super) fn role(&self) -> ProcessingRole {
@@ -240,7 +297,7 @@ impl OperationProcessor {
     }
 
     pub(super) async fn stable_permission(&self, lsn: i64) -> Result<()> {
-        let faults = &self.directory.faults;
+        let faults = &self.state_manager.faults;
         loop {
             let changed = faults.stability_changed.notified();
             if self.stable() >= lsn {
@@ -253,11 +310,10 @@ impl OperationProcessor {
         }
     }
 
-    pub(super) fn advance_stable(&self, stable: i64) -> i64 {
-        let previous = self.stable.fetch_max(stable, Ordering::AcqRel);
+    pub(super) fn advance_stable(&self, stable: i64) {
+        self.stable.fetch_max(stable, Ordering::AcqRel);
         self.map.remove_stable(stable);
-        self.directory.faults.stability_changed.notify_waiters();
-        previous
+        self.state_manager.faults.stability_changed.notify_waiters();
     }
 
     pub(super) async fn process_immediately(&self, activity: &Activity, flush: Result<()>) {
@@ -266,7 +322,12 @@ impl OperationProcessor {
             self.last_barrier
                 .store(activity.node.lsn(), Ordering::Release);
         }
-        let result = flush.and_then(|_| self.directory.faults.service_error().map_or(Ok(()), Err));
+        let result = flush.and_then(|_| {
+            self.state_manager
+                .faults
+                .service_error()
+                .map_or(Ok(()), Err)
+        });
         let prepared = activity.checkpoint_prepared.lock().unwrap().clone();
         if let Some(prepared) = prepared {
             activity.checkpoint_entered.complete(result);
@@ -296,7 +357,7 @@ impl OperationProcessor {
 
     pub(super) async fn process_logged_record(&self, activity: &Activity) {
         let role = self.role();
-        let faults = &self.directory.faults;
+        let faults = &self.state_manager.faults;
         let result = match faults.service_error() {
             Some(error) => Err(error),
             None => self
@@ -315,7 +376,7 @@ impl OperationProcessor {
     }
 
     pub(super) async fn process_streamed_batch(
-        directory: &ProviderDirectory,
+        state_manager: &StateManager,
         context: ApplyContext,
         batch: impl Iterator<Item = Result<RecoveryOperation>>,
     ) -> Result<()> {
@@ -325,15 +386,15 @@ impl OperationProcessor {
             _ => return Err(Status::InvalidOperation.error()),
         };
         let mut contexts = StreamedContexts {
-            directory,
+            state_manager,
             role,
             pending: Vec::new(),
         };
         for item in batch {
             let item = item?;
-            let transaction = KernelTransaction::replay_object(item.transaction_id);
+            let transaction = Transaction::replay_object(item.transaction_id);
             let returned = Self::apply_operation(
-                directory,
+                state_manager,
                 context,
                 item.commit_lsn,
                 item.lsn,
@@ -346,7 +407,7 @@ impl OperationProcessor {
                 },
             )
             .await
-            .map_err(|error| directory.faults.process_service_error(role, error))?;
+            .map_err(|error| state_manager.faults.process_service_error(role, error))?;
             contexts.pending.push(Applied {
                 _transaction: transaction,
                 context: returned,
@@ -381,7 +442,7 @@ impl OperationProcessor {
                 _ => unreachable!("constituents exclude end"),
             };
             let returned = Self::apply_operation(
-                &self.directory,
+                &self.state_manager,
                 context,
                 node.lsn(),
                 constituent.lsn(),
@@ -396,11 +457,11 @@ impl OperationProcessor {
     }
 
     async fn apply_operation(
-        directory: &ProviderDirectory,
+        state_manager: &StateManager,
         context: ApplyContext,
         commit_lsn: SequenceNumber,
         operation_lsn: SequenceNumber,
-        transaction: Arc<dyn TransactionBase>,
+        transaction: Arc<Transaction>,
         metadata: Option<OperationData>,
         data: Option<OperationData>,
     ) -> Result<Option<Arc<dyn OperationContext>>> {
@@ -413,14 +474,14 @@ impl OperationProcessor {
                 "primary transaction owner/commit LSN mismatch",
             ));
         }
-        directory
+        state_manager
             .apply(operation_lsn, transaction, context, metadata, data)
             .await
     }
 
     pub(super) fn unlock(&self, node: &Arc<RecordNode>) {
         if let Err(error) = self.unlock_contexts(node) {
-            self.directory
+            self.state_manager
                 .faults
                 .process_service_error(self.role(), error);
         }
@@ -433,38 +494,34 @@ impl OperationProcessor {
         ) {
             return Ok(());
         }
+        self.unlock_chain(node, false)?;
+        if node.record().is_commit() {
+            self.notify_commit(node)?;
+        }
+        Ok(())
+    }
+
+    fn unlock_chain(&self, node: &Arc<RecordNode>, drain_on_error: bool) -> Result<()> {
         if node.lsn() > self.map.covered_prefix() {
             let chain = node.constituents()?;
             Self::unlock_operations(
-                &self.directory,
+                &self.state_manager,
                 chain.iter().filter_map(|record| record.take_context()),
-                false,
+                drain_on_error,
             )?;
-        }
-        #[cfg(test)]
-        if node.record().is_commit() {
-            self.notifications.lock().unwrap().push((
-                node.transaction_id().expect("transaction notification"),
-                node.lsn(),
-            ));
-            let callback = self.commit_callback.lock().unwrap().clone();
-            if let Some(callback) = callback {
-                callback(node.transaction().expect("notification owns transaction"));
-            }
         }
         Ok(())
     }
 
     fn unlock_operations(
-        directory: &ProviderDirectory,
+        state_manager: &StateManager,
         contexts: impl Iterator<Item = Arc<dyn OperationContext>>,
         drain_on_error: bool,
     ) -> Result<()> {
         let mut result = Ok(());
         for context in contexts {
-            result = result.and(directory.unlock(context.as_ref()));
-            // Live records retain untouched slots. A streamed batch
-            // has no other owner to release later contexts on failure.
+            result = result.and(state_manager.unlock(context.as_ref()));
+            // Only live processing retains untouched slots for later cleanup.
             if result.is_err() && !drain_on_error {
                 break;
             }

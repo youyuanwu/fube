@@ -10,22 +10,18 @@ use super::{
     logging_replicator::{Activity, LoggingReplicator, ProcessingRole},
     record::{Record, RecordKind},
     status::Status,
-    transaction::{own, KernelTransaction, RetryRuntime},
+    transaction::{own, RetryRuntime},
 };
 use crate::{
-    ApiFuture, Error, ITransactionManager, OperationContext, OperationData, Result, SequenceNumber,
+    ApiFuture, ITransactionManager, OperationContext, OperationData, Result, SequenceNumber,
     Transaction, TransactionBase, TransactionId,
 };
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex, OnceLock, Weak},
-};
+#[cfg(test)]
+use std::sync::Mutex;
+use std::sync::{Arc, OnceLock, Weak};
 
 pub(super) struct TransactionManager {
     kernel: Weak<LoggingReplicator>,
-    // Borrowed SDK calls need the original shared transaction. The log,
-    // not this index, keeps an admitted transaction alive.
-    owners: Mutex<BTreeMap<TransactionId, Weak<KernelTransaction>>>,
     limits: OnceLock<Arc<Limits>>,
     retry: Arc<RetryRuntime>,
     #[cfg(test)]
@@ -65,7 +61,6 @@ impl TransactionManager {
     pub(super) fn new(kernel: Weak<LoggingReplicator>, retry: Arc<RetryRuntime>) -> Self {
         Self {
             kernel,
-            owners: Mutex::new(BTreeMap::new()),
             limits: OnceLock::new(),
             retry,
             #[cfg(test)]
@@ -86,10 +81,10 @@ impl TransactionManager {
     pub(super) fn create(
         &self,
         manager: Weak<dyn ITransactionManager>,
-    ) -> Result<Arc<KernelTransaction>> {
+    ) -> Result<Arc<Transaction>> {
         let kernel = self.kernel();
         kernel.gate()?;
-        let transaction = KernelTransaction::create(
+        let transaction = Transaction::create(
             manager,
             kernel.role() == ProcessingRole::Primary,
             self.retry.clone(),
@@ -97,51 +92,16 @@ impl TransactionManager {
         if let Some(limits) = self.limits.get() {
             transaction.bind_limits(limits.clone())?;
         }
-        let mut owners = self.owners.lock().expect("transaction owners poisoned");
-        owners.retain(|_, owner| owner.strong_count() > 0);
-        if owners.len() >= 1024 {
-            return Err(Status::InsufficientResources.error());
-        }
-        owners.insert(
-            transaction.get_transaction_id(),
-            Arc::downgrade(&transaction),
-        );
         Ok(transaction)
     }
 
-    pub(super) fn abort_old(&self, ids: Vec<TransactionId>) {
-        let kernel = self.kernel();
-        drop(own(Box::pin(async move {
-            // Checkpoint selection can run under the log writer lock.
-            tokio::task::yield_now().await;
-            for id in ids {
-                let transaction = kernel.transactions.owner(id);
-                if let Some(transaction) = transaction {
-                    let _ = transaction.system_abort();
-                }
-            }
-            Ok(())
-        })));
-    }
-
-    fn owner(&self, id: TransactionId) -> Option<Arc<KernelTransaction>> {
-        self.owners
-            .lock()
-            .expect("transaction owners poisoned")
-            .get(&id)
-            .and_then(Weak::upgrade)
-    }
-
-    pub(super) fn admit_borrowed(
+    pub(super) fn admit(
         &self,
-        transaction: &dyn Transaction,
+        transaction: &Transaction,
         write: Write,
         operation: Operation,
     ) -> Result<()> {
         let transaction_id = transaction.get_transaction_id();
-        let owner = self.owner(transaction_id).ok_or(Error::InvalidInput(
-            "borrowed transaction has no bounded shared owner",
-        ))?;
         let (record, context) = match write {
             Write::Begin => operation.begin(transaction_id, false),
             Write::Operation => {
@@ -156,13 +116,13 @@ impl TransactionManager {
             }
         };
         self.kernel()
-            .admit(record, Some(owner), context)
+            .admit(record, Some(transaction.shared()?), context)
             .map(|_| ())
     }
 
     pub(super) fn single(
         &self,
-        transaction: Arc<dyn Transaction>,
+        transaction: Arc<Transaction>,
         operation: Operation,
     ) -> ApiFuture<'static, SequenceNumber> {
         let (record, context) = operation.begin(transaction.get_transaction_id(), true);
@@ -182,7 +142,7 @@ impl TransactionManager {
 
     pub(super) fn end(
         &self,
-        transaction: Arc<dyn Transaction>,
+        transaction: Arc<Transaction>,
         committed: bool,
     ) -> ApiFuture<'static, SequenceNumber> {
         let record = Self::end_record(transaction.get_transaction_id(), committed);
@@ -214,10 +174,12 @@ impl TransactionManager {
         {
             return Err(Status::NotImplemented.error());
         }
-        if matches!(
-            record.kind,
-            RecordKind::Begin { .. } | RecordKind::Operation { .. }
-        ) {
+        if kernel.role() == ProcessingRole::Primary
+            && matches!(
+                record.kind,
+                RecordKind::Begin { .. } | RecordKind::Operation { .. }
+            )
+        {
             if let Some(checkpoints) = kernel.checkpoints() {
                 checkpoints.throttle()?;
             }
@@ -261,14 +223,11 @@ impl TransactionManager {
             // TransactionManager.cpp:498-518: Unlock also runs on failure.
             // Its own service fault does not replace the accepted result.
             kernel.operations.unlock(&activity.node);
-            if let RecordKind::Begin {
-                transaction_id,
-                single: true,
-                ..
-            }
-            | RecordKind::End { transaction_id, .. } = activity.node.record().kind
-            {
-                if let Some(owner) = kernel.transactions.owner(transaction_id) {
+            if matches!(
+                activity.node.record().kind,
+                RecordKind::Begin { single: true, .. } | RecordKind::End { .. }
+            ) {
+                if let Some(owner) = activity.node.primary_transaction() {
                     owner.processed(&activity.node);
                 }
             }

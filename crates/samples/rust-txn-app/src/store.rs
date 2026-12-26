@@ -162,7 +162,7 @@ impl Factory {
 
 pub async fn add(
     root: &dyn ITransactionalReplicator,
-    tx: Arc<dyn Transaction>,
+    tx: Arc<Transaction>,
     marker: u8,
     cancel: Cancellation,
 ) -> Result<()> {

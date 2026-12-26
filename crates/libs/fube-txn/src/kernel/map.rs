@@ -18,11 +18,13 @@ use super::{
     record::{Record, RecordKind},
     status::Status,
 };
-use crate::{Error, OperationContext, Result, SequenceNumber, TransactionBase, TransactionId};
+use crate::{
+    Error, OperationContext, Result, SequenceNumber, Transaction, TransactionBase, TransactionId,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, Weak,
     },
 };
@@ -43,13 +45,14 @@ struct Links {
 /// The immutable record has the authoritative assigned/replayed LSN. Context
 /// ownership is independent of map state and never silently erased on failure.
 pub(crate) struct RecordNode {
+    pub(super) physical_position: AtomicU64,
     epoch: Mutex<crate::Epoch>,
     retention: Mutex<Option<Arc<super::memory_log::Retention>>>,
     /// Native logical fields; links and captures are not wire metadata.
     record: Record,
     /// Creation role remains part of map identity after primary Unlock.
     creation_primary: Option<bool>,
-    transaction: Mutex<Option<Arc<dyn TransactionBase>>>,
+    transaction: Mutex<Option<Arc<Transaction>>>,
     /// Strong-parent/weak-child native links.
     links: Mutex<Links>,
     /// Original or nonnull replacement capture, explicitly taken before Unlock.
@@ -62,7 +65,7 @@ impl RecordNode {
     /// Create a shared native record with its optional transaction/capture owners.
     pub(crate) fn new(
         record: Record,
-        transaction: Option<Arc<dyn TransactionBase>>,
+        transaction: Option<Arc<Transaction>>,
         context: Option<Arc<dyn OperationContext>>,
     ) -> Result<Arc<Self>> {
         if let Some(transaction) = &transaction {
@@ -79,6 +82,7 @@ impl RecordNode {
             return Err(Error::InvalidInput("capture on nonoperation record"));
         }
         Ok(Arc::new(Self {
+            physical_position: AtomicU64::new(u64::MAX),
             epoch: Mutex::new(crate::Epoch {
                 data_loss_number: 0,
                 configuration_number: 0,
@@ -120,8 +124,16 @@ impl RecordNode {
     }
 
     /// Clone the retained transaction for actual provider Apply.
-    pub(crate) fn transaction(&self) -> Option<Arc<dyn TransactionBase>> {
+    pub(crate) fn transaction(&self) -> Option<Arc<Transaction>> {
         self.transaction.lock().unwrap().clone()
+    }
+
+    pub(super) fn primary_transaction(&self) -> Option<Arc<Transaction>> {
+        if self.creation_primary == Some(true) {
+            self.transaction()
+        } else {
+            None
+        }
     }
 
     /// Historical log and copy records need the ID and role, not the
@@ -667,63 +679,10 @@ mod tests {
         assert!(weak_begin.upgrade().is_none());
     }
     use super::*;
-    use crate::{LockContext, TransactionState};
-    use std::sync::atomic::AtomicI64;
-
-    /// Bookkeeping witness only; it does not claim transaction execution behavior.
-    struct MapTransaction {
-        id: i64,
-        commit_lsn: AtomicI64,
-    }
-
-    impl TransactionBase for MapTransaction {
-        fn get_is_primary_transaction(&self) -> bool {
-            true
-        }
-        fn get_transaction_id(&self) -> i64 {
-            self.id
-        }
-        fn get_is_atomic_operation(&self) -> bool {
-            self.id < 0
-        }
-        fn get_is_valid_transaction(&self) -> bool {
-            self.id != 0
-        }
-        fn get_state(&self) -> TransactionState {
-            TransactionState::Active
-        }
-        fn get_commit_sequence_number(&self) -> i64 {
-            self.commit_lsn.load(Ordering::Relaxed)
-        }
-        fn set_commit_sequence_number(&self, value: i64) -> Result<()> {
-            if value <= 0
-                || self
-                    .commit_lsn
-                    .compare_exchange(-1, value, Ordering::Relaxed, Ordering::Relaxed)
-                    .is_err()
-            {
-                return Err(Error::InvalidInput("invalid witness commit LSN"));
-            }
-            Ok(())
-        }
-        fn add_lock_context(&self, _: Arc<dyn LockContext>) -> Result<()> {
-            Err(Status::NotImplemented.error())
-        }
-        fn dispose(&self) -> Result<()> {
-            Err(Status::NotImplemented.error())
-        }
-    }
 
     /// Opaque retained capture for slot-ownership tests.
     struct Capture;
     impl OperationContext for Capture {}
-
-    fn tx(id: i64) -> Arc<dyn TransactionBase> {
-        Arc::new(MapTransaction {
-            id,
-            commit_lsn: AtomicI64::new(-1),
-        })
-    }
 
     fn begin(id: i64, lsn: i64, single: bool) -> Arc<RecordNode> {
         RecordNode::new(
@@ -737,7 +696,7 @@ mod tests {
                     undo: None,
                 },
             },
-            Some(tx(id)),
+            Some(Transaction::replay_object(id)),
             Some(Arc::new(Capture)),
         )
         .unwrap()
@@ -755,7 +714,7 @@ mod tests {
                     undo: None,
                 },
             },
-            Some(tx(id)),
+            Some(Transaction::replay_object(id)),
             Some(Arc::new(Capture)),
         )
         .unwrap()
@@ -770,7 +729,7 @@ mod tests {
                     committed,
                 },
             },
-            Some(tx(id)),
+            Some(Transaction::replay_object(id)),
             None,
         )
         .unwrap()

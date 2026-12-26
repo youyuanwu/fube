@@ -5,8 +5,9 @@
 //! Owned execution performs disk access without holding the store state lock.
 
 use crate::{
-    checkpoint::{MetadataManager, Record, VersionedItem},
+    checkpoint::{MetadataManager, PostMerge, Record, VersionedItem},
     codec::Kind,
+    consolidation::Task,
     transaction::check_cancel,
     versions::DifferentialStoreComponent,
     Phase, State, StateSerializer, Store, VersionIndex,
@@ -23,8 +24,12 @@ enum Stage {
 }
 
 pub(crate) struct Disk<K> {
+    // Drop (cancel and join) the worker before releasing the directory lock,
+    // including when a checkpoint has taken Disk out of the store.
+    consolidation: Option<Task>,
     manager: MetadataManager<K>,
     stage: Stage,
+    merge: Option<PostMerge>,
     replacing: bool,
 }
 
@@ -32,6 +37,17 @@ impl<K> Disk<K> {
     pub(crate) fn check_idle(&self) -> Result<()> {
         if !matches!(self.stage, Stage::Idle) {
             return Err(Error::InvalidInput("TStore checkpoint in progress"));
+        }
+        Ok(())
+    }
+}
+
+impl<K: Ord + 'static> Disk<K> {
+    pub(crate) fn cancel_consolidation(&mut self) -> Result<()> {
+        if let Some(task) = self.consolidation.take() {
+            if let Some(merge) = task.cancel()? {
+                self.manager.discard_merge(merge);
+            }
         }
         Ok(())
     }
@@ -78,7 +94,7 @@ impl<K: Ord + Clone, V> State<K, V> {
 impl<K: Ord + Clone> DifferentialStoreComponent<K> {
     fn checkpoint_delta(&self) -> Result<Delta<K>> {
         let mut delta = BTreeMap::new();
-        for (key, item) in &self.current {
+        for (key, item) in self.current.iter() {
             let record = match (item.kind, item.memory_value()?) {
                 (Kind::Add, Some(value)) => Record::Inserted(value.clone()),
                 (Kind::Update, Some(value)) => Record::Updated(value.clone()),
@@ -174,8 +190,18 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
     pub(crate) async fn disk_action(&self, action: Action, cancel: Cancellation) -> Result<()> {
         check_cancel(&cancel)?;
         let store = self.this.upgrade().ok_or(Error::Closed)?;
+        let prime = if matches!(action, Action::Perform) {
+            Some(
+                self.maintenance_read(std::time::Duration::from_secs(1), &cancel)
+                    .await?,
+            )
+        } else {
+            None
+        };
         self.worker
             .run(async move {
+                // Accepted disk work can outlive observation of the callback.
+                let _prime = prime;
                 check_cancel(&cancel)?;
                 store.run_disk_action(action)
             })
@@ -201,10 +227,15 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
             return Err(Error::Closed);
         }
         state.disk = Some(Disk {
+            consolidation: None,
             manager,
             stage: Stage::Idle,
+            merge: None,
             replacing: false,
         });
+        if !self.worker.is_removing_state() {
+            state.sweep = Some(crate::versions::SweepManager::start(self.this.clone()));
+        }
         state.phase = Phase::Recovering;
         Ok(())
     }
@@ -231,6 +262,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
         };
         if matches!(action, Action::Remove) {
             self.stop();
+            drop(disk.consolidation.take());
             return disk.manager.remove_state();
         }
         let result = self.checkpoint_work(&mut disk, action, cold);
@@ -246,8 +278,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
         match (action, cold, &disk.stage) {
             (Action::Complete, true, Stage::Idle) => disk
                 .manager
-                .publish_checkpoint(self.worker.is_completing_copy())
-                .map(|_| ()),
+                .publish_checkpoint(self.worker.is_completing_copy(), None),
             (Action::Recover, true, Stage::Idle) => {
                 if self.worker.is_removing_state() {
                     disk.manager.recover_for_removal()?;
@@ -267,33 +298,54 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
                 Ok(())
             }
             (Action::Perform, false, Stage::Prepared(lsn)) => {
+                if disk.merge.is_none() {
+                    disk.merge = Task::process(&mut disk.consolidation)?;
+                }
                 let delta = {
                     let frozen = self.state.lock().unwrap().versions.prepared()?;
                     frozen.checkpoint_delta()?
                 };
-                disk.manager.perform_checkpoint(*lsn, &delta, &Serialized)?;
+                let file = disk.manager.stage_checkpoint(
+                    *lsn,
+                    &delta,
+                    &Serialized,
+                    false,
+                    disk.merge.as_ref(),
+                )?;
                 let owner = self.owner()?;
-                let mut state = self.state.lock().unwrap();
-                if !state.ready() {
-                    return Err(Error::Closed);
+                {
+                    let mut state = self.state.lock().unwrap();
+                    if !state.ready() {
+                        return Err(Error::Closed);
+                    }
+                    state.versions.append_delta(owner.as_ref(), self.id)?;
+                    self.watch_snapshots(&mut state.versions);
                 }
-                state.versions.consolidate(owner.as_ref(), self.id)?;
+                if let Some(file) = file {
+                    self.bind_delta(&file)?;
+                }
+                if disk.consolidation.is_none() {
+                    let work = self.state.lock().unwrap().versions.consolidation();
+                    if let Some(work) = work {
+                        let merge = disk.manager.background_merge()?;
+                        disk.consolidation = Some(self.start_consolidation(work, Some(merge))?);
+                    }
+                }
+                self.state.lock().unwrap().performed_lsn = Some(*lsn);
                 disk.stage = Stage::Performed;
                 Ok(())
             }
             (Action::Complete, false, Stage::Performed) => {
-                let output = disk.manager.publish_checkpoint(disk.replacing)?;
+                disk.manager
+                    .publish_checkpoint(disk.replacing, disk.merge.as_ref())?;
+                disk.merge = None;
                 disk.replacing = false;
                 {
                     let mut state = self.state.lock().unwrap();
                     if !state.ready() {
                         return Err(Error::Closed);
                     }
-                    let table = disk.manager.current()?;
-                    if let Some(id) = output {
-                        state.versions.relocate(table, id)?;
-                    }
-                    state.checkpoint_lsn = Some(table.checkpoint_lsn());
+                    state.checkpoint_lsn = Some(disk.manager.current()?.checkpoint_lsn());
                     state.copy_snapshot = Some(disk.manager.copy_snapshot()?);
                 }
                 disk.manager.reap_retired()?;
@@ -303,6 +355,26 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
             _ => Err(Error::InvalidInput(
                 "invalid persisted TStore checkpoint sequence",
             )),
+        }
+    }
+
+    fn bind_delta(&self, file: &crate::checkpoint::DeltaFile<K>) -> Result<()> {
+        let mut values = file.values();
+        let mut batch = Vec::new();
+        loop {
+            batch.extend(values.by_ref().take(256));
+            if batch.is_empty() {
+                return Ok(());
+            }
+            let mut state = self.state.lock().unwrap();
+            if !state.ready() {
+                return Err(Error::Closed);
+            }
+            for (key, version, file, reference) in batch.drain(..) {
+                state
+                    .versions
+                    .bind_checkpoint(key, version, file, reference)?;
+            }
         }
     }
 }

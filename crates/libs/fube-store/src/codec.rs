@@ -7,7 +7,7 @@ use crate::checkpoint::ValueReference;
 use fube_txn::{Error, OperationData, Result};
 use std::{
     fs::File,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex},
 };
 
 /// SF IStateSerializer for one key or value. All replicas must agree on the
@@ -82,7 +82,13 @@ pub(crate) enum Value {
 pub(crate) struct CheckpointValue {
     file: Arc<File>,
     reference: ValueReference,
-    cached: OnceLock<Arc<[u8]>>,
+    cached: Mutex<Option<CachedValue>>,
+}
+
+#[derive(Clone)]
+struct CachedValue {
+    bytes: Arc<[u8]>,
+    in_use: bool,
 }
 
 impl Value {
@@ -90,39 +96,73 @@ impl Value {
         Self::Checkpoint(Arc::new(CheckpointValue {
             file,
             reference,
-            cached: OnceLock::new(),
+            cached: Mutex::new(None),
         }))
     }
 
     pub fn relocate(&mut self, file: Arc<File>, reference: ValueReference) {
-        if let Self::Checkpoint(old) = self {
-            *self = Self::Checkpoint(Arc::new(CheckpointValue {
-                file,
-                reference,
-                cached: old.cached.clone(),
-            }));
-        }
+        let cached = match self {
+            Self::Memory(bytes) => Some(CachedValue {
+                bytes: bytes.clone(),
+                in_use: true,
+            }),
+            Self::Checkpoint(old) => old.cached.lock().unwrap().clone(),
+        };
+        *self = Self::Checkpoint(Arc::new(CheckpointValue {
+            file,
+            reference,
+            cached: Mutex::new(cached),
+        }));
     }
 
-    pub fn resident(&self) -> Option<&Arc<[u8]>> {
+    pub fn resident(&self) -> Option<Arc<[u8]>> {
         match self {
-            Self::Memory(bytes) => Some(bytes),
-            Self::Checkpoint(value) => value.cached.get(),
+            Self::Memory(bytes) => Some(bytes.clone()),
+            Self::Checkpoint(value) => {
+                let mut cached = value.cached.lock().unwrap();
+                let entry = cached.as_mut()?;
+                entry.in_use = true;
+                Some(entry.bytes.clone())
+            }
         }
     }
 
     pub fn bytes(&self, cache: bool) -> Result<Arc<[u8]>> {
-        let Self::Checkpoint(value) = self else {
-            return Ok(self.resident().unwrap().clone());
-        };
-        if let Some(bytes) = value.cached.get() {
-            return Ok(bytes.clone());
+        if let Some(bytes) = self.resident() {
+            return Ok(bytes);
         }
+        let Self::Checkpoint(value) = self else {
+            unreachable!()
+        };
         let bytes = value.reference.read_bytes(&value.file)?.into();
         if cache {
-            Ok(value.cached.get_or_init(|| bytes).clone())
+            let mut cached = value.cached.lock().unwrap();
+            let entry = cached.get_or_insert(CachedValue {
+                bytes,
+                in_use: true,
+            });
+            entry.in_use = true;
+            Ok(entry.bytes.clone())
         } else {
             Ok(bytes)
+        }
+    }
+
+    /// Return the remaining resident bytes and whether this pass evicted a value.
+    pub fn sweep(&self, evict: bool) -> (usize, bool) {
+        match self {
+            Self::Memory(bytes) => (bytes.len(), false),
+            Self::Checkpoint(value) => {
+                let mut cached = value.cached.lock().unwrap();
+                let Some(entry) = cached.as_mut() else {
+                    return (0, false);
+                };
+                if evict && !std::mem::take(&mut entry.in_use) {
+                    *cached = None;
+                    return (0, true);
+                }
+                (entry.bytes.len(), false)
+            }
         }
     }
 }

@@ -232,7 +232,7 @@ impl SecondaryDrainManager {
         manager.fence_application();
         replicator.ready.store(false, Ordering::Release);
         replicator.read_after.store(i64::MAX, Ordering::Release);
-        let Some((progress, payload)) = drain_state(manager.directory.as_ref(), stream, |op| {
+        let Some((progress, payload)) = drain_state(manager.state_manager.as_ref(), stream, |op| {
             self.acknowledge(op, "copy")
         })
         .await?

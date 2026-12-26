@@ -160,8 +160,7 @@ async fn public_transaction_checks_write_access_at_submission_not_first_cache() 
             } else {
                 assert_eq!(error.kind(), expected);
             }
-            tx.commit().await.unwrap();
-            tx.dispose().unwrap();
+            fixture.commit_and_wait_for_idle_barrier(&tx).await;
         }
     }
 }

@@ -109,7 +109,7 @@ pub trait ITransactionManager: ITransactionVersionManager {
     /// Allocation errors are not successful null transactions; no log record is created.
     /// [Creation](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/TransactionalReplicator.cpp#L588-L624);
     /// [role capture](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/common/Transaction.cpp#L24-L79).
-    fn create_transaction(&self) -> Result<Arc<dyn Transaction>>;
+    fn create_transaction(&self) -> Result<Arc<Transaction>>;
     /// Allocate undo-capable atomic with negative identity and creation-role snapshot.
     ///
     /// Wrapper allocation/activity failures propagate; no add/commit is performed.
@@ -158,7 +158,7 @@ pub trait ITransactionManager: ITransactionVersionManager {
     /// [admission](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/loggingreplicator/TransactionManager.cpp#L328-L353).
     fn begin_transaction(
         &self,
-        transaction: &dyn Transaction,
+        transaction: &Transaction,
         metadata: Option<OperationData>,
         undo: Option<OperationData>,
         redo: Option<OperationData>,
@@ -175,7 +175,7 @@ pub trait ITransactionManager: ITransactionVersionManager {
     /// [completion](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/loggingreplicator/TransactionManager.cpp#L480-L527).
     fn begin_transaction_async(
         &self,
-        transaction: Arc<dyn Transaction>,
+        transaction: Arc<Transaction>,
         metadata: Option<OperationData>,
         undo: Option<OperationData>,
         redo: Option<OperationData>,
@@ -191,7 +191,7 @@ pub trait ITransactionManager: ITransactionVersionManager {
     /// [record admission](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/loggingreplicator/TransactionManager.cpp#L236-L260).
     fn add_operation(
         &self,
-        transaction: &dyn Transaction,
+        transaction: &Transaction,
         metadata: Option<OperationData>,
         undo: Option<OperationData>,
         redo: Option<OperationData>,
@@ -238,10 +238,7 @@ pub trait ITransactionManager: ITransactionVersionManager {
     /// layer; no timeout/token input or read-only/single-write optimization here.
     /// [End commit](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/loggingreplicator/TransactionManager.cpp#L390-L478);
     /// [completion](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/loggingreplicator/TransactionManager.cpp#L480-L527).
-    fn commit_transaction(
-        &self,
-        transaction: Arc<dyn Transaction>,
-    ) -> ApiFuture<'_, SequenceNumber>;
+    fn commit_transaction(&self, transaction: Arc<Transaction>) -> ApiFuture<'_, SequenceNumber>;
     /// Submit abort end record and await its LSN, not a transaction commit LSN.
     ///
     /// Own transaction; abort does not redo ordinary writes, while completion
@@ -249,16 +246,16 @@ pub trait ITransactionManager: ITransactionVersionManager {
     /// manages retry above this layer; observer drop is not completed abort.
     /// [Abort](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/loggingreplicator/TransactionManager.cpp#L220-L234);
     /// [end record](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/loggingreplicator/TransactionManager.cpp#L390-L478).
-    fn abort_transaction(&self, transaction: Arc<dyn Transaction>)
-        -> ApiFuture<'_, SequenceNumber>;
+    fn abort_transaction(&self, transaction: Arc<Transaction>) -> ApiFuture<'_, SequenceNumber>;
 }
 
 /// Native common/IStateProviderMap.h transactional registry operations.
 /// Missing/existing names remain errors where native specifies errors, not
 /// success-shaped None. Mutation participates in the supplied transaction.
 ///
-/// Registry names project valid nonreserved native scheme-bearing URIs to UTF-8,
-/// not a key/value store. Async names/transaction/parameters own accepted inputs;
+/// Registry names are scheme-bearing KUri strings, excluding `fabric:/StateManager`.
+/// Identity uses the original spelling without case folding or percent decoding.
+/// Async names/transaction/parameters own accepted inputs;
 /// None timeout projects native infinite. Parent-ID routing is explicit metadata.
 /// [Interface](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/common/IStateProviderMap.h#L10-L77);
 /// [access checks](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/statemanager/StateManager.cpp#L4622-L4752).
@@ -281,7 +278,7 @@ pub trait IStateProviderMap: Send + Sync + 'static {
     /// [retry admission](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/statemanager/StateManager.cpp#L4456-L4530).
     fn add(
         &self,
-        transaction: Arc<dyn Transaction>,
+        transaction: Arc<Transaction>,
         state_provider_name: String,
         state_provider_type_name: String,
         initialization_parameters: Option<OperationData>,
@@ -298,7 +295,7 @@ pub trait IStateProviderMap: Send + Sync + 'static {
     /// [prepare/admit](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/statemanager/StateManager.cpp#L4255-L4454).
     fn remove(
         &self,
-        transaction: Arc<dyn Transaction>,
+        transaction: Arc<Transaction>,
         state_provider_name: String,
         timeout: Option<Duration>,
         cancellation: Cancellation,
@@ -324,7 +321,7 @@ pub trait IStateProviderMap: Send + Sync + 'static {
     /// [write recheck](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/statemanager/StateManager.cpp#L502-L651).
     fn get_or_add(
         &self,
-        transaction: Arc<dyn Transaction>,
+        transaction: Arc<Transaction>,
         state_provider_name: String,
         state_provider_type_name: String,
         initialization_parameters: Option<OperationData>,
@@ -336,8 +333,8 @@ pub trait IStateProviderMap: Send + Sync + 'static {
 /// Native common/ITransactionChangeHandler.h synchronous callback.
 ///
 /// Ordinary transaction commit-record notification from unlock, not atomic callback
-/// or transport ACK. Native throwing void becomes Result; callback error recovery
-/// policy is not established merely by that representation.
+/// or transport ACK. The Rust processor handles a returned error as an Unlock
+/// failure; it does not change an already determined live transaction result.
 /// [Interface](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/common/ITransactionChangeHandler.h#L10-L17);
 /// [invocation](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/loggingreplicator/OperationProcessor.cpp#L618-L636).
 pub trait ITransactionChangeHandler: Send + Sync + 'static {
@@ -528,9 +525,7 @@ pub trait ITransactionalReplicator:
     ) -> Result<()>;
     /// Clear transaction callback cache, without draining already snapped handlers.
     ///
-    /// Do not assume arbitrary pre-open safety: native lower pre-processor branch
-    /// still dereferences processor afterward. Result does not invent a safe error
-    /// mapping for that source limitation.
+    /// The Rust processor exists at construction, including before Open.
     /// [Unregister](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/loggingreplicator/LoggingReplicatorImpl.cpp#L1930-L2048).
     fn unregister_transaction_change_handler(&self) -> Result<()>;
     /// Retain/replace shared registry handler; no immediate rebuild replay.

@@ -163,7 +163,7 @@ impl CheckpointIo for Io {
         self.manager.tail()
     }
     fn append(&self, record: PhysicalRecord) -> Result<()> {
-        let position = self.begin.physical_position.load(Ordering::Acquire);
+        let position = self.begin.node.physical_position.load(Ordering::Acquire);
         let receipt = self
             .manager
             .log
@@ -383,10 +383,13 @@ impl CheckpointManager {
             None,
         )?;
         let begin = Activity::new(node, manager.role() == ProcessingRole::Primary);
-        begin.physical_position.store(position, Ordering::Release);
+        begin
+            .node
+            .physical_position
+            .store(position, Ordering::Release);
         *begin.checkpoint_prepared.lock().unwrap() = Some(Completion::new());
         let coordinator = CheckpointCoordinator::with_consistency(
-            manager.directory.clone(),
+            manager.state_manager.clone(),
             Arc::new(Io {
                 lifecycle_applied: std::sync::atomic::AtomicBool::new(false),
                 manager: manager.clone(),
@@ -461,27 +464,50 @@ impl CheckpointManager {
         coordinator.abort_first_copy(activity.clone()).await;
         self.retire_checkpoint(&activity, true);
     }
+    // CheckpointManager.cpp:1763-1781. Retain the selected Begins, not their
+    // IDs. Leave the writer lock before the abort can submit an End.
+    fn abort_old(begins: Vec<Arc<RecordNode>>) {
+        drop(own(Box::pin(async move {
+            tokio::task::yield_now().await;
+            for begin in begins {
+                if let Some(transaction) = begin.primary_transaction() {
+                    let _ = transaction.system_abort();
+                }
+            }
+            Ok(())
+        })));
+    }
+
     pub(crate) fn throttle(&self) -> Result<()> {
+        // LogManager::DefaultWriteCacheSizeMB applies independently of the
+        // retained log limit and only to records requested for flush.
+        const WRITE_CACHE_BYTES: u64 = 300 << 20;
         let manager = self.manager();
-        let Some(memory) = manager.memory() else {
+        let Some(pressure) = manager.log.inner.pressure(manager.stable()) else {
             return Ok(());
         };
-        let old = {
+        if self
+            .policy
+            .should_throttle_range(pressure.head, pressure.tail)
+        {
             let pending = self.pending.lock().unwrap();
-            let log = memory.lock().unwrap();
-            if !self.policy.should_throttle(&log) {
-                return Ok(());
-            }
-            if pending.checkpoint.is_some() || pending.truncate.is_some() {
+            if pressure.blocked_head.is_some()
+                || pending.truncate.is_some()
+                || pending
+                    .checkpoint
+                    .as_ref()
+                    .is_some_and(|(_, cp)| !cp.finished.is_completed())
+            {
                 return Err(Status::ServiceTooBusy.error());
             }
-            self.policy
-                .old_transactions(log.tail_position, &manager.map, |node| {
-                    log.position_of(node)
-                })
-        };
-        if !old.is_empty() {
-            manager.transactions.abort_old(old);
+            drop(pending);
+            let old = self.policy.old_transactions(pressure.tail, &manager.map);
+            if !old.is_empty() {
+                Self::abort_old(old);
+            }
+        }
+        if pressure.pending_flush_bytes > WRITE_CACHE_BYTES {
+            return Err(Status::ServiceTooBusy.error());
         }
         Ok(())
     }
@@ -513,13 +539,7 @@ impl CheckpointManager {
         manager.index_if_needed(self.policy.index_interval())?;
         self.check_truncation()
     }
-    fn should_checkpoint(
-        &self,
-        pending: &Pending,
-        tail: u64,
-        last_begin: u64,
-        position: impl Fn(&Arc<RecordNode>) -> Option<u64>,
-    ) -> bool {
+    fn should_checkpoint(&self, pending: &Pending, tail: u64, last_begin: u64) -> bool {
         let manager = self.manager();
         if pending.cancel.is_cancelled()
             || manager.faults.is_closing()
@@ -531,12 +551,12 @@ impl CheckpointManager {
         {
             return false;
         }
-        let old = self.policy.old_transactions(tail, &manager.map, position);
+        let old = self.policy.old_transactions(tail, &manager.map);
         if old.is_empty() {
             return true;
         }
         if manager.role() == ProcessingRole::Primary {
-            manager.transactions.abort_old(old);
+            Self::abort_old(old);
         }
         false
     }
@@ -551,9 +571,7 @@ impl CheckpointManager {
             let Some(cp) = &log.completed else {
                 return Ok(None);
             };
-            if !self.should_checkpoint(&pending, log.tail_position, cp.begin_position, |node| {
-                log.position_of(node)
-            }) {
+            if !self.should_checkpoint(&pending, log.tail_position, cp.begin_position) {
                 return Ok(None);
             }
         }
@@ -575,7 +593,7 @@ impl CheckpointManager {
         };
         let tail = writer.tail_position();
         if let Some(last_begin) = last_begin {
-            if !self.should_checkpoint(&pending, tail, last_begin, position) {
+            if !self.should_checkpoint(&pending, tail, last_begin) {
                 return Ok(None);
             }
         } else if pending.cancel.is_cancelled()
@@ -733,39 +751,41 @@ impl CheckpointManager {
     }
     pub(crate) async fn block_secondary(&self) {
         let manager = self.manager();
-        if let Some(memory) = manager.memory() {
-            let memory = memory.lock().unwrap();
-            if memory.completed.is_none() || !self.policy.should_throttle(&memory) {
-                return;
-            }
-        } else if !manager.log.inner.should_throttle_secondary() {
+        let stable = manager.stable();
+        let Some(pressure) = manager.log.inner.pressure(stable) else {
+            return;
+        };
+        if !pressure.has_checkpoint
+            || !self
+                .policy
+                .should_throttle_range(pressure.head, pressure.tail)
+        {
             return;
         }
-        let (checkpoint, trunc) = {
+        // SF LogTruncationManager.cpp:106-165 selects the checkpoint first,
+        // even when it still needs another barrier to become stable.
+        let operation = {
             let pending = self.pending.lock().unwrap();
-            let checkpoint = pending.checkpoint.as_ref().map(|(_, a)| a.clone());
-            let trunc = if checkpoint.is_none() {
-                pending.truncate.clone()
-            } else {
-                None
-            };
-            (checkpoint, trunc)
+            pending
+                .checkpoint
+                .as_ref()
+                .filter(|(_, cp)| !cp.finished.is_completed())
+                .map(|(_, cp)| (cp.lsn, cp.finished.clone()))
+                .or_else(|| pending.truncate.as_ref().map(|t| (t.lsn, t.done.clone())))
         };
-        if let Some(cp) = checkpoint {
-            if cp.lsn > manager.stable() {
+        if let Some((lsn, done)) = operation {
+            if lsn > stable {
                 return;
             }
             #[cfg(test)]
             self.secondary_blocked.complete(Ok(()));
-            let _ = cp.finished.wait().await;
-        }
-        if let Some(trunc) = trunc {
-            if trunc.lsn > manager.stable() {
-                return;
-            }
+            let _ = done.wait().await;
+        } else if let Some(head) = pressure.blocked_head.filter(|&(lsn, _)| lsn <= stable) {
             #[cfg(test)]
             self.secondary_blocked.complete(Ok(()));
-            let _ = trunc.done.wait().await;
+            // Wait for the head marker and earlier readers, not the next
+            // nonempty write that publishes KTL reclamation.
+            let _ = manager.log.inner.wait_for_head(head, &manager.faults).await;
         }
     }
 }
