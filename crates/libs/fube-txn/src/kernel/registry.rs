@@ -12,7 +12,7 @@ use super::{
     registry_codec::{self, ApplyType, InsertRedo, Metadata, RegistryOperation, RegistryPacket},
     state_manager::StateManager,
     status::Status,
-    transaction::own,
+    transaction::{own, KernelTransaction},
 };
 use crate::*;
 use std::{
@@ -28,6 +28,15 @@ pub(crate) struct RegistrySettings {
 struct Enumerator {
     entries: Vec<StateProviderEntry>,
     cursor: Mutex<Option<usize>>,
+}
+impl Enumerator {
+    fn snapshot(mut entries: Vec<StateProviderEntry>) -> Arc<dyn IStateProviderEnumerator> {
+        entries.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
+        Arc::new(Self {
+            entries,
+            cursor: Mutex::new(None),
+        })
+    }
 }
 impl IStateProviderEnumerator for Enumerator {
     fn current(&self) -> Result<StateProviderEntry> {
@@ -46,6 +55,7 @@ impl IStateProviderEnumerator for Enumerator {
 }
 pub(crate) struct Registry {
     weak: Weak<Self>,
+    change_handler: Mutex<Option<Arc<dyn IStateManagerChangeHandler>>>,
     state_manager: OnceLock<Weak<StateManager>>,
     pub(super) metadata: Arc<MetadataManager>,
     pub(super) durable: OnceLock<Arc<DurableRegistry>>,
@@ -113,6 +123,7 @@ impl Registry {
         let metadata = MetadataManager::new(metadata, providers)?;
         Ok(Arc::new_cyclic(|weak| Self {
             weak: weak.clone(),
+            change_handler: Mutex::default(),
             state_manager: OnceLock::new(),
             durable: OnceLock::new(),
             #[cfg(test)]
@@ -126,6 +137,47 @@ impl Registry {
         self.state_manager
             .set(Arc::downgrade(manager))
             .expect("new state manager");
+    }
+    pub(super) fn set_change_handler(&self, handler: Option<Arc<dyn IStateManagerChangeHandler>>) {
+        let _previous = std::mem::replace(&mut *self.change_handler.lock().unwrap(), handler);
+    }
+    pub(super) fn notify_rebuilt(
+        &self,
+        entries: impl FnOnce() -> Result<Vec<StateProviderEntry>>,
+    ) -> Result<()> {
+        let handler = self.change_handler.lock().unwrap().clone();
+        if let Some(handler) = handler {
+            let source = self.state_manager()?.replicator()?;
+            handler.on_rebuilt(source.as_ref(), Enumerator::snapshot(entries()?).as_ref())?;
+        }
+        Ok(())
+    }
+    pub(super) fn notify_change(
+        &self,
+        transaction: &dyn TransactionBase,
+        action: ApplyType,
+        parent: i64,
+        provider: impl FnOnce() -> Result<Arc<dyn IStateProvider2>>,
+    ) -> Result<()> {
+        if parent != 0 {
+            return Ok(());
+        }
+        let handler = self.change_handler.lock().unwrap().clone();
+        if let Some(handler) = handler {
+            let source = self.state_manager()?.replicator()?;
+            let tx = KernelTransaction::for_notification(transaction)?;
+            let provider = provider()?;
+            let name = provider.get_name();
+            match action {
+                ApplyType::Insert => {
+                    handler.on_added(source.as_ref(), tx, name, provider.as_ref())?
+                }
+                ApplyType::Delete => {
+                    handler.on_removed(source.as_ref(), tx, name, provider.as_ref())?
+                }
+            }
+        }
+        Ok(())
     }
     fn logging(&self) -> Result<Arc<LoggingReplicator>> {
         self.metadata.directory()?.manager()
@@ -190,17 +242,18 @@ impl Registry {
         directory: &super::provider::ProviderDirectory,
         parents_only: bool,
     ) -> Result<Arc<dyn IStateProviderEnumerator>> {
-        let rows = self.rows();
-        let mut entries = rows
+        Ok(Enumerator::snapshot(self.entries(directory, parents_only)?))
+    }
+    fn entries(
+        &self,
+        directory: &super::provider::ProviderDirectory,
+        parents_only: bool,
+    ) -> Result<Vec<StateProviderEntry>> {
+        self.rows()
             .into_iter()
             .filter(|row| row.mode == ProviderMode::Active && (!parents_only || row.parent == 0))
             .map(|row| Ok((row.name, directory.entry(row.id)?.provider)))
-            .collect::<Result<Vec<_>>>()?;
-        entries.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
-        Ok(Arc::new(Enumerator {
-            entries,
-            cursor: Mutex::new(None),
-        }))
+            .collect()
     }
     fn new_row(
         id: i64,
@@ -689,7 +742,7 @@ impl LocalStateCallbacks for Registry {
             }
             #[cfg(test)]
             self.events.lock().unwrap().push("registry-end");
-            Ok(())
+            self.notify_rebuilt(|| self.entries(self.metadata.directory()?.as_ref(), true))
         })
     }
 }
@@ -737,18 +790,24 @@ impl RegistryCallbacks for Registry {
                     return Err(Status::InvalidParameter.error());
                 }
                 let commit = transaction.get_commit_sequence_number();
-                if let Some(provider) = self.metadata.undo(&op, lsn, commit)? {
+                let (parent, provider) = self.metadata.undo(&op, lsn, commit)?;
+                let action = if op.kind == ApplyType::Delete {
                     provider
                         .change_role(ReplicaRole::IdleSecondary, Cancellation::default())
                         .await?;
-                }
+                    ApplyType::Insert
+                } else {
+                    ApplyType::Delete
+                };
+                self.notify_change(transaction.as_ref(), action, parent, || Ok(provider))?;
                 return Ok(None);
             }
             let change = Change::decode(op, data.as_ref(), lsn)?;
             let id = transaction.get_transaction_id();
             if context == ApplyContext::PrimaryRedo {
                 // Primary name locks already belong to the SDK transaction until Dispose.
-                self.apply_change(change, context, id).await?;
+                self.apply_change(change, context, transaction.as_ref())
+                    .await?;
                 return Ok(None);
             }
             let commit = transaction.get_commit_sequence_number();
@@ -766,7 +825,10 @@ impl RegistryCallbacks for Registry {
             // The name may have changed while acquiring. Only a successful
             // mutation transfers this context to OperationProcessor::Unlock.
             let result = match self.metadata.replayed(&change, commit) {
-                Ok(false) => self.apply_change(change, context, id).await,
+                Ok(false) => {
+                    self.apply_change(change, context, transaction.as_ref())
+                        .await
+                }
                 Ok(true) => {
                     self.metadata.release(&lock, true)?;
                     return Ok(None);
@@ -816,17 +878,33 @@ impl Registry {
         &self,
         change: Change,
         context: ApplyContext,
-        id: TransactionId,
+        transaction: &dyn TransactionBase,
     ) -> Result<()> {
-        match change {
-            Change::Delete(op, lsn) => self.metadata.soft_delete(&op, lsn),
-            Change::Insert(row) => match context {
-                ApplyContext::PrimaryRedo => self.primary_insert(row, id).await,
-                ApplyContext::SecondaryRedo => self.secondary_insert(row).await,
-                ApplyContext::RecoveryRedo => self.state_manager()?.recover_insert(row).await,
-                _ => Err(Status::NotImplemented.error()),
-            },
-        }
+        let (action, id, parent) = match change {
+            Change::Delete(op, lsn) => (
+                ApplyType::Delete,
+                op.id,
+                self.metadata.soft_delete(&op, lsn)?,
+            ),
+            Change::Insert(row) => {
+                let (id, parent) = (row.id, row.parent);
+                match context {
+                    ApplyContext::PrimaryRedo => {
+                        self.primary_insert(row, transaction.get_transaction_id())
+                            .await?
+                    }
+                    ApplyContext::SecondaryRedo => self.secondary_insert(row).await?,
+                    ApplyContext::RecoveryRedo => {
+                        return self.state_manager()?.recover_insert(row, transaction).await
+                    }
+                    _ => return Err(Status::NotImplemented.error()),
+                }
+                (ApplyType::Insert, id, parent)
+            }
+        };
+        self.notify_change(transaction, action, parent, || {
+            Ok(self.metadata.directory()?.entry(id)?.provider)
+        })
     }
     async fn primary_insert(&self, row: Metadata, transaction: i64) -> Result<()> {
         let manager = self.state_manager()?;

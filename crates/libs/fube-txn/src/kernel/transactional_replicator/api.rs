@@ -261,21 +261,27 @@ impl ITransactionalReplicator for TransactionalReplicator {
     }
     fn register_transaction_change_handler(
         &self,
-        _: Arc<dyn ITransactionChangeHandler>,
+        handler: Arc<dyn ITransactionChangeHandler>,
     ) -> Result<()> {
-        Err(Status::NotImplemented.error())
+        self.logging.operations.set_change_handler(Some(handler));
+        Ok(())
     }
     fn unregister_transaction_change_handler(&self) -> Result<()> {
-        Err(Status::NotImplemented.error())
+        self.logging.operations.set_change_handler(None);
+        Ok(())
     }
     fn register_state_manager_change_handler(
         &self,
-        _: Arc<dyn IStateManagerChangeHandler>,
+        handler: Arc<dyn IStateManagerChangeHandler>,
     ) -> Result<()> {
-        Err(Status::NotImplemented.error())
+        self.state_manager
+            .registry
+            .set_change_handler(Some(handler));
+        Ok(())
     }
     fn unregister_state_manager_change_handler(&self) -> Result<()> {
-        Err(Status::NotImplemented.error())
+        self.state_manager.registry.set_change_handler(None);
+        Ok(())
     }
     fn backup(&self, _: Arc<dyn IBackupCallbackHandler>) -> ApiFuture<'_, BackupInfo> {
         Box::pin(async { Err(Status::NotImplemented.error()) })

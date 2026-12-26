@@ -213,6 +213,32 @@ owner. The immutable record, transaction ID, creation role and chain links
 remain available for stable bookkeeping and copy. Thus retained log history
 alone cannot exhaust the 16 live owners before the first checkpoint.
 
+### Change handlers
+
+The [replicator](../../crates/libs/fube-txn/src/replicator.rs) accepts one
+transaction handler and one State Manager handler. Registering replaces
+the previous handler without replay. Register before Open to observe cold
+recovery. Each synchronous call borrows the original source and captures
+the handler without holding its registration lock. Unregister does not
+drain in-flight callbacks, and a handler can unregister itself.
+
+- **State Manager:** `on_added` and `on_removed` report only roots during
+  registry Apply, before Unlock. Duplicate redo is silent. False-progress
+  undo reports the inverse change on the retained provider. Recovery sends
+  `on_rebuilt` for the active roots of an existing checkpoint after Initialize
+  but before provider Open, not when creating the initial empty checkpoint.
+  Recovery Add also precedes provider Open. Full copy rebuilds the root
+  enumeration at local registry End, before individual provider End callbacks.
+  Errors fail the corresponding Apply, recovery or copy operation.
+- **Transactions:** `on_transaction_committed` follows the context Unlock
+  loop for a single-operation Begin or committed End, once per decision.
+  It does not fire for read-only transactions, aborts, undo or failed Unlock.
+  A decision in the recovered or copied range can notify even when a
+  checkpoint covers its Apply. Like `OperationProcessor.cpp:366-636`, this
+  is not a guarantee of successful client Commit. A callback error follows
+  the Unlock service-error path without rewriting a live transaction result;
+  during recovery it fails Open without reporting a partition fault.
+
 ## Replica lifecycle and promotion
 
 Open, ChangeRole, Close and Abort enter V1 first. A lower failure skips the
@@ -951,8 +977,7 @@ Rust does not rescale explicit settings or guarantee progress at exhaustion:
 pending transactions and pinned readers can still prevent reclamation.
 
 Unsupported in the runtime: atomic and redo-only execution, managed formats,
-backup/restore, public transaction and state-manager change handlers, and
-Reliable Collections.
+backup/restore and Reliable Collections.
 [Dictionary notifications](FubeStore.md#dictionary-change-notifications) are
 provider callbacks, not replicator change handlers. The model-host failover
 tests do not establish native SF deployment or data-loss recovery.

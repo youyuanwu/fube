@@ -221,12 +221,15 @@ impl ProviderDirectory {
         *self.role.lock().expect("directory role poisoned") = role;
     }
     pub(super) fn manager(&self) -> Result<Arc<LoggingReplicator>> {
+        self.bound_manager()
+            .ok_or_else(|| Status::ObjectClosed.error())
+    }
+    pub(super) fn bound_manager(&self) -> Option<Arc<LoggingReplicator>> {
         self.manager
             .lock()
             .expect("directory binding poisoned")
             .as_ref()
             .and_then(Weak::upgrade)
-            .ok_or_else(|| Status::ObjectClosed.error())
     }
     pub(crate) fn set_mode(
         &self,

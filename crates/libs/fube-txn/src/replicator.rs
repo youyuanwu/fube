@@ -336,8 +336,8 @@ pub trait IStateProviderMap: Send + Sync + 'static {
 /// Native common/ITransactionChangeHandler.h synchronous callback.
 ///
 /// Ordinary transaction commit-record notification from unlock, not atomic callback
-/// or transport ACK. Native throwing void becomes Result; callback error recovery
-/// policy is not established merely by that representation.
+/// or transport ACK. The Rust processor handles a returned error as an Unlock
+/// failure; it does not change an already determined live transaction result.
 /// [Interface](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/common/ITransactionChangeHandler.h#L10-L17);
 /// [invocation](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/loggingreplicator/OperationProcessor.cpp#L618-L636).
 pub trait ITransactionChangeHandler: Send + Sync + 'static {
@@ -528,9 +528,7 @@ pub trait ITransactionalReplicator:
     ) -> Result<()>;
     /// Clear transaction callback cache, without draining already snapped handlers.
     ///
-    /// Do not assume arbitrary pre-open safety: native lower pre-processor branch
-    /// still dereferences processor afterward. Result does not invent a safe error
-    /// mapping for that source limitation.
+    /// The Rust processor exists at construction, including before Open.
     /// [Unregister](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/loggingreplicator/LoggingReplicatorImpl.cpp#L1930-L2048).
     fn unregister_transaction_change_handler(&self) -> Result<()>;
     /// Retain/replace shared registry handler; no immediate rebuild replay.

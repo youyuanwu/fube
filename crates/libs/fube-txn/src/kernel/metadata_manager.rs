@@ -779,7 +779,7 @@ impl MetadataManager {
         }
     }
 
-    pub(super) fn soft_delete(&self, op: &RegistryOperation, lsn: i64) -> Result<()> {
+    pub(super) fn soft_delete(&self, op: &RegistryOperation, lsn: i64) -> Result<i64> {
         let directory = self.directory()?;
         let mut state = self.state.lock().unwrap();
         let row = state
@@ -790,7 +790,7 @@ impl MetadataManager {
         row.mode = ProviderMode::DelayDelete;
         row.delete_lsn = lsn;
         directory.set_mode(op.id, ProviderMode::DelayDelete, None);
-        Ok(())
+        Ok(row.parent)
     }
 
     // StateManager.cpp:1957-2042. Undoing a delete restores the same instance,
@@ -800,7 +800,7 @@ impl MetadataManager {
         op: &RegistryOperation,
         lsn: i64,
         commit: i64,
-    ) -> Result<Option<Arc<dyn IStateProvider2>>> {
+    ) -> Result<(i64, Arc<dyn IStateProvider2>)> {
         let directory = self.directory()?;
         let mut state = self.state.lock().unwrap();
         if state
@@ -819,12 +819,11 @@ impl MetadataManager {
         if entry.mode != row.mode {
             return Err(Status::InvalidOperation.error());
         }
-        let restored = match op.kind {
+        match op.kind {
             ApplyType::Insert
                 if row.mode == ProviderMode::Active && [lsn, commit].contains(&row.create_lsn) =>
             {
                 row.mode = ProviderMode::Stale;
-                None
             }
             ApplyType::Delete
                 if row.mode == ProviderMode::DelayDelete
@@ -832,12 +831,11 @@ impl MetadataManager {
             {
                 row.mode = ProviderMode::Active;
                 row.delete_lsn = -1;
-                Some(entry.provider)
             }
             _ => return Err(Status::InvalidParameter.error()),
         };
         directory.set_mode(op.id, row.mode, None);
-        Ok(restored)
+        Ok((row.parent, entry.provider))
     }
 
     pub(super) fn pending_provider(

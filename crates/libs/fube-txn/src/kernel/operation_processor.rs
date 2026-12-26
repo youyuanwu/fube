@@ -16,11 +16,12 @@ use super::{
 };
 use crate::{
     internal::IStateProviderManager, storage::RecoveryOperation, ApplyContext, Error,
-    OperationContext, OperationData, Result, SequenceNumber, TransactionBase,
+    ITransactionChangeHandler, ITransactionalReplicator, OperationContext, OperationData, Result,
+    SequenceNumber, TransactionBase,
 };
 use std::sync::{
     atomic::{AtomicI64, Ordering},
-    Arc, Mutex, OnceLock,
+    Arc, Mutex, OnceLock, Weak,
 };
 use tokio::sync::Notify;
 
@@ -147,6 +148,8 @@ impl FaultState {
 pub(super) type CommitCallback = Arc<dyn Fn(Arc<dyn crate::TransactionBase>) + Send + Sync>;
 
 pub(super) struct OperationProcessor {
+    replicator: Option<Weak<dyn ITransactionalReplicator>>,
+    change_handler: Mutex<Option<Arc<dyn ITransactionChangeHandler>>>,
     directory: Arc<ProviderDirectory>,
     map: Arc<TransactionMap>,
     role: Mutex<ProcessingRole>,
@@ -168,7 +171,7 @@ struct StreamedContexts<'a> {
 }
 
 struct Applied {
-    _transaction: Arc<KernelTransaction>,
+    transaction: Arc<KernelTransaction>,
     context: Option<Arc<dyn OperationContext>>,
 }
 
@@ -201,10 +204,13 @@ impl OperationProcessor {
         map: Arc<TransactionMap>,
         role: ProcessingRole,
         tail: SequenceNumber,
+        replicator: Option<Weak<dyn ITransactionalReplicator>>,
     ) -> Self {
         let last_barrier = Arc::new(AtomicI64::new(tail));
         let sample = last_barrier.clone();
         Self {
+            replicator,
+            change_handler: Mutex::default(),
             directory,
             map,
             role: Mutex::new(role),
@@ -216,6 +222,46 @@ impl OperationProcessor {
             #[cfg(test)]
             commit_callback: Mutex::default(),
         }
+    }
+
+    pub(super) fn set_change_handler(&self, handler: Option<Arc<dyn ITransactionChangeHandler>>) {
+        let _previous = std::mem::replace(&mut *self.change_handler.lock().unwrap(), handler);
+    }
+
+    fn notify_commit(
+        &self,
+        decision: impl FnOnce() -> Result<Arc<dyn TransactionBase>>,
+    ) -> Result<()> {
+        let handler = self.change_handler.lock().unwrap().clone();
+        if let Some(handler) = handler {
+            let source = self
+                .replicator
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .ok_or_else(|| Status::ObjectClosed.error())?;
+            handler.on_transaction_committed(
+                source.as_ref(),
+                KernelTransaction::for_notification(decision()?.as_ref())?,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn notify_covered_commit(
+        directory: &ProviderDirectory,
+        id: crate::TransactionId,
+    ) -> Result<()> {
+        if let Some(manager) = directory.bound_manager() {
+            manager
+                .operations
+                .notify_commit(|| Ok(KernelTransaction::replay_object(id)))
+                .map_err(|error| {
+                    directory
+                        .faults
+                        .process_service_error(ProcessingRole::Recovery, error)
+                })?;
+        }
+        Ok(())
     }
 
     pub(super) fn role(&self) -> ProcessingRole {
@@ -329,8 +375,10 @@ impl OperationProcessor {
             role,
             pending: Vec::new(),
         };
+        let mut single = false;
         for item in batch {
             let item = item?;
+            single = item.lsn == item.commit_lsn;
             let transaction = KernelTransaction::replay_object(item.transaction_id);
             let returned = Self::apply_operation(
                 directory,
@@ -348,11 +396,30 @@ impl OperationProcessor {
             .await
             .map_err(|error| directory.faults.process_service_error(role, error))?;
             contexts.pending.push(Applied {
-                _transaction: transaction,
+                transaction,
                 context: returned,
             });
         }
-        contexts.unlock()
+        let last = contexts.pending.last().map(|item| item.transaction.clone());
+        contexts.unlock()?;
+        if context == ApplyContext::RecoveryRedo {
+            if let (Some(last), Some(manager)) = (last, directory.bound_manager()) {
+                // A multi-operation End has its own transaction, distinct
+                // from each decoded constituent passed to Apply.
+                manager
+                    .operations
+                    .notify_commit(|| {
+                        if single {
+                            return Ok(last);
+                        }
+                        let end = KernelTransaction::replay_object(last.get_transaction_id());
+                        end.set_commit_sequence_number(last.get_commit_sequence_number())?;
+                        Ok(end)
+                    })
+                    .map_err(|error| directory.faults.process_service_error(role, error))?;
+            }
+        }
+        Ok(())
     }
 
     async fn apply(&self, node: &Arc<RecordNode>, role: ProcessingRole) -> Result<()> {
@@ -441,15 +508,21 @@ impl OperationProcessor {
                 false,
             )?;
         }
-        #[cfg(test)]
         if node.record().is_commit() {
-            self.notifications.lock().unwrap().push((
-                node.transaction_id().expect("transaction notification"),
-                node.lsn(),
-            ));
-            let callback = self.commit_callback.lock().unwrap().clone();
-            if let Some(callback) = callback {
-                callback(node.transaction().expect("notification owns transaction"));
+            self.notify_commit(|| {
+                node.transaction()
+                    .ok_or_else(|| Status::InvalidOperation.error())
+            })?;
+            #[cfg(test)]
+            {
+                self.notifications.lock().unwrap().push((
+                    node.transaction_id().expect("transaction notification"),
+                    node.lsn(),
+                ));
+                let callback = self.commit_callback.lock().unwrap().clone();
+                if let Some(callback) = callback {
+                    callback(node.transaction().expect("notification owns transaction"));
+                }
             }
         }
         Ok(())

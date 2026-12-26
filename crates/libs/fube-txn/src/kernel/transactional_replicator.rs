@@ -402,7 +402,7 @@ impl TransactionalReplicator {
         self.open_for_callbacks();
         // Abort failed callbacks before releasing either exclusive lock.
         state
-            .recover_providers(&plan)
+            .recover_providers(&plan, !files.initialized_empty)
             .await
             .inspect_err(|_| self.abort_open())?;
 

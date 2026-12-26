@@ -239,6 +239,7 @@ impl LoggingReplicator {
             map.clone(),
             role,
             tail,
+            replicator.clone(),
         ));
         let faults = directory.faults.clone();
         let manager = Arc::new_cyclic(|self_weak| Self {

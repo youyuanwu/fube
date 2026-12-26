@@ -291,7 +291,7 @@ impl RecoveryPlan<'_> {
                         transaction_id,
                         single: true,
                         operation,
-                    } if !covered => (transaction_id, Some(operation), Vec::new()),
+                    } => (transaction_id, Some(operation), Vec::new()),
                     Begin {
                         transaction_id,
                         single: false,
@@ -313,7 +313,7 @@ impl RecoveryPlan<'_> {
                         committed,
                     } => {
                         let chain = pending.remove(&transaction_id);
-                        if !committed || covered {
+                        if !committed || (covered && chain.is_none()) {
                             return None;
                         }
                         let Some(chain) = chain else {
@@ -327,8 +327,12 @@ impl RecoveryPlan<'_> {
                     reader: self.reader,
                     transaction_id,
                     commit_lsn: record.lsn,
-                    single,
-                    positions: Positions::Redo(positions.into_iter()),
+                    single: if covered { None } else { single },
+                    positions: if covered {
+                        Positions::Covered
+                    } else {
+                        Positions::Redo(positions.into_iter())
+                    },
                 }))
             })
     }
@@ -337,6 +341,9 @@ impl RecoveryPlan<'_> {
 // Forward replay collects positions until End; undo follows parent links
 // directly, including any constituents before the retained tail.
 enum Positions {
+    // A decision inside the replay range can be eligible for Unlock
+    // notification without having any provider operations to redo.
+    Covered,
     Redo(std::vec::IntoIter<u64>),
     Undo(Option<u64>),
 }
@@ -349,6 +356,12 @@ pub(crate) struct ReplayBatch<'a> {
     positions: Positions,
 }
 
+impl ReplayBatch<'_> {
+    pub(crate) fn covered_transaction(&self) -> Option<TransactionId> {
+        matches!(self.positions, Positions::Covered).then_some(self.transaction_id)
+    }
+}
+
 impl Iterator for ReplayBatch<'_> {
     type Item = Result<RecoveryOperation>;
 
@@ -357,6 +370,7 @@ impl Iterator for ReplayBatch<'_> {
             Ok((self.commit_lsn, operation))
         } else {
             let position = match &mut self.positions {
+                Positions::Covered => return None,
                 Positions::Redo(chain) => chain.next()?,
                 Positions::Undo(parent) => parent.take()?,
             };

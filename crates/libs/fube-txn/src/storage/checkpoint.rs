@@ -15,6 +15,7 @@ use uuid::Uuid;
 /// Holds an exclusive advisory lock on an existing, trusted replica directory.
 pub struct StateManagerCheckpoint {
     files: CheckpointFiles,
+    pub(crate) initialized_empty: bool,
     partition: Uuid,
     replica: i64,
     begin: u64,
@@ -68,6 +69,7 @@ impl StateManagerCheckpoint {
         let info = plan.info();
         let mut checkpoint = Self {
             files: Self::open_files(directory)?,
+            initialized_empty: false,
             partition,
             replica,
             begin: info.begin_checkpoint,
@@ -91,6 +93,7 @@ impl StateManagerCheckpoint {
             checkpoint.read(path, 0..=previous_max)?;
         }
         if current.is_none() && backup.is_none() && lsn == 0 {
+            checkpoint.initialized_empty = true;
             if temporary.is_none() {
                 checkpoint
                     .files

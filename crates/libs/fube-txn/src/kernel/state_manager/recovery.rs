@@ -6,10 +6,10 @@
 
 use super::{Metadata, Provider, ProviderDirectory, ProviderMode, Registry, StateManager};
 use crate::{
-    kernel::operation_processor::OperationProcessor,
+    kernel::{operation_processor::OperationProcessor, registry_codec::ApplyType},
     storage::{CheckpointFiles, RecoveryPlan, StateManagerCheckpoint},
     ApplyContext, Cancellation, Error, IStateProvider2, IStateProvider2Factory,
-    ITransactionalReplicator, ProviderWorker, Result,
+    ITransactionalReplicator, ProviderWorker, Result, TransactionBase,
 };
 use std::{path::Path, sync::Arc};
 use uuid::Uuid;
@@ -55,7 +55,10 @@ impl RecoveredProviders {
             _checkpoint: checkpoint,
             _replicator: replicator,
         };
-        recovered.manager.recover_providers(plan).await?;
+        recovered
+            .manager
+            .recover_providers(plan, !recovered._checkpoint.initialized_empty)
+            .await?;
         Ok(recovered)
     }
 
@@ -93,7 +96,8 @@ impl StateManager {
         self.registry.metadata.restore(rows)?;
         let mut worker = self.worker.clone();
         worker.removing_state = true;
-        self.restore_checkpoint(false, &worker).await?;
+        self.restore_checkpoint(false, files.current()?.is_some(), &worker)
+            .await?;
         Ok(Some(files))
     }
 
@@ -130,16 +134,25 @@ impl StateManager {
         Ok(())
     }
 
-    pub(in crate::kernel) async fn recover_providers(&self, plan: &RecoveryPlan<'_>) -> Result<()> {
+    pub(in crate::kernel) async fn recover_providers(
+        &self,
+        plan: &RecoveryPlan<'_>,
+        rebuilt: bool,
+    ) -> Result<()> {
         let mut worker = self.worker.clone();
         worker.completing_copy = plan.completing_first_checkpoint()?;
-        self.restore_checkpoint(plan.info().complete_checkpoint.is_none(), &worker)
+        self.restore_checkpoint(plan.info().complete_checkpoint.is_none(), rebuilt, &worker)
             .await?;
         for batch in plan.commits() {
+            let batch = batch?;
+            if let Some(id) = batch.covered_transaction() {
+                OperationProcessor::notify_covered_commit(&self.directory, id)?;
+                continue;
+            }
             OperationProcessor::process_streamed_batch(
                 &self.directory,
                 ApplyContext::RecoveryRedo,
-                batch?,
+                batch,
             )
             .await?;
             if self.registry.metadata.has_staged() {
@@ -164,7 +177,12 @@ impl StateManager {
         self.stage(row, provider)
     }
 
-    async fn restore_checkpoint(&self, complete: bool, worker: &ProviderWorker) -> Result<()> {
+    async fn restore_checkpoint(
+        &self,
+        complete: bool,
+        rebuilt: bool,
+        worker: &ProviderWorker,
+    ) -> Result<()> {
         let mut rows = self.registry.rows();
         rows.sort_by(|a, b| b.name.encode_utf16().cmp(a.name.encode_utf16()));
         let mut tree = Vec::new();
@@ -175,6 +193,17 @@ impl StateManager {
             return Err(Error::InvalidInput(
                 "incomplete checkpoint provider hierarchy",
             ));
+        }
+        // StateManager.cpp:3576. Subscribers can attach provider handlers
+        // before the providers themselves open and recover.
+        if rebuilt {
+            self.registry.notify_rebuilt(|| {
+                Ok(tree
+                    .iter()
+                    .filter(|(row, _)| row.parent == 0 && row.mode == ProviderMode::Active)
+                    .map(|(row, provider)| (row.name.clone(), provider.clone()))
+                    .collect())
+            })?;
         }
         for (row, provider) in &tree {
             self.open_tracked(row, provider, Cancellation::default())
@@ -212,11 +241,19 @@ impl StateManager {
         Ok(())
     }
 
-    pub(in crate::kernel) async fn recover_insert(&self, row: Metadata) -> Result<()> {
+    pub(in crate::kernel) async fn recover_insert(
+        &self,
+        row: Metadata,
+        transaction: &dyn TransactionBase,
+    ) -> Result<()> {
         Registry::validate_name(&row.name)?;
         let metadata = &self.registry.metadata;
         metadata.check_recovery_insert(&row)?;
         for (row, provider) in self.stage_recovered(row, &self.worker)? {
+            self.registry
+                .notify_change(transaction, ApplyType::Insert, row.parent, || {
+                    Ok(provider.clone())
+                })?;
             self.open_tracked(&row, &provider, Cancellation::default())
                 .await?;
             metadata.observe_id(row.id);

@@ -64,6 +64,10 @@ impl Disk {
     }
 
     fn interrupted_with_points(partition: Uuid, point: impl Fn(i64) -> Operation) -> Self {
+        Self::interrupted_log(partition, point, false)
+    }
+
+    fn interrupted_log(partition: Uuid, point: impl Fn(i64) -> Operation, covered: bool) -> Self {
         let disk = Self::empty(partition);
         let folder = disk.state();
         fs::create_dir(&folder).unwrap();
@@ -115,6 +119,15 @@ impl Disk {
             })
             .unwrap();
         writer.append(RecordData::Barrier(3)).unwrap();
+        if covered {
+            writer
+                .append(RecordData::Begin {
+                    transaction_id: 16,
+                    single: true,
+                    operation: point(4),
+                })
+                .unwrap();
+        }
         let mut vector = crate::kernel::memory_log::zero_vector();
         vector.push(ProgressEntry {
             epoch: EPOCH,
@@ -137,7 +150,7 @@ impl Disk {
             .append(RecordData::EndCheckpoint {
                 begin: begin.position,
                 head: writer.head(),
-                stable: 4,
+                stable: begin.lsn,
             })
             .unwrap();
         writer
@@ -193,8 +206,8 @@ impl Disk {
         PhysicalLogReader::new(log.recovered_logical_stream(stream).unwrap())
     }
 
-    async fn recover(&self, f: &Fixture) -> Result<Arc<TransactionalReplicator>> {
-        let replicator = TransactionalReplicator::new(
+    fn existing(&self, f: &Fixture) -> Result<Arc<TransactionalReplicator>> {
+        TransactionalReplicator::new(
             f.runtime.get_stateful_partition(),
             f.runtime.native.clone(),
             RuntimeConfig {
@@ -208,7 +221,11 @@ impl Disk {
                 storage: RuntimeStorage::Ktl(OpenMode::Existing),
                 data_loss: Arc::new(DataLoss),
             },
-        )?;
+        )
+    }
+
+    async fn recover(&self, f: &Fixture) -> Result<Arc<TransactionalReplicator>> {
+        let replicator = self.existing(f)?;
         replicator.open(Cancellation::default()).await?;
         let manager = &replicator.logging;
         manager.lower.script([manager
@@ -1920,6 +1937,45 @@ async fn recovered_registry_mutations_survive_reopen() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn change_handlers_rebuild_before_open_then_notify_once_per_recovered_commit() {
+    let f = Fixture::start().await;
+    let disk = Disk::interrupted_log(f.runtime.identity().0, point, true);
+    let inserted = Registry::new_row(8, "fabric:/next".into(), "fixture".into(), None, 0);
+    disk.replace_provider(&inserted);
+    let replica = disk.existing(&f).unwrap();
+    f.providers.subscribe(replica.as_ref());
+    replica.open(Cancellation::default()).await.unwrap();
+    assert_eq!(
+        f.providers.changes(),
+        [
+            (NAME.into(), "rebuilt".into()),
+            (String::new(), "commit".into()), // Covered by the checkpoint, but in the replay range.
+            (String::new(), "commit".into()),
+            (String::new(), "commit".into()),
+            (NAME.into(), "removed".into()),
+            (String::new(), "commit".into()),
+            (inserted.name.clone(), "added".into()),
+            (String::new(), "commit".into()),
+        ]
+    );
+    let provider = f.providers.state.lock().unwrap().objects[NAME].clone();
+    assert!(provider.point.versions(4).is_empty());
+    let events = f.providers.state.lock().unwrap().events.clone();
+    for (name, event) in [(NAME, "rebuilt"), (&inserted.name, "added")] {
+        let position = |kind: &str| {
+            events
+                .iter()
+                .position(|(n, k)| n == name && k == kind)
+                .unwrap()
+        };
+        assert!(position("initialize") < position(event));
+        assert!(position(event) < position("open"));
+    }
+    close_recovered(&replica).await;
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn durable_rollback_restores_registry_before_undoing_checkpoint_spanning_redo() {
     use crate::kernel::{
         callback_tests::operation,
@@ -1934,6 +1990,8 @@ async fn durable_rollback_restores_registry_before_undoing_checkpoint_spanning_r
     let inserted = Registry::new_row(8, "fabric:/discard".into(), "fixture".into(), None, 0);
     let stream = disk.replace_provider(&inserted);
     let replica = disk.recover(&f).await.unwrap();
+    let changes = Factory::new();
+    changes.subscribe(replica.as_ref());
     let manager = &replica.logging;
     manager.set_role(ReplicaRole::IdleSecondary);
     let registry = &replica.state_manager.registry;
@@ -1966,6 +2024,13 @@ async fn durable_rollback_restores_registry_before_undoing_checkpoint_spanning_r
     SecondaryDrainManager::truncate_tail(&replica, packet(5))
         .await
         .unwrap();
+    assert_eq!(
+        changes.changes(),
+        [
+            (inserted.name.clone(), "removed".into()),
+            (NAME.into(), "added".into()),
+        ]
+    );
     assert_eq!(replica.read_after.load(Ordering::Acquire), 5);
     assert_eq!(manager.map.covered_prefix(), 4);
     assert_eq!(manager.map.pending()[0].lsn(), 3);
