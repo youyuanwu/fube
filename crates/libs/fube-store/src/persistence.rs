@@ -205,6 +205,9 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
             stage: Stage::Idle,
             replacing: false,
         });
+        if !self.worker.is_removing_state() {
+            state.sweep = Some(crate::versions::SweepManager::start(self.this.clone()));
+        }
         state.phase = Phase::Recovering;
         Ok(())
     }
@@ -246,8 +249,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
         match (action, cold, &disk.stage) {
             (Action::Complete, true, Stage::Idle) => disk
                 .manager
-                .publish_checkpoint(self.worker.is_completing_copy())
-                .map(|_| ()),
+                .publish_checkpoint(self.worker.is_completing_copy()),
             (Action::Recover, true, Stage::Idle) => {
                 if self.worker.is_removing_state() {
                     disk.manager.recover_for_removal()?;
@@ -282,20 +284,17 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
                 Ok(())
             }
             (Action::Complete, false, Stage::Performed) => {
-                let output = disk.manager.publish_checkpoint(disk.replacing)?;
+                let previous_id = disk
+                    .manager
+                    .current()?
+                    .files()
+                    .keys()
+                    .next_back()
+                    .copied()
+                    .unwrap_or(0);
+                disk.manager.publish_checkpoint(disk.replacing)?;
                 disk.replacing = false;
-                {
-                    let mut state = self.state.lock().unwrap();
-                    if !state.ready() {
-                        return Err(Error::Closed);
-                    }
-                    let table = disk.manager.current()?;
-                    if let Some(id) = output {
-                        state.versions.relocate(table, id)?;
-                    }
-                    state.checkpoint_lsn = Some(table.checkpoint_lsn());
-                    state.copy_snapshot = Some(disk.manager.copy_snapshot()?);
-                }
+                self.install_checkpoint(&disk.manager, previous_id)?;
                 disk.manager.reap_retired()?;
                 disk.stage = Stage::Idle;
                 Ok(())
@@ -303,6 +302,31 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
             _ => Err(Error::InvalidInput(
                 "invalid persisted TStore checkpoint sequence",
             )),
+        }
+    }
+
+    fn install_checkpoint(&self, manager: &MetadataManager<K>, previous_id: u32) -> Result<()> {
+        let table = manager.current()?;
+        let mut published = table.published_values(previous_id);
+        let mut batch = Vec::new();
+        loop {
+            // Select changed extents outside the lock, without building
+            // a second full index for a large merge.
+            batch.extend(published.by_ref().take(256));
+            let mut state = self.state.lock().unwrap();
+            if !state.ready() {
+                return Err(Error::Closed);
+            }
+            if batch.is_empty() {
+                state.checkpoint_lsn = Some(table.checkpoint_lsn());
+                state.copy_snapshot = Some(manager.copy_snapshot()?);
+                return Ok(());
+            }
+            for (key, version, file, reference) in batch.drain(..) {
+                state
+                    .versions
+                    .bind_checkpoint(key, version, file, reference)?;
+            }
         }
     }
 }

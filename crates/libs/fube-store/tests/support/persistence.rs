@@ -1642,6 +1642,59 @@ async fn checkpoint(store: &Map, lsn: i64) {
         .unwrap();
 }
 
+#[tokio::test]
+async fn sweep_reloads_live_checkpoint_values_only_after_their_second_chance() {
+    async fn tick() {
+        tokio::time::advance(Duration::from_secs(301)).await;
+        tokio::task::yield_now().await;
+    }
+
+    let f = Fixture::primary(Uuid::new_v4()).await;
+    let owner = Owner::new(&f);
+    let store = owner.open(&f).await;
+    store
+        .recover_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    for key in [7, 8] {
+        owner.replay(&store, 1, key, Some(key as u8)).await.unwrap();
+    }
+    checkpoint(&store, 2).await;
+    let path = fs::read_dir(&owner.directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|p| p.extension().unwrap() == "sfv")
+        .unwrap();
+    let original = fs::read(&path).unwrap();
+    let mut damaged = original.clone();
+    damaged[4] ^= 1;
+    damaged[9] ^= 1;
+    fs::write(&path, &damaged).unwrap();
+
+    tokio::time::pause();
+    tick().await; // The newest delta is not eligible.
+    owner.replay(&store, 3, 9, Some(9)).await.unwrap();
+    checkpoint(&store, 4).await;
+    tick().await; // Both values in the older delta get a second chance.
+    let tx = owner.create_transaction().unwrap();
+    let view = store.create_or_find_transaction(tx.clone()).unwrap();
+    let get = |key| view.conditional_get(key, None, Cancellation::default());
+    assert_eq!(get(&7).await.unwrap(), Some((1, vec![7])));
+    tick().await; // Below half the budget, no growth means no sweep.
+    owner.replay(&store, 5, 10, Some(10)).await.unwrap();
+    checkpoint(&store, 6).await;
+    tick().await;
+    assert_eq!(get(&7).await.unwrap(), Some((1, vec![7])));
+    assert!(get(&8).await.is_err());
+    fs::write(&path, original).unwrap();
+    assert_eq!(get(&8).await.unwrap(), Some((1, vec![8])));
+    fs::write(&path, damaged).unwrap();
+    assert_eq!(get(&8).await.unwrap(), Some((1, vec![8])));
+    tx.dispose().unwrap();
+    store.close(Cancellation::default()).await.unwrap();
+    tokio::time::resume();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn false_progress_undo_restores_checkpoint_and_differential_once_per_key() {
     let f = Fixture::primary(Uuid::new_v4()).await;

@@ -4,9 +4,15 @@
 //! Store.h:1799-1864,4265-4286, DifferentialStoreComponent.h:116-228 and
 //! ConsolidationManager.h:130-169,537-625,1072-1100.
 
-use crate::codec::{Item, Kind, Value};
+use crate::{
+    checkpoint::ValueReference,
+    codec::{Item, Kind, Value},
+};
 use fube_txn::{EnumerationCompletionResult, Error, IVersionManager, Result};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, fs::File, sync::Arc};
+
+mod sweep;
+pub(crate) use sweep::SweepManager;
 
 // Constants::DefaultNumberOfDeltasTobeConsolidated.
 pub(crate) const CONSOLIDATION_THRESHOLD: usize = 3;
@@ -330,23 +336,26 @@ impl<K: Ord + Clone> VersionIndex<K> {
             .consolidate(owner, id, &mut self.snapshots)
     }
 
-    // Only the consolidated winners move. Snapshots and outstanding reads
-    // retain their original immutable file until they release it.
-    pub fn relocate(
+    // A merge occurs only when all deltas fold into the base. Never rebind
+    // a snapshot or a post-Prepare successor in the active differential.
+    pub fn bind_checkpoint(
         &mut self,
-        table: &crate::checkpoint::MetadataTable<K>,
-        output: u32,
+        key: &K,
+        version: i64,
+        file: Arc<File>,
+        reference: ValueReference,
     ) -> Result<()> {
-        for (key, version, file, reference) in table.merged_values(output) {
-            let value = self
-                .consolidation
-                .consolidated
-                .get_mut(key)
-                .filter(|item| item.version == version)
-                .and_then(|item| item.value.as_mut())
-                .ok_or(Error::InvalidInput("merged TStore version mismatch"))?;
-            value.relocate(file, reference);
-        }
+        let manager = &mut self.consolidation;
+        let rows = manager
+            .deltas
+            .last_mut()
+            .unwrap_or(&mut manager.consolidated);
+        let value = rows
+            .get_mut(key)
+            .filter(|item| item.version == version)
+            .and_then(|item| item.value.as_mut())
+            .ok_or(Error::InvalidInput("published TStore version mismatch"))?;
+        value.relocate(file, reference);
         Ok(())
     }
 

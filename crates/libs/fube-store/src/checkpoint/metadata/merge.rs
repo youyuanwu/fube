@@ -14,11 +14,6 @@ use std::{
     sync::{Arc, Weak},
 };
 
-pub(super) struct Merge {
-    pub(super) retired: Vec<RetiredPair>,
-    pub(super) output: Option<u32>,
-}
-
 pub(super) struct RetiredPair {
     pub(super) name: String,
     pub(super) readers: Weak<File>,
@@ -71,13 +66,13 @@ fn private_size(path: &Path) -> Result<u64> {
 }
 
 impl<K: Ord + 'static> MetadataManager<K> {
-    pub(super) fn merge(&mut self, next: Manifest) -> Result<(Manifest, Option<Merge>)> {
+    pub(super) fn merge(&mut self, next: Manifest) -> Result<(Manifest, Vec<RetiredPair>)> {
         let selected = select(&next.files, |row| {
             let (keys, values) = paths(&self.files.path().join(&row.file_name))?;
             Ok(private_size(&keys)? + private_size(&values)?)
         })?;
         if selected.is_empty() {
-            return Ok((next, None));
+            return Ok((next, Vec::new()));
         }
 
         // Resolve winners across *all* pairs, including unselected successors.
@@ -129,18 +124,17 @@ impl<K: Ord + 'static> MetadataManager<K> {
                 },
             );
         }
-        let output = if rows.is_empty() {
+        if rows.is_empty() {
             // SF assigns the merge ID and timestamp before writing any keys.
             self.reserve_file()?;
-            None
         } else {
-            Some(self.write_pair(
+            self.write_pair(
                 &mut manifest,
                 &rows,
                 |(id, value): &(u32, ValueReference)| value.read_bytes(&values[id]),
-            )?)
-        };
-        Ok((manifest, Some(Merge { retired, output })))
+            )?;
+        }
+        Ok((manifest, retired))
     }
 
     pub(super) fn unlink_pair(&self, name: &str) -> Result<()> {
@@ -172,25 +166,6 @@ impl<K: Ord + 'static> MetadataManager<K> {
         }
 
         Ok(())
-    }
-}
-
-impl<K> MetadataTable<K> {
-    pub(crate) fn merged_values(
-        &self,
-        output: u32,
-    ) -> impl Iterator<Item = (&K, i64, Arc<File>, ValueReference)> {
-        self.index.iter().filter_map(move |(key, (id, row))| {
-            if *id != output {
-                return None;
-            }
-            match row.record {
-                Record::Inserted(value) | Record::Updated(value) => {
-                    Some((key, row.version, self.values[id].clone(), value))
-                }
-                Record::Deleted => None,
-            }
-        })
     }
 }
 

@@ -5,7 +5,7 @@
 
 use super::{
     invalid, metadata_file::Manifest, paths, CheckpointFile, FileMetadata, KeyData, Record,
-    StateSerializer, VersionedItem,
+    StateSerializer, ValueReference, VersionedItem,
 };
 use fube_txn::{storage::CheckpointFiles, Error, Result};
 use std::{
@@ -18,7 +18,7 @@ use std::{
 use uuid::Uuid;
 
 mod merge;
-use merge::{Merge, RetiredPair};
+use merge::RetiredPair;
 
 fn owned_name(name: &str) -> bool {
     name.starts_with('{') && name.ends_with('}') && Uuid::parse_str(name).is_ok()
@@ -46,6 +46,24 @@ impl<K: Ord + 'static> MetadataTable<K> {
     /// All referenced immutable pairs, keyed by file ID.
     pub fn files(&self) -> &BTreeMap<u32, FileMetadata> {
         &self.manifest.files
+    }
+
+    // Both the new differential and any merge output get fresh, increasing IDs.
+    pub(crate) fn published_values(
+        &self,
+        previous_id: u32,
+    ) -> impl Iterator<Item = (&K, i64, Arc<File>, ValueReference)> {
+        self.index.iter().filter_map(move |(key, (id, row))| {
+            if *id <= previous_id {
+                return None;
+            }
+            match row.record {
+                Record::Inserted(value) | Record::Updated(value) => {
+                    Some((key, row.version, self.values[id].clone(), value))
+                }
+                Record::Deleted => None,
+            }
+        })
     }
 
     /// Live keys in comparer order after resolving every version and deletion.
@@ -184,7 +202,7 @@ pub struct MetadataManager<K> {
     files: CheckpointFiles,
     keys: Arc<dyn StateSerializer<K>>,
     current: Option<MetadataTable<K>>,
-    staged: Option<(Manifest, Option<Merge>)>,
+    staged: Option<(Manifest, Vec<RetiredPair>)>,
     retired: Vec<RetiredPair>,
     deltas: usize,
     file_id: u32,
@@ -360,7 +378,7 @@ impl<K: Ord + 'static> MetadataManager<K> {
             let id = self.write_pair(&mut next, delta, |value| values.write(value))?;
             new_pair = Some(next.files[&id].file_name.clone());
         }
-        let (next, merge) = if self.deltas + 1 == crate::versions::CONSOLIDATION_THRESHOLD {
+        let (next, retired) = if self.deltas + 1 == crate::versions::CONSOLIDATION_THRESHOLD {
             match self.merge(next) {
                 Ok(result) => result,
                 Err(error) => {
@@ -374,10 +392,10 @@ impl<K: Ord + 'static> MetadataManager<K> {
                 }
             }
         } else {
-            (next, None)
+            (next, Vec::new())
         };
         self.files.write_temporary(&next.encode()?)?;
-        self.staged = Some((next, merge));
+        self.staged = Some((next, retired));
         Ok(())
     }
 
@@ -435,12 +453,12 @@ impl<K: Ord + 'static> MetadataManager<K> {
         self.reap_retired()
     }
 
-    pub(crate) fn publish_checkpoint(&mut self, replacing: bool) -> Result<Option<u32>> {
+    pub(crate) fn publish_checkpoint(&mut self, replacing: bool) -> Result<()> {
         let Some(path) = self.files.temporary()? else {
             if self.staged.is_some() {
                 return Err(Error::InvalidInput("missing staged TStore metadata"));
             }
-            return Ok(None);
+            return Ok(());
         };
         let next = Manifest::read(path)?;
         if self.current.is_some() && self.staged.as_ref().map(|(m, _)| m) != Some(&next) {
@@ -475,11 +493,10 @@ impl<K: Ord + 'static> MetadataManager<K> {
             self.current = Some(table);
             self.deltas = (self.deltas + 1) % crate::versions::CONSOLIDATION_THRESHOLD;
         }
-        if let Some((_, Some(merge))) = self.staged.take() {
-            self.retired.extend(merge.retired);
-            return Ok(merge.output);
+        if let Some((_, retired)) = self.staged.take() {
+            self.retired.extend(retired);
         }
-        Ok(None)
+        Ok(())
     }
 
     // Only native GUID-named files in this directory are owned by this store.

@@ -26,6 +26,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
     pub(crate) fn stop(&self) {
         let mut state = self.state.lock().unwrap();
         state.phase = Phase::Closed;
+        state.sweep = None;
         state.sessions.clear();
         state.disk = None;
         state.copy_snapshot = None;
@@ -163,7 +164,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
         };
         let bytes = match restored {
             Some(value) => Some(match value.resident() {
-                Some(bytes) => bytes.clone(),
+                Some(bytes) => bytes,
                 None => self.worker.run(async move { value.bytes(true) }).await?,
             }),
             None => None,
@@ -250,7 +251,11 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
         Box::pin(async move {
             // Store.h:1737-1778 fences entry before draining prime holders.
             // Native Close proceeds even when the ten-second drain expires.
-            self.state.lock().unwrap().phase = Phase::Closed;
+            {
+                let mut state = self.state.lock().unwrap();
+                state.phase = Phase::Closed;
+                state.sweep = None;
+            }
             self.changed.notify_waiters();
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
             loop {
@@ -394,6 +399,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
             // requiring a second Open or RecoverCheckpoint.
             state.phase = if self.persisted() {
                 state.disk.as_ref().ok_or(Error::Closed)?.check_idle()?;
+                state.sweep = Some(crate::versions::SweepManager::start(self.this.clone()));
                 state.copy_snapshot = None;
                 state.checkpoint_lsn = None;
                 Phase::ReceivingFiles(Box::new(copy::CopyManager::new()))

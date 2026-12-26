@@ -335,6 +335,35 @@ Complete can publish a lower checkpoint LSN across histories. Cold Complete
 uses the same exception only when V2 identifies interrupted first-checkpoint
 publication; ordinary Complete still rejects regression.
 
+### Sweeping persisted values
+
+The [SweepManager](../../crates/libs/fube-store/src/versions/sweep.rs) runs
+only for persisted stores, not volatile or removal-only opens. Open starts
+a five-minute timer. BeginCopy replaces it with a fresh sweep history;
+Close, Abort and RemoveState cancel it. The task holds no strong store
+reference while sleeping. It yields between batches of 256 rows and checks
+cancellation under the store lock before touching another batch.
+
+Complete attaches the published value file and extent to each new live
+version, including winners moved by compaction. The bytes stay resident
+initially. As in `ConsolidationManager.h:624-695,1139-1155` and
+`SweepEnumerator.h`, a sweep visits the consolidated base and older deltas,
+skipping the newest delta, active and frozen writes, and snapshot rows.
+The first pass clears a recently used value's reference bit. A later pass
+can evict the bytes if there has been no intervening read. Readers keep
+their own byte references; eviction never invalidates an in-flight read
+or drops the version's file reference. A cache miss verifies the value CRC
+again, including on a non-caching cursor read.
+
+`SweepManager.h` uses a 600 MiB pressure threshold, not a hard memory cap.
+Fube estimates usage from resident serialized values, serialized key lengths
+and SF's 24-byte version allowance (two versions per differential key).
+This is not process RSS. Below 50%, sweep once only if the base and deltas
+grew since the previous sample. From 50% to 75%, sweep once, or twice on
+growth. From 75% to the threshold, sweep twice. At or above the threshold,
+stop after falling below it, a pass with no evictions after the first two
+passes, or six passes.
+
 ## Standalone checkpoint files
 
 [`CheckpointFile`](../../crates/libs/fube-store/src/checkpoint.rs) follows

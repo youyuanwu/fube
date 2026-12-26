@@ -368,7 +368,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreTransaction<K, V> 
                 ..
             }) => {
                 let bytes = match value.resident() {
-                    Some(bytes) => bytes.clone(),
+                    Some(bytes) => bytes,
                     None => {
                         let bytes = self
                             .store
