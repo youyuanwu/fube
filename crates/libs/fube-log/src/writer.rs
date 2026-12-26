@@ -4,7 +4,10 @@
 //! Serialized RVD writes (KtlLog.AsyncCreateLogStream.cpp and
 //! KtlLogStream.AsyncWriteStream.cpp).
 
+mod overlay;
 mod resume;
+
+pub use overlay::SharedLog;
 
 use super::{
     crc64,
@@ -78,6 +81,11 @@ struct Frame<'a> {
     location: Location,
     header: Vec<u8>,
     io: &'a [u8],
+}
+
+pub(super) enum WriteMode {
+    Physical,
+    Logical { new_head: Option<u64> },
 }
 
 /// A single mutable owner for an exclusively locked physical container.
@@ -224,7 +232,14 @@ impl RvdWriter {
         metadata: &[u8],
         io: &[u8],
     ) -> Result<u64> {
-        self.append_record((id, DEFAULT_STREAM), asn, version, metadata, io, None)
+        self.append_record(
+            (id, DEFAULT_STREAM),
+            asn,
+            version,
+            metadata,
+            io,
+            WriteMode::Physical,
+        )
     }
 
     pub(super) fn append_record(
@@ -234,7 +249,7 @@ impl RvdWriter {
         version: u64,
         metadata: &[u8],
         io: &[u8],
-        head: Option<u64>,
+        mode: WriteMode,
     ) -> Result<u64> {
         self.check_writer()?;
         let slot = self
@@ -249,10 +264,13 @@ impl RvdWriter {
                 "wrong RVD stream type",
             ));
         }
-        if matches!(asn, 0 | NULL) || !io.len().is_multiple_of(BLOCK) {
+        if matches!(asn, 0 | NULL)
+            || stream.trim.is_some_and(|trim| asn <= trim.through_asn)
+            || !io.len().is_multiple_of(BLOCK)
+        {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
-                "reserved ASN or unaligned RVD I/O",
+                "reserved or truncated ASN or unaligned RVD I/O",
             ));
         }
         if stream
@@ -280,7 +298,12 @@ impl RvdWriter {
             ));
         }
         let last_cp = self.physical.expect("stream creation forced a checkpoint");
-        let trim = head.and_then(|position| stream.plan_trim(position, asn));
+        let trim = match mode {
+            WriteMode::Logical { new_head } => {
+                new_head.and_then(|position| stream.plan_trim(position, asn))
+            }
+            WriteMode::Physical => None,
+        };
         let truncation = trim.or(stream.trim).map_or(0, |t| t.through_asn);
         let mut user = self.frame(
             self.last.unwrap().end(),
@@ -329,7 +352,9 @@ impl RvdWriter {
         self.persist(frames)?;
         self.physical = Some(physical);
         let stream = &mut self.streams[slot];
-        if kind == LOGICAL_STREAM
+        // Physical overlay replay can fill a hole before a newer record.
+        // Only a live logical write replaces the entire suffix.
+        if matches!(mode, WriteMode::Logical { .. })
             && stream
                 .asns
                 .last_key_value()

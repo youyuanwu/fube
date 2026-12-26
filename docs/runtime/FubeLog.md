@@ -2,7 +2,8 @@
 
 [`fube-log`](../../crates/libs/fube-log) implements the Linux x86-64 KTL RVD
 1.1 file layout, not an alternative application log format. Its blocking APIs
-operate on single offline physical files. The [standalone V2 physical
+operate on offline physical files, including [paired recovery](#shared-and-dedicated-log-recovery).
+The [standalone V2 physical
 log](FubeTxn.md#standalone-physical-log) stores frames in KTL logical streams.
 Each [persisted V2 replica](FubeTxn.md#durable-secondary-build) uses a dedicated
 container and can recover a [persisted TStore](FubeStore.md#persisted-provider-callbacks).
@@ -160,8 +161,37 @@ This supports a marker inside a coalesced record and a zero-byte tail
 marker. A newer unmarked overwrite cannot inherit a superseded marker.
 The writer emits inner header and data CRCs (data CRC zero for inline
 records). The reader also accepts both inner CRCs absent, as in release
-coalescing, without bypassing the outer KTL checks. This is a single-file
-logical stream, not shared-to-dedicated log reconciliation.
+coalescing, without bypassing the outer KTL checks.
+
+### Shared and dedicated log recovery
+
+`SharedLog::resume(shared_path, shared_id)` locks an existing shared container.
+`shared.recover_stream(stream_id, dedicated_path, dedicated_id)` locks the
+matching single-stream dedicated container and returns its `RvdWriter` after
+reconciliation. The caller supplies the pairing; there is no alias lookup or
+automatic file creation. This is an offline recovery API, not a live write
+path. Hosted replicas still write directly to dedicated logs.
+
+As in OpenSF `OverlayStream.cpp` (`OpenDedicatedStream` and
+`AsyncCopySharedToDedicatedContext`), a shared stream can start in the
+middle of the logical log. Both physical histories must be intact. Recovery
+checks the combined logical records in ASN order before copying, ignoring
+records through the dedicated truncation point and obsolete tail versions.
+It checks actual data lengths, not padded block sizes. A remaining gap or
+different logical contents at the same ASN and version fails recovery.
+
+The writer copies missing records with their original operation IDs and
+markers. It reopens the durable logical view under the same lock before
+retiring the shared records. Unlike OpenSF's per-record truncation, this
+implementation batches shared truncation into one empty stream checkpoint
+and a physical directory checkpoint after the entire copy succeeds.
+Interruption can leave duplicate records; retry skips already persisted
+copies. A full dedicated log leaves the shared source intact.
+
+[Recovery tests](../../crates/libs/fube-log/src/tests/logical/overlay.rs)
+cover process exit, sparse and conflicting histories, tail overwrites,
+retained heads, disk exhaustion and sibling stream isolation. These are
+Rust file tests, not native KTL interoperability qualification.
 
 ### Truncation and ring reuse
 

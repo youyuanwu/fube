@@ -14,6 +14,12 @@ use crate::{
 };
 use std::os::unix::fs::MetadataExt;
 
+#[derive(Clone, Copy)]
+pub(super) enum Recovery {
+    Standalone,
+    Overlay,
+}
+
 impl RvdWriter {
     /// Resolve the sole user stream of a dedicated container while verifying
     /// that `path` still names the exclusively locked file.
@@ -50,6 +56,10 @@ impl RvdWriter {
     /// state. This never creates, repairs or truncates a file. Only use on an
     /// offline container whose other users honor the same advisory locks.
     pub fn resume(path: &Path, id: Uuid) -> Result<Self> {
+        Self::resume_inner(path, id, Recovery::Standalone)
+    }
+
+    pub(super) fn resume_inner(path: &Path, id: Uuid, recovery: Recovery) -> Result<Self> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -104,7 +114,7 @@ impl RvdWriter {
                 if stream != CHECKPOINT_STREAM_ID {
                     writer
                         .streams
-                        .push(Stream::restore(log, &directory, stream)?);
+                        .push(Stream::restore(log, &directory, stream, recovery)?);
                 }
             }
         }
@@ -195,7 +205,12 @@ impl RvdContainer {
 }
 
 impl Stream {
-    fn restore(log: &RvdContainer, directory: &StreamDirectory, id: Uuid) -> Result<Self> {
+    fn restore(
+        log: &RvdContainer,
+        directory: &StreamDirectory,
+        id: Uuid,
+        recovery: Recovery,
+    ) -> Result<Self> {
         let info = &directory.streams[&id];
         let kind = info.stream_type;
         let index = match kind {
@@ -208,6 +223,11 @@ impl Stream {
                     stream.read(asn, ReadType::Exact)?;
                 }
                 stream.index
+            }
+            // Neither side of an interrupted destage has to be contiguous
+            // alone. Only expose a writer after verifying the merged stream.
+            LOGICAL_STREAM if matches!(recovery, Recovery::Overlay) => {
+                log.recover_stream_index(directory, id)?
             }
             LOGICAL_STREAM => log
                 .open_logical_stream(directory, id)?

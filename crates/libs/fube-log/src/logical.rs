@@ -6,6 +6,7 @@
 use super::{
     crc64, invalid,
     record::{LOGICAL_STREAM, RESERVED},
+    writer::WriteMode,
     ErrorKind, ReadType, Result, RvdContainer, RvdStream, RvdWriter, StreamDirectory, StreamIndex,
     UserRecord, Uuid, BLOCK,
 };
@@ -237,7 +238,9 @@ impl LogicalLogWriter<'_> {
             self.operation,
             metadata,
             io,
-            head.filter(|_| head != self.published_head),
+            WriteMode::Logical {
+                new_head: head.filter(|_| head != self.published_head),
+            },
         );
         self.buffer.truncate(PREFIX + size);
         if let Err(error) = result {
@@ -417,15 +420,16 @@ fn read_logical(
     Ok(copied)
 }
 
-struct LogicalBlock {
-    start: u64,
-    marker: Option<u32>,
-    head: Option<u64>,
-    data: Vec<u8>,
+#[derive(PartialEq, Eq)]
+pub(super) struct LogicalBlock {
+    pub(super) start: u64,
+    pub(super) marker: Option<u32>,
+    pub(super) head: Option<u64>,
+    pub(super) data: Vec<u8>,
 }
 
 impl LogicalBlock {
-    fn decode(record: UserRecord, id: Uuid) -> Result<Self> {
+    pub(super) fn decode(record: UserRecord, id: Uuid) -> Result<Self> {
         let mut data = record.metadata;
         let offset = u32::from_le_bytes(data[..4].try_into().unwrap()) as usize;
         let marker = u32::from_le_bytes(data[4..8].try_into().unwrap()).checked_sub(1);
