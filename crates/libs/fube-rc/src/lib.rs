@@ -20,7 +20,9 @@ pub use fube_store::{
     BufferSerializer, DictionaryChangeEventMask, IDictionaryChangeHandler, Int32Serializer,
     RebuiltState, StateSerializer, StoreFactory,
 };
-use fube_store::{LockingHints, ReadIsolationLevel, Store, StoreEnumerator, StoreTransaction};
+use fube_store::{
+    KeyEnumerator, LockingHints, ReadIsolationLevel, Store, StoreEnumerator, StoreTransaction,
+};
 pub use fube_txn::{
     BackupInfo, BackupOption, BackupVersion, IBackupCallbackHandler, RestorePolicy,
 };
@@ -35,6 +37,15 @@ pub enum LockMode {
     #[default]
     Default,
     Update,
+}
+
+/// Ordering guarantee for a dictionary snapshot. Unordered does not require
+/// randomization: both modes currently use TStore's sorted merge.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EnumerationMode {
+    #[default]
+    Unordered,
+    Ordered,
 }
 
 /// Per-call settings. The SF default timeout is four seconds; `None` is infinite.
@@ -253,17 +264,31 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> ReliableDictionary<K, V
 
     /// Count visible keys including pending writes, without reading serialized values.
     pub async fn get_count(&self, tx: Arc<Transaction>, cancel: Cancellation) -> Result<usize> {
-        let mut keys = self.snapshot(tx)?.create_key_enumerator(None, None).await?;
+        let mut keys = self.create_key_enumerator(tx).await?;
         let mut count = 0;
-        loop {
-            if cancel.is_cancelled() {
-                return Err(Error::new(ErrorKind::Canceled, "dictionary count canceled"));
-            }
-            if !keys.move_next()? {
-                return Ok(count);
-            }
+        while keys.move_next(cancel.clone()).await? {
             count += 1;
         }
+        Ok(count)
+    }
+
+    /// Enumerate visible keys without fetching the corresponding values.
+    pub async fn create_key_enumerator(
+        &self,
+        tx: Arc<Transaction>,
+    ) -> Result<DictionaryKeyEnumerator<K, V>> {
+        self.create_key_enumerator_with_mode(tx, EnumerationMode::Unordered)
+            .await
+    }
+
+    /// Both modes use the same comparer as the persisted key index.
+    pub async fn create_key_enumerator_with_mode(
+        &self,
+        tx: Arc<Transaction>,
+        _mode: EnumerationMode,
+    ) -> Result<DictionaryKeyEnumerator<K, V>> {
+        let keys = self.snapshot(tx)?.create_key_enumerator(None, None).await?;
+        Ok(DictionaryKeyEnumerator(keys))
     }
 
     /// Open an ordered cursor at the transaction's snapshot visibility.
@@ -271,17 +296,59 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> ReliableDictionary<K, V
         &self,
         tx: Arc<Transaction>,
     ) -> Result<DictionaryEnumerator<K, V>> {
+        self.create_enumerator_with_mode(tx, EnumerationMode::Ordered)
+            .await
+    }
+
+    pub async fn create_enumerator_with_mode(
+        &self,
+        tx: Arc<Transaction>,
+        mode: EnumerationMode,
+    ) -> Result<DictionaryEnumerator<K, V>> {
+        self.create_filtered_enumerator::<fn(&K) -> bool>(tx, |_| true, mode)
+            .await
+    }
+
+    /// Test each visible key lazily, before reading its value. The predicate
+    /// must not reenter or change the enumerating transaction.
+    pub async fn create_filtered_enumerator<F: FnMut(&K) -> bool>(
+        &self,
+        tx: Arc<Transaction>,
+        filter: F,
+        _mode: EnumerationMode,
+    ) -> Result<DictionaryEnumerator<K, V, F>> {
         let rows = self.snapshot(tx)?.create_enumerator(None, None).await?;
-        Ok(DictionaryEnumerator(rows))
+        Ok(DictionaryEnumerator(rows, filter))
     }
 }
 
-/// Lazy snapshot rows in key order. Disposing the transaction invalidates the cursor.
-pub struct DictionaryEnumerator<K, V>(StoreEnumerator<K, V>);
+/// A snapshot cursor that never materializes values.
+pub struct DictionaryKeyEnumerator<K, V>(KeyEnumerator<K, V>);
 
-impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> DictionaryEnumerator<K, V> {
+impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> DictionaryKeyEnumerator<K, V> {
     pub async fn move_next(&mut self, cancel: Cancellation) -> Result<bool> {
-        self.0.move_next(cancel).await
+        if cancel.is_cancelled() {
+            return Err(Error::new(
+                ErrorKind::Canceled,
+                "dictionary enumeration canceled",
+            ));
+        }
+        self.0.move_next()
+    }
+
+    pub fn current(&self) -> Result<&K> {
+        self.0.current()
+    }
+}
+
+/// Lazy snapshot rows. Disposing the transaction invalidates the cursor.
+pub struct DictionaryEnumerator<K, V, F = fn(&K) -> bool>(StoreEnumerator<K, V>, F);
+
+impl<K: Ord + Clone + Send + Sync + 'static, V: 'static, F: FnMut(&K) -> bool>
+    DictionaryEnumerator<K, V, F>
+{
+    pub async fn move_next(&mut self, cancel: Cancellation) -> Result<bool> {
+        self.0.move_next_filtered(cancel, &mut self.1).await
     }
 
     pub fn current(&self) -> Result<(&K, &V)> {

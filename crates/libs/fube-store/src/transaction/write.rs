@@ -3,7 +3,9 @@
 
 //! Store.h:447-959 and managed TStore.cs:1026-1151,1499-1894,2131-2340,6037-6190.
 
-use super::{active, check_cancel, replicate_operation, Mode, StoreTransaction};
+use super::{
+    active, check_cancel, deadline, replicate_operation, LockingHints, Mode, StoreTransaction,
+};
 use crate::codec::{Item, Kind, Value};
 use fube_txn::{Cancellation, Error, LockContext, OperationData, Result, TransactionBase};
 use std::{sync::Arc, time::Duration};
@@ -234,7 +236,16 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreTransaction<K, V> 
         timeout: Option<Duration>,
         cancel: &Cancellation,
     ) -> Result<Option<(i64, Value)>> {
-        let until = self.acquire_key(key, mode, timeout, cancel).await?;
+        self.acquire_prime(timeout, cancel).await?;
+        let until = deadline(timeout)?;
+        let no_lock = self.locking_hints() == LockingHints::NoLock;
+        // TStore.cs:1709-1804 takes GetOrAdd's initial update lock directly,
+        // independent of the hint used for the exclusive conversion on a miss.
+        if !no_lock || mode == Mode::Update {
+            self.store
+                .acquire(&self.lease, Some(key), mode, until, cancel)
+                .await?;
+        }
         check_cancel(cancel)?;
         active(self.tx.as_ref())?;
         self.store.check_writable()?;
@@ -245,7 +256,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreTransaction<K, V> 
                 .or_else(|| state.versions.read(key, i64::MAX))
                 .and_then(|item| item.value.clone().map(|value| (item.version, value)))
         };
-        if mode == Mode::Update && current.is_none() {
+        if mode == Mode::Update && current.is_none() && !no_lock {
             self.store
                 .acquire(&self.lease, Some(key), Mode::Exclusive, until, cancel)
                 .await?;

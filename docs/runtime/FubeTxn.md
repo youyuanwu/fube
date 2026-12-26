@@ -1451,8 +1451,8 @@ suffix. [Replica restore](#in-place-replica-restore) requires `OnDataLoss`.
 one registry root. [Reliable Concurrent Queue](FubeStore.md#reliable-concurrent-queue)
 instead registers one provider and publishes enqueues at Unlock. Managed
 format interoperability remains unverified.
-See the [runtime roadmap](Roadmap.md#priority-1-reliable-collections)
-for the remaining collection work.
+See the [runtime roadmap](Roadmap.md#priority-1-ktl-logging)
+for the remaining logging work.
 [Dictionary notifications](FubeStore.md#dictionary-change-notifications) are
 provider callbacks, not replicator change handlers. The model-host failover
 tests do not establish native SF deployment or data-loss recovery.

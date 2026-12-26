@@ -15,12 +15,26 @@ use fube_txn::{
     ITransaction, ITransactionChangeHandler, ITransactionalReplicator, Result, Transaction,
     TransactionBase, TransactionState,
 };
-use std::{any::TypeId, future::Future, path::PathBuf, sync::Arc};
+use std::{
+    any::{Any, TypeId},
+    future::Future,
+    path::PathBuf,
+    sync::Arc,
+};
+
+type CreateProvider = dyn Fn(&ReliableStateFactory, &FactoryArguments) -> Result<Arc<dyn IStateProvider2>>
+    + Send
+    + Sync;
 
 struct Schema {
     collection: Option<TypeId>,
     type_name: String,
-    factory: Arc<dyn IStateProvider2Factory>,
+    create: Box<CreateProvider>,
+}
+
+struct Serializer {
+    name: Option<String>,
+    value: Box<dyn Any + Send + Sync>,
 }
 
 /// Configure before replica Open. Only the application-defined type name is
@@ -28,9 +42,47 @@ struct Schema {
 #[derive(Default)]
 pub struct ReliableStateFactory {
     schemas: Vec<Schema>,
+    serializers: Vec<Serializer>,
 }
 
 impl ReliableStateFactory {
+    /// Register an exact provider URI and type, or a type-wide default with
+    /// `None`. A duplicate leaves the first registration in place.
+    pub fn try_add_state_serializer<T: 'static>(
+        &mut self,
+        name: Option<&str>,
+        serializer: Arc<dyn StateSerializer<T>>,
+    ) -> bool {
+        if self.lookup::<T>(name).is_some() {
+            return false;
+        }
+        self.serializers.push(Serializer {
+            name: name.map(str::to_owned),
+            value: Box::new(serializer),
+        });
+        true
+    }
+
+    fn lookup<T: 'static>(&self, name: Option<&str>) -> Option<&Arc<dyn StateSerializer<T>>> {
+        self.serializers
+            .iter()
+            .filter(|entry| entry.name.as_deref() == name)
+            .find_map(|entry| entry.value.downcast_ref())
+    }
+
+    // SerializationManager.cs:20-48. Resolve at provider creation so the
+    // registration order before Open cannot affect copy or recovery.
+    fn serializer<T: 'static>(
+        &self,
+        name: &str,
+        fallback: &Arc<dyn StateSerializer<T>>,
+    ) -> Arc<dyn StateSerializer<T>> {
+        self.lookup(Some(name))
+            .or_else(|| self.lookup(None))
+            .unwrap_or(fallback)
+            .clone()
+    }
+
     /// Bind one versioned provider type name to one dictionary type and its serializers.
     pub fn register_dictionary<K: Ord + Clone + Send + Sync + 'static, V: 'static>(
         &mut self,
@@ -41,7 +93,14 @@ impl ReliableStateFactory {
         self.register([Schema {
             collection: Some(TypeId::of::<ReliableDictionary<K, V>>()),
             type_name: type_name.into(),
-            factory: Arc::new(StoreFactory::new(type_name.into(), keys, values)),
+            create: Box::new(move |factory, args| {
+                StoreFactory::new(
+                    args.type_name.clone(),
+                    factory.serializer(&args.name, &keys),
+                    factory.serializer(&args.name, &values),
+                )
+                .create(args)
+            }),
         }])
     }
 
@@ -54,20 +113,28 @@ impl ReliableStateFactory {
     ) -> Result<()> {
         let [data, metadata] = queue::child_names(type_name);
         let rows = Arc::new(queue::RowSerializer);
+        let metadata_factory = StoreFactory::new(metadata.clone(), rows.clone(), rows.clone());
         self.register([
             Schema {
                 collection: Some(TypeId::of::<ReliableQueue<T>>()),
                 type_name: type_name.into(),
-                factory: Arc::new(queue::QueueFactory::<T>::new()),
+                create: Box::new(|_, args| queue::QueueFactory::<T>::new().create(args)),
             },
             Schema {
                 collection: None,
-                factory: Arc::new(StoreFactory::new(data.clone(), rows.clone(), values)),
+                create: Box::new(move |factory, args| {
+                    StoreFactory::new(
+                        args.type_name.clone(),
+                        rows.clone(),
+                        factory.serializer(&args.name, &values),
+                    )
+                    .create(args)
+                }),
                 type_name: data,
             },
             Schema {
                 collection: None,
-                factory: Arc::new(StoreFactory::new(metadata.clone(), rows.clone(), rows)),
+                create: Box::new(move |_, args| metadata_factory.create(args)),
                 type_name: metadata,
             },
         ])
@@ -82,7 +149,9 @@ impl ReliableStateFactory {
         self.register([Schema {
             collection: Some(TypeId::of::<ReliableConcurrentQueue<T>>()),
             type_name: type_name.into(),
-            factory: Arc::new(concurrent_queue::Factory(values)),
+            create: Box::new(move |factory, args| {
+                concurrent_queue::Factory(factory.serializer(&args.name, &values)).create(args)
+            }),
         }])
     }
 
@@ -106,12 +175,12 @@ impl ReliableStateFactory {
 
 impl IStateProvider2Factory for ReliableStateFactory {
     fn create(&self, args: &FactoryArguments) -> Result<Arc<dyn IStateProvider2>> {
-        self.schemas
+        let schema = self
+            .schemas
             .iter()
             .find(|s| s.type_name == args.type_name)
-            .ok_or(Error::InvalidInput("unknown reliable state type name"))?
-            .factory
-            .create(args)
+            .ok_or(Error::InvalidInput("unknown reliable state type name"))?;
+        (schema.create)(self, args)
     }
 }
 

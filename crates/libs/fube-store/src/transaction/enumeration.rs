@@ -143,17 +143,33 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> KeyEnumerator<K, V> {
 
 impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreEnumerator<K, V> {
     pub async fn move_next(&mut self, cancel: Cancellation) -> Result<bool> {
+        self.move_next_filtered(cancel, |_| true).await
+    }
+
+    /// Apply a key predicate outside the store lock, before fetching or
+    /// deserializing a visible value (managed TStore.cs:6969-7040).
+    pub async fn move_next_filtered(
+        &mut self,
+        cancel: Cancellation,
+        mut filter: impl FnMut(&K) -> bool,
+    ) -> Result<bool> {
         if self.keys.done {
             return Ok(false);
         }
         check_cancel(&cancel)?;
         self.current = None;
         while self.keys.move_next()? {
+            let key = self.keys.current()?;
+            let selected = filter(key);
+            check_cancel(&cancel)?;
+            if !selected {
+                continue;
+            }
             self.current = self
                 .keys
                 .view
                 .read_value(
-                    self.keys.current()?,
+                    key,
                     Some(Duration::from_secs(4)),
                     cancel.clone(),
                     Some(self.keys.visibility),

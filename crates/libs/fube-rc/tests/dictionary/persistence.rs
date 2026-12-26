@@ -6,6 +6,8 @@ use std::{env, fs, path::Path, process::Command};
 mod backup;
 #[path = "concurrent_persistence.rs"]
 mod concurrent_queue;
+#[path = "enumeration.rs"]
+pub(super) mod enumeration;
 #[path = "queue_persistence.rs"]
 mod queue;
 

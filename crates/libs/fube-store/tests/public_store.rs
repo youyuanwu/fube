@@ -1188,6 +1188,148 @@ async fn update_lock_joins_readers_but_blocks_later_readers_and_writers() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_past_skips_only_a_contended_key_and_retains_successful_grants() {
+    let f = Fixture::primary(Uuid::new_v4()).await;
+    let (seed, writes) = f.begin();
+    for key in [1, 2] {
+        writes
+            .add(key, vec![key as u8], None, Cancellation::default())
+            .await
+            .unwrap();
+    }
+    commit(&seed).await;
+    let instant = Some(Duration::ZERO);
+    let (writer, writes) = f.begin();
+    writes
+        .conditional_update(1, vec![9], None, instant, Cancellation::default())
+        .await
+        .unwrap();
+    let (reader, reads) = f.begin();
+    for hint in [LockingHints::ReadPast, LockingHints::ReadPastUpdateLock] {
+        reads.set_locking_hints(hint);
+        assert_eq!(
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                reads.conditional_get(&1, None, Cancellation::default())
+            )
+            .await
+            .expect("ReadPast waited for the writer")
+            .unwrap(),
+            None
+        );
+        assert!(!reads
+            .contains_key(&1, instant, Cancellation::default())
+            .await
+            .unwrap());
+        assert_eq!(
+            reads
+                .conditional_remove(1, None, instant, Cancellation::default())
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Timeout
+        );
+    }
+    assert!(reads
+        .contains_key(&2, instant, Cancellation::default())
+        .await
+        .unwrap());
+    let (late, other) = f.begin();
+    other.set_locking_hints(LockingHints::ReadPast);
+    assert!(!other
+        .contains_key(&2, instant, Cancellation::default())
+        .await
+        .unwrap());
+    late.dispose().unwrap();
+    reads.set_read_isolation_level(ReadIsolationLevel::Snapshot);
+    assert_eq!(
+        reads
+            .conditional_get(&1, instant, Cancellation::default())
+            .await
+            .unwrap()
+            .unwrap()
+            .1,
+        [1]
+    );
+    commit(&writer).await;
+    reads.set_read_isolation_level(ReadIsolationLevel::ReadRepeatable);
+    assert_eq!(
+        reads
+            .conditional_get(&1, instant, Cancellation::default())
+            .await
+            .unwrap()
+            .unwrap()
+            .1,
+        [9]
+    );
+    reader.dispose().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_lock_bypasses_key_grants_but_not_store_removal_or_get_or_add_update() {
+    let f = Fixture::primary(Uuid::new_v4()).await;
+    let instant = Some(Duration::ZERO);
+    let (seed, writes) = f.begin();
+    writes
+        .add(7, vec![7], None, Cancellation::default())
+        .await
+        .unwrap();
+    commit(&seed).await;
+    let (holder, locks) = f.begin();
+    locks.set_locking_hints(LockingHints::UpdateLock);
+    assert!(locks
+        .contains_key(&7, instant, Cancellation::default())
+        .await
+        .unwrap());
+    let (writer, view) = f.begin();
+    view.set_locking_hints(LockingHints::NoLock);
+    assert!(view
+        .contains_key(&7, instant, Cancellation::default())
+        .await
+        .unwrap());
+    let error = view
+        .get_or_add(7, |_| panic!("hit"), instant, Cancellation::default())
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Timeout);
+    assert!(view
+        .conditional_update(7, vec![8], None, instant, Cancellation::default())
+        .await
+        .unwrap());
+    holder.dispose().unwrap();
+    let (reader, read) = f.begin();
+    assert_eq!(
+        read.conditional_get(&7, instant, Cancellation::default())
+            .await
+            .unwrap()
+            .unwrap()
+            .1,
+        [7]
+    );
+    reader.dispose().unwrap();
+    commit(&writer).await;
+
+    let remove = f.root().create_transaction().unwrap();
+    f.store()
+        .prepare_for_remove(remove.clone(), Cancellation::default())
+        .await
+        .unwrap();
+    let (reader, read) = f.begin();
+    for hint in [LockingHints::NoLock, LockingHints::ReadPast] {
+        read.set_locking_hints(hint);
+        assert_eq!(
+            read.contains_key(&7, instant, Cancellation::default())
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Timeout
+        );
+    }
+    remove.dispose().unwrap();
+    reader.dispose().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queued_upgrade_precedes_new_writer_without_allowing_new_readers_to_barge() {
     let f = Fixture::primary(Uuid::new_v4()).await;
     let (reader, reads) = f.begin();
@@ -1500,6 +1642,34 @@ async fn removal_waits_for_store_reader_then_rejects_stale_handles() {
     commit(&tx).await;
     let tx = root.create_transaction().unwrap();
     assert!(old.create_or_find_transaction(tx.clone()).is_err());
+    tx.dispose().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn filtered_enumeration_fetches_only_selected_values() {
+    let f = Fixture::primary(Uuid::new_v4()).await;
+    let (tx, view) = f.begin();
+    for k in 0..4 {
+        view.add(k, vec![k as u8], None, Cancellation::default())
+            .await
+            .unwrap();
+    }
+    commit(&tx).await;
+    let (tx, view) = f.begin();
+    view.set_read_isolation_level(ReadIsolationLevel::Snapshot);
+    let reads = || f.buffers.0.load(Ordering::Relaxed);
+    let before = reads();
+    let mut rows = view.create_enumerator(None, None).await.unwrap();
+    let mut selected = Vec::new();
+    while rows
+        .move_next_filtered(Cancellation::default(), |k| k % 2 == 1)
+        .await
+        .unwrap()
+    {
+        selected.push(*rows.current().unwrap().0);
+    }
+    assert_eq!(selected, [1, 3]);
+    assert_eq!(reads(), before + 2);
     tx.dispose().unwrap();
 }
 

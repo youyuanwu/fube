@@ -72,10 +72,26 @@ let dictionary = manager.get_or_add_dictionary::<i32, Vec<u8>>(
 ```
 
 The schema table maps each Rust dictionary type to one versioned provider
-type name and serializer pair. Only the name travels in V2 metadata; the
+type name and fallback serializer pair. Only the name travels in V2 metadata; the
 same mapping must be available for replay, copy and recovery. Duplicate
 types or names and unknown incoming schemas are errors. This replaces
 managed `StateManagerTypeCache.cs` reflection, not V2's live provider map.
+
+`schemas.try_add_state_serializer(Some("fabric:/store"), codec)` registers
+an exact provider URI and Rust type. Use `None` for a type-wide default.
+As in `Replicator/SerializationManager/SerializationManager.cs:20-48`, the
+factory checks the exact pair first, then the type-wide registration.
+There is no prefix matching. Duplicate registrations return `false` and
+leave the first codec in place. Instead of managed built-ins or DataContract
+serialization, the Rust factory falls back to the schema's explicit codec.
+For a strict queue the item provider is `<queue>/dataStore`; a concurrent
+queue uses its root URI. Queue row IDs retain their private encoding.
+
+Keys follow the Rust type's `Ord`, analogous to `DefaultComparer<TKey>` in
+`DistributedDictionary.cs`. Use a key newtype or `std::cmp::Reverse<K>`
+with a matching serializer for a different order. This is index order, not
+lexicographic order of serialized bytes. Configure the same ordering and
+codecs before Open on every replica, including after a restart.
 
 The operations follow `Microsoft.ServiceFabric.Data.Impl/ReliableStateManagerImpl.cs:123-136,169-327,416-449`:
 
@@ -252,7 +268,7 @@ operations, incremental restore, secondary Build and primary swap.
 ## Reliable Dictionary
 
 [fube-rc](../../crates/libs/fube-rc/src/lib.rs) implements
-the point and ordered enumeration subset of SF's `IReliableDictionary`.
+the point and snapshot enumeration APIs of SF's `IReliableDictionary`.
 A dictionary is a typed handle to a TStore, not another provider or log.
 For an already registered store, lookup also works directly through V2:
 
@@ -286,6 +302,15 @@ old value by ownership. Use `move |_| Ok(value)` for a constant factory.
 - `count` is best effort. `get_count` enumerates snapshot keys without loading
   values. `create_enumerator` returns ordered key/value pairs at the transaction's
   snapshot, not the version LSNs exposed by the underlying TStore cursor.
+- `create_key_enumerator` skips value reads. Both key and key/value cursors
+  offer `_with_mode` variants. `EnumerationMode::Ordered` guarantees comparer
+  order. `Unordered` makes no ordering guarantee; both currently use the same
+  sorted merge as managed `TStore.cs:6969-7040`.
+- `create_filtered_enumerator(tx, |key| *key > 0, EnumerationMode::Ordered)`
+  tests visible keys lazily outside the store lock, before loading their values.
+  The [cursor tests](../../crates/libs/fube-rc/tests/dictionary/enumeration.rs)
+  cover pending changes, concurrent commits, cancellation and custom ordering
+  across checkpoint, copy and reopen.
 - `add` reports a duplicate as a conflict; `try_add` returns false only for a
   duplicate. `try_update` uses typed `PartialEq`, not a version comparison.
   `try_remove` returns the prior value, or `None` for an absent key.
@@ -398,8 +423,26 @@ key cursor cannot read after removal.
 Call `view.set_locking_hints(LockingHints::UpdateLock)` before a repeatable
 read when the transaction intends to modify that key. As in
 `Store.h:4159-4187`, this selects an update lock instead of a shared one.
-Snapshot reads do not request key locks. Writes always request exclusive
-access, independent of the hint.
+Snapshot reads do not request key locks. Writes request exclusive access
+unless the caller explicitly supplies synchronization with `NoLock`.
+
+`StoreModificationType.h` declares additional hints whose behavior here
+follows managed `TStore.cs:5699-5866,6362-6377`, not native `Store.h`'s
+update-only read path. These are low-level TStore hints, not dictionary
+`LockMode` options:
+
+- `ReadPast` makes one immediate shared-lock attempt for a repeatable
+  point read. A busy key looks absent (`None` or `false`); a successful
+  grant is retained. `ReadPastUpdateLock` does the same with an update lock.
+  Neither hint shortens the store-wide wait or skips a write lock.
+- `NoLock` bypasses ordinary point-read and modification key locks. The
+  caller must synchronize conflicting operations. `get_or_add` still
+  acquires its initial update grant (`TStore.cs:1709-1804`). Existing grants
+  are not released by changing hints.
+
+All hints retain the store-wide lock, registration, role and cancellation
+checks. [Contention tests](../../crates/libs/fube-store/tests/public_store.rs)
+distinguish a skipped key from a timed-out store removal.
 
 The [key lock manager](../../crates/libs/fube-store/src/transaction/locks.rs)
 follows `utilities/LockManager.cpp:239-339,384-417,695-753,1127-1260`.
@@ -1065,4 +1108,4 @@ survivors before the failed primary rejoins. These runs do not
 establish mixed-native provider interoperability.
 [Full](FubeTxn.md#full-replica-backup) and [incremental](FubeTxn.md#incremental-replica-backup)
 replica backups are available on KTL primaries. [In-place V2 restore](FubeTxn.md#in-place-replica-restore)
-requires an active data-loss callback. `NoLock` and `ReadPast` are not implemented.
+requires an active data-loss callback.

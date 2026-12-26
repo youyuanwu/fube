@@ -124,6 +124,7 @@ impl IStatefulServiceReplica for Replica {
             factory.register_concurrent_queue("Concurrent.Int32.v1", Arc::new(Int32Serializer))?;
             factory
                 .register_concurrent_queue("Concurrent.Buffer.v1", Arc::new(BufferSerializer))?;
+            persistence::enumeration::register(&mut factory)?;
             let factory = Arc::new(factory);
             let root = TransactionalReplicator::create(
                 partition,
