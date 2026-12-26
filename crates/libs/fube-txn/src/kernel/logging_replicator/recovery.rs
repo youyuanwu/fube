@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::{
-    kernel::{identity, memory_log::Checkpoint},
+    kernel::{identity, log_records_dispatcher::Chains, memory_log::Checkpoint},
     storage::{codec::logical_kind, PhysicalLogReader, RecordData, RecoveryInfo, RecoveryPlan},
 };
 
@@ -101,44 +101,53 @@ impl LoggingReplicator {
         let info = plan.info();
         let mut pending_head = None;
         let mut epoch = info.replay_epoch;
+        let mut decisions = Chains::default();
         for physical in plan.records() {
             let physical = physical?;
-            let id = match physical.data {
-                RecordData::Begin { transaction_id, .. }
-                | RecordData::Operation { transaction_id, .. }
-                | RecordData::End { transaction_id, .. } => transaction_id,
-                RecordData::UpdateEpoch { epoch: next, .. }
-                    if physical.position >= info.replay_start =>
-                {
-                    epoch = next;
-                    continue;
-                }
-                RecordData::Barrier(stable) if physical.position >= info.replay_start => {
-                    self.map.remove_stable(stable);
-                    continue;
-                }
+            match physical.data {
                 RecordData::TruncateHead { head, .. } if plan.pending_head(head) => {
                     pending_head = Some((physical.lsn, head.position));
                     continue;
                 }
+                _ if physical.position < info.replay_start => continue,
+                RecordData::Begin { transaction_id, .. }
+                | RecordData::Operation { transaction_id, .. }
+                | RecordData::End { transaction_id, .. } => {
+                    let record = Record {
+                        lsn: physical.lsn,
+                        kind: logical_kind(&physical.data)?,
+                    };
+                    let node = RecordNode::new(
+                        record,
+                        Some(Transaction::replay_object(transaction_id)),
+                        None,
+                    )?;
+                    node.physical_position
+                        .store(physical.position, Ordering::Release);
+                    node.set_epoch(epoch);
+                    self.map.admit(node.clone())?;
+                    if replay_commits && node.is_enlisted() && node.record().is_commit() {
+                        decisions.push(transaction_id, node);
+                    }
+                    continue;
+                }
+                // LogRecord::IsBarrierRecord(record, false). The recovered
+                // map, not the live dispatcher, owns epoch and stable progress.
+                RecordData::UpdateEpoch { epoch: next, .. } => epoch = next,
+                RecordData::Barrier(stable) => self.map.remove_stable(stable),
+                RecordData::BeginCheckpoint { .. } | RecordData::Information(_) => {}
                 _ => continue,
-            };
-            if physical.position < info.replay_start {
-                continue;
             }
-            let record = Record {
-                lsn: physical.lsn,
-                kind: logical_kind(&physical.data)?,
-            };
-            let node = RecordNode::new(record, Some(Transaction::replay_object(id)), None)?;
-            node.physical_position
-                .store(physical.position, std::sync::atomic::Ordering::Release);
-            node.set_epoch(epoch);
-            self.map.admit(node.clone())?;
-            if replay_commits && node.is_enlisted() && node.record().is_commit() {
-                self.operations.process_recovered_commit(&node).await?;
-                self.state_manager.check_recovered_hierarchy()?;
+            if replay_commits {
+                self.dispatcher
+                    .dispatch_recovered(&self.operations, &mut decisions)
+                    .await?;
             }
+        }
+        if replay_commits {
+            self.dispatcher
+                .dispatch_recovered(&self.operations, &mut decisions)
+                .await?;
         }
         self.map.remove_stable(info.stable_lsn);
         let pending = self.map.pending();

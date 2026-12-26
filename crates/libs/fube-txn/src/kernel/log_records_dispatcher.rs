@@ -6,27 +6,69 @@
 //! the queue; only independent transaction chains within a group overlap.
 
 use super::{
-    logging_replicator::Activity, operation_processor::OperationProcessor, record::RecordKind,
-    transaction::own, version::Completion,
+    logging_replicator::Activity, map::RecordNode, operation_processor::OperationProcessor,
+    record::RecordKind, transaction::own, version::Completion,
 };
 use crate::{Result, TransactionId};
 use std::{
     collections::{BTreeMap, VecDeque},
+    future::Future,
     sync::{Arc, Mutex},
 };
 
-type Chains = BTreeMap<TransactionId, Vec<Arc<Activity>>>;
+// Start chains in encounter order, but do not serialize their completions.
+pub(super) struct Chains<T> {
+    by_id: BTreeMap<TransactionId, usize>,
+    ordered: Vec<Vec<Arc<T>>>,
+}
+
+impl<T> Default for Chains<T> {
+    fn default() -> Self {
+        Self {
+            by_id: BTreeMap::new(),
+            ordered: Vec::new(),
+        }
+    }
+}
+
+impl<T> Chains<T> {
+    pub(super) fn push(&mut self, id: TransactionId, record: Arc<T>) {
+        let index = *self.by_id.entry(id).or_insert_with(|| {
+            self.ordered.push(Vec::new());
+            self.ordered.len() - 1
+        });
+        self.ordered[index].push(record);
+    }
+
+    async fn process<F>(self, run: impl Fn(Vec<Arc<T>>) -> F) -> Result<()>
+    where
+        F: Future<Output = Result<()>> + Send + 'static,
+    {
+        let mut chains = self.ordered.into_iter().map(run);
+        if chains.len() == 1 {
+            return chains.next().unwrap().await;
+        }
+        let work: Vec<_> = chains.map(|chain| own(Box::pin(chain))).collect();
+        let mut result = Ok(());
+        for chain in work {
+            // Failed Open cannot release the provider or log locks until
+            // every already-started Apply and its Unlocks have settled.
+            result = result.and(chain.await);
+        }
+        result
+    }
+}
 
 #[derive(Default)]
 struct Queue {
     flushed: VecDeque<(Arc<Activity>, Result<()>)>,
-    pending: Chains,
+    pending: Chains<Activity>,
     running: bool,
     last_barrier: Option<Completion<()>>,
 }
 
 struct Group {
-    chains: Chains,
+    chains: Chains<Activity>,
     boundary: Arc<Activity>,
     flush: Result<()>,
 }
@@ -42,7 +84,7 @@ impl LogRecordsDispatcher {
         // The final record can complete before its drain returns to next_group.
         // Do not start a second drain if copy resets the log in that window.
         let mut queue = self.queue.lock().unwrap();
-        queue.pending.clear();
+        queue.pending = Chains::default();
         queue.flushed.clear();
         queue.last_barrier = None;
     }
@@ -94,7 +136,7 @@ impl LogRecordsDispatcher {
                 .node
                 .transaction_id()
                 .expect("ordinary transaction");
-            queue.pending.entry(id).or_default().push(activity);
+            queue.pending.push(id, activity);
         }
         queue.running = false;
         None
@@ -102,14 +144,26 @@ impl LogRecordsDispatcher {
 
     pub(super) async fn run(&self, processor: &Arc<OperationProcessor>) {
         while let Some(group) = self.next_group() {
-            if !group.chains.is_empty() {
+            if !group.chains.ordered.is_empty() {
                 let _permit = self.pause.lock().await;
                 if group.flush.is_ok() {
                     let apply = group.boundary.apply.clone();
                     self.queue.lock().unwrap().last_barrier = Some(apply.clone());
                     processor.versions.update_dispatching_barrier(apply);
                 }
-                Self::process_chains(processor, group.chains).await;
+                group
+                    .chains
+                    .process(|chain| {
+                        let processor = processor.clone();
+                        async move {
+                            for activity in chain {
+                                processor.process_logged_record(&activity).await;
+                            }
+                            Ok(())
+                        }
+                    })
+                    .await
+                    .expect("record errors are published on their activities");
             }
             // A pending pause can wait on this very boundary. Its processing
             // must not require another dispatch permit.
@@ -119,31 +173,27 @@ impl LogRecordsDispatcher {
         }
     }
 
-    async fn process_chains(processor: &Arc<OperationProcessor>, chains: Chains) {
-        let mut chains = chains.into_values();
-        if chains.len() == 1 {
-            Self::process_chain(processor, chains.next().unwrap()).await;
-            return;
+    // Each mapped decision already owns its ordered chain. Recovery has no
+    // live receipts or visibility barrier to publish, even for the last group.
+    pub(super) async fn dispatch_recovered(
+        &self,
+        processor: &Arc<OperationProcessor>,
+        decisions: &mut Chains<RecordNode>,
+    ) -> Result<()> {
+        if decisions.ordered.is_empty() {
+            return Ok(());
         }
-        let work: Vec<_> = chains
-            .map(|chain| {
+        let _permit = self.pause.lock().await;
+        std::mem::take(decisions)
+            .process(|chain| {
                 let processor = processor.clone();
-                own(Box::pin(async move {
-                    Self::process_chain(&processor, chain).await;
+                async move {
+                    for node in chain {
+                        processor.process_recovered_commit(&node).await?;
+                    }
                     Ok(())
-                }))
+                }
             })
-            .collect();
-        for chain in work {
-            chain
-                .await
-                .expect("record errors are published on their activities");
-        }
-    }
-
-    async fn process_chain(processor: &OperationProcessor, chain: Vec<Arc<Activity>>) {
-        for activity in chain {
-            processor.process_logged_record(&activity).await;
-        }
+            .await
     }
 }

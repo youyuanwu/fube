@@ -175,6 +175,16 @@ impl Disk {
         RvdWriter::resume(&self.log_path(), self.partition).unwrap()
     }
 
+    fn append(&self, records: impl IntoIterator<Item = RecordData>) {
+        let mut log = self.log();
+        let stream = log.dedicated_stream(&self.log_path()).unwrap();
+        let mut writer = PhysicalLogWriter::resume(&mut log, stream).unwrap();
+        for record in records {
+            writer.append(record).unwrap();
+        }
+        writer.flush().unwrap();
+    }
+
     fn replace_provider(&self, inserted: &Metadata) -> Uuid {
         let original = StateManager::new_row(7, NAME.into(), "fixture".into(), None, 0);
         let mut log = self.log();
@@ -2171,6 +2181,238 @@ async fn rejected_primary(
     assert!(runtime.create_transaction().is_err());
     drop(host);
     runtime
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_overlaps_decisions_but_drains_before_the_next_barrier_group_and_open() {
+    use crate::kernel::point_provider::{ApplyPlan, PointEvent};
+
+    let f = Fixture::start().await;
+    for fail in [false, true] {
+        let disk = Disk::interrupted_log(f.runtime.identity().0, point, true);
+        disk.append([
+            RecordData::End {
+                transaction_id: 12,
+                committed: true,
+            },
+            RecordData::Barrier(8),
+            RecordData::Begin {
+                transaction_id: 14,
+                single: true,
+                operation: point(10),
+            },
+        ]);
+        let replica = disk.existing(&f).unwrap();
+        let gate = Completion::new();
+        let release = gate.clone();
+        let providers = f.providers.clone();
+        replica
+            .logging
+            .set_commit_callback(Some(Arc::new(move |tx| {
+                if tx.get_transaction_id() == 16 {
+                    // Covered commit, before the recovered BeginCheckpoint boundary.
+                    let point = &providers.state.lock().unwrap().objects[NAME].point;
+                    point.inject_apply(ApplyPlan {
+                        gate: Some(gate.clone()),
+                        ..Default::default()
+                    });
+                    if fail {
+                        point.inject_apply(ApplyPlan::default());
+                        point.inject_apply(ApplyPlan {
+                            result: Err(Error::InvalidInput("peer Apply failed")),
+                            ..Default::default()
+                        });
+                    }
+                }
+            })));
+        let open = tokio::spawn({
+            let replica = replica.clone();
+            async move { replica.open(Cancellation::default()).await }
+        });
+        let logging = &replica.logging;
+        let progressed = tokio::time::timeout(Duration::from_secs(5), async {
+            while !open.is_finished()
+                && logging.faults.service_error().is_none()
+                && !logging.notifications().contains(&(12, 8))
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let pending = !open.is_finished();
+        let before = logging.notifications();
+        let locked = RvdWriter::resume(&disk.log_path(), disk.partition).is_err();
+        let point = f.providers.state.lock().unwrap().objects[NAME]
+            .point
+            .clone();
+        let events = point.events();
+        release.complete(Ok(()));
+        let result = open.await.unwrap();
+        progressed.expect("independent recovered commit stalled");
+        assert!(pending && locked);
+        assert!(logging.lower.attempts().is_empty());
+        let applied: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                PointEvent::Apply {
+                    operation,
+                    commit,
+                    role: ApplyContext::RecoveryRedo,
+                    ..
+                } => Some((*operation, *commit)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(applied, [(7, 7), (3, 8), (6, 8)]);
+        assert!(point.events().iter().any(|e| matches!(
+            e,
+            PointEvent::Unlock {
+                transaction: 13,
+                ..
+            }
+        )));
+        if fail {
+            assert_eq!(before, [(16, 5)]);
+            assert!(matches!(
+                result,
+                Err(Error::InvalidInput("peer Apply failed"))
+            ));
+            assert!(logging.faults.reported().is_empty());
+            assert!(point.versions(10).is_empty());
+            assert!(point.events().iter().any(|e| matches!(
+                e,
+                PointEvent::Unlock {
+                    transaction: 12,
+                    ..
+                }
+            )));
+            let log = disk.log();
+            let reader = disk.reader(&log);
+            let Recovery::Replay(plan) = reader.recover().unwrap() else {
+                panic!()
+            };
+            assert!(plan.info().complete_checkpoint.is_none());
+            assert!(matches!(
+                reader.read_previous(reader.end()).unwrap().unwrap().data,
+                RecordData::Begin {
+                    transaction_id: 14,
+                    ..
+                }
+            ));
+        } else {
+            result.unwrap();
+            assert_eq!(before, [(16, 5), (12, 8)]);
+            assert_eq!(
+                logging.notifications(),
+                [(16, 5), (12, 8), (13, 7), (14, 10)]
+            );
+            assert_eq!(point.versions(10)[0].commit, 10);
+            assert_eq!(logging.tail(), 10);
+            close_recovered(&replica).await;
+        }
+    }
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_checks_staged_children_only_for_the_deciding_transaction() {
+    use crate::kernel::point_provider::ApplyPlan;
+
+    let f = Fixture::start().await;
+    let disk = Disk::interrupted(f.runtime.identity().0);
+    let insert = |id, name: &str, parent| {
+        Operation::insert_provider(&StateManager::new_row(
+            id,
+            name.into(),
+            "fixture".into(),
+            None,
+            parent,
+        ))
+        .unwrap()
+    };
+    disk.append([
+        RecordData::Begin {
+            transaction_id: 17,
+            single: false,
+            operation: insert(8, "fabric:/root/child", 9),
+        },
+        RecordData::Operation {
+            transaction_id: 17,
+            operation: point(8),
+        },
+        RecordData::Operation {
+            transaction_id: 17,
+            operation: insert(9, "fabric:/root", 0),
+        },
+        RecordData::End {
+            transaction_id: 17,
+            committed: true,
+        },
+        RecordData::Begin {
+            transaction_id: 18,
+            single: true,
+            operation: point(11),
+        },
+    ]);
+    let replica = disk.existing(&f).unwrap();
+    let gate = Completion::new();
+    let release = gate.clone();
+    let providers = f.providers.clone();
+    replica
+        .logging
+        .set_commit_callback(Some(Arc::new(move |tx| {
+            if tx.get_transaction_id() == 13 {
+                providers.state.lock().unwrap().objects[NAME]
+                    .point
+                    .inject_apply(ApplyPlan {
+                        gate: Some(gate.clone()),
+                        ..Default::default()
+                    });
+            }
+        })));
+    let open = tokio::spawn({
+        let replica = replica.clone();
+        async move { replica.open(Cancellation::default()).await }
+    });
+    let peer = tokio::time::timeout(Duration::from_secs(5), async {
+        while !replica.logging.notifications().contains(&(18, 11))
+            && replica.logging.faults.service_error().is_none()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    release.complete(Ok(()));
+    open.await.unwrap().unwrap();
+    peer.unwrap();
+    assert_eq!(
+        replica.logging.notifications(),
+        [(13, 6), (18, 11), (17, 10)]
+    );
+    assert!(replica.state_manager.lookup("fabric:/root/child").is_ok());
+    assert!(replica
+        .logging
+        .information(InformationEvent::Closed)
+        .unwrap()
+        .result
+        .wait()
+        .await
+        .is_ok());
+    close_recovered(&replica).await;
+    drop(replica);
+
+    disk.append([RecordData::Begin {
+        transaction_id: 19,
+        single: true,
+        operation: insert(10, "fabric:/missing/child", 11),
+    }]);
+    assert!(matches!(
+        disk.recover(&f).await,
+        Err(Error::InvalidInput(
+            "incomplete recovered provider hierarchy"
+        ))
+    ));
+    f.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -715,6 +715,15 @@ impl MetadataManager {
     pub(super) fn has_staged(&self) -> bool {
         !self.state.lock().unwrap().staged.is_empty()
     }
+    pub(super) fn has_staged_for(&self, transaction: i64) -> bool {
+        let state = self.state.lock().unwrap();
+        state.inflight.get(&transaction).is_some_and(|names| {
+            state
+                .staged
+                .values()
+                .any(|(row, _)| names.contains(&row.name))
+        })
+    }
     pub(super) fn check_recovery_insert(&self, row: &Metadata) -> Result<()> {
         let state = self.state.lock().unwrap();
         if state.rows.len() + state.staged.len() >= 64 {

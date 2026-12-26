@@ -65,7 +65,7 @@ impl RecoveredProviders {
                 batch?,
             )
             .await?;
-            recovered.manager.check_recovered_hierarchy()?;
+            recovered.manager.check_recovered_hierarchy(None)?;
         }
         Ok(recovered)
     }
@@ -153,8 +153,17 @@ impl StateManager {
             .await
     }
 
-    pub(in crate::kernel) fn check_recovered_hierarchy(&self) -> Result<()> {
-        if self.metadata.has_staged() {
+    pub(in crate::kernel) fn check_recovered_hierarchy(
+        &self,
+        transaction: Option<i64>,
+    ) -> Result<()> {
+        // During parallel replay another transaction can still be between
+        // child and parent. Check our own name grants before Unlock.
+        let incomplete = match transaction {
+            Some(id) => self.metadata.has_staged_for(id),
+            None => self.metadata.has_staged(),
+        };
+        if incomplete {
             return Err(Error::InvalidInput(
                 "incomplete recovered provider hierarchy",
             ));

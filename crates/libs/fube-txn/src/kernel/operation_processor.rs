@@ -255,9 +255,19 @@ impl OperationProcessor {
     }
 
     pub(super) async fn process_recovered_commit(&self, node: &Arc<RecordNode>) -> Result<()> {
+        if let Some(error) = self.state_manager.faults.service_error() {
+            return Err(error);
+        }
         let role = ProcessingRole::Recovery;
         let fault = |error| self.state_manager.faults.process_service_error(role, error);
-        let apply = self.apply(node, role).await.map_err(fault);
+        let apply = self
+            .apply(node, role)
+            .await
+            .and_then(|()| {
+                self.state_manager
+                    .check_recovered_hierarchy(node.transaction_id())
+            })
+            .map_err(fault);
         // Failed Open has no subsequent live processing to release leftover slots.
         let unlock = self.unlock_chain(node, true).map_err(fault);
         apply?;

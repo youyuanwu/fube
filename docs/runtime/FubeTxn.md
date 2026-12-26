@@ -199,7 +199,8 @@ Live replication uses V1's assigned LSN; copy preserves the embedded LSN.
 
 ### Dispatch, Apply and Unlock
 
-The dispatcher groups flushed records across batches until Barrier,
+The [dispatcher](../../crates/libs/fube-txn/src/kernel/log_records_dispatcher.rs)
+groups live flushed records across batches until Barrier,
 UpdateEpoch, BeginCheckpoint or Information. It publishes the boundary's
 Apply completion before starting a nonempty group. Independent chains can
 run concurrently; each chain runs in log order. Visibility advances after
@@ -834,10 +835,21 @@ recovery uses the same mapped Begin, Operation and End objects for
 [Apply, Unlock and notification](../../crates/libs/fube-txn/src/kernel/operation_processor.rs)
 as live processing. A covered decision can notify without assigning a
 commit LSN; an End whose Begin precedes the replay range is not enlisted.
-Unlike native parallel dispatch, hosted recovery processes decisions
-serially. It drains returned contexts even when Apply or Unlock fails. A
-recovery callback error latches the first service error without reporting
-a partition fault. Only after success does hosted Open mark a missing CompleteCheckpoint
+Hosted recovery uses the same transaction-chain dispatcher as live processing.
+It queues enlisted decisions, not copies of their constituent operations.
+Barrier, UpdateEpoch, BeginCheckpoint and Information each drain the preceding
+group. The end of the marked log drains the final group even without a trailing
+barrier. Rust dispatches at each boundary rather than coalescing multiple groups
+into SF's 1,024-record recovery submissions (`RecoveryManager.cpp:450-537`).
+Independent transactions can finish out of commit order. Each transaction
+applies its own operations in order and checks for incomplete provider trees
+under its own name locks before Unlock. A sibling may still be adding children.
+
+Replay does not publish live visibility barriers or advance the restored
+frontiers. A callback error latches the first service error without reporting
+a partition fault. Recovery drains started chains and all returned contexts
+even when Apply or Unlock fails, then fails Open before starting the next
+group. Only after success does hosted Open mark a missing CompleteCheckpoint
 and append Recovered. A provider failure aborts opened objects and leaves the
 log available for retry. RemovingState is not reopened for writes.
 
