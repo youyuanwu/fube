@@ -198,6 +198,19 @@ impl<'a> LogicalLogWriter<'a> {
         Ok(())
     }
 
+    /// Set KTL's outstanding dedicated write threshold for a live overlay.
+    /// `None` disables the byte limit. The native minimum is 16 MiB.
+    pub fn set_write_throttle_threshold(&mut self, bytes: Option<u64>) -> Result<Option<u64>> {
+        self.check_writer()?;
+        if bytes.is_some_and(|n| !(16 << 20..=i64::MAX as u64).contains(&n)) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let Target::Overlay(writer) = &mut self.writer else {
+            return Err(ErrorKind::Unsupported.into());
+        };
+        Ok(std::mem::replace(&mut writer.throttle, bytes))
+    }
+
     /// Enable ordinary shared and dedicated writes on a paired stream.
     pub fn configure_writes_to_shared_and_dedicated_log(&mut self) -> Result<()> {
         self.drain()?;
@@ -344,14 +357,9 @@ impl<'a> LogicalLogWriter<'a> {
             Target::Dedicated(writer) => {
                 writer.append_logical(self.id, asn, self.operation, metadata, io, new_head)
             }
-            Target::Overlay(writer) => writer.write(
-                asn,
-                self.operation,
-                metadata,
-                io,
-                new_head,
-                truncate_at.is_some(),
-            ),
+            Target::Overlay(writer) => {
+                writer.write(asn, self.operation, metadata, io, new_head, size)
+            }
         };
         self.buffer.truncate(PREFIX + size);
         if let Err(error) = result {

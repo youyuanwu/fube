@@ -8,6 +8,7 @@ use crate::{ErrorKind, UserRecord, BLOCK};
 use std::{
     sync::{mpsc, OnceLock},
     thread,
+    time::Duration,
 };
 
 #[cfg(test)]
@@ -86,33 +87,43 @@ struct Staging {
 }
 
 impl Staging {
-    fn stage(&mut self, id: Uuid, block: &Block) -> Result<bool> {
+    fn stage(&mut self, id: Uuid, block: &Block, dedicated: mpsc::Receiver<()>) -> Result<bool> {
         if self.disabled {
             return Ok(false);
         }
-        let mut shared = self.log.lock()?;
-        let stream = shared
-            .writer
-            .streams
-            .iter()
-            .find(|s| s.id == id)
-            .ok_or(ErrorKind::NotFound)?;
-        if block.io.len() + BLOCK > shared.writer.geometry().max_record_size as usize
-            || stream
-                .trim
-                .is_some_and(|trim| block.asn <= trim.through_asn)
-        {
-            return Ok(false);
-        }
-        // Shared reclamation follows dedicated completion, not the logical head.
-        match block.append(&mut shared.writer, id, WriteMode::Shared) {
-            Ok(()) => Ok(true),
-            Err(error) => {
-                self.disabled = !matches!(
-                    error.kind(),
-                    ErrorKind::StorageFull | ErrorKind::InvalidInput
-                );
-                Ok(false)
+        loop {
+            let mut shared = self.log.lock()?;
+            let stream = shared
+                .writer
+                .streams
+                .iter()
+                .find(|s| s.id == id)
+                .ok_or(ErrorKind::NotFound)?;
+            if block.io.len() + BLOCK > shared.writer.geometry().max_record_size as usize
+                || stream
+                    .trim
+                    .is_some_and(|trim| block.asn <= trim.through_asn)
+            {
+                return Ok(false);
+            }
+            // Shared reclamation follows dedicated completion, not the logical head.
+            match block.append(&mut shared.writer, id, WriteMode::Shared) {
+                Ok(()) => return Ok(true),
+                Err(error) if error.kind() == ErrorKind::StorageFull => {
+                    drop(shared);
+                    // SharedLogFullTimerWaitCompletion: retry only while the
+                    // dedicated write is outstanding. Never sleep under the lock.
+                    if !matches!(
+                        dedicated.recv_timeout(Duration::from_secs(3)),
+                        Err(mpsc::RecvTimeoutError::Timeout)
+                    ) {
+                        return Ok(false);
+                    }
+                }
+                Err(error) => {
+                    self.disabled = error.kind() != ErrorKind::InvalidInput;
+                    return Ok(false);
+                }
             }
         }
     }
@@ -124,6 +135,7 @@ pub(crate) struct OverlayWriter {
     shared: Worker<Staging>,
     dedicated: Worker<RvdWriter>,
     failure: Arc<OnceLock<ErrorKind>>,
+    pub(crate) throttle: Option<u64>,
     first: bool,
     pub(crate) dedicated_only: bool,
 }
@@ -151,6 +163,7 @@ impl OverlayWriter {
             shared,
             dedicated,
             failure: Arc::default(),
+            throttle: None,
             first: true,
             dedicated_only: false,
         })
@@ -167,9 +180,16 @@ impl OverlayWriter {
         metadata: &[u8],
         io: &[u8],
         new_head: Option<u64>,
-        cut: bool,
+        size: usize,
     ) -> Result<()> {
         self.check_failure()?;
+        let permit = if self.dedicated_only {
+            None
+        } else {
+            let permit = self.log.admit(self.id, size, self.throttle)?;
+            self.check_failure()?;
+            Some(permit)
+        };
         let block = Arc::new(Block {
             asn,
             version,
@@ -178,31 +198,34 @@ impl OverlayWriter {
         });
         // The first write probes the dedicated stream; tail cuts must settle
         // both indexes before a subsequent write can reuse the same ASN.
-        let wait_both = self.first || cut;
+        let wait_both = self.first || size == 0;
         let (complete, receipt) = mpsc::channel();
         let id = self.id;
-        let staged = if self.dedicated_only {
-            None
+        let (staged, dedicated_done) = if self.dedicated_only {
+            (None, None)
         } else {
             let (done, result) = mpsc::channel();
+            let (dedicated_done, completed) = mpsc::channel();
             let block = block.clone();
             let complete = complete.clone();
             self.shared.submit(move |worker| {
-                let written = worker.stage(id, &block).unwrap_or(false);
+                let written = worker.stage(id, &block, completed).unwrap_or(false);
                 if written && !wait_both {
                     let _ = complete.send(Ok(()));
                 }
                 let _ = done.send(written);
             })?;
-            Some(result)
+            (Some(result), Some(dedicated_done))
         };
         let failure = self.failure.clone();
         let log = self.log.inner.clone();
         self.dedicated.submit(move |writer| {
+            let _permit = permit;
             let result = match failure.get() {
                 Some(&kind) => Err(kind.into()),
                 None => block.append(writer, id, WriteMode::Logical { new_head }),
             };
+            drop(dedicated_done);
             if let Err(error) = result {
                 let _ = failure.set(error.kind());
                 let _ = complete.send(Err(error));

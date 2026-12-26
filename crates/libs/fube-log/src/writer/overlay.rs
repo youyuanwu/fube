@@ -15,6 +15,7 @@ use std::{
 
 mod lifecycle;
 mod mbinfo;
+mod pressure;
 mod write;
 pub use lifecycle::OverlayLog;
 pub(crate) use write::OverlayWriter;
@@ -30,6 +31,7 @@ pub struct SharedLog {
 struct SharedContainer {
     writer: RvdWriter,
     active: HashSet<Uuid>,
+    pressure: pressure::Pressure,
 }
 
 impl RvdWriter {
@@ -60,6 +62,10 @@ impl RvdWriter {
         io: &[u8],
         new_head: Option<u64>,
     ) -> Result<()> {
+        let _permit = match &self.staging {
+            Some((shared, false)) => Some(shared.admit(id, metadata.len() + io.len(), None)?),
+            _ => None,
+        };
         let staged = if let Some((shared, false)) = &self.staging {
             let mut log = shared.lock()?;
             log.writer
@@ -127,6 +133,7 @@ impl SharedLog {
             inner: Arc::new(Mutex::new(SharedContainer {
                 writer,
                 active: HashSet::new(),
+                pressure: pressure::Pressure::default(),
             })),
         }
     }
@@ -212,8 +219,13 @@ impl SharedLog {
         let writer = &mut shared.writer;
         writer.check_writer()?;
         if let Some(slot) = writer.streams.iter().position(|s| s.id == id) {
-            let checkpoint =
-                writer.physical_checkpoint(id, crate::directory::DELETING_TYPE, None, None)?;
+            let checkpoint = writer.physical_checkpoint(
+                id,
+                crate::directory::DELETING_TYPE,
+                None,
+                None,
+                false,
+            )?;
             let location = checkpoint.location;
             writer.persist(vec![checkpoint])?;
             writer.physical_low = writer.physical.unwrap().lsn;
@@ -405,10 +417,26 @@ impl SharedContainer {
             through_asn,
             low_lsn: location.lsn,
         };
-        let directory =
-            writer.physical_checkpoint(stream.id, stream.kind, Some(location), Some(trim))?;
+        let (total, free) = writer.shared_space();
+        let release_idle = total - free > (total / 100) * 70;
+        let directory = writer.physical_checkpoint(
+            stream.id,
+            stream.kind,
+            Some(location),
+            Some(trim),
+            release_idle,
+        )?;
         let physical = directory.location;
         writer.persist(vec![checkpoint, directory])?;
+        if release_idle {
+            for stream in &mut writer.streams {
+                if let Some(end) = stream.drained_end() {
+                    stream.records.clear();
+                    stream.checkpoint = None;
+                    stream.trim.as_mut().unwrap().low_lsn = end;
+                }
+            }
+        }
         let stream = &mut writer.streams[slot];
         stream.asns.clear();
         stream.records.clear();

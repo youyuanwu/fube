@@ -217,8 +217,9 @@ ordered workers per stream race the writes; the shared container serializes
 physical access across streams. An ordinary flush completes on the first
 successful sync. The first write after Open and tail cuts wait for both
 paths and require dedicated success. A shared write cannot acknowledge a
-record at or below its truncation point. Oversized records and shared-log
-exhaustion fall back to dedicated completion. A shared I/O failure disables
+record at or below its truncation point. Oversized records go directly to
+dedicated completion. A full shared log retries while the dedicated write
+is outstanding. A shared I/O failure disables
 staging; a dedicated failure fences the stream even after a shared success.
 
 `drain()` waits for submitted work and reports late dedicated failures.
@@ -234,6 +235,42 @@ Unlike native coalescing, each sealed logical block has its own dedicated
 write. [Worker tests](../../crates/libs/fube-log/src/writer/overlay/write/tests.rs)
 exercise both completion orders, process exit with dedicated writes pending,
 write failures, routing changes, tail cuts and shared-log exhaustion.
+
+### Shared pressure and reclamation
+
+`SharedLog` and `OverlayLog` expose `set_shared_log_throttle_limit(percent)`.
+The in-memory setting applies across streams. Like OpenSF
+`OverlayLog::ShouldThrottleSharedLog`, the default is 90% usage, valid
+values are 1 through 100, and 100 disables the limit. Fube measures usable
+capacity after the physical write reserve and charges pending retirement
+and deletion checkpoints against free space. Only synced, reclaimed space
+counts as reusable. This is independent of V2's checkpoint throttle.
+
+Live overlay writers also support
+`set_write_throttle_threshold(Some(bytes))` for outstanding dedicated
+payload bytes on one stream. The minimum is 16 MiB. `None` (the default)
+disables the cap. Both setters return the previous setting. Dedicated-only
+routing bypasses these gates. Under shared pressure, writes wait in FIFO
+order without holding the file mutex. A dedicated completion releases one
+eligible waiter even above the threshold. If no completion is outstanding,
+one write can proceed rather than waiting indefinitely. A stream at its own
+byte cap does not stall other streams. On `StorageFull`, the shared worker
+retries at three-second intervals until the dedicated operation finishes.
+
+Native accelerated flushing targets the stream holding the oldest physical
+record. Fube already submits dedicated blocks immediately, without a
+coalescing timer. Above the native 70% active threshold, a retirement
+checkpoint also releases the last empty checkpoints of fully drained
+siblings. It publishes their native `LowestLsn == HighestLsn == NextLsn`
+extents before removing those pins from memory. A stream with staged
+records retains its low bound. The prior physical checkpoint and final
+queued-write window remain protected across wrap and restart.
+
+[Multi-stream tests](../../crates/libs/fube-log/src/writer/overlay/write/tests.rs)
+distinguish an idle sibling from one awaiting dedicated sync, exercise
+throttle release and reopen a wrapped ring. A [V2 copy reader test](../../crates/libs/fube-txn/src/kernel/trace_tests/durable.rs)
+keeps a dedicated history range readable while two streams reuse a small
+shared ring. Shared retirement never advances the dedicated logical head.
 
 ### Overlay container lifecycle
 

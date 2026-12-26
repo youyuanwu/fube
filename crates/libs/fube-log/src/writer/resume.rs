@@ -265,8 +265,13 @@ impl Stream {
             }
             records.push(Location::from(header));
         }
-        if records.last().map(|r| r.lsn) != info.highest_lsn
-            || records.last().map(|r| r.end()) != info.next_lsn
+        let drained = matches!(recovery, Recovery::Shared)
+            && kind == LOGICAL_STREAM
+            && info.lowest_lsn == info.highest_lsn
+            && info.highest_lsn == info.next_lsn;
+        if !drained
+            && (records.last().map(|r| r.lsn) != info.highest_lsn
+                || records.last().map(|r| r.end()) != info.next_lsn)
         {
             return Err(invalid("RVD stream index does not reach its tail"));
         }

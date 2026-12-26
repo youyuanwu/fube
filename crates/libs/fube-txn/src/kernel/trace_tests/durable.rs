@@ -12,7 +12,7 @@ use crate::{
     },
     LogSettings,
 };
-use fube_log::{Geometry, RvdContainer, RvdWriter};
+use fube_log::{Geometry, RvdContainer, RvdWriter, SharedLog};
 use futures_util::FutureExt;
 use std::{fs, path::PathBuf};
 use uuid::Uuid;
@@ -33,6 +33,14 @@ async fn durable_with_size(
     role: ProcessingRole,
     size: u64,
 ) -> (Arc<LoggingReplicator>, Arc<PointProvider>, File) {
+    durable_with_staging(role, size, None).await
+}
+
+async fn durable_with_staging(
+    role: ProcessingRole,
+    size: u64,
+    staging: Option<Arc<SharedLog>>,
+) -> (Arc<LoggingReplicator>, Arc<PointProvider>, File) {
     let id = Uuid::new_v4();
     let file = File(
         std::env::temp_dir().join(format!("kernel-{id}")),
@@ -52,6 +60,9 @@ async fn durable_with_size(
         },
     )
     .unwrap();
+    if let Some(shared) = staging {
+        container = container.with_staging(shared, false).unwrap();
+    }
     PhysicalLogWriter::create(&mut container, file.2).unwrap();
     let reader = PhysicalLogReader::new(container.recovered_logical_stream(file.2).unwrap());
     let Recovery::Replay(plan) = reader.recover().unwrap() else {
@@ -1062,8 +1073,54 @@ async fn durable_rollback_rejects_unsettled_pinned_and_stable_history_before_app
 
 #[tokio::test]
 async fn durable_reader_pins_marked_history_until_release_without_stopping_writes() {
+    reader_pin_scenario(None).await;
+}
+
+#[tokio::test]
+async fn shared_ring_wrap_preserves_a_pinned_dedicated_copy_range() {
+    let id = Uuid::new_v4();
+    let root = File(
+        std::env::temp_dir().join(format!("shared-{id}")),
+        id,
+        Uuid::new_v4(),
+    );
+    fs::create_dir(&root.0).unwrap();
+    let path = root.0.join("shared");
+    let geometry = Geometry {
+        max_streams: 3,
+        max_record_size: 65536,
+        max_queued_write_depth: 65536,
+    };
+    let shared = Arc::new(SharedLog::create_sparse(&path, id, 1 << 20, geometry).unwrap());
+    let (peer, point, _file) =
+        durable_with_staging(ProcessingRole::Primary, 8 << 20, Some(shared.clone())).await;
+    pressure(&peer, &point, 1, true).await;
+    reader_pin_scenario(Some(shared.clone())).await;
+    pressure(&peer, &point, 2, true).await;
+    checkpoint(&peer).await.processing.wait().await;
+    let closed = peer.information(InformationEvent::Closed).unwrap();
+    closed.result.wait().await.as_ref().clone().unwrap();
+    drop(shared);
+    let log = RvdContainer::open(&path, id).unwrap();
+    let recovered = log.recover_physical_log().unwrap().unwrap();
+    assert!(recovered.directory.lowest_lsn > 1 << 20);
+    for &stream in recovered
+        .directory
+        .streams
+        .keys()
+        .filter(|&&id| id != fube_log::CHECKPOINT_STREAM_ID)
+    {
+        let index = log
+            .recover_stream_index(&recovered.directory, stream)
+            .unwrap();
+        assert!(index.asns.is_empty());
+    }
+}
+
+async fn reader_pin_scenario(staging: Option<Arc<SharedLog>>) {
     use crate::kernel::copy_codec::CopyContext;
-    let (manager, point, file) = durable_with_size(ProcessingRole::Primary, 8 << 20).await;
+    let (manager, point, file) =
+        durable_with_staging(ProcessingRole::Primary, 8 << 20, staging).await;
     let log = &manager.log.inner;
     let target = CopyContext::volatile_null(1);
     let pin = log.select_durable_copy(1, &target).unwrap().unwrap();

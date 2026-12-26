@@ -360,6 +360,11 @@ impl OverlayLog {
             .ok_or_else(|| ErrorKind::NotFound.into())
     }
 
+    /// Configure shared write admission for all streams in this container.
+    pub fn set_shared_log_throttle_limit(&self, percent: u32) -> Result<u32> {
+        self.shared.set_shared_log_throttle_limit(percent)
+    }
+
     /// Enumerate the durable stream registrations.
     pub fn stream_ids(&self) -> Result<Vec<Uuid>> {
         self.check()?;

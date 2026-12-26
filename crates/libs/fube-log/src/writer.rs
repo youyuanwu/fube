@@ -72,9 +72,20 @@ impl Stream {
     }
 
     fn low_lsn(&self) -> Option<u64> {
+        if self.records.is_empty() {
+            return None;
+        }
         self.trim
             .map(|trim| trim.low_lsn)
             .or_else(|| self.records.first().map(|r| r.lsn))
+    }
+
+    // Fully destaged streams have no application records. Under pressure
+    // their last empty checkpoint can also leave the physical ring.
+    fn drained_end(&self) -> Option<u64> {
+        let trim = self.trim?;
+        (self.kind == LOGICAL_STREAM && self.asns.is_empty())
+            .then(|| self.records.last().map_or(trim.low_lsn, |r| r.end()))
     }
 }
 
@@ -219,7 +230,7 @@ impl RvdWriter {
                 "no free RVD stream slots",
             ));
         }
-        let checkpoint = self.physical_checkpoint(id, kind, None, None)?;
+        let checkpoint = self.physical_checkpoint(id, kind, None, None, false)?;
         let location = checkpoint.location;
         self.persist(vec![checkpoint])?;
         self.physical = Some(location);
@@ -349,7 +360,7 @@ impl RvdWriter {
         let mut frames = vec![user];
         let mut physical = last_cp;
         if trim.is_some() || location.end() - last_cp.end() >= 4 * max {
-            let checkpoint = self.physical_checkpoint(id, kind, Some(location), trim)?;
+            let checkpoint = self.physical_checkpoint(id, kind, Some(location), trim, false)?;
             physical = checkpoint.location;
             frames.push(checkpoint);
         }
@@ -379,6 +390,11 @@ impl RvdWriter {
             stream.asns.split_off(&(asn + 1));
         }
         stream.asns.insert(asn, (version, location));
+        if stream.records.is_empty() {
+            if let Some(trim) = &mut stream.trim {
+                trim.low_lsn = location.lsn;
+            }
+        }
         stream.records.push(location);
         if let Some(last_segment) = checkpoint {
             stream.checkpoint = Some(last_segment.lsn);
@@ -407,14 +423,27 @@ impl RvdWriter {
     // Reserve retirement of each pending batch and a deletion checkpoint
     // for each stream, even while a sibling pins the start of the ring.
     fn check_retirement_space(&self, end: u64, pending: Option<Uuid>) -> Result<()> {
+        self.check_space(end + self.retirement_reserve(pending, pending.is_none()))
+    }
+
+    fn retirement_reserve(&self, pending: Option<Uuid>, creating: bool) -> u64 {
         let streams = self
             .streams
             .iter()
             .filter(|s| Some(s.id) == pending || !s.asns.is_empty())
             .count() as u64;
         let directory = checkpoint_size(self.geometry().max_streams).next_multiple_of(BLOCK as u64);
-        let registered = self.streams.len() as u64 + u64::from(pending.is_none());
-        self.check_space(end + streams * (BLOCK as u64 + directory) + registered * directory)
+        let registered = self.streams.len() as u64 + u64::from(creating);
+        streams * (BLOCK as u64 + directory) + registered * directory
+    }
+
+    fn shared_space(&self) -> (u64, u64) {
+        let capacity = self.log.ring_size() - 2 * u64::from(self.geometry().max_record_size);
+        let used = self.last.map_or(0, Location::end) - self.reclaimed;
+        (
+            capacity,
+            capacity.saturating_sub(used + self.retirement_reserve(None, false)),
+        )
     }
 
     fn check_space(&self, end: u64) -> Result<()> {
@@ -544,6 +573,7 @@ impl RvdWriter {
         kind: Uuid,
         pending: Option<Location>,
         trim: Option<Trim>,
+        release_idle: bool,
     ) -> Result<Frame<'static>> {
         let deleting = kind == super::directory::DELETING_TYPE;
         let count = self.streams.len() + 1 + usize::from(pending.is_none() && !deleting);
@@ -586,6 +616,22 @@ impl RvdWriter {
                 continue;
             }
             let update = pending.filter(|_| stream.id == id);
+            if update.is_none() && (release_idle || stream.records.is_empty()) {
+                if let Some(end) = stream.drained_end() {
+                    // RVD fully truncated extent: Lowest == Highest == Next.
+                    row(
+                        stream.id,
+                        stream.kind,
+                        Some(end),
+                        Some(Location {
+                            lsn: end,
+                            header: 0,
+                            io: 0,
+                        }),
+                    );
+                    continue;
+                }
+            }
             let low = trim
                 .filter(|_| stream.id == id)
                 .map(|t| t.low_lsn)
