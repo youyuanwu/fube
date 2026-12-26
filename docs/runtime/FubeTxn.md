@@ -1169,6 +1169,47 @@ use full and incremental uploads plus divergent and damaged fixtures.
 Discovery does not reconstruct KTL links, replay transactions or enable
 the public replica restore methods.
 
+### Rebuilding a KTL log from backups
+
+After [discovery](#restore-chain-discovery), call
+[`chain.rebuild_log(&mut container, stream_id, &cancel)`](../../crates/libs/fube-txn/src/storage/writer/restore.rs)
+with a private staging `RvdWriter` and a **new** stream ID. This blocking
+operation returns `RecoveryInfo` for the reconstructed, marked log. It
+refuses to overwrite an existing stream. Discard the staging container on
+error or cancellation: earlier batches may already be durable but are not
+evidence that the full chain was restored.
+
+The writer follows OpenSF `da1d4462` `LogManager.cpp:344-516` and
+`LogRecordsMap.cpp:268-593`. It rechecks each selected metadata file and
+streams the logs in replay order. The first index becomes byte zero with
+its original epoch and LSN. The writer assigns new PSNs and recomputes
+transaction parents, physical links, the earliest pending Begin and the
+checkpoint offsets. EndCheckpoint, CompleteCheckpoint and historical
+TruncateHead records name that first index. A historical trim does not
+reclaim bytes in the new stream. Nonempty batches are marked at 64 KiB
+record boundaries and at each file end; the receipt must cover the exact
+byte position, including records sharing the last LSN.
+
+A full backup can start at a nonzero LSN after an older transaction's
+Begin. Fube omits superseded checkpoint frames before the selected
+checkpoint in that clipped prefix. A missing transaction parent is legal
+only in the historical prefix and the chain must end before the checkpoint.
+Transactions still pending at the checkpoint must have their actual Begin.
+Normal live appends still require a parent.
+
+Reconstruction runs [checkpoint recovery](#standalone-checkpoint-recovery)
+to verify the head, checkpoint LSN, tail and progress vector. It does not
+install provider files or run Apply. After installing the matching provider
+snapshot, use `PhysicalLogReader::recover` and the returned plan's `replay`
+to visit uncovered commits. `PhysicalLogWriter::resume` can continue the
+marked log, including pending transactions.
+
+The [reconstruction tests](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/rebuild.rs)
+use hosted Rust uploads and a clipped-prefix fixture. They cover full-only
+and multi-file replay, commits spanning checkpoints and files, reopen and
+continued writes, cancellation and damaged inputs. This is standalone
+storage recovery, not in-place replica restore or native KTL qualification.
+
 ### Standalone checkpoint recovery
 
 [`PhysicalLogReader::recover`](../../crates/libs/fube-txn/src/storage/recovery.rs)

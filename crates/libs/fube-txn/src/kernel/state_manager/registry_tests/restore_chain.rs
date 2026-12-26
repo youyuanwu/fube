@@ -4,6 +4,9 @@ use crate::{
     BackupOption,
 };
 
+#[path = "rebuild.rs"]
+mod rebuild;
+
 async fn save(
     owner: &TransactionalReplicator,
     folder: &Path,

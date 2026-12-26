@@ -28,7 +28,7 @@ async fn require_full(owner: &TransactionalReplicator) {
     assert!(!upload.entered.is_completed());
 }
 
-async fn reopen(disk: &Disk, epoch: Epoch, limit_mb: u64) -> Fixture {
+pub(super) async fn reopen(disk: &Disk, epoch: Epoch, limit_mb: u64) -> Fixture {
     let mut settings = TransactionalReplicatorSettings {
         storage: RuntimeStorage::Ktl(OpenMode::Existing),
         work_folder: disk.folder.clone(),

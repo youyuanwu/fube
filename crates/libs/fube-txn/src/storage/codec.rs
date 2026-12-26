@@ -340,7 +340,9 @@ pub(super) fn read_logical(
         }
         if let Some(position) = position {
             parent = reference(&mut fields(reader)?, position)?;
-            if parent.is_some() != (kind != 1 && id > 0) {
+            // A restored, checkpoint-covered suffix may lack its original
+            // Begin. The history scan verifies where a null parent is legal.
+            if parent.is_some() && (kind == 1 || id < 0) {
                 return Err(invalid());
             }
         }
