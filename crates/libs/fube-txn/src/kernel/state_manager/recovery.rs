@@ -206,18 +206,7 @@ impl StateManager {
         // A restart can be a Full-copy source before its first new checkpoint.
         // Capture the recovered registry, never providers inserted by later redo.
         if !worker.is_removing_state() {
-            let metadata = tree
-                .iter()
-                .map(|(row, provider)| super::provider::RegistryMetadata {
-                    id: row.id,
-                    name: row.name.clone(),
-                    mode: row.mode,
-                    provider: provider.clone(),
-                })
-                .collect::<Vec<_>>();
-            self.metadata.prepare(&metadata)?;
-            self.metadata.publish();
-            self.restore_checkpoint_metadata(metadata);
+            self.checkpoints.publish(tree.clone());
         }
         tree.retain(|(row, _)| row.mode == ProviderMode::Active);
         if complete {

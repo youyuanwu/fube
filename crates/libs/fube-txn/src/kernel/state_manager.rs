@@ -19,24 +19,27 @@ use std::{
     fs, io,
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock, RwLock, Weak},
+    sync::{Arc, Mutex, OnceLock, Weak},
 };
 
 type Provider = Arc<dyn IStateProvider2>;
 
+mod checkpoint_manager;
 mod metadata_manager;
 mod provider;
 mod recovery;
 mod registry;
+#[cfg(test)]
+pub(super) use checkpoint_manager::CheckpointEntry;
+use checkpoint_manager::CheckpointManager;
+pub(super) use checkpoint_manager::CheckpointStorage;
 pub(super) use metadata_manager::MetadataManager;
-use provider::AggregateCheckpoint;
 pub use provider::ProviderMode;
 pub(crate) use provider::REGISTRY_ID;
 pub(super) use provider::{CopiedMetadata, ProviderEntry};
 #[cfg(test)]
-pub(super) use provider::{LocalStateCallbacks, NamedContext, RegistryCallbacks, RegistryMetadata};
+pub(super) use provider::{LocalStateCallbacks, NamedContext, RegistryCallbacks};
 pub use recovery::RecoveredProviders;
-pub(super) use registry::DurableRegistry;
 pub(crate) use registry::RegistrySettings;
 
 pub(crate) struct StateManager {
@@ -45,10 +48,8 @@ pub(crate) struct StateManager {
     logging: OnceLock<Weak<LoggingReplicator>>,
     pub(crate) faults: Arc<FaultState>,
     pub(super) metadata: Arc<MetadataManager>,
-    pub(super) durable: OnceLock<Arc<DurableRegistry>>,
     change_handler: Mutex<Option<Arc<dyn IStateManagerChangeHandler>>>,
-    snapshot_lock: RwLock<()>,
-    checkpoint: Mutex<AggregateCheckpoint>,
+    checkpoints: CheckpointManager,
     copy_progress: Mutex<Option<Vec<StateProviderId>>>,
     factory: Option<Arc<dyn IStateProvider2Factory>>,
     worker: ProviderWorker,
@@ -156,10 +157,8 @@ impl StateManager {
             logging: OnceLock::new(),
             faults: Arc::default(),
             metadata,
-            durable: OnceLock::new(),
             change_handler: Mutex::default(),
-            snapshot_lock: RwLock::default(),
-            checkpoint: Mutex::default(),
+            checkpoints: CheckpointManager::default(),
             copy_progress: Mutex::default(),
             replicator,
             factory,
@@ -494,9 +493,9 @@ impl StateManager {
             .lock()
             .unwrap()
             .retain(|(opened, _)| *opened != id);
-        self.retire_checkpoint_metadata(id);
+        self.checkpoints.retire(id);
         self.metadata.retire(id);
-        if let Some(disk) = self.durable.get() {
+        if let Some(disk) = self.checkpoints.storage.get() {
             let disk = disk.clone();
             let root = self.work_folder.clone();
             tokio::task::spawn_blocking(move || -> Result<()> {
@@ -555,7 +554,7 @@ impl StateManager {
     }
 
     fn release_checkpoint(&self) {
-        if let Some(disk) = self.durable.get() {
+        if let Some(disk) = self.checkpoints.storage.get() {
             disk.files.lock().unwrap().take();
         }
     }

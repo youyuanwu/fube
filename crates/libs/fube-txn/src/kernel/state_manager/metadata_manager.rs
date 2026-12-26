@@ -4,7 +4,8 @@
 //! MetadataManager.cpp:167-205,547-819,928-1100. One critical section
 //! protects name grants, transient rows, hierarchy and delete frontiers.
 
-use super::provider::{ProviderEntry, ProviderMode, RegistryMetadata, REGISTRY_ID};
+use super::checkpoint_manager::CheckpointEntry;
+use super::provider::{ProviderEntry, ProviderMode, REGISTRY_ID};
 use crate::kernel::{
     registry_codec::{ApplyType, Metadata, RegistryOperation},
     status::Status,
@@ -30,8 +31,6 @@ pub(in crate::kernel) struct MetadataManager {
 }
 struct State {
     rows: BTreeMap<i64, Metadata>,
-    prepared: Vec<Metadata>,
-    published: Vec<Metadata>,
     version: bool,
     seen: BTreeSet<i64>,
     staged: BTreeMap<i64, (Metadata, Arc<dyn IStateProvider2>)>,
@@ -191,8 +190,6 @@ impl MetadataManager {
         Ok(State {
             high_water: rows.keys().copied().max().unwrap_or(0).max(0),
             rows,
-            prepared: Vec::new(),
-            published: Vec::new(),
             version: false,
             seen: BTreeSet::new(),
             staged: BTreeMap::new(),
@@ -643,33 +640,25 @@ impl MetadataManager {
             .collect()
     }
     pub(super) fn retire(&self, id: i64) {
-        let mut state = self.state.lock().unwrap();
-        state.rows.remove(&id);
-        state.prepared.retain(|m| m.id != id);
-        state.published.retain(|m| m.id != id);
+        self.state.lock().unwrap().rows.remove(&id);
     }
-    pub(super) fn prepare(&self, metadata: &[RegistryMetadata]) -> Result<()> {
-        let mut s = self.state.lock().unwrap();
-        s.prepared = metadata
+    pub(super) fn checkpoint_entries(&self) -> Result<Vec<CheckpointEntry>> {
+        let state = self.state.lock().unwrap();
+        self.entries
+            .lock()
+            .unwrap()
             .iter()
-            .map(|m| {
-                s.rows
-                    .get(&m.id)
+            .filter(|(_, entry)| entry.mode != ProviderMode::Stale)
+            .map(|(id, entry)| {
+                let mut row = state
+                    .rows
+                    .get(id)
                     .cloned()
-                    .ok_or_else(|| Status::InvalidParameter.error())
+                    .ok_or_else(|| Status::InvalidParameter.error())?;
+                row.mode = entry.mode;
+                Ok((row, entry.provider.clone()))
             })
-            .collect::<Result<_>>()?;
-        Ok(())
-    }
-    pub(super) fn publish(&self) {
-        let mut state = self.state.lock().unwrap();
-        state.published = state.prepared.clone();
-    }
-    pub(super) fn prepared(&self) -> Vec<Metadata> {
-        self.state.lock().unwrap().prepared.clone()
-    }
-    pub(super) fn snapshot(&self) -> Vec<Metadata> {
-        self.state.lock().unwrap().published.clone()
+            .collect()
     }
     pub(super) fn begin_copy(&self) -> Result<()> {
         let mut s = self.state.lock().unwrap();

@@ -17,7 +17,7 @@ use super::{
     record::{Record, RecordKind},
     state_manager::StateManager,
     state_manager::{
-        CopiedMetadata, LocalStateCallbacks, ProviderMode, RegistryMetadata, REGISTRY_ID,
+        CheckpointEntry, CopiedMetadata, LocalStateCallbacks, ProviderMode, REGISTRY_ID,
     },
     status::Status,
     transaction::{own, RetryRuntime},
@@ -171,11 +171,11 @@ impl Local {
     }
 }
 impl LocalStateCallbacks for Local {
-    fn prepare(&self, _: i64, metadata: &[RegistryMetadata]) -> Result<()> {
+    fn prepare(&self, _: i64, metadata: &[CheckpointEntry]) -> Result<()> {
         self.snapshots.lock().unwrap().push(
             metadata
                 .iter()
-                .map(|entry| (entry.id, entry.name.clone(), entry.mode))
+                .map(|(row, _)| (row.id, row.name.clone(), row.mode))
                 .collect(),
         );
         self.call("Local:Prepare")
@@ -192,7 +192,7 @@ impl LocalStateCallbacks for Local {
     fn get_local_state(
         &self,
         target: i64,
-        metadata: &[RegistryMetadata],
+        metadata: &[&CheckpointEntry],
     ) -> Result<Arc<dyn IOperationDataStream>> {
         self.call("Local:Get")?;
         self.targets.lock().unwrap().push(target);
@@ -202,7 +202,7 @@ impl LocalStateCallbacks for Local {
                 self.packet(
                     metadata
                         .iter()
-                        .map(|entry| (entry.id, entry.name.clone(), entry.mode))
+                        .map(|(row, _)| (row.id, row.name.clone(), row.mode))
                         .collect(),
                 ),
             );
@@ -772,6 +772,7 @@ async fn perform_and_complete_errors_wait_peers_and_keep_first_array_error() {
         assert!(!events(&f.journal).contains(&"Append:CompleteCheckpoint".into()));
         if kind == CallbackKind::Perform {
             assert_eq!(activity.state(), CheckpointState::Faulted);
+            assert!(f.state_manager.checkpoint_metadata().is_empty());
             assert!(!events(&f.journal).contains(&"Local:Perform".into()));
             assert!(!entered(&f.points[1], CallbackKind::Complete));
         } else {
@@ -799,7 +800,13 @@ async fn local_perform_complete_cleanup_failure_preserves_prior_effects() {
         assert!(completed(&f.points[0], CallbackKind::Perform));
         assert!(!events(&f.journal).contains(&"Append:CompleteCheckpoint".into()));
         if kind == "Local:Perform" {
-            assert!(f.state_manager.checkpoint_metadata().is_empty());
+            assert_eq!(f.state_manager.checkpoint_metadata()[0].name, "fabric:/a");
+            assert!(!events(&f.journal).contains(&"Append:EndCheckpoint".into()));
+            assert!(f
+                .state_manager
+                .complete_checkpoint(Cancellation::default())
+                .await
+                .is_err());
             assert!(!entered(&f.points[0], CallbackKind::Complete));
         } else {
             assert!(completed(&f.points[0], CallbackKind::Complete));

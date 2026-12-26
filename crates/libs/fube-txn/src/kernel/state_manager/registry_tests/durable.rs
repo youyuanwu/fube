@@ -1372,8 +1372,7 @@ async fn durable_retirement_waits_for_spanning_begins_and_full_but_not_partial_r
         wait_for_checkpoint(owner, end).await;
         assert!(folder.join("owned").is_file());
         assert!(registry
-            .metadata
-            .snapshot()
+            .checkpoint_metadata()
             .iter()
             .any(|row| row.id == id && row.mode == ProviderMode::DelayDelete));
         drop(same_range);
@@ -1393,7 +1392,10 @@ async fn durable_retirement_waits_for_spanning_begins_and_full_but_not_partial_r
         wait_for_checkpoint(owner, end).await;
         assert!(!folder.exists());
         assert!(!registry.rows().iter().any(|row| row.id == id));
-        assert!(!registry.metadata.snapshot().iter().any(|row| row.id == id));
+        assert!(!registry
+            .checkpoint_metadata()
+            .iter()
+            .any(|row| row.id == id));
         assert!(owner.logging.state_manager.metadata.entry(id).is_err());
         drop(recent);
         drop(partial);

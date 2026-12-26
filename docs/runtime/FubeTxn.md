@@ -41,7 +41,8 @@ and normal construction, never private engine hooks or queue resets.
 | Primary establishment and barrier scheduling | [Primary election](../../crates/libs/fube-txn/src/kernel/primary_election.rs), [group commit](../../crates/libs/fube-txn/src/kernel/group_commit_manager.rs) |
 | Dispatch, Apply, Unlock and visibility | [Dispatcher](../../crates/libs/fube-txn/src/kernel/log_records_dispatcher.rs), [operation processor](../../crates/libs/fube-txn/src/kernel/operation_processor.rs), [version manager](../../crates/libs/fube-txn/src/kernel/version.rs) |
 | Provider lifetime, name locks and routing | [State manager](../../crates/libs/fube-txn/src/kernel/state_manager.rs), [registration and replay](../../crates/libs/fube-txn/src/kernel/state_manager/registry.rs), [metadata manager](../../crates/libs/fube-txn/src/kernel/state_manager/metadata_manager.rs), [named dispatch](../../crates/libs/fube-txn/src/kernel/state_manager/provider.rs) |
-| Maintenance and replica build | [Checkpoint manager](../../crates/libs/fube-txn/src/kernel/checkpoint_manager.rs), [size policy](../../crates/libs/fube-txn/src/kernel/log_truncation_manager.rs), [copy stream](../../crates/libs/fube-txn/src/kernel/copy_stream.rs), [secondary drain](../../crates/libs/fube-txn/src/kernel/secondary_drain_manager.rs) |
+| Checkpoints and retention | [Logging checkpoint manager](../../crates/libs/fube-txn/src/kernel/checkpoint_manager.rs), [State Manager checkpoint manager](../../crates/libs/fube-txn/src/kernel/state_manager/checkpoint_manager.rs), [size policy](../../crates/libs/fube-txn/src/kernel/log_truncation_manager.rs) |
+| Replica build | [Copy stream](../../crates/libs/fube-txn/src/kernel/copy_stream.rs), [secondary drain](../../crates/libs/fube-txn/src/kernel/secondary_drain_manager.rs) |
 
 ## Service integration
 
@@ -322,8 +323,8 @@ directly for the reserved provider ID. Substitute registry and local
 callbacks exist only in controlled tests. Hosted replay belongs to logging,
 not State Manager Open. Standalone recovery replays provider operations
 without notifying an unrelated live replica.
-Its metadata manager owns the provider ID index, pending and deleted rows,
-child staging, checkpoint rows and name locks. The separate list of successful
+The metadata manager owns the live provider ID index, pending and deleted rows,
+child staging and name locks. The separate list of successful
 Opens determines which providers still need Close or Abort.
 A newly admitted GetOrAdd is not a commit.
 Get hides transient creates but still finds transient deletes. Primary
@@ -342,7 +343,7 @@ Close or Abort still cleans up providers but must not append Closed.
 
 ## Checkpoints, truncation and copy
 
-The [checkpoint manager](../../crates/libs/fube-txn/src/kernel/checkpoint_manager.rs)
+The [logging checkpoint manager](../../crates/libs/fube-txn/src/kernel/checkpoint_manager.rs)
 owns barrier selection, the in-progress checkpoint, cancellation and retirement
 for both log types. It measures bytes since the last completed BeginCheckpoint.
 Past the interval, pending transactions older than half an interval defer
@@ -354,6 +355,16 @@ runs in order. After stability permits Apply, Perform and Complete each
 start all eligible provider callbacks and wait for all, preserving the first
 error in provider order. EndCheckpoint precedes provider Complete;
 CompleteCheckpoint follows success.
+
+The [State Manager checkpoint manager](../../crates/libs/fube-txn/src/kernel/state_manager/checkpoint_manager.rs)
+owns the frozen provider list, the copy snapshot and the registry file binding.
+Prepare pairs each active or soft-deleted metadata row with its provider.
+Only active providers receive callbacks. After all provider Performs succeed,
+the manager publishes those pairs together under the copy lock, then writes
+the temporary registry file, as in `statemanager/CheckpointManager.cpp:153-218`.
+A failed file write leaves the in-memory snapshot in place but cannot advance
+EndCheckpoint or authorize Complete. Full copy holds a shared lock while
+capturing the registry and provider streams from the same snapshot.
 
 Truncation selects the newest eligible flushed index before the checkpoint's
 earliest pending Begin, or before BeginCheckpoint if none. Allocation
@@ -575,7 +586,8 @@ policy on its own.
 The [kernel tests](../../crates/libs/fube-txn/src/kernel/trace_tests/durable.rs)
 start at the marked bootstrap with controlled lower admission, a real KTL
 file and a real registry checkpoint. They verify that a terminal boundary
-can abort an unstable prepare and that provider completion failure leaves
+can abort an unstable prepare, a registry staging failure leaves the previous
+durable checkpoint authoritative, and provider completion failure leaves
 the marked End for restart. Once Perform starts, the caller must drain
 the checkpoint before closing. The tests also advance the retained head
 beyond a 6 MiB ring, reopen, replay and continue writing.

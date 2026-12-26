@@ -20,7 +20,7 @@ use super::{
     memory_log::{Checkpoint, MemoryLog, ProgressEntry, MAX_READERS},
     operation_processor::FaultState,
     record::{InformationEvent, RecordKind},
-    state_manager::{DurableRegistry, StateManager},
+    state_manager::{CheckpointStorage, StateManager},
     status::Status,
     version::Completion,
 };
@@ -68,7 +68,7 @@ struct KLogManager {
     writer: Option<AsyncPhysicalLogWriter>,
     running: bool,
     checkpoints: Arc<CheckpointManager>,
-    registry: Arc<DurableRegistry>,
+    registry: Arc<CheckpointStorage>,
     completed: Option<Checkpoint>,
     copy: Option<CopyLog>,
     preparing: Option<Checkpoint>,
@@ -267,8 +267,7 @@ impl LogManager {
         let log = self.state.lock().unwrap();
         let disk = log.durable.as_ref().ok_or(Error::Closed)?;
         let checkpoint = disk.preparing.as_ref().ok_or(Error::Closed)?;
-        let files = disk.registry.files.lock().unwrap();
-        if files.as_ref().ok_or(Error::Closed)?.begin_position() != checkpoint.begin_position {
+        if disk.registry.begin_position()? != checkpoint.begin_position {
             return Err(Error::InvalidInput(
                 "unpublished provider cleanup checkpoint",
             ));
@@ -395,14 +394,7 @@ impl LogManager {
             storage.completed.begin_position,
             storage.files.begin_position()
         );
-        let registry = Arc::new(DurableRegistry {
-            files: Mutex::new(Some(storage.files)),
-            marked: Mutex::new(None),
-        });
-        assert!(
-            storage.state_manager.durable.set(registry.clone()).is_ok(),
-            "registry already bound"
-        );
+        let registry = storage.state_manager.bind_checkpoint(storage.files);
         state.flushed_lsn = tail;
         state.durable = Some(Box::new(KLogManager {
             head: storage.writer.head(),

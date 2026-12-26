@@ -896,6 +896,39 @@ async fn size_checkpoint_freezes_pending_chain_and_publishes_after_provider_comp
 }
 
 #[tokio::test]
+async fn failed_registry_staging_publishes_copy_snapshot_but_not_a_durable_end() {
+    let (manager, point, file) = durable_with_size(ProcessingRole::Primary, 8 << 20).await;
+    let temporary = file.0.join("StateManager.tmp");
+    fs::write(&temporary, b"occupied").unwrap();
+    pressure(&manager, &point, 1, true).await;
+    pressure(&manager, &point, 2, true).await;
+    checkpoint(&manager).await.processing.wait().await;
+    assert!(manager.faults.is_closing());
+    assert_eq!(manager.state_manager.checkpoint_metadata()[0].id, 7);
+    assert_eq!(fs::read(&temporary).unwrap(), b"occupied");
+    assert!(point.completed_checkpoint().is_none());
+    assert!(manager
+        .information(InformationEvent::Closed)
+        .unwrap()
+        .result
+        .wait()
+        .await
+        .is_ok());
+    drop(manager);
+
+    let log = RvdContainer::open(&file.0.join("log"), file.1).unwrap();
+    let directory = log.recover_physical_log().unwrap().unwrap().directory;
+    let reader = PhysicalLogReader::new(log.open_logical_stream(&directory, file.2).unwrap());
+    let Recovery::Replay(plan) = reader.recover().unwrap() else {
+        panic!()
+    };
+    assert_eq!(plan.info().checkpoint_lsn, 0);
+    let registry = StateManagerCheckpoint::recover(&file.0, file.1, 1, &plan).unwrap();
+    assert!(registry.metadata().is_empty());
+    assert!(!temporary.exists());
+}
+
+#[tokio::test]
 async fn provider_completion_failure_leaves_a_marked_end_for_registry_recovery() {
     let (manager, point, file) = durable_with_size(ProcessingRole::Primary, 8 << 20).await;
     point.inject_callback(

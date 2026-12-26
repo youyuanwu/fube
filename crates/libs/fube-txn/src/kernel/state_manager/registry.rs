@@ -1,11 +1,11 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-//! StateManager provider map, registry replay, checkpoints and copy.
+//! StateManager provider map, registry replay and incoming copy.
 //! StateManager.cpp:217-960,2092-2420,4074-4530,5264-5425.
 use super::{
     metadata_manager::{Change, LockKind, MetadataManager, RegistryLock},
-    provider::{CopiedMetadata, ProviderMode, RegistryMetadata},
+    provider::{CopiedMetadata, ProviderMode},
     StateManager,
 };
 use crate::kernel::{
@@ -51,51 +51,6 @@ impl IStateProviderEnumerator for Enumerator {
         let next = cursor.map_or(0, |i| i.saturating_add(1));
         *cursor = Some(next);
         Ok(next < self.entries.len())
-    }
-}
-pub(in crate::kernel) struct DurableRegistry {
-    pub(in crate::kernel) files: Mutex<Option<storage::StateManagerCheckpoint>>,
-    pub(in crate::kernel) marked: Mutex<Option<(storage::PhysicalRecord, bool)>>,
-}
-
-impl DurableRegistry {
-    async fn checkpoint(self: &Arc<Self>, rows: Option<Vec<Metadata>>) -> Result<()> {
-        let (record, first_copy) = self
-            .marked
-            .lock()
-            .unwrap()
-            .take()
-            .ok_or(Error::InvalidInput("missing marked registry boundary"))?;
-        let disk = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut files = disk.files.lock().unwrap();
-            let files = files.as_mut().ok_or(Error::Closed)?;
-            match rows {
-                Some(rows) if first_copy => files.perform_copy_checkpoint(&record, &rows),
-                Some(rows) => files.perform_checkpoint(&record, &rows),
-                None => files.complete_marked(&record),
-            }
-        })
-        .await
-        .map_err(|_| Error::Closed.uncertain())?
-    }
-}
-struct Frames {
-    packets: Vec<OperationData>,
-    index: Mutex<usize>,
-}
-impl IOperationDataStream for Frames {
-    fn get_next(&self, _: Cancellation) -> ApiFuture<'_, Option<OperationData>> {
-        Box::pin(async move {
-            let mut i = self.index.lock().unwrap();
-            let result = self.packets.get(*i).cloned();
-            *i += 1;
-            Ok(result)
-        })
-    }
-    fn dispose(&self) -> Result<()> {
-        *self.index.lock().unwrap() = self.packets.len();
-        Ok(())
     }
 }
 impl StateManager {
@@ -614,83 +569,6 @@ impl StateManager {
     }
 }
 impl StateManager {
-    pub(super) fn prepare_local_checkpoint(
-        &self,
-        _lsn: i64,
-        metadata: &[RegistryMetadata],
-    ) -> Result<()> {
-        #[cfg(test)]
-        if let Some(callbacks) = self.callbacks.get() {
-            return callbacks.local()?.prepare(_lsn, metadata);
-        }
-        self.metadata.prepare(metadata)?;
-        #[cfg(test)]
-        self.events.lock().unwrap().push("registry-prepare");
-        Ok(())
-    }
-    pub(super) async fn perform_local_checkpoint(&self, _cancel: Cancellation) -> Result<()> {
-        #[cfg(test)]
-        if let Some(callbacks) = self.callbacks.get() {
-            return callbacks.local()?.perform(_cancel).await;
-        }
-        if let Some(disk) = self.durable.get() {
-            disk.checkpoint(Some(self.metadata.prepared())).await?;
-        }
-        #[cfg(test)]
-        self.events.lock().unwrap().push("registry-perform-ready");
-        Ok(())
-    }
-    pub(super) fn publish_local_checkpoint(&self) {
-        #[cfg(test)]
-        if self.callbacks.get().is_some() {
-            return;
-        }
-        self.metadata.publish();
-        #[cfg(test)]
-        self.events.lock().unwrap().push("registry-perform");
-    }
-    pub(super) async fn complete_local_checkpoint(&self, _cancel: Cancellation) -> Result<()> {
-        #[cfg(test)]
-        if let Some(callbacks) = self.callbacks.get() {
-            let local = callbacks.local()?;
-            local.complete(_cancel.clone()).await?;
-            return local.cleanup(_cancel).await;
-        }
-        if let Some(disk) = self.durable.get() {
-            disk.checkpoint(None).await?;
-        }
-        #[cfg(test)]
-        self.events.lock().unwrap().push("registry-complete");
-        let safe = self.logging()?.log.inner.provider_cleanup_lsn()?;
-        self.cleanup_before(safe).await
-    }
-    pub(super) fn get_local_state(
-        &self,
-        _target: i64,
-        _metadata: &[RegistryMetadata],
-    ) -> Result<Arc<dyn IOperationDataStream>> {
-        #[cfg(test)]
-        if let Some(callbacks) = self.callbacks.get() {
-            return callbacks.local()?.get_local_state(_target, _metadata);
-        }
-        let rows = self.metadata.snapshot();
-        let (operation_segments, operation_bytes) = self
-            .logging()?
-            .runtime()
-            .ok_or_else(|| Status::NotImplemented.error())?
-            .copy_limits();
-        Ok(Arc::new(Frames {
-            packets: registry_codec::encode_copy_with_limits(
-                rows,
-                &fube_data::Settings {
-                    operation_segments,
-                    operation_bytes,
-                    ..Default::default()
-                },
-            )?,
-            index: Mutex::new(0),
-        }))
-    }
     pub(super) fn begin_local_copy(&self) -> Result<()> {
         #[cfg(test)]
         if let Some(callbacks) = self.callbacks.get() {

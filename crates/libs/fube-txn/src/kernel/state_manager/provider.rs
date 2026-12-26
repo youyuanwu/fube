@@ -6,10 +6,11 @@
 //! Checkpoint/copy callbacks follow StateManager.cpp:1389–1514,3592–3924,
 //! 5634–5776.
 
+#[cfg(test)]
+use super::CheckpointEntry;
 use super::{LoggingReplicator, StateManager};
 use crate::kernel::{
     checkpoint::await_all,
-    copy::NamedStateStream,
     named,
     status::Status,
     transaction::own,
@@ -66,14 +67,6 @@ pub(crate) trait RegistryCallbacks: Send + Sync {
     fn unlock_local(&self, context: &dyn OperationContext) -> Result<()>;
 }
 
-#[derive(Clone)]
-pub(crate) struct RegistryMetadata {
-    pub(crate) id: StateProviderId,
-    pub(crate) name: String,
-    pub(crate) mode: ProviderMode,
-    pub(crate) provider: Arc<dyn IStateProvider2>,
-}
-
 #[derive(Clone, Copy)]
 pub(crate) struct CopiedMetadata {
     pub(crate) id: StateProviderId,
@@ -83,26 +76,18 @@ pub(crate) struct CopiedMetadata {
 /// Controlled checkpoint/copy callbacks for the aggregate ordering tests.
 #[cfg(test)]
 pub(crate) trait LocalStateCallbacks: Send + Sync + 'static {
-    fn prepare(&self, lsn: SequenceNumber, metadata: &[RegistryMetadata]) -> Result<()>;
+    fn prepare(&self, lsn: SequenceNumber, metadata: &[CheckpointEntry]) -> Result<()>;
     fn perform(&self, cancellation: Cancellation) -> ApiFuture<'_, ()>;
     fn complete(&self, cancellation: Cancellation) -> ApiFuture<'_, ()>;
     fn cleanup(&self, cancellation: Cancellation) -> ApiFuture<'_, ()>;
     fn get_local_state(
         &self,
         target_replica_id: i64,
-        metadata: &[RegistryMetadata],
+        metadata: &[&CheckpointEntry],
     ) -> Result<Arc<dyn IOperationDataStream>>;
     fn begin(&self) -> Result<()>;
     fn set(&self, number: i64, data: OperationData) -> ApiFuture<'_, Vec<CopiedMetadata>>;
     fn end(&self) -> ApiFuture<'_, ()>;
-}
-
-#[derive(Default)]
-pub(super) struct AggregateCheckpoint {
-    prepared: Vec<RegistryMetadata>,
-    published: Vec<RegistryMetadata>,
-    ready: bool,
-    performed: bool,
 }
 
 #[cfg(test)]
@@ -168,21 +153,6 @@ impl StateManager {
             .lock()
             .expect("copy progress poisoned")
             .clone()
-    }
-    pub(crate) fn retire_checkpoint_metadata(&self, id: i64) {
-        let mut checkpoint = self.checkpoint.lock().unwrap();
-        checkpoint.prepared.retain(|entry| entry.id != id);
-        checkpoint.published.retain(|entry| entry.id != id);
-    }
-    pub(crate) fn checkpoint_metadata(&self) -> Vec<RegistryMetadata> {
-        self.checkpoint
-            .lock()
-            .expect("checkpoint metadata poisoned")
-            .published
-            .clone()
-    }
-    pub(super) fn restore_checkpoint_metadata(&self, metadata: Vec<RegistryMetadata>) {
-        self.checkpoint.lock().unwrap().published = metadata;
     }
     fn registered(
         &self,
@@ -428,96 +398,38 @@ impl IStateProviderManager for StateManager {
         if lsn < 0 {
             return Err(Status::InvalidParameter.error());
         }
-        let metadata: Vec<_> = self
-            .metadata
-            .entries
-            .lock()
-            .expect("provider entries poisoned")
-            .iter()
-            .filter(|(_, entry)| entry.mode != ProviderMode::Stale)
-            .map(|(id, entry)| RegistryMetadata {
-                id: *id,
-                name: entry.provider.get_name().to_owned(),
-                mode: entry.mode,
-                provider: entry.provider.clone(),
-            })
-            .collect();
-        {
-            let mut checkpoint = self
-                .checkpoint
-                .lock()
-                .expect("checkpoint metadata poisoned");
-            checkpoint.ready = false;
-            checkpoint.performed = false;
-            checkpoint.prepared = metadata.clone();
-        }
-        self.prepare_local_checkpoint(lsn, &metadata)?;
-        for entry in &metadata {
-            if entry.mode == ProviderMode::Active {
-                entry.provider.prepare_checkpoint(lsn)?;
-            }
-        }
-        self.checkpoint
-            .lock()
-            .expect("checkpoint metadata poisoned")
-            .ready = true;
-        Ok(())
+        self.prepare_providers(lsn)
     }
     fn perform_checkpoint(&self, cancellation: Cancellation) -> ApiFuture<'_, ()> {
         let state_manager = self.shared();
         own(Box::pin(async move {
-            let metadata = {
-                let checkpoint = state_manager
-                    .checkpoint
-                    .lock()
-                    .expect("checkpoint metadata poisoned");
-                if !checkpoint.ready {
-                    return Err(Status::InvalidOperation.error());
-                }
-                checkpoint.prepared.clone()
-            };
+            let (lsn, metadata) = state_manager.checkpoints.take_prepared()?;
             let work = metadata
                 .iter()
-                .filter(|entry| entry.mode == ProviderMode::Active)
-                .map(|entry| {
-                    let provider = entry.provider.clone();
+                .filter(|(row, _)| row.mode == ProviderMode::Active)
+                .map(|(_, provider)| {
+                    let provider = provider.clone();
                     let cancellation = cancellation.clone();
                     Box::pin(async move { provider.perform_checkpoint(cancellation).await })
                         as ApiFuture<'static, ()>
                 })
                 .collect();
             await_all(work).await?;
-            state_manager.perform_local_checkpoint(cancellation).await?;
-            let _snapshot = state_manager.snapshot_lock.write().unwrap();
-            state_manager.publish_local_checkpoint();
-            let mut checkpoint = state_manager
-                .checkpoint
-                .lock()
-                .expect("checkpoint metadata poisoned");
-            checkpoint.published = metadata;
-            checkpoint.performed = true;
-            Ok(())
+            state_manager
+                .perform_local_checkpoint(lsn, metadata, cancellation)
+                .await
         }))
     }
     fn complete_checkpoint(&self, cancellation: Cancellation) -> ApiFuture<'_, ()> {
         let state_manager = self.shared();
         own(Box::pin(async move {
-            let metadata = {
-                let checkpoint = state_manager
-                    .checkpoint
-                    .lock()
-                    .expect("checkpoint metadata poisoned");
-                if !checkpoint.performed {
-                    return Err(Status::InvalidOperation.error());
-                }
-                checkpoint.published.clone()
-            };
-            let work = metadata
+            let work = state_manager
+                .checkpoints
+                .completing_providers()?
                 .into_iter()
-                .filter(|entry| entry.mode == ProviderMode::Active)
-                .map(|entry| {
+                .map(|provider| {
                     let cancellation = cancellation.clone();
-                    Box::pin(async move { entry.provider.complete_checkpoint(cancellation).await })
+                    Box::pin(async move { provider.complete_checkpoint(cancellation).await })
                         as ApiFuture<'static, ()>
                 })
                 .collect();
@@ -532,26 +444,7 @@ impl IStateProviderManager for StateManager {
         Box::pin(async { Err(Status::NotImplemented.error()) })
     }
     fn get_current_state(&self, target: i64) -> Result<Arc<dyn IOperationDataStream>> {
-        let _snapshot = self.snapshot_lock.read().unwrap();
-        let mut metadata = self.checkpoint_metadata();
-        metadata.sort_by(|left, right| right.name.encode_utf16().cmp(left.name.encode_utf16()));
-        let registry = self.get_local_state(target, &metadata)?;
-        let mut streams = Vec::new();
-        for entry in metadata {
-            if entry.mode == ProviderMode::Active {
-                match entry.provider.get_current_state() {
-                    Ok(Some(stream)) => streams.push((entry.id, stream)),
-                    Ok(None) => {}
-                    Err(error) => {
-                        // Native destruction disposes partially constructed named
-                        // streams. Preserve that cleanup explicitly, not via Drop.
-                        let _ = NamedStateStream::new(registry, streams).dispose();
-                        return Err(error);
-                    }
-                }
-            }
-        }
-        Ok(NamedStateStream::new(registry, streams))
+        self.checkpoint_state(target)
     }
     fn begin_setting_current_state(&self) -> ApiFuture<'_, ()> {
         let state_manager = self.shared();

@@ -27,6 +27,10 @@ pub struct Metadata {
     pub mode: ProviderMode,
 }
 impl Metadata {
+    pub(crate) fn copy_order(&self, other: &Self) -> std::cmp::Ordering {
+        other.name.encode_utf16().cmp(self.name.encode_utf16())
+    }
+
     pub(crate) fn insert_data(&self) -> Result<(OperationData, OperationData)> {
         let metadata = RegistryOperation {
             id: self.id,
@@ -181,18 +185,18 @@ pub(crate) fn decode_copy(data: &OperationData) -> Result<RegistryPacket> {
     }
 }
 #[cfg(test)]
-pub(crate) fn encode_copy(rows: Vec<Metadata>) -> Result<Vec<OperationData>> {
-    encode_copy_with_limits(rows, &fube_data::Settings::default())
+pub(crate) fn encode_copy(mut rows: Vec<Metadata>) -> Result<Vec<OperationData>> {
+    rows.sort_by(Metadata::copy_order);
+    encode_ordered_copy(rows.iter(), &fube_data::Settings::default())
 }
-pub(crate) fn encode_copy_with_limits(
-    mut rows: Vec<Metadata>,
+pub(crate) fn encode_ordered_copy<'a>(
+    rows: impl ExactSizeIterator<Item = &'a Metadata>,
     limits: &fube_data::Settings,
 ) -> Result<Vec<OperationData>> {
     limits.validate()?;
     if rows.len() > 64 {
         return Err(invalid());
     }
-    rows.sort_by(|left, right| right.name.encode_utf16().cmp(left.name.encode_utf16()));
     let mut result = vec![OperationData::new(vec![vec![1, 0, 0, 0, 0]])?];
     let mut chunk = Vec::new();
     for row in rows {

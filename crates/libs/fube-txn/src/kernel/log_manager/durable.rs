@@ -91,7 +91,7 @@ impl LogManager {
         match frame.kind {
             PhysicalRecord::EndCheckpoint => {
                 disk.preparing.as_mut().ok_or(Error::Closed)?.stable = frame.stable;
-                *disk.registry.marked.lock().unwrap() = Some((record, false));
+                disk.registry.mark(record, false);
             }
             PhysicalRecord::CompleteCheckpoint => {
                 disk.completed = Some(disk.preparing.take().ok_or(Error::Closed)?);
@@ -173,7 +173,7 @@ impl LogManager {
             if record.position != position || receipt.await? != record.next_position {
                 return Err(Error::InvalidInput("invalid BeginCheckpoint marker").uncertain());
             }
-            *registry.marked.lock().unwrap() = Some((record, first_copy));
+            registry.mark(record, first_copy);
             self.state
                 .lock()
                 .unwrap()
@@ -373,14 +373,7 @@ impl LogManager {
                         {
                             let mut log = self.state.lock().unwrap();
                             let disk = log.durable.as_ref().unwrap();
-                            let files = disk
-                                .registry
-                                .files
-                                .lock()
-                                .unwrap()
-                                .take()
-                                .expect("open State Manager checkpoint")
-                                .into_files();
+                            let files = disk.registry.take_files();
                             log.removal = Some(Arc::new(PendingRemoval {
                                 container,
                                 files: Some(files),
