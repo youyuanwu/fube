@@ -2465,6 +2465,54 @@ async fn persisted_copy_process_exit_before_and_after_first_perform() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkpoint_prime_wait_can_cancel_or_time_out_without_consuming_prepare() {
+    let f = Fixture::primary(Uuid::new_v4()).await;
+    let owner = Owner::new(&f);
+    let store = owner.open(&f).await;
+    store
+        .recover_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    owner.replay(&store, 1, 7, Some(70)).await.unwrap();
+    store.prepare_checkpoint(2).unwrap();
+    let tx = owner.create_transaction().unwrap();
+    store
+        .prepare_for_remove(tx.clone(), Cancellation::default())
+        .await
+        .unwrap();
+    let cancel = Cancellation::default();
+    let mut waiting = store.perform_checkpoint(cancel.clone());
+    tokio::select! {
+        biased;
+        result = &mut waiting => panic!("Perform bypassed removal: {result:?}"),
+        _ = std::future::ready(()) => {}
+    }
+    cancel.cancel();
+    assert_eq!(waiting.await.unwrap_err().kind(), ErrorKind::Canceled);
+    let start = tokio::time::Instant::now();
+    let failure = tokio::time::timeout(
+        Duration::from_secs(3),
+        store.perform_checkpoint(Cancellation::default()),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(failure.kind(), ErrorKind::Timeout);
+    assert!(start.elapsed() >= Duration::from_secs(1));
+    assert!(!owner.directory.join("temp_metadata.sfm").exists());
+    tx.dispose().unwrap();
+    store
+        .perform_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    store
+        .complete_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    store.close(Cancellation::default()).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn merge_relocates_lazy_winners_but_retires_both_files_only_after_snapshot_release() {
     let f = Fixture::primary(Uuid::new_v4()).await;
     let owner = Owner::new(&f);
@@ -2530,8 +2578,34 @@ async fn merge_relocates_lazy_winners_but_retires_both_files_only_after_snapshot
     owner.replay(&store, base + 8, 11, Some(111)).await.unwrap();
     checkpoint(&store, base + 9).await;
     assert_eq!(fs::read_dir(&owner.directory).unwrap().count(), 11);
+    let removing = owner.create_transaction().unwrap();
+    let mut remove = store.prepare_for_remove(removing.clone(), Cancellation::default());
+    tokio::select! {
+        biased;
+        result = &mut remove => panic!("removal passed the suspended fold: {result:?}"),
+        _ = std::future::ready(()) => {}
+    }
+    store.prepare_checkpoint(base + 10).unwrap();
+    let mut perform = store.perform_checkpoint(Cancellation::default());
+    tokio::select! {
+        biased;
+        result = &mut perform => panic!("checkpoint overtook queued removal: {result:?}"),
+        _ = std::future::ready(()) => {}
+    }
     release.send(()).unwrap();
-    let mut horizon = base + 9;
+    remove.await.unwrap();
+    tokio::select! {
+        biased;
+        result = &mut perform => panic!("checkpoint passed exclusive removal: {result:?}"),
+        _ = std::future::ready(()) => {}
+    }
+    removing.dispose().unwrap();
+    perform.await.unwrap();
+    store
+        .complete_checkpoint(Cancellation::default())
+        .await
+        .unwrap();
+    let mut horizon = base + 10;
     tokio::time::timeout(Duration::from_secs(5), async {
         // Three published pairs plus the pinned original. Publication is
         // through a later Perform/Complete, never the worker itself.

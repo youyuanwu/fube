@@ -71,9 +71,22 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
         let store = self.this.clone();
         let owner = self.owner()?;
         let id = self.id;
+        let runtime = self.runtime.get().ok_or(Error::Closed)?.clone();
         let worker = thread::Builder::new()
             .name("tstore-fold".into())
             .spawn(move || {
+                let _prime = {
+                    let Some(store) = store.upgrade() else {
+                        return Ok(None);
+                    };
+                    match runtime.block_on(
+                        store.maintenance_read(std::time::Duration::from_secs(256), &token),
+                    ) {
+                        Ok(prime) => prime,
+                        Err(Error::Closed) => return Ok(None),
+                        Err(error) => return Err(error),
+                    }
+                };
                 let mut folded = work.fold(owner.as_ref(), id, &token)?;
                 let result = match merge {
                     Some(plan) => plan.run(Some(&mut folded.rows), &token)?,
@@ -82,7 +95,8 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
                 if let Some(store) = store.upgrade() {
                     let mut state = store.state.lock().unwrap();
                     if !token.is_cancelled() && state.ready() {
-                        state.versions.install(folded);
+                        state.versions.install(folded, owner.as_ref(), id)?;
+                        store.watch_snapshots(&mut state.versions);
                     }
                 }
                 Ok(result)

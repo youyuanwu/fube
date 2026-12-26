@@ -190,8 +190,18 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
     pub(crate) async fn disk_action(&self, action: Action, cancel: Cancellation) -> Result<()> {
         check_cancel(&cancel)?;
         let store = self.this.upgrade().ok_or(Error::Closed)?;
+        let prime = if matches!(action, Action::Perform) {
+            Some(
+                self.maintenance_read(std::time::Duration::from_secs(1), &cancel)
+                    .await?,
+            )
+        } else {
+            None
+        };
         self.worker
             .run(async move {
+                // Accepted disk work can outlive observation of the callback.
+                let _prime = prime;
                 check_cancel(&cancel)?;
                 store.run_disk_action(action)
             })
@@ -309,6 +319,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
                         return Err(Error::Closed);
                     }
                     state.versions.append_delta(owner.as_ref(), self.id)?;
+                    self.watch_snapshots(&mut state.versions);
                 }
                 if let Some(file) = file {
                     self.bind_delta(&file)?;

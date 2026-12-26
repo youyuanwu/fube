@@ -20,6 +20,15 @@ pub(crate) const CONSOLIDATION_THRESHOLD: usize = 3;
 struct Snapshot<K> {
     rows: BTreeMap<K, Item>,
     released: Option<Arc<dyn EnumerationCompletionResult>>,
+    wait: Option<ReleaseWait>,
+}
+
+struct ReleaseWait(tokio::task::JoinHandle<()>);
+
+impl Drop for ReleaseWait {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl<K> Default for Snapshot<K> {
@@ -27,12 +36,60 @@ impl<K> Default for Snapshot<K> {
         Self {
             rows: BTreeMap::new(),
             released: None,
+            wait: None,
         }
     }
 }
 
 struct SnapshotContainer<K> {
     by_visibility: BTreeMap<i64, Snapshot<K>>,
+}
+
+impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> crate::Store<K, V> {
+    // Folded snapshots are private until install. Subscribe only after the
+    // retained rows and their completion source are visible together.
+    pub(crate) fn watch_snapshots(&self, versions: &mut VersionIndex<K>) {
+        for (&vsn, snapshot) in &mut versions.snapshots.by_visibility {
+            if snapshot.wait.is_some() {
+                continue;
+            }
+            let Some(signal) = snapshot.released.clone() else {
+                continue;
+            };
+            let store = self.this.clone();
+            let runtime = self.runtime.get().expect("opened TStore");
+            snapshot.wait = Some(ReleaseWait(runtime.spawn(async move {
+                match signal.get_notification().await {
+                    Ok(released) if released == vsn => {}
+                    result => {
+                        eprintln!("TStore: unexpected snapshot release for {vsn}: {result:?}");
+                        return;
+                    }
+                }
+                let Some(store) = store.upgrade() else { return };
+                let retired = {
+                    let mut state = store.state.lock().unwrap();
+                    let snapshots = &mut state.versions.snapshots.by_visibility;
+                    // A new reader or a replacement copy can reuse this VSN.
+                    if !snapshots
+                        .get(&vsn)
+                        .and_then(|s| s.released.as_ref())
+                        .is_some_and(|current| Arc::ptr_eq(current, &signal))
+                    {
+                        return;
+                    }
+                    snapshots.remove(&vsn)
+                };
+                drop(retired);
+            })));
+        }
+    }
+}
+
+impl<K> VersionIndex<K> {
+    pub fn clear_snapshots(&mut self) {
+        self.snapshots.by_visibility.clear();
+    }
 }
 
 #[derive(Clone)]
@@ -227,7 +284,9 @@ impl<K: Ord + Clone> SnapshotContainer<K> {
                 .flatten()
             {
                 let vsn = signal.get_visibility_sequence_number();
-                self.by_visibility.entry(vsn).or_default().released = Some(signal);
+                let snapshot = self.by_visibility.entry(vsn).or_default();
+                snapshot.wait = None;
+                snapshot.released = Some(signal);
             }
             // Native enumeration can include a reader at `next`. It sees
             // the successor, never this item (even if the successor is a delete).
@@ -401,7 +460,15 @@ impl<K: Ord + Clone> VersionIndex<K> {
         })
     }
 
-    pub fn install(&mut self, folded: Folded<K>) {
+    pub fn install(
+        &mut self,
+        mut folded: Folded<K>,
+        owner: &dyn IVersionManager,
+        id: i64,
+    ) -> Result<()> {
+        // A release task can have removed the live VSN while the worker
+        // held a private row for it without a second notification.
+        folded.snapshots.reap(owner, id)?;
         for (vsn, snapshot) in folded.snapshots.by_visibility {
             let live = self.snapshots.by_visibility.entry(vsn).or_default();
             if live.released.is_none() {
@@ -419,13 +486,14 @@ impl<K: Ord + Clone> VersionIndex<K> {
         }
         self.consolidation.consolidated = Arc::new(folded.rows);
         self.consolidation.deltas.drain(..folded.count);
+        Ok(())
     }
 
     #[cfg(test)]
     fn consolidate(&mut self, owner: &dyn IVersionManager, id: i64) -> Result<()> {
         self.append_delta(owner, id)?;
         if let Some(work) = self.consolidation() {
-            self.install(work.fold(owner, id, &Cancellation::default())?);
+            self.install(work.fold(owner, id, &Cancellation::default())?, owner, id)?;
         }
         Ok(())
     }
@@ -519,6 +587,30 @@ mod tests {
     use fube_txn::{ApiFuture, Cancellation, TryRemoveVersionResult};
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    pub(super) fn store() -> Arc<crate::Store<i32, Vec<u8>>> {
+        let store = crate::StoreFactory::new(
+            "map".into(),
+            Arc::new(crate::Int32Serializer),
+            Arc::new(crate::BufferSerializer),
+        )
+        .create_store(&fube_txn::FactoryArguments {
+            name: "fabric:/map".into(),
+            type_name: "map".into(),
+            partition_id: uuid::Uuid::new_v4(),
+            replica_id: 1,
+            state_provider_id: 1,
+            initialization_parameters: None,
+            worker: Default::default(),
+        })
+        .unwrap();
+        store
+            .runtime
+            .set(tokio::runtime::Handle::current())
+            .unwrap();
+        store.state.lock().unwrap().phase = crate::Phase::Ready;
+        store
+    }
+
     #[derive(Clone, Default)]
     struct Reader {
         released: Cancellation,
@@ -600,6 +692,52 @@ mod tests {
         reader.released.cancel();
         index.apply(&reader, 7, 3, item(3, 10), Kind::Add).unwrap();
         assert!(pinned.iter().all(|value| value.upgrade().is_none()));
+    }
+
+    #[tokio::test]
+    async fn last_reader_releases_pinned_bytes_without_another_write_or_checkpoint() {
+        let store = store();
+        let reader = Reader::default();
+        let first = item(1, 3);
+        let pinned = Arc::downgrade(first.memory_value().unwrap().unwrap());
+        let work = {
+            let mut state = store.state.lock().unwrap();
+            let index = &mut state.versions;
+            index.apply(&reader, 1, 2, item(2, 1), Kind::Add).unwrap();
+            index.prepare(&reader, 1, 2).unwrap();
+            index.append_delta(&reader, 1).unwrap();
+            index.apply(&reader, 1, 1, first, Kind::Add).unwrap();
+            index
+                .apply(&reader, 1, 2, item(2, 6), Kind::Update)
+                .unwrap();
+            for version in [6, 8] {
+                index
+                    .apply(&reader, 1, 1, item(1, version), Kind::Update)
+                    .unwrap();
+            }
+            store.watch_snapshots(index);
+            assert_eq!(index.read(&1, 5).unwrap().version, 3);
+            for lsn in [9, 10] {
+                index.prepare(&reader, 1, lsn).unwrap();
+                index.append_delta(&reader, 1).unwrap();
+            }
+            index.consolidation().unwrap()
+        };
+        let folded = work.fold(&reader, 1, &Cancellation::default()).unwrap();
+        assert!(folded.snapshots.by_visibility[&5].released.is_none());
+        assert!(pinned.upgrade().is_some());
+        reader.released.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while pinned.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut state = store.state.lock().unwrap();
+        assert!(state.versions.snapshot(5).is_none());
+        state.versions.install(folded, &reader, 1).unwrap();
+        assert!(state.versions.snapshot(5).is_none());
     }
 
     #[test]

@@ -48,12 +48,6 @@ pub(crate) struct Session<K, V> {
     prime: Option<Mode>,
 }
 
-impl<K, V> Session<K, V> {
-    pub(crate) fn holds_prime_lock(&self) -> bool {
-        self.prime.is_some()
-    }
-}
-
 pub(crate) struct Lease<K, V> {
     store: Weak<Store<K, V>>,
     // V2 holds every decoded constituent through Unlock. Borrow the first

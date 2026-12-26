@@ -8,6 +8,7 @@
 use super::{check_cancel, Lease};
 use crate::{State, Store};
 use fube_txn::{Cancellation, Error, Result};
+use std::{sync::Weak, time::Duration};
 use tokio::time::Instant;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -34,6 +35,61 @@ pub(super) struct Pending<K> {
 impl<K> Pending<K> {
     fn priority(&self) -> (bool, u64) {
         (!self.upgrade, self.ticket)
+    }
+}
+
+impl<K, V> State<K, V> {
+    pub(crate) fn prime_held(&self) -> bool {
+        self.maintenance_readers != 0 || self.sessions.values().any(|s| s.prime.is_some())
+    }
+
+    fn prime_writer_waiting_or_held(&self) -> bool {
+        self.sessions.values().any(|s| {
+            s.prime == Some(Mode::Exclusive) || s.pending.as_ref().is_some_and(|p| p.key.is_none())
+        })
+    }
+}
+
+// Checkpoint and consolidation hold shared grants without a V2 transaction.
+pub(crate) struct MaintenanceRead<K, V>(Weak<Store<K, V>>);
+
+impl<K, V> Drop for MaintenanceRead<K, V> {
+    fn drop(&mut self) {
+        if let Some(store) = self.0.upgrade() {
+            store.state.lock().unwrap().maintenance_readers -= 1;
+            store.changed.notify_waiters();
+        }
+    }
+}
+
+impl<K, V> Store<K, V> {
+    pub(crate) async fn maintenance_read(
+        &self,
+        timeout: Duration,
+        cancel: &Cancellation,
+    ) -> Result<MaintenanceRead<K, V>> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let changed = self.changed.notified();
+            check_cancel(cancel)?;
+            {
+                let mut state = self.state.lock().unwrap();
+                if !state.ready() {
+                    return Err(Error::Closed);
+                }
+                if !state.prime_writer_waiting_or_held() {
+                    state.maintenance_readers += 1;
+                    return Ok(MaintenanceRead(self.this.clone()));
+                }
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => check_cancel(cancel)?,
+                result = tokio::time::timeout_at(deadline, changed) => result.map_err(|_| Error::Timeout)?,
+            }
+            if Instant::now() >= deadline {
+                return Err(Error::Timeout);
+            }
+        }
     }
 }
 
@@ -65,18 +121,13 @@ impl<K: Ord + Clone, V> State<K, V> {
         // Unlike per-key conversions, the native prime lock is an ownerless
         // reader/writer lock. Removal must drain even its own earlier read.
         if key.is_none() && mode == Mode::Exclusive {
-            if !turn || self.sessions.values().any(|s| s.prime.is_some()) {
+            if !turn || self.prime_held() {
                 return self.enqueue(id, None, false, until);
             }
             self.sessions.get_mut(&id).unwrap().prime = Some(Mode::Exclusive);
             return Ok(true);
         }
-        if current.prime.is_none()
-            && self.sessions.values().any(|s| {
-                s.prime == Some(Mode::Exclusive)
-                    || s.pending.as_ref().is_some_and(|p| p.key.is_none())
-            })
-        {
+        if current.prime.is_none() && self.prime_writer_waiting_or_held() {
             return Ok(false);
         }
         self.sessions.get_mut(&id).unwrap().prime = Some(Mode::Shared);

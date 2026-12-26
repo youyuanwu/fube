@@ -9,7 +9,7 @@ use fube_txn::Cancellation;
 use std::{
     collections::BTreeMap,
     ops::Bound::{Excluded, Unbounded},
-    sync::Weak,
+    sync::{Arc, Weak},
     time::Duration,
 };
 use tokio::task::JoinHandle;
@@ -96,18 +96,24 @@ enum Component {
 }
 
 impl<K> VersionIndex<K> {
-    fn components(&self) -> impl Iterator<Item = (&BTreeMap<K, Item>, Component)> {
+    // SweepEnumerator.h:97-111. The newest delta can still be binding its
+    // checkpoint file. Pin only the immutable components eligible for eviction.
+    fn sweepable(&self) -> Vec<Arc<BTreeMap<K, Item>>> {
+        let manager = &self.consolidation;
+        std::iter::once(&manager.consolidated)
+            .chain(manager.deltas.iter().rev().skip(1))
+            .cloned()
+            .collect()
+    }
+
+    fn unswept(&self) -> impl Iterator<Item = (&BTreeMap<K, Item>, Component)> {
         use Component::*;
         let manager = &self.consolidation;
-        // SweepEnumerator.h:97-111 skips the newest delta. Count it, active
-        // and frozen rows and snapshots for pressure, but never sweep them.
-        std::iter::once((manager.consolidated.as_ref(), Consolidated))
-            .chain(manager.deltas.iter().rev().enumerate().map(|(i, rows)| {
-                (
-                    rows.as_ref(),
-                    if i == 0 { LatestDelta } else { Consolidated },
-                )
-            }))
+        manager
+            .deltas
+            .last()
+            .into_iter()
+            .map(|rows| (rows.as_ref(), LatestDelta))
             .chain(
                 std::iter::once(&self.differential)
                     .chain(manager.frozen.as_deref())
@@ -122,9 +128,8 @@ impl<K> VersionIndex<K> {
     }
 }
 
-// Bound both the time under the store lock and scratch space. Like SF's
-// concurrent component sizes, totals across batches are estimates, not a
-// consistent view. Eligibility is always checked against the live component.
+// The eviction range stays fixed across yields. Only the pressure estimate
+// samples live components, whose sizes can change between batches.
 async fn scan<K: Ord + Clone, V>(
     store: &Weak<Store<K, V>>,
     cancel: &Cancellation,
@@ -132,6 +137,14 @@ async fn scan<K: Ord + Clone, V>(
 ) -> Option<Usage> {
     use Component::*;
     let mut usage = Usage::default();
+    let eligible = {
+        let store = store.upgrade()?;
+        let state = store.state.lock().unwrap();
+        if cancel.is_cancelled() || !state.ready() {
+            return None;
+        }
+        state.versions.sweepable()
+    };
     let mut index = 0;
     let mut after = None;
     loop {
@@ -142,7 +155,11 @@ async fn scan<K: Ord + Clone, V>(
                 return None;
             }
             let mut remaining = BATCH;
-            for (rows, component) in state.versions.components().skip(index) {
+            let components = eligible
+                .iter()
+                .map(|rows| (rows.as_ref(), Consolidated))
+                .chain(state.versions.unswept());
+            for (rows, component) in components.skip(index) {
                 let start = after.take().map_or(Unbounded, Excluded);
                 for (key, item) in rows.range((start, Unbounded)) {
                     let (bytes, evicted) = item.value.as_ref().map_or((0, false), |value| {
@@ -184,9 +201,8 @@ mod tests {
     use crate::{
         checkpoint::ValueReference,
         codec::{Kind, Value},
-        BufferSerializer, Int32Serializer, Phase, StoreFactory,
     };
-    use fube_txn::{storage::file_block::crc64, FactoryArguments, IStateProvider2};
+    use fube_txn::{storage::file_block::crc64, IStateProvider2};
     use std::{fs::File, sync::Arc};
     use uuid::Uuid;
 
@@ -210,21 +226,7 @@ mod tests {
 
     #[tokio::test]
     async fn batched_sweep_releases_bytes_not_readers_or_file_references() {
-        let store = StoreFactory::new(
-            "map".into(),
-            Arc::new(Int32Serializer),
-            Arc::new(BufferSerializer),
-        )
-        .create_store(&FactoryArguments {
-            name: "fabric:/map".into(),
-            type_name: "map".into(),
-            partition_id: Uuid::new_v4(),
-            replica_id: 1,
-            state_provider_id: 1,
-            initialization_parameters: None,
-            worker: Default::default(),
-        })
-        .unwrap();
+        let store = super::super::tests::store();
         let path = std::env::temp_dir().join(format!("store-sweep-{}", Uuid::new_v4()));
         let bytes = [1, 2, 3];
         std::fs::write(&path, bytes).unwrap();
@@ -252,8 +254,7 @@ mod tests {
             .collect();
         let value = {
             let mut state = store.state.lock().unwrap();
-            state.phase = Phase::Ready;
-            state.versions = VersionIndex::new(rows);
+            state.versions.consolidation.deltas = vec![Arc::new(rows), Arc::default()];
             state
                 .versions
                 .read(&(BATCH as i32), 1)
@@ -268,7 +269,25 @@ mod tests {
         let manager = SweepManager::start(weak.clone());
         let cancel = manager.cancel.clone();
         store.state.lock().unwrap().sweep = Some(manager);
-        let first = scan(&weak, &cancel, true).await.unwrap();
+        let first = {
+            let mut scan = std::pin::pin!(scan(&weak, &cancel, true));
+            tokio::select! {
+                biased;
+                _ = &mut scan => panic!("sweep did not yield between batches"),
+                _ = std::future::ready(()) => {}
+            }
+            // A newer delta shifts the live reverse-order index. The first
+            // batch must not be visited again and lose its second chance.
+            store
+                .state
+                .lock()
+                .unwrap()
+                .versions
+                .consolidation
+                .deltas
+                .push(Arc::default());
+            scan.await.unwrap()
+        };
         assert_eq!(first.evicted, 0);
         let second = scan(&weak, &cancel, true).await.unwrap();
         assert_eq!(second.evicted, BATCH + 1);

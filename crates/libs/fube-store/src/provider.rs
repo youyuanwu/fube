@@ -33,6 +33,8 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
         state.copy_snapshot = None;
         if self.persisted() {
             state.versions = VersionIndex::new(Default::default());
+        } else {
+            state.versions.clear_snapshots();
         }
         drop(state);
         self.changed.notify_waiters();
@@ -145,6 +147,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
             state
                 .versions
                 .apply(owner.as_ref(), self.id, key, item, kind)?;
+            self.watch_snapshots(&mut state.versions);
             (lease, unlock, notification)
         };
         if let Some((handler, key)) = notification {
@@ -276,6 +279,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
         Box::pin(async move {
             check_cancel(&cancel)?;
             self.owner()?;
+            self.runtime.get_or_init(tokio::runtime::Handle::current);
             if self.persisted() {
                 return self.disk_action(Action::Open, cancel).await;
             }
@@ -306,14 +310,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
             loop {
                 let changed = self.changed.notified();
-                if !self
-                    .state
-                    .lock()
-                    .unwrap()
-                    .sessions
-                    .values()
-                    .any(|s| s.holds_prime_lock())
-                {
+                if !self.state.lock().unwrap().prime_held() {
                     break;
                 }
                 if tokio::time::timeout_at(deadline, changed).await.is_err() {
@@ -356,13 +353,15 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
             return Err(Error::Closed);
         }
         if self.persisted() {
-            return state.prepare_disk(owner.as_ref(), self.id, lsn);
+            state.prepare_disk(owner.as_ref(), self.id, lsn)?;
+        } else {
+            if state.prepared.is_some() {
+                return Err(Error::InvalidInput("TStore checkpoint awaiting Complete"));
+            }
+            state.versions.prepare(owner.as_ref(), self.id, lsn)?;
+            state.volatile_prepare_lsn = Some(lsn);
         }
-        if state.prepared.is_some() {
-            return Err(Error::InvalidInput("TStore checkpoint awaiting Complete"));
-        }
-        state.versions.prepare(owner.as_ref(), self.id, lsn)?;
-        state.volatile_prepare_lsn = Some(lsn);
+        self.watch_snapshots(&mut state.versions);
         Ok(())
     }
     fn perform_checkpoint(&self, cancel: Cancellation) -> ApiFuture<'_, ()> {
@@ -370,6 +369,9 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
             if self.persisted() {
                 return self.disk_action(Action::Perform, cancel).await;
             }
+            let _prime = self
+                .maintenance_read(std::time::Duration::from_secs(1), &cancel)
+                .await?;
             check_cancel(&cancel)?;
             let owner = self.owner()?;
             let mut state = self.state.lock().unwrap();
@@ -378,6 +380,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
             }
             crate::consolidation::Task::process(&mut state.volatile_consolidation)?;
             state.versions.append_delta(owner.as_ref(), self.id)?;
+            self.watch_snapshots(&mut state.versions);
             if state.volatile_consolidation.is_none() {
                 if let Some(work) = state.versions.consolidation() {
                     state.volatile_consolidation = Some(self.start_consolidation(work, None)?);

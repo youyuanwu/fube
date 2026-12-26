@@ -117,6 +117,13 @@ may continue, but a queued removal blocks new readers. An earlier point read
 or write in the removing transaction itself also prevents exclusive access.
 Dispose that transaction and retry removal in a fresh transaction.
 
+Checkpoint Perform and background consolidation take independent shared
+prime grants, with one-second and 256-second acquisition budgets respectively
+(`Store.h:3028-3052`, `ConsolidationManager.h:88-113`). They can overlap
+each other and ordinary readers but cannot overtake a queued removal.
+An admitted disk operation keeps its grant even if the caller drops the
+future. Close includes these grants in its ten-second drain.
+
 ## Visibility and retention
 
 The primary defaults to repeatable reads. Call
@@ -136,9 +143,14 @@ the successor sees the new value or deletion.
 
 Keys pinned at the same visibility LSN share a snapshot and a V2 completion
 notification. Duplicate readers keep that notification pending until the
-last one unregisters. Rather than spawn a task per notification, the store
-reclaims completed snapshots on the next Apply or checkpoint consolidation.
-An idle store can therefore retain released snapshots until work resumes.
+last one unregisters. A task waits on each new completion source and
+releases retained rows even if no more writes arrive. It matches both
+the visibility LSN and the source, so a delayed task cannot remove a new
+generation. A fold rechecks privately retained versions at installation
+in case the live snapshot was released while it ran. This follows
+`DifferentialStoreComponent.h:191-213` and `ConsolidationManager.h:1117-1133`.
+Physical deletion of unpinned checkpoint pairs still waits for checkpoint
+cleanup.
 
 At the V2 dispatch fence, Prepare rotates the active differential into the
 consolidation manager and installs an empty one. The usual Prepare neither
@@ -374,6 +386,9 @@ a five-minute timer. BeginCopy replaces it with a fresh sweep history;
 Close, Abort and RemoveState cancel it. The task holds no strong store
 reference while sleeping. It yields between batches of 256 rows and checks
 cancellation under the store lock before touching another batch.
+Each pass pins its eligible base and older deltas once. New deltas and
+consolidation swaps cannot shift the cursor or give a value two eviction
+visits in the same pass.
 
 Perform attaches each synced delta file and extent to its live versions
 before consolidation. Compaction binds relocated winners to the merged
