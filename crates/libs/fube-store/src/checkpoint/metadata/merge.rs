@@ -4,7 +4,8 @@
 //! MergeHelper.cpp:73-285 and ConsolidationManager.h:722-1032.
 
 use super::{
-    invalid, paths, FileMetadata, Manifest, MetadataManager, MetadataTable, Record, Recovery,
+    invalid, paths, private_size, FileMetadata, Manifest, MetadataManager, MetadataTable, Record,
+    Recovery,
 };
 use crate::{
     checkpoint::writer::{write_rows, SerializedRow},
@@ -16,7 +17,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     os::unix::fs::MetadataExt,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, Mutex, Weak},
 };
 
@@ -59,16 +60,6 @@ fn select(
     } else {
         Ok(BTreeSet::new())
     }
-}
-
-fn private_size(path: &Path) -> Result<u64> {
-    let meta = path.symlink_metadata()?;
-    if !meta.is_file() || meta.nlink() != 1 {
-        return Err(Error::InvalidInput(
-            "expected private TStore checkpoint pair",
-        ));
-    }
-    Ok(meta.len())
 }
 
 pub(crate) struct MergePlan<K> {

@@ -555,6 +555,29 @@ Complete can publish a lower checkpoint LSN across histories. Cold Complete
 uses the same exception only when V2 identifies interrupted first-checkpoint
 publication; ordinary Complete still rejects regression.
 
+### Provider checkpoint backup and restore
+
+The [file transfer](../../crates/libs/fube-store/src/checkpoint/metadata/backup.rs)
+follows SF `Store.h:971-1249`. These callbacks apply to persisted providers
+only. They do not initiate a checkpoint, replay the log, or back up a replica.
+
+- `backup_checkpoint` takes an existing empty provider-specific directory.
+  It pins the published table and copies `current_metadata.sfm` and exactly
+  its referenced `.sfk` and `.sfv` pairs, preserving filenames and bytes.
+  Neither pending Perform output nor newer committed writes are included.
+  Before the first nonempty checkpoint, only the empty metadata file is copied.
+- `restore_checkpoint` runs **after Open and before RecoverCheckpoint** on a
+  fresh provider with an empty work directory. It checks the metadata and
+  every referenced file, leaving the backup intact. RecoverCheckpoint still
+  owns index validation and Rebuild; serialized values remain lazy.
+
+Both paths run on the provider worker and check cancellation between bounded
+copies. Unlike SF's direct metadata copy, Fube stages the metadata and syncs
+the copied pairs before publishing it. A pre-publication failure cleans up
+only files created by that attempt. An uncertain publication requires
+recovery, not another restore over the same directory. As with normal
+checkpoints, use trusted directories and private, single-link regular files.
+
 ### Sweeping persisted values
 
 The [SweepManager](../../crates/libs/fube-store/src/versions/sweep.rs) runs
@@ -890,4 +913,4 @@ demoted replica recovers a write from the new primary. The [primary loss
 workload](FubeTxn.md#persisted-primary-loss) checks a commit by the two
 survivors before the failed primary rejoins. These runs do not
 establish mixed-native provider interoperability.
-`NoLock` and `ReadPast` hints, backup and restore are not implemented.
+`NoLock`, `ReadPast`, and replica-level V2 backup and restore are not implemented.

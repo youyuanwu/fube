@@ -1135,7 +1135,8 @@ pending transactions and pinned readers can still prevent reclamation.
 [Reliable State Manager](FubeStore.md#reliable-state-manager) uses the V2
 provider map for typed dictionary registration, lookup and removal.
 [Reliable Dictionary](FubeStore.md#reliable-dictionary) uses these transactions
-through TStore. Managed formats, backup/restore and queue collections remain
+through TStore. TStore supports [provider checkpoint backup and restore](FubeStore.md#provider-checkpoint-backup-and-restore).
+Replica-level backup/restore, managed formats and queue collections remain
 unsupported.
 [Dictionary notifications](FubeStore.md#dictionary-change-notifications) are
 provider callbacks, not replicator change handlers. The model-host failover

@@ -427,11 +427,35 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> IStateProvider2 for Sto
             self.notify_rebuilt().await
         })
     }
-    fn backup_checkpoint(&self, _: PathBuf, _: Cancellation) -> ApiFuture<'_, ()> {
-        Box::pin(async { Err(Error::new(ErrorKind::Unsupported, "TStore backup")) })
+    fn backup_checkpoint(&self, directory: PathBuf, cancel: Cancellation) -> ApiFuture<'_, ()> {
+        Box::pin(async move {
+            check_cancel(&cancel)?;
+            if !self.persisted() {
+                return Err(Error::new(ErrorKind::Unsupported, "volatile TStore backup"));
+            }
+            let snapshot = {
+                let state = self.state.lock().unwrap();
+                if !state.ready() || self.worker.is_removing_state() {
+                    return Err(Error::Closed);
+                }
+                state.copy_snapshot.clone().ok_or(Error::Closed)?
+            };
+            self.worker
+                .run(async move { snapshot.backup(&directory, &cancel) })
+                .await
+        })
     }
-    fn restore_checkpoint(&self, _: PathBuf, _: Cancellation) -> ApiFuture<'_, ()> {
-        Box::pin(async { Err(Error::new(ErrorKind::Unsupported, "TStore restore")) })
+    fn restore_checkpoint(&self, directory: PathBuf, cancel: Cancellation) -> ApiFuture<'_, ()> {
+        Box::pin(async move {
+            check_cancel(&cancel)?;
+            if !self.persisted() {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    "volatile TStore restore",
+                ));
+            }
+            self.disk_action(Action::Restore(directory), cancel).await
+        })
     }
     fn get_current_state(&self) -> Result<Option<Arc<dyn IOperationDataStream>>> {
         let state = self.state.lock().unwrap();

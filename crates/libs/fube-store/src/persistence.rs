@@ -53,11 +53,11 @@ impl<K: Ord + 'static> Disk<K> {
     }
 }
 
-#[derive(Clone, Copy)]
 pub(crate) enum Action {
     Open,
     Perform,
     Complete,
+    Restore(std::path::PathBuf),
     Recover,
     Remove,
 }
@@ -203,7 +203,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
                 // Accepted disk work can outlive observation of the callback.
                 let _prime = prime;
                 check_cancel(&cancel)?;
-                store.run_disk_action(action)
+                store.run_disk_action(action, &cancel)
             })
             .await
     }
@@ -240,7 +240,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
         Ok(())
     }
 
-    fn run_disk_action(&self, action: Action) -> Result<()> {
+    fn run_disk_action(&self, action: Action, cancel: &Cancellation) -> Result<()> {
         if matches!(action, Action::Open) {
             return self.open_disk();
         }
@@ -265,7 +265,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
             drop(disk.consolidation.take());
             return disk.manager.remove_state();
         }
-        let result = self.checkpoint_work(&mut disk, action, cold);
+        let result = self.checkpoint_work(&mut disk, action, cold, cancel);
         let mut state = self.state.lock().unwrap();
         if matches!(state.phase, Phase::Closed) {
             return result.and(Err(Error::Closed));
@@ -274,8 +274,17 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
         result
     }
 
-    fn checkpoint_work(&self, disk: &mut Disk<K>, action: Action, cold: bool) -> Result<()> {
+    fn checkpoint_work(
+        &self,
+        disk: &mut Disk<K>,
+        action: Action,
+        cold: bool,
+        cancel: &Cancellation,
+    ) -> Result<()> {
         match (action, cold, &disk.stage) {
+            (Action::Restore(directory), true, Stage::Idle) if !self.worker.is_removing_state() => {
+                disk.manager.restore(&directory, cancel)
+            }
             (Action::Complete, true, Stage::Idle) => disk
                 .manager
                 .publish_checkpoint(self.worker.is_completing_copy(), None),
