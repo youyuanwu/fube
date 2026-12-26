@@ -32,6 +32,9 @@ has separate source-bound evidence. See the
 [application runtime profile](docs/runtime/RustStatelessRuntime.md) and
 [standalone host profile](docs/runtime/ManifestTestHost.md).
 
+See the [replication, storage and Reliable Collections roadmap](docs/runtime/Roadmap.md)
+for completed milestones, priorities and acceptance checks.
+
 ## Build and test
 
 Install the pinned Rust toolchain and Python 3.11+. `just` is optional. No

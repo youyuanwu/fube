@@ -1178,6 +1178,8 @@ through TStore. [State Manager checkpoint transfer](#state-manager-checkpoint-ba
 does not yet include V2 log backup, upload, incremental chains or restored
 log replay. Public replica-level backup/restore, managed formats and queue
 collections remain unsupported.
+See the [runtime roadmap](Roadmap.md#priority-1-replica-backup-and-restore)
+for the remaining backup and restore milestones.
 [Dictionary notifications](FubeStore.md#dictionary-change-notifications) are
 provider callbacks, not replicator change handlers. The model-host failover
 tests do not establish native SF deployment or data-loss recovery.
