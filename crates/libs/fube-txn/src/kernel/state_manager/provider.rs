@@ -7,7 +7,8 @@
 //! 5634–5776.
 
 use super::{
-    api_dispatcher, checkpoint_manager::active_providers, LoggingReplicator, StateManager,
+    api_dispatcher, backup::Transfer, checkpoint_manager::active_providers, LoggingReplicator,
+    StateManager,
 };
 use crate::kernel::{
     named,
@@ -364,11 +365,29 @@ impl IStateProviderManager for StateManager {
             state_manager.complete_local_checkpoint(cancellation).await
         }))
     }
-    fn backup_checkpoint(&self, _: PathBuf, _: Cancellation) -> ApiFuture<'_, ()> {
-        Box::pin(async { Err(Status::NotImplemented.error()) })
+    fn backup_checkpoint(
+        &self,
+        directory: PathBuf,
+        cancellation: Cancellation,
+    ) -> ApiFuture<'_, ()> {
+        let manager = self.shared();
+        own(Box::pin(async move {
+            manager
+                .transfer_checkpoint(Transfer::Backup, directory, cancellation)
+                .await
+        }))
     }
-    fn restore_checkpoint(&self, _: PathBuf, _: Cancellation) -> ApiFuture<'_, ()> {
-        Box::pin(async { Err(Status::NotImplemented.error()) })
+    fn restore_checkpoint(
+        &self,
+        directory: PathBuf,
+        cancellation: Cancellation,
+    ) -> ApiFuture<'_, ()> {
+        let manager = self.shared();
+        own(Box::pin(async move {
+            manager
+                .transfer_checkpoint(Transfer::Restore, directory, cancellation)
+                .await
+        }))
     }
     fn get_current_state(&self, target: i64) -> Result<Arc<dyn IOperationDataStream>> {
         self.checkpoint_state(target)

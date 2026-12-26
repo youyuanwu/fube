@@ -25,6 +25,7 @@ use std::{
 type Provider = Arc<dyn IStateProvider2>;
 
 mod api_dispatcher;
+mod backup;
 mod checkpoint_manager;
 mod metadata_manager;
 mod provider;
@@ -58,7 +59,7 @@ pub(crate) struct StateManager {
     copy_progress: Mutex<Option<Vec<StateProviderId>>>,
     factory: Option<Arc<dyn IStateProvider2Factory>>,
     worker: ProviderWorker,
-    identity: (uuid::Uuid, i64),
+    pub(super) identity: (uuid::Uuid, i64),
     pub(super) work_folder: PathBuf,
     opened: Mutex<Vec<(StateProviderId, Provider)>>,
     #[cfg(test)]
@@ -84,7 +85,7 @@ impl StateManager {
         Self::ensure_directory(&self.work_folder)
     }
 
-    fn ensure_directory(folder: &Path) -> Result<()> {
+    pub(super) fn ensure_directory(folder: &Path) -> Result<()> {
         match fs::DirBuilder::new().mode(0o700).create(folder) {
             Ok(()) => fs::File::open(folder.parent().ok_or(crate::Error::InvalidInput(
                 "missing application work directory",
@@ -134,6 +135,12 @@ impl StateManager {
             };
         };
         files.clean_for_removal(&self.work_folder)?;
+        self.remove_provider_folders()?;
+        fs::remove_dir(&self.work_folder)?;
+        Ok(())
+    }
+
+    fn remove_provider_folders(&self) -> Result<()> {
         // Never recurse over the application's shared work directory. Only
         // provider-ID subdirectories belong to this replica.
         for entry in fs::read_dir(&self.work_folder)? {
@@ -145,7 +152,7 @@ impl StateManager {
             }
             fs::remove_dir_all(entry.path())?;
         }
-        fs::remove_dir(&self.work_folder)?;
+        fs::File::open(&self.work_folder)?.sync_all()?;
         Ok(())
     }
 
@@ -497,10 +504,14 @@ impl StateManager {
     }
 
     pub(super) async fn close(&self, cancellation: Cancellation) -> Result<()> {
-        let opened = std::mem::take(&mut *self.opened.lock().unwrap());
-        api_dispatcher::close(opened.iter().map(|(_, p)| p), &cancellation).await;
+        self.close_providers(&cancellation).await;
         self.release_checkpoint();
         Ok(())
+    }
+
+    async fn close_providers(&self, cancellation: &Cancellation) {
+        let opened = std::mem::take(&mut *self.opened.lock().unwrap());
+        api_dispatcher::close(opened.iter().map(|(_, p)| p), cancellation).await;
     }
 
     async fn close_standalone(&self) {
@@ -515,11 +526,15 @@ impl StateManager {
     }
 
     pub(super) fn abort(&self) {
+        self.abort_providers();
+        self.release_checkpoint();
+    }
+
+    fn abort_providers(&self) {
         let opened = std::mem::take(&mut *self.opened.lock().unwrap());
         for (_, provider) in opened.into_iter().rev() {
             provider.abort();
         }
-        self.release_checkpoint();
     }
 
     fn release_checkpoint(&self) {

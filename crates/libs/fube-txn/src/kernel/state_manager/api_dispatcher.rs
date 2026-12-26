@@ -5,7 +5,10 @@
 //! providers and stage. Drain every callback before returning the first
 //! failure in input order, including failures before the first suspension.
 
-use super::{Metadata, Provider, StateManager};
+use super::{
+    backup::Transfer, checkpoint_manager::CheckpointEntry, Metadata, Provider, ProviderMode,
+    StateManager,
+};
 use crate::{ApiFuture, Cancellation, ReplicaRole, Result};
 use futures_util::future::join_all;
 
@@ -112,6 +115,25 @@ pub(super) async fn recover_checkpoint<'a>(
     cancellation: &Cancellation,
 ) -> Result<()> {
     dispatch(providers.map(|p| p.recover_checkpoint(cancellation.clone()))).await
+}
+
+pub(super) async fn transfer_checkpoint(
+    entries: &[CheckpointEntry],
+    directory: &std::path::Path,
+    transfer: Transfer,
+    cancellation: &Cancellation,
+) -> Result<()> {
+    dispatch(entries.iter().filter_map(|(row, provider)| {
+        if row.mode != ProviderMode::Active {
+            return None;
+        }
+        let folder = directory.join(row.id.to_string());
+        Some(match transfer {
+            Transfer::Backup => provider.backup_checkpoint(folder, cancellation.clone()),
+            Transfer::Restore => provider.restore_checkpoint(folder, cancellation.clone()),
+        })
+    }))
+    .await
 }
 
 pub(super) async fn end_setting_current_state(providers: &[Provider]) -> Result<()> {

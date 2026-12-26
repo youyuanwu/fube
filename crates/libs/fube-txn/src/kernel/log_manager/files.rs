@@ -219,6 +219,29 @@ impl LogFiles {
         Ok((log, stream))
     }
 
+    // LoggingReplicatorImpl::OpenAsync discards the previous history before
+    // State Manager cleans providers left by an interrupted restore.
+    pub(in crate::kernel) fn reset_incomplete_restore(&self) -> Result<(RvdWriter, Uuid)> {
+        let current = exists(&self.current)?
+            .then(|| self.lock(&self.current))
+            .transpose()?;
+        if let Some(log) = &current {
+            log.dedicated_stream_if_present(&self.current)?;
+        }
+        self.discard(&self.backup)?;
+        self.discard(&self.copy)?;
+        if let Some(log) = current {
+            log.dedicated_stream_if_present(&self.current)?;
+            fs::remove_file(&self.current)?;
+            self.sync()?;
+        }
+        let mut log = self.create(&self.current)?;
+        let stream = Uuid::new_v4();
+        PhysicalLogWriter::bootstrap(&mut log, stream)?;
+        self.sync()?;
+        Ok((log, stream))
+    }
+
     fn discard(&self, path: &Path) -> Result<()> {
         if exists(path)? {
             let log = self.lock(path)?;

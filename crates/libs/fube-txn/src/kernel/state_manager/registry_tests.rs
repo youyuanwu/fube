@@ -303,8 +303,27 @@ impl IStateProvider2 for Provider {
             Ok(())
         })
     }
-    delegate!(backup_checkpoint(path: PathBuf, cancel: Cancellation) -> ApiFuture<'_, ()>);
-    delegate!(restore_checkpoint(path: PathBuf, cancel: Cancellation) -> ApiFuture<'_, ()>);
+    fn backup_checkpoint(&self, path: PathBuf, cancel: Cancellation) -> ApiFuture<'_, ()> {
+        Box::pin(async move {
+            assert!(path.parent().unwrap().join("backup.chkpt").is_file());
+            assert!(!cancel.is_cancelled());
+            self.event("backup");
+            let work = self.work.get().unwrap();
+            std::fs::copy(work.join("current"), path.join("current"))?;
+            Ok(())
+        })
+    }
+    fn restore_checkpoint(&self, path: PathBuf, cancel: Cancellation) -> ApiFuture<'_, ()> {
+        Box::pin(async move {
+            assert!(!path.parent().unwrap().join("backup.chkpt").exists());
+            assert!(!cancel.is_cancelled());
+            self.event("restore");
+            let work = self.work.get().unwrap();
+            assert!(!work.join("current").exists());
+            std::fs::copy(path.join("current"), work.join("current"))?;
+            Ok(())
+        })
+    }
     fn remove_state(&self, cancel: Cancellation) -> ApiFuture<'_, ()> {
         let Some(folder) = self.work.get() else {
             return self.point.remove_state(cancel);

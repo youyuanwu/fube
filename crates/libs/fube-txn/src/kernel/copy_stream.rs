@@ -109,7 +109,7 @@ impl Cursor {
             Phase::Metadata(context) => {
                 let replicator = replicator()?;
                 let persisted = replicator.get_has_persisted_state();
-                if replicator.removing_state()
+                if replicator.log_unavailable()
                     || (persisted && self.upto > replicator.logging.tail())
                 {
                     return Err(Status::InvalidOperation.error());

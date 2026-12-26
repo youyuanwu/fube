@@ -174,6 +174,8 @@ type PhysicalInsertionPause = (
     std::sync::mpsc::Receiver<()>,
 );
 pub(crate) struct LoggingReplicator {
+    pub(super) life: tokio::sync::Mutex<()>,
+    pub(super) restoring: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub(crate) physical_insertion_pause: Mutex<Option<PhysicalInsertionPause>>,
     #[cfg(test)]
@@ -224,6 +226,8 @@ impl LoggingReplicator {
         ));
         let faults = state_manager.faults.clone();
         let manager = Arc::new_cyclic(|self_weak| Self {
+            life: tokio::sync::Mutex::new(()),
+            restoring: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             flush_extracted: Mutex::new(None),
             self_weak: self_weak.clone(),
@@ -357,7 +361,11 @@ impl LoggingReplicator {
     }
     pub(crate) fn gate(&self) -> Result<()> {
         let access = self.access.lock().unwrap();
-        if access.application && !access.terminal && !access.faulted {
+        if access.application
+            && !access.terminal
+            && !access.faulted
+            && !self.restoring.load(Ordering::Acquire)
+        {
             Ok(())
         } else {
             Err(Status::ObjectClosed.error())

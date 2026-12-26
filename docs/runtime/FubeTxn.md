@@ -952,6 +952,45 @@ registry or replica folder is not recreated. The restart tests exercise
 process exit after the marker, provider removal, registry cleanup and
 directory deletion, and verify that sibling replicas survive.
 
+### State Manager checkpoint backup and restore
+
+The [State Manager transfer](../../crates/libs/fube-txn/src/kernel/state_manager/backup.rs)
+implements the provider and registry phase of SF backup and restore. It is
+internal: this phase alone cannot recover the log or report a successful
+replica restore through the public API.
+
+Backup takes the copy/backup consistency lock and then the shared State
+Manager API lock (`BackupManager.cpp:905-985`). It serializes the checkpoint
+snapshot, **not** the live name map after redo, to `backup.chkpt`. The
+registry contains retained deletes as well as active metadata. Only active
+providers, including children, receive a
+[checkpoint backup](FubeStore.md#provider-checkpoint-backup-and-restore)
+in their decimal provider-ID directories. The dispatcher waits for all
+started providers before returning a failure. The caller must discard a
+failed backup, even if the registry file is already present.
+
+Restore replaces state **in place** on a quiescent persisted replica in
+Unknown role. It validates the registry and active directories before
+starting destructive work. The [restore token](../../crates/libs/fube-txn/src/kernel/backup_manager.rs)
+is an empty, synced file at
+`<work>/restore/<hyphenated-partition-guid>/<replica-id>/restore.token`.
+As in `StateManager.cpp:1558-1701`, old providers receive None, RemoveState
+and Close. The manager resets metadata, consumes `backup.chkpt` and
+initializes the restored hierarchy. Fube re-encodes the registry with the
+destination identity so ordinary Open retains strict identity checks.
+Rebuild precedes Open. All active RestoreCheckpoint calls finish before
+RecoverCheckpoint starts. A failed restore aborts opened providers.
+
+The token remains until log recovery and promotion finish. While it is
+pending the replica cannot admit transactions, serve copy or change roles.
+If the process exits, the next Open follows
+`LoggingReplicatorImpl.cpp:251-335` and `StateManager.cpp:3104-3155`:
+discard this replica's old log, bootstrap a fresh one, open and remove
+leftover provider state without replaying it, and recover an empty registry.
+Only then delete the token. Failed cleanup leaves it for another Open.
+This is distinct from finishing an interrupted ordinary checkpoint or
+rolling back a Full-copy alias switch.
+
 ### Standalone checkpoint recovery
 
 [`PhysicalLogReader::recover`](../../crates/libs/fube-txn/src/storage/recovery.rs)
@@ -1135,9 +1174,10 @@ pending transactions and pinned readers can still prevent reclamation.
 [Reliable State Manager](FubeStore.md#reliable-state-manager) uses the V2
 provider map for typed dictionary registration, lookup and removal.
 [Reliable Dictionary](FubeStore.md#reliable-dictionary) uses these transactions
-through TStore. TStore supports [provider checkpoint backup and restore](FubeStore.md#provider-checkpoint-backup-and-restore).
-Replica-level backup/restore, managed formats and queue collections remain
-unsupported.
+through TStore. [State Manager checkpoint transfer](#state-manager-checkpoint-backup-and-restore)
+does not yet include V2 log backup, upload, incremental chains or restored
+log replay. Public replica-level backup/restore, managed formats and queue
+collections remain unsupported.
 [Dictionary notifications](FubeStore.md#dictionary-change-notifications) are
 provider callbacks, not replicator change handlers. The model-host failover
 tests do not establish native SF deployment or data-loss recovery.

@@ -74,6 +74,7 @@ struct Pending {
 }
 pub(super) struct CheckpointManager {
     pub(crate) consistency: Arc<tokio::sync::Mutex<()>>,
+    pub(super) state_manager_api: Arc<tokio::sync::Mutex<()>>,
     #[cfg(test)]
     pub(crate) copy_selection_entered: Completion<()>,
     #[cfg(test)]
@@ -210,6 +211,7 @@ impl CheckpointManager {
     pub(super) fn new(kernel: &Arc<LoggingReplicator>, policy: LogTruncationManager) -> Arc<Self> {
         Arc::new_cyclic(|weak| Self {
             consistency: Arc::new(tokio::sync::Mutex::new(())),
+            state_manager_api: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(test)]
             copy_selection_entered: Completion::new(),
             #[cfg(test)]
@@ -400,6 +402,7 @@ impl CheckpointManager {
             }),
             manager.faults.clone(),
             self.consistency.clone(),
+            self.state_manager_api.clone(),
         );
         let activity = coordinator.start(lsn, first_copy)?;
         let guard = (!first_copy).then(|| self.work());

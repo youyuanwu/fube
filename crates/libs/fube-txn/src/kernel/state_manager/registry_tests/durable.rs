@@ -37,6 +37,13 @@ fn point(key: i64) -> Operation {
 }
 
 impl Disk {
+    fn token(&self) -> PathBuf {
+        self.folder
+            .join("restore")
+            .join(self.partition.to_string())
+            .join("1/restore.token")
+    }
+
     fn state(&self) -> PathBuf {
         self.folder.join(format!("{}_1", self.partition.simple()))
     }
@@ -66,10 +73,15 @@ impl Disk {
     }
 
     fn interrupted_with_points(partition: Uuid, point: impl Fn(i64) -> Operation) -> Self {
-        Self::interrupted_log(partition, point, false)
+        Self::interrupted_log(partition, point, false, vec![])
     }
 
-    fn interrupted_log(partition: Uuid, point: impl Fn(i64) -> Operation, covered: bool) -> Self {
+    fn interrupted_log(
+        partition: Uuid,
+        point: impl Fn(i64) -> Operation,
+        covered: bool,
+        mut rows: Vec<Metadata>,
+    ) -> Self {
         let disk = Self::empty(partition);
         let folder = disk.state();
         fs::create_dir(&folder).unwrap();
@@ -145,9 +157,13 @@ impl Disk {
                 periodic_times: (0, 0),
             })
             .unwrap();
-        files.perform_checkpoint(&begin, &[row]).unwrap();
-        fs::create_dir(folder.join("7")).unwrap();
-        fs::write(folder.join("7/next"), b"checkpoint").unwrap();
+        rows.push(row);
+        files.perform_checkpoint(&begin, &rows).unwrap();
+        for row in rows.iter().filter(|row| row.mode == ProviderMode::Active) {
+            let provider = folder.join(row.id.to_string());
+            fs::create_dir(&provider).unwrap();
+            fs::write(provider.join("next"), b"checkpoint").unwrap();
+        }
         writer
             .append(RecordData::EndCheckpoint {
                 begin: begin.position,
@@ -270,6 +286,15 @@ async fn close_recovered(replica: &TransactionalReplicator) {
         .unwrap();
 }
 
+async fn close_before_reopen(replica: &TransactionalReplicator) {
+    let closed = replica
+        .logging
+        .information(InformationEvent::Closed)
+        .unwrap();
+    closed.result.wait().await.as_ref().clone().unwrap();
+    close_recovered(replica).await;
+}
+
 async fn remove(f: &Fixture) -> Result<()> {
     f.runtime
         .composite()
@@ -279,6 +304,285 @@ async fn remove(f: &Fixture) -> Result<()> {
             Cancellation::default(),
         )
         .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn aggregate_backup_uses_checkpoint_not_redo_and_restore_is_fenced_until_log_recovery() {
+    let f = Fixture::start().await;
+    let disk = Disk::interrupted(f.runtime.identity().0);
+    let later = StateManager::new_row(8, "fabric:/later".into(), "fixture".into(), None, 0);
+    disk.replace_provider(&later);
+    let replica = disk.recover(&f).await.unwrap();
+    let state = &replica.state_manager;
+    assert!(state.lookup(&later.name).is_ok() && state.lookup(NAME).is_err());
+    let backup = disk.folder.join("sm");
+    fs::create_dir(&backup).unwrap();
+    state
+        .backup_checkpoint(backup.clone(), Cancellation::default())
+        .await
+        .unwrap();
+    assert_eq!(fs::read(backup.join("7/current")).unwrap(), b"checkpoint");
+    assert!(!backup.join("8").exists());
+    let (lsn, rows) = StateManagerCheckpoint::read_backup(&backup).unwrap();
+    assert_eq!(lsn, 4);
+    assert_eq!(rows, state.checkpoint_metadata());
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].name, NAME);
+    assert!(state
+        .backup_checkpoint(backup.clone(), Cancellation::default())
+        .await
+        .is_err());
+
+    let cancelled = Cancellation::default();
+    cancelled.cancel();
+    assert!(state
+        .restore_checkpoint(backup.clone(), cancelled)
+        .await
+        .is_err());
+    assert!(!disk.token().exists());
+    let registry = backup.join("backup.chkpt");
+    let bytes = fs::read(&registry).unwrap();
+    fs::write(&registry, b"truncated").unwrap();
+    assert!(state
+        .restore_checkpoint(backup.clone(), Cancellation::default())
+        .await
+        .is_err());
+    assert!(!disk.token().exists() && state.lookup(&later.name).is_ok());
+    fs::write(&registry, bytes).unwrap();
+    f.providers.subscribe(replica.as_ref());
+    f.providers.state.lock().unwrap().events.clear();
+    state
+        .restore_checkpoint(backup.clone(), Cancellation::default())
+        .await
+        .unwrap();
+    assert!(disk.token().is_file() && !registry.exists());
+    assert_eq!(state.checkpoint_metadata(), rows);
+    assert!(state.lookup(NAME).is_ok() && state.lookup(&later.name).is_err());
+    assert_eq!(
+        fs::read(disk.state().join("7/current")).unwrap(),
+        b"checkpoint"
+    );
+    assert!(!disk.state().join("8").exists());
+    let events = f.providers.state.lock().unwrap().events.clone();
+    let steps = |name: &str| {
+        events
+            .iter()
+            .filter(|(n, _)| n == name)
+            .map(|(_, event)| event.as_str())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        steps(NAME),
+        [
+            "role:None",
+            "remove-state",
+            "close",
+            "initialize",
+            "rebuilt",
+            "open",
+            "restore",
+            "recover"
+        ]
+    );
+    assert_eq!(steps(&later.name), ["role:None", "remove-state", "close"]);
+    assert!(replica.create_transaction().is_err());
+    assert!(replica.copy_context().is_err());
+    assert!(replica
+        .role(ReplicaRole::Primary, Cancellation::default())
+        .await
+        .is_err());
+    close_before_reopen(&replica).await;
+    drop(replica);
+
+    // No log restore or promotion occurred, so the next Open must discard
+    // both histories, not replay the old suffix against restored providers.
+    f.providers.state.lock().unwrap().events.clear();
+    let clean = disk.recover(&f).await.unwrap();
+    assert_eq!(clean.logging.tail(), 1);
+    assert!(clean.state_manager.rows().is_empty());
+    assert!(!disk.token().exists() && !disk.state().join("7").exists());
+    assert_eq!(
+        f.providers
+            .state
+            .lock()
+            .unwrap()
+            .events
+            .iter()
+            .map(|(_, e)| e.clone())
+            .collect::<Vec<_>>(),
+        ["initialize", "open", "role:None", "remove-state", "close"]
+    );
+    close_recovered(&clean).await;
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkpoint_transfer_keeps_deleted_metadata_but_only_copies_active_provider_files() {
+    let f = Fixture::start().await;
+    let mut child = StateManager::new_row(8, "fabric:/child".into(), "fixture".into(), None, 7);
+    child.create_lsn = 2;
+    let mut deleted = StateManager::new_row(9, "fabric:/deleted".into(), "fixture".into(), None, 0);
+    deleted.create_lsn = 1;
+    deleted.mode = ProviderMode::DelayDelete;
+    deleted.delete_lsn = 3;
+    let disk = Disk::interrupted_log(
+        f.runtime.identity().0,
+        point,
+        false,
+        vec![child, deleted.clone()],
+    );
+    let replica = disk.recover(&f).await.unwrap();
+    let state = &replica.state_manager;
+    let backup = disk.folder.join("sm");
+    fs::create_dir(&backup).unwrap();
+    let consistency = replica.checkpoints().consistency.lock().await;
+    let cancel = Cancellation::default();
+    let pending = state.backup_checkpoint(backup.clone(), cancel.clone());
+    cancel.cancel();
+    assert!(Status::Cancelled.matches(&pending.await.unwrap_err()));
+    assert!(!backup.join("backup.chkpt").exists());
+    drop(consistency);
+    state
+        .backup_checkpoint(backup.clone(), Cancellation::default())
+        .await
+        .unwrap();
+    let (_, rows) = StateManagerCheckpoint::read_backup(&backup).unwrap();
+    assert!(rows.contains(&deleted));
+    assert!(backup.join("7/current").exists() && backup.join("8/current").exists());
+    assert!(!backup.join("9").exists());
+    assert!(!f
+        .providers
+        .state
+        .lock()
+        .unwrap()
+        .events
+        .contains(&(deleted.name.clone(), "backup".into())));
+    f.providers.state.lock().unwrap().events.clear();
+    state
+        .restore_checkpoint(backup, Cancellation::default())
+        .await
+        .unwrap();
+    let events = f.providers.state.lock().unwrap().events.clone();
+    for event in ["restore", "recover"] {
+        assert!(!events.contains(&(deleted.name.clone(), event.into())));
+    }
+    assert!(events.contains(&(deleted.name.clone(), "open".into())));
+    let last_restore = events.iter().rposition(|(_, e)| e == "restore").unwrap();
+    let first_recover = events.iter().position(|(_, e)| e == "recover").unwrap();
+    assert!(last_restore < first_recover);
+    assert_eq!(events.iter().filter(|(_, e)| e == "restore").count(), 2);
+    close_recovered(&replica).await;
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn process_exit_after_state_manager_restore_discards_the_unrestored_log() {
+    const CHILD: &str = "FUBE_TXN_RESTORE_PARTITION";
+    if let Ok(id) = std::env::var(CHILD) {
+        let partition = Uuid::parse_str(&id).unwrap();
+        let disk = std::mem::ManuallyDrop::new(Disk::paths(partition));
+        let f = Fixture::replica(partition, 1, ReplicaRole::Primary).await;
+        let replica = disk.recover(&f).await.unwrap();
+        let backup = disk.folder.join("sm");
+        fs::create_dir(&backup).unwrap();
+        replica
+            .state_manager
+            .backup_checkpoint(backup.clone(), Cancellation::default())
+            .await
+            .unwrap();
+        replica
+            .state_manager
+            .restore_checkpoint(backup, Cancellation::default())
+            .await
+            .unwrap();
+        f.close().await;
+        std::process::exit(73);
+    }
+    let disk = Disk::interrupted(Uuid::new_v4());
+    let sibling = disk.folder.join(format!("{}_2", disk.partition.simple()));
+    fs::create_dir(&sibling).unwrap();
+    fs::write(sibling.join("marker"), b"keep").unwrap();
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "kernel::state_manager::registry::tests::durable::process_exit_after_state_manager_restore_discards_the_unrestored_log"])
+        .env(CHILD, disk.partition.to_string())
+        .output().unwrap();
+    assert_eq!(result.status.code(), Some(73), "{result:?}");
+    assert!(disk.token().exists());
+    let old_stream = disk.log().dedicated_stream(&disk.log_path()).unwrap();
+    let f = Fixture::replica(disk.partition, 1, ReplicaRole::Primary).await;
+    let replica = disk.recover(&f).await.unwrap();
+    assert!(replica.state_manager.rows().is_empty());
+    assert_eq!(replica.logging.tail(), 1);
+    close_before_reopen(&replica).await;
+    drop(replica);
+    assert!(!disk.token().exists());
+    let new_stream = disk.log().dedicated_stream(&disk.log_path()).unwrap();
+    assert_ne!(old_stream, new_stream);
+    let next = disk.recover(&f).await.unwrap();
+    close_before_reopen(&next).await;
+    drop(next);
+    assert_eq!(
+        disk.log().dedicated_stream(&disk.log_path()).unwrap(),
+        new_stream
+    );
+    assert_eq!(fs::read(sibling.join("marker")).unwrap(), b"keep");
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_restore_token_cannot_discard_existing_history() {
+    let f = Fixture::start().await;
+    let disk = Disk::interrupted(f.runtime.identity().0);
+    let token = disk.token();
+    fs::create_dir_all(token.parent().unwrap()).unwrap();
+    let sibling = token.with_file_name("unrelated");
+    fs::write(&sibling, b"").unwrap();
+    std::os::unix::fs::symlink(&sibling, &token).unwrap();
+    assert!(disk.recover(&f).await.is_err());
+    fs::remove_file(token).unwrap();
+    let recovered = disk.recover(&f).await.unwrap();
+    assert_eq!(recovered.logging.tail(), 6);
+    assert!(recovered.state_manager.lookup(NAME).is_ok());
+    assert!(sibling.is_file());
+    close_recovered(&recovered).await;
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_provider_restore_aborts_and_failed_cleanup_retains_the_restore_token() {
+    let f = Fixture::start().await;
+    let disk = Disk::interrupted(f.runtime.identity().0);
+    let replica = disk.recover(&f).await.unwrap();
+    let backup = disk.folder.join("sm");
+    fs::create_dir(&backup).unwrap();
+    let state = &replica.state_manager;
+    state
+        .backup_checkpoint(backup.clone(), Cancellation::default())
+        .await
+        .unwrap();
+    fs::remove_file(backup.join("7/current")).unwrap();
+    f.providers.state.lock().unwrap().events.clear();
+    assert!(state
+        .restore_checkpoint(backup, Cancellation::default())
+        .await
+        .is_err());
+    let events = f.providers.state.lock().unwrap().events.clone();
+    assert!(events.ends_with(&[
+        (NAME.into(), "restore".into()),
+        (NAME.into(), "abort".into())
+    ]));
+    assert!(disk.token().is_file());
+    close_before_reopen(&replica).await;
+    drop(replica);
+    f.providers.state.lock().unwrap().fail_remove_state = true;
+    assert!(disk.recover(&f).await.is_err());
+    assert!(disk.token().is_file());
+    f.providers.state.lock().unwrap().fail_remove_state = false;
+    let clean = disk.recover(&f).await.unwrap();
+    assert!(!disk.token().exists());
+    assert!(clean.state_manager.rows().is_empty());
+    close_recovered(&clean).await;
+    f.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2093,7 +2397,7 @@ async fn recovered_registry_mutations_survive_reopen() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn change_handlers_rebuild_before_open_then_notify_once_per_recovered_commit() {
     let f = Fixture::start().await;
-    let disk = Disk::interrupted_log(f.runtime.identity().0, point, true);
+    let disk = Disk::interrupted_log(f.runtime.identity().0, point, true, vec![]);
     let inserted = StateManager::new_row(8, "fabric:/next".into(), "fixture".into(), None, 0);
     disk.replace_provider(&inserted);
     let replica = disk.existing(&f).unwrap();
@@ -2329,7 +2633,7 @@ async fn rejected_primary(
 async fn recovery_overlaps_decisions_but_drains_before_the_next_barrier_group_and_open() {
     let f = Fixture::start().await;
     for fail in [false, true] {
-        let disk = Disk::interrupted_log(f.runtime.identity().0, point, true);
+        let disk = Disk::interrupted_log(f.runtime.identity().0, point, true, vec![]);
         disk.append([
             RecordData::End {
                 transaction_id: 12,

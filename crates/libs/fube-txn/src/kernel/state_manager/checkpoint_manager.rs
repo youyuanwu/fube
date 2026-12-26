@@ -86,6 +86,18 @@ impl CheckpointStorage {
 }
 
 impl CheckpointManager {
+    pub(super) fn backup_snapshot(&self) -> Vec<CheckpointEntry> {
+        self.published.read().unwrap().clone()
+    }
+
+    pub(super) fn reset_after_close(&self) {
+        *self.stage.lock().unwrap() = Stage::Idle;
+        self.publish(Vec::new());
+        if let Some(storage) = self.storage.get() {
+            storage.marked.lock().unwrap().take();
+        }
+    }
+
     pub(super) fn publish(&self, entries: Vec<CheckpointEntry>) {
         *self.published.write().unwrap() = entries;
     }
