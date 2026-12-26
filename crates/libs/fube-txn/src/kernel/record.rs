@@ -33,7 +33,7 @@ pub(crate) enum PhysicalRecordType {
     CompleteCheckpoint = 13,
 }
 
-/// InformationEvent.h; the volatile profile does not restore backups.
+/// InformationEvent.h.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i32)]
 pub enum InformationEvent {
@@ -47,6 +47,8 @@ pub enum InformationEvent {
     Closed = 4,
     /// Primary swap boundary.
     PrimarySwap = 5,
+    /// Log reconstruction from a backup finished.
+    RestoredFromBackup = 6,
     /// Final record before state removal.
     RemovingState = 7,
 }

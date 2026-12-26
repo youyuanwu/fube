@@ -1,9 +1,9 @@
 # Replication, storage and Reliable Collections roadmap
 
-**Next: B1, the native V2 backup log and metadata file formats.** TStore and
-State Manager can transfer checkpoints. A checkpoint alone cannot restore
-transactions committed after it. The public replica backup and restore
-methods still return `NotImplemented`.
+**Next: B2, replicate and recover the V2 backup completion record.**
+Checkpoint transfer and backup file codecs are separate. The replicator
+does not yet track the last successful backup, and the public replica backup
+and restore methods still return `NotImplemented`.
 
 Keep this backlog in priority order. When a milestone passes its acceptance
 checks, move it to the implemented list and link the component documentation
@@ -19,6 +19,7 @@ and tests. Record native interoperability separately from Rust-only results.
 | [TStore](FubeStore.md) | Transactions, locking, snapshots, notifications, checkpoint files, lazy recovery, copy, sweeping, consolidation and compaction. |
 | [Reliable Collections](FubeStore.md#reliable-state-manager) | Typed dictionary registration, lookup, removal, enumeration, conditional operations and [Clear](FubeStore.md#clear). |
 | [Checkpoint backup and restore](FubeTxn.md#state-manager-checkpoint-backup-and-restore) | [TStore file transfer](FubeStore.md#provider-checkpoint-backup-and-restore), registry and active-provider backup, in-place provider restore, restore token and interrupted-restore cleanup. |
+| [B1: backup files](FubeTxn.md#standalone-v2-backup-files) | Streaming `lr/backup.log`, `backup.metadata` and `incremental.metadata`. [Tests](../../crates/libs/fube-txn/tests/storage/backup.rs) compare OpenSF `da1d4462` C++ serializer fixtures and exercise Rust KTL export, multi-block reads and corrupt files. No native replica interoperability claim. |
 
 ## Priority 1: replica backup and restore
 
@@ -30,7 +31,6 @@ below are relative to `src/prod/src/data/txnreplicator/` at SF revision
 
 | ID | Work and prerequisites | Acceptance checks | SF reference |
 |---|---|---|---|
-| B1 | Implement readers and writers for `lr/backup.log`, `backup.metadata` and `incremental.metadata`. | Check record framing, properties, checksums and footer bytes against native fixtures. Reject truncated or corrupt blocks. Stream records without loading the entire log. | `BackupLogFile.cpp`, `BackupLogFileAsyncEnumerator.cpp`, `BackupMetadataFile.cpp` and their properties and tests |
 | B2 | Replicate and recover the backup completion record. | Verify the last completed backup ID, epoch, LSN and size across replication, checkpoint, restart and false progress. A failed marker must not incorrectly advance the chain. | `logrecordlib/BackupLogRecord.cpp`, `BackupManager.cpp:1477-1583` |
 | B3 | Coordinate full backup (B1, B2). | Capture `sm/` and pin the matching log range under the consistency lock. Include a transaction spanning the checkpoint. Test stability, upload acceptance, rejection and failure. Replicate the completion record only after successful upload. | `BackupManager.cpp:163-407,905-985,1151-1217` |
 | B4 | Produce incremental backups (B3). | Link to the last completed backup. Check missing full backup, epoch changes, unavailable log ranges and accumulated size limits. Verify continuation after restart. | `IncrementalBackupLogRecordsAsyncEnumerator.cpp`, `BackupManager.cpp:707-785,996-1150,1331-1382` |

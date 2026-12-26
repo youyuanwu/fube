@@ -10,6 +10,7 @@
 //! stream bytes, not RVD addresses. File work is blocking unless submitted
 //! through [`AsyncPhysicalLogWriter`].
 
+pub mod backup;
 mod checkpoint;
 mod checkpoint_files;
 pub(crate) mod codec;

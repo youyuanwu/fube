@@ -5,12 +5,12 @@
 //! Utilities/FileBlock.h. Block handles do not include their trailing CRC.
 
 use super::super::{
-    file_block::{crc64, verified, BlockHandle, FOOTER_SIZE},
+    file_block::{crc64, properties, put_properties, verified, BlockHandle, FOOTER_SIZE},
     ProviderMode, RegistryMetadata,
 };
 use crate::{
     kernel::{
-        native_bytes::{invalid, put_string, Reader},
+        native_bytes::{invalid, Reader},
         record::check_size,
         state_manager::StateManager,
     },
@@ -114,19 +114,18 @@ pub(super) fn encode(
     }
     let blocks = seal(&mut bytes, start).encode();
     let start = bytes.len();
-    for (name, value) in [
-        ("metadata", metadata.as_slice()),
-        ("blocks", &blocks),
-        ("count", &(rows.len() as u32).to_le_bytes()),
-        ("roots", &roots.to_le_bytes()),
-        ("partitionid", &partition.to_bytes_le()),
-        ("replicaid", &replica.to_le_bytes()),
-        ("checkpointlsn", &lsn.to_le_bytes()),
-    ] {
-        put_string(&mut bytes, name)?;
-        bytes.push(value.len() as u8); // all fixed widths fit a one-byte VarInt
-        bytes.extend(value);
-    }
+    put_properties(
+        &mut bytes,
+        &[
+            ("metadata", metadata.as_slice()),
+            ("blocks", &blocks),
+            ("count", &(rows.len() as u32).to_le_bytes()),
+            ("roots", &roots.to_le_bytes()),
+            ("partitionid", &partition.to_bytes_le()),
+            ("replicaid", &replica.to_le_bytes()),
+            ("checkpointlsn", &lsn.to_le_bytes()),
+        ],
+    )?;
     let properties = seal(&mut bytes, start);
     bytes.extend(properties.footer());
     Ok(bytes)
@@ -152,16 +151,8 @@ pub(super) fn decode(
     let (mut prefix, footer) = bytes
         .split_last_chunk::<FOOTER_SIZE>()
         .ok_or_else(invalid)?;
-    let properties = BlockHandle::from_footer(footer)?;
-    let mut reader = Reader::new(preceding(&mut prefix, properties, MAX_PROPERTIES)?);
-    let mut fields = BTreeMap::new();
-    while reader.remaining() != 0 {
-        let name = reader.string()?;
-        let size = reader.varint()? as usize;
-        if fields.insert(name, reader.take(size)?).is_some() {
-            return Err(invalid());
-        }
-    }
+    let properties_handle = BlockHandle::from_footer(footer)?;
+    let fields = properties(preceding(&mut prefix, properties_handle, MAX_PROPERTIES)?)?;
     let field = |name: &str| fields.get(name).copied().ok_or_else(invalid);
     let lsn = i64::from_le_bytes(field("checkpointlsn")?.try_into().map_err(|_| invalid())?);
     let partition = Uuid::from_bytes_le(field("partitionid")?.try_into().map_err(|_| invalid())?);

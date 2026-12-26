@@ -991,6 +991,42 @@ Only then delete the token. Failed cleanup leaves it for another Open.
 This is distinct from finishing an interrupted ordinary checkpoint or
 rolling back a Full-copy alias switch.
 
+### Standalone V2 backup files
+
+The blocking [backup codecs](../../crates/libs/fube-txn/src/storage/backup.rs)
+operate on a private backup directory, not a live replica. `write_log` creates
+`lr/backup.log` from a fallible stream of `LogRecord`s. For a full backup,
+convert the selected `PhysicalLogReader` records with `LogRecord::try_from`,
+starting at the required indexing record. Incremental input must already be
+filtered to logical records. Supply the first LSN's epoch from the progress
+vector and the previous backup's epoch; an UpdateEpoch can share an LSN and
+changes the ending epoch. `Metadata::write` creates `backup.metadata` or
+`incremental.metadata` separately. Discard the directory on any failure.
+
+SF's [backup frames](../../crates/libs/fube-txn/src/storage/backup/record.rs)
+omit the physical PSN/previous record, transaction parent, head position and
+EndCheckpoint's Begin position. The linked-physical and earliest-pending
+distances still refer to **source** log bytes. Neither is a backup file
+position. The codecs preserve type-6 completion records and checkpoint backup
+history; the live replicator does not yet produce or recover that history.
+
+`LogReader::open` validates the version-1 footer, properties and records
+extent. **Drain the iterator** to validate the log. It checks the Utilities
+CRC64 over each block including its length before yielding any records from
+it, then checks frame lengths, record count and observable version boundaries.
+Blocks flush after a complete record crosses 32 KiB. Memory is bounded by
+that target plus one V2 record, not the length of the log. Properties are
+limited to 4 KiB. Incremental ancestry and epochs not represented in the
+stream require separate chain validation.
+
+The [storage tests](../../crates/libs/fube-txn/tests/storage/backup.rs)
+compare full and incremental files byte-for-byte with fixtures generated from
+OpenSF `da1d4462` C++ `LogRecord::WriteRecord`, derived record writers,
+`BackupLogFileProperties`, `BackupMetadataFileProperties`, `BlockHandle`,
+`FileFooter`, `VarInt` and `CRC64`. An in-memory adapter supplied the KTL
+buffers and assembled one block per log. Multi-block, corrupt-file and KTL
+export tests run in Rust. This is not a native replica backup/restore run.
+
 ### Standalone checkpoint recovery
 
 [`PhysicalLogReader::recover`](../../crates/libs/fube-txn/src/storage/recovery.rs)
@@ -1175,8 +1211,9 @@ pending transactions and pinned readers can still prevent reclamation.
 provider map for typed dictionary registration, lookup and removal.
 [Reliable Dictionary](FubeStore.md#reliable-dictionary) uses these transactions
 through TStore. [State Manager checkpoint transfer](#state-manager-checkpoint-backup-and-restore)
-does not yet include V2 log backup, upload, incremental chains or restored
-log replay. Public replica-level backup/restore, managed formats and queue
+and [backup files](#standalone-v2-backup-files) are separate. Consistent
+replica capture, upload, incremental chains and restored log replay are not
+implemented. Public replica-level backup/restore, managed formats and queue
 collections remain unsupported.
 See the [runtime roadmap](Roadmap.md#priority-1-replica-backup-and-restore)
 for the remaining backup and restore milestones.

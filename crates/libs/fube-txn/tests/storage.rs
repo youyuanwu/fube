@@ -13,6 +13,8 @@ use std::{
 };
 use uuid::Uuid;
 
+#[path = "storage/backup.rs"]
+mod backup;
 #[path = "storage/checkpoint.rs"]
 mod registry_checkpoint;
 
