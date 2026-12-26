@@ -287,7 +287,8 @@ pub trait IStateProviderMap: Send + Sync + 'static {
     ) -> ApiFuture<'_, ()>;
     /// Validate name/write access and admit parent-first then child registry removal.
     ///
-    /// Missing name fails; lock/recheck sets transient deletion before provider
+    /// Remove a hierarchy by its root, never by a child name. Missing name
+    /// fails; lock/recheck sets transient deletion before provider
     /// PrepareForRemove and delete admission. Own transaction/name; timeout/token
     /// affect lock/retry work. Completion is neither commit nor physical removal;
     /// retained providers await safe log/copy cleanup horizon.

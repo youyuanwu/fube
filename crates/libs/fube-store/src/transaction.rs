@@ -34,13 +34,21 @@ pub enum ReadIsolationLevel {
     Snapshot,
 }
 
-/// Native StoreModificationType.h locking hints supported for repeatable reads.
+/// StoreModificationType.h values with managed TStore.cs:5699-5866 semantics.
+/// Hints do not change snapshot reads or bypass the store-wide lock.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
 pub enum LockingHints {
     #[default]
     None = 0,
+    /// Caller supplies synchronization for point reads and modifications.
+    /// GetOrAdd still takes its initial update lock.
+    NoLock = 1,
+    /// Report a repeatable read as missing instead of waiting for its key.
+    ReadPast = 2,
     UpdateLock = 4,
+    /// ReadPast with an update grant on success.
+    ReadPastUpdateLock = 6,
 }
 
 pub(crate) struct Session<K, V> {
@@ -300,23 +308,42 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreTransaction<K, V> 
         Ok(self.writes(&state)?.get(key).cloned())
     }
 
-    async fn acquire_key(
-        &self,
-        key: &K,
-        mode: Mode,
-        timeout: Option<Duration>,
-        cancel: &Cancellation,
-    ) -> Result<Option<Instant>> {
+    async fn acquire_prime(&self, timeout: Option<Duration>, cancel: &Cancellation) -> Result<()> {
         self.store
             .acquire(&self.lease, None, Mode::Shared, deadline(timeout)?, cancel)
             .await?;
         check_cancel(cancel)?;
-        active(self.tx.as_ref())?;
-        let until = deadline(timeout)?;
-        self.store
+        active(self.tx.as_ref())
+    }
+
+    async fn acquire_read_key(
+        &self,
+        key: &K,
+        hints: LockingHints,
+        timeout: Option<Duration>,
+        cancel: &Cancellation,
+    ) -> Result<bool> {
+        let (mode, skip) = match hints {
+            LockingHints::NoLock => return Ok(true),
+            LockingHints::None => (Mode::Shared, false),
+            LockingHints::ReadPast => (Mode::Shared, true),
+            LockingHints::UpdateLock => (Mode::Update, false),
+            LockingHints::ReadPastUpdateLock => (Mode::Update, true),
+        };
+        let until = if skip {
+            Some(Instant::now())
+        } else {
+            deadline(timeout)?
+        };
+        match self
+            .store
             .acquire(&self.lease, Some(key), mode, until, cancel)
-            .await?;
-        Ok(until)
+            .await
+        {
+            Ok(()) => Ok(true),
+            Err(Error::Timeout) if skip => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     fn check_readable(&self) -> Result<()> {
@@ -355,24 +382,20 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreTransaction<K, V> 
             let settings = *self.lease.settings.lock().unwrap();
             let visibility = match (cursor_visibility, settings.isolation) {
                 (Some(_), _) | (None, ReadIsolationLevel::Snapshot) => {
-                    self.store
-                        .acquire(&self.lease, None, Mode::Shared, deadline(timeout)?, &cancel)
-                        .await?;
-                    match cursor_visibility {
+                    self.acquire_prime(timeout, &cancel).await?;
+                    Some(match cursor_visibility {
                         Some(version) => version,
                         None => self.tx.get_visibility_sequence_number().await?,
-                    }
+                    })
                 }
                 (None, ReadIsolationLevel::ReadRepeatable) => {
                     if !self.tx.get_is_primary_transaction() {
                         return Err(Error::InvalidInput("secondary requires snapshot reads"));
                     }
-                    let mode = match settings.hints {
-                        LockingHints::None => Mode::Shared,
-                        LockingHints::UpdateLock => Mode::Update,
-                    };
-                    self.acquire_key(key, mode, timeout, &cancel).await?;
-                    i64::MAX
+                    self.acquire_prime(timeout, &cancel).await?;
+                    self.acquire_read_key(key, settings.hints, timeout, &cancel)
+                        .await?
+                        .then_some(i64::MAX)
                 }
             };
             check_cancel(&cancel)?;
@@ -380,7 +403,9 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreTransaction<K, V> 
             self.check_readable()?;
             let state = self.store.state.lock().unwrap();
             self.writes(&state)?;
-            state.versions.read(key, visibility).cloned()
+            visibility
+                .and_then(|lsn| state.versions.read(key, lsn))
+                .cloned()
         };
         Ok(item)
     }

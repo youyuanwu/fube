@@ -19,8 +19,12 @@ use std::{
 };
 use uuid::Uuid;
 
+#[path = "dictionary/concurrent_queue.rs"]
+mod concurrent_queue;
 #[path = "dictionary/persistence.rs"]
 mod persistence;
+#[path = "dictionary/queue.rs"]
+mod queue;
 
 const NAME: &str = "fabric:/numbers";
 const TYPE: &str = "IntDictionary";
@@ -115,6 +119,12 @@ impl IStatefulServiceReplica for Replica {
                 Arc::new(Int32Serializer),
                 Arc::new(BufferSerializer),
             )?;
+            factory.register_queue("Queue.Int32.v1", Arc::new(Int32Serializer))?;
+            factory.register_queue("Queue.Buffer.v1", Arc::new(BufferSerializer))?;
+            factory.register_concurrent_queue("Concurrent.Int32.v1", Arc::new(Int32Serializer))?;
+            factory
+                .register_concurrent_queue("Concurrent.Buffer.v1", Arc::new(BufferSerializer))?;
+            persistence::enumeration::register(&mut factory)?;
             let factory = Arc::new(factory);
             let root = TransactionalReplicator::create(
                 partition,
@@ -172,20 +182,24 @@ fn membership(generation: i64) -> NativeReplicaSetConfiguration {
     }
 }
 
-async fn build_secondary(source: &Host, target: &Host) -> Result<NativeReplicaDescriptor> {
-    let mut peer = NativeReplicaDescriptor {
-        node_id: [2; 16],
+fn descriptor(host: &Host, id: i64, role: ReplicaRole) -> Result<NativeReplicaDescriptor> {
+    Ok(NativeReplicaDescriptor {
+        node_id: [id as u8; 16],
         node_instance: 1,
-        replica_id: 2,
-        incarnation: 12,
-        role: ReplicaRole::IdleSecondary,
+        replica_id: id,
+        incarnation: 10 + id,
+        role,
         previous_role: ReplicaRole::None,
         up: true,
         ready: true,
-        address: target.replication_address()?,
+        address: host.replication_address()?,
         progress: ReplicationProgress::EMPTY,
-        must_catch_up: false,
-    };
+        must_catch_up: role == ReplicaRole::Primary,
+    })
+}
+
+async fn build_secondary(source: &Host, target: &Host) -> Result<NativeReplicaDescriptor> {
+    let mut peer = descriptor(target, 2, ReplicaRole::IdleSecondary)?;
     source.build(peer.clone(), Cancellation::default()).await?;
     peer.role = ReplicaRole::ActiveSecondary;
     target.change_role(peer.role).await?;

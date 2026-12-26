@@ -1,8 +1,7 @@
 # Replication, storage and Reliable Collections roadmap
 
-**Next: Reliable Queue.** Reliable State Manager now exposes full and
-incremental backups and in-place restore during `OnDataLoss` on persisted
-V2 primaries. Native backup and restore interoperability remains unverified.
+**Next: shared and dedicated KTL logs.** Hosted V2 replicas currently use
+dedicated logs. Native backup and restore interoperability remains unverified.
 
 Keep this backlog in priority order. When a milestone passes its acceptance
 checks, move it to the implemented list and link the component documentation
@@ -17,6 +16,11 @@ and tests. Record native interoperability separately from Rust-only results.
 | [KTL storage](FubeLog.md) | RVD containers, logical streams, marked recovery, truncation and exclusive resumption. Hosted V2 uses dedicated logs. |
 | [TStore](FubeStore.md) | Transactions, locking, snapshots, notifications, checkpoint files, lazy recovery, copy, sweeping, consolidation and compaction. |
 | [Reliable Collections](FubeStore.md#reliable-state-manager) | Typed dictionary registration, lookup, removal, enumeration, conditional operations and [Clear](FubeStore.md#clear). |
+| [Dictionary snapshots and serializers](FubeStore.md#reliable-dictionary) | Key-only and filtered cursors, enumeration modes, exact URI and type-wide serializers. [Public tests](../../crates/libs/fube-rc/tests/dictionary/enumeration.rs) verify custom `Ord` across checkpoint, copy and reopen. |
+| [TStore locking hints](FubeStore.md#key-locking-and-upgrades) | Managed `ReadPast` and `NoLock` semantics at the store layer only. [Contention tests](../../crates/libs/fube-store/tests/public_store.rs) distinguish key conflicts from store-wide timeouts and check retained grants. |
+| [Reliable Queue](FubeStore.md#reliable-queue) | Typed root with two TStore children. [Public tests](../../crates/libs/fube-rc/tests/dictionary/queue.rs) cover FIFO, Peek, abort across a queue and dictionary, count, ordered enumeration, lock contention, dropped writes, removal and volatile secondary Build. |
+| [Reliable Queue persistence](FubeStore.md#reliable-queue) | [Persisted replica tests](../../crates/libs/fube-rc/tests/dictionary/queue_persistence.rs) cover checkpoint and redo, process exit with uncommitted operations, secondary Build, primary swap, incremental restore and continued quorum writes. |
+| [Reliable Concurrent Queue](FubeStore.md#reliable-concurrent-queue) | OpenSF's nonblocking mode. [Public tests](../../crates/libs/fube-rc/tests/dictionary/concurrent_queue.rs) cover unlock visibility, independent consumers, disposal, timeout and cancellation. [Persisted tests](../../crates/libs/fube-rc/tests/dictionary/concurrent_persistence.rs) cover pending operations at process exit, incremental restore, Build, out-of-order dequeue and promotion. |
 | [Checkpoint backup and restore](FubeTxn.md#state-manager-checkpoint-backup-and-restore) | [TStore file transfer](FubeStore.md#provider-checkpoint-backup-and-restore), registry and active-provider backup, in-place provider restore, restore token and interrupted-restore cleanup. |
 | [B1: backup files](FubeTxn.md#standalone-v2-backup-files) | Streaming `lr/backup.log`, `backup.metadata` and `incremental.metadata`. [Tests](../../crates/libs/fube-txn/tests/storage/backup.rs) compare OpenSF `da1d4462` C++ serializer fixtures and exercise Rust KTL export, multi-block reads and corrupt files. No native replica interoperability claim. |
 | [B2: backup completion](FubeTxn.md#backup-completion-records) | Type-6 replication, ordered barrier, checkpoint history, restart and false-progress invalidation. [Failure traces](../../crates/libs/fube-txn/src/kernel/trace_tests.rs) and [hosted recovery](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/durable.rs) exercise marker processing independently of upload. |
@@ -27,23 +31,7 @@ and tests. Record native interoperability separately from Rust-only results.
 | [B7: in-place restore](FubeTxn.md#in-place-replica-restore) | Callback-scoped Safe and Force restore, provider and log replacement, V1 progress reset and promotion. [Hosted tests](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/restore.rs) cover replay failure, restart, subsequent writes and process exit at nine stages. |
 | [B8: Reliable State Manager backup and restore](FubeStore.md#reliable-state-backup-and-restore) | Default and explicit V2 operations. [Public consumer tests](../../crates/libs/fube-rc/tests/dictionary/backup.rs) cover overlap, timeout, cancellation, upload failures, demotion with a dropped observer, Safe and Force restore across dictionary schemas, persisted Build and subsequent quorum replication. |
 
-## Priority 1: Reliable Collections
-
-Use `src/prod/src/managed/Microsoft.ServiceFabric.Data.Impl/Collections/` for
-collection semantics and `src/prod/src/data/tstore/` for native store behavior.
-
-- [ ] **Reliable Queue.** Trace `DistributedQueue.cs` and its provider
-  hierarchy. Verify FIFO order, Peek, transactional enqueue/dequeue, abort,
-  enumeration, copy and restart.
-- [ ] **Reliable Concurrent Queue.** Trace `ReliableConcurrentQueue/ReliableConcurrentQueue.cs`
-  separately. Verify its ordering guarantees, concurrent consumers, waits,
-  cancellation and recovery rather than assuming Reliable Queue semantics.
-- [ ] **Dictionary and TStore gaps.** Compare enumeration options, comparer
-  and serializer selection, and `NoLock` and `ReadPast` with SF. Require
-  contention tests and consistent ordering across recovery and copy before
-  exposing new options.
-
-## Priority 2: KTL logging
+## Priority 1: KTL logging
 
 - [ ] **Shared and dedicated logs.** Trace `src/prod/src/ktllogger/sys/ktlshim/OverlayStream.cpp`
   and `OverlayStreamFS.cpp`. Verify reconciliation after interruption during
@@ -67,7 +55,8 @@ collection semantics and `src/prod/src/data/tstore/` for native store behavior.
   model replicas and process-exit tests for durable transitions. Run affected
   Rust suites, formatting, Clippy and Rustdoc before marking work complete.
 
-**Deferred:** mixed-native V2 peers, managed-format interoperability, mounting
+**Deferred:** blocking concurrent queue mode, mixed-native V2 peers,
+managed-format interoperability (including multi-item queue frames), mounting
 Rust-written logs in a native KTL logger, and additional live onebox
 qualification. Running Rust replicas under native SF is not a substitute for
 these checks. A full port of the simulated FM, node RA and Hosting components

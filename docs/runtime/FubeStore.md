@@ -49,7 +49,7 @@ different orders. There is no deadlock detector.
 
 ## Reliable State Manager
 
-For typed dictionary registration, use the
+For typed dictionary and queue registration, use the
 [Reliable State Manager](../../crates/libs/fube-rc/src/state_manager.rs) instead
 of calling `root.add` directly. Configure `ReliableStateFactory` **before Open**
 on every replica. Pass the same `Arc` to V2 and the manager:
@@ -72,10 +72,26 @@ let dictionary = manager.get_or_add_dictionary::<i32, Vec<u8>>(
 ```
 
 The schema table maps each Rust dictionary type to one versioned provider
-type name and serializer pair. Only the name travels in V2 metadata; the
+type name and fallback serializer pair. Only the name travels in V2 metadata; the
 same mapping must be available for replay, copy and recovery. Duplicate
 types or names and unknown incoming schemas are errors. This replaces
 managed `StateManagerTypeCache.cs` reflection, not V2's live provider map.
+
+`schemas.try_add_state_serializer(Some("fabric:/store"), codec)` registers
+an exact provider URI and Rust type. Use `None` for a type-wide default.
+As in `Replicator/SerializationManager/SerializationManager.cs:20-48`, the
+factory checks the exact pair first, then the type-wide registration.
+There is no prefix matching. Duplicate registrations return `false` and
+leave the first codec in place. Instead of managed built-ins or DataContract
+serialization, the Rust factory falls back to the schema's explicit codec.
+For a strict queue the item provider is `<queue>/dataStore`; a concurrent
+queue uses its root URI. Queue row IDs retain their private encoding.
+
+Keys follow the Rust type's `Ord`, analogous to `DefaultComparer<TKey>` in
+`DistributedDictionary.cs`. Use a key newtype or `std::cmp::Reverse<K>`
+with a matching serializer for a different order. This is index order, not
+lexicographic order of serialized bytes. Configure the same ordering and
+codecs before Open on every replica, including after a restart.
 
 The operations follow `Microsoft.ServiceFabric.Data.Impl/ReliableStateManagerImpl.cs:123-136,169-327,416-449`:
 
@@ -135,10 +151,124 @@ refer to the replaced providers. The [public replica tests](../../crates/libs/fu
 restore integer and buffer dictionaries, build a persisted secondary and
 verify a subsequent transaction across both dictionaries on that secondary.
 
+## Reliable Queue
+
+`ReliableQueue<T>` implements a transactional FIFO, not Reliable Concurrent
+Queue. Register the item serializer with `schemas.register_queue("Jobs.v1",
+Arc::new(Int32Serializer))?` before Open on every replica. Use the queue
+with the same transactions as dictionaries:
+
+```rust
+let jobs = manager.get_or_add_queue::<i32>("fabric:/jobs", Default::default()).await?;
+let tx = manager.create_transaction()?;
+let result = async {
+    jobs.enqueue(tx.clone(), 42, Default::default()).await?;
+    jobs.enqueue(tx.clone(), 11, Default::default()).await?;
+    tx.commit().await
+}.await;
+let disposal = tx.dispose();
+result?;
+disposal?;
+```
+
+`get_or_add_queue_in` stages registration in a caller-owned transaction.
+Commit before using a new handle. `try_get_queue` returns `None` only for
+an absent name. The [root provider](../../crates/libs/fube-rc/src/queue/provider.rs)
+binds two private TStores by URI, following OpenSF `DistributedQueue.cs:982-1030,1231-1365`.
+The schema reserves the suffixes `/dataStore` and `/metadataStore` on its
+type name. Only the root appears in manager enumeration. Remove the root:
+V2 rejects direct child removal under the name lock so a live queue cannot
+lose one store. Reacquire handles after replacement.
+
+The [queue operations](../../crates/libs/fube-rc/src/queue.rs) follow
+`DistributedQueue.cs:322-345,393-555,587-739,828-911`. Both stores use
+signed, little-endian Int64 row IDs (`LongByteConverter.cs`). The tail
+points at the last appended row; the head points at the next row to remove.
+Enqueue and dequeue take update locks on different metadata keys. After
+the data write, the pointer update ignores cancellation. On a definite
+pointer failure the queue attempts to undo the data write in the transaction.
+An uncertain write, failed compensation or dropped in-flight mutation
+aborts the transaction. Dispose it before retrying.
+
+`try_peek` reads without advancing the head. `LockMode::Update` requests
+update locks on both the pointer and item on a primary. `try_dequeue`
+and `try_peek` return `None` for an empty queue. `get_count` and
+`create_enumerator` read a snapshot of the data store including pending
+writes, not arithmetic on the pointers. The cursor yields values in FIFO
+order. Queue Clear is not exposed: OpenSF's `DistributedQueue.cs` leaves
+`IReliableCollection<T>.ClearAsync` unimplemented.
+
+The [persisted queue tests](../../crates/libs/fube-rc/tests/dictionary/queue_persistence.rs)
+advance the head before checkpoint, then change both pointers after
+publication. Each scenario checks the head, count and every item in FIFO
+order through the public manager:
+
+- Exit with an unfinished dequeue and enqueue followed by an independent
+  committed dictionary registration. On reopen, the registration survives
+  but the unfinished queue changes do not.
+- Build a persisted secondary, replicate a transaction and swap primary
+  roles. The old primary rejects writes and reads the new primary's commit.
+- Restore a full and incremental chain over a different queue type at the
+  same URI. The old handle is invalid, writes beyond the backup tip are
+  absent, and a new secondary receives the next quorum write.
+
+These scenarios use Rust replicas and the RAP model, not native SF peers.
+
+## Reliable Concurrent Queue
+
+[ReliableConcurrentQueue](../../crates/libs/fube-rc/src/concurrent_queue.rs)
+is a standalone V2 provider, not a wrapper around Reliable Queue. Choose it
+when consumers must be able to reserve different items independently and
+strict FIFO order is not required. Register the same versioned type and
+item serializer on every replica before Open:
+
+```rust
+schemas.register_concurrent_queue("Tasks.v1", Arc::new(Int32Serializer))?;
+// After Open:
+let tasks = manager.get_or_add_concurrent_queue::<i32>(
+    "fabric:/tasks", Default::default(),
+).await?;
+```
+
+`get_or_add_concurrent_queue_in` stages registration in a caller-owned
+transaction. `try_get_concurrent_queue` resolves a committed root. A strict
+queue at the same URI is a type error.
+
+The [item transitions](../../crates/libs/fube-rc/src/concurrent_queue/state.rs)
+follow OpenSF `ReliableConcurrentQueue.cs:203-616,1367-1586` and `DataStore.cs`.
+
+- `enqueue` reserves an ID. The primary links the item at the tail on
+  provider Unlock after Apply, not at admission. Even the enqueuing
+  transaction cannot dequeue its pending item.
+- `try_dequeue` unlinks one available item. Another transaction can take
+  the next one without waiting for the first commit. Replication removes
+  by ID, not by the secondary's current head. Dispose an aborted transaction
+  to return each reserved item to the front. This can change their order.
+- `count()` reports currently available items, not a transaction snapshot.
+  Only a primary admits enqueues and dequeues. As in OpenSF `Constants.cs`,
+  the default is **nonblocking**: an empty queue returns `None`. Timeout
+  and cancellation govern the lifecycle lock and admission retries, not
+  a wait for future items. The separate blocking mode is not exposed.
+
+The [checkpoint](../../crates/libs/fube-rc/src/concurrent_queue/checkpoint.rs)
+includes applied enqueues and in-flight dequeues but excludes pending
+enqueues and applied dequeues. Removed values remain available for undo
+until their commits are stable. Recovery and copy rebuild in increasing
+item-ID order, which may differ from the original unlock order.
+
+The Rust profile uses version-1 `.sfc` markers, CRC64 and one item per
+frame because `StateSerializer::read` takes a complete value slice. Values
+must serialize to 1 through 1,044,480 bytes, subject to replication limits.
+Multi-item managed frames and native peer interoperability are not supported.
+The [public transaction tests](../../crates/libs/fube-rc/tests/dictionary/concurrent_queue.rs)
+and [persisted replica tests](../../crates/libs/fube-rc/tests/dictionary/concurrent_persistence.rs)
+exercise independent consumers, removal waits, process exit with pending
+operations, incremental restore, secondary Build and primary swap.
+
 ## Reliable Dictionary
 
 [fube-rc](../../crates/libs/fube-rc/src/lib.rs) implements
-the point and ordered enumeration subset of SF's `IReliableDictionary`.
+the point and snapshot enumeration APIs of SF's `IReliableDictionary`.
 A dictionary is a typed handle to a TStore, not another provider or log.
 For an already registered store, lookup also works directly through V2:
 
@@ -172,6 +302,15 @@ old value by ownership. Use `move |_| Ok(value)` for a constant factory.
 - `count` is best effort. `get_count` enumerates snapshot keys without loading
   values. `create_enumerator` returns ordered key/value pairs at the transaction's
   snapshot, not the version LSNs exposed by the underlying TStore cursor.
+- `create_key_enumerator` skips value reads. Both key and key/value cursors
+  offer `_with_mode` variants. `EnumerationMode::Ordered` guarantees comparer
+  order. `Unordered` makes no ordering guarantee; both currently use the same
+  sorted merge as managed `TStore.cs:6969-7040`.
+- `create_filtered_enumerator(tx, |key| *key > 0, EnumerationMode::Ordered)`
+  tests visible keys lazily outside the store lock, before loading their values.
+  The [cursor tests](../../crates/libs/fube-rc/tests/dictionary/enumeration.rs)
+  cover pending changes, concurrent commits, cancellation and custom ordering
+  across checkpoint, copy and reopen.
 - `add` reports a duplicate as a conflict; `try_add` returns false only for a
   duplicate. `try_update` uses typed `PartialEq`, not a version comparison.
   `try_remove` returns the prior value, or `None` for an absent key.
@@ -284,8 +423,26 @@ key cursor cannot read after removal.
 Call `view.set_locking_hints(LockingHints::UpdateLock)` before a repeatable
 read when the transaction intends to modify that key. As in
 `Store.h:4159-4187`, this selects an update lock instead of a shared one.
-Snapshot reads do not request key locks. Writes always request exclusive
-access, independent of the hint.
+Snapshot reads do not request key locks. Writes request exclusive access
+unless the caller explicitly supplies synchronization with `NoLock`.
+
+`StoreModificationType.h` declares additional hints whose behavior here
+follows managed `TStore.cs:5699-5866,6362-6377`, not native `Store.h`'s
+update-only read path. These are low-level TStore hints, not dictionary
+`LockMode` options:
+
+- `ReadPast` makes one immediate shared-lock attempt for a repeatable
+  point read. A busy key looks absent (`None` or `false`); a successful
+  grant is retained. `ReadPastUpdateLock` does the same with an update lock.
+  Neither hint shortens the store-wide wait or skips a write lock.
+- `NoLock` bypasses ordinary point-read and modification key locks. The
+  caller must synchronize conflicting operations. `get_or_add` still
+  acquires its initial update grant (`TStore.cs:1709-1804`). Existing grants
+  are not released by changing hints.
+
+All hints retain the store-wide lock, registration, role and cancellation
+checks. [Contention tests](../../crates/libs/fube-store/tests/public_store.rs)
+distinguish a skipped key from a timed-out store removal.
 
 The [key lock manager](../../crates/libs/fube-store/src/transaction/locks.rs)
 follows `utilities/LockManager.cpp:239-339,384-417,695-753,1127-1260`.
@@ -951,4 +1108,4 @@ survivors before the failed primary rejoins. These runs do not
 establish mixed-native provider interoperability.
 [Full](FubeTxn.md#full-replica-backup) and [incremental](FubeTxn.md#incremental-replica-backup)
 replica backups are available on KTL primaries. [In-place V2 restore](FubeTxn.md#in-place-replica-restore)
-requires an active data-loss callback. `NoLock` and `ReadPast` are not implemented.
+requires an active data-loss callback.
