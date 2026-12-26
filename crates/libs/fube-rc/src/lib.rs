@@ -1,15 +1,20 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-//! Service Fabric Reliable Dictionary operations over a registered TStore.
+//! Service Fabric Reliable State Manager and Reliable Dictionary over TStore.
 //! Use a transaction from the same V2 replica, one operation at a time.
-//! The caller owns commit, abort and disposal, including on error.
+//! The caller owns commit, abort and disposal for caller-supplied transactions.
 //!
 //! SF references: Microsoft.ServiceFabric.Data.Impl/Collections/
-//! DistributedDictionary.cs and IsolationHelper.cs.
+//! DistributedDictionary.cs, IsolationHelper.cs and ../ReliableStateManagerImpl.cs.
+
+mod state_manager;
+
+pub use state_manager::{ReliableStateFactory, ReliableStateManager};
 
 pub use fube_store::{
-    DictionaryChangeEventMask, IDictionaryChangeHandler, RebuiltState, StoreFactory,
+    BufferSerializer, DictionaryChangeEventMask, IDictionaryChangeHandler, Int32Serializer,
+    RebuiltState, StateSerializer, StoreFactory,
 };
 use fube_store::{LockingHints, ReadIsolationLevel, Store, StoreEnumerator, StoreTransaction};
 use fube_txn::{
@@ -41,7 +46,7 @@ impl Default for OperationOptions {
     }
 }
 
-/// A typed handle to one active provider, not a second state provider.
+/// A typed handle to one provider, not a second state provider.
 pub struct ReliableDictionary<K, V> {
     store: Arc<Store<K, V>>,
 }

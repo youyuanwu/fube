@@ -47,12 +47,64 @@ rollback. `None` is an infinite timeout; zero allows an immediate lock attempt.
 Use finite timeouts for competing upgrades or transactions taking keys in
 different orders. There is no deadlock detector.
 
+## Reliable State Manager
+
+For typed dictionary registration, use the
+[Reliable State Manager](../../crates/libs/fube-rc/src/state_manager.rs) instead
+of calling `root.add` directly. Configure `ReliableStateFactory` **before Open**
+on every replica. Pass the same `Arc` to V2 and the manager:
+
+```rust
+use fube_rc::{BufferSerializer, Int32Serializer, ReliableStateFactory, ReliableStateManager};
+use std::sync::Arc;
+
+let mut schemas = ReliableStateFactory::default();
+schemas.register_dictionary("IntBuffer.v1", Arc::new(Int32Serializer), Arc::new(BufferSerializer))?;
+schemas.register_dictionary("IntInt.v1", Arc::new(Int32Serializer), Arc::new(Int32Serializer))?;
+let schemas = Arc::new(schemas);
+let root = TransactionalReplicator::create(
+    partition, integration, endpoint, settings, schemas.clone(), data_loss, txn_settings,
+)?;
+let manager = ReliableStateManager::new(root.clone(), schemas);
+let dictionary = manager.get_or_add_dictionary::<i32, Vec<u8>>(
+    "fabric:/store", Default::default(),
+).await?;
+```
+
+The schema table maps each Rust dictionary type to one versioned provider
+type name and serializer pair. Only the name travels in V2 metadata; the
+same mapping must be available for replay, copy and recovery. Duplicate
+types or names and unknown incoming schemas are errors. This replaces
+managed `StateManagerTypeCache.cs` reflection, not V2's live provider map.
+
+The operations follow `Microsoft.ServiceFabric.Data.Impl/ReliableStateManagerImpl.cs:123-136,169-327,416-449`:
+
+- Pass a URI directly. For SF's distinct string-name overload, use
+  `ReliableStateManager::uri_for_name("a/b")` to obtain `urn:a%2Fb`.
+  The string overload reserves the `urn:` prefix.
+- `try_get_dictionary` returns `None` only for a missing name. A type mismatch,
+  invalid name or unreadable replica is an error. `create_enumerator` snapshots
+  active roots. Both use V2 visibility: pending additions are hidden and a
+  pending removal stays visible until Apply.
+- `get_or_add_dictionary_in` and `remove_in` take a caller-owned transaction
+  from `create_transaction`. A newly created handle refers to the actual
+  pending provider; commit the registration before accessing its data. Abort
+  on failure and always dispose, even on a hit: V2 holds name locks until
+  disposal. `remove_in` reports an error for a missing name.
+- `get_or_add_dictionary` and `remove` own their transaction through commit
+  and disposal, even if the caller drops the future after submission. The
+  four-second default timeout applies to the registry operation, not commit.
+  Cancellation is checked before submission and passed to V2; it does not
+  interrupt an in-progress name-lock wait or imply rollback.
+- The manager's change-handler setters use the existing V2 state-manager and
+  transaction handler slots. They do not create a second notification stream.
+
 ## Reliable Dictionary
 
 [fube-rc](../../crates/libs/fube-rc/src/lib.rs) implements
 the point and ordered enumeration subset of SF's `IReliableDictionary`.
-The registration above is unchanged: a dictionary is a typed handle to the
-active TStore, not another provider or log. For the same registered store:
+A dictionary is a typed handle to a TStore, not another provider or log.
+For an already registered store, lookup also works directly through V2:
 
 ```rust
 use fube_rc::{LockMode, ReliableDictionary};
@@ -103,7 +155,7 @@ the handler during factory creation, before the dictionary is resolved.
 
 This is a Rust API over native-shaped storage, not managed format compatibility.
 `ClearAsync` requires atomic redo-only support and is not emulated by a series
-of removes. There is no automatic Reliable State Manager registration.
+of removes.
 Run `cargo test --locked -p fube-rc -- --test-threads=1` for the
 [public replica tests](../../crates/libs/fube-rc/tests/dictionary.rs).
 

@@ -1,6 +1,9 @@
 use fube_data::extensions::ReplicationEndpointOptions;
 use fube_rap_test_support::Host;
-use fube_rc::{LockMode, OperationOptions, ReliableDictionary, StoreFactory};
+use fube_rc::{
+    BufferSerializer, Int32Serializer, LockMode, OperationOptions, ReliableDictionary,
+    ReliableStateFactory, ReliableStateManager,
+};
 use fube_runtime::{
     extensions::{
         NativeIntegrationProvider, NativeReplicaDescriptor, NativeReplicaSetConfiguration,
@@ -8,10 +11,9 @@ use fube_runtime::{
     },
     IPrimaryReplicator, IStatefulServiceFactory, IStatefulServiceReplica,
 };
-use fube_store::Int32Serializer;
 use fube_txn::*;
 use std::{
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 use uuid::Uuid;
@@ -19,7 +21,7 @@ use uuid::Uuid;
 const NAME: &str = "fabric:/numbers";
 const TYPE: &str = "IntDictionary";
 type Numbers = ReliableDictionary<i32, i32>;
-type Opened = Arc<OnceLock<Arc<TransactionalReplicator>>>;
+type Opened = Arc<OnceLock<ReliableStateManager>>;
 
 struct Factory(NativeIntegrationProvider, Opened);
 struct Replica(NativeRuntimeIntegration, Opened);
@@ -56,6 +58,18 @@ impl IStatefulServiceReplica for Replica {
     ) -> ApiFuture<'_, Box<dyn IPrimaryReplicator>> {
         Box::pin(async move {
             mode.validate_volatile()?;
+            let mut factory = ReliableStateFactory::default();
+            factory.register_dictionary(
+                TYPE,
+                Arc::new(Int32Serializer),
+                Arc::new(Int32Serializer),
+            )?;
+            factory.register_dictionary(
+                "IntBuffer.v1",
+                Arc::new(Int32Serializer),
+                Arc::new(BufferSerializer),
+            )?;
+            let factory = Arc::new(factory);
             let root = TransactionalReplicator::create(
                 partition,
                 self.0.clone(),
@@ -65,11 +79,7 @@ impl IStatefulServiceReplica for Replica {
                     actor_incarnation: Uuid::new_v4(),
                 },
                 Default::default(),
-                Arc::new(StoreFactory::new(
-                    TYPE.into(),
-                    Arc::new(Int32Serializer),
-                    Arc::new(Int32Serializer),
-                )),
+                factory.clone(),
                 Arc::new(DataLoss),
                 TransactionalReplicatorSettings {
                     work_folder: "dictionary-fixture".into(),
@@ -78,7 +88,7 @@ impl IStatefulServiceReplica for Replica {
             )?;
             let control = root.into_service_replicator();
             self.1
-                .set(root)
+                .set(ReliableStateManager::new(root, factory))
                 .map_err(|_| Error::InvalidInput("duplicate Open"))?;
             Ok(control)
         })
@@ -92,11 +102,7 @@ impl IStatefulServiceReplica for Replica {
     fn abort(&self) {}
 }
 
-async fn replica(
-    partition: Uuid,
-    id: i64,
-    role: ReplicaRole,
-) -> (Arc<Host>, Arc<TransactionalReplicator>) {
+async fn replica(partition: Uuid, id: i64, role: ReplicaRole) -> (Arc<Host>, ReliableStateManager) {
     let opened = Opened::default();
     let send = opened.clone();
     let host = Host::start(partition, id, role, move |native| {
@@ -106,7 +112,7 @@ async fn replica(
     (host, opened.get().unwrap().clone())
 }
 
-async fn primary(partition: Uuid) -> Result<(Arc<Host>, Arc<TransactionalReplicator>, Numbers)> {
+async fn primary(partition: Uuid) -> Result<(Arc<Host>, ReliableStateManager, Numbers)> {
     let (host, root) = replica(partition, 1, ReplicaRole::Primary).await;
     host.configure(NativeReplicaSetConfiguration {
         epoch: Epoch {
@@ -119,19 +125,12 @@ async fn primary(partition: Uuid) -> Result<(Arc<Host>, Arc<TransactionalReplica
     })
     .await?;
     let tx = root.create_transaction()?;
-    root.add(
-        tx.clone(),
-        NAME.into(),
-        TYPE.into(),
-        None,
-        None,
-        Cancellation::default(),
-    )
-    .await?;
-    assert!(Numbers::get(root.as_ref(), NAME).is_err());
+    let numbers = root
+        .get_or_add_dictionary_in(tx.clone(), NAME, Default::default())
+        .await?;
+    assert!(root.try_get_dictionary::<i32, i32>(NAME)?.is_none());
     tx.commit().await?;
     tx.dispose()?;
-    let numbers = Numbers::get(root.as_ref(), NAME)?;
     Ok((host, root, numbers))
 }
 
@@ -140,6 +139,216 @@ fn immediate() -> OperationOptions {
         timeout: Some(Duration::ZERO),
         ..Default::default()
     }
+}
+
+#[test]
+fn schemas_reject_ambiguous_recovery_and_creation_mappings() -> Result<()> {
+    let mut factory = ReliableStateFactory::default();
+    let ints = Arc::new(Int32Serializer);
+    factory.register_dictionary(TYPE, ints.clone(), ints.clone())?;
+    assert!(factory
+        .register_dictionary(TYPE, ints.clone(), Arc::new(BufferSerializer))
+        .is_err());
+    assert!(factory
+        .register_dictionary("other", ints.clone(), ints)
+        .is_err());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manager_preserves_type_identity_and_only_maps_missing_names_to_none() -> Result<()> {
+    let (_host, manager, numbers) = primary(Uuid::new_v4()).await?;
+    let name = ReliableStateManager::uri_for_name("fabric:/a b%/\u{e9}")?;
+    assert_eq!(name, "urn:fabric%3A%2Fa%20b%25%2F%C3%A9");
+    assert!(ReliableStateManager::uri_for_name(&name).is_err());
+    assert!(manager.try_get_dictionary::<i32, i32>("no scheme").is_err());
+    assert!(matches!(
+        manager.try_get_dictionary::<i32, Vec<u8>>(NAME),
+        Err(Error::InvalidInput("TStore type mismatch"))
+    ));
+    assert!(matches!(
+        manager
+            .get_or_add_dictionary::<i32, Vec<u8>>(NAME, immediate())
+            .await,
+        Err(Error::InvalidInput("TStore type mismatch"))
+    ));
+    let buffers = manager
+        .get_or_add_dictionary::<i32, Vec<u8>>(&name, Default::default())
+        .await?;
+    let tx = manager.create_transaction()?;
+    numbers.add(tx.clone(), 1, 2, immediate()).await?;
+    buffers.add(tx.clone(), 1, vec![3], immediate()).await?;
+    tx.commit().await?;
+    tx.dispose()?;
+    let again = manager
+        .get_or_add_dictionary::<i32, Vec<u8>>(&name, immediate())
+        .await?;
+    let read = manager.create_transaction()?;
+    assert_eq!(
+        again
+            .try_get_value(read.clone(), &1, LockMode::Default, immediate())
+            .await?,
+        Some(vec![3])
+    );
+    read.dispose()?;
+    let roots = manager.create_enumerator()?;
+    manager.remove(NAME, immediate()).await?;
+    assert!(manager.try_get_dictionary::<i32, i32>(NAME)?.is_none());
+    assert!(is_name_not_found_error(
+        &manager.remove(NAME, immediate()).await.unwrap_err()
+    ));
+    let mut names = Vec::new();
+    while roots.move_next()? {
+        names.push(roots.current()?.0);
+    }
+    assert_eq!(names, [NAME, &name]);
+    let replacement = manager
+        .get_or_add_dictionary::<i32, Vec<u8>>(NAME, Default::default())
+        .await?;
+    assert_eq!(replacement.count(), 0);
+    let tx = manager.create_transaction()?;
+    assert!(numbers.add(tx.clone(), 2, 3, immediate()).await.is_err());
+    tx.dispose()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_registration_and_removal_keep_v2_visibility_and_name_locks() -> Result<()> {
+    let (_host, manager, _) = primary(Uuid::new_v4()).await?;
+    let name = "fabric:/pending";
+    let tx = manager.create_transaction()?;
+    let pending = manager
+        .get_or_add_dictionary_in::<i32, i32>(tx.clone(), name, immediate())
+        .await?;
+    assert!(manager.try_get_dictionary::<i32, i32>(name)?.is_none());
+    let competing = manager
+        .get_or_add_dictionary::<i32, i32>(name, immediate())
+        .await;
+    assert_eq!(
+        competing.err().unwrap().native_result_code() as u32,
+        0x80071bff
+    );
+    tx.abort()?;
+    tx.dispose()?;
+    assert!(manager.try_get_dictionary::<i32, i32>(name)?.is_none());
+    let tx = manager.create_transaction()?;
+    assert!(pending.add(tx.clone(), 1, 2, immediate()).await.is_err());
+    manager.remove_in(tx.clone(), NAME, immediate()).await?;
+    assert!(manager.try_get_dictionary::<i32, i32>(NAME)?.is_some());
+    tx.dispose()?;
+    assert!(manager.try_get_dictionary::<i32, i32>(NAME)?.is_some());
+    assert_eq!(
+        manager
+            .get_or_add_dictionary_in::<i32, i32>(tx, NAME, immediate())
+            .await
+            .err()
+            .unwrap()
+            .kind(),
+        ErrorKind::InvalidState
+    );
+    let options = immediate();
+    options.cancellation.cancel();
+    assert_eq!(
+        manager.remove(NAME, options).await.unwrap_err().kind(),
+        ErrorKind::Canceled
+    );
+    let reader = manager.create_transaction()?;
+    manager
+        .get_or_add_dictionary_in::<i32, i32>(reader.clone(), NAME, immediate())
+        .await?;
+    reader.commit().await?;
+    assert_eq!(
+        manager
+            .remove(NAME, immediate())
+            .await
+            .unwrap_err()
+            .native_result_code() as u32,
+        0x80071bff
+    );
+    reader.dispose()?;
+    manager.remove(NAME, immediate()).await
+}
+
+#[derive(Default)]
+struct Events(Mutex<Vec<&'static str>>);
+
+impl IStateManagerChangeHandler for Events {
+    fn on_rebuilt(
+        &self,
+        _: &dyn ITransactionalReplicator,
+        _: &dyn IStateProviderEnumerator,
+    ) -> Result<()> {
+        panic!("unexpected Rebuild")
+    }
+
+    fn on_added(
+        &self,
+        _: &dyn ITransactionalReplicator,
+        _: &dyn ITransaction,
+        name: &str,
+        _: &dyn IStateProvider2,
+    ) -> Result<()> {
+        assert_eq!(name, NAME);
+        self.0.lock().unwrap().push("add");
+        Ok(())
+    }
+
+    fn on_removed(
+        &self,
+        _: &dyn ITransactionalReplicator,
+        _: &dyn ITransaction,
+        name: &str,
+        _: &dyn IStateProvider2,
+    ) -> Result<()> {
+        assert_eq!(name, NAME);
+        self.0.lock().unwrap().push("remove");
+        Ok(())
+    }
+}
+
+impl ITransactionChangeHandler for Events {
+    fn on_transaction_committed(
+        &self,
+        _: &dyn ITransactionalReplicator,
+        _: &dyn ITransaction,
+    ) -> Result<()> {
+        self.0.lock().unwrap().push("commit");
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropped_implicit_remove_still_commits_notifies_and_releases_the_name() -> Result<()> {
+    let (_host, manager, _) = primary(Uuid::new_v4()).await?;
+    let events = Arc::new(Events::default());
+    manager.set_transaction_change_handler(Some(events.clone()))?;
+    manager.set_state_manager_change_handler(Some(events.clone()))?;
+    let reader = manager.create_transaction()?;
+    manager
+        .get_or_add_dictionary_in::<i32, i32>(reader.clone(), NAME, immediate())
+        .await?;
+    tokio::select! {
+        biased;
+        result = manager.remove(NAME, Default::default()) => panic!("locked name: {result:?}"),
+        _ = std::future::ready(()) => {}
+    }
+    reader.dispose()?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while manager.try_get_dictionary::<i32, i32>(NAME)?.is_some() {
+            tokio::task::yield_now().await;
+        }
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap()?;
+    manager
+        .get_or_add_dictionary::<i32, i32>(NAME, Default::default())
+        .await?;
+    manager.set_state_manager_change_handler(None)?;
+    manager.set_transaction_change_handler(None)?;
+    manager.remove(NAME, immediate()).await?;
+    let events = events.0.lock().unwrap();
+    assert_eq!(*events, ["remove", "commit", "add", "commit"]);
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -408,7 +617,13 @@ async fn copied_dictionary_reads_secondary_snapshots_but_rejects_get_or_add_even
 ) -> Result<()> {
     let partition = Uuid::new_v4();
     let (source, root, numbers) = primary(partition).await?;
+    let buffers = root
+        .get_or_add_dictionary::<i32, Vec<u8>>("fabric:/buffers", Default::default())
+        .await?;
     let tx = root.create_transaction()?;
+    buffers
+        .add(tx.clone(), 1, vec![42], Default::default())
+        .await?;
     numbers.add(tx.clone(), 1, 10, Default::default()).await?;
     numbers
         .add_or_update(
@@ -441,8 +656,26 @@ async fn copied_dictionary_reads_secondary_snapshots_but_rejects_get_or_add_even
         )
         .await?;
     target.change_role(ReplicaRole::ActiveSecondary).await?;
-    let copied = Numbers::get(secondary.as_ref(), NAME)?;
+    let copied = secondary.try_get_dictionary::<i32, i32>(NAME)?.unwrap();
+    assert_eq!(
+        secondary
+            .get_or_add_dictionary::<i32, i32>(NAME, immediate())
+            .await
+            .err()
+            .unwrap()
+            .native_result_code() as u32,
+        0x80071bc6
+    );
     let reader = secondary.create_transaction()?;
+    let buffers = secondary
+        .try_get_dictionary::<i32, Vec<u8>>("fabric:/buffers")?
+        .unwrap();
+    assert_eq!(
+        buffers
+            .try_get_value(reader.clone(), &1, LockMode::Default, immediate())
+            .await?,
+        Some(vec![42])
+    );
     assert_eq!(
         copied
             .try_get_value(reader.clone(), &1, LockMode::Update, immediate())

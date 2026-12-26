@@ -177,7 +177,12 @@ impl<K, V> State<K, V> {
 impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
     /// Resolve through the active registry, not a factory's uncommitted objects.
     pub fn get(owner: &dyn ITransactionalReplicator, name: &str) -> Result<Arc<Self>> {
-        let provider: Arc<dyn Any + Send + Sync> = owner.get(name)?;
+        Self::from_provider(owner.get(name)?)
+    }
+
+    /// Check the exact provider returned by V2, including a pending GetOrAdd.
+    pub fn from_provider(provider: Arc<dyn IStateProvider2>) -> Result<Arc<Self>> {
+        let provider: Arc<dyn Any + Send + Sync> = provider;
         provider
             .downcast()
             .map_err(|_| Error::InvalidInput("TStore type mismatch"))

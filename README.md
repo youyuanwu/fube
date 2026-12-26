@@ -15,7 +15,7 @@ and standalone test host in Rust.
 | [`fube-log`](crates/libs/fube-log) | [KTL logs](docs/runtime/FubeLog.md): sparse RVD containers, verified physical records, logical truncation, ring reuse and exclusive write resumption at the last flush marker. |
 | [`fube-txn`](crates/libs/fube-txn) | [V2 transactional replicator](docs/runtime/FubeTxn.md) over the public classic replicator, with volatile replicas, [KTL restart](docs/runtime/FubeTxn.md#local-ktl-primary) and [persisted secondary Build and rejoin](docs/runtime/FubeTxn.md#durable-secondary-build). |
 | [`fube-store`](crates/libs/fube-store) | [TStore](docs/runtime/FubeStore.md) over V2, with [persistent checkpoints and lazy recovery](docs/runtime/FubeStore.md#persisted-provider-callbacks) and [standalone checkpoint files](docs/runtime/FubeStore.md#standalone-checkpoint-files). |
-| [`fube-rc`](crates/libs/fube-rc) | [Reliable Dictionary](docs/runtime/FubeStore.md#reliable-dictionary) over TStore, with transactional point operations and ordered snapshot enumeration. |
+| [`fube-rc`](crates/libs/fube-rc) | [Reliable State Manager](docs/runtime/FubeStore.md#reliable-state-manager) and [Reliable Dictionary](docs/runtime/FubeStore.md#reliable-dictionary) over TStore and V2 transactions. |
 | [`fube-ra-store`](crates/libs/fube-ra-store) | Bounded typed-record RA store seam with memory and bundled SQLite; no RA runtime/recovery integration. |
 | [`fube-ra`](crates/libs/fube-ra) | Native reliability codecs and bounded entity/node coordination, composed with owned local Hosting/RAP; not native FM/Federation parity or restart recovery. |
 | [`rust-runtime-app`](crates/samples/rust-runtime-app) | Listener-backed pure-Rust ExeHost fixture deployed by real SF nodes. |
