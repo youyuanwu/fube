@@ -914,5 +914,5 @@ workload](FubeTxn.md#persisted-primary-loss) checks a commit by the two
 survivors before the failed primary rejoins. These runs do not
 establish mixed-native provider interoperability.
 [Full](FubeTxn.md#full-replica-backup) and [incremental](FubeTxn.md#incremental-replica-backup)
-replica backups are available on KTL primaries. `NoLock`, `ReadPast` and
-replica restore are not implemented.
+replica backups are available on KTL primaries. [In-place V2 restore](FubeTxn.md#in-place-replica-restore)
+requires an active data-loss callback. `NoLock` and `ReadPast` are not implemented.

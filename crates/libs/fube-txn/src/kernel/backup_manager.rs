@@ -4,6 +4,7 @@
 //! BackupManager.cpp:70-129,163-407,418-555,668-695,1477-1583,1634-1747.
 
 mod capture;
+mod restore;
 
 use super::{
     logging_replicator::{Activity, LoggingReplicator, ProcessingRole},
@@ -33,6 +34,9 @@ pub(crate) fn check_cancel(cancel: &Cancellation) -> Result<()> {
 pub(super) struct Backups {
     progress: Mutex<Progress>,
     entry: tokio::sync::Mutex<()>,
+    loss: restore::DataLoss,
+    #[cfg(test)]
+    pub(super) restore_probe: std::sync::OnceLock<fn(&str)>,
 }
 
 #[derive(Default)]
@@ -42,6 +46,13 @@ struct Progress {
 }
 
 impl Backups {
+    #[cfg(test)]
+    pub(super) fn stage(&self, stage: &str) {
+        if let Some(probe) = self.restore_probe.get() {
+            probe(stage);
+        }
+    }
+
     fn parent(&self) -> Result<History> {
         self.progress
             .lock()

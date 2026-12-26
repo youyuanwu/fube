@@ -314,16 +314,19 @@ impl ITransactionalReplicator for TransactionalReplicator {
                 .await
         }))
     }
-    fn restore(&self, _: PathBuf) -> ApiFuture<'_, ()> {
-        Box::pin(async { Err(Status::NotImplemented.error()) })
+    fn restore(&self, folder: PathBuf) -> ApiFuture<'_, ()> {
+        self.restore_with_options(folder, RestorePolicy::Safe, None, Cancellation::default())
     }
     fn restore_with_options(
         &self,
-        _: PathBuf,
-        _: RestorePolicy,
-        _: Option<Duration>,
-        _: Cancellation,
+        folder: PathBuf,
+        policy: RestorePolicy,
+        timeout: Option<Duration>,
+        cancel: Cancellation,
     ) -> ApiFuture<'_, ()> {
-        Box::pin(async { Err(Status::NotImplemented.error()) })
+        if !self.get_has_persisted_state() {
+            return Box::pin(async { Err(Status::NotImplemented.error()) });
+        }
+        self.shared().start_restore(folder, policy, timeout, cancel)
     }
 }

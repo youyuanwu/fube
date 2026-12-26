@@ -1,8 +1,8 @@
 # Replication, storage and Reliable Collections roadmap
 
-**Next: B7, coordinate in-place restore during `OnDataLoss`.** Full and
-incremental backup, chain discovery and standalone KTL reconstruction are
-implemented. Replica restore still returns `NotImplemented`.
+**Next: B8, complete the Reliable State Manager APIs and public consumer
+qualification.** Persisted V2 primaries support full and incremental backup
+and in-place restore during `OnDataLoss`.
 
 Keep this backlog in priority order. When a milestone passes its acceptance
 checks, move it to the implemented list and link the component documentation
@@ -24,6 +24,7 @@ and tests. Record native interoperability separately from Rust-only results.
 | [B4: incremental backup](FubeTxn.md#incremental-replica-backup) | Parent-linked logical suffixes, retained epoch and log requirements, and accumulated size enforcement. [Hosted tests](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/incremental.rs) cover continuation after restart, same-LSN updates, rejection and truncation. |
 | [B5: restore-chain discovery](FubeTxn.md#restore-chain-discovery) | Select and verify the newest full-rooted chain without modifying files. [Hosted tests](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/restore_chain.rs) cover divergent retries, broken ancestry, shared-LSN epochs, missing files and corruption. |
 | [B6: KTL reconstruction](FubeTxn.md#rebuilding-a-ktl-log-from-backups) | Rebuild a fresh stream, recompute links and validate the recovered frontiers. [Tests](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/rebuild.rs) cover full-only and incremental replay, clipped prefixes, pending transactions, restart and continued writing. |
+| [B7: in-place restore](FubeTxn.md#in-place-replica-restore) | Callback-scoped Safe and Force restore, provider and log replacement, V1 progress reset and promotion. [Hosted tests](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/restore.rs) cover replay failure, restart, subsequent writes and process exit at nine stages. |
 
 ## Priority 1: replica backup and restore
 
@@ -35,7 +36,6 @@ below are relative to `src/prod/src/data/txnreplicator/` at SF revision
 
 | ID | Work and prerequisites | Acceptance checks | SF reference |
 |---|---|---|---|
-| B7 | Complete in-place restore coordination (B6 and the existing State Manager transfer). | Require persisted state and an active `OnDataLoss` callback. Test Safe versus Force, interruption at each destructive stage and successful promotion. Delete `restore.token` only after log recovery and promotion. | `BackupManager.cpp:418-559,1840-1905`, `LoggingReplicatorImpl.cpp:251-335` |
 | B8 | Complete public V2 and Reliable State Manager APIs (B3, B4, B7). | Exercise the default and explicit options through a public consumer. Cover overlapping calls, role loss, timeout, cancellation, dropped observers and callback failures. Restore multiple dictionary schemas and verify subsequent replication. | `LoggingReplicatorImpl.cpp:458-575`, `common/BackupInfo.cpp`, `common/BackupVersion.cpp` |
 
 ## Priority 2: Reliable Collections

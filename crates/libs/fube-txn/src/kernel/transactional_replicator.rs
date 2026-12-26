@@ -87,7 +87,7 @@ pub struct TransactionalReplicator {
     pub(super) log_settings: LogSettings,
     storage: RuntimeStorage,
     providers: Vec<(i64, Arc<dyn IStateProvider2>)>,
-    data_loss: Arc<dyn IDataLossHandler>,
+    pub(super) data_loss: Arc<dyn IDataLossHandler>,
     terminal_started: AtomicBool,
     pub(crate) terminal: Completion<()>,
     pub(crate) cleanup_done: Completion<()>,
@@ -691,7 +691,11 @@ impl TransactionalReplicator {
         let drained = self.secondary.wait_for_drain().await;
         self.checkpoints().stop().await;
         // LoggingReplicatorImpl::CloseAsync leaves RemovingState as the final record.
-        let processed = if !self.opened.load(Ordering::Acquire) || self.removing_state() {
+        let processed = if !self.opened.load(Ordering::Acquire)
+            || self.removing_state()
+            || (self.logging.restoring.load(Ordering::Acquire)
+                && !self.logging.log.inner.has_writer())
+        {
             Ok(())
         } else {
             self.runtime_lower()
@@ -756,7 +760,7 @@ impl IStateProvider for Adapter {
         })
     }
     fn on_data_loss(&self, cancellation: Cancellation) -> ApiFuture<'_, bool> {
-        Box::pin(async move { self.runtime()?.data_loss.data_loss(cancellation).await })
+        Box::pin(async move { self.runtime()?.invoke_data_loss(cancellation).await })
     }
     fn get_copy_context(&self) -> Result<Arc<dyn fube_data::IOperationDataStream>> {
         let runtime = self.runtime()?;

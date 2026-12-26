@@ -181,10 +181,10 @@ impl IReplicator for Composite {
 }
 impl IPrimaryReplicator for Composite {
     fn on_data_loss(&self, cancellation: Cancellation) -> ApiFuture<'_, bool> {
-        let lower = self.0.lower_control().clone();
-        self.owned(Box::pin(
-            async move { lower.on_data_loss(cancellation).await },
-        ))
+        let runtime = self.0.clone();
+        self.owned(Box::pin(async move {
+            runtime.run_data_loss(cancellation).await
+        }))
     }
     fn update_catch_up_replica_set_configuration(
         &self,

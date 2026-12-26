@@ -465,8 +465,24 @@ impl LogManager {
         info: &crate::storage::RecoveryInfo,
         pending_head: Option<(i64, u64)>,
     ) -> Result<()> {
+        self.install_recovered(writer, info, pending_head, None)
+    }
+
+    pub(super) fn install_recovered(
+        &self,
+        writer: AsyncPhysicalLogWriter,
+        info: &crate::storage::RecoveryInfo,
+        pending_head: Option<(i64, u64)>,
+        restored: Option<Checkpoint>,
+    ) -> Result<()> {
         let mut state = self.state.lock().unwrap();
         let disk = state.durable.as_mut().ok_or(Error::Closed)?;
+        if let Some(checkpoint) = restored {
+            disk.registry
+                .bind_restored_begin(info.begin_checkpoint, info.checkpoint_lsn)?;
+            disk.completed = Some(checkpoint);
+            disk.preparing = None;
+        }
         // The cut may reissue End and Complete, but never changes the
         // completed Begin or its State Manager checkpoint.
         if disk
@@ -479,6 +495,8 @@ impl LogManager {
         disk.head = writer.head();
         disk.backup_start = KLogManager::backup_index(&writer, disk.completed.as_ref().unwrap());
         disk.marked_end = writer.tail_position();
+        disk.pending_flush_bytes = 0;
+        disk.buffered_bytes = 0;
         disk.reader = writer.reader();
         disk.writer = Some(writer);
         disk.pending_head = pending_head;
@@ -491,6 +509,24 @@ impl LogManager {
         };
         self.changed.notify_waiters();
         Ok(())
+    }
+
+    pub(super) fn check_restore_readers(&self) -> Result<()> {
+        let state = self.state.lock().unwrap();
+        let disk = state.durable.as_ref().ok_or(Error::Closed)?;
+        if disk.copy.is_some() || disk.readers.iter().any(|reader| reader.strong_count() != 0) {
+            return Err(Status::InvalidOperation.error());
+        }
+        Ok(())
+    }
+
+    pub(super) fn has_writer(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .durable
+            .as_ref()
+            .is_some_and(|disk| disk.running || disk.writer.is_some())
     }
 
     pub(super) fn pressure(&self, stable: i64) -> Option<LogPressure> {

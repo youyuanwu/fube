@@ -51,6 +51,15 @@ impl CheckpointStorage {
         Ok(files.as_ref().ok_or(Error::Closed)?.begin_position())
     }
 
+    pub(in crate::kernel) fn bind_restored_begin(&self, begin: u64, lsn: i64) -> Result<()> {
+        self.files
+            .lock()
+            .unwrap()
+            .as_mut()
+            .ok_or(Error::Closed)?
+            .bind_restored_begin(begin, lsn)
+    }
+
     pub(in crate::kernel) fn take_files(&self) -> CheckpointFiles {
         self.files
             .lock()

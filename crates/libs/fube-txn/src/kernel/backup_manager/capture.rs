@@ -30,7 +30,7 @@ use std::{
 };
 use uuid::Uuid;
 
-async fn wait<T>(
+pub(super) async fn wait<T>(
     future: impl Future<Output = T>,
     timeout: Option<Duration>,
     cancel: &Cancellation,

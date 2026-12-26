@@ -141,6 +141,20 @@ pub(crate) struct VersionManager {
 }
 
 impl VersionManager {
+    pub(super) fn check_quiescent(&self) -> Result<()> {
+        let readers = self.inner.readers.lock().unwrap();
+        if !readers.versions.is_empty()
+            || self
+                .inner
+                .pending_readers
+                .load(std::sync::atomic::Ordering::Acquire)
+                != 0
+        {
+            return Err(super::status::Status::InvalidOperation.error());
+        }
+        Ok(())
+    }
+
     /// Construct with the source last-applied-barrier observation callback.
     ///
     /// Native weak version-provider expiry asserts. A failed Rust observation

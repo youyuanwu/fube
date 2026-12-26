@@ -259,7 +259,7 @@ impl LogFiles {
         Ok(())
     }
 
-    pub(super) fn create_copy(&self, current: &RvdWriter) -> Result<RvdWriter> {
+    pub(in crate::kernel) fn create_copy(&self, current: &RvdWriter) -> Result<RvdWriter> {
         current.dedicated_stream(&self.current)?;
         self.discard(&self.copy)?;
         self.create(&self.copy)
@@ -287,6 +287,26 @@ impl LogFiles {
         {
             return Err(Error::InvalidInput("incomplete V2 copy checkpoint"));
         }
+        self.publish(current, copy, id)?;
+        Ok(id)
+    }
+
+    pub(in crate::kernel) fn publish_restore(
+        &self,
+        current: &RvdWriter,
+        rebuilt: &RvdWriter,
+        id: Uuid,
+    ) -> Result<()> {
+        self.publish(current, rebuilt, id)?;
+        // Unlike a copy switch, the old log can never serve as a fallback
+        // for the newly installed provider checkpoint.
+        current.dedicated_stream(&self.backup)?;
+        fs::remove_file(&self.backup)?;
+        self.sync()
+    }
+
+    fn publish(&self, current: &RvdWriter, copy: &RvdWriter, id: Uuid) -> Result<()> {
+        copy.check_dedicated(&self.copy, id)?;
         current.dedicated_stream(&self.current)?;
         self.discard(&self.backup)?;
         fs::rename(&self.current, &self.backup)?;
@@ -295,7 +315,7 @@ impl LogFiles {
         self.sync()?;
         copy.check_dedicated(&self.current, id)
             .map_err(|e| Error::from(e).uncertain())?;
-        Ok(id)
+        Ok(())
     }
 
     pub(in crate::kernel) fn delete(

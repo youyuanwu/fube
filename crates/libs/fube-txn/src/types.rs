@@ -147,7 +147,7 @@ pub enum BackupOption {
     Incremental = 2,
 }
 
-/// Native FABRIC_RESTORE_POLICY values. Declaration does not enable restore.
+/// Native FABRIC_RESTORE_POLICY values for persisted replica data-loss callbacks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i32)]
 pub enum RestorePolicy {

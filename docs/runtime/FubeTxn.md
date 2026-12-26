@@ -1066,7 +1066,8 @@ On a persisted primary, call `ITransactionalReplicator::backup(handler)` or
 `backup_with_options(handler, BackupOption::Full, timeout, cancellation)`.
 The default has no timeout. The [coordinator](../../crates/libs/fube-txn/src/kernel/backup_manager/capture.rs)
 follows OpenSF `da1d4462` `BackupManager.cpp:163-407,905-985,1102-1217`.
-Replica restore and Reliable State Manager wrappers remain unsupported.
+See [in-place restore](#in-place-replica-restore) for the V2 restore path.
+Reliable State Manager backup and restore wrappers remain unsupported.
 
 1. Serialize backups per replica. The working directory is
    `<work>/<hyphenated-partition-guid>/<replica-id>/trbackup`. **The next
@@ -1166,8 +1167,8 @@ remain responsible for their own file formats.
 
 The [hosted tests](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/restore_chain.rs)
 use full and incremental uploads plus divergent and damaged fixtures.
-Discovery does not reconstruct KTL links, replay transactions or enable
-the public replica restore methods.
+Discovery does not reconstruct KTL links, replay transactions or authorize
+an in-place restore.
 
 ### Rebuilding a KTL log from backups
 
@@ -1209,6 +1210,53 @@ use hosted Rust uploads and a clipped-prefix fixture. They cover full-only
 and multi-file replay, commits spanning checkpoints and files, reopen and
 continued writes, cancellation and damaged inputs. This is standalone
 storage recovery, not in-place replica restore or native KTL qualification.
+
+### In-place replica restore
+
+Use `ITransactionalReplicator::restore(folder)` inside this persisted
+primary's `IDataLossHandler::data_loss` callback. The default is Safe with
+no timeout. `restore_with_options(folder, policy, timeout, cancellation)`
+accepts Safe or Force. **Use a private working copy** of the downloaded
+backup chain outside the replica state directory: State Manager consumes
+`sm/backup.chkpt`. Release transaction handles, version readers and copy
+pins first. Return `Ok(true)` after successful restore; do not wait for a
+write inside the callback.
+
+The [coordinator](../../crates/libs/fube-txn/src/kernel/backup_manager/restore.rs)
+follows OpenSF `da1d4462` `BackupManager.cpp:418-559,1585-1633,1840-1905`
+and `LoggingReplicatorImpl.cpp:1565-1592`:
+
+1. [Validate the chain](#restore-chain-discovery) and serialize against
+   lifecycle and backup work. Safe requires the backup's ending `(epoch, LSN)`
+   to be strictly newer than the current tail. Its epoch is the progress
+   vector entry strictly **before** that LSN, not an UpdateEpoch sharing it.
+   Force skips only that comparison. Neither policy can install a backup
+   from an epoch newer than the incoming data-loss epoch.
+2. Fence application access and copy, sync `restore.token`, stop checkpoint
+   work and drain the old replication generation. Replace the provider
+   objects and [restore their checkpoints](#state-manager-checkpoint-backup-and-restore)
+   in Unknown role.
+3. [Rebuild the KTL log](#rebuilding-a-ktl-log-from-backups) in the staged
+   copy file and replay uncovered commits into the restored providers. Switch
+   the dedicated log, discard the old fallback and rebind the registry to
+   the rebuilt BeginCheckpoint. Mark recovery, apply the incoming epoch and
+   flush `RestoredFromBackup` before promoting providers.
+4. Rust V1 resets its queue from the provider's new tail **after** the
+   callback returns. The composite waits for that response before starting
+   the new primary generation, deleting the token and reopening application
+   access. The callback's restore future cannot itself wait for this outer
+   step. A dropped observer does not abandon accepted work. A completed
+   replacement always reports changed state to V1.
+
+The timeout bounds lock acquisition, not the entire restore. Cancellation
+or failure after the token is created is not rollback. Close and reopen the
+replica; [interrupted-restore cleanup](#state-manager-checkpoint-backup-and-restore)
+discards partial history rather than serving it or retrying in place.
+The [hosted Rust tests](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/restore.rs)
+cover policy gates, callback lifetime, provider replay failure, subsequent
+writes and restart. Nine process-exit windows cover the token, provider and
+registry replacement, KTL reconstruction and publication, the restored
+marker and promotion. This is not native onebox restore qualification.
 
 ### Standalone checkpoint recovery
 
@@ -1397,8 +1445,8 @@ through TStore. [Full replica backup](#full-replica-backup) combines
 [State Manager checkpoint transfer](#state-manager-checkpoint-backup-and-restore)
 and [backup files](#standalone-v2-backup-files) on persisted primaries.
 [Incremental backup](#incremental-replica-backup) exports the logical
-suffix. Replica restore, managed formats and queue collections remain
-unsupported.
+suffix. [Replica restore](#in-place-replica-restore) requires `OnDataLoss`.
+Managed formats and queue collections remain unsupported.
 See the [runtime roadmap](Roadmap.md#priority-1-replica-backup-and-restore)
 for the remaining backup and restore milestones.
 [Dictionary notifications](FubeStore.md#dictionary-change-notifications) are

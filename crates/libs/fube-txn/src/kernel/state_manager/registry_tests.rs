@@ -25,6 +25,7 @@ use tokio::sync::oneshot;
 
 #[derive(Default)]
 struct FactoryState {
+    data_loss: Option<Arc<dyn IDataLossHandler>>,
     arguments: Vec<FactoryArguments>,
     events: Vec<(String, String)>,
     objects: BTreeMap<String, Arc<Provider>>,
@@ -402,6 +403,17 @@ impl IDataLossHandler for DataLoss {
         Box::pin(async { Ok(false) })
     }
 }
+impl IDataLossHandler for Factory {
+    fn data_loss(&self, cancel: Cancellation) -> ApiFuture<'_, bool> {
+        let handler = self.state.lock().unwrap().data_loss.clone();
+        Box::pin(async move {
+            match handler {
+                Some(handler) => handler.data_loss(cancel).await,
+                None => Ok(false),
+            }
+        })
+    }
+}
 type Created = Arc<Mutex<Option<oneshot::Sender<Arc<TransactionalReplicator>>>>>;
 struct ServiceFactory {
     native: NativeIntegrationProvider,
@@ -450,7 +462,7 @@ impl IStatefulServiceReplica for Service {
                 },
                 fube_data::Settings::default(),
                 self.providers.clone(),
-                Arc::new(DataLoss),
+                self.providers.clone(),
                 self.settings.clone(),
             )?;
             let lower = runtime.composite();

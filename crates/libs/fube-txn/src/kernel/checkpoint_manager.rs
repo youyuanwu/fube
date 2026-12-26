@@ -640,6 +640,9 @@ impl CheckpointManager {
         self.copy_selection_entered.complete(Ok(()));
         let _held = self.consistency.lock().await;
         let logging = self.manager();
+        if logging.restoring.load(Ordering::Acquire) {
+            return Err(Status::InvalidOperation.error());
+        }
         logging.log.inner.pin_copy(replica, logging.tail(), target)
     }
 

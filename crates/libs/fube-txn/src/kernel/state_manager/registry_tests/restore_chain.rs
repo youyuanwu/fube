@@ -6,6 +6,8 @@ use crate::{
 
 #[path = "rebuild.rs"]
 mod rebuild;
+#[path = "restore.rs"]
+mod restore;
 
 async fn save(
     owner: &TransactionalReplicator,

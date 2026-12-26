@@ -211,6 +211,16 @@ impl StateManagerCheckpoint {
         self.begin
     }
 
+    pub(crate) fn bind_restored_begin(&mut self, begin: u64, lsn: i64) -> Result<()> {
+        if self.begin != 0 || self.lsn != lsn || self.staged.is_some() || begin == 0 {
+            return Err(Error::InvalidInput(
+                "restored registry and log checkpoint mismatch",
+            ));
+        }
+        self.begin = begin;
+        Ok(())
+    }
+
     /// Published metadata, including retained soft deletes, never staged rows.
     pub fn metadata(&self) -> &[RegistryMetadata] {
         &self.rows

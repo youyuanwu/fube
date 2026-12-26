@@ -363,7 +363,9 @@ impl LoggingReplicator {
         Ok(())
     }
     pub(crate) fn gate(&self) -> Result<()> {
-        let access = self.access.lock().unwrap();
+        self.check_access(&self.access.lock().unwrap())
+    }
+    fn check_access(&self, access: &AccessState) -> Result<()> {
         if access.application
             && !access.terminal
             && !access.faulted
@@ -373,6 +375,14 @@ impl LoggingReplicator {
         } else {
             Err(Status::ObjectClosed.error())
         }
+    }
+    // Serialize the last version registration with the restore fence. A
+    // pending registration samples an LSN later, after its dispatch barrier.
+    pub(super) fn fence_restore(&self) -> Result<()> {
+        let _access = self.access.lock().unwrap();
+        self.versions.check_quiescent()?;
+        self.restoring.store(true, Ordering::Release);
+        Ok(())
     }
     pub(crate) fn fence_application(&self) {
         self.access.lock().unwrap().application = false;
@@ -777,7 +787,8 @@ impl LoggingReplicator {
 
 impl ITransactionVersionManager for LoggingReplicator {
     fn register(&self) -> ApiFuture<'_, SequenceNumber> {
-        if let Err(error) = self.gate() {
+        let access = self.access.lock().unwrap();
+        if let Err(error) = self.check_access(&access) {
             return Box::pin(async move { Err(error) });
         }
         self.versions.register()

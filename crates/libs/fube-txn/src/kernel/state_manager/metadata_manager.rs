@@ -154,7 +154,7 @@ impl MetadataManager {
         Ok(())
     }
 
-    pub(super) fn check_quiescent(&self) -> Result<()> {
+    pub(in crate::kernel) fn check_quiescent(&self) -> Result<()> {
         let state = self.state.lock().unwrap();
         if !state.inflight.is_empty() || !state.pending.is_empty() || !state.staged.is_empty() {
             return Err(Status::InvalidOperation.error());
