@@ -25,6 +25,28 @@ pub(crate) struct RegistrySettings {
     pub(crate) factory: Arc<dyn IStateProvider2Factory>,
     pub(crate) metadata: Vec<Metadata>,
 }
+
+// KTL kuri.cpp:238-331. Hosts are opaque up to '[' or ':'. A bracketed
+// address only checks hex digits and colons, not IPv6 address structure.
+fn valid_authority(authority: &str) -> bool {
+    let Some(index) = authority.find(['[', ':']) else {
+        return true;
+    };
+    let mut suffix = &authority[index..];
+    if let Some(bracketed) = suffix.strip_prefix('[') {
+        // The native parser also accepts end of input in its bracketed state.
+        let (address, rest) = bracketed.split_once(']').unwrap_or((bracketed, ""));
+        if !address.bytes().all(|c| c.is_ascii_hexdigit() || c == b':') {
+            return false;
+        }
+        suffix = rest;
+    }
+    suffix.is_empty()
+        || suffix.strip_prefix(':').is_some_and(|port| {
+            port.bytes().all(|c| c.is_ascii_digit()) && port.parse::<u32>().is_ok()
+        })
+}
+
 struct Enumerator {
     entries: Vec<StateProviderEntry>,
     cursor: Mutex<Option<usize>>,
@@ -100,6 +122,9 @@ impl StateManager {
     pub(crate) fn rows(&self) -> Vec<Metadata> {
         self.metadata.rows()
     }
+    // StateManager.cpp:4622-4668 requires a scheme and compares the raw name.
+    // KUriView (kuri.cpp:181-193,600-892,1206-1265) does not normalize escapes
+    // or require the query to be a standard parameter list.
     pub(crate) fn validate_name(name: &str) -> Result<()> {
         let Some((scheme, rest)) = name.split_once(':') else {
             return Err(Self::invalid_name());
@@ -109,9 +134,24 @@ impl StateManager {
             || !scheme
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b"+-.".contains(&c))
-            || rest.is_empty()
-            || name.chars().any(|c| c.is_control() || c.is_whitespace())
+            || name.contains('\0')
             || name == "fabric:/StateManager"
+        {
+            return Err(Self::invalid_name());
+        }
+        let location = rest.split(['?', '#']).next().unwrap();
+        let path = if let Some(rest) = location.strip_prefix("//") {
+            let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+            if !valid_authority(authority) {
+                return Err(Self::invalid_name());
+            }
+            path
+        } else {
+            location
+        };
+        if !path
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"/-._~!$&'()*+,;=:@%{}<>^".contains(&c))
         {
             return Err(Self::invalid_name());
         }
@@ -617,6 +657,13 @@ impl StateManager {
     }
 }
 impl StateManager {
+    fn decode_operation(metadata: Option<&OperationData>) -> Result<RegistryOperation> {
+        let op =
+            RegistryOperation::decode(metadata.ok_or_else(|| Status::InvalidParameter.error())?)?;
+        Self::validate_name(&op.name)?;
+        Ok(op)
+    }
+
     pub(super) fn preflight(
         &self,
         metadata: Option<&OperationData>,
@@ -626,8 +673,7 @@ impl StateManager {
         if let Some(callbacks) = self.callbacks.get() {
             return callbacks.registry()?.preflight(metadata, data);
         }
-        let op =
-            RegistryOperation::decode(metadata.ok_or_else(|| Status::InvalidParameter.error())?)?;
+        let op = Self::decode_operation(metadata)?;
         if let Change::Insert(insert) = Change::decode(op, data, -1)? {
             if self.logging()?.role() == ProcessingRole::Primary {
                 self.metadata.validate_insert(&insert)?;
@@ -660,11 +706,7 @@ impl StateManager {
         {
             return Err(Status::NotImplemented.error());
         }
-        let op = RegistryOperation::decode(
-            metadata
-                .as_ref()
-                .ok_or_else(|| Status::InvalidParameter.error())?,
-        )?;
+        let op = Self::decode_operation(metadata.as_ref())?;
         if context == ApplyContext::SecondaryFalseProgress {
             if data.is_some() {
                 return Err(Status::InvalidParameter.error());

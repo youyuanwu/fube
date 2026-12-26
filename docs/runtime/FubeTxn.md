@@ -326,6 +326,16 @@ without notifying an unrelated live replica.
 The metadata manager owns the live provider ID index, pending and deleted rows,
 child staging and name locks. The separate list of successful
 Opens determines which providers still need Close or Abort.
+
+Provider names follow `StateManager.cpp:4622-4668` and the scheme-bearing
+subset of KTL's `kuri.cpp`, not a general URL parser. The scheme is required
+but a path is not. Paths use KUri's ASCII character set; queries and fragments
+need not be standard parameter lists. An explicit port is an unsigned 32-bit
+decimal number. Names retain their original spelling, including case and
+percent escapes. Only the exact `fabric:/StateManager` name is reserved.
+The same checks apply to registration, lookup, replay, Full copy and recovered
+checkpoint rows. The Rust wire format also excludes embedded NULs.
+
 A newly admitted GetOrAdd is not a commit.
 Get hides transient creates but still finds transient deletes. Primary
 name locks survive until Dispose. Secondary inserts and deletes retain their

@@ -69,6 +69,7 @@ impl RecoveredProviders {
 
     /// Lookup by active URI in the recovered map, excluding soft deletes.
     pub fn get(&self, name: &str) -> Result<Arc<dyn IStateProvider2>> {
+        StateManager::validate_name(name)?;
         self.manager.lookup(name)
     }
 
@@ -227,7 +228,6 @@ impl StateManager {
         row: Metadata,
         transaction: &dyn ITransaction,
     ) -> Result<()> {
-        Self::validate_name(&row.name)?;
         let metadata = &self.metadata;
         metadata.check_recovery_insert(&row)?;
         for (row, provider) in self.stage_recovered(row, &self.worker)? {

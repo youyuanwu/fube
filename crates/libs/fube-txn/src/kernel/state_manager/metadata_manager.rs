@@ -6,6 +6,7 @@
 
 use super::checkpoint_manager::CheckpointEntry;
 use super::provider::{ProviderEntry, ProviderMode, REGISTRY_ID};
+use super::StateManager;
 use crate::kernel::{
     registry_codec::{ApplyType, Metadata, RegistryOperation},
     status::Status,
@@ -158,6 +159,7 @@ impl MetadataManager {
         let mut rows = BTreeMap::new();
         for row in metadata {
             row.validate()?;
+            StateManager::validate_name(&row.name)?;
             if rows.len() >= 64 || rows.insert(row.id, row).is_some() {
                 return Err(Status::InvalidParameter.error());
             }
@@ -691,6 +693,7 @@ impl MetadataManager {
         let mut seen = s.seen.clone();
         for row in rows {
             row.validate()?;
+            StateManager::validate_name(&row.name)?;
             if !seen.insert(row.id) {
                 return Err(Status::InvalidOperation.error());
             }

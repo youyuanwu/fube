@@ -1593,6 +1593,154 @@ async fn post_open_failure_closes_once_and_abort_fallback() {
     );
 }
 
+#[test]
+fn provider_names_follow_kuri_fields_not_generic_url_rules() {
+    for name in [
+        "foo:",
+        "foo-2://",
+        "a+1.b:relative/path",
+        "fabric:/a//b/",
+        "fabric:/-._~!$&'()*+,;=:@%{}<>^",
+        "fabric:/StateManager#fragment",
+        "fabric:/statemanager",
+        "foo://[fe80::1]:4294967295/path",
+        "foo://[abc",
+        "foo://host name/path?not a parameter#more text",
+        "foo:?key=\u{2603}",
+    ] {
+        StateManager::validate_name(name).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+    }
+    for name in [
+        "",
+        "schemaless",
+        "1bad:/path",
+        "bad_scheme:/path",
+        "fabric:/StateManager",
+        "fabric:/a b",
+        "fabric:/a\\b",
+        "fabric:/a|b",
+        "fabric:/\u{2603}",
+        "fabric:/a[1]",
+        "foo://host:",
+        "foo://host:+1",
+        "foo://host:4294967296",
+        "foo://[xyz]:80",
+        "foo://[::1]extra",
+        "foo://host/path?x=\0",
+    ] {
+        assert_eq!(
+            StateManager::validate_name(name).unwrap_err().native_code(),
+            Some(0x80071bbeu32 as i32 as i64),
+            "{name:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn registry_rejects_bad_paths_before_mutation_and_preserves_raw_uri_identity() {
+    let f = Fixture::start().await;
+    let owner = &f.runtime;
+    let tx = owner.create_transaction().unwrap();
+    let before = owner.logging.tail();
+    let bad = "fabric:/bad[path]";
+    let invalid = Some(0x80071bbeu32 as i32 as i64);
+    assert_eq!(owner.get(bad).err().unwrap().native_code(), invalid);
+    assert_eq!(
+        owner
+            .get_or_add(
+                tx.clone(),
+                bad.into(),
+                "fixture".into(),
+                None,
+                None,
+                Cancellation::default()
+            )
+            .await
+            .err()
+            .unwrap()
+            .native_code(),
+        invalid
+    );
+    assert_eq!(
+        owner
+            .remove(tx.clone(), bad.into(), None, Cancellation::default())
+            .await
+            .unwrap_err()
+            .native_code(),
+        invalid
+    );
+    assert!(owner.state_manager.metadata.locks().is_empty());
+    assert!(f.providers.state.lock().unwrap().arguments.is_empty());
+    assert_eq!(owner.logging.tail(), before);
+
+    let name = "custom:/%41?q=two words";
+    owner
+        .add(
+            tx.clone(),
+            name.into(),
+            "fixture".into(),
+            None,
+            None,
+            Cancellation::default(),
+        )
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    tx.dispose().unwrap();
+    assert_eq!(owner.get(name).unwrap().get_name(), name);
+    assert!(Status::NameDoesNotExist.matches(&owner.get("custom:/A?q=two words").err().unwrap()));
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_provider_uri_cannot_enter_through_replay_or_copy() {
+    use crate::{
+        internal::IStateProviderManager,
+        kernel::{named, state_manager::REGISTRY_ID, transaction::KernelTransaction},
+    };
+
+    let f = Fixture::replica(uuid::Uuid::new_v4(), 2, ReplicaRole::IdleSecondary).await;
+    let state = &f.runtime.state_manager;
+    let bad = StateManager::new_row(7, "foo://host:bad".into(), "fixture".into(), None, 0);
+    let (metadata, redo) = bad.insert_data().unwrap();
+    let invalid = Some(0x80071bbeu32 as i32 as i64);
+    assert_eq!(
+        state
+            .preflight(Some(&metadata), Some(&redo))
+            .unwrap_err()
+            .native_code(),
+        invalid
+    );
+    let transaction = KernelTransaction::replay_object(1002);
+    transaction.set_commit_sequence_number(2).unwrap();
+    let replay = state
+        .apply(
+            2,
+            transaction,
+            ApplyContext::SecondaryRedo,
+            Some(named::encode(REGISTRY_ID, Some(&metadata)).unwrap()),
+            Some(redo),
+        )
+        .await;
+    assert_eq!(replay.err().unwrap().native_code(), invalid);
+    assert!(state.metadata.locks().is_empty());
+    let good = StateManager::new_row(8, "foo:/valid".into(), "fixture".into(), None, 0);
+    let packets = registry_codec::encode_copy(vec![good, bad]).unwrap();
+    state.begin_setting_current_state().await.unwrap();
+    state
+        .set_current_state(0, named::encode_copy(REGISTRY_ID, &packets[0]).unwrap())
+        .await
+        .unwrap();
+    let error = state
+        .set_current_state(1, named::encode_copy(REGISTRY_ID, &packets[1]).unwrap())
+        .await
+        .unwrap_err();
+    assert_eq!(error.native_code(), invalid);
+    assert!(f.providers.state.lock().unwrap().arguments.is_empty());
+    assert!(state.rows().is_empty());
+    f.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_add_retains_transient_until_dispose_and_invalid_no_mutation() {
     let fixture = Fixture::start().await;

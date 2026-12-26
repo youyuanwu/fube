@@ -257,8 +257,9 @@ pub trait ITransactionManager: ITransactionVersionManager {
 /// Missing/existing names remain errors where native specifies errors, not
 /// success-shaped None. Mutation participates in the supplied transaction.
 ///
-/// Registry names project valid nonreserved native scheme-bearing URIs to UTF-8,
-/// not a key/value store. Async names/transaction/parameters own accepted inputs;
+/// Registry names are scheme-bearing KUri strings, excluding `fabric:/StateManager`.
+/// Identity uses the original spelling without case folding or percent decoding.
+/// Async names/transaction/parameters own accepted inputs;
 /// None timeout projects native infinite. Parent-ID routing is explicit metadata.
 /// [Interface](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/common/IStateProviderMap.h#L10-L77);
 /// [access checks](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/statemanager/StateManager.cpp#L4622-L4752).
