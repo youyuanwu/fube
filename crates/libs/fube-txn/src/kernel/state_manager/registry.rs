@@ -530,6 +530,8 @@ impl IStateProviderMap for StateManager {
                 }
             }
             let children = manager.children(provider, root.id)?;
+            let has_children = !children.is_empty();
+            let mut parent = 0;
             // StateManager RemoveAsync946–960: parent first, THEN children.
             for child_name in std::iter::once(name).chain(children.into_iter().map(|(r, _)| r.name))
             {
@@ -552,6 +554,19 @@ impl IStateProviderMap for StateManager {
                 // Native RemoveSingle4365–4429 refreshes the WHOLE metadata
                 // object under the acquired write lock, including its new ID.
                 let (row, current) = manager.metadata.lookup_metadata(&child_name)?;
+                // A child cannot be detached from a live root. If a different
+                // tree won the name lock, its children must be rediscovered.
+                if row.parent != parent {
+                    return Err(Status::InvalidOperation.error());
+                }
+                if parent == 0 {
+                    if row.id != root.id
+                        && (has_children || !current.get_children(&row.name)?.is_empty())
+                    {
+                        return Err(Status::InvalidOperation.error());
+                    }
+                    parent = row.id;
+                }
                 {
                     let mut entries = manager.metadata.entries.lock().unwrap();
                     let entry = entries

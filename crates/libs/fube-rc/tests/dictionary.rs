@@ -21,6 +21,8 @@ use uuid::Uuid;
 
 #[path = "dictionary/persistence.rs"]
 mod persistence;
+#[path = "dictionary/queue.rs"]
+mod queue;
 
 const NAME: &str = "fabric:/numbers";
 const TYPE: &str = "IntDictionary";
@@ -115,6 +117,8 @@ impl IStatefulServiceReplica for Replica {
                 Arc::new(Int32Serializer),
                 Arc::new(BufferSerializer),
             )?;
+            factory.register_queue("Queue.Int32.v1", Arc::new(Int32Serializer))?;
+            factory.register_queue("Queue.Buffer.v1", Arc::new(BufferSerializer))?;
             let factory = Arc::new(factory);
             let root = TransactionalReplicator::create(
                 partition,

@@ -1447,7 +1447,8 @@ through TStore. [Full replica backup](#full-replica-backup) combines
 and [backup files](#standalone-v2-backup-files) on persisted primaries.
 [Incremental backup](#incremental-replica-backup) exports the logical
 suffix. [Replica restore](#in-place-replica-restore) requires `OnDataLoss`.
-Managed formats and queue collections remain unsupported.
+[Reliable Queue](FubeStore.md#reliable-queue) uses two child TStores under
+one registry root. Managed formats and Reliable Concurrent Queue remain unsupported.
 See the [runtime roadmap](Roadmap.md#priority-1-reliable-collections)
 for the remaining collection work.
 [Dictionary notifications](FubeStore.md#dictionary-change-notifications) are

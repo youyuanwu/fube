@@ -4,8 +4,8 @@
 //! ReliableStateManagerImpl.cs:123-136,169-327,416-449,517-580 and StateManagerTypeCache.cs.
 
 use super::{
-    BackupInfo, BackupOption, IBackupCallbackHandler, OperationOptions, ReliableDictionary,
-    RestorePolicy, StateSerializer, StoreFactory,
+    queue, BackupInfo, BackupOption, IBackupCallbackHandler, OperationOptions, ReliableDictionary,
+    ReliableQueue, RestorePolicy, StateSerializer, StoreFactory,
 };
 use fube_store::Store;
 use fube_txn::{
@@ -17,7 +17,7 @@ use fube_txn::{
 use std::{any::TypeId, future::Future, path::PathBuf, sync::Arc};
 
 struct Schema {
-    collection: TypeId,
+    collection: Option<TypeId>,
     type_name: String,
     factory: Arc<dyn IStateProvider2Factory>,
 }
@@ -37,22 +37,55 @@ impl ReliableStateFactory {
         keys: Arc<dyn StateSerializer<K>>,
         values: Arc<dyn StateSerializer<V>>,
     ) -> Result<()> {
-        if type_name.is_empty() || type_name.len() > 4096 || type_name.contains('\0') {
-            return Err(Error::InvalidInput("invalid reliable state type name"));
-        }
-        let collection = TypeId::of::<ReliableDictionary<K, V>>();
-        if self
-            .schemas
-            .iter()
-            .any(|s| s.collection == collection || s.type_name == type_name)
-        {
-            return Err(Error::InvalidInput("duplicate reliable state schema"));
-        }
-        self.schemas.push(Schema {
-            collection,
+        self.register([Schema {
+            collection: Some(TypeId::of::<ReliableDictionary<K, V>>()),
             type_name: type_name.into(),
             factory: Arc::new(StoreFactory::new(type_name.into(), keys, values)),
-        });
+        }])
+    }
+
+    /// Register the queue root and both private TStore schemas as one unit.
+    /// The names `<type_name>/dataStore` and `<type_name>/metadataStore` are reserved.
+    pub fn register_queue<T: 'static>(
+        &mut self,
+        type_name: &str,
+        values: Arc<dyn StateSerializer<T>>,
+    ) -> Result<()> {
+        let [data, metadata] = queue::child_names(type_name);
+        let rows = Arc::new(queue::RowSerializer);
+        self.register([
+            Schema {
+                collection: Some(TypeId::of::<ReliableQueue<T>>()),
+                type_name: type_name.into(),
+                factory: Arc::new(queue::QueueFactory::<T>::new()),
+            },
+            Schema {
+                collection: None,
+                factory: Arc::new(StoreFactory::new(data.clone(), rows.clone(), values)),
+                type_name: data,
+            },
+            Schema {
+                collection: None,
+                factory: Arc::new(StoreFactory::new(metadata.clone(), rows.clone(), rows)),
+                type_name: metadata,
+            },
+        ])
+    }
+
+    fn register<const N: usize>(&mut self, schemas: [Schema; N]) -> Result<()> {
+        for schema in &schemas {
+            let name = &schema.type_name;
+            if name.is_empty() || name.len() > 4096 || name.contains('\0') {
+                return Err(Error::InvalidInput("invalid reliable state type name"));
+            }
+            if self.schemas.iter().any(|s| {
+                s.type_name == *name
+                    || (schema.collection.is_some() && s.collection == schema.collection)
+            }) {
+                return Err(Error::InvalidInput("duplicate reliable state schema"));
+            }
+        }
+        self.schemas.extend(schemas);
         Ok(())
     }
 }
@@ -189,28 +222,39 @@ impl ReliableStateManager {
         name: impl Into<String>,
         options: OperationOptions,
     ) -> Result<ReliableDictionary<K, V>> {
+        let provider = self
+            .get_or_add_in::<ReliableDictionary<K, V>>(tx, name.into(), options)
+            .await?;
+        Ok(ReliableDictionary {
+            store: Store::from_provider(provider)?,
+        })
+    }
+
+    async fn get_or_add_in<C: 'static>(
+        &self,
+        tx: Arc<Transaction>,
+        name: String,
+        options: OperationOptions,
+    ) -> Result<Arc<dyn IStateProvider2>> {
         check_operation(&tx, &options)?;
-        let collection = TypeId::of::<ReliableDictionary<K, V>>();
         let schema = self
             .factory
             .schemas
             .iter()
-            .find(|s| s.collection == collection)
-            .ok_or(Error::InvalidInput("unregistered dictionary type"))?;
+            .find(|s| s.collection == Some(TypeId::of::<C>()))
+            .ok_or(Error::InvalidInput("unregistered reliable state type"))?;
         let result = self
             .owner
             .get_or_add(
                 tx,
-                name.into(),
+                name,
                 schema.type_name.clone(),
                 None,
                 options.timeout,
                 options.cancellation,
             )
             .await?;
-        Ok(ReliableDictionary {
-            store: Store::from_provider(result.state_provider)?,
-        })
+        Ok(result.state_provider)
     }
 
     /// Get or create and commit in a private transaction, including on a hit.
@@ -222,6 +266,42 @@ impl ReliableStateManager {
         let name = name.into();
         self.auto_commit(move |manager, tx| async move {
             manager.get_or_add_dictionary_in(tx, name, options).await
+        })
+        .await
+    }
+
+    /// Resolve a committed queue. Only an absent name returns `None`.
+    pub fn try_get_queue<T: 'static>(&self, name: &str) -> Result<Option<ReliableQueue<T>>> {
+        match self.owner.get(name) {
+            Ok(provider) => ReliableQueue::from_provider(provider).map(Some),
+            Err(error) if is_name_not_found_error(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// A new queue and its stores become usable together at registration commit.
+    /// Abort the supplied transaction on failure.
+    pub async fn get_or_add_queue_in<T: 'static>(
+        &self,
+        tx: Arc<Transaction>,
+        name: impl Into<String>,
+        options: OperationOptions,
+    ) -> Result<ReliableQueue<T>> {
+        let provider = self
+            .get_or_add_in::<ReliableQueue<T>>(tx, name.into(), options)
+            .await?;
+        ReliableQueue::from_provider(provider)
+    }
+
+    /// Get or create the queue in a private transaction.
+    pub async fn get_or_add_queue<T: 'static>(
+        &self,
+        name: impl Into<String>,
+        options: OperationOptions,
+    ) -> Result<ReliableQueue<T>> {
+        let name = name.into();
+        self.auto_commit(move |manager, tx| async move {
+            manager.get_or_add_queue_in(tx, name, options).await
         })
         .await
     }

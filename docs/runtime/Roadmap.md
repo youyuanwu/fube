@@ -1,8 +1,8 @@
 # Replication, storage and Reliable Collections roadmap
 
-**Next: Reliable Queue.** Reliable State Manager now exposes full and
-incremental backups and in-place restore during `OnDataLoss` on persisted
-V2 primaries. Native backup and restore interoperability remains unverified.
+**Next: Reliable Queue persistence and failover.** The transactional FIFO and
+volatile secondary Build are in place. Native backup and restore
+interoperability remains unverified.
 
 Keep this backlog in priority order. When a milestone passes its acceptance
 checks, move it to the implemented list and link the component documentation
@@ -17,6 +17,7 @@ and tests. Record native interoperability separately from Rust-only results.
 | [KTL storage](FubeLog.md) | RVD containers, logical streams, marked recovery, truncation and exclusive resumption. Hosted V2 uses dedicated logs. |
 | [TStore](FubeStore.md) | Transactions, locking, snapshots, notifications, checkpoint files, lazy recovery, copy, sweeping, consolidation and compaction. |
 | [Reliable Collections](FubeStore.md#reliable-state-manager) | Typed dictionary registration, lookup, removal, enumeration, conditional operations and [Clear](FubeStore.md#clear). |
+| [Reliable Queue](FubeStore.md#reliable-queue) | Typed root with two TStore children. [Public tests](../../crates/libs/fube-rc/tests/dictionary/queue.rs) cover FIFO, Peek, abort across a queue and dictionary, count, ordered enumeration, lock contention, dropped writes, removal and volatile secondary Build. |
 | [Checkpoint backup and restore](FubeTxn.md#state-manager-checkpoint-backup-and-restore) | [TStore file transfer](FubeStore.md#provider-checkpoint-backup-and-restore), registry and active-provider backup, in-place provider restore, restore token and interrupted-restore cleanup. |
 | [B1: backup files](FubeTxn.md#standalone-v2-backup-files) | Streaming `lr/backup.log`, `backup.metadata` and `incremental.metadata`. [Tests](../../crates/libs/fube-txn/tests/storage/backup.rs) compare OpenSF `da1d4462` C++ serializer fixtures and exercise Rust KTL export, multi-block reads and corrupt files. No native replica interoperability claim. |
 | [B2: backup completion](FubeTxn.md#backup-completion-records) | Type-6 replication, ordered barrier, checkpoint history, restart and false-progress invalidation. [Failure traces](../../crates/libs/fube-txn/src/kernel/trace_tests.rs) and [hosted recovery](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/durable.rs) exercise marker processing independently of upload. |
@@ -32,9 +33,9 @@ and tests. Record native interoperability separately from Rust-only results.
 Use `src/prod/src/managed/Microsoft.ServiceFabric.Data.Impl/Collections/` for
 collection semantics and `src/prod/src/data/tstore/` for native store behavior.
 
-- [ ] **Reliable Queue.** Trace `DistributedQueue.cs` and its provider
-  hierarchy. Verify FIFO order, Peek, transactional enqueue/dequeue, abort,
-  enumeration, copy and restart.
+- [ ] **Reliable Queue persistence and failover.** Verify both stores across
+  checkpoint and redo, persisted Build, restart and promotion. Restore a
+  backup chain with an advanced head and verify subsequent quorum writes.
 - [ ] **Reliable Concurrent Queue.** Trace `ReliableConcurrentQueue/ReliableConcurrentQueue.cs`
   separately. Verify its ordering guarantees, concurrent consumers, waits,
   cancellation and recovery rather than assuming Reliable Queue semantics.

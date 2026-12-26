@@ -49,7 +49,7 @@ different orders. There is no deadlock detector.
 
 ## Reliable State Manager
 
-For typed dictionary registration, use the
+For typed dictionary and queue registration, use the
 [Reliable State Manager](../../crates/libs/fube-rc/src/state_manager.rs) instead
 of calling `root.add` directly. Configure `ReliableStateFactory` **before Open**
 on every replica. Pass the same `Arc` to V2 and the manager:
@@ -134,6 +134,53 @@ Open and look up dictionaries again after promotion: old handles still
 refer to the replaced providers. The [public replica tests](../../crates/libs/fube-rc/tests/dictionary/backup.rs)
 restore integer and buffer dictionaries, build a persisted secondary and
 verify a subsequent transaction across both dictionaries on that secondary.
+
+## Reliable Queue
+
+`ReliableQueue<T>` implements a transactional FIFO, not Reliable Concurrent
+Queue. Register the item serializer with `schemas.register_queue("Jobs.v1",
+Arc::new(Int32Serializer))?` before Open on every replica. Use the queue
+with the same transactions as dictionaries:
+
+```rust
+let jobs = manager.get_or_add_queue::<i32>("fabric:/jobs", Default::default()).await?;
+let tx = manager.create_transaction()?;
+let result = async {
+    jobs.enqueue(tx.clone(), 42, Default::default()).await?;
+    jobs.enqueue(tx.clone(), 11, Default::default()).await?;
+    tx.commit().await
+}.await;
+let disposal = tx.dispose();
+result?;
+disposal?;
+```
+
+`get_or_add_queue_in` stages registration in a caller-owned transaction.
+Commit before using a new handle. `try_get_queue` returns `None` only for
+an absent name. The [root provider](../../crates/libs/fube-rc/src/queue/provider.rs)
+binds two private TStores by URI, following OpenSF `DistributedQueue.cs:982-1030,1231-1365`.
+The schema reserves the suffixes `/dataStore` and `/metadataStore` on its
+type name. Only the root appears in manager enumeration. Remove the root:
+V2 rejects direct child removal under the name lock so a live queue cannot
+lose one store. Reacquire handles after replacement.
+
+The [queue operations](../../crates/libs/fube-rc/src/queue.rs) follow
+`DistributedQueue.cs:322-345,393-555,587-739,828-911`. Both stores use
+signed, little-endian Int64 row IDs (`LongByteConverter.cs`). The tail
+points at the last appended row; the head points at the next row to remove.
+Enqueue and dequeue take update locks on different metadata keys. After
+the data write, the pointer update ignores cancellation. On a definite
+pointer failure the queue attempts to undo the data write in the transaction.
+An uncertain write, failed compensation or dropped in-flight mutation
+aborts the transaction. Dispose it before retrying.
+
+`try_peek` reads without advancing the head. `LockMode::Update` requests
+update locks on both the pointer and item on a primary. `try_dequeue`
+and `try_peek` return `None` for an empty queue. `get_count` and
+`create_enumerator` read a snapshot of the data store including pending
+writes, not arithmetic on the pointers. The cursor yields values in FIFO
+order. Queue Clear is not exposed: OpenSF's `DistributedQueue.cs` leaves
+`IReliableCollection<T>.ClearAsync` unimplemented.
 
 ## Reliable Dictionary
 
