@@ -195,7 +195,23 @@ impl Disk {
     }
 
     fn log(&self) -> RvdWriter {
-        RvdWriter::resume(&self.log_path(), self.partition).unwrap()
+        if self.log_path().exists() {
+            RvdWriter::resume(&self.log_path(), self.partition).unwrap()
+        } else {
+            self.registered(1)
+        }
+    }
+
+    fn registered(&self, replica: i64) -> RvdWriter {
+        let path = self
+            .folder
+            .join(format!("{}_{replica}.stlog", self.partition));
+        let catalog = fube_log::OverlayLog::resume(&path, self.partition).unwrap();
+        let id = catalog
+            .resolve_alias(&format!("Log_{}_{replica}", self.partition))
+            .unwrap()
+            .unwrap();
+        catalog.open_container(id).unwrap()
     }
 
     fn append(&self, records: impl IntoIterator<Item = RecordData>) {
@@ -236,7 +252,11 @@ impl Disk {
     }
 
     fn reader<'a>(&self, log: &'a RvdWriter) -> PhysicalLogReader<'a> {
-        let stream = log.dedicated_stream(&self.log_path()).unwrap();
+        let stream = if self.log_path().exists() {
+            log.dedicated_stream(&self.log_path()).unwrap()
+        } else {
+            log.master().id
+        };
         PhysicalLogReader::new(log.recovered_logical_stream(stream).unwrap())
     }
 
@@ -949,7 +969,7 @@ async fn removal_restart_does_not_follow_a_replaced_replica_directory() {
     f.close().await;
     let host = Fixture::replica(disk.partition, 1, ReplicaRole::Primary).await;
     assert!(disk.recover(&host).await.is_err());
-    assert!(disk.log_path().is_file());
+    assert!(disk.registered(1).master().id != Uuid::nil());
     assert!(saved.join("StateManager.cpt").is_file());
     host.close().await;
 }
@@ -1042,7 +1062,9 @@ async fn default_staging_is_required_for_existing_paired_history() {
     let disk = Disk::empty(Uuid::new_v4());
     let path = disk.folder.join(format!("{}_1.stlog", disk.partition));
     disk.primary(OpenMode::New, 1).await.close().await;
-    let id = disk.log().dedicated_stream(&disk.log_path()).unwrap();
+    let id = disk.registered(1).master().id;
+    assert!(disk.folder.join(format!("{id}.SFLog")).is_file());
+    assert!(!disk.log_path().exists());
     {
         let log = fube_log::RvdContainer::open(&path, disk.partition).unwrap();
         let directory = log.recover_physical_log().unwrap().unwrap().directory;
@@ -1059,6 +1081,41 @@ async fn default_staging_is_required_for_existing_paired_history() {
     remove(&reopened).await.unwrap();
     reopened.close().await;
     assert!(!path.exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupted_catalog_promotion_restores_backup_without_adopting_the_copy() {
+    let disk = Disk::empty(Uuid::new_v4());
+    disk.primary(OpenMode::New, 1).await.close().await;
+    let staging = disk.folder.join(format!("{}_1.stlog", disk.partition));
+    let current = format!("Log_{}_1", disk.partition);
+    let backup = format!("{current}_Backup");
+    let copy = format!("{current}_Copy");
+    let mut catalog = fube_log::OverlayLog::resume(&staging, disk.partition).unwrap();
+    let original = catalog.resolve_alias(&current).unwrap().unwrap();
+    let source = Uuid::new_v4();
+    let path = disk.folder.join(format!("{source}.SFLog"));
+    let mut staged = catalog
+        .create_container(source, Some(&copy), &path, 256 << 20, 1 << 20, 4096)
+        .unwrap();
+    let mut stream = staged.resume_logical_stream(source).unwrap();
+    stream.append(b"not a published V2 log").unwrap();
+    stream.flush_with_marker().unwrap();
+    drop(staged);
+    catalog.assign_alias(&backup, original).unwrap();
+    drop(catalog);
+    let replica = disk.primary(OpenMode::Existing, 2).await;
+    replica.close().await;
+    let catalog = fube_log::OverlayLog::resume(&staging, disk.partition).unwrap();
+    assert_eq!(catalog.resolve_alias(&current).unwrap(), Some(original));
+    assert_eq!(catalog.resolve_alias(&backup).unwrap(), None);
+    assert_eq!(catalog.resolve_alias(&copy).unwrap(), Some(source));
+    drop(catalog);
+    let replica = disk.primary(OpenMode::Existing, 3).await;
+    remove(&replica).await.unwrap();
+    replica.close().await;
+    assert!(!staging.exists() && !path.exists());
+    assert!(!fube_log::OverlayLog::catalog_exists(&staging).unwrap());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1091,8 +1148,16 @@ async fn custom_log_routes_per_replica_and_removes_only_the_selected_stream() {
     let second = open(&b, OpenMode::New, 1, true).await;
     first.close().await;
     second.close().await;
-    let id_a = a.log().dedicated_stream(&a.log_path()).unwrap();
-    let id_b = b.log().dedicated_stream(&b.log_path()).unwrap();
+    let (id_a, id_b) = {
+        let catalog = fube_log::OverlayLog::resume(&path, shared_id).unwrap();
+        let resolve = |disk: &Disk| {
+            catalog
+                .resolve_alias(&format!("Log_{}_1", disk.partition))
+                .unwrap()
+                .unwrap()
+        };
+        (resolve(&a), resolve(&b))
+    };
     {
         let log = fube_log::RvdContainer::open(&path, shared_id).unwrap();
         let directory = log.recover_physical_log().unwrap().unwrap().directory;
@@ -1218,14 +1283,17 @@ async fn ktl_open_requires_explicit_intent_and_the_correct_replica_log() {
     )
     .await;
     sibling.close().await;
-    let path = disk.folder.join(format!("Log_{}_2.SFLog", disk.partition));
+    let before = disk.registered(2).master().id;
+    let path = disk.folder.join(format!("{before}.SFLog"));
     fs::rename(&path, disk.log_path()).unwrap();
-    let before = disk.log().dedicated_stream(&disk.log_path()).unwrap();
     for mode in [OpenMode::New, OpenMode::Existing] {
         rejected_primary(&disk, Factory::new(), mode, 2).await;
         assert!(!disk.state().exists());
         assert_eq!(
-            disk.log().dedicated_stream(&disk.log_path()).unwrap(),
+            RvdWriter::resume(&disk.log_path(), before)
+                .unwrap()
+                .dedicated_stream(&disk.log_path())
+                .unwrap(),
             before
         );
     }
@@ -1234,7 +1302,17 @@ async fn ktl_open_requires_explicit_intent_and_the_correct_replica_log() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn copy_alias_recovery_never_overrides_current_or_adopts_a_sibling() {
     let disk = Disk::empty(Uuid::new_v4());
-    disk.primary(OpenMode::New, 1).await.close().await;
+    let mut log = RvdWriter::create_sparse(
+        &disk.log_path(),
+        disk.partition,
+        "V2",
+        256 << 20,
+        Geometry::default(),
+    )
+    .unwrap();
+    PhysicalLogWriter::create(&mut log, Uuid::new_v4()).unwrap();
+    drop(log);
+    disk.primary(OpenMode::Existing, 1).await.close().await;
     let backup = disk.alias("Backup");
     fs::rename(disk.log_path(), &backup).unwrap();
     fs::write(disk.log_path(), b"damaged current").unwrap();
@@ -2115,9 +2193,8 @@ async fn durable_promotion_establishes_stability_for_the_secondary_checkpoint() 
     assert_eq!(checkpoint.state(), CheckpointState::Completed);
     assert!(target.runtime.logging.stable() > checkpoint.lsn);
     target.close().await;
-    let path = disk.folder.join(format!("Log_{}_2.SFLog", disk.partition));
-    let log = RvdWriter::resume(&path, disk.partition).unwrap();
-    let id = log.dedicated_stream(&path).unwrap();
+    let log = disk.registered(2);
+    let id = log.master().id;
     let reader = PhysicalLogReader::new(log.recovered_logical_stream(id).unwrap());
     let Recovery::Replay(plan) = reader.recover().unwrap() else {
         panic!()

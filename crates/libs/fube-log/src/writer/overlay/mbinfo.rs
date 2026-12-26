@@ -104,7 +104,7 @@ impl Metadata {
         })
     }
 
-    pub fn remove(self, log: &Path) -> Result<()> {
+    pub fn remove(&self, log: &Path) -> Result<()> {
         let name = path(log);
         let locked = self.file.metadata()?;
         let current = name.symlink_metadata()?;

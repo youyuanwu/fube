@@ -82,7 +82,10 @@ impl AsyncPhysicalLogWriter {
     }
 
     pub(crate) async fn create_copy(container: RvdWriter, epoch: Epoch, lsn: i64) -> Result<Self> {
-        Self::start(container, Uuid::new_v4(), Open::Copy(epoch, lsn)).await
+        let id = container
+            .catalog()
+            .map_or_else(Uuid::new_v4, |_| container.master().id);
+        Self::start(container, id, Open::Copy(epoch, lsn)).await
     }
 
     async fn start(mut container: RvdWriter, id: Uuid, mode: Open) -> Result<Self> {

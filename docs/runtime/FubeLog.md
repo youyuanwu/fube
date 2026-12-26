@@ -172,8 +172,8 @@ coalescing, without bypassing the outer KTL checks.
 matching single-stream dedicated container and returns its `RvdWriter` after
 reconciliation. The caller supplies the pairing; there is no alias lookup or
 automatic file creation. This recovery-only API returns a dedicated writer.
-Hosted replicas use `RvdWriter::with_staging` to reconcile a locked, externally
-named dedicated file before replay. `run_logical_stream` transfers ownership to
+New hosted replicas use `RvdWriter::with_catalog` to retain the catalog and
+locked dedicated file through replay. `run_logical_stream` transfers ownership to
 the live workers and drains them before returning the same locked container.
 Short-lived borrowed writes during bootstrap, restore and tail cuts wait for
 dedicated persistence so the caller can immediately inspect the resulting index.
@@ -273,8 +273,27 @@ returns `None` for never-written metadata and `Some` even for an empty write.
 [Lifecycle tests](../../crates/libs/fube-log/src/writer/overlay/lifecycle/tests.rs)
 interrupt creation, deletion and recovery, damage one or both metadata
 copies, replace a dedicated file and reuse an ID alongside a live sibling.
-This is Rust-only qualification. The API does not implement aliases or
-automatically provision a node-wide log for hosted replicas.
+This is Rust-only qualification, not a mount by a native KTL logger.
+
+### Persistent stream aliases
+
+`OverlayLog::create_container` can record the initial alias in the same
+`Creating` entry as the immutable stream ID and dedicated path. The
+`SharedLCEntry` name is a NUL-terminated UTF-16 string at byte 44, before
+the path at byte 302. Names are case-sensitive, nonempty and at most 128
+UTF-16 units; embedded NULs are invalid. `resolve_alias` returns `None` for
+an absent name. `assign_alias` replaces the stream's old name and detaches
+the prior owner of the requested name. `remove_alias` clears the name but
+does not delete the stream. Conflicting persisted names fail Open.
+
+`replace_alias_logs(source, current, backup)` follows OpenSF
+`PhysicalLog.cpp:880-1092`: resolve current and source before deleting
+the previous backup, assign backup to the old current ID and assign current
+to the source ID. Each catalog change is synced. The dedicated files never
+move. `recover_alias_logs(current, backup)` keeps current if present,
+otherwise restores backup to current. It never promotes source. The
+[process-exit cases](../../crates/libs/fube-log/src/writer/overlay/lifecycle/tests.rs)
+interrupt all three steps, reopen twice and check an unrelated stream.
 
 ### Truncation and ring reuse
 
@@ -507,5 +526,5 @@ exercise competing file locks and reject damaged records without repair.
 The ordinary tests require neither Clang nor an SF checkout.
 
 This checks the file format, not a mount by a running KTL logger. Physical
-tail repair, application-defined verification callbacks, overlay aliases
-and default-stream truncation are not implemented.
+tail repair, application-defined verification callbacks and default-stream
+truncation are not implemented.

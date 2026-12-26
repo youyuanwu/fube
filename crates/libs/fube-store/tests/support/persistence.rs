@@ -6,6 +6,31 @@ use std::{fs, path::PathBuf, sync::Weak};
 #[path = "cold_recovery.rs"]
 mod cold_recovery;
 
+fn overlay(folder: &std::path::Path, partition: Uuid, replica: i64) -> fube_log::OverlayLog {
+    fube_log::OverlayLog::resume(
+        &folder.join(format!("{partition}_{replica}.stlog")),
+        partition,
+    )
+    .unwrap()
+}
+
+fn current_log(
+    folder: &std::path::Path,
+    partition: Uuid,
+    replica: i64,
+) -> (fube_log::RvdWriter, Uuid) {
+    let log = overlay(folder, partition, replica);
+    let id = log
+        .resolve_alias(&format!("Log_{partition}_{replica}"))
+        .unwrap()
+        .unwrap();
+    let writer = log.open_container(id).unwrap();
+    writer
+        .check_dedicated(&folder.join(format!("{id}.SFLog")), id)
+        .unwrap();
+    (writer, id)
+}
+
 async fn persisted_primary(
     partition: Uuid,
     folder: &std::path::Path,
@@ -85,7 +110,6 @@ async fn checkpointed_primary(partition: Uuid, folder: &std::path::Path) -> (Fix
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn public_ktl_retirement_preserves_the_replacement_store_across_restart() {
-    use fube_log::RvdWriter;
     use fube_txn::storage::{PhysicalLogReader, ProviderMode, Recovery, StateManagerCheckpoint};
 
     let partition = Uuid::new_v4();
@@ -129,9 +153,7 @@ async fn public_ktl_retirement_preserves_the_replacement_store_across_restart() 
     drop(primary);
 
     let rows = || {
-        let path = folder.join(format!("Log_{partition}_1.SFLog"));
-        let log = RvdWriter::resume(&path, partition).unwrap();
-        let stream = log.dedicated_stream(&path).unwrap();
+        let (log, stream) = current_log(&folder, partition, 1);
         let reader = PhysicalLogReader::new(log.recovered_logical_stream(stream).unwrap());
         let Recovery::Replay(plan) = reader.recover().unwrap() else {
             panic!()
@@ -306,15 +328,6 @@ async fn public_ktl_new_secondary_build_replicate_and_recover() {
             .expect("persisted Build stalled");
         let full = count > 7;
         assert_eq!(
-            folder
-                .join(format!("Log_{partition}_2_Backup.SFLog"))
-                .exists(),
-            full
-        );
-        assert!(!folder
-            .join(format!("Log_{partition}_2_Copy.SFLog"))
-            .exists());
-        assert_eq!(
             changes
                 .rebuilds
                 .lock()
@@ -358,6 +371,19 @@ async fn public_ktl_new_secondary_build_replicate_and_recover() {
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(73), "count {count}: {output:?}");
+        {
+            let log = overlay(&folder, partition, 2);
+            assert_eq!(
+                log.resolve_alias(&format!("Log_{partition}_2_Backup"))
+                    .unwrap()
+                    .is_some(),
+                count > 7
+            );
+            assert!(log
+                .resolve_alias(&format!("Log_{partition}_2_Copy"))
+                .unwrap()
+                .is_none());
+        }
         let mut receipts = load_receipts(&folder, count + 2);
         let reopened = Fixture::start_with_settings(
             partition,
@@ -396,8 +422,8 @@ async fn public_ktl_new_secondary_build_replicate_and_recover() {
         verify_replicas([&reopened], SWAP, &receipts).await;
         write_batch(&reopened, &mut receipts, count + 3..=count + 3).await;
         reopened.host.drop_replica().await.unwrap();
-        assert!(!folder.join(format!("Log_{partition}_2.SFLog")).exists());
-        assert!(folder.join(format!("Log_{partition}_1.SFLog")).is_file());
+        assert!(!folder.join(format!("{partition}_2.stlog")).exists());
+        assert!(folder.join(format!("{partition}_1.stlog")).is_file());
         fs::remove_dir_all(folder).unwrap();
     }
 }
@@ -417,7 +443,6 @@ async fn persisted_idle(partition: Uuid, folder: &std::path::Path, id: i64) -> F
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn public_ktl_primary_swap_continues_all_logs_and_restarts_the_demoted_replica() {
-    use fube_log::RvdWriter;
     use fube_txn::storage::{InformationEvent, PhysicalLogReader, RecordData, Recovery};
     let partition = Uuid::new_v4();
     let folder = std::env::temp_dir().join(format!("store-swap-{partition}"));
@@ -443,9 +468,7 @@ async fn public_ktl_primary_swap_continues_all_logs_and_restarts_the_demoted_rep
     drop(original);
     drop(third);
     for id in 1..=3 {
-        let path = folder.join(format!("Log_{partition}_{id}.SFLog"));
-        let log = RvdWriter::resume(&path, partition).unwrap();
-        let stream = log.dedicated_stream(&path).unwrap();
+        let (log, stream) = current_log(&folder, partition, id);
         let reader = PhysicalLogReader::new(log.recovered_logical_stream(stream).unwrap());
         let Recovery::Replay(plan) = reader.recover().unwrap() else {
             panic!()
@@ -479,7 +502,6 @@ async fn public_ktl_primary_swap_continues_all_logs_and_restarts_the_demoted_rep
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn public_ktl_surviving_quorum_promotes_after_primary_process_exit() {
-    use fube_log::RvdWriter;
     use fube_txn::storage::{PhysicalLogReader, RecordData, Recovery};
     use std::io::{Read, Write};
     use ReplicaRole::{ActiveSecondary, IdleSecondary, Primary};
@@ -590,12 +612,7 @@ async fn public_ktl_surviving_quorum_promotes_after_primary_process_exit() {
     assert_eq!(child.wait().unwrap().code(), Some(73));
     fs::remove_dir_all(deployment).unwrap();
     let mut receipts = load_receipts(&folder, 8);
-    let open_log = |id: i64| {
-        let path = folder.join(format!("Log_{partition}_{id}.SFLog"));
-        let log = RvdWriter::resume(&path, partition).unwrap();
-        let stream = log.dedicated_stream(&path).unwrap();
-        (log, stream)
-    };
+    let open_log = |id: i64| current_log(&folder, partition, id);
     let inherited = {
         let (log, stream) = open_log(1);
         let reader = PhysicalLogReader::new(log.recovered_logical_stream(stream).unwrap());
@@ -697,7 +714,6 @@ async fn detached_secondary(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn public_ktl_standby_rejoins_matching_and_lagging_histories() {
-    use fube_log::RvdWriter;
     use fube_txn::storage::{InformationEvent, PhysicalLogReader, RecordData, Recovery};
     use ReplicaRole::{ActiveSecondary, IdleSecondary};
 
@@ -706,11 +722,7 @@ async fn public_ktl_standby_rejoins_matching_and_lagging_histories() {
         let folder = std::env::temp_dir().join(format!("store-rejoin-{partition}"));
         fs::create_dir(&folder).unwrap();
         let (primary, mut receipts, reduced, tail) = detached_secondary(partition, &folder).await;
-        let path = folder.join(format!("Log_{partition}_2.SFLog"));
-        let original = RvdWriter::resume(&path, partition)
-            .unwrap()
-            .dedicated_stream(&path)
-            .unwrap();
+        let original = current_log(&folder, partition, 2).1;
         write_batch(&primary, &mut receipts, 9..=8 + missing).await;
         let changes = Arc::new(Recorder::default());
         let standby = Fixture::start_with_settings(
@@ -752,17 +764,18 @@ async fn public_ktl_standby_rejoins_matching_and_lagging_histories() {
                 .map(|marker| receipts.commits[&marker])
                 .collect::<Vec<_>>()
         );
-        assert!(!folder
-            .join(format!("Log_{partition}_2_Backup.SFLog"))
-            .exists());
         let live = 9 + missing;
         write_batch(&primary, &mut receipts, live..=live).await;
         verify_replicas([&primary, &standby], INITIAL, &receipts).await;
         drop(standby);
         drop(primary);
         {
-            let log = RvdWriter::resume(&path, partition).unwrap();
-            log.check_dedicated(&path, original).unwrap();
+            assert!(overlay(&folder, partition, 2)
+                .resolve_alias(&format!("Log_{partition}_2_Backup"))
+                .unwrap()
+                .is_none());
+            let (log, id) = current_log(&folder, partition, 2);
+            assert_eq!(id, original);
             let reader = PhysicalLogReader::new(log.recovered_logical_stream(original).unwrap());
             let Recovery::Replay(plan) = reader.recover().unwrap() else {
                 panic!()
@@ -794,19 +807,13 @@ async fn public_ktl_standby_rejoins_matching_and_lagging_histories() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn public_ktl_standby_rejoins_by_replacing_a_populated_checkpoint() {
-    use fube_log::RvdWriter;
     use fube_txn::storage::{PhysicalLogReader, Recovery};
 
     let partition = Uuid::new_v4();
     let folder = std::env::temp_dir().join(format!("store-full-{partition}"));
     fs::create_dir(&folder).unwrap();
     let (primary, mut receipts, reduced, tail) = detached_secondary(partition, &folder).await;
-    let path = folder.join(format!("Log_{partition}_2.SFLog"));
-    let backup = folder.join(format!("Log_{partition}_2_Backup.SFLog"));
-    let original = RvdWriter::resume(&path, partition)
-        .unwrap()
-        .dedicated_stream(&path)
-        .unwrap();
+    let original = current_log(&folder, partition, 2).1;
     write_batch(&primary, &mut receipts, 9..=30).await;
     let changes = Arc::new(Recorder::default());
     let standby = Fixture::start_with_settings(
@@ -862,16 +869,26 @@ async fn public_ktl_standby_rejoins_by_replacing_a_populated_checkpoint() {
     verify_replicas([&primary, &standby], INITIAL, &receipts).await;
     drop(standby);
     drop(primary);
-    assert!(!folder
-        .join(format!("Log_{partition}_2_Copy.SFLog"))
-        .exists());
-    RvdWriter::resume(&backup, partition)
-        .unwrap()
-        .check_dedicated(&backup, original)
-        .unwrap();
     {
-        let log = RvdWriter::resume(&path, partition).unwrap();
-        let stream = log.dedicated_stream(&path).unwrap();
+        let catalog = overlay(&folder, partition, 2);
+        assert!(catalog
+            .resolve_alias(&format!("Log_{partition}_2_Copy"))
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            catalog
+                .resolve_alias(&format!("Log_{partition}_2_Backup"))
+                .unwrap(),
+            Some(original)
+        );
+        catalog
+            .open_container(original)
+            .unwrap()
+            .check_dedicated(&folder.join(format!("{original}.SFLog")), original)
+            .unwrap();
+    }
+    let promoted = {
+        let (log, stream) = current_log(&folder, partition, 2);
         assert_ne!(stream, original);
         let reader = PhysicalLogReader::new(log.recovered_logical_stream(stream).unwrap());
         let Recovery::Replay(plan) = reader.recover().unwrap() else {
@@ -879,12 +896,16 @@ async fn public_ktl_standby_rejoins_by_replacing_a_populated_checkpoint() {
         };
         assert!(plan.info().head.lsn > tail);
         assert!(plan.info().complete_checkpoint.is_some());
-    }
+        stream
+    };
     let recovered = promote_standby(partition, &folder, joined, SWAP).await;
     verify_replicas([&recovered], SWAP, &receipts).await;
     write_batch(&recovered, &mut receipts, 32..=32).await;
     recovered.host.drop_replica().await.unwrap();
-    assert!(!backup.exists() && !path.exists());
+    for id in [original, promoted] {
+        assert!(!folder.join(format!("{id}.SFLog")).exists());
+        assert!(!folder.join(format!("{id}.SFLog:MBInfo")).exists());
+    }
     drop(recovered);
     fs::remove_dir_all(folder).unwrap();
 }
@@ -916,7 +937,6 @@ async fn promote_standby(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn public_ktl_full_replacement_can_move_the_checkpoint_backwards() {
-    use fube_log::RvdWriter;
     use fube_txn::storage::{PhysicalLogReader, Recovery, StateManagerCheckpoint};
 
     let partition = Uuid::new_v4();
@@ -932,11 +952,10 @@ async fn public_ktl_full_replacement_can_move_the_checkpoint_backwards() {
     };
     write_batch(&ahead, &mut discarded, 9..=22).await;
     drop(ahead);
-    let path = folder.join(format!("Log_{partition}_2.SFLog"));
+
     let state = folder.join(format!("{}_2", partition.simple()));
     let (provider, old_lsn) = {
-        let log = RvdWriter::resume(&path, partition).unwrap();
-        let stream = log.dedicated_stream(&path).unwrap();
+        let (log, stream) = current_log(&folder, partition, 2);
         let reader = PhysicalLogReader::new(log.recovered_logical_stream(stream).unwrap());
         let Recovery::Replay(plan) = reader.recover().unwrap() else {
             panic!()
@@ -980,8 +999,7 @@ async fn public_ktl_full_replacement_can_move_the_checkpoint_backwards() {
     // Reconstruct the promoted-but-not-completed window using the real
     // replacement log and both generations' native metadata.
     {
-        let mut log = RvdWriter::resume(&path, partition).unwrap();
-        let stream = log.dedicated_stream(&path).unwrap();
+        let (mut log, stream) = current_log(&folder, partition, 2);
         let reader = PhysicalLogReader::new(log.recovered_logical_stream(stream).unwrap());
         let Recovery::Replay(plan) = reader.recover().unwrap() else {
             panic!()
@@ -1020,7 +1038,6 @@ async fn public_ktl_full_replacement_can_move_the_checkpoint_backwards() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn public_ktl_standby_rejoins_after_false_progress() {
-    use fube_log::RvdWriter;
     use fube_txn::storage::{
         InformationEvent, PhysicalLogReader, PhysicalLogWriter, RecordData, Recovery,
         StateManagerCheckpoint,
@@ -1032,13 +1049,11 @@ async fn public_ktl_standby_rejoins_after_false_progress() {
         fs::create_dir(&folder).unwrap();
         let (mut primary, mut receipts, reduced, shared) =
             detached_secondary(partition, &folder).await;
-        let path = folder.join(format!("Log_{partition}_2.SFLog"));
         let state = folder.join(format!("{}_2", partition.simple()));
         let transaction_id = 101;
         // A locally marked decision which was never stable at the source.
         let (stream, discarded) = {
-            let mut log = RvdWriter::resume(&path, partition).unwrap();
-            let stream = log.dedicated_stream(&path).unwrap();
+            let (mut log, stream) = current_log(&folder, partition, 2);
             let reader = PhysicalLogReader::new(log.recovered_logical_stream(stream).unwrap());
             let Recovery::Replay(plan) = reader.recover().unwrap() else {
                 panic!()
@@ -1147,8 +1162,8 @@ async fn public_ktl_standby_rejoins_after_false_progress() {
         drop(standby);
         drop(primary);
         {
-            let log = RvdWriter::resume(&path, partition).unwrap();
-            log.check_dedicated(&path, stream).unwrap();
+            let (log, retained) = current_log(&folder, partition, 2);
+            assert_eq!(retained, stream);
             let reader = PhysicalLogReader::new(log.recovered_logical_stream(stream).unwrap());
             let Recovery::Replay(plan) = reader.recover().unwrap() else {
                 panic!()
@@ -1185,7 +1200,6 @@ async fn public_ktl_standby_rejoins_after_false_progress() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn public_ktl_cold_removal_after_process_exit() {
-    use fube_log::RvdWriter;
     use fube_txn::storage::{InformationEvent, PhysicalLogWriter, RecordData};
 
     const CHILD: &str = "FUBE_STORE_REMOVE_CHILD";
@@ -1197,9 +1211,7 @@ async fn public_ktl_cold_removal_after_process_exit() {
             std::process::exit(73);
         }
         drop(primary);
-        let path = folder.join(format!("Log_{partition}_1.SFLog"));
-        let mut log = RvdWriter::resume(&path, partition).unwrap();
-        let stream = log.dedicated_stream(&path).unwrap();
+        let (mut log, stream) = current_log(&folder, partition, 1);
         let mut writer = PhysicalLogWriter::resume(&mut log, stream).unwrap();
         writer
             .append(RecordData::Information(InformationEvent::RemovingState))
@@ -1252,7 +1264,8 @@ async fn public_ktl_cold_removal_after_process_exit() {
         assert_eq!(output.status.code(), Some(73), "{window}: {output:?}");
         fs::remove_dir_all(deployment).unwrap();
         let state = folder.join(format!("{}_1", partition.simple()));
-        let log = folder.join(format!("Log_{partition}_1.SFLog"));
+        let stream = current_log(&folder, partition, 1).1;
+        let log = folder.join(format!("{stream}.SFLog"));
         assert!(state.is_dir() && log.is_file());
         if !matches!(window, "live" | "marker") {
             let provider = fs::read_dir(&state)

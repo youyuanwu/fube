@@ -4,6 +4,8 @@ use std::{os::unix::fs::FileExt, process::Command};
 const SHARED: Uuid = Uuid::from_u128(101);
 const FIRST: Uuid = Uuid::from_u128(102);
 const SECOND: Uuid = Uuid::from_u128(103);
+const BACKUP: Uuid = Uuid::from_u128(104);
+const SIBLING: Uuid = Uuid::from_u128(105);
 const SIZE: u64 = 1 << 20;
 const GEOMETRY: Geometry = Geometry {
     max_streams: 64,
@@ -46,7 +48,7 @@ impl Files {
 
 impl Drop for Files {
     fn drop(&mut self) {
-        for id in [SHARED, FIRST, SECOND] {
+        for id in [SHARED, FIRST, SECOND, BACKUP, SIBLING] {
             let _ = fs::remove_file(self.path(id));
             let _ = fs::remove_file(mbinfo::path(&self.path(id)));
         }
@@ -58,6 +60,106 @@ fn mark(stream: &mut LogicalLogWriter<'_>, bytes: &[u8]) {
     stream.append(bytes).unwrap();
     stream.flush_with_marker().unwrap();
     stream.drain().unwrap();
+}
+
+#[test]
+fn aliases_are_one_to_one_case_sensitive_and_persistent() {
+    let files = Files::new();
+    let mut log = files.create();
+    let mut first = files.add(&mut log, FIRST);
+    let mut second = files.add(&mut log, SECOND);
+    mark(&mut first, b"first");
+    mark(&mut second, b"second");
+    log.assign_alias("current", FIRST).unwrap();
+    log.assign_alias("Current", SECOND).unwrap();
+    assert_eq!(
+        log.assign_alias("current", SIBLING).unwrap_err().kind(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(log.resolve_alias("current").unwrap(), Some(FIRST));
+    assert_eq!(log.resolve_alias("Current").unwrap(), Some(SECOND));
+    log.assign_alias("current", SECOND).unwrap();
+    assert_eq!(log.resolve_alias("Current").unwrap(), None);
+    let name = "\u{1f600}".repeat(64);
+    log.assign_alias(&name, FIRST).unwrap();
+    for invalid in ["", "a\0b", &format!("{name}x")] {
+        assert_eq!(
+            log.assign_alias(invalid, FIRST).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+    drop(first);
+    drop(second);
+    drop(log);
+    let mut log = files.open();
+    assert_eq!(log.resolve_alias(&name).unwrap(), Some(FIRST));
+    assert_eq!(log.resolve_alias("current").unwrap(), Some(SECOND));
+    assert_eq!(log.resolve_alias("Current").unwrap(), None);
+    log.remove_alias("current").unwrap();
+    drop(log);
+    let mut log = files.open();
+    assert_eq!(log.resolve_alias("current").unwrap(), None);
+    assert_eq!(log.open_logical_stream(SECOND).unwrap().write_position(), 6);
+    assert_eq!(log.open_logical_stream(FIRST).unwrap().write_position(), 5);
+}
+
+#[test]
+fn recover_interrupted_alias_replacement() {
+    const ROOT: &str = "FUBE_ALIAS_REPLACEMENT_ROOT";
+    if let Some(root) = std::env::var_os(ROOT) {
+        let files = Files(root.into());
+        files
+            .open()
+            .replace_alias_logs("copy", "current", "backup")
+            .unwrap();
+        panic!("exit point not reached");
+    }
+    for point in ["alias-delete-backup", "alias-backup", "alias-current"] {
+        let files = Files::new();
+        let mut log = files.create();
+        for (alias, id) in [
+            ("current", FIRST),
+            ("copy", SECOND),
+            ("backup", BACKUP),
+            ("other", SIBLING),
+        ] {
+            let mut stream = files.add(&mut log, id);
+            mark(&mut stream, alias.as_bytes());
+            log.assign_alias(alias, id).unwrap();
+        }
+        drop(log);
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "writer::overlay::lifecycle::tests::recover_interrupted_alias_replacement",
+            ])
+            .env(ROOT, &files.0)
+            .env("FUBE_OVERLAY_EXIT_AT", point)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(73));
+        let promoted = point == "alias-current";
+        for _ in 0..2 {
+            let mut log = files.open();
+            let current = log.recover_alias_logs("current", "backup").unwrap();
+            assert_eq!(current, if promoted { SECOND } else { FIRST });
+            assert_eq!(
+                log.resolve_alias("backup").unwrap(),
+                promoted.then_some(FIRST)
+            );
+            assert_eq!(
+                log.resolve_alias("copy").unwrap(),
+                (!promoted).then_some(SECOND)
+            );
+            assert_eq!(log.resolve_alias("other").unwrap(), Some(SIBLING));
+            assert!(!files.path(BACKUP).exists());
+            let mut data = [0; 5];
+            let stream = log.open_logical_stream(SIBLING).unwrap();
+            assert_eq!(stream.read_at(0, &mut data).unwrap(), 5);
+            assert_eq!(&data, b"other");
+            assert_eq!(log.dedicated_path(current).unwrap(), files.path(current));
+        }
+    }
 }
 
 #[test]

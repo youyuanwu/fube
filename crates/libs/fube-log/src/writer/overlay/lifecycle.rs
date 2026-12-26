@@ -12,14 +12,18 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 
 const SECTION: usize = 65536;
 const ENTRY: usize = 1024;
 const ENTRIES: u32 = 63;
-const PATH_OFFSET: usize = 44 + 2 * 129;
+const ALIAS_OFFSET: usize = 44;
+const PATH_OFFSET: usize = ALIAS_OFFSET + 2 * 129;
 const PATH_CHARS: usize = 296;
 const DEDICATED: &str = "Winfab Dedicated Logical Log";
+
+mod alias;
 
 #[cfg(test)]
 mod tests;
@@ -52,6 +56,7 @@ enum State {
 struct Entry {
     id: Uuid,
     index: u32,
+    alias: Option<String>,
     path: PathBuf,
     metadata: u32,
     record: u32,
@@ -84,6 +89,7 @@ impl Entry {
         let entry = Self {
             id,
             index,
+            alias: alias::decode(&row[ALIAS_OFFSET..PATH_OFFSET])?,
             state,
             path: String::from_utf16(&units)
                 .map_err(|_| invalid("invalid KTL overlay path"))?
@@ -168,6 +174,17 @@ impl Entry {
         if state == State::Deleted {
             row[..16].fill(0);
         }
+        row[ALIAS_OFFSET..PATH_OFFSET].fill(0);
+        if let Some(alias) = &self.alias {
+            for (dest, unit) in row[ALIAS_OFFSET..PATH_OFFSET]
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(alias.encode_utf16())
+            {
+                dest.copy_from_slice(&unit.to_le_bytes());
+            }
+        }
         row[40..44].copy_from_slice(&(state as u32).to_le_bytes());
         // Never let a single damaged copy roll an acknowledged Created
         // stream back to Creating (which recovery must delete).
@@ -234,6 +251,15 @@ pub struct OverlayLog {
 }
 
 impl OverlayLog {
+    /// Test for a shared catalog without interpreting a broken link as absence.
+    pub fn catalog_exists(path: &Path) -> Result<bool> {
+        match mbinfo::path(path).symlink_metadata() {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Create a new shared log and its mirrored `:MBInfo` directory.
     pub fn create_sparse(path: &Path, id: Uuid, size: u64, geometry: Geometry) -> Result<Self> {
         let path = std::path::absolute(path)?;
@@ -263,6 +289,7 @@ impl OverlayLog {
         let catalog = Metadata::open(path, SECTION as u32, count)?;
         let mut entries = BTreeMap::new();
         let mut paths = BTreeSet::new();
+        let mut aliases = BTreeSet::new();
         for number in 0..count {
             let section = catalog.read(number)?;
             let data = &section.bytes;
@@ -276,7 +303,11 @@ impl OverlayLog {
             }
             for (i, row) in data[ENTRY..].as_chunks::<ENTRY>().0.iter().enumerate() {
                 if let Some(entry) = Entry::decode(row, number * ENTRIES + i as u32)? {
-                    if !paths.insert(entry.path.clone())
+                    if entry
+                        .alias
+                        .as_ref()
+                        .is_some_and(|name| !aliases.insert(name.clone()))
+                        || !paths.insert(entry.path.clone())
                         || entries.insert(entry.id, entry).is_some()
                     {
                         return Err(invalid("duplicate KTL overlay entry"));
@@ -310,7 +341,7 @@ impl OverlayLog {
             .cloned()
             .collect();
         for entry in interrupted {
-            log.remove(&entry)?;
+            log.remove(&entry, None)?;
         }
         Ok(log)
     }
@@ -335,6 +366,26 @@ impl OverlayLog {
         Ok(self.entries.keys().copied().collect())
     }
 
+    /// Validate the shared file before reusing a process-local catalog.
+    pub fn check_container(&self, path: &Path, id: Uuid) -> Result<()> {
+        self.check()?;
+        self.shared.check_staging(path, id)
+    }
+
+    /// Remove a private container after its last stream was deleted.
+    pub fn remove_empty(&mut self, path: &Path) -> Result<()> {
+        self.check()?;
+        let shared = self.shared.lock()?;
+        if !self.entries.is_empty() || !shared.writer.streams.is_empty() {
+            return Err(ErrorKind::WouldBlock.into());
+        }
+        shared.writer.check_locked_file(path)?;
+        self.faulted = true;
+        self.catalog.remove(path)?;
+        fs::remove_file(path)?;
+        File::open(path.parent().ok_or(ErrorKind::InvalidInput)?)?.sync_all()
+    }
+
     /// Create a paired stream. Sizes are in bytes. The dedicated RVD ring
     /// includes KTL's additional 25% beyond the requested stream size.
     pub fn create_logical_stream(
@@ -345,7 +396,28 @@ impl OverlayLog {
         max_record_size: u32,
         max_metadata_size: u32,
     ) -> Result<LogicalLogWriter<'static>> {
+        let dedicated =
+            self.create_container(id, None, path, size, max_record_size, max_metadata_size)?;
+        LogicalLogWriter::overlay(&self.shared, id, dedicated)
+    }
+
+    /// Register a stream and its optional alias together. Returns the locked
+    /// dedicated container for bootstrap through `resume_logical_stream`.
+    pub fn create_container(
+        &mut self,
+        id: Uuid,
+        alias: Option<&str>,
+        path: &Path,
+        size: u64,
+        max_record_size: u32,
+        max_metadata_size: u32,
+    ) -> Result<RvdWriter> {
         self.check()?;
+        if let Some(name) = alias {
+            if self.resolve_alias(name)?.is_some() {
+                return Err(ErrorKind::AlreadyExists.into());
+            }
+        }
         let path = std::path::absolute(path)?;
         if self.entries.contains_key(&id) {
             return Err(ErrorKind::AlreadyExists.into());
@@ -364,6 +436,7 @@ impl OverlayLog {
         let mut entry = Entry {
             id,
             index,
+            alias: alias.map(str::to_owned),
             path,
             size,
             metadata: max_metadata_size,
@@ -396,13 +469,25 @@ impl OverlayLog {
         entry.state = State::Created;
         self.entries.insert(id, entry);
         self.faulted = false;
-        LogicalLogWriter::overlay(&self.shared, id, dedicated)
+        Ok(dedicated)
     }
 
     /// Open a registered stream without needing the dedicated path or ID.
     pub fn open_logical_stream(&mut self, id: Uuid) -> Result<LogicalLogWriter<'static>> {
-        let dedicated = self.entry(id)?.recover(&self.shared)?;
+        let dedicated = self.open_container(id)?;
         LogicalLogWriter::overlay(&self.shared, id, dedicated)
+    }
+
+    /// Reconcile and lock the registered dedicated file for inspection.
+    pub fn open_container(&self, id: Uuid) -> Result<RvdWriter> {
+        let mut writer = self.entry(id)?.recover(&self.shared)?;
+        writer.staging = Some((
+            Arc::new(SharedLog {
+                inner: self.shared.inner.clone(),
+            }),
+            false,
+        ));
+        Ok(writer)
     }
 
     /// `None` denotes the native never-written sentinel, distinct from empty data.
@@ -429,18 +514,31 @@ impl OverlayLog {
     /// the removal rather than exposing a partially deleted registration.
     pub fn delete_logical_stream(&mut self, id: Uuid) -> Result<()> {
         let entry = self.entry(id)?.clone();
-        self.remove(&entry)
+        self.remove(&entry, None)
     }
 
-    fn remove(&mut self, entry: &Entry) -> Result<()> {
+    /// Delete while retaining the lock held since the terminal write.
+    pub fn delete_locked_stream(&mut self, writer: &RvdWriter) -> Result<()> {
+        let entry = self.entry(writer.master().id)?.clone();
+        writer.check_dedicated(&entry.path, entry.id)?;
+        self.remove(&entry, Some(writer))
+    }
+
+    fn remove(&mut self, entry: &Entry, locked: Option<&RvdWriter>) -> Result<()> {
         let id = entry.id;
         if self.shared.lock()?.active.contains(&id) {
             return Err(ErrorKind::WouldBlock.into());
         }
-        let dedicated = match entry.dedicated() {
-            Ok(writer) => Some(writer),
-            Err(e) if e.kind() == ErrorKind::NotFound && entry.state != State::Created => None,
-            Err(e) => return Err(e),
+        let opened;
+        let dedicated = if locked.is_some() {
+            locked
+        } else {
+            opened = match entry.dedicated() {
+                Ok(writer) => Some(writer),
+                Err(e) if e.kind() == ErrorKind::NotFound && entry.state != State::Created => None,
+                Err(e) => return Err(e),
+            };
+            opened.as_ref()
         };
         let metadata = match entry.open_metadata() {
             Ok((metadata, _)) if dedicated.is_some() => Some(metadata),
@@ -467,5 +565,51 @@ impl OverlayLog {
         self.entries.remove(&id);
         self.faulted = false;
         Ok(())
+    }
+}
+
+impl RvdWriter {
+    /// Keep the catalog and staging file locked across replay, live writes
+    /// and alias replacement without reopening the dedicated file.
+    pub fn with_catalog(
+        mut self,
+        catalog: Arc<Mutex<OverlayLog>>,
+        dedicated_only: bool,
+    ) -> Result<Self> {
+        let shared = {
+            let log = catalog.lock().map_err(|_| ErrorKind::BrokenPipe)?;
+            let entry = log.entry(self.master().id)?;
+            self.check_dedicated(&entry.path, entry.id)?;
+            Arc::new(SharedLog {
+                inner: log.shared.inner.clone(),
+            })
+        };
+        if let Some((bound, only)) = &mut self.staging {
+            if !Arc::ptr_eq(&bound.inner, &shared.inner) {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            *only = dedicated_only;
+        } else {
+            self = self.with_staging(shared, dedicated_only)?;
+        }
+        self.catalog = Some(catalog);
+        Ok(self)
+    }
+
+    /// Owning catalog for a managed writer; standalone files have none.
+    pub fn catalog(&self) -> Option<&Arc<Mutex<OverlayLog>>> {
+        self.catalog.as_ref()
+    }
+
+    /// Start writing a new, already registered stream or create a standalone
+    /// stream. Never bootstrap over an existing physical write.
+    pub fn initialize_logical_stream(&mut self, id: Uuid) -> Result<LogicalLogWriter<'_>> {
+        if self.catalog.is_none() {
+            return self.create_logical_stream(id);
+        }
+        if self.master().id != id || !self.streams[0].records.is_empty() {
+            return Err(ErrorKind::AlreadyExists.into());
+        }
+        self.resume_logical_stream(id)
     }
 }

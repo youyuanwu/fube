@@ -102,6 +102,7 @@ pub struct RvdWriter {
     last: Option<Location>,
     faulted: bool,
     pub(super) staging: Option<(std::sync::Arc<SharedLog>, bool)>,
+    catalog: Option<std::sync::Arc<std::sync::Mutex<OverlayLog>>>,
 }
 
 impl RvdWriter {
@@ -181,6 +182,7 @@ impl RvdWriter {
             last: None,
             faulted: false,
             staging: None,
+            catalog: None,
         }
     }
 

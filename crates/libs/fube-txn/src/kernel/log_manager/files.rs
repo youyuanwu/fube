@@ -2,7 +2,10 @@
 // Licensed under the MIT License.
 
 //! KLogManager.cpp:63-183,678-751 and PhysicalLog.cpp:880-1200.
-//! Dedicated files stand in for KTL aliases in the application work folder.
+//! New histories use KTL aliases. Existing filename-based histories retain
+//! their original publication and recovery protocol.
+
+mod aliases;
 
 use super::{CopyLog, LogManager, Writer};
 use crate::{
@@ -109,14 +112,7 @@ impl LogFiles {
 
     fn staging(&self, create: bool) -> Result<Arc<SharedLog>> {
         static LOGS: OnceLock<Mutex<StagingLogs>> = OnceLock::new();
-        let path = std::path::absolute(&self.staging)?;
-        for alias in [&self.current, &self.copy, &self.backup] {
-            if path == std::path::absolute(alias)? {
-                return Err(Error::InvalidInput(
-                    "KTL staging path conflicts with a replica log",
-                ));
-            }
-        }
+        let path = self.staging_path()?;
         let mut logs = LOGS.get_or_init(Mutex::default).lock().unwrap();
         logs.retain(|_, log| log.strong_count() != 0);
         if let Some(log) = logs.get(&path).and_then(Weak::upgrade) {
@@ -129,10 +125,7 @@ impl LogFiles {
                 &path,
                 self.staging_id,
                 256 << 20,
-                Geometry {
-                    max_streams: 256,
-                    ..Geometry::default()
-                },
+                Self::staging_geometry(),
             )?,
             result => result?,
         };
@@ -140,6 +133,25 @@ impl LogFiles {
         let log = Arc::new(log);
         logs.insert(path, Arc::downgrade(&log));
         Ok(log)
+    }
+
+    fn staging_geometry() -> Geometry {
+        Geometry {
+            max_streams: 256,
+            ..Geometry::default()
+        }
+    }
+
+    fn staging_path(&self) -> Result<PathBuf> {
+        let path = std::path::absolute(&self.staging)?;
+        for alias in [&self.current, &self.copy, &self.backup] {
+            if path == std::path::absolute(alias)? {
+                return Err(Error::InvalidInput(
+                    "KTL staging path conflicts with a replica log",
+                ));
+            }
+        }
+        Ok(path)
     }
 }
 
@@ -296,32 +308,34 @@ impl LogFiles {
         folder: &Path,
         mode: OpenMode,
     ) -> Result<(RvdWriter, Uuid)> {
-        let log = match mode {
-            OpenMode::New => {
-                if exists(folder)? || exists(&self.backup)? || exists(&self.copy)? {
-                    return Err(Error::InvalidInput("replica state already exists"));
-                }
-                let mut log = self.create(&self.current)?;
-                PhysicalLogWriter::bootstrap(&mut log, Uuid::new_v4())?;
-                log
+        if mode == OpenMode::Invalid {
+            return Err(Error::InvalidInput("invalid open mode"));
+        }
+        if mode == OpenMode::New {
+            if exists(folder)? || self.legacy_files()? {
+                return Err(Error::InvalidInput("replica state already exists"));
             }
-            OpenMode::Existing if !exists(&self.current)? && exists(&self.backup)? => {
-                // Interrupted between the two moves: roll back, never promote
-                // a staged copy merely because it contains an EndCheckpoint.
-                let log = self.lock(&self.backup)?;
-                let id = log.dedicated_stream(&self.backup)?;
-                // A concurrent publisher may have completed both moves
-                // between the first lookup and our acquisition of the old log.
-                if exists(&self.current)? {
-                    return Err(Error::InvalidInput("V2 log alias changed during recovery"));
-                }
-                PhysicalLogReader::new(log.recovered_logical_stream(id)?).recover()?;
-                fs::rename(&self.backup, &self.current)?;
-                self.sync()?;
-                log
+            return self.open_alias(true, false);
+        }
+        if !self.legacy_files()? {
+            return self.open_alias(false, false);
+        }
+        let log = if !exists(&self.current)? && exists(&self.backup)? {
+            // Interrupted between the two moves: roll back, never promote
+            // a staged copy merely because it contains an EndCheckpoint.
+            let log = self.lock(&self.backup)?;
+            let id = log.dedicated_stream(&self.backup)?;
+            // A concurrent publisher may have completed both moves
+            // between the first lookup and our acquisition of the old log.
+            if exists(&self.current)? {
+                return Err(Error::InvalidInput("V2 log alias changed during recovery"));
             }
-            OpenMode::Existing => self.lock(&self.current)?,
-            OpenMode::Invalid => return Err(Error::InvalidInput("invalid open mode")),
+            PhysicalLogReader::new(log.recovered_logical_stream(id)?).recover()?;
+            fs::rename(&self.backup, &self.current)?;
+            self.sync()?;
+            log
+        } else {
+            self.lock(&self.current)?
         };
         let stream = log.dedicated_stream(&self.current)?;
         Ok((log, stream))
@@ -330,6 +344,9 @@ impl LogFiles {
     // LoggingReplicatorImpl::OpenAsync discards the previous history before
     // State Manager cleans providers left by an interrupted restore.
     pub(in crate::kernel) fn reset_incomplete_restore(&self) -> Result<(RvdWriter, Uuid)> {
+        if !self.legacy_files()? {
+            return self.open_alias(true, true);
+        }
         let current = exists(&self.current)?
             .then(|| self.lock(&self.current))
             .transpose()?;
@@ -367,6 +384,9 @@ impl LogFiles {
     }
 
     pub(in crate::kernel) fn create_copy(&self, current: &RvdWriter) -> Result<RvdWriter> {
+        if let Some(catalog) = current.catalog() {
+            return self.create_copy_alias(catalog, current);
+        }
         current.dedicated_stream(&self.current)?;
         self.discard(&self.copy)?;
         self.create(&self.copy)
@@ -379,7 +399,11 @@ impl LogFiles {
         checkpoint: i64,
         upto: i64,
     ) -> Result<Uuid> {
-        let id = copy.dedicated_stream(&self.copy)?;
+        let id = if copy.catalog().is_some() {
+            copy.master().id
+        } else {
+            copy.dedicated_stream(&self.copy)?
+        };
         let reader = PhysicalLogReader::new(copy.recovered_logical_stream(id)?);
         let Recovery::Replay(plan) = reader.recover()? else {
             return Err(Error::InvalidInput("removed V2 copy log"));
@@ -405,6 +429,10 @@ impl LogFiles {
         id: Uuid,
     ) -> Result<()> {
         self.publish(current, rebuilt, id)?;
+        if let Some(catalog) = current.catalog() {
+            catalog.lock().unwrap().delete_locked_stream(current)?;
+            return Ok(());
+        }
         // Unlike a copy switch, the old log can never serve as a fallback
         // for the newly installed provider checkpoint.
         current.dedicated_stream(&self.backup)?;
@@ -414,6 +442,9 @@ impl LogFiles {
     }
 
     fn publish(&self, current: &RvdWriter, copy: &RvdWriter, id: Uuid) -> Result<()> {
+        if let Some(catalog) = current.catalog() {
+            return self.publish_alias(catalog, current, copy, id);
+        }
         copy.check_dedicated(&self.copy, id)?;
         current.dedicated_stream(&self.current)?;
         self.discard(&self.backup)?;
@@ -431,6 +462,9 @@ impl LogFiles {
         current: &RvdWriter,
         remove_state: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
+        if let Some(catalog) = current.catalog() {
+            return self.delete_aliases(catalog, current, remove_state);
+        }
         let stream = current.dedicated_stream(&self.current)?;
         remove_state()?;
         self.sync()?;
