@@ -568,13 +568,37 @@ impl LogManager {
         Ok(true)
     }
 
+    // Snapshot the current marker before posting the group worker. Buffered
+    // records alone don't start a flush, and a later request can't extend it.
+    pub(super) fn current_flush(&self) -> Option<u64> {
+        let state = self.state.lock().unwrap();
+        let disk = state.durable.as_ref()?;
+        (disk.pending_flush_bytes != 0).then_some(disk.marked_end)
+    }
+
+    pub(super) async fn wait_for_marker(&self, position: u64, faults: &FaultState) -> Result<()> {
+        self.wait_for_flush(faults, |state| {
+            state.durable.as_ref().unwrap().marked_end > position
+        })
+        .await
+    }
+
     pub(super) async fn wait_flushed(&self, upto: i64, faults: &FaultState) -> Result<()> {
+        self.wait_for_flush(faults, |state| state.flushed_lsn >= upto)
+            .await
+    }
+
+    async fn wait_for_flush(
+        &self,
+        faults: &FaultState,
+        done: impl Fn(&Writer) -> bool,
+    ) -> Result<()> {
         loop {
             let changed = self.changed.notified();
             if let Some(error) = faults.log_error() {
                 return Err(error);
             }
-            if self.state.lock().unwrap().flushed_lsn >= upto {
+            if done(&self.state.lock().unwrap()) {
                 return Ok(());
             }
             changed.await;

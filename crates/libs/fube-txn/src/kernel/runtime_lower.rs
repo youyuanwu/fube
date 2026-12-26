@@ -164,12 +164,13 @@ impl RuntimeLower {
         let Some((election, driver)) = self.gate.request_group() else {
             return;
         };
+        let flush = manager.log.inner.current_flush();
         let runtime = self.clone();
         drop(self.drivers.spawn(async move {
             let _driver = driver;
             election
                 .groups
-                .run(&runtime, &manager, &election.retired)
+                .run(&runtime, &manager, &election.retired, flush)
                 .await;
         }));
     }

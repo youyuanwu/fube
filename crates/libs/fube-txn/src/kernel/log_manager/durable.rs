@@ -240,6 +240,7 @@ impl LogManager {
                 .as_mut()
                 .unwrap()
                 .mark(index.next_position);
+            self.changed.notify_waiters();
         }
         let Some(anchor) = writer.completed_anchor() else {
             return Ok(());
@@ -273,6 +274,7 @@ impl LogManager {
                 disk.mark(trim.next_position);
                 disk.head = writer.head();
             }
+            self.changed.notify_waiters();
             if trim.lsn > manager.stable() && manager.role() == ProcessingRole::Primary {
                 if let Some(runtime) = manager.runtime() {
                     runtime.request_group(manager.clone());
@@ -332,8 +334,8 @@ impl LogManager {
                     manager
                         .faults
                         .process_log_error(manager.role(), error.clone());
-                    self.changed.notify_waiters();
                 }
+                self.changed.notify_waiters();
                 frame.completion.complete(result);
                 continue;
             }

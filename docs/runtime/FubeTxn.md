@@ -171,11 +171,16 @@ through processing and disposal. Waiting for quorum before that boundary
 could strand operations that still need it for dispatch.
 
 Each primary generation owns its group commit schedule. Like native
-`CheckpointManager::GroupCommit`, it frees the scheduling slot before waiting
-for Apply and replication, and advertises new stable progress with an idle
-barrier. The volatile writer flushes inline, so requests coalesce on a 2 ms
-timer instead of a native flush task. Failed admission doubles the delay up
-to 5 seconds while primary and not closing.
+`CheckpointManager::ArmGroupCommitCallerHoldsLock`, the first request
+captures the current physical flush before posting a worker. Further
+requests coalesce without extending the wait. Memory flushes inline and
+an idle KTL writer needs no wait. With KTL I/O pending, the next marked
+byte advance releases the worker, even if the LSN is unchanged or later
+writes are queued. Only failed barrier admission arms a timer: double
+the 2 ms base before each retry (4 ms first, capped at 5 seconds).
+Successful admission frees the slot before Apply and replication finish.
+Processing resets the backoff and, if needed, arms another flush-driven
+barrier to advertise newly stable progress on an idle primary.
 
 Primary UpdateEpoch waits for actual publications and ordering gaps, not
 for an unassigned LSN named in a request. Check monotonicity, accept a

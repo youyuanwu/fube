@@ -16,6 +16,11 @@ use std::{
 
 const INITIAL_DELAY_MS: u64 = 2;
 
+enum Trigger {
+    Flush(Option<u64>),
+    Retry(u64),
+}
+
 struct Schedule {
     needed: bool,
     running: bool,
@@ -47,23 +52,39 @@ impl GroupCommitManager {
         runtime: &Arc<RuntimeLower>,
         manager: &Arc<LoggingReplicator>,
         retired: &Cancellation,
+        flush: Option<u64>,
     ) {
+        let mut trigger = Trigger::Flush(flush);
         loop {
             #[cfg(test)]
             {
                 let paused = runtime.group_pause.lock().unwrap().clone();
                 if let Some(paused) = paused {
-                    let _ = paused.wait().await;
+                    tokio::select! {
+                        _ = retired.cancelled() => return,
+                        _ = paused.wait() => {}
+                    }
                 }
             }
-            // The volatile writer flushes inline. Coalesce requests on a short
-            // timer instead of waiting for a native asynchronous flush task.
-            let delay = self.0.lock().unwrap().delay_ms;
-            tokio::select! {
-                _ = retired.cancelled() => return,
-                _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
+            match trigger {
+                Trigger::Flush(None) => {}
+                Trigger::Flush(Some(position)) => tokio::select! {
+                    _ = retired.cancelled() => return,
+                    result = manager.log.inner.wait_for_marker(position, &manager.faults) => {
+                        if result.is_err() {
+                            return;
+                        }
+                    }
+                },
+                Trigger::Retry(delay) => tokio::select! {
+                    _ = retired.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
+                },
             }
-            if manager.faults.is_closing() || manager.role() != ProcessingRole::Primary {
+            if retired.is_cancelled()
+                || manager.faults.is_closing()
+                || manager.role() != ProcessingRole::Primary
+            {
                 return;
             }
             self.0.lock().unwrap().needed = false;
@@ -81,6 +102,10 @@ impl GroupCommitManager {
                 if attempts.len() == 64 {
                     let _ = attempts.remove(0);
                 }
+                let delay = match trigger {
+                    Trigger::Flush(_) => 0,
+                    Trigger::Retry(delay) => delay,
+                };
                 attempts.push((
                     delay,
                     barrier.as_ref().map(|a| a.node.lsn()).map_err(Clone::clone),
@@ -95,6 +120,7 @@ impl GroupCommitManager {
                 }
                 let mut group = self.0.lock().unwrap();
                 group.delay_ms = (group.delay_ms * 2).min(5000);
+                trigger = Trigger::Retry(group.delay_ms);
                 continue;
             };
             // Release the slot before Apply/quorum: a later End may need a
@@ -110,6 +136,8 @@ impl GroupCommitManager {
             }
             // An idle primary advertises newly stable progress once more.
             group.running = true;
+            drop(group);
+            trigger = Trigger::Flush(manager.log.inner.current_flush());
         }
     }
 }

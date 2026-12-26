@@ -857,7 +857,7 @@ async fn group_barrier_obeys_native_queue_full_backoff_then_actual_retirement() 
     .await
     .unwrap();
     let rejected = f.runtime.group_attempts.lock().unwrap().clone();
-    assert_eq!((rejected[0].0, rejected[1].0), (2, 4));
+    assert_eq!((rejected[0].0, rejected[1].0), (0, 4));
     assert!(rejected.iter().all(|(_, status)| status
         .as_ref()
         .is_err_and(|error| super::status::Status::QueueFull.matches(error))));
@@ -895,8 +895,8 @@ async fn group_barrier_obeys_native_queue_full_backoff_then_actual_retirement() 
         .any(|(_, result)| result.is_ok()));
     assert_eq!(
         f.runtime.group_attempts.lock().unwrap().last().unwrap().0,
-        2,
-        "successful processing resets native delay before idle barrier"
+        0,
+        "the idle barrier waits for a flush, not a retry timer"
     );
     f.runtime.stop().await;
 }

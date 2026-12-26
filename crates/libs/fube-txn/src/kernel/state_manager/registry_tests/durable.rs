@@ -1176,6 +1176,66 @@ async fn durable_false_progress_stream_sends_the_source_cut_then_the_bounded_suf
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn durable_group_commit_waits_only_for_the_flush_captured_at_arm() {
+    use crate::kernel::{log_manager::Flush, version::Completion};
+
+    let disk = Disk::empty(Uuid::new_v4());
+    let f = disk.primary(OpenMode::New, 1).await;
+    let manager = &f.runtime.logging;
+    let runtime = f.runtime.runtime_lower();
+    runtime.group_idle().await;
+    let tail = manager.tail();
+    assert_eq!(manager.stable(), tail);
+    runtime.group_attempts.lock().unwrap().clear();
+
+    // Hold the drain after a flush request. Epoch records advance the
+    // physical byte marker but deliberately share the existing tail LSN.
+    let hold_flush = |generation| {
+        let marker = manager
+            .update_epoch(epoch(generation), manager.tail(), 1, generation)
+            .unwrap()
+            .unwrap();
+        assert!(manager.log.inner.current_flush().is_none());
+        assert!(matches!(manager.log.flush(manager, Ok(())), Flush::Drain));
+        marker
+    };
+    let first = hold_flush(2);
+    runtime.request_group(manager.clone());
+    runtime.request_group(manager.clone());
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(manager.tail(), tail);
+    assert!(runtime.group_attempts.lock().unwrap().is_empty());
+    manager.log.inner.drain_durable(manager).await;
+    runtime.group_idle().await;
+    assert!(first.flush.wait().await.is_ok());
+    assert_eq!(manager.stable(), tail + 1);
+    assert_eq!(runtime.group_attempts.lock().unwrap().len(), 1);
+
+    // Let the observed flush finish and another start before the worker
+    // checks its snapshot. The second flush must not postpone admission.
+    let pause = Completion::new();
+    *runtime.group_pause.lock().unwrap() = Some(pause.clone());
+    hold_flush(3);
+    runtime.request_group(manager.clone());
+    manager.log.inner.drain_durable(manager).await;
+    let later = hold_flush(4);
+    pause.complete(Ok(()));
+    until(|| manager.tail() == tail + 2).await;
+    assert!(!later.flush.is_completed());
+    manager.log.inner.drain_durable(manager).await;
+    runtime.group_idle().await;
+    assert_eq!(manager.stable(), tail + 2);
+
+    hold_flush(5);
+    runtime.request_group(manager.clone());
+    runtime.fence_publication();
+    runtime.group_idle().await;
+    assert_eq!(manager.tail(), tail + 2);
+    manager.log.inner.drain_durable(manager).await;
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn durable_promotion_establishes_stability_for_the_secondary_checkpoint() {
     use crate::kernel::checkpoint::CheckpointState;
     let disk = Disk::interrupted(Uuid::new_v4());

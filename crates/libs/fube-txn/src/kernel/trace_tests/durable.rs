@@ -1238,6 +1238,10 @@ async fn disk_failure_after_admission_skips_apply_and_waits_for_quorum_before_un
     .unwrap();
     let commit = tx.commit();
     manager.flush(Ok(()));
+    let position = manager.log.inner.current_flush().unwrap();
+    let flush = manager.log.inner.wait_for_marker(position, &manager.faults);
+    tokio::pin!(flush);
+    assert!(futures_util::poll!(&mut flush).is_pending());
     let barrier = manager.barrier(0).unwrap();
     // The epoch joins the failing drain. Its callback waits for processing
     // but the failed receipt goes to the fault path, not back to V1.
@@ -1254,6 +1258,7 @@ async fn disk_failure_after_admission_skips_apply_and_waits_for_quorum_before_un
     assert!(marker.processing.is_completed());
     assert!(marker.flush.wait().await.is_err());
     assert!(manager.faults.log_error().unwrap().is_uncertain());
+    assert!(flush.await.unwrap_err().is_uncertain());
     assert!(manager.faults.is_closing());
     let activity = manager.activity(2);
     assert!(activity
