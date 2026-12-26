@@ -10,7 +10,7 @@ use super::{
 };
 use crate::Cancellation;
 use std::{
-    sync::{atomic::Ordering, Arc, Mutex},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -24,6 +24,7 @@ enum Trigger {
 struct Schedule {
     needed: bool,
     running: bool,
+    last_admitted: i64,
     delay_ms: u64,
 }
 
@@ -34,6 +35,7 @@ impl Default for GroupCommitManager {
         Self(Mutex::new(Schedule {
             needed: false,
             running: false,
+            last_admitted: 0,
             delay_ms: INITIAL_DELAY_MS,
         }))
     }
@@ -88,13 +90,9 @@ impl GroupCommitManager {
                 return;
             }
             self.0.lock().unwrap().needed = false;
+            let advertised = manager.stable();
             let barrier = runtime
-                .admit_async(
-                    manager.clone(),
-                    Record::barrier(manager.stable()),
-                    None,
-                    None,
-                )
+                .admit_async(manager.clone(), Record::barrier(advertised), None, None)
                 .await;
             #[cfg(test)]
             {
@@ -125,13 +123,19 @@ impl GroupCommitManager {
             };
             // Release the slot before Apply/quorum: a later End may need a
             // second barrier while this one's replication is outstanding.
-            self.0.lock().unwrap().running = false;
+            let lsn = barrier.node.lsn();
+            {
+                let mut group = self.0.lock().unwrap();
+                group.last_admitted = lsn;
+                group.running = false;
+            }
             let result = barrier.result.wait().await;
-            let consecutive = result.is_ok()
-                && barrier.previous_stable.load(Ordering::Acquire) == barrier.node.lsn() - 1;
+            // Overlapping barriers can complete consecutively but advertise
+            // the same stale frontier. Only the newest one owns the idle retry.
+            let consecutive = result.is_ok() && advertised == lsn - 1;
             let mut group = self.0.lock().unwrap();
             group.delay_ms = INITIAL_DELAY_MS;
-            if group.running || (!group.needed && consecutive) {
+            if group.running || group.last_admitted != lsn || (!group.needed && consecutive) {
                 return;
             }
             // An idle primary advertises newly stable progress once more.

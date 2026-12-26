@@ -180,7 +180,11 @@ writes are queued. Only failed barrier admission arms a timer: double
 the 2 ms base before each retry (4 ms first, capped at 5 seconds).
 Successful admission frees the slot before Apply and replication finish.
 Processing resets the backoff and, if needed, arms another flush-driven
-barrier to advertise newly stable progress on an idle primary.
+barrier to advertise newly stable progress on an idle primary. Only the
+latest admitted group barrier schedules that follow-up. It must have
+advertised the preceding LSN to stop: overlapping barriers can complete
+consecutively on the primary while carrying the same older stable LSN
+to a secondary waiting to perform a checkpoint.
 
 Primary UpdateEpoch waits for actual publications and ordering gaps, not
 for an unassigned LSN named in a request. Check monotonicity, accept a

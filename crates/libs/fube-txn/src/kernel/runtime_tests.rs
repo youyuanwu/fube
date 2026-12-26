@@ -1047,6 +1047,41 @@ async fn native_upper_throttle_applies_only_to_begin_operation_not_end_or_barrie
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overlapping_group_barrier_must_advertise_the_previous_barrier_before_idling() {
+    use super::record::{Record, RecordKind};
+    let f = Fixture::new(true).await;
+    f.runtime.enable_barriers(&f.manager).unwrap();
+    f.withheld_quorum().await;
+    let first = f
+        .runtime
+        .admit_async(f.manager.clone(), Record::barrier(0), None, None)
+        .await
+        .unwrap();
+    let (entered, observed) = std::sync::mpsc::sync_channel(1);
+    let (release, resume) = std::sync::mpsc::sync_channel(1);
+    *f.runtime.publication_pause.lock().unwrap() = Some((3, entered, resume));
+    f.runtime.request_group(f.manager.clone());
+    observed.recv_timeout(Duration::from_secs(1)).unwrap();
+    // Barrier 3 is already on the wire with stable 0. Let 2 become stable
+    // before 3 is published locally, so completion order looks consecutive.
+    f.configure().await;
+    first.result.wait().await.as_ref().clone().unwrap();
+    release.send(()).unwrap();
+    f.runtime.group_idle().await;
+    let barriers: Vec<_> = f
+        .manager
+        .records()
+        .iter()
+        .filter_map(|a| match a.node.record().kind {
+            RecordKind::Barrier { last_stable_lsn } => Some((a.node.lsn(), last_stable_lsn)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(barriers, [(2, 0), (3, 0), (4, 3)]);
+    f.runtime.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn later_group_applies_while_earlier_barrier_quorum_is_pending() {
     let f = Fixture::new(true).await;
     f.runtime.enable_barriers(&f.manager).unwrap();

@@ -32,10 +32,7 @@ use crate::{
     OperationContext, OperationData, ReplicaRole, Result, SequenceNumber, StateProviderId,
     Transaction, TryRemoveVersionResult,
 };
-use std::sync::{
-    atomic::{AtomicI64, Ordering},
-    Arc, Mutex, OnceLock, Weak,
-};
+use std::sync::{atomic::Ordering, Arc, Mutex, OnceLock, Weak};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ProcessingRole {
@@ -121,7 +118,6 @@ pub(crate) struct Activity {
     pub(crate) checkpoint_entered: Completion<()>,
     pub(crate) checkpoint_prepared: Mutex<Option<Completion<()>>>,
     pub(super) io_error: Mutex<Option<Error>>,
-    pub(crate) previous_stable: AtomicI64,
     pub(crate) node: Arc<RecordNode>,
     pub(crate) flush: Completion<()>,
     pub(crate) apply: Completion<()>,
@@ -143,7 +139,6 @@ impl Activity {
             checkpoint_entered: Completion::new(),
             checkpoint_prepared: Mutex::new(None),
             io_error: Mutex::new(None),
-            previous_stable: AtomicI64::new(-1),
             node,
             flush: Completion::new(),
             apply: Completion::new(),
@@ -679,9 +674,7 @@ impl LoggingReplicator {
         drop(own(Box::pin(async move {
             let result = activity.primary_result().await;
             if result.is_ok() && matches!(activity.node.record().kind, RecordKind::Barrier { .. }) {
-                let stable = activity.node.lsn();
-                let previous = manager.operations.advance_stable(stable);
-                activity.previous_stable.store(previous, Ordering::Release);
+                manager.operations.advance_stable(activity.node.lsn());
             }
             activity.processing.complete(Ok(()));
             activity

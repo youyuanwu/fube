@@ -310,11 +310,10 @@ impl OperationProcessor {
         }
     }
 
-    pub(super) fn advance_stable(&self, stable: i64) -> i64 {
-        let previous = self.stable.fetch_max(stable, Ordering::AcqRel);
+    pub(super) fn advance_stable(&self, stable: i64) {
+        self.stable.fetch_max(stable, Ordering::AcqRel);
         self.map.remove_stable(stable);
         self.state_manager.faults.stability_changed.notify_waiters();
-        previous
     }
 
     pub(super) async fn process_immediately(&self, activity: &Activity, flush: Result<()>) {
