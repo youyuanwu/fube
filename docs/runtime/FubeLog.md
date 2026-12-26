@@ -262,10 +262,23 @@ KTL stream controls. Disabling forces every subsequent append to flush,
 including any pending prefix on the first such append. Neither call drains
 the batch itself or changes routing. Use `drain()` for a completion barrier.
 
-Unlike native KTL, Fube rolls over **between** source blocks rather than
-splitting one across dedicated records. It reserves room for both RVD
-checkpoints and limits each batch to 1,024 writes to bound completion
-state. Native allocator pressure and exact physical packing are not modeled.
+Dedicated batches grow from inline metadata in 64 KiB I/O extents, with
+space reserved for both RVD checkpoints. If a write crosses the maximum
+record size, the prefix fills the current record. Its version, head and
+marker still describe the last **complete** operation. The next record
+starts at the first uncopied byte. Live reads can use the original staged
+block, but only syncing the suffix releases that operation's byte charge.
+
+On restart, a prefix alone does not prove completion: recovery replays the
+whole staged operation at its original ASN. If the continuation also synced,
+recovery checks its bytes and marker against the shared write rather than
+inserting an overlapping record. A head change can already have removed
+the prefix; in that case recovery checks the retained suffix.
+[Process-exit tests](../../crates/libs/fube-log/src/writer/overlay/write/tests.rs)
+cover these cases and a continuation combined with a later operation.
+
+Fube limits each batch to 1,024 writes to bound completion state. Native
+allocator pressure and identical physical packing are not guaranteed.
 These Rust file tests do not qualify native KTL mounting.
 
 ### Shared pressure and reclamation

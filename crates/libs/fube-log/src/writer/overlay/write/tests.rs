@@ -101,7 +101,7 @@ fn exit_after_coalesced_sync_replays_only_the_newer_shared_suffix() {
         stream
             .overlay_writer()
             .dedicated
-            .call(Dedicated::persist)
+            .call(|worker| worker.persist(None))
             .unwrap();
         let _release = pause(&stream.overlay_writer().dedicated);
         mark(&mut stream, b"jkl");
@@ -399,7 +399,7 @@ fn pending_reads_and_dedicated_reopen_keep_the_last_marker_inside_a_spill() {
 }
 
 #[test]
-fn capacity_rollover_keeps_whole_writes_and_close_flushes_the_remainder() {
+fn capacity_rollover_splits_payload_and_close_flushes_the_remainder() {
     let source = TempFile::new();
     let target = TempFile::new();
     let (_log, mut stream) = create(&source.0, &target.0);
@@ -410,11 +410,115 @@ fn capacity_rollover_keeps_whole_writes_and_close_flushes_the_remainder() {
     drop(stream);
     let writer = RvdWriter::resume(&target.0, TARGET).unwrap();
     let (record, next) = writer.logical_block(STREAM, 2).unwrap();
-    assert_eq!((record.version, next), (5, Some(40002)));
+    assert_eq!((record.version, next), (5, Some(44786)));
+    let block = crate::logical::LogicalBlock::decode(record, STREAM).unwrap();
+    assert_eq!((block.data.len(), block.marker), (44784, Some(40000)));
+    assert_eq!(&block.data[40000..], &[5; 4784]);
+    let (record, next) = writer.logical_block(STREAM, 44786).unwrap();
+    assert_eq!((record.version, next), (6, None));
+    let block = crate::logical::LogicalBlock::decode(record, STREAM).unwrap();
+    assert_eq!((block.data.len(), block.marker), (5216, Some(5216)));
     let reader = writer.recovered_logical_stream(STREAM).unwrap();
     let mut bytes = [0; 2];
     assert_eq!(reader.read_at(40000, &mut bytes).unwrap(), 2);
     assert_eq!(bytes, [4, 5]);
+}
+
+#[test]
+fn consecutive_splits_preserve_the_unmarked_suffix_and_last_completed_operation() {
+    let source = TempFile::new();
+    let target = TempFile::new();
+    let (_log, mut stream) = create(&source.0, &target.0);
+    mark(&mut stream, b"!");
+    let data: Vec<_> = (0..150000).map(|n| (n % 251) as u8).collect();
+    mark(&mut stream, &data[..140000]);
+    stream.append(&data[140000..]).unwrap();
+    stream.flush().unwrap();
+    stream.drain().unwrap();
+    drop(stream);
+    let writer = RvdWriter::resume(&target.0, TARGET).unwrap();
+    let reader = writer.recovered_logical_stream(STREAM).unwrap();
+    let mut bytes = vec![0; data.len()];
+    assert_eq!(reader.read_at(1, &mut bytes).unwrap(), 140000);
+    assert_eq!(&bytes[..140000], &data[..140000]);
+    assert_eq!(reader.highest_operation_id(), 14);
+    assert_eq!(reader.write_position(), 140001);
+}
+
+#[test]
+fn split_recovery_replays_an_incomplete_write_but_keeps_a_synced_continuation() {
+    const SOURCE: &str = "FUBE_SPLIT_SOURCE";
+    const DEST: &str = "FUBE_SPLIT_DEST";
+    const MODE: &str = "FUBE_SPLIT_SYNC";
+    let head = |mode: &str| if mode == "trimmed" { 48000 } else { 42000 };
+    if let Some(source) = std::env::var_os(SOURCE) {
+        let target = std::env::var_os(DEST).unwrap();
+        let mode = std::env::var(MODE).unwrap();
+        let (log, mut stream) = create(Path::new(&source), Path::new(&target));
+        mark(&mut stream, b"!");
+        for i in 1..=4 {
+            mark(&mut stream, &[i; 10000]);
+        }
+        stream.append(&[5; 10000]).unwrap();
+        stream.truncate_head(head(&mode)).unwrap();
+        stream.flush_with_marker().unwrap();
+        let mut bytes = [0; 2];
+        assert_eq!(
+            stream.read_at(head(&mode).max(44784), &mut bytes).unwrap(),
+            2
+        );
+        assert_eq!(bytes, [5, 5]);
+        stream
+            .overlay_writer()
+            .dedicated
+            .call(|worker| {
+                let reader = worker.writer.recovered_logical_stream(STREAM)?;
+                assert_eq!(reader.write_position(), 40001);
+                assert_eq!(reader.highest_operation_id(), 5);
+                assert_eq!(reader.head_truncation_position(), None);
+                Ok(())
+            })
+            .unwrap();
+        if mode == "combined" {
+            mark(&mut stream, b"!");
+        }
+        if mode != "prefix" {
+            stream
+                .overlay_writer()
+                .dedicated
+                .call(|worker| worker.persist(None))
+                .unwrap();
+        }
+        assert!(log.lock().unwrap().writer.streams[0]
+            .asns
+            .contains_key(&40002));
+        std::process::exit(73);
+    }
+    for mode in ["prefix", "both", "combined", "trimmed"] {
+        let source = TempFile::new();
+        let target = TempFile::new();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "writer::overlay::write::tests::split_recovery_replays_an_incomplete_write_but_keeps_a_synced_continuation"])
+            .env(SOURCE, &source.0)
+            .env(DEST, &target.0)
+            .env(MODE, mode)
+            .status().unwrap();
+        assert_eq!(status.code(), Some(73));
+        let mut log = SharedLog::resume(&source.0, SHARED).unwrap();
+        let writer = log.recover_stream(STREAM, &target.0, TARGET).unwrap();
+        let reader = writer.recovered_logical_stream(STREAM).unwrap();
+        let extra = u64::from(mode == "combined");
+        assert_eq!(reader.highest_operation_id(), 6 + extra);
+        assert_eq!(reader.write_position(), 50001 + extra);
+        assert_eq!(reader.head_truncation_position(), Some(head(mode)));
+        let mut bytes = vec![0; (50001 - head(mode)) as usize];
+        assert_eq!(reader.read_at(head(mode), &mut bytes).unwrap(), bytes.len());
+        assert!(bytes.iter().all(|&b| b == 5));
+        let index = &writer.streams[0].asns;
+        assert_eq!(index.contains_key(&40002), mode == "prefix");
+        assert_eq!(index.contains_key(&44786), mode != "prefix");
+        assert!(log.lock().unwrap().writer.streams[0].asns.is_empty());
+    }
 }
 
 #[test]

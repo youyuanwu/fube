@@ -35,6 +35,59 @@ struct SharedContainer {
 }
 
 impl RvdWriter {
+    // A full dedicated block can contain bytes from the next operation
+    // without advancing its version. Only a matching continuation proves
+    // the whole staged operation made it to disk.
+    fn covers_split(
+        &self,
+        previous: Option<&LogicalBlock>,
+        staged: &LogicalBlock,
+        version: u64,
+    ) -> Result<bool> {
+        let stream = &self.streams[0];
+        let boundary = if let Some(previous) = previous {
+            previous.start + previous.data.len() as u64
+        } else if stream.trim.is_some_and(|trim| trim.through_asn != 0) {
+            // Publishing the new head can remove the entire prefix record
+            // before shared retirement. Its ASN alone is not its byte end.
+            let Some((&first, _)) = stream.asns.first_key_value() else {
+                return Ok(false);
+            };
+            first - 1
+        } else {
+            return Ok(false);
+        };
+        if boundary <= staged.start {
+            return Ok(false);
+        }
+        let Some(&(completed, _)) = stream.asns.get(&(boundary + 1)) else {
+            return Ok(false);
+        };
+        if boundary >= staged.start + staged.data.len() as u64 {
+            return Ok(previous.is_none() && completed > version);
+        }
+        if completed < version {
+            return Ok(false);
+        }
+        let next = LogicalBlock::decode(self.logical_block(stream.id, boundary + 1)?.0, stream.id)?;
+        let split = (boundary - staged.start) as usize;
+        let (prefix, suffix) = staged.data.split_at(split);
+        let marker = staged.marker.map(|m| u64::from(m) + staged.start);
+        let persisted = next.marker.map(|m| u64::from(m) + next.start);
+        let metadata_matches = if completed == version {
+            marker == persisted && staged.head == next.head
+        } else {
+            marker <= persisted && staged.head <= next.head
+        };
+        if previous.is_some_and(|p| !p.data.ends_with(prefix))
+            || !next.data.starts_with(suffix)
+            || !metadata_matches
+        {
+            return Err(invalid("conflicting split KTL overlay record"));
+        }
+        Ok(true)
+    }
+
     /// Bind a dedicated container whose filenames are managed by the caller.
     /// For an existing stream reconcile before exposing its logical history.
     /// A fresh container registers its matching stream on creation.
@@ -365,10 +418,15 @@ impl SharedContainer {
                 }
                 continue;
             }
-            highest = version;
             let block = if staged > persisted {
+                let block = read(&self.writer)?;
+                if (highest == 0 || version == highest + 1)
+                    && dedicated.covers_split(covering.as_ref(), &block, version)?
+                {
+                    continue;
+                }
                 copy.push(asn);
-                read(&self.writer)?
+                block
             } else {
                 let block = read(dedicated)?;
                 if staged == persisted && read(&self.writer)? != block {
@@ -376,6 +434,7 @@ impl SharedContainer {
                 }
                 block
             };
+            highest = version;
             first.get_or_insert(block.start);
             if end.is_some_and(|end| block.start > end) {
                 return Err(invalid("gap in KTL overlay stream"));

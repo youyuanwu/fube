@@ -1,10 +1,10 @@
 # Replication, storage and Reliable Collections roadmap
 
-**KTL milestones K1-K6 are implemented for Rust replicas.** K7 now
-[coalesces whole blocks](FubeLog.md#dedicated-write-coalescing) on the live
-dedicated path. Native-style splitting across records and performance
-qualification remain open. Native KTL
-mounting and backup and restore interoperability remain unverified.
+**KTL milestones K1-K6 are implemented for Rust replicas.** K7 supports
+[dedicated write coalescing](FubeLog.md#dedicated-write-coalescing) and
+recovery across split records. Allocator pressure and performance
+qualification remain open. Native KTL mounting and backup and restore
+interoperability remain unverified.
 
 Keep this backlog in priority order. When a milestone passes its acceptance
 checks, move it to the implemented list and link the component documentation

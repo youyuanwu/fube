@@ -209,6 +209,28 @@ fn coalesced_final_operation_must_match_shared_bytes_and_marker_before_retiremen
 }
 
 #[test]
+fn split_conflicts_leave_the_shared_operation_available_for_recovery() {
+    for (bytes, marked) in [(b"Xefg", true), (b"defX", true), (b"defg", false)] {
+        let source = TempFile::new();
+        let target = TempFile::new();
+        let mut shared = create(&source.0, SHARED);
+        record(&mut shared, 4, 2, bytes, marked);
+        drop(shared);
+        let mut dedicated = create(&target.0, ID);
+        record(&mut dedicated, 1, 1, b"abcde", false);
+        record(&mut dedicated, 6, 2, b"fg", true);
+        drop(dedicated);
+        let before = (index(&source.0, SHARED), index(&target.0, ID));
+        let mut shared = SharedLog::resume(&source.0, SHARED).unwrap();
+        assert!(
+            matches!(shared.recover_stream(STREAM, &target.0, ID), Err(e) if e.kind() == ErrorKind::InvalidData)
+        );
+        drop(shared);
+        assert_eq!((index(&source.0, SHARED), index(&target.0, ID)), before);
+    }
+}
+
+#[test]
 fn interrupted_copy_on_full_dedicated_log_keeps_the_entire_source() {
     let source = TempFile::new();
     let target = TempFile::new();

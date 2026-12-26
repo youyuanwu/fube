@@ -15,8 +15,24 @@ use std::time::Instant;
 
 const IDLE: Duration = Duration::from_secs(60);
 const INTERVAL: Duration = Duration::from_secs(10);
+const ALLOCATION_EXTENT: usize = 64 * 1024;
+const INLINE_DATA: usize = INLINE - PREFIX;
 // Limit the number of retained completion channels even for one-byte writes.
 const MAX_WRITES: usize = 1024;
+
+impl Block {
+    fn copy_data(&self, buffer: &mut Vec<u8>, start: usize, end: usize) {
+        let inline = &self.metadata[PREFIX..];
+        if start < inline.len() {
+            buffer.extend_from_slice(&inline[start..end.min(inline.len())]);
+        }
+        if end > inline.len() {
+            buffer.extend_from_slice(
+                &self.io[start.saturating_sub(inline.len())..end - inline.len()],
+            );
+        }
+    }
+}
 
 pub(super) struct Write {
     pub block: Arc<Block>,
@@ -37,6 +53,10 @@ pub(super) struct Dedicated {
     limit: usize,
     pending: Vec<Write>,
     size: usize,
+    // The first pending write may already have a prefix on disk. Keep the
+    // original block for live reads and its permit until the suffix syncs.
+    consumed: usize,
+    capacity: usize,
     pub(super) deadline: Instant,
 }
 
@@ -57,9 +77,11 @@ impl Dedicated {
             id,
             log,
             failure,
-            limit: io + INLINE - PREFIX,
+            limit: io + INLINE_DATA,
             pending: Vec::new(),
             size: 0,
+            consumed: 0,
+            capacity: INLINE_DATA,
             deadline: Instant::now(),
         }
     }
@@ -97,7 +119,7 @@ impl Dedicated {
         let direct = write.wait_both || write.staged.is_none();
         let force = direct || write.force_flush;
         let block = &write.block;
-        if direct || self.size + block.size > self.limit {
+        if direct {
             self.flush();
         }
         if let Some(&kind) = self.failure.get() {
@@ -114,11 +136,26 @@ impl Dedicated {
                 return;
             }
         }
-        self.size += block.size;
+        let mut incoming = block.size;
+        if self.size + incoming > self.limit {
+            let prefix = self.limit - self.size;
+            self.flush_with_prefix(Some((block, prefix)));
+            if let Some(&kind) = self.failure.get() {
+                let _ = write.complete.send(Notice::Done(Err(kind.into())));
+                return;
+            }
+            self.consumed = prefix;
+            incoming -= prefix;
+        }
+        self.size += incoming;
+        if self.size > self.capacity {
+            self.capacity =
+                (self.capacity + incoming.next_multiple_of(ALLOCATION_EXTENT)).min(self.limit);
+        }
         self.pending.push(write);
         self.deadline = Instant::now() + IDLE;
         if force
-            || self.size == self.limit
+            || self.size == self.capacity
             || self.pending.len() == MAX_WRITES
             || self
                 .log
@@ -130,9 +167,9 @@ impl Dedicated {
         }
     }
 
-    pub(super) fn persist(&mut self) -> Result<()> {
+    pub(super) fn persist(&mut self, prefix: Option<(&Block, usize)>) -> Result<()> {
         let first = &self.pending[0];
-        if self.pending.len() == 1 {
+        if self.pending.len() == 1 && self.consumed == 0 && prefix.is_none() {
             return first.block.append(
                 &mut self.writer,
                 self.id,
@@ -142,23 +179,30 @@ impl Dedicated {
             );
         }
         let mut header = first.block.header;
+        header.asn += self.consumed as u64;
+        header.marker = None;
         let mut new_head = None;
         let mut buffer = Vec::new();
         buffer
-            .try_reserve_exact(PREFIX + self.size + BLOCK)
+            .try_reserve_exact(PREFIX + self.size + prefix.map_or(0, |(_, n)| n) + BLOCK)
             .map_err(|_| ErrorKind::OutOfMemory)?;
         buffer.resize(PREFIX, 0);
+        let mut skip = self.consumed;
         for write in &self.pending {
             let block = &write.block;
-            if let Some(marker) = block.header.marker {
+            if let Some(marker) = block.header.marker.and_then(|m| m.checked_sub(skip as u32)) {
                 header.marker = Some((buffer.len() - PREFIX) as u32 + marker);
             }
             header.version = block.header.version;
             header.head = block.header.head;
             new_head = write.new_head.or(new_head);
-            let inline = &block.metadata[PREFIX..];
-            buffer.extend_from_slice(inline);
-            buffer.extend_from_slice(&block.io[..block.size - inline.len()]);
+            block.copy_data(&mut buffer, skip, block.size);
+            skip = 0;
+        }
+        // Only fully consumed writes contribute to HighestOperationId,
+        // HeadTruncationPoint and RecordMarkerOffsetPlusOne.
+        if let Some((block, count)) = prefix {
+            block.copy_data(&mut buffer, 0, count);
         }
         let (metadata, io) = header.seal(self.id, &mut buffer);
         self.writer.append_record(
@@ -181,14 +225,20 @@ impl Dedicated {
     }
 
     pub(super) fn flush(&mut self) {
+        self.flush_with_prefix(None);
+    }
+
+    fn flush_with_prefix(&mut self, prefix: Option<(&Block, usize)>) {
         if self.pending.is_empty() {
             return;
         }
-        if let Err(error) = self.persist() {
+        if let Err(error) = self.persist(prefix) {
             self.fail(error.kind());
             return;
         }
         self.size = 0;
+        self.consumed = 0;
+        self.capacity = INLINE_DATA;
         // Release full-log retries before waiting for staging. A newer
         // staged version keeps the entire shared prefix.
         for write in &mut self.pending {
