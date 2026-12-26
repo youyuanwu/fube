@@ -36,8 +36,8 @@ fn inheritance(root: Arc<dyn ITransactionalReplicator>, transaction: Arc<Transac
 
 fn transactions(
     transaction: Arc<Transaction>,
-    atomic: Arc<dyn AtomicOperation>,
-    atomic_redo: Arc<dyn AtomicRedoOperation>,
+    atomic: Arc<AtomicOperation>,
+    atomic_redo: Arc<AtomicRedoOperation>,
     context: Arc<dyn OperationContext>,
     lock: Arc<dyn LockContext>,
     cancellation: Cancellation,
@@ -69,15 +69,15 @@ fn transactions(
 fn manager(
     manager: &dyn ITransactionManager,
     transaction: Arc<Transaction>,
-    atomic: Arc<dyn AtomicOperation>,
-    atomic_redo: Arc<dyn AtomicRedoOperation>,
+    atomic: Arc<AtomicOperation>,
+    atomic_redo: Arc<AtomicRedoOperation>,
     context: Arc<dyn OperationContext>,
     payload: OperationData,
 ) {
     let _: ReplicaRole = manager.get_role();
     let _: Result<Arc<Transaction>> = manager.create_transaction();
-    let _: Result<Arc<dyn AtomicOperation>> = manager.create_atomic_operation();
-    let _: Result<Arc<dyn AtomicRedoOperation>> = manager.create_atomic_redo_operation();
+    let _: Result<Arc<AtomicOperation>> = manager.create_atomic_operation();
+    let _: Result<Arc<AtomicRedoOperation>> = manager.create_atomic_redo_operation();
     let _: Result<()> = manager.single_operation_transaction_abort_unlock(1, context.as_ref());
     let _: Result<()> = manager.error_if_state_provider_is_not_registered(1, 2);
     let _: Result<()> = manager.begin_transaction(

@@ -13,18 +13,22 @@ use fube_runtime::{
 };
 use fube_txn::*;
 use std::{
+    path::PathBuf,
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 use uuid::Uuid;
+
+#[path = "dictionary/persistence.rs"]
+mod persistence;
 
 const NAME: &str = "fabric:/numbers";
 const TYPE: &str = "IntDictionary";
 type Numbers = ReliableDictionary<i32, i32>;
 type Opened = Arc<OnceLock<ReliableStateManager>>;
 
-struct Factory(NativeIntegrationProvider, Opened);
-struct Replica(NativeRuntimeIntegration, Opened);
+struct Factory(NativeIntegrationProvider, Opened, Option<PathBuf>);
+struct Replica(NativeRuntimeIntegration, Opened, Option<PathBuf>);
 struct DataLoss;
 
 impl IDataLossHandler for DataLoss {
@@ -45,6 +49,7 @@ impl IStatefulServiceFactory for Factory {
         Ok(Box::new(Replica(
             self.0.capture(partition, id)?,
             self.1.clone(),
+            self.2.clone(),
         )))
     }
 }
@@ -57,7 +62,20 @@ impl IStatefulServiceReplica for Replica {
         _: Cancellation,
     ) -> ApiFuture<'_, Box<dyn IPrimaryReplicator>> {
         Box::pin(async move {
-            mode.validate_volatile()?;
+            let settings = match &self.2 {
+                Some(folder) => TransactionalReplicatorSettings {
+                    work_folder: folder.clone(),
+                    storage: RuntimeStorage::Ktl(mode),
+                    ..Default::default()
+                },
+                None => {
+                    mode.validate_volatile()?;
+                    TransactionalReplicatorSettings {
+                        work_folder: "dictionary-fixture".into(),
+                        ..Default::default()
+                    }
+                }
+            };
             let mut factory = ReliableStateFactory::default();
             factory.register_dictionary(
                 TYPE,
@@ -81,10 +99,7 @@ impl IStatefulServiceReplica for Replica {
                 Default::default(),
                 factory.clone(),
                 Arc::new(DataLoss),
-                TransactionalReplicatorSettings {
-                    work_folder: "dictionary-fixture".into(),
-                    ..Default::default()
-                },
+                settings,
             )?;
             let control = root.into_service_replicator();
             self.1
@@ -106,24 +121,27 @@ async fn replica(partition: Uuid, id: i64, role: ReplicaRole) -> (Arc<Host>, Rel
     let opened = Opened::default();
     let send = opened.clone();
     let host = Host::start(partition, id, role, move |native| {
-        Box::new(Factory(native, send))
+        Box::new(Factory(native, send, None))
     })
     .await;
     (host, opened.get().unwrap().clone())
 }
 
-async fn primary(partition: Uuid) -> Result<(Arc<Host>, ReliableStateManager, Numbers)> {
-    let (host, root) = replica(partition, 1, ReplicaRole::Primary).await;
-    host.configure(NativeReplicaSetConfiguration {
+fn membership(generation: i64) -> NativeReplicaSetConfiguration {
+    NativeReplicaSetConfiguration {
         epoch: Epoch {
             data_loss_number: 1,
-            configuration_number: 1 << 32,
+            configuration_number: generation << 32,
         },
         replicas: vec![],
         write_quorum: 1,
         local_member: true,
-    })
-    .await?;
+    }
+}
+
+async fn primary(partition: Uuid) -> Result<(Arc<Host>, ReliableStateManager, Numbers)> {
+    let (host, root) = replica(partition, 1, ReplicaRole::Primary).await;
+    host.configure(membership(1)).await?;
     let tx = root.create_transaction()?;
     let numbers = root
         .get_or_add_dictionary_in(tx.clone(), NAME, Default::default())

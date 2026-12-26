@@ -106,6 +106,9 @@ impl StateManager {
     ) -> Result<(Arc<LoggingReplicator>, Operation)> {
         let logging = self.logging()?;
         logging.writable()?;
+        if id < 0 && provider == REGISTRY_ID {
+            return Err(Status::InvalidParameter.error());
+        }
         self.registered(provider, id, false)?;
         #[cfg(test)]
         if provider == REGISTRY_ID {
@@ -229,24 +232,48 @@ impl ITransactionStateManager for StateManager {
     }
     fn add_atomic_operation(
         &self,
-        _: Arc<dyn AtomicOperation>,
-        _: StateProviderId,
-        _: Option<OperationData>,
-        _: Option<OperationData>,
-        _: Option<OperationData>,
-        _: Option<Arc<dyn OperationContext>>,
+        transaction: Arc<AtomicOperation>,
+        provider: StateProviderId,
+        metadata: Option<OperationData>,
+        undo: Option<OperationData>,
+        redo: Option<OperationData>,
+        context: Option<Arc<dyn OperationContext>>,
     ) -> ApiFuture<'_, SequenceNumber> {
-        Box::pin(async { Err(Status::NotImplemented.error()) })
+        transaction.0.clone().atomic(|| {
+            let (logging, operation) = self.prepare_operation(
+                provider,
+                transaction.get_transaction_id(),
+                metadata,
+                undo,
+                redo,
+                context,
+            )?;
+            Ok(logging
+                .transactions
+                .atomic(transaction.0.clone(), operation, false))
+        })
     }
     fn add_atomic_redo_operation(
         &self,
-        _: Arc<dyn AtomicRedoOperation>,
-        _: StateProviderId,
-        _: Option<OperationData>,
-        _: Option<OperationData>,
-        _: Option<Arc<dyn OperationContext>>,
+        transaction: Arc<AtomicRedoOperation>,
+        provider: StateProviderId,
+        metadata: Option<OperationData>,
+        redo: Option<OperationData>,
+        context: Option<Arc<dyn OperationContext>>,
     ) -> ApiFuture<'_, SequenceNumber> {
-        Box::pin(async { Err(Status::NotImplemented.error()) })
+        transaction.0.clone().atomic(|| {
+            let (logging, operation) = self.prepare_operation(
+                provider,
+                transaction.get_transaction_id(),
+                metadata,
+                None,
+                redo,
+                context,
+            )?;
+            Ok(logging
+                .transactions
+                .atomic(transaction.0.clone(), operation, true))
+        })
     }
 }
 

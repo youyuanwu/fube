@@ -154,10 +154,17 @@ share the provider's handler and mask. To observe recovery Rebuild, attach
 the handler during factory creation, before the dictionary is resolved.
 
 This is a Rust API over native-shaped storage, not managed format compatibility.
-`ClearAsync` requires atomic redo-only support and is not emulated by a series
-of removes.
+V2 supports [atomic redo-only records](FubeTxn.md#atomic-operations), but
+TStore does not yet implement the `ClearAsync` operation. The dictionary
+does not emulate it by issuing a series of removes.
 Run `cargo test --locked -p fube-rc -- --test-threads=1` for the
 [public replica tests](../../crates/libs/fube-rc/tests/dictionary.rs).
+The [KTL restart test](../../crates/libs/fube-rc/tests/dictionary/persistence.rs)
+checkpoints two dictionary schemas, updates both in one transaction and exits
+without Close. After reopening and verifying checkpoint and redo values, it
+removes both dictionaries and reuses one URI with a different value type.
+A second process exit and reopen verify that the deleted name stays absent,
+the replacement has only its own data, and new writes commit.
 
 ## Native semantics and ownership
 

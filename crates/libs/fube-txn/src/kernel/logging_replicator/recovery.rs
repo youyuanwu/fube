@@ -111,6 +111,7 @@ impl LoggingReplicator {
                 }
                 _ if physical.position < info.replay_start => continue,
                 RecordData::Begin { transaction_id, .. }
+                | RecordData::Atomic { transaction_id, .. }
                 | RecordData::Operation { transaction_id, .. }
                 | RecordData::End { transaction_id, .. } => {
                     let record = Record {

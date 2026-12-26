@@ -199,7 +199,9 @@ impl RecordNode {
     /// End is excluded. Covered orphan chains return an input error so processor
     /// covered-prefix paths can handle them explicitly, never invent a begin.
     pub(crate) fn constituents(self: &Arc<Self>) -> Result<Vec<Arc<Self>>> {
-        if matches!(self.record.kind, RecordKind::Begin { single: true, .. }) {
+        if self.record.is_atomic()
+            || matches!(self.record.kind, RecordKind::Begin { single: true, .. })
+        {
             return Ok(vec![self.clone()]);
         }
         let mut reverse = Vec::new();
@@ -362,7 +364,7 @@ impl TransactionMap {
         if map.admitting.contains(&id) {
             return Err(Status::MultithreadedTransactions.error());
         }
-        if matches!(record.kind, RecordKind::Begin { .. }) {
+        if record.is_atomic() || matches!(record.kind, RecordKind::Begin { .. }) {
             map.check_begin(id)?;
         } else if !map.pending_by_id.contains_key(&id) {
             return Err(Error::InvalidInput(
@@ -406,22 +408,12 @@ impl TransactionMap {
         {
             return Err(Error::InvalidInput("nonpositive transaction-map LSN"));
         }
-        if let Some(id) = node.transaction_id() {
-            if id == 0 {
-                return Err(Error::InvalidInput("zero transaction-map identity"));
-            }
-            if id < 0 {
-                return Err(Status::NotImplemented.error());
-            }
-        }
-        if matches!(
-            node.record.kind,
-            RecordKind::Operation {
-                redo_only: true,
-                ..
-            }
-        ) {
-            return Err(Status::NotImplemented.error());
+        node.record.validate_execution()?;
+        // TransactionMap::AddOperation enlists atomics without a pending chain.
+        if node.record.is_atomic() {
+            node.mark_admitted()?;
+            node.link(None, true);
+            return Ok(());
         }
         let mut map = self.state.lock().expect("transaction map poisoned");
         match &node.record.kind {
@@ -815,7 +807,9 @@ mod tests {
         assert!(finish.constituents().is_err());
         assert!(map.completed().is_empty());
         assert!(map.admit(end(2, 6, true)).is_err());
-        assert!(map.admit(op(-1, 1)).is_err());
+        let atomic = op(-1, 1);
+        map.admit(atomic.clone()).unwrap();
+        assert!(atomic.is_enlisted() && atomic.parent().is_none() && map.latest(-1).is_none());
         let single = begin(3, 7, true);
         map.admit(Arc::clone(&single)).unwrap();
         assert!(single.is_enlisted());

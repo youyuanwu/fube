@@ -598,17 +598,7 @@ impl LoggingReplicator {
         Ok(())
     }
     pub(crate) fn preflight_replay(record: &Record) -> Result<()> {
-        if record.transaction_id().is_some_and(|id| id < 0)
-            || matches!(
-                record.kind,
-                RecordKind::Operation {
-                    redo_only: true,
-                    ..
-                }
-            )
-        {
-            return Err(Status::NotImplemented.error());
-        }
+        record.validate_execution()?;
         // Logical payloads stay opaque in the codec. Execution, including
         // covered-prefix replay, must preflight the native routing format
         // before append/map mutation. Decode-time ID advancement is separate.
@@ -619,8 +609,10 @@ impl LoggingReplicator {
                 .as_ref()
                 .ok_or(Error::InvalidInput("missing native named metadata"))?;
             let (provider, _) = super::named::decode(metadata)?;
-            if provider == 0 {
-                return Err(Error::InvalidInput("empty native provider identity"));
+            if provider == 0
+                || (record.is_atomic() && provider == super::state_manager::REGISTRY_ID)
+            {
+                return Err(Error::InvalidInput("invalid native provider identity"));
             }
         }
         Ok(())

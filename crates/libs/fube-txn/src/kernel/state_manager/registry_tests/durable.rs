@@ -1123,6 +1123,82 @@ async fn durable_full_copy_after_restart_includes_checkpoint_providers_and_spann
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn durable_atomic_operations_recover_as_standalone_commits_and_advertise_redo_only() {
+    let disk = Disk::interrupted(Uuid::new_v4());
+    let f = disk.primary(OpenMode::Existing, 2).await;
+    until(|| f.runtime.logging.stable() >= 7).await;
+    let redo = f.runtime.create_atomic_redo_operation().unwrap();
+    redo.add_operation(None, Some(PointProvider::payload(41, 410)), 7, None)
+        .await
+        .unwrap();
+    let redo_lsn = redo.get_commit_sequence_number();
+    redo.dispose().unwrap();
+    let atomic = f.runtime.create_atomic_operation().unwrap();
+    atomic
+        .add_operation(
+            None,
+            Some(PointProvider::payload(42, -1)),
+            Some(PointProvider::payload(42, 420)),
+            7,
+            None,
+        )
+        .await
+        .unwrap();
+    let atomic_lsn = atomic.get_commit_sequence_number();
+    assert!(atomic_lsn > redo_lsn);
+    atomic.dispose().unwrap();
+    assert_eq!(f.runtime.copy_context().unwrap().atomic_redo, redo_lsn);
+    f.close().await;
+
+    {
+        let log = disk.log();
+        let stream = log.dedicated_stream(&disk.log_path()).unwrap();
+        let reader = PhysicalLogReader::new(log.recovered_logical_stream(stream).unwrap());
+        let Recovery::Replay(plan) = reader.recover().unwrap() else {
+            panic!()
+        };
+        assert_eq!(plan.info().last_atomic_redo_lsn, redo_lsn);
+        let mut recovered = Vec::new();
+        plan.replay(|op| {
+            if op.transaction_id < 0 {
+                assert_eq!(op.lsn, op.commit_lsn);
+                recovered.push((op.transaction_id, op.lsn, op.operation.undo));
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            recovered,
+            [
+                (redo.get_transaction_id(), redo_lsn, None),
+                (
+                    atomic.get_transaction_id(),
+                    atomic_lsn,
+                    Some(PointProvider::payload(42, -1))
+                ),
+            ]
+        );
+    }
+    let f = disk.primary(OpenMode::Existing, 3).await;
+    let point = f.providers.state.lock().unwrap().objects[NAME]
+        .point
+        .clone();
+    for (key, lsn) in [(41, redo_lsn), (42, atomic_lsn)] {
+        let versions = point.versions(key);
+        assert_eq!(versions.len(), 1);
+        assert_eq!((versions[0].commit, versions[0].value), (lsn, key * 10));
+    }
+    assert!(f
+        .runtime
+        .logging
+        .notifications()
+        .iter()
+        .all(|(id, _)| *id > 0));
+    assert_eq!(f.runtime.copy_context().unwrap().atomic_redo, redo_lsn);
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn durable_false_progress_stream_sends_the_source_cut_then_the_bounded_suffix() {
     use crate::kernel::{copy_codec::CopyMessage, copy_stream::CopyStream};
     let disk = Disk::interrupted(Uuid::new_v4());
@@ -1146,6 +1222,17 @@ async fn durable_false_progress_stream_sends_the_source_cut_then_the_bounded_suf
                 ticks: 51,
             });
         }
+        let mut fenced = target.clone();
+        fenced.atomic_redo = cut + 1;
+        let full = CopyStream::new(&f.runtime, 7, Some(fenced.into_stream().unwrap()));
+        let first = full
+            .get_next(Cancellation::default())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&first.to_segments()[0][4..8], &3u32.to_le_bytes());
+        full.dispose().unwrap();
+        target.atomic_redo = cut;
         let copy = CopyStream::new(&f.runtime, 7, Some(target.into_stream().unwrap()));
         let next = || copy.get_next(Cancellation::default());
         let mut header = 1u32.to_le_bytes().to_vec();

@@ -117,14 +117,14 @@ pub trait ITransactionManager: ITransactionVersionManager {
     /// [Creation](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/TransactionalReplicator.cpp#L588-L624);
     /// [atomic identity/role](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/common/AtomicOperation.cpp#L31-L48);
     /// [lower restriction](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/loggingreplicator/LoggingReplicatorImpl.h#L131-L200).
-    fn create_atomic_operation(&self) -> Result<Arc<dyn AtomicOperation>>;
+    fn create_atomic_operation(&self) -> Result<Arc<AtomicOperation>>;
     /// Allocate redo-only atomic, not undo-capable or ordinary transaction.
     ///
     /// Captures current role/weak owner; later add checks write eligibility.
     /// Success is object allocation, not log completion.
     /// [Creation](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/TransactionalReplicator.cpp#L615-L624);
     /// [redo identity/role](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/common/AtomicRedoOperation.cpp#L31-L48).
-    fn create_atomic_redo_operation(&self) -> Result<Arc<dyn AtomicRedoOperation>>;
+    fn create_atomic_redo_operation(&self) -> Result<Arc<AtomicRedoOperation>>;
     /// Release original nonnull cached first-write capture by ID without abort log.
     ///
     /// StateManager reports service fault/status on provider exception, but native
@@ -208,7 +208,7 @@ pub trait ITransactionManager: ITransactionVersionManager {
     /// [completion](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/loggingreplicator/TransactionManager.cpp#L480-L527).
     fn add_atomic_operation(
         &self,
-        atomic_operation: Arc<dyn AtomicOperation>,
+        atomic_operation: Arc<AtomicOperation>,
         metadata: Option<OperationData>,
         undo: Option<OperationData>,
         redo: Option<OperationData>,
@@ -225,7 +225,7 @@ pub trait ITransactionManager: ITransactionVersionManager {
     /// [copy restriction](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/logrecordlib/CopyModeResult.cpp#L75-L94).
     fn add_atomic_redo_operation(
         &self,
-        atomic_redo_operation: Arc<dyn AtomicRedoOperation>,
+        atomic_redo_operation: Arc<AtomicRedoOperation>,
         metadata: Option<OperationData>,
         redo: Option<OperationData>,
         state_provider_id: StateProviderId,

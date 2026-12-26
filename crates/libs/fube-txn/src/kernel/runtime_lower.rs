@@ -235,9 +235,7 @@ impl RuntimeLower {
         transaction: Option<Arc<Transaction>>,
         context: Option<Arc<dyn OperationContext>>,
     ) -> Result<Submission> {
-        if record.transaction_id().is_some_and(|id| id <= 0) {
-            return Err(Status::NotImplemented.error());
-        }
+        record.validate_execution()?;
         if transaction
             .as_ref()
             .is_some_and(|owner| record.transaction_id() != Some(owner.get_transaction_id()))

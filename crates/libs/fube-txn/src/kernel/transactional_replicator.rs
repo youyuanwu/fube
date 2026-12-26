@@ -401,6 +401,7 @@ impl TransactionalReplicator {
             .inspect_err(|_| self.abort_open())?;
 
         let vector = info.vector.clone();
+        let last_atomic_redo_lsn = info.last_atomic_redo_lsn;
         let complete_checkpoint = info.complete_checkpoint.is_none();
         let storage = DurableLog {
             writer: AsyncPhysicalLogWriter::resume(container, stream).await?,
@@ -409,6 +410,7 @@ impl TransactionalReplicator {
             files,
             checkpoints: self.checkpoints().clone(),
             vector,
+            last_atomic_redo_lsn,
             pending_head,
         };
         self.logging

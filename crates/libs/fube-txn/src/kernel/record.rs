@@ -58,7 +58,7 @@ pub(crate) enum RecordKind {
     Information(InformationEvent),
     /// Native type 1; a single begin is itself the commit record.
     Begin {
-        /// Signed native identity, including recognition-only atomic identities.
+        /// Signed native identity.
         transaction_id: i64,
         /// Native single-operation flag.
         single: bool,
@@ -318,6 +318,25 @@ impl Record {
             } => *transaction_id < 0 || *redo_only,
             _ => false,
         }
+    }
+
+    pub(super) fn is_atomic(&self) -> bool {
+        matches!(self.kind, RecordKind::Operation { transaction_id, .. } if transaction_id < 0)
+    }
+
+    pub(super) fn is_terminal_transaction(&self) -> bool {
+        self.is_commit() || matches!(self.kind, RecordKind::End { .. })
+    }
+
+    pub(super) fn validate_execution(&self) -> Result<()> {
+        self.validate()?;
+        if self
+            .transaction_id()
+            .is_some_and(|id| id == i64::MIN || (id < 0 && !self.is_atomic()))
+        {
+            return Err(Error::InvalidInput("invalid atomic transaction record"));
+        }
+        Ok(())
     }
 
     fn validate(&self) -> Result<()> {

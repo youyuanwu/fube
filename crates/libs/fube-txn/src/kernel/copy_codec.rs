@@ -127,8 +127,8 @@ impl CopyContext {
         Ok(result)
     }
     fn validate(&self) -> Result<()> {
-        if self.atomic_redo != 0 {
-            return Err(unsupported("atomic-redo recovery copy context"));
+        if self.atomic_redo != i64::MIN && !(0..=self.tail).contains(&self.atomic_redo) {
+            return Err(invalid());
         }
         if !valid_vector(&self.vector) || self.head < 0 || self.tail < self.head {
             return Err(invalid());
@@ -349,6 +349,7 @@ pub(crate) enum FullReason {
     Validation,
     DataLoss,
     InsufficientLogs,
+    AtomicRedo,
     Other,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -455,15 +456,13 @@ pub(crate) fn find_copy_mode(source: &CopyContext, target: &CopyContext) -> Resu
     if source.head > target.tail || source_start < source.head || target.head > source_start {
         return Ok(CopyMode::Full(FullReason::InsufficientLogs));
     }
-    if source_start < target_start {
+    if source_start < target_start || target_start != target.tail {
+        let cut = source_start.min(target_start);
+        if target.atomic_redo > cut {
+            return Ok(CopyMode::Full(FullReason::AtomicRedo));
+        }
         return Ok(CopyMode::FalseProgress {
-            source: source_start,
-            target: target_start,
-        });
-    }
-    if target_start != target.tail {
-        return Ok(CopyMode::FalseProgress {
-            source: target_start,
+            source: cut,
             target: target_start,
         });
     }

@@ -147,13 +147,15 @@ pub trait ITransaction: Send + Sync + 'static {
     fn abort(&self) -> Result<()>;
 }
 
-/// Trait projection of native common/AtomicOperation.h. One operation per
+/// Concrete handle for native common/AtomicOperation.h. One operation per
 /// instance; unlike AtomicRedoOperation this signature includes undo data.
 /// Does not inherit ITransaction's commit/abort. Native false-progress uses undo;
 /// misleading header prose does not remove the actual undo argument.
 /// [Type](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/common/AtomicOperation.h#L10-L46);
 /// [undo caller](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/loggingreplicator/TruncateTailManager.cpp#L152-L268).
-pub trait AtomicOperation: TransactionBase {
+pub struct AtomicOperation(pub(crate) Arc<crate::Transaction>);
+
+impl AtomicOperation {
     /// Submit one undo-capable atomic record: creation-primary/live-manager and Active gates.
     ///
     /// Active→Committing; success marks Committed after apply/replication and unlock
@@ -164,22 +166,41 @@ pub trait AtomicOperation: TransactionBase {
     /// [Atomic add](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/common/AtomicOperation.cpp#L63-L118);
     /// [retry hook limitation](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/common/TransactionStateMachine.cpp#L84-L96);
     /// [completion](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/loggingreplicator/TransactionManager.cpp#L480-L527).
-    fn add_operation(
-        &self,
+    pub fn add_operation(
+        self: &Arc<Self>,
         metadata: Option<OperationData>,
         undo: Option<OperationData>,
         redo: Option<OperationData>,
         state_provider_id: StateProviderId,
         operation_context: Option<Arc<dyn OperationContext>>,
-    ) -> ApiFuture<'_, ()>;
+    ) -> ApiFuture<'_, ()> {
+        let operation = self.clone();
+        crate::kernel::transaction::own(Box::pin(async move {
+            operation
+                .0
+                .manager()?
+                .add_atomic_operation(
+                    operation,
+                    metadata,
+                    undo,
+                    redo,
+                    state_provider_id,
+                    operation_context,
+                )
+                .await?;
+            Ok(())
+        }))
+    }
 }
 
-/// Trait projection of native common/AtomicRedoOperation.h; no undo input.
+/// Concrete handle for native common/AtomicRedoOperation.h; no undo input.
 /// False progress with target's recovered redo-only LSN above source start forces full copy.
 /// One successful operation per instance, without ITransaction commit/abort.
 /// [Type](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/common/AtomicRedoOperation.h#L10-L48);
 /// [copy mode](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/logrecordlib/CopyModeResult.cpp#L75-L94).
-pub trait AtomicRedoOperation: TransactionBase {
+pub struct AtomicRedoOperation(pub(crate) Arc<crate::Transaction>);
+
+impl AtomicRedoOperation {
     /// Submit redo-only atomic record with owned nullable metadata/redo/capture.
     ///
     /// Creation-primary/live manager and Active→Committing gates match atomic add.
@@ -190,11 +211,65 @@ pub trait AtomicRedoOperation: TransactionBase {
     /// [Redo add](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/common/AtomicRedoOperation.cpp#L65-L120);
     /// [retry hook limitation](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/common/TransactionStateMachine.cpp#L84-L96);
     /// [manager](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/loggingreplicator/TransactionManager.cpp#L296-L326).
-    fn add_operation(
-        &self,
+    pub fn add_operation(
+        self: &Arc<Self>,
         metadata: Option<OperationData>,
         redo: Option<OperationData>,
         state_provider_id: StateProviderId,
         operation_context: Option<Arc<dyn OperationContext>>,
-    ) -> ApiFuture<'_, ()>;
+    ) -> ApiFuture<'_, ()> {
+        let operation = self.clone();
+        crate::kernel::transaction::own(Box::pin(async move {
+            operation
+                .0
+                .manager()?
+                .add_atomic_redo_operation(
+                    operation,
+                    metadata,
+                    redo,
+                    state_provider_id,
+                    operation_context,
+                )
+                .await?;
+            Ok(())
+        }))
+    }
 }
+
+// Both handles share the exact state retained for Apply, but expose neither
+// ordinary transaction writes nor Commit/Abort.
+macro_rules! atomic_base {
+    ($handle:ty) => {
+        impl TransactionBase for $handle {
+            fn get_is_primary_transaction(&self) -> bool {
+                self.0.get_is_primary_transaction()
+            }
+            fn get_transaction_id(&self) -> TransactionId {
+                self.0.get_transaction_id()
+            }
+            fn get_is_atomic_operation(&self) -> bool {
+                self.0.get_is_atomic_operation()
+            }
+            fn get_is_valid_transaction(&self) -> bool {
+                self.0.get_is_valid_transaction()
+            }
+            fn get_state(&self) -> TransactionState {
+                self.0.get_state()
+            }
+            fn get_commit_sequence_number(&self) -> SequenceNumber {
+                self.0.get_commit_sequence_number()
+            }
+            fn set_commit_sequence_number(&self, value: SequenceNumber) -> Result<()> {
+                self.0.set_commit_sequence_number(value)
+            }
+            fn add_lock_context(&self, context: Arc<dyn LockContext>) -> Result<()> {
+                self.0.add_lock_context(context)
+            }
+            fn dispose(&self) -> Result<()> {
+                self.0.dispose()
+            }
+        }
+    };
+}
+atomic_base!(AtomicOperation);
+atomic_base!(AtomicRedoOperation);

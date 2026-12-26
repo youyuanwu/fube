@@ -1,7 +1,7 @@
 //! TransactionalReplicator.cpp:552-893. Service API and provider callbacks.
 use super::TransactionalReplicator;
 use crate::internal::ITransactionStateManager;
-use crate::kernel::status::Status;
+use crate::kernel::{identity::IdentityKind, status::Status};
 use crate::*;
 use fube_runtime::ServicePartitionAccessStatus as Access;
 use std::{
@@ -11,6 +11,13 @@ use std::{
 };
 
 impl TransactionalReplicator {
+    fn create_handle(&self, kind: IdentityKind) -> Result<Arc<Transaction>> {
+        if self.logging.faults.is_closing() {
+            return Err(Status::ObjectClosed.error());
+        }
+        self.logging.transactions.create(self.weak.clone(), kind)
+    }
+
     pub(super) fn open_for_callbacks(&self) {
         self.logging.open_cleanup_gate();
         self.read_after
@@ -57,16 +64,17 @@ impl ITransactionManager for TransactionalReplicator {
         self.logging.replica_role()
     }
     fn create_transaction(&self) -> Result<Arc<Transaction>> {
-        if self.logging.faults.is_closing() {
-            return Err(Status::ObjectClosed.error());
-        }
-        self.logging.transactions.create(self.weak.clone())
+        self.create_handle(IdentityKind::Ordinary)
     }
-    fn create_atomic_operation(&self) -> Result<Arc<dyn AtomicOperation>> {
-        Err(Status::NotImplemented.error())
+    fn create_atomic_operation(&self) -> Result<Arc<AtomicOperation>> {
+        Ok(Arc::new(AtomicOperation(
+            self.create_handle(IdentityKind::Atomic)?,
+        )))
     }
-    fn create_atomic_redo_operation(&self) -> Result<Arc<dyn AtomicRedoOperation>> {
-        Err(Status::NotImplemented.error())
+    fn create_atomic_redo_operation(&self) -> Result<Arc<AtomicRedoOperation>> {
+        Ok(Arc::new(AtomicRedoOperation(
+            self.create_handle(IdentityKind::Atomic)?,
+        )))
     }
     fn single_operation_transaction_abort_unlock(
         &self,
@@ -131,7 +139,7 @@ impl ITransactionManager for TransactionalReplicator {
     }
     fn add_atomic_operation(
         &self,
-        transaction: Arc<dyn AtomicOperation>,
+        transaction: Arc<AtomicOperation>,
         metadata: Option<OperationData>,
         undo: Option<OperationData>,
         redo: Option<OperationData>,
@@ -143,7 +151,7 @@ impl ITransactionManager for TransactionalReplicator {
     }
     fn add_atomic_redo_operation(
         &self,
-        transaction: Arc<dyn AtomicRedoOperation>,
+        transaction: Arc<AtomicRedoOperation>,
         metadata: Option<OperationData>,
         redo: Option<OperationData>,
         id: i64,

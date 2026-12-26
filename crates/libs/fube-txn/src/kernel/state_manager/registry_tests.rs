@@ -674,7 +674,6 @@ async fn cached_insert_visibility_and_dispose_lock_lifetime() {
     let fixture = Fixture::start().await;
     let owner = &fixture.runtime;
     let transaction = owner.create_transaction().unwrap();
-    let before = fixture.runtime.logging.tail();
     owner
         .add(
             transaction.clone(),
@@ -686,11 +685,11 @@ async fn cached_insert_visibility_and_dispose_lock_lifetime() {
         )
         .await
         .unwrap();
-    assert_eq!(
-        owner.logging.tail(),
-        before,
-        "Add uses synchronous native first cache"
-    );
+    // The election barrier can advance the tail independently of this Add.
+    assert!(transaction.has_cached_first());
+    assert!(owner.logging.records().iter().all(|activity| {
+        activity.node.transaction_id() != Some(transaction.get_transaction_id())
+    }));
     assert!(Status::NameDoesNotExist.matches(&owner.get("fabric:/new").err().unwrap()));
     assert!(fixture.providers.state.lock().unwrap().events.is_empty());
     transaction.commit().await.unwrap();

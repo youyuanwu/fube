@@ -192,14 +192,11 @@ impl StateMachine {
         self.finish(TransactionState::Aborting, TransactionState::Faulted);
     }
 
-    /// Recognition-only atomic hook, not an enabled atomic execution API.
-    #[cfg(test)]
     pub(crate) fn begin_atomic_operation(&self) -> Result<()> {
         self.begin(TransactionState::Committing)
     }
 
     /// Preserve the nonassigning native retry expression: remains Committing.
-    #[cfg(test)]
     pub(crate) fn atomic_retry(&self) {
         let state = self.state.lock().expect("state lock poisoned");
         assert_eq!(state.value, TransactionState::Committing);

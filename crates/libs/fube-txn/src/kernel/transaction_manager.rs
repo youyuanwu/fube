@@ -1,11 +1,12 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-//! Ordinary primary transactions (SF loggingreplicator/TransactionManager.cpp).
+//! Primary transactions (SF loggingreplicator/TransactionManager.cpp).
 //! Providers supply named data; the replicated log owns LSN ordering. Begin
 //! and Add return admission, while single writes and End observe processing.
 
 use super::{
+    identity::IdentityKind,
     limits::Limits,
     logging_replicator::{Activity, LoggingReplicator, ProcessingRole},
     record::{Record, RecordKind},
@@ -41,6 +42,21 @@ pub(super) enum Write {
 }
 
 impl Operation {
+    fn operation(
+        self,
+        transaction_id: i64,
+        redo_only: bool,
+    ) -> (Record, Option<Arc<dyn OperationContext>>) {
+        let kind = RecordKind::Operation {
+            transaction_id,
+            redo_only,
+            metadata: Some(self.metadata),
+            undo: self.undo,
+            redo: self.redo,
+        };
+        (Record { lsn: -1, kind }, self.context)
+    }
+
     fn begin(
         self,
         transaction_id: TransactionId,
@@ -81,12 +97,14 @@ impl TransactionManager {
     pub(super) fn create(
         &self,
         manager: Weak<dyn ITransactionManager>,
+        kind: IdentityKind,
     ) -> Result<Arc<Transaction>> {
         let kernel = self.kernel();
         kernel.gate()?;
         let transaction = Transaction::create(
             manager,
             kernel.role() == ProcessingRole::Primary,
+            kind,
             self.retry.clone(),
         )?;
         if let Some(limits) = self.limits.get() {
@@ -104,20 +122,22 @@ impl TransactionManager {
         let transaction_id = transaction.get_transaction_id();
         let (record, context) = match write {
             Write::Begin => operation.begin(transaction_id, false),
-            Write::Operation => {
-                let kind = RecordKind::Operation {
-                    transaction_id,
-                    redo_only: false,
-                    metadata: Some(operation.metadata),
-                    undo: operation.undo,
-                    redo: operation.redo,
-                };
-                (Record { lsn: -1, kind }, operation.context)
-            }
+            Write::Operation => operation.operation(transaction_id, false),
         };
         self.kernel()
             .admit(record, Some(transaction.shared()?), context)
             .map(|_| ())
+    }
+
+    pub(super) fn atomic(
+        &self,
+        transaction: Arc<Transaction>,
+        operation: Operation,
+        redo_only: bool,
+    ) -> ApiFuture<'static, SequenceNumber> {
+        let (record, context) = operation.operation(transaction.get_transaction_id(), redo_only);
+        self.kernel()
+            .observe_async(record, Some(transaction), context)
     }
 
     pub(super) fn single(
@@ -163,17 +183,7 @@ impl TransactionManager {
         let kernel = self.kernel();
         kernel.gate()?;
         kernel.preflight_routing(record)?;
-        if record.transaction_id().is_some_and(|id| id <= 0)
-            || matches!(
-                record.kind,
-                RecordKind::Operation {
-                    redo_only: true,
-                    ..
-                }
-            )
-        {
-            return Err(Status::NotImplemented.error());
-        }
+        record.validate_execution()?;
         if kernel.role() == ProcessingRole::Primary
             && matches!(
                 record.kind,
@@ -209,11 +219,7 @@ impl TransactionManager {
                 false
             }
         };
-        truncate_head
-            || matches!(
-                record.kind,
-                RecordKind::Begin { single: true, .. } | RecordKind::End { .. }
-            )
+        truncate_head || record.is_terminal_transaction()
     }
 
     pub(super) fn start_completion(&self, activity: Arc<Activity>) {
@@ -223,10 +229,7 @@ impl TransactionManager {
             // TransactionManager.cpp:498-518: Unlock also runs on failure.
             // Its own service fault does not replace the accepted result.
             kernel.operations.unlock(&activity.node);
-            if matches!(
-                activity.node.record().kind,
-                RecordKind::Begin { single: true, .. } | RecordKind::End { .. }
-            ) {
+            if activity.node.record().is_terminal_transaction() {
                 if let Some(owner) = activity.node.primary_transaction() {
                     owner.processed(&activity.node);
                 }

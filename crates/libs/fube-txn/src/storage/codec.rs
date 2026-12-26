@@ -48,7 +48,18 @@ pub(crate) fn buffered_size(kind: &RecordKind) -> u64 {
                     .as_ref()
                     .map_or(0, |d| d.bytes() + 4 * d.segments().len()) as u64
             };
-            TRANSACTION + payload(metadata) + payload(redo) + payload(undo)
+            let undo_bytes = if matches!(
+                kind,
+                RecordKind::Operation {
+                    redo_only: true,
+                    ..
+                }
+            ) {
+                0
+            } else {
+                payload(undo)
+            };
+            TRANSACTION + payload(metadata) + payload(redo) + undo_bytes
         }
         RecordKind::End { .. } => TRANSACTION,
         RecordKind::Barrier { .. } => LOGICAL + 12,
@@ -199,9 +210,20 @@ pub(crate) fn logical_kind(data: &RecordData) -> Result<RecordKind> {
         Operation {
             transaction_id,
             operation,
+        }
+        | Atomic {
+            transaction_id,
+            operation,
+            ..
         } => RecordKind::Operation {
             transaction_id: *transaction_id,
-            redo_only: false,
+            redo_only: matches!(
+                data,
+                Atomic {
+                    redo_only: true,
+                    ..
+                }
+            ),
             metadata: operation.metadata.clone(),
             redo: operation.redo.clone(),
             undo: operation.undo.clone(),
@@ -273,12 +295,16 @@ fn payload(reader: &mut Reader<'_>, segments: &mut usize) -> Result<Option<Opera
     Ok(Some(OperationData::new(buffers)?))
 }
 
-fn operation(reader: &mut Reader<'_>) -> Result<Operation> {
+fn operation(reader: &mut Reader<'_>, redo_only: bool) -> Result<Operation> {
     let mut segments = 4; // logical common, logical base, transaction and flag
     Ok(Operation {
         metadata: payload(reader, &mut segments)?,
         redo: payload(reader, &mut segments)?,
-        undo: payload(reader, &mut segments)?,
+        undo: if redo_only {
+            None
+        } else {
+            payload(reader, &mut segments)?
+        },
     })
 }
 
@@ -312,11 +338,11 @@ pub(super) fn decode(position: u64, bytes: &[u8]) -> Result<PhysicalRecord> {
         fields(&mut reader)?;
         let transaction_id = if kind <= 3 {
             let id = fields(&mut reader)?.i64()?;
-            if id <= 0 {
-                return Err(unsupported("V2 non-ordinary transaction"));
+            if id == 0 || id == i64::MIN || (id < 0 && kind != 2) {
+                return Err(invalid());
             }
             parent = reference(&mut fields(&mut reader)?, position)?;
-            if parent.is_some() != (kind != 1) {
+            if parent.is_some() != (kind != 1 && id > 0) {
                 return Err(invalid());
             }
             id
@@ -328,15 +354,23 @@ pub(super) fn decode(position: u64, bytes: &[u8]) -> Result<PhysicalRecord> {
             1 => Begin {
                 transaction_id,
                 single: flag(&mut body)?,
-                operation: operation(&mut reader)?,
+                operation: operation(&mut reader, false)?,
             },
+            2 if transaction_id < 0 => {
+                let redo_only = flag(&mut body)?;
+                Atomic {
+                    transaction_id,
+                    redo_only,
+                    operation: operation(&mut reader, redo_only)?,
+                }
+            }
             2 => {
                 if flag(&mut body)? {
-                    return Err(unsupported("V2 redo-only operation"));
+                    return Err(invalid());
                 }
                 Operation {
                     transaction_id,
-                    operation: operation(&mut reader)?,
+                    operation: operation(&mut reader, false)?,
                 }
             }
             3 => End {

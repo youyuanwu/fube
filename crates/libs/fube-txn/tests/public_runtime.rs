@@ -961,8 +961,33 @@ async fn public_full_hierarchy_and_observer(delegating: bool) {
     assert!(source.owner.replicator().get_current_progress().unwrap() > progress);
     source.dropped_commit().await;
     until(|| copied.state.lock().unwrap().ends_with(&[94, 95])).await;
-    assert!(root.create_atomic_operation().is_err());
-    assert!(root.create_atomic_redo_operation().is_err());
+    let id = source.provider("fabric:/public").id;
+    let atomic = root.create_atomic_operation().unwrap();
+    atomic
+        .add_operation(
+            None,
+            Some(OperationData::new(vec![vec![0]]).unwrap()),
+            Some(OperationData::new(vec![vec![96]]).unwrap()),
+            id,
+            None,
+        )
+        .await
+        .unwrap();
+    let first = atomic.get_commit_sequence_number();
+    assert!(first > progress);
+    atomic.dispose().unwrap();
+    let redo = root.create_atomic_redo_operation().unwrap();
+    redo.add_operation(
+        None,
+        Some(OperationData::new(vec![vec![97]]).unwrap()),
+        id,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(redo.get_commit_sequence_number() > first);
+    redo.dispose().unwrap();
+    until(|| copied.state.lock().unwrap().ends_with(&[96, 97])).await;
     assert!(root.restore(PathBuf::from("unsupported")).await.is_err());
     assert!(OpenMode::Existing.validate_volatile().is_err());
     let remove = root.create_transaction().unwrap();

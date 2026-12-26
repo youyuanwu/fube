@@ -5,6 +5,7 @@
 //! Production transactions always use the public replicator as their manager.
 
 use super::*;
+use crate::kernel::identity::IdentityKind;
 use crate::{
     internal::ITransactionStateManager, kernel::operation_processor::CommitCallback,
     AtomicOperation, AtomicRedoOperation, ITransactionManager, TransactionId,
@@ -28,11 +29,15 @@ impl LoggingReplicator {
     }
 
     pub(in crate::kernel) fn new_transaction(&self) -> Result<Arc<Transaction>> {
+        self.create_handle(IdentityKind::Ordinary)
+    }
+
+    fn create_handle(&self, kind: IdentityKind) -> Result<Arc<Transaction>> {
         let manager: Weak<dyn ITransactionManager> = match &self.replicator {
             Some(replicator) => replicator.clone(),
             None => self.self_weak.clone(),
         };
-        self.transactions.create(manager)
+        self.transactions.create(manager, kind)
     }
 
     pub(in crate::kernel) fn inject_unregister_error(&self, error: Error) {
@@ -140,11 +145,15 @@ impl ITransactionManager for LoggingReplicator {
     fn create_transaction(&self) -> Result<Arc<Transaction>> {
         self.new_transaction()
     }
-    fn create_atomic_operation(&self) -> Result<Arc<dyn AtomicOperation>> {
-        Err(Status::NotImplemented.error())
+    fn create_atomic_operation(&self) -> Result<Arc<AtomicOperation>> {
+        Ok(Arc::new(AtomicOperation(
+            self.create_handle(IdentityKind::Atomic)?,
+        )))
     }
-    fn create_atomic_redo_operation(&self) -> Result<Arc<dyn AtomicRedoOperation>> {
-        Err(Status::NotImplemented.error())
+    fn create_atomic_redo_operation(&self) -> Result<Arc<AtomicRedoOperation>> {
+        Ok(Arc::new(AtomicRedoOperation(
+            self.create_handle(IdentityKind::Atomic)?,
+        )))
     }
     fn single_operation_transaction_abort_unlock(
         &self,
@@ -211,24 +220,32 @@ impl ITransactionManager for LoggingReplicator {
     }
     fn add_atomic_operation(
         &self,
-        _: Arc<dyn AtomicOperation>,
-        _: Option<OperationData>,
-        _: Option<OperationData>,
-        _: Option<OperationData>,
-        _: StateProviderId,
-        _: Option<Arc<dyn OperationContext>>,
+        transaction: Arc<AtomicOperation>,
+        metadata: Option<OperationData>,
+        undo: Option<OperationData>,
+        redo: Option<OperationData>,
+        provider: StateProviderId,
+        context: Option<Arc<dyn OperationContext>>,
     ) -> ApiFuture<'_, SequenceNumber> {
-        Box::pin(async { Err(Status::NotImplemented.error()) })
+        self.state_manager.add_atomic_operation(
+            transaction,
+            provider,
+            metadata,
+            undo,
+            redo,
+            context,
+        )
     }
     fn add_atomic_redo_operation(
         &self,
-        _: Arc<dyn AtomicRedoOperation>,
-        _: Option<OperationData>,
-        _: Option<OperationData>,
-        _: StateProviderId,
-        _: Option<Arc<dyn OperationContext>>,
+        transaction: Arc<AtomicRedoOperation>,
+        metadata: Option<OperationData>,
+        redo: Option<OperationData>,
+        provider: StateProviderId,
+        context: Option<Arc<dyn OperationContext>>,
     ) -> ApiFuture<'_, SequenceNumber> {
-        Box::pin(async { Err(Status::NotImplemented.error()) })
+        self.state_manager
+            .add_atomic_redo_operation(transaction, provider, metadata, redo, context)
     }
     fn commit_transaction(&self, transaction: Arc<Transaction>) -> ApiFuture<'_, SequenceNumber> {
         self.transactions.end(transaction, true)

@@ -20,7 +20,7 @@ static GENERATOR: OnceLock<IdGenerator> = OnceLock::new();
 /// Difference between native 1601 UTC and the Unix epoch, in seconds.
 const NATIVE_EPOCH_SECONDS: u64 = 11_644_473_600;
 
-/// Native sign-derived replay classification, not enabled atomic execution.
+/// Native sign-derived transaction classification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IdentityKind {
     /// Positive ordinary transaction.
