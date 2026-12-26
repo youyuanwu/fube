@@ -3,8 +3,8 @@ use super::{
     controlled_lower::ControlledLower,
     logging_replicator::{LoggingReplicator, ProcessingRole},
     point_provider::{PointEvent, PointProvider},
-    provider::ProviderDirectory,
     runtime_lower::RuntimeLower,
+    state_manager::StateManager,
     transaction::RetryRuntime,
 };
 use crate::{Cancellation, Epoch, ITransaction, OperationData, ReplicaRole, Result, Transaction};
@@ -149,13 +149,13 @@ impl Fixture {
         .await;
         let (lower, state, native) = recv.await.unwrap();
         let provider = PointProvider::preinitialized("fabric:/point");
-        let directory = ProviderDirectory::preinitialized(
+        let state_manager = StateManager::preinitialized(
             [(10, provider.clone() as Arc<dyn crate::IStateProvider2>)],
             None,
         )
         .unwrap();
         let manager = LoggingReplicator::established(
-            directory,
+            state_manager,
             Arc::new(ControlledLower::new(2)),
             ProcessingRole::Primary,
             0,
@@ -1181,13 +1181,13 @@ async fn quorum_completes_retained_activity_while_upper_has_lsn_gap() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn flush_extraction_and_dispatch_enqueue_cannot_be_overtaken() {
     let provider = PointProvider::preinitialized("fabric:/point");
-    let directory = ProviderDirectory::preinitialized(
+    let state_manager = StateManager::preinitialized(
         [(10, provider.clone() as Arc<dyn crate::IStateProvider2>)],
         None,
     )
     .unwrap();
     let manager = LoggingReplicator::established(
-        directory,
+        state_manager,
         Arc::new(ControlledLower::new(2)),
         ProcessingRole::Primary,
         0,

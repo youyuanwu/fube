@@ -14,11 +14,11 @@ use super::{
     logging_replicator::{LoggingReplicator, ProcessingRole},
     named,
     point_provider::{CallbackKind, CallbackPlan, PointEvent, PointProvider},
-    provider::{
-        CopiedMetadata, LocalStateCallbacks, ProviderDirectory, ProviderMode, RegistryMetadata,
-        REGISTRY_ID,
-    },
     record::{Record, RecordKind},
+    state_manager::StateManager,
+    state_manager::{
+        CopiedMetadata, LocalStateCallbacks, ProviderMode, RegistryMetadata, REGISTRY_ID,
+    },
     status::Status,
     transaction::{own, RetryRuntime},
     version::Completion,
@@ -189,7 +189,7 @@ impl LocalStateCallbacks for Local {
     fn cleanup(&self, _: Cancellation) -> ApiFuture<'_, ()> {
         Box::pin(async { self.call("Local:Cleanup") })
     }
-    fn get_current_state(
+    fn get_local_state(
         &self,
         target: i64,
         metadata: &[RegistryMetadata],
@@ -314,7 +314,7 @@ impl CheckpointIo for Io {
 struct Fixture {
     journal: Journal,
     local: Arc<Local>,
-    directory: Arc<ProviderDirectory>,
+    state_manager: Arc<StateManager>,
     points: Vec<Arc<PointProvider>>,
 }
 fn fixture(names: &[&str]) -> Fixture {
@@ -324,7 +324,7 @@ fn fixture(names: &[&str]) -> Fixture {
         .iter()
         .map(|name| PointProvider::preinitialized(name))
         .collect();
-    let directory = ProviderDirectory::preinitialized(
+    let state_manager = StateManager::preinitialized(
         points.iter().enumerate().map(|(index, provider)| {
             (
                 7 + index as i64,
@@ -334,11 +334,11 @@ fn fixture(names: &[&str]) -> Fixture {
         None,
     )
     .unwrap();
-    directory.set_local_callbacks(local.clone());
+    state_manager.set_local_callbacks(local.clone());
     Fixture {
         journal,
         local,
-        directory,
+        state_manager,
         points,
     }
 }
@@ -382,10 +382,10 @@ async fn wait_for(predicate: impl Fn() -> bool) {
     .await;
 }
 async fn checkpoint(fixture: &Fixture) {
-    fixture.directory.prepare_checkpoint(10).unwrap();
+    fixture.state_manager.prepare_checkpoint(10).unwrap();
     observe(
         fixture
-            .directory
+            .state_manager
             .perform_checkpoint(Cancellation::default()),
     )
     .await
@@ -395,7 +395,9 @@ async fn checkpoint(fixture: &Fixture) {
 #[tokio::test(flavor = "current_thread")]
 async fn checkpoint_fence_stability_all_provider_awaits_and_physical_partial_order() {
     let f = fixture(&["fabric:/a", "fabric:/z", "fabric:/deleted"]);
-    f.directory.set_mode(9, ProviderMode::DelayDelete, None);
+    f.state_manager
+        .metadata
+        .set_mode(9, ProviderMode::DelayDelete, None);
     for (index, point) in f.points.iter().take(2).enumerate() {
         point.inject_callback(
             CallbackKind::Prepare,
@@ -427,8 +429,11 @@ async fn checkpoint_fence_stability_all_provider_awaits_and_physical_partial_ord
         );
     }
     let io = Io::new(&f.journal, Arc::new(|| 12));
-    let coordinator =
-        CheckpointCoordinator::new(f.directory.clone(), io.clone(), f.directory.faults.clone());
+    let coordinator = CheckpointCoordinator::new(
+        f.state_manager.clone(),
+        io.clone(),
+        f.state_manager.faults.clone(),
+    );
     let activity = coordinator.start(10, false).unwrap();
     assert_eq!(activity.state(), CheckpointState::Ready);
     assert_eq!(
@@ -472,7 +477,7 @@ async fn checkpoint_fence_stability_all_provider_awaits_and_physical_partial_ord
         entered(&f.points[0], CallbackKind::Complete)
             && entered(&f.points[1], CallbackKind::Complete)
     );
-    assert_eq!(f.directory.checkpoint_metadata().len(), 3);
+    assert_eq!(f.state_manager.checkpoint_metadata().len(), 3);
     complete0.complete(Ok(()));
     for _ in 0..10 {
         tokio::task::yield_now().await;
@@ -507,7 +512,7 @@ async fn checkpoint_fence_stability_all_provider_awaits_and_physical_partial_ord
         ]
     );
     assert!(!entered(&f.points[2], CallbackKind::Prepare));
-    assert!(f.directory.faults.reported().is_empty());
+    assert!(f.state_manager.faults.reported().is_empty());
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -534,15 +539,15 @@ async fn begin_flush_local_prepare_and_sequential_provider_prepare_fail_stop() {
             ),
         }
         let coordinator =
-            CheckpointCoordinator::new(f.directory.clone(), io, f.directory.faults.clone());
+            CheckpointCoordinator::new(f.state_manager.clone(), io, f.state_manager.faults.clone());
         let activity = coordinator.start(10, false).unwrap();
         assert!(observe(activity.finished.wait()).await.is_err());
         assert_eq!(activity.state(), CheckpointState::Faulted);
         assert!(!entered(&f.points[1], CallbackKind::Prepare));
         assert!(!entered(&f.points[0], CallbackKind::Perform));
         assert!(!events(&f.journal).contains(&"Append:EndCheckpoint".into()));
-        assert_eq!(f.directory.faults.reported().len(), 1);
-        assert!(f.directory.faults.service_error().is_none());
+        assert_eq!(f.state_manager.faults.reported().len(), 1);
+        assert!(f.state_manager.faults.service_error().is_none());
         if failure == "flush" {
             assert!(f.local.snapshots.lock().unwrap().is_empty());
         }
@@ -562,12 +567,12 @@ async fn post_fence_service_latch_suppresses_callbacks_and_failed_flush_takes_pr
             *io.begin_status.lock().unwrap() = Err(flush_error.clone());
         }
         let coordinator =
-            CheckpointCoordinator::new(f.directory.clone(), io, f.directory.faults.clone());
+            CheckpointCoordinator::new(f.state_manager.clone(), io, f.state_manager.faults.clone());
         let activity = coordinator.start(10, false).unwrap();
         assert_eq!(activity.state(), CheckpointState::Invalid);
         assert_eq!(events(&f.journal), vec!["Fence"]);
-        assert!(f.directory.faults.service_error().is_none());
-        f.directory
+        assert!(f.state_manager.faults.service_error().is_none());
+        f.state_manager
             .faults
             .process_service_error(ProcessingRole::Secondary, service_error.clone());
         assert!(!activity.perform_done.is_completed() && !activity.finished.is_completed());
@@ -589,14 +594,18 @@ async fn post_fence_service_latch_suppresses_callbacks_and_failed_flush_takes_pr
         assert_eq!(activity.state(), CheckpointState::Faulted);
         assert_eq!(events(&f.journal), vec!["Fence", "Begin:FlushStatus"]);
         assert!(f.local.snapshots.lock().unwrap().is_empty());
-        assert!(f.directory.checkpoint_metadata().is_empty());
+        assert!(f.state_manager.checkpoint_metadata().is_empty());
         assert!(f.points.iter().all(|point| point.events().is_empty()));
         assert_eq!(
-            f.directory.faults.service_error().unwrap().native_code(),
+            f.state_manager
+                .faults
+                .service_error()
+                .unwrap()
+                .native_code(),
             service_error.native_code()
         );
         assert_eq!(
-            f.directory
+            f.state_manager
                 .faults
                 .observed()
                 .iter()
@@ -605,7 +614,7 @@ async fn post_fence_service_latch_suppresses_callbacks_and_failed_flush_takes_pr
             vec![service_error.native_code(), expected.native_code()]
         );
         assert_eq!(
-            f.directory
+            f.state_manager
                 .faults
                 .reported()
                 .iter()
@@ -627,7 +636,7 @@ async fn checkpoint_dropped_finish_observer_retains_perform_and_physical_complet
     let io = Io::new(&f.journal, Arc::new(|| 10));
     io.stable.complete(Ok(()));
     let coordinator =
-        CheckpointCoordinator::new(f.directory.clone(), io, f.directory.faults.clone());
+        CheckpointCoordinator::new(f.state_manager.clone(), io, f.state_manager.faults.clone());
     let activity = coordinator.start(10, true).unwrap();
     assert!(entered(&f.points[0], CallbackKind::Perform));
     let observer = coordinator.finish_first_copy(activity.clone(), 10);
@@ -669,7 +678,7 @@ async fn checkpoint_dropped_finish_observer_retains_perform_and_physical_complet
 #[tokio::test(flavor = "current_thread")]
 async fn aggregate_dropped_callback_observers_retain_peer_drain_and_local_callbacks() {
     let f = fixture(&["fabric:/a", "fabric:/b"]);
-    f.directory.prepare_checkpoint(10).unwrap();
+    f.state_manager.prepare_checkpoint(10).unwrap();
     for kind in [CallbackKind::Perform, CallbackKind::Complete] {
         let first = Completion::new();
         let second = Completion::new();
@@ -683,8 +692,8 @@ async fn aggregate_dropped_callback_observers_retain_peer_drain_and_local_callba
             );
         }
         let observer = match kind {
-            CallbackKind::Perform => f.directory.perform_checkpoint(Cancellation::default()),
-            CallbackKind::Complete => f.directory.complete_checkpoint(Cancellation::default()),
+            CallbackKind::Perform => f.state_manager.perform_checkpoint(Cancellation::default()),
+            CallbackKind::Complete => f.state_manager.complete_checkpoint(Cancellation::default()),
             _ => unreachable!(),
         };
         assert!(entered(&f.points[0], kind) && entered(&f.points[1], kind));
@@ -699,7 +708,7 @@ async fn aggregate_dropped_callback_observers_retain_peer_drain_and_local_callba
         assert!(!events(&f.journal).contains(&local.into()));
         first.complete(Ok(()));
         if kind == CallbackKind::Perform {
-            wait_for(|| f.directory.checkpoint_metadata().len() == 2).await;
+            wait_for(|| f.state_manager.checkpoint_metadata().len() == 2).await;
         } else {
             wait_for(|| events(&f.journal).contains(&"Local:Cleanup".into())).await;
         }
@@ -745,7 +754,7 @@ async fn perform_and_complete_errors_wait_peers_and_keep_first_array_error() {
         let io = Io::new(&f.journal, Arc::new(|| 10));
         io.stable.complete(Ok(()));
         let coordinator =
-            CheckpointCoordinator::new(f.directory.clone(), io, f.directory.faults.clone());
+            CheckpointCoordinator::new(f.state_manager.clone(), io, f.state_manager.faults.clone());
         let activity = coordinator.start(10, false).unwrap();
         assert!(entered(&f.points[0], kind) && entered(&f.points[1], kind));
         assert!(!activity.finished.is_completed());
@@ -784,13 +793,13 @@ async fn local_perform_complete_cleanup_failure_preserves_prior_effects() {
         let io = Io::new(&f.journal, Arc::new(|| 10));
         io.stable.complete(Ok(()));
         let coordinator =
-            CheckpointCoordinator::new(f.directory.clone(), io, f.directory.faults.clone());
+            CheckpointCoordinator::new(f.state_manager.clone(), io, f.state_manager.faults.clone());
         let activity = coordinator.start(10, false).unwrap();
         assert!(observe(activity.finished.wait()).await.is_err());
         assert!(completed(&f.points[0], CallbackKind::Perform));
         assert!(!events(&f.journal).contains(&"Append:CompleteCheckpoint".into()));
         if kind == "Local:Perform" {
-            assert!(f.directory.checkpoint_metadata().is_empty());
+            assert!(f.state_manager.checkpoint_metadata().is_empty());
             assert!(!entered(&f.points[0], CallbackKind::Complete));
         } else {
             assert!(completed(&f.points[0], CallbackKind::Complete));
@@ -807,7 +816,7 @@ async fn local_perform_complete_cleanup_failure_preserves_prior_effects() {
 async fn first_copy_delayed_finish_uses_actual_tail_and_rename_order() {
     let f = fixture(&["fabric:/point"]);
     let manager = LoggingReplicator::established(
-        f.directory.clone(),
+        f.state_manager.clone(),
         Arc::new(ControlledLower::new(2)),
         ProcessingRole::Secondary,
         0,
@@ -851,7 +860,7 @@ async fn first_copy_delayed_finish_uses_actual_tail_and_rename_order() {
         },
     );
     let coordinator =
-        CheckpointCoordinator::new(f.directory.clone(), io.clone(), manager.faults.clone());
+        CheckpointCoordinator::new(f.state_manager.clone(), io.clone(), manager.faults.clone());
     let activity = coordinator.start(8, true).unwrap();
     io.stable.complete(Ok(()));
     for _ in 0..10 {
@@ -904,7 +913,7 @@ async fn interruption_waits_for_perform_and_faults_without_end_complete_or_renam
     let io = Io::new(&f.journal, Arc::new(|| 9));
     io.stable.complete(Ok(()));
     let coordinator =
-        CheckpointCoordinator::new(f.directory.clone(), io, f.directory.faults.clone());
+        CheckpointCoordinator::new(f.state_manager.clone(), io, f.state_manager.faults.clone());
     let activity = coordinator.start(8, true).unwrap();
     let cancel = coordinator.cancel_first_copy(activity.clone(), 12);
     assert!(!activity.finished.is_completed());
@@ -915,7 +924,7 @@ async fn interruption_waits_for_perform_and_faults_without_end_complete_or_renam
     assert!(!events(&f.journal)
         .iter()
         .any(|event| event.starts_with("Append:") || event == "Rename"));
-    assert!(f.directory.faults.is_closing());
+    assert!(f.state_manager.faults.is_closing());
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -935,7 +944,7 @@ async fn failure_and_rename_error_never_complete_provider() {
         io.stable.complete(Ok(()));
         *io.rename_status.lock().unwrap() = Err(Status::ObjectClosed.error());
         let coordinator =
-            CheckpointCoordinator::new(f.directory.clone(), io, f.directory.faults.clone());
+            CheckpointCoordinator::new(f.state_manager.clone(), io, f.state_manager.faults.clone());
         let activity = coordinator.start(8, true).unwrap();
         observe(activity.perform_done.wait()).await;
         assert!(!entered(&f.points[0], CallbackKind::Complete));
@@ -1048,7 +1057,13 @@ fn registry_operations(f: &Fixture, providers: &[i64]) -> Vec<Arc<dyn IOperation
             .map(|id| {
                 (
                     *id,
-                    f.directory.entry(*id).unwrap().provider.get_name().into(),
+                    f.state_manager
+                        .metadata
+                        .entry(*id)
+                        .unwrap()
+                        .provider
+                        .get_name()
+                        .into(),
                     ProviderMode::Active,
                 )
             })
@@ -1089,7 +1104,7 @@ async fn copy_stage_prefix_keeps_length_errors_unsupported_status_and_exact_tran
             journal: f.journal.clone(),
         });
         let error = observe(drain_state(
-            f.directory.clone(),
+            f.state_manager.clone(),
             Arc::new(stages(&[operation])),
         ))
         .await
@@ -1119,7 +1134,7 @@ async fn copy_stage_prefix_keeps_length_errors_unsupported_status_and_exact_tran
     });
     operations.push(transition.clone());
     let result = observe(drain_state(
-        f.directory.clone(),
+        f.state_manager.clone(),
         Arc::new(stages(&operations)),
     ))
     .await
@@ -1139,7 +1154,7 @@ async fn registry_first_descending_names_null_and_header_only_then_explicit_disp
     f.points[1].set_copy_stream(Some(vec![empty()]));
     f.points[2].set_copy_stream(Some(vec![PointProvider::payload(1, 2)]));
     checkpoint(&f).await;
-    let stream = f.directory.get_current_state(88).unwrap();
+    let stream = f.state_manager.get_current_state(88).unwrap();
     assert_eq!(*f.local.targets.lock().unwrap(), vec![88]);
     let mut output = Vec::new();
     while let Some(data) = observe(stream.get_next(Cancellation::default()))
@@ -1285,7 +1300,7 @@ async fn dropped_drain_set_observer_retains_ack_transition_poll_and_end() {
     }));
     let stream = Arc::new(stream);
     let retained = Arc::downgrade(&stream);
-    let observer = drain_state(f.directory.clone(), stream.clone());
+    let observer = drain_state(f.state_manager.clone(), stream.clone());
     assert!(entered(&f.points[0], CallbackKind::SetCopy));
     assert!(!completed(&f.points[0], CallbackKind::SetCopy));
     assert!(!events(&f.journal).contains(&"ACK:2".into()));
@@ -1302,7 +1317,7 @@ async fn dropped_drain_set_observer_retains_ack_transition_poll_and_end() {
     wait_for(|| entered(&f.points[0], CallbackKind::EndCopy)).await;
     assert!(completed(&f.points[0], CallbackKind::SetCopy));
     assert!(f.points[0].copied().is_empty());
-    assert_eq!(f.directory.copy_progress(), Some(vec![7]));
+    assert_eq!(f.state_manager.copy_progress(), Some(vec![7]));
     assert!(!completed(&f.points[0], CallbackKind::EndCopy));
     assert_eq!(
         events(&f.journal),
@@ -1321,7 +1336,7 @@ async fn dropped_drain_set_observer_retains_ack_transition_poll_and_end() {
         ]
     );
     end_gate.complete(Ok(()));
-    wait_for(|| f.directory.copy_progress().is_none() && retained.upgrade().is_none()).await;
+    wait_for(|| f.state_manager.copy_progress().is_none() && retained.upgrade().is_none()).await;
     assert!(completed(&f.points[0], CallbackKind::EndCopy));
     assert_eq!(f.points[0].copied(), BTreeMap::from([(4, 40)]));
     assert!(!events(&f.journal).contains(&"ACK:3".into()));
@@ -1346,13 +1361,15 @@ async fn registry_begins_null_stream_provider_global_numbers_and_same_transition
         4,
     );
     operations.push(transition.clone());
-    let late_directory = f.directory.clone();
+    let late_manager = f.state_manager.clone();
     let mut stream = stages(&operations);
     stream.on_transition = Some(Arc::new(move || {
         // Initialized late replay admission, not copied registry Begin.
-        late_directory.set_mode(9, ProviderMode::Active, None);
+        late_manager
+            .metadata
+            .set_mode(9, ProviderMode::Active, None);
     }));
-    let result = observe(drain_state(f.directory.clone(), Arc::new(stream)))
+    let result = observe(drain_state(f.state_manager.clone(), Arc::new(stream)))
         .await
         .unwrap()
         .unwrap();
@@ -1366,7 +1383,10 @@ async fn registry_begins_null_stream_provider_global_numbers_and_same_transition
             && completed(&f.points[1], CallbackKind::EndCopy)
     );
     assert!(!entered(&f.points[2], CallbackKind::EndCopy));
-    assert_eq!(f.directory.entry(9).unwrap().mode, ProviderMode::Active);
+    assert_eq!(
+        f.state_manager.metadata.entry(9).unwrap().mode,
+        ProviderMode::Active
+    );
     assert!(f.points[1].events().contains(&PointEvent::CopySet {
         number: 2,
         data: PointProvider::payload(4, 40),
@@ -1374,7 +1394,7 @@ async fn registry_begins_null_stream_provider_global_numbers_and_same_transition
     }));
     assert_eq!(f.points[1].copied(), BTreeMap::from([(4, 40)]));
     assert!(f.points[1].versions(4).is_empty()); // Copy installation is not transaction publication.
-    assert_eq!(f.directory.copy_progress(), None);
+    assert_eq!(f.state_manager.copy_progress(), None);
     assert_eq!(
         events(&f.journal),
         vec![
@@ -1395,7 +1415,7 @@ async fn registry_begins_null_stream_provider_global_numbers_and_same_transition
 async fn full_copy_cannot_finish_state_with_progress_instead_of_registry_version() {
     let f = fixture(&["fabric:/point"]);
     let progress = operation(&f.journal, 0, empty(), 4);
-    let result = drain_state(f.directory.clone(), Arc::new(stages(&[progress]))).await;
+    let result = drain_state(f.state_manager.clone(), Arc::new(stages(&[progress]))).await;
     assert!(matches!(result, Err(error) if Status::InvalidOperation.matches(&error)));
     assert_eq!(events(&f.journal), ["Local:Begin"]);
 }
@@ -1403,11 +1423,11 @@ async fn full_copy_cannot_finish_state_with_progress_instead_of_registry_version
 #[tokio::test(flavor = "current_thread")]
 async fn zero_first_is_success_interrupted_eos_and_poll_failure_never_end() {
     let f = fixture(&["fabric:/point"]);
-    assert!(drain_state(f.directory.clone(), Arc::new(stages(&[])))
+    assert!(drain_state(f.state_manager.clone(), Arc::new(stages(&[])))
         .await
         .unwrap()
         .is_none());
-    assert!(events(&f.journal).is_empty() && f.directory.copy_progress().is_none());
+    assert!(events(&f.journal).is_empty() && f.state_manager.copy_progress().is_none());
     for poll_failure in [false, true] {
         let f = fixture(&["fabric:/point"]);
         let operations = registry_operations(&f, &[7]);
@@ -1419,7 +1439,7 @@ async fn zero_first_is_success_interrupted_eos_and_poll_failure_never_end() {
                 .unwrap()
                 .push_back(Err(Status::Timeout.error()));
         }
-        let error = observe(drain_state(f.directory.clone(), Arc::new(stream)))
+        let error = observe(drain_state(f.state_manager.clone(), Arc::new(stream)))
             .await
             .err()
             .unwrap();
@@ -1429,7 +1449,7 @@ async fn zero_first_is_success_interrupted_eos_and_poll_failure_never_end() {
             Status::Cancelled
         })
         .matches(&error));
-        assert_eq!(f.directory.copy_progress(), Some(vec![7]));
+        assert_eq!(f.state_manager.copy_progress(), Some(vec![7]));
         assert!(completed(&f.points[0], CallbackKind::BeginCopy));
         assert!(!entered(&f.points[0], CallbackKind::EndCopy));
         assert!(!events(&f.journal).contains(&"Local:End".into()));
@@ -1465,7 +1485,7 @@ async fn set_failure_no_failing_ack_no_end_retains_prior_progress() {
             );
         }
         assert!(observe(drain_state(
-            f.directory.clone(),
+            f.state_manager.clone(),
             Arc::new(stages(&operations))
         ))
         .await
@@ -1475,7 +1495,7 @@ async fn set_failure_no_failing_ack_no_end_retains_prior_progress() {
         assert!(!entered(&f.points[0], CallbackKind::EndCopy));
         assert_eq!(events(&f.journal).contains(&"ACK:1".into()), !local_failure);
         assert_eq!(
-            f.directory.copy_progress(),
+            f.state_manager.copy_progress(),
             Some(if local_failure { vec![] } else { vec![7] })
         );
     }
@@ -1510,7 +1530,7 @@ async fn end_failure_keeps_progress_and_local_precedes_all_begun_peers() {
             );
         }
         let stream = stages(&operations);
-        let work = drain_state(f.directory.clone(), Arc::new(stream));
+        let work = drain_state(f.state_manager.clone(), Arc::new(stream));
         tokio::pin!(work);
         if !local_failure {
             assert!(tokio::time::timeout(Duration::from_millis(5), &mut work)
@@ -1529,7 +1549,7 @@ async fn end_failure_keeps_progress_and_local_precedes_all_begun_peers() {
             peer.complete(Ok(()));
         }
         assert!(observe(work).await.is_err());
-        assert_eq!(f.directory.copy_progress(), Some(vec![7, 8]));
+        assert_eq!(f.state_manager.copy_progress(), Some(vec![7, 8]));
         assert!(!events(&f.journal).contains(&"ACK:2".into()));
         assert_eq!(entered(&f.points[0], CallbackKind::EndCopy), !local_failure);
     }
@@ -1547,26 +1567,36 @@ async fn copy_registry_begin_failure_admission_modes_and_begin_local_failure_pre
     );
     let operations = registry_operations(&f, &[7, 8]);
     assert!(
-        drain_state(f.directory.clone(), Arc::new(stages(&operations)))
+        drain_state(f.state_manager.clone(), Arc::new(stages(&operations)))
             .await
             .is_err()
     );
-    assert_eq!(f.directory.copy_progress(), Some(vec![7]));
-    assert_eq!(f.directory.entry(8).unwrap().mode, ProviderMode::Active);
+    assert_eq!(f.state_manager.copy_progress(), Some(vec![7]));
+    assert_eq!(
+        f.state_manager.metadata.entry(8).unwrap().mode,
+        ProviderMode::Active
+    );
     assert!(!events(&f.journal).contains(&"ACK:1".into()));
     assert!(!entered(&f.points[0], CallbackKind::EndCopy));
-    f.directory.set_mode(7, ProviderMode::DelayDelete, None);
+    f.state_manager
+        .metadata
+        .set_mode(7, ProviderMode::DelayDelete, None);
     let data = named::encode_copy(7, &empty()).unwrap();
     assert!(Status::ObjectClosed.matches(
-        &f.directory
+        &f.state_manager
             .set_current_state(-7, data.clone())
             .await
             .unwrap_err()
     ));
-    f.directory.set_mode(7, ProviderMode::Stale, None);
-    assert!(
-        Status::NotImplemented.matches(&f.directory.set_current_state(-7, data).await.unwrap_err())
-    );
+    f.state_manager
+        .metadata
+        .set_mode(7, ProviderMode::Stale, None);
+    assert!(Status::NotImplemented.matches(
+        &f.state_manager
+            .set_current_state(-7, data)
+            .await
+            .unwrap_err()
+    ));
 
     let f = fixture(&["fabric:/a"]);
     f.local
@@ -1574,9 +1604,12 @@ async fn copy_registry_begin_failure_admission_modes_and_begin_local_failure_pre
         .lock()
         .unwrap()
         .insert("Local:Begin", Err(Status::ObjectClosed.error()));
-    assert!(f.directory.begin_setting_current_state().await.is_err());
-    assert_eq!(f.directory.copy_progress(), Some(vec![]));
-    assert_eq!(f.directory.entry(7).unwrap().mode, ProviderMode::Stale);
+    assert!(f.state_manager.begin_setting_current_state().await.is_err());
+    assert_eq!(f.state_manager.copy_progress(), Some(vec![]));
+    assert_eq!(
+        f.state_manager.metadata.entry(7).unwrap().mode,
+        ProviderMode::Stale
+    );
     assert!(!entered(&f.points[0], CallbackKind::BeginCopy));
 }
 
@@ -1584,7 +1617,7 @@ async fn copy_registry_begin_failure_admission_modes_and_begin_local_failure_pre
 async fn checkpoint_captures_registry_before_mutation_and_point_snapshot_not_later_writes() {
     let f = fixture(&["fabric:/point"]);
     let manager = LoggingReplicator::established(
-        f.directory.clone(),
+        f.state_manager.clone(),
         Arc::new(ControlledLower::new(2)),
         ProcessingRole::Primary,
         0,
@@ -1606,8 +1639,8 @@ async fn checkpoint_captures_registry_before_mutation_and_point_snapshot_not_lat
             ..Default::default()
         },
     );
-    f.directory.prepare_checkpoint(3).unwrap();
-    let perform = f.directory.perform_checkpoint(Cancellation::default());
+    f.state_manager.prepare_checkpoint(3).unwrap();
+    let perform = f.state_manager.perform_checkpoint(Cancellation::default());
     // A real transaction can continue while checkpoint Perform is suspended.
     let later = manager.new_transaction().unwrap();
     f.points[0].write(later.as_ref(), 7, 4, 99).unwrap();
@@ -1619,14 +1652,16 @@ async fn checkpoint_captures_registry_before_mutation_and_point_snapshot_not_lat
     observe(later_commit).await.unwrap();
     assert_eq!(f.points[0].versions(4).last().unwrap().value, 99);
     assert!(!completed(&f.points[0], CallbackKind::Perform));
-    f.directory.set_mode(7, ProviderMode::DelayDelete, None);
+    f.state_manager
+        .metadata
+        .set_mode(7, ProviderMode::DelayDelete, None);
     gate.complete(Ok(()));
     observe(perform).await.unwrap();
-    observe(f.directory.complete_checkpoint(Cancellation::default()))
+    observe(f.state_manager.complete_checkpoint(Cancellation::default()))
         .await
         .unwrap();
     assert_eq!(
-        f.directory.checkpoint_metadata()[0].mode,
+        f.state_manager.checkpoint_metadata()[0].mode,
         ProviderMode::Active
     );
     assert_eq!(
@@ -1645,7 +1680,7 @@ async fn void_physical_flush_does_not_invent_checked_record_status_branch() {
     io.stable.complete(Ok(()));
     *io.void_record_flush_failed.lock().unwrap() = true;
     let coordinator =
-        CheckpointCoordinator::new(f.directory.clone(), io, f.directory.faults.clone());
+        CheckpointCoordinator::new(f.state_manager.clone(), io, f.state_manager.faults.clone());
     let activity = coordinator.start(10, false).unwrap();
     observe(activity.finished.wait())
         .await
@@ -1675,7 +1710,7 @@ async fn factory_failure_explicitly_disposes_already_created_registry_stream() {
             ..Default::default()
         },
     );
-    assert!(f.directory.get_current_state(4).is_err());
+    assert!(f.state_manager.get_current_state(4).is_err());
     assert_eq!(
         events(&f.journal)
             .iter()
@@ -1693,7 +1728,7 @@ async fn checkpoint_primary_first_copy_and_negative_lsn_reject_before_callbacks(
     let io = Io::new(&f.journal, Arc::new(|| 10));
     *io.role.lock().unwrap() = ProcessingRole::Primary;
     let coordinator =
-        CheckpointCoordinator::new(f.directory.clone(), io, f.directory.faults.clone());
+        CheckpointCoordinator::new(f.state_manager.clone(), io, f.state_manager.faults.clone());
     assert!(coordinator.start(10, true).is_err());
     assert!(coordinator.start(-1, false).is_err());
     assert!(events(&f.journal).is_empty() && f.points[0].events().is_empty());
@@ -1715,14 +1750,16 @@ async fn checkpoint_dispatch_fence_blocks_prepare_and_faults_even_in_recovery_wi
         },
     );
     let coordinator =
-        CheckpointCoordinator::new(f.directory.clone(), io, f.directory.faults.clone());
+        CheckpointCoordinator::new(f.state_manager.clone(), io, f.state_manager.faults.clone());
     let activity = coordinator.start(10, false).unwrap();
     assert_eq!(events(&f.journal), vec!["Fence"]);
     assert_eq!(activity.state(), CheckpointState::Invalid);
     fence.complete(Ok(()));
     assert!(observe(activity.finished.wait()).await.is_err());
-    assert_eq!(f.directory.faults.reported().len(), 1);
-    assert!(f.directory.faults.service_error().is_none() && f.directory.faults.is_closing());
+    assert_eq!(f.state_manager.faults.reported().len(), 1);
+    assert!(
+        f.state_manager.faults.service_error().is_none() && f.state_manager.faults.is_closing()
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1731,12 +1768,12 @@ async fn copy_signed_provider_record_and_header_only_payload_are_not_eos() {
     let packet = f
         .local
         .packet(vec![(7, "fabric:/point".into(), ProviderMode::Active)]);
-    f.directory.begin_setting_current_state().await.unwrap();
-    f.directory
+    f.state_manager.begin_setting_current_state().await.unwrap();
+    f.state_manager
         .set_current_state(0, named::encode_copy(REGISTRY_ID, &packet).unwrap())
         .await
         .unwrap();
-    f.directory
+    f.state_manager
         .set_current_state(-7, named::encode_copy(7, &empty()).unwrap())
         .await
         .unwrap();
@@ -1746,7 +1783,7 @@ async fn copy_signed_provider_record_and_header_only_payload_are_not_eos() {
         cancelled: false
     }));
     assert!(completed(&f.points[0], CallbackKind::SetCopy));
-    f.directory.end_setting_current_state().await.unwrap();
+    f.state_manager.end_setting_current_state().await.unwrap();
     assert!(completed(&f.points[0], CallbackKind::EndCopy));
 }
 
@@ -1764,12 +1801,12 @@ async fn copy_uninitialized_registry_provider_rejects_without_fake_lifecycle_or_
         named::encode_copy(REGISTRY_ID, &packet).unwrap(),
         3,
     )];
-    let error = drain_state(f.directory.clone(), Arc::new(stages(&operations)))
+    let error = drain_state(f.state_manager.clone(), Arc::new(stages(&operations)))
         .await
         .err()
         .unwrap();
     assert!(Status::NotImplemented.matches(&error));
-    assert_eq!(f.directory.copy_progress(), Some(vec![]));
+    assert_eq!(f.state_manager.copy_progress(), Some(vec![]));
     assert!(f.points[0].events().is_empty());
     assert!(!events(&f.journal).contains(&"ACK:0".into()));
     assert!(!events(&f.journal).contains(&"Local:End".into()));

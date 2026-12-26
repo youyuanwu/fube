@@ -20,7 +20,7 @@ use super::{
     memory_log::{Checkpoint, MemoryLog, ProgressEntry, MAX_READERS},
     operation_processor::FaultState,
     record::{InformationEvent, RecordKind},
-    registry::{DurableRegistry, Registry},
+    state_manager::{DurableRegistry, StateManager},
     status::Status,
     version::Completion,
 };
@@ -42,7 +42,7 @@ pub(super) enum Flush {
 pub(super) struct DurableLog {
     pub(super) writer: AsyncPhysicalLogWriter,
     pub(super) completed: Checkpoint,
-    pub(super) registry: Arc<Registry>,
+    pub(super) state_manager: Arc<StateManager>,
     pub(super) files: StateManagerCheckpoint,
     pub(super) checkpoints: Arc<CheckpointManager>,
     pub(super) vector: Vec<ProgressEntry>,
@@ -400,7 +400,7 @@ impl LogManager {
             marked: Mutex::new(None),
         });
         assert!(
-            storage.registry.durable.set(registry.clone()).is_ok(),
+            storage.state_manager.durable.set(registry.clone()).is_ok(),
             "registry already bound"
         );
         state.flushed_lsn = tail;

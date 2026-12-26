@@ -4,27 +4,27 @@
 //! MetadataManager.cpp:167-205,547-819,928-1100. One critical section
 //! protects name grants, transient rows, hierarchy and delete frontiers.
 
-use super::{
-    provider::{ProviderDirectory, ProviderMode, RegistryMetadata},
+use super::provider::{ProviderEntry, ProviderMode, RegistryMetadata, REGISTRY_ID};
+use crate::kernel::{
     registry_codec::{ApplyType, Metadata, RegistryOperation},
     status::Status,
 };
 use crate::{Error, IStateProvider2, LockContext, OperationContext, Result, Transaction};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex, OnceLock, Weak},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::sync::Notify;
 
-pub(super) struct MetadataManager {
+pub(in crate::kernel) struct MetadataManager {
     state: Mutex<State>,
-    directory: OnceLock<Weak<ProviderDirectory>>,
+    pub(in crate::kernel) entries: Mutex<BTreeMap<i64, ProviderEntry>>,
     #[cfg(test)]
     pub(super) disposed_lock_pause: Mutex<
         Option<(
-            super::version::Completion<()>,
-            super::version::Completion<()>,
+            crate::kernel::version::Completion<()>,
+            crate::kernel::version::Completion<()>,
         )>,
     >,
 }
@@ -100,7 +100,7 @@ impl RegistryLock {
 }
 
 impl MetadataManager {
-    pub(super) fn new(
+    pub(in crate::kernel) fn new(
         metadata: Option<Vec<Metadata>>,
         providers: &[(i64, Arc<dyn IStateProvider2>)],
     ) -> Result<Arc<Self>> {
@@ -119,11 +119,26 @@ impl MetadataManager {
                 })
                 .collect()
         });
+        let state = Self::initial_state(metadata, providers)?;
+        let mut entries = BTreeMap::new();
+        for (id, provider) in providers {
+            if *id == 0 || *id == REGISTRY_ID || entries.len() >= 64 || entries.contains_key(id) {
+                return Err(Error::InvalidInput("invalid bounded initialized directory"));
+            }
+            entries.insert(
+                *id,
+                ProviderEntry {
+                    provider: provider.clone(),
+                    mode: ProviderMode::Active,
+                    deleting_by: None,
+                },
+            );
+        }
         Ok(Arc::new(Self {
-            directory: OnceLock::new(),
+            entries: Mutex::new(entries),
             #[cfg(test)]
             disposed_lock_pause: Mutex::new(None),
-            state: Mutex::new(Self::initial_state(metadata, providers)?),
+            state: Mutex::new(state),
         }))
     }
 
@@ -187,25 +202,32 @@ impl MetadataManager {
         })
     }
 
-    pub(super) fn bind(&self, directory: &Arc<ProviderDirectory>) {
-        assert!(
-            self.directory.set(Arc::downgrade(directory)).is_ok(),
-            "directory already bound"
-        );
+    pub(in crate::kernel) fn entry(&self, id: i64) -> Result<ProviderEntry> {
+        self.entries
+            .lock()
+            .unwrap()
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| Status::InvalidParameter.error())
     }
 
-    pub(super) fn directory(&self) -> Result<Arc<ProviderDirectory>> {
-        self.directory
-            .get()
-            .and_then(Weak::upgrade)
-            .ok_or_else(|| Status::ObjectClosed.error())
+    pub(in crate::kernel) fn set_mode(
+        &self,
+        id: i64,
+        mode: ProviderMode,
+        deleting_by: Option<i64>,
+    ) {
+        let mut entries = self.entries.lock().unwrap();
+        let entry = entries.get_mut(&id).expect("registered provider");
+        entry.mode = mode;
+        entry.deleting_by = deleting_by;
     }
 
     pub(super) fn rows(&self) -> Vec<Metadata> {
         self.state.lock().unwrap().rows.values().cloned().collect()
     }
     pub(super) fn next_id(&self) -> Result<i64> {
-        let now = super::identity::native_system_time()?;
+        let now = crate::kernel::identity::native_system_time()?;
         let mut state = self.state.lock().unwrap();
         state.high_water = if now > state.high_water {
             now
@@ -227,9 +249,8 @@ impl MetadataManager {
         &self,
         name: &str,
     ) -> Result<(Metadata, Arc<dyn IStateProvider2>)> {
-        let directory = self.directory()?;
         // Capture native metadata and its provider together. Delete Apply uses
-        // this same registry→directory lock order; never look up the name twice.
+        // this same rows-before-entries lock order; never look up the name twice.
         let state = self.state.lock().unwrap();
         let row = state
             .rows
@@ -237,7 +258,7 @@ impl MetadataManager {
             .find(|row| row.mode == ProviderMode::Active && row.name == name)
             .cloned()
             .ok_or_else(|| Status::NameDoesNotExist.error())?;
-        let provider = directory.entry(row.id)?.provider;
+        let provider = self.entry(row.id)?.provider;
         Ok((row, provider))
     }
     pub(super) async fn acquire(
@@ -428,8 +449,7 @@ impl MetadataManager {
                     }
                 }
                 LockKind::Remove => {
-                    let directory = self.directory()?;
-                    let mut entries = directory.entries.lock().unwrap();
+                    let mut entries = self.entries.lock().unwrap();
                     if let Some(entry) = entries.get_mut(&context.lock.id) {
                         if entry.deleting_by == Some(context.transaction) {
                             entry.deleting_by = None;
@@ -780,7 +800,6 @@ impl MetadataManager {
     }
 
     pub(super) fn soft_delete(&self, op: &RegistryOperation, lsn: i64) -> Result<i64> {
-        let directory = self.directory()?;
         let mut state = self.state.lock().unwrap();
         let row = state
             .rows
@@ -789,7 +808,7 @@ impl MetadataManager {
             .ok_or_else(|| Status::InvalidParameter.error())?;
         row.mode = ProviderMode::DelayDelete;
         row.delete_lsn = lsn;
-        directory.set_mode(op.id, ProviderMode::DelayDelete, None);
+        self.set_mode(op.id, ProviderMode::DelayDelete, None);
         Ok(row.parent)
     }
 
@@ -801,7 +820,6 @@ impl MetadataManager {
         lsn: i64,
         commit: i64,
     ) -> Result<(i64, Arc<dyn IStateProvider2>)> {
-        let directory = self.directory()?;
         let mut state = self.state.lock().unwrap();
         if state
             .rows
@@ -815,7 +833,7 @@ impl MetadataManager {
             .get_mut(&op.id)
             .filter(|row| row.name == op.name)
             .ok_or_else(|| Status::InvalidParameter.error())?;
-        let entry = directory.entry(op.id)?;
+        let entry = self.entry(op.id)?;
         if entry.mode != row.mode {
             return Err(Status::InvalidOperation.error());
         }
@@ -834,7 +852,7 @@ impl MetadataManager {
             }
             _ => return Err(Status::InvalidParameter.error()),
         };
-        directory.set_mode(op.id, row.mode, None);
+        self.set_mode(op.id, row.mode, None);
         Ok((row.parent, entry.provider))
     }
 
@@ -870,12 +888,11 @@ impl MetadataManager {
                 if existing.mode != ProviderMode::Stale || existing.name != row.name {
                     return Err(Status::InvalidParameter.error());
                 }
-                let directory = self.directory()?;
-                let provider = directory.entry(id)?.provider;
+                let provider = self.entry(id)?.provider;
                 existing.mode = ProviderMode::Active;
                 existing.create_lsn = row.create_lsn;
                 existing.delete_lsn = -1;
-                directory.set_mode(id, ProviderMode::Active, None);
+                self.set_mode(id, ProviderMode::Active, None);
                 Some(provider)
             } else {
                 None

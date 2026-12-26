@@ -1,23 +1,25 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-//! Transactional registration, registry replay, checkpoints and volatile copy.
+//! StateManager provider map, registry replay, checkpoints and copy.
 //! StateManager.cpp:217-960,2092-2420,4074-4530,5264-5425.
 use super::{
-    logging_replicator::{CleanupEntry, LoggingReplicator},
     metadata_manager::{Change, LockKind, MetadataManager, RegistryLock},
     provider::{
         CopiedMetadata, LocalStateCallbacks, ProviderMode, RegistryCallbacks, RegistryMetadata,
     },
+    StateManager,
+};
+use crate::kernel::{
+    logging_replicator::{CleanupEntry, ProcessingRole},
     registry_codec::{self, ApplyType, InsertRedo, Metadata, RegistryOperation, RegistryPacket},
-    state_manager::StateManager,
     status::Status,
     transaction::{own, KernelTransaction},
 };
 use crate::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex, OnceLock, Weak},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -53,26 +55,9 @@ impl IStateProviderEnumerator for Enumerator {
         Ok(next < self.entries.len())
     }
 }
-pub(crate) struct Registry {
-    weak: Weak<Self>,
-    change_handler: Mutex<Option<Arc<dyn IStateManagerChangeHandler>>>,
-    state_manager: OnceLock<Weak<StateManager>>,
-    pub(super) metadata: Arc<MetadataManager>,
-    pub(super) durable: OnceLock<Arc<DurableRegistry>>,
-    #[cfg(test)]
-    events: Mutex<Vec<&'static str>>,
-    #[cfg(test)]
-    remove_discovery_pause: Mutex<
-        Option<(
-            super::version::Completion<()>,
-            super::version::Completion<()>,
-        )>,
-    >,
-}
-
-pub(super) struct DurableRegistry {
-    pub(super) files: Mutex<Option<storage::StateManagerCheckpoint>>,
-    pub(super) marked: Mutex<Option<(storage::PhysicalRecord, bool)>>,
+pub(in crate::kernel) struct DurableRegistry {
+    pub(in crate::kernel) files: Mutex<Option<storage::StateManagerCheckpoint>>,
+    pub(in crate::kernel) marked: Mutex<Option<(storage::PhysicalRecord, bool)>>,
 }
 
 impl DurableRegistry {
@@ -115,30 +100,11 @@ impl IOperationDataStream for Frames {
         Ok(())
     }
 }
-impl Registry {
-    pub(crate) fn new(
-        metadata: Option<Vec<Metadata>>,
-        providers: &[(i64, Arc<dyn IStateProvider2>)],
-    ) -> Result<Arc<Self>> {
-        let metadata = MetadataManager::new(metadata, providers)?;
-        Ok(Arc::new_cyclic(|weak| Self {
-            weak: weak.clone(),
-            change_handler: Mutex::default(),
-            state_manager: OnceLock::new(),
-            durable: OnceLock::new(),
-            #[cfg(test)]
-            remove_discovery_pause: Mutex::new(None),
-            metadata,
-            #[cfg(test)]
-            events: Mutex::new(Vec::new()),
-        }))
-    }
-    pub(super) fn bind_state_manager(&self, manager: &Arc<StateManager>) {
-        self.state_manager
-            .set(Arc::downgrade(manager))
-            .expect("new state manager");
-    }
-    pub(super) fn set_change_handler(&self, handler: Option<Arc<dyn IStateManagerChangeHandler>>) {
+impl StateManager {
+    pub(in crate::kernel) fn set_change_handler(
+        &self,
+        handler: Option<Arc<dyn IStateManagerChangeHandler>>,
+    ) {
         let _previous = std::mem::replace(&mut *self.change_handler.lock().unwrap(), handler);
     }
     pub(super) fn notify_rebuilt(
@@ -147,7 +113,7 @@ impl Registry {
     ) -> Result<()> {
         let handler = self.change_handler.lock().unwrap().clone();
         if let Some(handler) = handler {
-            let source = self.state_manager()?.replicator()?;
+            let source = self.replicator()?;
             handler.on_rebuilt(source.as_ref(), Enumerator::snapshot(entries()?).as_ref())?;
         }
         Ok(())
@@ -164,7 +130,7 @@ impl Registry {
         }
         let handler = self.change_handler.lock().unwrap().clone();
         if let Some(handler) = handler {
-            let source = self.state_manager()?.replicator()?;
+            let source = self.replicator()?;
             let tx = KernelTransaction::for_notification(transaction)?;
             let provider = provider()?;
             let name = provider.get_name();
@@ -178,18 +144,6 @@ impl Registry {
             }
         }
         Ok(())
-    }
-    fn logging(&self) -> Result<Arc<LoggingReplicator>> {
-        self.metadata.directory()?.manager()
-    }
-    fn state_manager(&self) -> Result<Arc<StateManager>> {
-        self.state_manager
-            .get()
-            .and_then(Weak::upgrade)
-            .ok_or_else(|| Status::ObjectClosed.error())
-    }
-    fn shared(&self) -> Arc<Self> {
-        self.weak.upgrade().unwrap()
     }
     pub(crate) fn rows(&self) -> Vec<Metadata> {
         self.metadata.rows()
@@ -222,7 +176,7 @@ impl Registry {
         transaction: &dyn Transaction,
         name: &str,
     ) -> Result<(Arc<dyn ITransactionalReplicator>, CleanupEntry)> {
-        let replicator = self.state_manager()?.replicator()?;
+        let replicator = self.replicator()?;
         let logging = self.logging()?;
         let activity = logging.cleanup_entry()?;
         Self::validate_name(name)?;
@@ -237,22 +191,11 @@ impl Registry {
             .lookup_metadata(name)
             .map(|(_, provider)| provider)
     }
-    pub(crate) fn enumerator(
-        &self,
-        directory: &super::provider::ProviderDirectory,
-        parents_only: bool,
-    ) -> Result<Arc<dyn IStateProviderEnumerator>> {
-        Ok(Enumerator::snapshot(self.entries(directory, parents_only)?))
-    }
-    fn entries(
-        &self,
-        directory: &super::provider::ProviderDirectory,
-        parents_only: bool,
-    ) -> Result<Vec<StateProviderEntry>> {
+    fn entries(&self, parents_only: bool) -> Result<Vec<StateProviderEntry>> {
         self.rows()
             .into_iter()
             .filter(|row| row.mode == ProviderMode::Active && (!parents_only || row.parent == 0))
-            .map(|row| Ok((row.name, directory.entry(row.id)?.provider)))
+            .map(|row| Ok((row.name, self.metadata.entry(row.id)?.provider)))
             .collect()
     }
     fn new_row(
@@ -278,7 +221,6 @@ impl Registry {
         root: Arc<dyn IStateProvider2>,
         parent: i64,
     ) -> Result<Vec<(Metadata, Arc<dyn IStateProvider2>)>> {
-        let manager = self.state_manager()?;
         let mut queue = std::collections::VecDeque::from([root]);
         let mut children = BTreeMap::new();
         let mut visited = BTreeSet::new();
@@ -302,7 +244,7 @@ impl Registry {
                     parent,
                 );
                 row.validate()?;
-                let child = manager.create_provider(&row)?;
+                let child = self.create_provider(&row)?;
                 captured += 1;
                 queue.push_back(child.clone());
                 // Native GetChildren constructs with initialization, but AddSingle
@@ -352,7 +294,7 @@ impl Registry {
                 };
             match result {
                 Ok(()) => return Ok(()),
-                Err(error) if super::status::retryable(&error) => {
+                Err(error) if crate::kernel::status::retryable(&error) => {
                     if timeout.is_some_and(|timeout| start.elapsed() > timeout) {
                         return Err(Status::Timeout.error());
                     }
@@ -416,7 +358,37 @@ impl Registry {
         self.add_single(transaction, row, provider, false, timeout, cancellation)
             .await
     }
-    pub(crate) fn add(
+    fn readable(&self) -> Result<()> {
+        let logging = self.logging()?;
+        logging.gate()?;
+        if logging.faults.is_closing() {
+            return Err(Status::ObjectClosed.error());
+        }
+        let source = self.replicator()?;
+        let status = source.get_stateful_partition().get_read_status()?;
+        if status == ServicePartitionAccessStatus::Granted
+            || (logging.get_role() == ReplicaRole::ActiveSecondary && source.get_is_readable())
+        {
+            Ok(())
+        } else {
+            Err(Status::NotReadable.error())
+        }
+    }
+}
+
+impl IStateProviderMap for StateManager {
+    fn get(&self, name: &str) -> Result<Arc<dyn IStateProvider2>> {
+        let _activity = self.logging()?.cleanup_entry()?;
+        Self::validate_name(name)?;
+        self.readable()?;
+        self.lookup(name)
+    }
+    fn create_enumerator(&self, parents_only: bool) -> Result<Arc<dyn IStateProviderEnumerator>> {
+        let _activity = self.logging()?.cleanup_entry()?;
+        self.readable()?;
+        Ok(Enumerator::snapshot(self.entries(parents_only)?))
+    }
+    fn add(
         &self,
         transaction: Arc<dyn Transaction>,
         name: String,
@@ -424,21 +396,21 @@ impl Registry {
         initialization: Option<OperationData>,
         timeout: Option<Duration>,
         cancellation: Cancellation,
-    ) -> ApiFuture<'static, ()> {
-        let registry = self.shared();
+    ) -> ApiFuture<'_, ()> {
+        let manager = self.shared();
         own(Box::pin(async move {
-            let (_replicator, _activity) = registry.write_entry(transaction.as_ref(), &name)?;
+            let (_replicator, _activity) = manager.write_entry(transaction.as_ref(), &name)?;
             let mut row = Self::new_row(
-                registry.metadata.next_id()?,
+                manager.metadata.next_id()?,
                 name,
                 type_name,
                 initialization,
                 0,
             );
             row.validate()?;
-            let provider = registry.state_manager()?.create_provider(&row)?;
-            let mut children = registry.children(provider.clone(), row.id)?;
-            let lock = registry
+            let provider = manager.create_provider(&row)?;
+            let mut children = manager.children(provider.clone(), row.id)?;
+            let lock = manager
                 .metadata
                 .acquire(
                     &row.name,
@@ -455,7 +427,7 @@ impl Registry {
             for (child, _) in &mut children {
                 child.parent = row.id;
             }
-            registry
+            manager
                 .add_tree(
                     &transaction,
                     row,
@@ -467,7 +439,7 @@ impl Registry {
                 .await
         }))
     }
-    pub(crate) fn get_or_add(
+    fn get_or_add(
         &self,
         transaction: Arc<dyn Transaction>,
         name: String,
@@ -475,12 +447,12 @@ impl Registry {
         initialization: Option<OperationData>,
         timeout: Option<Duration>,
         cancellation: Cancellation,
-    ) -> ApiFuture<'static, GetOrAddResult> {
-        let registry = self.shared();
+    ) -> ApiFuture<'_, GetOrAddResult> {
+        let manager = self.shared();
         own(Box::pin(async move {
-            let (replicator, _activity) = registry.write_entry(transaction.as_ref(), &name)?;
-            let id = registry.metadata.next_id()?;
-            let lock = registry
+            let (_replicator, _activity) = manager.write_entry(transaction.as_ref(), &name)?;
+            let id = manager.metadata.next_id()?;
+            let lock = manager
                 .metadata
                 .acquire(
                     &name,
@@ -490,7 +462,7 @@ impl Registry {
                     timeout,
                 )
                 .await?;
-            match replicator.get(&name) {
+            match manager.get(&name) {
                 Ok(provider) => {
                     MetadataManager::retain_lock(transaction.as_ref(), &lock)?;
                     return Ok(GetOrAddResult {
@@ -500,12 +472,12 @@ impl Registry {
                 }
                 Err(error) if Status::NameDoesNotExist.matches(&error) => {}
                 Err(error) => {
-                    registry.metadata.release(&lock, false)?;
+                    manager.metadata.release(&lock, false)?;
                     return Err(error);
                 }
             }
-            registry.metadata.release(&lock, false)?;
-            let lock = registry
+            manager.metadata.release(&lock, false)?;
+            let lock = manager
                 .metadata
                 .acquire(
                     &name,
@@ -516,7 +488,7 @@ impl Registry {
                 )
                 .await?;
             MetadataManager::retain_lock(transaction.as_ref(), &lock)?;
-            match replicator.get(&name) {
+            match manager.get(&name) {
                 Ok(provider) => {
                     return Ok(GetOrAddResult {
                         state_provider: provider,
@@ -528,9 +500,9 @@ impl Registry {
             }
             let row = Self::new_row(lock.id(), name, type_name, initialization, 0);
             row.validate()?;
-            let provider = registry.state_manager()?.create_provider(&row)?;
-            let children = registry.children(provider.clone(), row.id)?;
-            registry
+            let provider = manager.create_provider(&row)?;
+            let children = manager.children(provider.clone(), row.id)?;
+            manager
                 .add_tree(
                     &transaction,
                     row,
@@ -546,35 +518,35 @@ impl Registry {
             })
         }))
     }
-    pub(crate) fn remove(
+    fn remove(
         &self,
         transaction: Arc<dyn Transaction>,
         name: String,
         timeout: Option<Duration>,
         cancellation: Cancellation,
-    ) -> ApiFuture<'static, ()> {
-        let registry = self.shared();
+    ) -> ApiFuture<'_, ()> {
+        let manager = self.shared();
         own(Box::pin(async move {
-            let (_replicator, _activity) = registry.write_entry(transaction.as_ref(), &name)?;
-            let (root, provider) = registry.metadata.lookup_metadata(&name)?;
+            let (_replicator, _activity) = manager.write_entry(transaction.as_ref(), &name)?;
+            let (root, provider) = manager.metadata.lookup_metadata(&name)?;
             #[cfg(test)]
             {
-                let pause = registry.remove_discovery_pause.lock().unwrap().take();
+                let pause = manager.remove_discovery_pause.lock().unwrap().take();
                 if let Some((entered, release)) = pause {
                     entered.complete(Ok(()));
                     release.wait().await.as_ref().clone()?;
                 }
             }
-            let children = registry.children(provider, root.id)?;
+            let children = manager.children(provider, root.id)?;
             // StateManager RemoveAsync946–960: parent first, THEN children.
             for child_name in std::iter::once(name).chain(children.into_iter().map(|(r, _)| r.name))
             {
-                let row = registry
+                let row = manager
                     .rows()
                     .into_iter()
                     .find(|r| r.mode == ProviderMode::Active && r.name == child_name)
                     .ok_or_else(|| Status::NameDoesNotExist.error())?;
-                let lock = registry
+                let lock = manager
                     .metadata
                     .acquire(
                         &child_name,
@@ -587,10 +559,9 @@ impl Registry {
                 MetadataManager::retain_lock(transaction.as_ref(), &lock)?;
                 // Native RemoveSingle4365–4429 refreshes the WHOLE metadata
                 // object under the acquired write lock, including its new ID.
-                let (row, current) = registry.metadata.lookup_metadata(&child_name)?;
+                let (row, current) = manager.metadata.lookup_metadata(&child_name)?;
                 {
-                    let state = registry.state_manager()?;
-                    let mut entries = state.directory.entries.lock().unwrap();
+                    let mut entries = manager.metadata.entries.lock().unwrap();
                     let entry = entries
                         .get_mut(&row.id)
                         .ok_or_else(|| Status::NameDoesNotExist.error())?;
@@ -603,26 +574,26 @@ impl Registry {
                     .prepare_for_remove(transaction.clone(), cancellation.clone())
                     .await?;
                 let metadata = row.remove_data()?;
-                registry
+                manager
                     .replicate(transaction.clone(), metadata, None, timeout, &cancellation)
                     .await?;
             }
             Ok(())
         }))
     }
+}
+impl StateManager {
     #[cfg(test)]
     pub(crate) fn events(&self) -> Vec<&'static str> {
         self.events.lock().unwrap().clone()
     }
     async fn copy_row(&self, row: Metadata, copy: bool) -> Result<Vec<CopiedMetadata>> {
         self.metadata.observe_id(row.id);
-        let manager = self.state_manager()?;
-        let directory = &manager.directory;
-        let existing = directory.entries.lock().unwrap().get(&row.id).cloned();
+        let existing = self.metadata.entries.lock().unwrap().get(&row.id).cloned();
         if let Some(entry) = existing {
             // Native full-copy resurrection reuses the retained object and begins
             // it without another Open/Recover/role; deleted objects remain retained.
-            directory.set_mode(row.id, row.mode, None);
+            self.metadata.set_mode(row.id, row.mode, None);
             self.metadata.restore_row(&row)?;
             if copy && row.mode == ProviderMode::Active {
                 entry.provider.begin_setting_current_state().await?;
@@ -632,20 +603,20 @@ impl Registry {
                 mode: row.mode,
             }]);
         }
-        let provider = manager.create_provider(&row)?;
-        manager.install(row, provider, copy).await
+        let provider = self.create_provider(&row)?;
+        self.install(row, provider, copy).await
     }
     pub(crate) async fn cleanup_before(&self, safe: i64) -> Result<()> {
         // StateManager5301–5425 is sequential, retiring each successful object
         // immediately. A later failure must not leave earlier closed objects in
         // the deleted list, nor remove cleanup ownership before actual Close.
         for id in self.metadata.obsolete(safe) {
-            self.state_manager()?.retire(id).await?;
+            self.retire(id).await?;
         }
         Ok(())
     }
 }
-impl LocalStateCallbacks for Registry {
+impl LocalStateCallbacks for StateManager {
     fn prepare(&self, _: i64, metadata: &[RegistryMetadata]) -> Result<()> {
         self.metadata.prepare(metadata)?;
         #[cfg(test)]
@@ -684,7 +655,7 @@ impl LocalStateCallbacks for Registry {
             self.cleanup_before(safe).await
         })
     }
-    fn get_current_state(
+    fn get_local_state(
         &self,
         _: i64,
         _: &[RegistryMetadata],
@@ -717,18 +688,18 @@ impl LocalStateCallbacks for Registry {
         true
     }
     fn set(&self, _: i64, data: OperationData) -> ApiFuture<'_, Vec<CopiedMetadata>> {
-        let registry = self.shared();
+        let manager = self.shared();
         own(Box::pin(async move {
             match registry_codec::decode_copy(&data)? {
                 RegistryPacket::Version => {
-                    registry.metadata.accept_version()?;
+                    manager.metadata.accept_version()?;
                     Ok(Vec::new())
                 }
                 RegistryPacket::Metadata(rows) => {
-                    registry.metadata.accept_rows(&rows)?;
+                    manager.metadata.accept_rows(&rows)?;
                     let mut result = Vec::new();
                     for row in rows {
-                        result.extend(registry.copy_row(row, true).await?);
+                        result.extend(manager.copy_row(row, true).await?);
                     }
                     Ok(result)
                 }
@@ -742,11 +713,11 @@ impl LocalStateCallbacks for Registry {
             }
             #[cfg(test)]
             self.events.lock().unwrap().push("registry-end");
-            self.notify_rebuilt(|| self.entries(self.metadata.directory()?.as_ref(), true))
+            self.notify_rebuilt(|| self.entries(true))
         })
     }
 }
-impl RegistryCallbacks for Registry {
+impl RegistryCallbacks for StateManager {
     fn preflight(
         &self,
         metadata: Option<&OperationData>,
@@ -755,13 +726,13 @@ impl RegistryCallbacks for Registry {
         let op =
             RegistryOperation::decode(metadata.ok_or_else(|| Status::InvalidParameter.error())?)?;
         if let Change::Insert(insert) = Change::decode(op, data, -1)? {
-            if self.logging()?.role() == super::logging_replicator::ProcessingRole::Primary {
+            if self.logging()?.role() == ProcessingRole::Primary {
                 self.metadata.validate_insert(&insert)?;
             }
         }
         Ok(())
     }
-    fn apply(
+    fn apply_local(
         &self,
         lsn: i64,
         transaction: Arc<dyn TransactionBase>,
@@ -842,7 +813,7 @@ impl RegistryCallbacks for Registry {
             Ok(Some(lock as Arc<dyn OperationContext>))
         })
     }
-    fn unlock(&self, context: &dyn OperationContext) -> Result<()> {
+    fn unlock_local(&self, context: &dyn OperationContext) -> Result<()> {
         let lock = (context as &dyn std::any::Any)
             .downcast_ref::<RegistryLock>()
             .ok_or_else(|| Status::InvalidParameter.error())?;
@@ -858,7 +829,7 @@ impl Change {
             ApplyType::Insert => {
                 let redo =
                     InsertRedo::decode(data.ok_or_else(|| Status::InvalidParameter.error())?)?;
-                let mut row = Registry::new_row(
+                let mut row = StateManager::new_row(
                     op.id,
                     op.name,
                     redo.type_name,
@@ -873,7 +844,7 @@ impl Change {
     }
 }
 
-impl Registry {
+impl StateManager {
     async fn apply_change(
         &self,
         change: Change,
@@ -895,7 +866,7 @@ impl Registry {
                     }
                     ApplyContext::SecondaryRedo => self.secondary_insert(row).await?,
                     ApplyContext::RecoveryRedo => {
-                        return self.state_manager()?.recover_insert(row, transaction).await
+                        return self.recover_insert(row, transaction).await
                     }
                     _ => return Err(Status::NotImplemented.error()),
                 }
@@ -903,29 +874,27 @@ impl Registry {
             }
         };
         self.notify_change(transaction, action, parent, || {
-            Ok(self.metadata.directory()?.entry(id)?.provider)
+            Ok(self.metadata.entry(id)?.provider)
         })
     }
     async fn primary_insert(&self, row: Metadata, transaction: i64) -> Result<()> {
-        let manager = self.state_manager()?;
         let provider = self.metadata.pending_provider(&row, transaction)?;
         let Some(provider) = provider else {
             // Preinitialized source fixtures may replay an existing insertion.
             let _ = self.copy_row(row, false).await?;
             return Ok(());
         };
-        manager.install(row, provider, false).await?;
+        self.install(row, provider, false).await?;
         Ok(())
     }
     async fn secondary_insert(&self, row: Metadata) -> Result<()> {
-        let manager = self.state_manager()?;
         let id = row.id;
         let retained = self.metadata.resurrect(&row)?;
         if let Some(provider) = retained {
-            manager.resurrect(&provider).await?;
+            self.resurrect(&provider).await?;
         } else {
-            let provider = manager.create_provider(&row)?;
-            manager.install(row, provider, false).await?;
+            let provider = self.create_provider(&row)?;
+            self.install(row, provider, false).await?;
         }
         self.metadata.observe_id(id);
         Ok(())

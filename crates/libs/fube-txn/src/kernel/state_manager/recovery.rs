@@ -4,7 +4,7 @@
 //! StateManager.cpp:2421-2750,2982-3060,3160-3210,3462-3482,3524-3584.
 //! Hosted and standalone State Managers share checkpoint restoration and redo.
 
-use super::{Metadata, Provider, ProviderDirectory, ProviderMode, Registry, StateManager};
+use super::{Metadata, MetadataManager, Provider, ProviderMode, StateManager};
 use crate::{
     kernel::{operation_processor::OperationProcessor, registry_codec::ApplyType},
     storage::{CheckpointFiles, RecoveryPlan, StateManagerCheckpoint},
@@ -38,13 +38,9 @@ impl RecoveredProviders {
     ) -> Result<Self> {
         let work_folder = directory.canonicalize()?;
         let checkpoint = StateManagerCheckpoint::recover(&work_folder, partition, replica, plan)?;
-        let registry = Registry::new(Some(checkpoint.metadata().to_vec()), &[])?;
-        let directory = ProviderDirectory::preinitialized([], Some(registry.clone()))?;
-        registry.metadata.bind(&directory);
         let manager = StateManager::new(
             Arc::downgrade(&replicator),
-            registry,
-            directory,
+            MetadataManager::new(Some(checkpoint.metadata().to_vec()), &[])?,
             Some(factory),
             Default::default(),
             (partition, replica),
@@ -64,12 +60,12 @@ impl RecoveredProviders {
 
     /// Lookup by active URI in the recovered map, excluding soft deletes.
     pub fn get(&self, name: &str) -> Result<Arc<dyn IStateProvider2>> {
-        self.manager.registry.lookup(name)
+        self.manager.lookup(name)
     }
 
     /// Snapshot after redo, including retained deleted rows.
     pub fn metadata(&self) -> Vec<Metadata> {
-        self.manager.registry.rows()
+        self.manager.rows()
     }
 
     /// Close all opened objects, falling back to Abort on a failed Close.
@@ -93,7 +89,7 @@ impl StateManager {
             self.identity.0,
             self.identity.1,
         )?;
-        self.registry.metadata.restore(rows)?;
+        self.metadata.restore(rows)?;
         let mut worker = self.worker.clone();
         worker.removing_state = true;
         self.restore_checkpoint(false, files.current()?.is_some(), &worker)
@@ -111,7 +107,7 @@ impl StateManager {
             self.identity.1,
             plan,
         )?;
-        self.registry.metadata.restore(files.metadata().to_vec())?;
+        self.metadata.restore(files.metadata().to_vec())?;
         Ok(files)
     }
 
@@ -146,16 +142,12 @@ impl StateManager {
         for batch in plan.commits() {
             let batch = batch?;
             if let Some(id) = batch.covered_transaction() {
-                OperationProcessor::notify_covered_commit(&self.directory, id)?;
+                OperationProcessor::notify_covered_commit(self, id)?;
                 continue;
             }
-            OperationProcessor::process_streamed_batch(
-                &self.directory,
-                ApplyContext::RecoveryRedo,
-                batch,
-            )
-            .await?;
-            if self.registry.metadata.has_staged() {
+            OperationProcessor::process_streamed_batch(self, ApplyContext::RecoveryRedo, batch)
+                .await?;
+            if self.metadata.has_staged() {
                 return Err(Error::InvalidInput(
                     "incomplete recovered provider hierarchy",
                 ));
@@ -183,7 +175,7 @@ impl StateManager {
         rebuilt: bool,
         worker: &ProviderWorker,
     ) -> Result<()> {
-        let mut rows = self.registry.rows();
+        let mut rows = self.rows();
         rows.sort_by(|a, b| b.name.encode_utf16().cmp(a.name.encode_utf16()));
         let mut tree = Vec::new();
         for (_, row) in Self::initialization_order(&rows) {
@@ -197,7 +189,7 @@ impl StateManager {
         // StateManager.cpp:3576. Subscribers can attach provider handlers
         // before the providers themselves open and recover.
         if rebuilt {
-            self.registry.notify_rebuilt(|| {
+            self.notify_rebuilt(|| {
                 Ok(tree
                     .iter()
                     .filter(|(row, _)| row.parent == 0 && row.mode == ProviderMode::Active)
@@ -214,18 +206,16 @@ impl StateManager {
         if !worker.is_removing_state() {
             let metadata = tree
                 .iter()
-                .map(
-                    |(row, provider)| crate::kernel::provider::RegistryMetadata {
-                        id: row.id,
-                        name: row.name.clone(),
-                        mode: row.mode,
-                        provider: provider.clone(),
-                    },
-                )
+                .map(|(row, provider)| super::provider::RegistryMetadata {
+                    id: row.id,
+                    name: row.name.clone(),
+                    mode: row.mode,
+                    provider: provider.clone(),
+                })
                 .collect::<Vec<_>>();
-            self.registry.metadata.prepare(&metadata)?;
-            self.registry.metadata.publish();
-            self.directory.restore_checkpoint_metadata(metadata);
+            self.metadata.prepare(&metadata)?;
+            self.metadata.publish();
+            self.restore_checkpoint_metadata(metadata);
         }
         tree.retain(|(row, _)| row.mode == ProviderMode::Active);
         if complete {
@@ -246,14 +236,13 @@ impl StateManager {
         row: Metadata,
         transaction: &dyn TransactionBase,
     ) -> Result<()> {
-        Registry::validate_name(&row.name)?;
-        let metadata = &self.registry.metadata;
+        Self::validate_name(&row.name)?;
+        let metadata = &self.metadata;
         metadata.check_recovery_insert(&row)?;
         for (row, provider) in self.stage_recovered(row, &self.worker)? {
-            self.registry
-                .notify_change(transaction, ApplyType::Insert, row.parent, || {
-                    Ok(provider.clone())
-                })?;
+            self.notify_change(transaction, ApplyType::Insert, row.parent, || {
+                Ok(provider.clone())
+            })?;
             self.open_tracked(&row, &provider, Cancellation::default())
                 .await?;
             metadata.observe_id(row.id);

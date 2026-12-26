@@ -12,17 +12,16 @@ use super::{
     log_truncation_manager::LogTruncationManager,
     logging_replicator::LoggingReplicator,
     memory_log::Checkpoint,
-    provider::ProviderDirectory,
     record::InformationEvent,
-    registry::{Registry, RegistrySettings},
     runtime_lower::RuntimeLower,
     secondary_drain_manager::SecondaryDrainManager,
-    state_manager::StateManager,
+    state_manager::{MetadataManager, RegistrySettings, StateManager},
     status::Status,
     transaction::{own, RetryRuntime},
     version::Completion,
 };
 use crate::{
+    internal::IStateProviderManager,
     storage::{AsyncPhysicalLogWriter, PhysicalLogReader, Recovery},
     ApiFuture, Cancellation, Epoch, Error, FaultType, IDataLossHandler, IStateProvider2,
     IStatefulPartition, LogSettings, ReplicaRole, Result, RuntimeStorage,
@@ -150,17 +149,22 @@ impl TransactionalReplicator {
                 "durable Open requires a factory and an empty registry",
             ));
         }
-        let registry = Registry::new(metadata, &config.providers)?;
-        let directory = ProviderDirectory::preinitialized(
-            config.providers.iter().cloned(),
-            Some(registry.clone()),
-        )?;
-        registry.metadata.bind(&directory);
-        directory.set_local_callbacks(registry.clone());
+        let metadata = MetadataManager::new(metadata, &config.providers)?;
         let identity = (native.identity().partition_id, native.identity().replica_id);
         Ok(Arc::new_cyclic(|weak: &Weak<Self>| {
+            let state_manager = StateManager::new(
+                weak.clone(),
+                metadata,
+                factory,
+                crate::ProviderWorker {
+                    execution: Some(native.execution()),
+                    ..Default::default()
+                },
+                identity,
+                StateManager::replica_folder(&config.work_folder, identity),
+            );
             let logging = LoggingReplicator::fresh(
-                directory.clone(),
+                state_manager.clone(),
                 Arc::new(RetryRuntime::default()),
                 Some(weak.clone()),
             );
@@ -172,18 +176,7 @@ impl TransactionalReplicator {
                 #[cfg(test)]
                 copy_selection_pause: Mutex::new(None),
                 secondary: SecondaryDrainManager::new(logging.clone()),
-                state_manager: StateManager::new(
-                    weak.clone(),
-                    registry,
-                    directory,
-                    factory,
-                    crate::ProviderWorker {
-                        execution: Some(native.execution()),
-                        ..Default::default()
-                    },
-                    identity,
-                    StateManager::replica_folder(&config.work_folder, identity),
-                ),
+                state_manager,
                 logging,
                 partition,
                 opened: AtomicBool::new(false),
@@ -411,7 +404,7 @@ impl TransactionalReplicator {
         let storage = DurableLog {
             writer: AsyncPhysicalLogWriter::resume(container, stream).await?,
             completed,
-            registry: state.registry.clone(),
+            state_manager: state.clone(),
             files,
             checkpoints: self.checkpoints().clone(),
             vector,

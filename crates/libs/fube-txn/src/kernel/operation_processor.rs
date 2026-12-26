@@ -8,8 +8,8 @@
 use super::{
     logging_replicator::{Activity, ProcessingRole},
     map::{RecordNode, TransactionMap},
-    provider::ProviderDirectory,
     record::RecordKind,
+    state_manager::StateManager,
     status::Status,
     transaction::KernelTransaction,
     version::VersionManager,
@@ -150,7 +150,7 @@ pub(super) type CommitCallback = Arc<dyn Fn(Arc<dyn crate::TransactionBase>) + S
 pub(super) struct OperationProcessor {
     replicator: Option<Weak<dyn ITransactionalReplicator>>,
     change_handler: Mutex<Option<Arc<dyn ITransactionChangeHandler>>>,
-    directory: Arc<ProviderDirectory>,
+    state_manager: Arc<StateManager>,
     map: Arc<TransactionMap>,
     role: Mutex<ProcessingRole>,
     last_barrier: Arc<AtomicI64>,
@@ -165,7 +165,7 @@ pub(super) struct OperationProcessor {
 // Recovery and rollback stream one operation at a time. Keep transaction
 // locks, not the decoded payloads, through the commit's last Unlock.
 struct StreamedContexts<'a> {
-    directory: &'a ProviderDirectory,
+    state_manager: &'a StateManager,
     role: ProcessingRole,
     pending: Vec<Applied>,
 }
@@ -181,10 +181,10 @@ impl StreamedContexts<'_> {
             .pending
             .iter_mut()
             .filter_map(|item| item.context.take());
-        let result = OperationProcessor::unlock_operations(self.directory, contexts, true);
+        let result = OperationProcessor::unlock_operations(self.state_manager, contexts, true);
         self.pending.clear();
         result.map_err(|error| {
-            self.directory
+            self.state_manager
                 .faults
                 .process_service_error(self.role, error)
         })
@@ -200,7 +200,7 @@ impl Drop for StreamedContexts<'_> {
 
 impl OperationProcessor {
     pub(super) fn new(
-        directory: Arc<ProviderDirectory>,
+        state_manager: Arc<StateManager>,
         map: Arc<TransactionMap>,
         role: ProcessingRole,
         tail: SequenceNumber,
@@ -211,7 +211,7 @@ impl OperationProcessor {
         Self {
             replicator,
             change_handler: Mutex::default(),
-            directory,
+            state_manager,
             map,
             role: Mutex::new(role),
             last_barrier,
@@ -248,15 +248,15 @@ impl OperationProcessor {
     }
 
     pub(super) fn notify_covered_commit(
-        directory: &ProviderDirectory,
+        state_manager: &StateManager,
         id: crate::TransactionId,
     ) -> Result<()> {
-        if let Some(manager) = directory.bound_manager() {
+        if let Some(manager) = state_manager.bound_manager() {
             manager
                 .operations
                 .notify_commit(|| Ok(KernelTransaction::replay_object(id)))
                 .map_err(|error| {
-                    directory
+                    state_manager
                         .faults
                         .process_service_error(ProcessingRole::Recovery, error)
                 })?;
@@ -286,7 +286,7 @@ impl OperationProcessor {
     }
 
     pub(super) async fn stable_permission(&self, lsn: i64) -> Result<()> {
-        let faults = &self.directory.faults;
+        let faults = &self.state_manager.faults;
         loop {
             let changed = faults.stability_changed.notified();
             if self.stable() >= lsn {
@@ -302,7 +302,7 @@ impl OperationProcessor {
     pub(super) fn advance_stable(&self, stable: i64) -> i64 {
         let previous = self.stable.fetch_max(stable, Ordering::AcqRel);
         self.map.remove_stable(stable);
-        self.directory.faults.stability_changed.notify_waiters();
+        self.state_manager.faults.stability_changed.notify_waiters();
         previous
     }
 
@@ -312,7 +312,12 @@ impl OperationProcessor {
             self.last_barrier
                 .store(activity.node.lsn(), Ordering::Release);
         }
-        let result = flush.and_then(|_| self.directory.faults.service_error().map_or(Ok(()), Err));
+        let result = flush.and_then(|_| {
+            self.state_manager
+                .faults
+                .service_error()
+                .map_or(Ok(()), Err)
+        });
         let prepared = activity.checkpoint_prepared.lock().unwrap().clone();
         if let Some(prepared) = prepared {
             activity.checkpoint_entered.complete(result);
@@ -342,7 +347,7 @@ impl OperationProcessor {
 
     pub(super) async fn process_logged_record(&self, activity: &Activity) {
         let role = self.role();
-        let faults = &self.directory.faults;
+        let faults = &self.state_manager.faults;
         let result = match faults.service_error() {
             Some(error) => Err(error),
             None => self
@@ -361,7 +366,7 @@ impl OperationProcessor {
     }
 
     pub(super) async fn process_streamed_batch(
-        directory: &ProviderDirectory,
+        state_manager: &StateManager,
         context: ApplyContext,
         batch: impl Iterator<Item = Result<RecoveryOperation>>,
     ) -> Result<()> {
@@ -371,7 +376,7 @@ impl OperationProcessor {
             _ => return Err(Status::InvalidOperation.error()),
         };
         let mut contexts = StreamedContexts {
-            directory,
+            state_manager,
             role,
             pending: Vec::new(),
         };
@@ -381,7 +386,7 @@ impl OperationProcessor {
             single = item.lsn == item.commit_lsn;
             let transaction = KernelTransaction::replay_object(item.transaction_id);
             let returned = Self::apply_operation(
-                directory,
+                state_manager,
                 context,
                 item.commit_lsn,
                 item.lsn,
@@ -394,7 +399,7 @@ impl OperationProcessor {
                 },
             )
             .await
-            .map_err(|error| directory.faults.process_service_error(role, error))?;
+            .map_err(|error| state_manager.faults.process_service_error(role, error))?;
             contexts.pending.push(Applied {
                 transaction,
                 context: returned,
@@ -403,7 +408,7 @@ impl OperationProcessor {
         let last = contexts.pending.last().map(|item| item.transaction.clone());
         contexts.unlock()?;
         if context == ApplyContext::RecoveryRedo {
-            if let (Some(last), Some(manager)) = (last, directory.bound_manager()) {
+            if let (Some(last), Some(manager)) = (last, state_manager.bound_manager()) {
                 // A multi-operation End has its own transaction, distinct
                 // from each decoded constituent passed to Apply.
                 manager
@@ -416,7 +421,7 @@ impl OperationProcessor {
                         end.set_commit_sequence_number(last.get_commit_sequence_number())?;
                         Ok(end)
                     })
-                    .map_err(|error| directory.faults.process_service_error(role, error))?;
+                    .map_err(|error| state_manager.faults.process_service_error(role, error))?;
             }
         }
         Ok(())
@@ -448,7 +453,7 @@ impl OperationProcessor {
                 _ => unreachable!("constituents exclude end"),
             };
             let returned = Self::apply_operation(
-                &self.directory,
+                &self.state_manager,
                 context,
                 node.lsn(),
                 constituent.lsn(),
@@ -463,7 +468,7 @@ impl OperationProcessor {
     }
 
     async fn apply_operation(
-        directory: &ProviderDirectory,
+        state_manager: &StateManager,
         context: ApplyContext,
         commit_lsn: SequenceNumber,
         operation_lsn: SequenceNumber,
@@ -480,14 +485,14 @@ impl OperationProcessor {
                 "primary transaction owner/commit LSN mismatch",
             ));
         }
-        directory
+        state_manager
             .apply(operation_lsn, transaction, context, metadata, data)
             .await
     }
 
     pub(super) fn unlock(&self, node: &Arc<RecordNode>) {
         if let Err(error) = self.unlock_contexts(node) {
-            self.directory
+            self.state_manager
                 .faults
                 .process_service_error(self.role(), error);
         }
@@ -503,7 +508,7 @@ impl OperationProcessor {
         if node.lsn() > self.map.covered_prefix() {
             let chain = node.constituents()?;
             Self::unlock_operations(
-                &self.directory,
+                &self.state_manager,
                 chain.iter().filter_map(|record| record.take_context()),
                 false,
             )?;
@@ -529,13 +534,13 @@ impl OperationProcessor {
     }
 
     fn unlock_operations(
-        directory: &ProviderDirectory,
+        state_manager: &StateManager,
         contexts: impl Iterator<Item = Arc<dyn OperationContext>>,
         drain_on_error: bool,
     ) -> Result<()> {
         let mut result = Ok(());
         for context in contexts {
-            result = result.and(directory.unlock(context.as_ref()));
+            result = result.and(state_manager.unlock(context.as_ref()));
             // Live records retain untouched slots. A streamed batch
             // has no other owner to release later contexts on failure.
             if result.is_err() && !drain_on_error {

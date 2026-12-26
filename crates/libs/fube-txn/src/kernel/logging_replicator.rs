@@ -14,10 +14,10 @@ use super::{
     log_records_dispatcher::LogRecordsDispatcher,
     map::{RecordNode, TransactionMap},
     operation_processor::{FaultState, OperationProcessor},
-    provider::ProviderDirectory,
     record::{InformationEvent, Record, RecordKind},
     replicated_log_manager::ReplicatedLogManager,
     runtime_lower::RuntimeLower,
+    state_manager::StateManager,
     status::{self, Status},
     transaction::{own, KernelTransaction, RetryRuntime},
     transaction_manager::TransactionManager,
@@ -195,7 +195,7 @@ pub(crate) struct LoggingReplicator {
     runtime: OnceLock<Arc<RuntimeLower>>,
     checkpoints: OnceLock<Arc<CheckpointManager>>,
     pub(super) transactions: TransactionManager,
-    pub(crate) directory: Arc<ProviderDirectory>,
+    pub(crate) state_manager: Arc<StateManager>,
     pub(crate) map: Arc<TransactionMap>,
     pub(crate) versions: VersionManager,
     pub(crate) faults: Arc<FaultState>,
@@ -215,17 +215,17 @@ impl LoggingReplicator {
     /// 286–336). Physical bootstrap and primary election are not synthesized here.
     #[cfg(test)]
     pub(crate) fn established(
-        directory: Arc<ProviderDirectory>,
+        state_manager: Arc<StateManager>,
         lower: Arc<ControlledLower>,
         role: ProcessingRole,
         covered_prefix: SequenceNumber,
         retry: Arc<RetryRuntime>,
     ) -> Arc<Self> {
-        Self::with_tail(directory, lower, role, covered_prefix, retry, 1, None)
+        Self::with_tail(state_manager, lower, role, covered_prefix, retry, 1, None)
     }
 
     fn with_tail(
-        directory: Arc<ProviderDirectory>,
+        state_manager: Arc<StateManager>,
         #[cfg(test)] lower: Arc<ControlledLower>,
         role: ProcessingRole,
         covered_prefix: SequenceNumber,
@@ -235,13 +235,13 @@ impl LoggingReplicator {
     ) -> Arc<Self> {
         let map = Arc::new(TransactionMap::new(covered_prefix));
         let operations = Arc::new(OperationProcessor::new(
-            directory.clone(),
+            state_manager.clone(),
             map.clone(),
             role,
             tail,
             replicator.clone(),
         ));
-        let faults = directory.faults.clone();
+        let faults = state_manager.faults.clone();
         let manager = Arc::new_cyclic(|self_weak| Self {
             #[cfg(test)]
             flush_extracted: Mutex::new(None),
@@ -251,7 +251,7 @@ impl LoggingReplicator {
             runtime: OnceLock::new(),
             checkpoints: OnceLock::new(),
             transactions: TransactionManager::new(self_weak.clone(), retry),
-            directory: directory.clone(),
+            state_manager: state_manager.clone(),
             map,
             versions: operations.versions.clone(),
             faults,
@@ -278,7 +278,7 @@ impl LoggingReplicator {
             #[cfg(test)]
             unregister_error: Mutex::new(None),
         });
-        directory.bind(Arc::downgrade(&manager), role);
+        state_manager.bind_logging(Arc::downgrade(&manager));
         manager
     }
 
@@ -311,8 +311,6 @@ impl LoggingReplicator {
         };
         self.operations.set_role(processing);
         *self.replica_role.lock().unwrap() = role;
-        self.directory
-            .bind(Arc::downgrade(&self.shared()), processing);
     }
     pub(crate) fn memory(&self) -> Option<Arc<Mutex<super::memory_log::MemoryLog>>> {
         self.log.inner.memory()
@@ -329,12 +327,12 @@ impl LoggingReplicator {
         self.log.physical_truncate(position)
     }
     pub(super) fn fresh(
-        directory: Arc<ProviderDirectory>,
+        state_manager: Arc<StateManager>,
         retry: Arc<RetryRuntime>,
         replicator: Option<Weak<dyn ITransactionalReplicator>>,
     ) -> Arc<Self> {
         let manager = Self::with_tail(
-            directory,
+            state_manager,
             #[cfg(test)]
             Arc::new(ControlledLower::new(2)),
             ProcessingRole::Recovery,
@@ -720,7 +718,8 @@ impl LoggingReplicator {
             ..
         } = &record.kind
         {
-            self.directory.preflight_record(metadata, redo.as_ref())?;
+            self.state_manager
+                .preflight_record(metadata, redo.as_ref())?;
         }
         Ok(())
     }
@@ -878,7 +877,7 @@ impl LoggingReplicator {
                 if matches!(node.record().kind, RecordKind::Operation { .. }) {
                     if let Some(context) = node.take_context() {
                         let _ = crate::internal::IStateProviderManager::unlock(
-                            self.directory.as_ref(),
+                            self.state_manager.as_ref(),
                             context.as_ref(),
                         );
                     }
@@ -952,7 +951,7 @@ impl ITransactionManager for LoggingReplicator {
         let _activity = self.cleanup_entry()?;
         // TransactionalReplicator.cpp:626–635 masks inner cleanup failure.
         let _ = self
-            .directory
+            .state_manager
             .single_operation_transaction_abort_unlock(provider, context);
         Ok(())
     }
@@ -962,7 +961,7 @@ impl ITransactionManager for LoggingReplicator {
         id: TransactionId,
     ) -> Result<()> {
         let _activity = self.cleanup_entry()?;
-        self.directory
+        self.state_manager
             .error_if_state_provider_is_not_registered(provider, id)
     }
     fn begin_transaction(
@@ -974,8 +973,7 @@ impl ITransactionManager for LoggingReplicator {
         provider: StateProviderId,
         context: Option<Arc<dyn OperationContext>>,
     ) -> Result<()> {
-        self.writable()?;
-        self.directory
+        self.state_manager
             .begin_transaction(transaction, provider, metadata, undo, redo, context)
     }
     fn begin_transaction_async(
@@ -987,11 +985,14 @@ impl ITransactionManager for LoggingReplicator {
         provider: StateProviderId,
         context: Option<Arc<dyn OperationContext>>,
     ) -> ApiFuture<'_, SequenceNumber> {
-        if let Err(error) = self.writable() {
-            return Box::pin(async move { Err(error) });
-        }
-        self.directory
-            .begin_transaction_async(transaction, provider, metadata, undo, redo, context)
+        self.state_manager.begin_transaction_async(
+            transaction,
+            provider,
+            metadata,
+            undo,
+            redo,
+            context,
+        )
     }
     fn add_operation(
         &self,
@@ -1002,8 +1003,7 @@ impl ITransactionManager for LoggingReplicator {
         provider: StateProviderId,
         context: Option<Arc<dyn OperationContext>>,
     ) -> Result<()> {
-        self.writable()?;
-        self.directory
+        self.state_manager
             .add_operation(transaction, provider, metadata, undo, redo, context)
     }
     fn add_atomic_operation(

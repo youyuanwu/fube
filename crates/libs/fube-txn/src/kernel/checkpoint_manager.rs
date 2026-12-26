@@ -386,7 +386,7 @@ impl CheckpointManager {
         begin.physical_position.store(position, Ordering::Release);
         *begin.checkpoint_prepared.lock().unwrap() = Some(Completion::new());
         let coordinator = CheckpointCoordinator::with_consistency(
-            manager.directory.clone(),
+            manager.state_manager.clone(),
             Arc::new(Io {
                 lifecycle_applied: std::sync::atomic::AtomicBool::new(false),
                 manager: manager.clone(),

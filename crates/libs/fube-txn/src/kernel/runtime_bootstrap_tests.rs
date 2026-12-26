@@ -1,7 +1,7 @@
 //! Actual constructor/Open/role routing, not an established-tail injection.
 use super::{
-    logging_replicator::LoggingReplicator, provider::ProviderDirectory, record::InformationEvent,
-    runtime_lower::RuntimeLower, transaction::RetryRuntime,
+    logging_replicator::LoggingReplicator, record::InformationEvent, runtime_lower::RuntimeLower,
+    state_manager::StateManager, transaction::RetryRuntime,
 };
 use crate::{ApiFuture, Cancellation, Epoch, Result};
 use fube_data::{
@@ -298,7 +298,7 @@ impl IStatefulServiceFactory for Factory {
                 partition,
                 fail_role: AtomicBool::new(false),
                 manager: LoggingReplicator::fresh(
-                    ProviderDirectory::preinitialized([], None)?,
+                    StateManager::preinitialized([], None)?,
                     Arc::new(RetryRuntime::default()),
                     None,
                 ),
@@ -400,20 +400,26 @@ async fn initialized_host_at(
 async fn after_lower_lsn_local_write_error_retains_admission_quorum_and_unlock_on_root_and_bound() {
     use super::{
         point_provider::{PointEvent, PointProvider},
-        provider::{ProviderEntry, ProviderMode},
+        state_manager::{ProviderEntry, ProviderMode},
     };
     use crate::ITransactionManager;
     for root in [false, true] {
         let (host, core) = initialized_host(root).await;
         let provider = PointProvider::preinitialized("fabric:/write-fault");
-        core.manager.directory.entries.lock().unwrap().insert(
-            10,
-            ProviderEntry {
-                provider: provider.clone(),
-                mode: ProviderMode::Active,
-                deleting_by: None,
-            },
-        );
+        core.manager
+            .state_manager
+            .metadata
+            .entries
+            .lock()
+            .unwrap()
+            .insert(
+                10,
+                ProviderEntry {
+                    provider: provider.clone(),
+                    mode: ProviderMode::Active,
+                    deleting_by: None,
+                },
+            );
         let runtime = core.runtime.lock().unwrap().clone().unwrap();
         let warm = core.manager.create_transaction().unwrap();
         provider.write(warm.as_ref(), 10, 0, 0).unwrap();
@@ -603,21 +609,27 @@ async fn owned_upper_role_failure_fences_same_lower_on_root_and_bound() {
 async fn active_publication_is_fenced_before_final_role_boundary_on_root_and_bound() {
     use super::{
         point_provider::PointProvider,
-        provider::{ProviderEntry, ProviderMode},
+        state_manager::{ProviderEntry, ProviderMode},
     };
     use crate::ITransactionManager;
     use std::time::Duration;
     for root in [false, true] {
         let (host, core) = initialized_host(root).await;
         let provider = PointProvider::preinitialized("fabric:/active-generation-fixture");
-        core.manager.directory.entries.lock().unwrap().insert(
-            10,
-            ProviderEntry {
-                provider,
-                mode: ProviderMode::Active,
-                deleting_by: None,
-            },
-        );
+        core.manager
+            .state_manager
+            .metadata
+            .entries
+            .lock()
+            .unwrap()
+            .insert(
+                10,
+                ProviderEntry {
+                    provider,
+                    mode: ProviderMode::Active,
+                    deleting_by: None,
+                },
+            );
         let runtime = core.runtime.lock().unwrap().clone().unwrap();
         let payload = || {
             Some(
@@ -723,19 +735,25 @@ async fn active_publication_is_fenced_before_final_role_boundary_on_root_and_bou
 async fn primary_generation_drains_old_scheduler_and_reestablishes_first_barrier() {
     use super::{
         point_provider::PointProvider,
-        provider::{ProviderEntry, ProviderMode},
+        state_manager::{ProviderEntry, ProviderMode},
     };
     use crate::ITransactionManager;
     let (host, core) = initialized_host(false).await;
     let provider = PointProvider::preinitialized("fabric:/generation-fixture");
-    core.manager.directory.entries.lock().unwrap().insert(
-        10,
-        ProviderEntry {
-            provider,
-            mode: ProviderMode::Active,
-            deleting_by: None,
-        },
-    );
+    core.manager
+        .state_manager
+        .metadata
+        .entries
+        .lock()
+        .unwrap()
+        .insert(
+            10,
+            ProviderEntry {
+                provider,
+                mode: ProviderMode::Active,
+                deleting_by: None,
+            },
+        );
     let runtime = core.runtime.lock().unwrap().clone().unwrap();
     let first = core.manager.create_transaction().unwrap();
     first

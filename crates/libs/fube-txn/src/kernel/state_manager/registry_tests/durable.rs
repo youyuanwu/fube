@@ -1,5 +1,6 @@
 use super::*;
 use crate::{
+    internal::IStateProviderManager,
     kernel::record::{Record, RecordKind},
     storage::{
         InformationEvent, Operation, PhysicalLogReader, PhysicalLogWriter, ProgressEntry,
@@ -175,7 +176,7 @@ impl Disk {
     }
 
     fn replace_provider(&self, inserted: &Metadata) -> Uuid {
-        let original = Registry::new_row(7, NAME.into(), "fixture".into(), None, 0);
+        let original = StateManager::new_row(7, NAME.into(), "fixture".into(), None, 0);
         let mut log = self.log();
         let stream = log.dedicated_stream(&self.log_path()).unwrap();
         let mut writer = PhysicalLogWriter::resume(&mut log, stream).unwrap();
@@ -297,7 +298,7 @@ async fn role_none_removes_only_this_replica_and_allows_fresh_creation() {
     );
     assert_eq!(fs::read(disk.folder.join("app")).unwrap(), b"untouched");
     let fresh = disk.primary(OpenMode::New, 3).await;
-    assert!(fresh.runtime.state_manager.registry.rows().is_empty());
+    assert!(fresh.runtime.state_manager.rows().is_empty());
     fresh.close().await;
 }
 
@@ -410,7 +411,7 @@ async fn process_exit_during_replica_removal() {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "kernel::registry::tests::durable::process_exit_during_replica_removal",
+                "kernel::state_manager::registry::tests::durable::process_exit_during_replica_removal",
             ])
             .env(CHILD, window)
             .env("FUBE_REMOVE_PARTITION", disk.partition.to_string())
@@ -673,7 +674,7 @@ async fn process_exit_during_copy_log_replacement() {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "kernel::registry::tests::durable::process_exit_during_copy_log_replacement",
+                "kernel::state_manager::registry::tests::durable::process_exit_during_copy_log_replacement",
             ])
             .env(CHILD, window)
             .env("FUBE_COPY_PARTITION", disk.partition.to_string())
@@ -773,13 +774,10 @@ async fn durable_copy_retries_an_abandoned_index_and_replaces_a_prior_copy_witho
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn durable_full_copy_restores_the_deleted_object_not_the_newer_uri_binding() {
-    use crate::{
-        internal::IStateProviderManager,
-        kernel::{copy_codec::CopyMetadata, named, provider::REGISTRY_ID},
-    };
+    use crate::kernel::{copy_codec::CopyMetadata, named, state_manager::REGISTRY_ID};
     let f = Fixture::start().await;
     let disk = Disk::interrupted(f.runtime.identity().0);
-    disk.replace_provider(&Registry::new_row(
+    disk.replace_provider(&StateManager::new_row(
         8,
         NAME.into(),
         "fixture".into(),
@@ -789,11 +787,11 @@ async fn durable_full_copy_restores_the_deleted_object_not_the_newer_uri_binding
     let replica = disk.recover(&f).await.unwrap();
     let manager = &replica.logging;
     manager.set_role(ReplicaRole::IdleSecondary);
-    let registry = &replica.state_manager.registry;
-    let directory = &manager.directory;
-    let original = directory.entry(7).unwrap().provider;
+    let registry = &replica.state_manager;
+    let directory = &manager.state_manager;
+    let original = directory.metadata.entry(7).unwrap().provider;
     assert!(!Arc::ptr_eq(&registry.lookup(NAME).unwrap(), &original));
-    let mut row = Registry::new_row(7, NAME.into(), "fixture".into(), None, 0);
+    let mut row = StateManager::new_row(7, NAME.into(), "fixture".into(), None, 0);
     row.create_lsn = 2;
     let before = f.providers.state.lock().unwrap().events.len();
     directory.begin_setting_current_state().await.unwrap();
@@ -841,7 +839,7 @@ async fn durable_full_copy_restores_the_deleted_object_not_the_newer_uri_binding
     let unrelated = disk.state().join("008");
     fs::create_dir(&unrelated).unwrap();
     let recovered = disk.recover(&f).await.unwrap();
-    assert_eq!(recovered.state_manager.registry.rows(), [row]);
+    assert_eq!(recovered.state_manager.rows(), [row]);
     assert!(!stale.exists());
     assert!(unrelated.is_dir());
     close_recovered(&recovered).await;
@@ -1003,9 +1001,8 @@ async fn durable_full_copy_after_restart_includes_checkpoint_providers_and_spann
     use crate::kernel::{
         copy_codec::{CopyContext, CopyHeader, CopyMessage, CopyMetadata, Stage},
         copy_stream::CopyStream,
-        named,
-        provider::REGISTRY_ID,
-        registry_codec,
+        named, registry_codec,
+        state_manager::REGISTRY_ID,
     };
     let disk = Disk::interrupted(Uuid::new_v4());
     let f = disk.primary(OpenMode::Existing, 2).await;
@@ -1257,7 +1254,6 @@ async fn write_padded_point(
     let context = point.stage(tx.as_ref(), key, key * 10).unwrap();
     let (row, _) = owner
         .state_manager
-        .registry
         .metadata
         .lookup_metadata(point.get_name())
         .unwrap();
@@ -1295,7 +1291,7 @@ async fn durable_retirement_waits_for_spanning_begins_and_full_but_not_partial_r
         let f = disk.primary(OpenMode::Existing, 2).await;
         let owner = &f.runtime;
         until(|| owner.logging.stable() >= 7).await;
-        let registry = &owner.state_manager.registry;
+        let registry = &owner.state_manager;
         let point = f.providers.state.lock().unwrap().objects[NAME]
             .point
             .clone();
@@ -1398,7 +1394,7 @@ async fn durable_retirement_waits_for_spanning_begins_and_full_but_not_partial_r
         assert!(!folder.exists());
         assert!(!registry.rows().iter().any(|row| row.id == id));
         assert!(!registry.metadata.snapshot().iter().any(|row| row.id == id));
-        assert!(owner.logging.directory.entry(id).is_err());
+        assert!(owner.logging.state_manager.metadata.entry(id).is_err());
         drop(recent);
         drop(partial);
         let factory = f.providers.clone();
@@ -1420,7 +1416,7 @@ async fn durable_retirement_waits_for_spanning_begins_and_full_but_not_partial_r
 async fn durable_retirement_failure_leaves_the_published_tombstone_for_retry() {
     const KEEP: &str = "fabric:/replacement";
     let disk = Disk::interrupted(Uuid::new_v4());
-    disk.replace_provider(&Registry::new_row(
+    disk.replace_provider(&StateManager::new_row(
         8,
         KEEP.into(),
         "fixture".into(),
@@ -1439,7 +1435,7 @@ async fn durable_retirement_failure_leaves_the_published_tombstone_for_retry() {
     until(|| f.runtime.fault_reports.load(Ordering::Acquire) == 1).await;
     assert!(f.runtime.create_transaction().is_err());
     assert!(old.join("current").is_file());
-    assert!(f.runtime.logging.directory.entry(7).is_ok());
+    assert!(f.runtime.logging.state_manager.metadata.entry(7).is_ok());
     f.close().await;
     {
         let log = disk.log();
@@ -1672,7 +1668,7 @@ async fn restored_replica_continues_pending_chain_and_reopens_without_duplicate_
     manager.open_activity_gate().unwrap();
     owner.ready.store(true, Ordering::Release);
     assert!(Arc::ptr_eq(
-        &owner.state_manager.registry.lookup(NAME).unwrap(),
+        &owner.state_manager.lookup(NAME).unwrap(),
         &owner.get(NAME).unwrap()
     ));
     assert!(f.runtime.get(NAME).is_err());
@@ -1855,7 +1851,7 @@ async fn recovered_registry_mutations_survive_reopen() {
     assert!(owner.get(REMOVE).is_ok());
     commit(tx).await;
     assert!(Status::NameDoesNotExist.matches(&owner.get(REMOVE).err().unwrap()));
-    let rows = owner.state_manager.registry.rows();
+    let rows = owner.state_manager.rows();
     let retained = rows.iter().find(|row| row.name == KEEP).unwrap();
     assert!(disk.state().join(retained.id.to_string()).is_dir());
     assert_eq!(
@@ -1873,9 +1869,9 @@ async fn recovered_registry_mutations_survive_reopen() {
     drop(owner);
 
     let owner = disk.recover(&f).await.unwrap();
-    assert_eq!(owner.state_manager.registry.rows(), rows);
-    assert!(owner.state_manager.registry.lookup(KEEP).is_ok());
-    assert!(owner.state_manager.registry.lookup(REMOVE).is_err());
+    assert_eq!(owner.state_manager.rows(), rows);
+    assert!(owner.state_manager.lookup(KEEP).is_ok());
+    assert!(owner.state_manager.lookup(REMOVE).is_err());
     let manager = &owner.logging;
     manager.set_role(ReplicaRole::ActiveSecondary);
     owner
@@ -1940,7 +1936,7 @@ async fn recovered_registry_mutations_survive_reopen() {
 async fn change_handlers_rebuild_before_open_then_notify_once_per_recovered_commit() {
     let f = Fixture::start().await;
     let disk = Disk::interrupted_log(f.runtime.identity().0, point, true);
-    let inserted = Registry::new_row(8, "fabric:/next".into(), "fixture".into(), None, 0);
+    let inserted = StateManager::new_row(8, "fabric:/next".into(), "fixture".into(), None, 0);
     disk.replace_provider(&inserted);
     let replica = disk.existing(&f).unwrap();
     f.providers.subscribe(replica.as_ref());
@@ -1987,14 +1983,14 @@ async fn durable_rollback_restores_registry_before_undoing_checkpoint_spanning_r
         undo: Some(PointProvider::payload(key, -key)),
         ..point(key)
     });
-    let inserted = Registry::new_row(8, "fabric:/discard".into(), "fixture".into(), None, 0);
+    let inserted = StateManager::new_row(8, "fabric:/discard".into(), "fixture".into(), None, 0);
     let stream = disk.replace_provider(&inserted);
     let replica = disk.recover(&f).await.unwrap();
     let changes = Factory::new();
     changes.subscribe(replica.as_ref());
     let manager = &replica.logging;
     manager.set_role(ReplicaRole::IdleSecondary);
-    let registry = &replica.state_manager.registry;
+    let registry = &replica.state_manager;
     assert!(registry.lookup(NAME).is_err());
     assert!(registry.lookup(&inserted.name).is_ok());
     let provider = f.providers.state.lock().unwrap().objects[NAME].clone();
@@ -2088,8 +2084,8 @@ async fn durable_rollback_restores_registry_before_undoing_checkpoint_spanning_r
     drop(replica);
 
     let replica = disk.recover(&f).await.unwrap();
-    assert_eq!(replica.state_manager.registry.rows().len(), 1);
-    assert!(replica.state_manager.registry.lookup(NAME).is_ok());
+    assert_eq!(replica.state_manager.rows().len(), 1);
+    assert!(replica.state_manager.lookup(NAME).is_ok());
     let point = f.providers.state.lock().unwrap().objects[NAME]
         .point
         .clone();

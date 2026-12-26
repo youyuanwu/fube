@@ -29,7 +29,7 @@ impl NamedStateStream {
         registry: Arc<dyn IOperationDataStream>,
         providers: Vec<(StateProviderId, Arc<dyn IOperationDataStream>)>,
     ) -> Arc<Self> {
-        let mut streams = vec![(super::provider::REGISTRY_ID, registry)];
+        let mut streams = vec![(super::state_manager::REGISTRY_ID, registry)];
         streams.extend(providers);
         Arc::new_cyclic(|self_weak| Self {
             self_weak: self_weak.clone(),

@@ -40,7 +40,7 @@ and normal construction, never private engine hooks or queue resets.
 | Physical buffering and flush completion | [Log manager](../../crates/libs/fube-txn/src/kernel/log_manager.rs), [memory log](../../crates/libs/fube-txn/src/kernel/memory_log.rs), [KTL drain](../../crates/libs/fube-txn/src/kernel/log_manager/durable.rs) |
 | Primary establishment and barrier scheduling | [Primary election](../../crates/libs/fube-txn/src/kernel/primary_election.rs), [group commit](../../crates/libs/fube-txn/src/kernel/group_commit_manager.rs) |
 | Dispatch, Apply, Unlock and visibility | [Dispatcher](../../crates/libs/fube-txn/src/kernel/log_records_dispatcher.rs), [operation processor](../../crates/libs/fube-txn/src/kernel/operation_processor.rs), [version manager](../../crates/libs/fube-txn/src/kernel/version.rs) |
-| Provider lifetime, name locks and routing | [State manager](../../crates/libs/fube-txn/src/kernel/state_manager.rs), [registry](../../crates/libs/fube-txn/src/kernel/registry.rs), [metadata manager](../../crates/libs/fube-txn/src/kernel/metadata_manager.rs), [provider directory](../../crates/libs/fube-txn/src/kernel/provider.rs) |
+| Provider lifetime, name locks and routing | [State manager](../../crates/libs/fube-txn/src/kernel/state_manager.rs), [registration and replay](../../crates/libs/fube-txn/src/kernel/state_manager/registry.rs), [metadata manager](../../crates/libs/fube-txn/src/kernel/state_manager/metadata_manager.rs), [named dispatch](../../crates/libs/fube-txn/src/kernel/state_manager/provider.rs) |
 | Maintenance and replica build | [Checkpoint manager](../../crates/libs/fube-txn/src/kernel/checkpoint_manager.rs), [size policy](../../crates/libs/fube-txn/src/kernel/log_truncation_manager.rs), [copy stream](../../crates/libs/fube-txn/src/kernel/copy_stream.rs), [secondary drain](../../crates/libs/fube-txn/src/kernel/secondary_drain_manager.rs) |
 
 ## Service integration
@@ -290,18 +290,28 @@ its lock context directly on the supplied transaction (`Store.h:378-395`,
 replica that issued it. Neither session binding nor registry write entry
 looks up the issuing transaction manager.
 
+As in SF `StateManager.h:18-32`, one `StateManager` implements
+`IStateProviderMap`, `ITransactionStateManager` and `IStateProviderManager`.
+The public replicator sends registration, cached-operation cleanup and
+ordinary Begin/Add directly to it. State Manager checks write access and
+wraps operations with the provider ID before transaction admission.
+Logging uses the same instance for Apply, Unlock, checkpoints and copy.
+The reverse link to logging is weak and bound once, not replaced on each
+role change. Standalone recovery needs no logging binding.
+
 The State Manager passes `Weak<dyn ITransactionalReplicator>` to Initialize.
 Transactions refer back to the same instance through `Weak<dyn ITransactionManager>`.
-Neither reference keeps a closed replica alive. The registry uses the State
-Manager for provider creation and lifecycle on both storage paths. Apply selects
+Neither reference keeps a closed replica alive. Apply selects
 primary, secondary or recovery insertion by context, not by how the
 replica opened. Recovery opens without assigning a role; a later secondary
 insert must still receive its normal role callbacks. Persisted providers
 receive an existing per-ID work directory at Initialize.
 
-The registry coordinates transactions, replay and copy packets. The metadata
-manager owns provider identities, pending and deleted rows, child staging,
-checkpoint snapshots and name locks. A newly admitted GetOrAdd is not a commit.
+State Manager handles operations addressed to its own reserved ID locally.
+Its metadata manager owns the provider ID index, pending and deleted rows,
+child staging, checkpoint rows and name locks. The separate list of successful
+Opens determines which providers still need Close or Abort.
+A newly admitted GetOrAdd is not a commit.
 Get hides transient creates but still finds transient deletes. Primary
 name locks survive until Dispose. Secondary inserts and deletes retain their
 name lock through Unlock. A duplicate replay matches the original operation
@@ -582,7 +592,7 @@ open a deleted provider again without recovering its checkpoint. A later
 checkpoint omits retired rows. Hosted recovery removes unreferenced
 provider-ID directories from the locked replica folder before redo,
 including leftovers from interrupted copies. It skips noncanonical names
-and does not follow directory symlinks. [Durable registry tests](../../crates/libs/fube-txn/src/kernel/registry_tests/durable.rs)
+and does not follow directory symlinks. [Durable registry tests](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/durable.rs)
 exercise both bounds, callback failure and restart.
 
 ### Durable secondary Build
@@ -650,7 +660,7 @@ EOS, disposal or dropping the stream releases the pin. The next eligible
 marked write can publish the deferred head. Reader handles do not keep the
 writer open after Close.
 
-The [restart tests](../../crates/libs/fube-txn/src/kernel/registry_tests/durable.rs)
+The [restart tests](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/durable.rs)
 exercise the source directly, including spanning transactions, multi-batch
 copy and later writes. This is not a hosted secondary Build or failover test.
 
@@ -761,7 +771,7 @@ Abort, including providers opened before a recovery failure. Hosted recovery
 needs no separate provider session. Terminal cleanup releases the writer and
 registry directory lock even if a caller retains the closed replicator.
 
-The [restart tests](../../crates/libs/fube-txn/src/kernel/registry_tests/durable.rs)
+The [restart tests](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/durable.rs)
 use the in-process RAP host and real V1 primary to verify registry writes
 across restarts, interrupted publication, inherited abort and retry after
 failed provider recovery. Controlled kernel tests also continue a pending
@@ -999,8 +1009,8 @@ replicator and exercise repeated checkpoint and truncation with default settings
 | Who owns admission, Apply and completion? | [Admission](../../crates/libs/fube-txn/src/kernel/runtime_tests.rs), [transaction traces](../../crates/libs/fube-txn/src/kernel/trace_tests.rs) |
 | Does promotion close every inherited chain? | [Replica lifecycle](../../crates/libs/fube-txn/src/kernel/replica_lifecycle_tests.rs) checks actual abort Ends, not just absent markers. |
 | When can history be released? | [Log and limits](../../crates/libs/fube-txn/src/kernel/log_and_limits_tests.rs), [checkpoint and copy](../../crates/libs/fube-txn/src/kernel/checkpoint_copy_tests.rs) |
-| Can an idle replica undo discarded commits and continue writing? | [Durable rollback traces](../../crates/libs/fube-txn/src/kernel/trace_tests/durable.rs), [registry recovery](../../crates/libs/fube-txn/src/kernel/registry_tests/durable.rs) |
-| Are provider callbacks and locks released correctly? | [Callbacks](../../crates/libs/fube-txn/src/kernel/callback_tests.rs), [registry](../../crates/libs/fube-txn/src/kernel/registry_tests.rs) |
+| Can an idle replica undo discarded commits and continue writing? | [Durable rollback traces](../../crates/libs/fube-txn/src/kernel/trace_tests/durable.rs), [registry recovery](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/durable.rs) |
+| Are provider callbacks and locks released correctly? | [Callbacks](../../crates/libs/fube-txn/src/kernel/callback_tests.rs), [registry](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests.rs) |
 | Can a service use the public contracts alone? | [Public runtime consumer](../../crates/libs/fube-txn/tests/public_runtime.rs), [architecture checks](../../tests/offline/test_runtime_replication_boundary.py) |
 
 Run the public consumer without feature unification from other workspace

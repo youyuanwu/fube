@@ -603,7 +603,7 @@ checks every value and commit LSN, then commits another update.
 replicas. It checks the retained snapshot and provider instances, write
 rejection on the demoted replica, election without a client write, later
 checkpoints on all three logs and restart of the demoted replica. The
-[V2 checkpoint tests](../../crates/libs/fube-txn/src/kernel/registry_tests/durable.rs)
+[V2 checkpoint tests](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/durable.rs)
 also hold Perform across demotion and promote a secondary whose prepared
 checkpoint is waiting for stability.
 

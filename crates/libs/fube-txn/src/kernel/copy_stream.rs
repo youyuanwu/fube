@@ -215,7 +215,7 @@ impl Cursor {
             }
             Some(records) if records.checkpoint().is_some() => {
                 self.phase = Phase::State(
-                    logging.directory.get_current_state(target.replica)?,
+                    logging.state_manager.get_current_state(target.replica)?,
                     records,
                 );
                 Stage::State

@@ -2,42 +2,70 @@
 // Licensed under the MIT License.
 
 //! SF StateManager.cpp:103-179,3211-3300,3483-3522,3665-3911,4797-5011.
-//! MetadataManager owns metadata and name locks. StateManager runs provider
-//! callbacks and tracks every successful Open through Close or Abort.
+//! StateManager owns registration, named routing, checkpoint/copy callbacks
+//! and provider lifetime. MetadataManager indexes providers and name locks.
 
 use super::{
-    checkpoint::await_all,
-    provider::{CopiedMetadata, ProviderDirectory, ProviderEntry, ProviderMode},
-    registry::Registry,
-    registry_codec::Metadata,
-    status::Status,
+    checkpoint::await_all, logging_replicator::LoggingReplicator, operation_processor::FaultState,
+    registry_codec::Metadata, status::Status,
 };
 use crate::{
-    ApiFuture, Cancellation, FactoryArguments, IStateProvider2, IStateProvider2Factory,
-    ITransactionalReplicator, ProviderWorker, ReplicaRole, Result, StateProviderId,
+    ApiFuture, Cancellation, FactoryArguments, IStateManagerChangeHandler, IStateProvider2,
+    IStateProvider2Factory, ITransactionalReplicator, ProviderWorker, ReplicaRole, Result,
+    StateProviderId,
 };
 use std::{
     collections::BTreeMap,
     fs, io,
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, OnceLock, RwLock, Weak},
 };
 
 type Provider = Arc<dyn IStateProvider2>;
 
+mod metadata_manager;
+mod provider;
 mod recovery;
+mod registry;
+pub(super) use metadata_manager::MetadataManager;
+use provider::AggregateCheckpoint;
+pub use provider::ProviderMode;
+pub(crate) use provider::REGISTRY_ID;
+pub(super) use provider::{CopiedMetadata, ProviderEntry};
+#[cfg(test)]
+pub(super) use provider::{LocalStateCallbacks, NamedContext, RegistryCallbacks, RegistryMetadata};
 pub use recovery::RecoveredProviders;
+pub(super) use registry::DurableRegistry;
+pub(crate) use registry::RegistrySettings;
 
-pub(super) struct StateManager {
+pub(crate) struct StateManager {
+    weak: Weak<Self>,
     replicator: Weak<dyn ITransactionalReplicator>,
-    pub(super) registry: Arc<Registry>,
-    pub(super) directory: Arc<ProviderDirectory>,
+    logging: OnceLock<Weak<LoggingReplicator>>,
+    pub(crate) faults: Arc<FaultState>,
+    pub(super) metadata: Arc<MetadataManager>,
+    pub(super) durable: OnceLock<Arc<DurableRegistry>>,
+    change_handler: Mutex<Option<Arc<dyn IStateManagerChangeHandler>>>,
+    snapshot_lock: RwLock<()>,
+    checkpoint: Mutex<AggregateCheckpoint>,
+    copy_progress: Mutex<Option<Vec<StateProviderId>>>,
     factory: Option<Arc<dyn IStateProvider2Factory>>,
     worker: ProviderWorker,
     identity: (uuid::Uuid, i64),
     pub(super) work_folder: PathBuf,
     opened: Mutex<Vec<(StateProviderId, Provider)>>,
+    #[cfg(test)]
+    callbacks: OnceLock<provider::ControlledCallbacks>,
+    #[cfg(test)]
+    events: Mutex<Vec<&'static str>>,
+    #[cfg(test)]
+    remove_discovery_pause: Mutex<
+        Option<(
+            super::version::Completion<()>,
+            super::version::Completion<()>,
+        )>,
+    >,
 }
 
 impl StateManager {
@@ -66,8 +94,7 @@ impl StateManager {
 
     fn provider_folder_id(name: &std::ffi::OsStr) -> Option<StateProviderId> {
         let id = name.to_str()?.parse::<i64>().ok()?;
-        (id != 0 && id != super::provider::REGISTRY_ID && name == id.to_string().as_str())
-            .then_some(id)
+        (id != 0 && id != REGISTRY_ID && name == id.to_string().as_str()).then_some(id)
     }
 
     fn delete_provider_folder(root: &Path, id: StateProviderId) -> Result<()> {
@@ -118,25 +145,54 @@ impl StateManager {
 
     pub(super) fn new(
         replicator: Weak<dyn ITransactionalReplicator>,
-        registry: Arc<Registry>,
-        directory: Arc<ProviderDirectory>,
+        metadata: Arc<MetadataManager>,
         factory: Option<Arc<dyn IStateProvider2Factory>>,
         worker: ProviderWorker,
         identity: (uuid::Uuid, i64),
         work_folder: PathBuf,
     ) -> Arc<Self> {
-        let manager = Arc::new(Self {
-            registry,
-            directory,
+        Arc::new_cyclic(|weak| Self {
+            weak: weak.clone(),
+            logging: OnceLock::new(),
+            faults: Arc::default(),
+            metadata,
+            durable: OnceLock::new(),
+            change_handler: Mutex::default(),
+            snapshot_lock: RwLock::default(),
+            checkpoint: Mutex::default(),
+            copy_progress: Mutex::default(),
             replicator,
             factory,
             worker,
             identity,
             work_folder,
             opened: Mutex::new(Vec::new()),
-        });
-        manager.registry.bind_state_manager(&manager);
-        manager
+            #[cfg(test)]
+            callbacks: OnceLock::new(),
+            #[cfg(test)]
+            events: Mutex::default(),
+            #[cfg(test)]
+            remove_discovery_pause: Mutex::default(),
+        })
+    }
+
+    pub(super) fn shared(&self) -> Arc<Self> {
+        self.weak.upgrade().expect("shared StateManager")
+    }
+
+    pub(super) fn bind_logging(&self, logging: Weak<LoggingReplicator>) {
+        self.logging
+            .set(logging)
+            .expect("logging replicator already bound");
+    }
+
+    pub(super) fn bound_manager(&self) -> Option<Arc<LoggingReplicator>> {
+        self.logging.get().and_then(Weak::upgrade)
+    }
+
+    pub(super) fn logging(&self) -> Result<Arc<LoggingReplicator>> {
+        self.bound_manager()
+            .ok_or_else(|| Status::ObjectClosed.error())
     }
 
     pub(super) fn replicator(&self) -> Result<Arc<dyn ITransactionalReplicator>> {
@@ -191,7 +247,7 @@ impl StateManager {
         cancellation: Cancellation,
     ) -> Result<()> {
         let mut objects = supplied.iter().cloned().collect::<BTreeMap<_, _>>();
-        let rows = self.registry.rows();
+        let rows = self.rows();
         for row in &rows {
             if let std::collections::btree_map::Entry::Vacant(entry) = objects.entry(row.id) {
                 entry.insert(self.create_provider(row)?);
@@ -257,7 +313,7 @@ impl StateManager {
             return Err(Status::InvalidOperation.error());
         }
         opened.push((row.id, provider.clone()));
-        self.directory.entries.lock().unwrap().insert(
+        self.metadata.entries.lock().unwrap().insert(
             row.id,
             ProviderEntry {
                 provider: provider.clone(),
@@ -340,7 +396,7 @@ impl StateManager {
                 id: row.id,
                 mode: row.mode,
             };
-            self.registry.metadata.publish_provider(row);
+            self.metadata.publish_provider(row);
             if copy && metadata.mode == ProviderMode::Active {
                 provider.recover_checkpoint(Cancellation::default()).await?;
                 provider
@@ -354,7 +410,7 @@ impl StateManager {
     }
 
     fn stage(&self, row: Metadata, provider: Provider) -> Result<Vec<(Metadata, Provider)>> {
-        let manager = &self.registry.metadata;
+        let manager = &self.metadata;
         self.initialize(row.id, &provider, &manager.staged_children(row.id))?;
         manager.stage(row, provider)
     }
@@ -391,14 +447,14 @@ impl StateManager {
         .await
     }
 
-    pub(super) async fn change_role(
+    pub(super) async fn change_provider_roles(
         &self,
         role: ReplicaRole,
         cancellation: Cancellation,
     ) -> Result<()> {
         let mut active = Vec::new();
         let mut deleted = Vec::new();
-        for entry in self.directory.entries.lock().unwrap().values() {
+        for entry in self.metadata.entries.lock().unwrap().values() {
             if entry.mode == ProviderMode::Active {
                 active.push(entry.provider.clone());
             } else if role == ReplicaRole::None {
@@ -425,8 +481,7 @@ impl StateManager {
     }
 
     pub(super) async fn retire(&self, id: StateProviderId) -> Result<()> {
-        let directory = &self.directory;
-        let entry = directory.entry(id)?;
+        let entry = self.metadata.entry(id)?;
         if entry.mode == ProviderMode::Active {
             return Err(Status::InvalidOperation.error());
         }
@@ -436,14 +491,14 @@ impl StateManager {
             .await?;
         provider.remove_state(Cancellation::default()).await?;
         Self::close_one(&provider, Cancellation::default()).await;
-        directory.entries.lock().unwrap().remove(&id);
+        self.metadata.entries.lock().unwrap().remove(&id);
         self.opened
             .lock()
             .unwrap()
             .retain(|(opened, _)| *opened != id);
-        directory.retire_checkpoint_metadata(id);
-        self.registry.metadata.retire(id);
-        if let Some(disk) = self.registry.durable.get() {
+        self.retire_checkpoint_metadata(id);
+        self.metadata.retire(id);
+        if let Some(disk) = self.durable.get() {
             let disk = disk.clone();
             let root = self.work_folder.clone();
             tokio::task::spawn_blocking(move || -> Result<()> {
@@ -502,7 +557,7 @@ impl StateManager {
     }
 
     fn release_checkpoint(&self) {
-        if let Some(disk) = self.registry.durable.get() {
+        if let Some(disk) = self.durable.get() {
             disk.files.lock().unwrap().take();
         }
     }

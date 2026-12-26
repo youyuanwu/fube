@@ -88,7 +88,7 @@ impl LoggingReplicator {
                 continue;
             };
             OperationProcessor::process_streamed_batch(
-                &self.directory,
+                &self.state_manager,
                 ApplyContext::SecondaryFalseProgress,
                 batch,
             )

@@ -4,7 +4,7 @@ use crate::{
         log_manager::DurableLog,
         log_truncation_manager::LogTruncationManager,
         point_provider::{CallbackKind, CallbackPlan},
-        registry::Registry,
+        state_manager::MetadataManager,
     },
     storage::{
         AsyncPhysicalLogWriter, InformationEvent, PhysicalLogReader, PhysicalLogWriter, Recovery,
@@ -65,18 +65,22 @@ async fn durable_with_size(
     let point = PointProvider::preinitialized("fabric:/point");
     let provider: Arc<dyn IStateProvider2> = point.clone();
     let providers = [(7, provider)];
-    let registry = Registry::new(None, &providers).unwrap();
-    let directory = ProviderDirectory::preinitialized(providers, Some(registry.clone())).unwrap();
-    registry.metadata.bind(&directory);
+    let state_manager = StateManager::new(
+        std::sync::Weak::<crate::TransactionalReplicator>::new(),
+        MetadataManager::new(None, &providers).unwrap(),
+        None,
+        Default::default(),
+        (id, 1),
+        file.0.clone(),
+    );
     let policy = LogTruncationManager::new(&LogSettings {
         checkpoint_mb: 1,
         min_log_mb: 1,
         ..Default::default()
     })
     .unwrap();
-    directory.set_local_callbacks(registry.clone());
     let manager = LoggingReplicator::established(
-        directory,
+        state_manager.clone(),
         Arc::new(ControlledLower::new(2)),
         role,
         0,
@@ -86,7 +90,7 @@ async fn durable_with_size(
     manager.log.install_durable(DurableLog {
         writer,
         completed,
-        registry,
+        state_manager,
         files,
         checkpoints: manager.checkpoints().unwrap().clone(),
         vector,
@@ -158,7 +162,7 @@ async fn checkpoint(
 async fn a_flush_covers_only_the_buffered_prefix_on_both_logs() {
     let (disk, _, _file) = durable(ProcessingRole::Secondary).await;
     let memory = LoggingReplicator::fresh(
-        ProviderDirectory::preinitialized([], None).unwrap(),
+        StateManager::preinitialized([], None).unwrap(),
         Arc::new(RetryRuntime::default()),
         None,
     );
