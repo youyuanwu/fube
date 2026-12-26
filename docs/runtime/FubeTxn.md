@@ -686,8 +686,16 @@ An Idle `ReplicaOpen` then starts a new drain on the recovered objects.
 The primary uses ordinary V1 Build. The target drains copy before replication
 and keeps application access fenced until the ActiveSecondary transition
 waits for copy and provider role callbacks. Each live ACK waits for the
-corresponding KTL flush, not for Apply. The secondary uses marked byte
-positions for log pressure and waits only for stable checkpoint work.
+corresponding KTL flush, not for Apply. Only a live replication barrier
+checks maintenance pressure before ACK, never a copy batch. After the
+first completed checkpoint, the secondary counts marked, pending-flush
+and buffered bytes from the current logical head, just like the primary.
+Strictly above the throttle threshold it selects the pending checkpoint
+first, otherwise a pending head truncation. An unstable selection never
+blocks the pump: the next barrier may be needed for stability. A stable
+checkpoint waits for processing; a stable KTL truncation waits for its
+marker and earlier readers, not the next write that reclaims space
+(`LogTruncationManager.cpp:106-165`, `SecondaryDrainManager.cpp:1100-1145`).
 
 The KTL source reports the marked progress vector, logical head epoch and
 LSN, and flushed tail. It requires a real target context; only volatile

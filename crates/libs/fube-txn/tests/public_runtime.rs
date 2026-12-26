@@ -649,6 +649,12 @@ impl Fixture {
     }
     async fn add(&self, name: &str) {
         let root = &self.owner;
+        // The election barrier can still advance the bootstrap tail after configure.
+        until(|| {
+            root.get_last_stable_sequence_number()
+                .is_ok_and(|lsn| lsn >= 2)
+        })
+        .await;
         let tx = root.create_transaction().unwrap();
         let before = root.get_last_committed_sequence_number().unwrap();
         root.add(
@@ -675,9 +681,11 @@ impl Fixture {
         tx.commit().await.unwrap();
         tx.dispose().unwrap();
         let committed = tx.get_commit_sequence_number();
+        // Settle both the commit barrier and its idle stability advertisement
+        // before the next cached Add samples the tail.
         until(|| {
             root.get_last_stable_sequence_number()
-                .is_ok_and(|stable| stable >= committed)
+                .is_ok_and(|stable| stable >= committed + 2)
         })
         .await;
         assert_eq!(root.get(name).unwrap().get_name(), name);

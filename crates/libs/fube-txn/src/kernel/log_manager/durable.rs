@@ -304,8 +304,10 @@ impl LogManager {
                 // needed to make the selected head eligible for reclamation.
                 let reclaim = durable
                     .pending_head
-                    .filter(|_| {
-                        !manager.faults.is_closing() && !durable.head_blocked(manager.stable())
+                    .filter(|&(lsn, position)| {
+                        !manager.faults.is_closing()
+                            && manager.stable() >= lsn
+                            && !durable.head_blocked(position)
                     })
                     .map(|(_, position)| position);
                 let boundary = durable

@@ -63,10 +63,6 @@ impl LogTruncationManager {
             .collect()
     }
 
-    pub(super) fn should_throttle(&self, log: &MemoryLog) -> bool {
-        self.should_throttle_range(log.head_identity().0, log.tail_position)
-    }
-
     pub(super) fn should_throttle_range(&self, head: u64, tail: u64) -> bool {
         tail.saturating_sub(head) > self.throttle
     }

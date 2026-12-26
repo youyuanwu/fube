@@ -13,6 +13,7 @@ use crate::{
     LogSettings,
 };
 use fube_log::{Geometry, RvdContainer, RvdWriter};
+use futures_util::FutureExt;
 use std::{fs, path::PathBuf};
 use uuid::Uuid;
 
@@ -227,9 +228,7 @@ async fn unstable_truncate_head_keeps_the_old_ktl_prefix() {
     assert!(reader.read_at(0).unwrap().is_some());
 }
 
-#[tokio::test]
-async fn durable_throttle_counts_buffered_and_flushing_bytes_without_blocking_end_or_barrier() {
-    let (manager, point, _file) = durable_with_size(ProcessingRole::Primary, 10 << 20).await;
+fn hold_complete(point: &PointProvider) -> (Completion<()>, Completion<()>) {
     let entered = Completion::new();
     let release = Completion::new();
     point.inject_callback(
@@ -245,6 +244,13 @@ async fn durable_throttle_counts_buffered_and_flushing_bytes_without_blocking_en
             ..Default::default()
         },
     );
+    (entered, release)
+}
+
+#[tokio::test]
+async fn durable_throttle_counts_buffered_and_flushing_bytes_without_blocking_end_or_barrier() {
+    let (manager, point, _file) = durable_with_size(ProcessingRole::Primary, 10 << 20).await;
+    let (entered, release) = hold_complete(&point);
     pressure(&manager, &point, 1, true).await;
     pressure(&manager, &point, 2, true).await;
     let begin = checkpoint(&manager).await;
@@ -252,13 +258,7 @@ async fn durable_throttle_counts_buffered_and_flushing_bytes_without_blocking_en
         .await
         .unwrap();
 
-    let usage = || {
-        manager
-            .log
-            .inner
-            .primary_pressure(manager.stable())
-            .unwrap()
-    };
+    let usage = || manager.log.inner.pressure(manager.stable()).unwrap();
     let tx = manager.new_transaction().unwrap();
     for key in 3..=5 {
         add_bytes(&point, &tx, key, 800_000);
@@ -389,12 +389,7 @@ async fn durable_throttle_write_cache_only_counts_requested_flushes() {
     checkpoints.throttle().unwrap();
     let _drain = manager.log.flush(&manager, Ok(()));
     assert_eq!(
-        manager
-            .log
-            .inner
-            .primary_pressure(1)
-            .unwrap()
-            .pending_flush_bytes,
+        manager.log.inner.pressure(1).unwrap().pending_flush_bytes,
         300 << 20
     );
     checkpoints.throttle().unwrap();
@@ -454,6 +449,127 @@ async fn old_primary_chain_defers_checkpoint_until_its_logged_abort() {
         .is_ok());
 }
 
+fn replay_padded(manager: &LoggingReplicator, bytes: usize) {
+    let lsn = manager.tail() + 1;
+    let mut kind = begin_kind(lsn, true, lsn, lsn * 10);
+    let RecordKind::Begin { undo, .. } = &mut kind else {
+        unreachable!()
+    };
+    *undo = Some(OperationData::new(vec![vec![0; bytes]]).unwrap());
+    manager.replay_decoded(Record { lsn, kind }).unwrap();
+}
+
+async fn advertise_stable(manager: &LoggingReplicator) {
+    let last_stable_lsn = manager.tail();
+    let barrier = manager
+        .replay_decoded(Record {
+            lsn: last_stable_lsn + 1,
+            kind: RecordKind::Barrier { last_stable_lsn },
+        })
+        .unwrap();
+    manager.flush(Ok(()));
+    barrier.result.wait().await.as_ref().clone().unwrap();
+}
+
+#[tokio::test]
+async fn durable_secondary_pressure_counts_buffered_and_requested_bytes_at_a_stable_checkpoint() {
+    let (manager, point, _file) = durable_with_size(ProcessingRole::Secondary, 10 << 20).await;
+    let checkpoints = manager.checkpoints().unwrap();
+    let (entered, release) = hold_complete(&point);
+    replay_padded(&manager, 530_000);
+    replay_padded(&manager, 530_000);
+    group_tick(&manager);
+    manager.flush(Ok(()));
+    let begin = checkpoint(&manager).await;
+    advertise_stable(&manager).await;
+    // Wait for the End marker so the measured tail can't change during sizing.
+    tokio::time::timeout(Duration::from_secs(3), entered.wait())
+        .await
+        .unwrap();
+    let usage = || manager.log.inner.pressure(manager.stable()).unwrap();
+    let initial = usage().tail;
+    replay_padded(&manager, 800_000);
+    let overhead = usage().tail - initial - 800_000;
+    replay_padded(&manager, 800_000);
+    replay_padded(&manager, 800_000);
+    replay_padded(&manager, ((4 << 20) - usage().tail - overhead) as usize);
+    assert_eq!(usage().tail, 4 << 20);
+    assert!(checkpoints.block_secondary().now_or_never().is_some());
+    replay_padded(&manager, 1);
+    assert!(checkpoints.block_secondary().now_or_never().is_none());
+    manager.flush(Ok(()));
+    assert!(usage().pending_flush_bytes > 3_000_000);
+    let blocked = checkpoints.block_secondary();
+    tokio::pin!(blocked);
+    assert!(futures_util::poll!(&mut blocked).is_pending());
+    manager.wait_flushed(manager.tail()).await.unwrap();
+    assert!(futures_util::poll!(&mut blocked).is_pending());
+    release.complete(Ok(()));
+    blocked.await;
+    assert!(begin.processing.is_completed());
+    let closed = manager.information(InformationEvent::Closed).unwrap();
+    assert!(closed.result.wait().await.is_ok());
+}
+
+#[tokio::test]
+async fn durable_secondary_pressure_waits_for_earlier_readers_but_not_the_reclaim_write() {
+    let (manager, _, _file) = durable_with_size(ProcessingRole::Secondary, 10 << 20).await;
+    let log = &manager.log.inner;
+    let checkpoints = manager.checkpoints().unwrap();
+    let target = crate::kernel::copy_codec::CopyContext::volatile_null(1);
+    let pin = log.select_durable_copy(1, &target).unwrap().unwrap();
+    let other = log.select_durable_copy(1, &target).unwrap().unwrap();
+    // Leave a flushed index before the first checkpoint's replay start.
+    replay_padded(&manager, 530_000);
+    manager.flush(Ok(()));
+    manager.wait_flushed(manager.tail()).await.unwrap();
+    replay_padded(&manager, 530_000);
+    group_tick(&manager);
+    manager.flush(Ok(()));
+    let begin = checkpoint(&manager).await;
+    advertise_stable(&manager).await;
+    begin.processing.wait().await;
+    for _ in 0..6 {
+        replay_padded(&manager, 650_000);
+        manager.flush(Ok(()));
+        manager.wait_flushed(manager.tail()).await.unwrap();
+    }
+    let pressure = log.pressure(manager.stable()).unwrap();
+    assert!(pressure.tail - pressure.head > 4 << 20);
+    let (lsn, position) = pressure.blocked_head.unwrap();
+    assert!(lsn > manager.stable() && position > pin.start);
+    assert!(checkpoints.block_secondary().now_or_never().is_some());
+
+    advertise_stable(&manager).await;
+    let begin = checkpoint(&manager).await;
+    // The new, unstable checkpoint takes precedence over the stable head.
+    assert!(manager.stable() >= lsn && manager.stable() < begin.node.lsn());
+    assert!(checkpoints.block_secondary().now_or_never().is_some());
+    advertise_stable(&manager).await;
+    begin.processing.wait().await;
+    let latest = log.select_durable_copy(1, &target).unwrap().unwrap();
+    assert!(latest.start >= position);
+    let pump = checkpoints.clone();
+    let blocked = tokio::spawn(async move { pump.block_secondary().await });
+    checkpoints.secondary_blocked.wait().await;
+    drop(pin);
+    assert!(checkpoints.block_secondary().now_or_never().is_none());
+    tokio::task::yield_now().await;
+    assert!(!blocked.is_finished());
+    drop(other);
+    tokio::time::timeout(Duration::from_secs(2), blocked)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(log
+        .pressure(manager.stable())
+        .unwrap()
+        .blocked_head
+        .is_none());
+    let closed = manager.information(InformationEvent::Closed).unwrap();
+    assert!(closed.result.wait().await.is_ok());
+}
+
 #[tokio::test]
 async fn old_secondary_chain_waits_for_the_replicated_end_then_checkpoints() {
     let (manager, point, _file) = durable_with_size(ProcessingRole::Secondary, 8 << 20).await;
@@ -463,13 +579,8 @@ async fn old_secondary_chain_waits_for_the_replicated_end_then_checkpoints() {
             kind: begin_kind(88, false, 10, 100),
         })
         .unwrap();
-    for lsn in 3..=4 {
-        let mut kind = begin_kind(lsn, true, lsn, lsn * 10);
-        let RecordKind::Begin { undo, .. } = &mut kind else {
-            unreachable!()
-        };
-        *undo = Some(OperationData::new(vec![vec![0; 530_000]]).unwrap());
-        manager.replay_decoded(Record { lsn, kind }).unwrap();
+    for _ in 0..2 {
+        replay_padded(&manager, 530_000);
     }
     group_tick(&manager);
     // A later boundary proves the drain evaluated the first barrier.
@@ -500,13 +611,7 @@ async fn old_secondary_chain_waits_for_the_replicated_end_then_checkpoints() {
         .unwrap()
         .pending_checkpoint()
         .is_some());
-    manager
-        .replay_decoded(Record {
-            lsn: 9,
-            kind: RecordKind::Barrier { last_stable_lsn: 8 },
-        })
-        .unwrap();
-    manager.flush(Ok(()));
+    advertise_stable(&manager).await;
     begin.processing.wait().await;
     assert_eq!(point.completed_checkpoint().unwrap()[&10], 100);
     assert!(manager
