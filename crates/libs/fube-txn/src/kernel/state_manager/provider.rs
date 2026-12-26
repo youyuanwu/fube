@@ -6,8 +6,6 @@
 //! Checkpoint/copy callbacks follow StateManager.cpp:1389–1514,3592–3924,
 //! 5634–5776.
 
-#[cfg(test)]
-use super::CheckpointEntry;
 use super::{
     api_dispatcher, checkpoint_manager::active_providers, LoggingReplicator, StateManager,
 };
@@ -51,66 +49,10 @@ pub(crate) struct ProviderEntry {
     pub(crate) deleting_by: Option<TransactionId>,
 }
 
-/// Opaque registry used by the controlled log tests.
-#[cfg(test)]
-pub(crate) trait RegistryCallbacks: Send + Sync {
-    fn preflight(&self, _: Option<&OperationData>, _: Option<&OperationData>) -> Result<()> {
-        Ok(())
-    }
-    fn apply_local(
-        &self,
-        lsn: SequenceNumber,
-        transaction: Arc<Transaction>,
-        context: ApplyContext,
-        metadata: Option<OperationData>,
-        data: Option<OperationData>,
-    ) -> ApiFuture<'_, Option<Arc<dyn OperationContext>>>;
-    fn unlock_local(&self, context: &dyn OperationContext) -> Result<()>;
-}
-
 #[derive(Clone, Copy)]
 pub(crate) struct CopiedMetadata {
     pub(crate) id: StateProviderId,
     pub(crate) mode: ProviderMode,
-}
-
-/// Controlled checkpoint/copy callbacks for the aggregate ordering tests.
-#[cfg(test)]
-pub(crate) trait LocalStateCallbacks: Send + Sync + 'static {
-    fn prepare(&self, lsn: SequenceNumber, metadata: &[CheckpointEntry]) -> Result<()>;
-    fn perform(&self, cancellation: Cancellation) -> ApiFuture<'_, ()>;
-    fn complete(&self, cancellation: Cancellation) -> ApiFuture<'_, ()>;
-    fn cleanup(&self, cancellation: Cancellation) -> ApiFuture<'_, ()>;
-    fn get_local_state(
-        &self,
-        target_replica_id: i64,
-        metadata: &[&CheckpointEntry],
-    ) -> Result<Arc<dyn IOperationDataStream>>;
-    fn begin(&self) -> Result<()>;
-    fn set(&self, number: i64, data: OperationData) -> ApiFuture<'_, Vec<CopiedMetadata>>;
-    fn end(&self) -> ApiFuture<'_, ()>;
-}
-
-#[cfg(test)]
-pub(super) struct ControlledCallbacks {
-    registry: Option<Arc<dyn RegistryCallbacks>>,
-    local: std::sync::OnceLock<Arc<dyn LocalStateCallbacks>>,
-}
-
-#[cfg(test)]
-impl ControlledCallbacks {
-    pub(super) fn local(&self) -> Result<&dyn LocalStateCallbacks> {
-        self.local
-            .get()
-            .map(Arc::as_ref)
-            .ok_or_else(|| Status::NotImplemented.error())
-    }
-
-    pub(super) fn registry(&self) -> Result<&dyn RegistryCallbacks> {
-        self.registry
-            .as_deref()
-            .ok_or_else(|| Status::NotImplemented.error())
-    }
 }
 
 impl StateManager {
@@ -124,30 +66,6 @@ impl StateManager {
             self.preflight(user.as_ref(), data)?;
         }
         Ok(())
-    }
-    #[cfg(test)]
-    pub(crate) fn preinitialized(
-        entries: impl IntoIterator<Item = (StateProviderId, Arc<dyn IStateProvider2>)>,
-        registry: Option<Arc<dyn RegistryCallbacks>>,
-    ) -> Result<Arc<Self>> {
-        let entries = entries.into_iter().collect::<Vec<_>>();
-        let state = Self::new(
-            std::sync::Weak::<crate::TransactionalReplicator>::new(),
-            super::metadata_manager::MetadataManager::new(None, &entries)?,
-            None,
-            Default::default(),
-            Default::default(),
-            PathBuf::new(),
-        );
-        state.callbacks.get_or_init(|| ControlledCallbacks {
-            registry,
-            local: Default::default(),
-        });
-        Ok(state)
-    }
-    #[cfg(test)]
-    pub(crate) fn set_local_callbacks(&self, local: Arc<dyn LocalStateCallbacks>) {
-        assert!(self.callbacks.get().unwrap().local.set(local).is_ok());
     }
     pub(crate) fn copy_progress(&self) -> Option<Vec<StateProviderId>> {
         self.copy_progress

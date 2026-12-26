@@ -6,6 +6,8 @@
 //! offline seams, not a transport, persistence or role-authority implementation.
 
 mod recovery;
+#[cfg(test)]
+mod test_support;
 mod truncate_tail;
 
 use super::{
@@ -24,12 +26,7 @@ use super::{
     version::{Completion, VersionManager},
 };
 #[cfg(test)]
-use super::{controlled_lower::ControlledLower, record::PhysicalRecordType};
-#[cfg(test)]
-use crate::{
-    internal::ITransactionStateManager, AtomicOperation, AtomicRedoOperation, ITransactionManager,
-    TransactionId,
-};
+use super::{record::PhysicalRecordType, test_support::ControlledLower};
 use crate::{
     ApiFuture, Epoch, Error, ITransactionVersionManager, ITransactionalReplicator, IVersionManager,
     OperationContext, OperationData, ReplicaRole, Result, SequenceNumber, StateProviderId,
@@ -213,19 +210,6 @@ pub(crate) struct LoggingReplicator {
 }
 
 impl LoggingReplicator {
-    /// Already-established bootstrap has logical tail/version1 (LogManager.cpp:
-    /// 286–336). Physical bootstrap and primary election are not synthesized here.
-    #[cfg(test)]
-    pub(crate) fn established(
-        state_manager: Arc<StateManager>,
-        lower: Arc<ControlledLower>,
-        role: ProcessingRole,
-        covered_prefix: SequenceNumber,
-        retry: Arc<RetryRuntime>,
-    ) -> Arc<Self> {
-        Self::with_tail(state_manager, lower, role, covered_prefix, retry, 1, None)
-    }
-
     fn with_tail(
         state_manager: Arc<StateManager>,
         #[cfg(test)] lower: Arc<ControlledLower>,
@@ -384,11 +368,6 @@ impl LoggingReplicator {
             Err(Status::ObjectClosed.error())
         }
     }
-    #[cfg(test)]
-    pub(crate) fn close_activity_gate(&self) {
-        self.fence_terminal();
-        self.cleanup.state.lock().unwrap().0 = false;
-    }
     pub(crate) fn fence_application(&self) {
         self.access.lock().unwrap().application = false;
     }
@@ -468,27 +447,8 @@ impl LoggingReplicator {
     pub(crate) async fn wait_flushed(&self, upto: i64) -> Result<()> {
         self.log.inner.wait_flushed(upto, &self.faults).await
     }
-    #[cfg(test)]
-    pub(crate) fn inject_unregister_error(&self, error: Error) {
-        *self
-            .unregister_error
-            .lock()
-            .expect("unregister seam poisoned") = Some(error);
-    }
-    #[cfg(test)]
-    pub(crate) fn script_throttle(&self, outcomes: impl IntoIterator<Item = Result<()>>) {
-        self.transactions.script_throttle(outcomes);
-    }
     pub(super) fn replica_role(&self) -> ReplicaRole {
         *self.replica_role.lock().unwrap()
-    }
-    #[cfg(test)]
-    pub(crate) fn new_transaction(&self) -> Result<Arc<Transaction>> {
-        let manager: Weak<dyn ITransactionManager> = match &self.replicator {
-            Some(replicator) => replicator.clone(),
-            None => self.self_weak.clone(),
-        };
-        self.transactions.create(manager)
     }
     pub(crate) fn tail(&self) -> SequenceNumber {
         self.log.tail()
@@ -498,46 +458,6 @@ impl LoggingReplicator {
     }
     pub(crate) fn version(&self) -> SequenceNumber {
         self.operations.version()
-    }
-    #[cfg(test)]
-    pub(crate) fn records(&self) -> Vec<Arc<Activity>> {
-        self.log.ordered(|inner| inner.records())
-    }
-    #[cfg(test)]
-    pub(crate) fn queued_lsns(&self) -> Vec<SequenceNumber> {
-        self.log.queued_lsns()
-    }
-    #[cfg(test)]
-    pub(crate) fn notifications(&self) -> Vec<(TransactionId, SequenceNumber)> {
-        self.operations.notifications()
-    }
-    /// Nonthrowing notification observation seam. It does not manufacture the
-    /// full ITransactionalReplicator source needed by the public SDK handler.
-    #[cfg(test)]
-    pub(crate) fn set_commit_callback(
-        &self,
-        callback: Option<super::operation_processor::CommitCallback>,
-    ) {
-        self.operations.set_commit_callback(callback);
-    }
-    /// Recovery-role probes surface the original latched callback/log status;
-    /// they do not simulate persisted Open or ReportFault-driven recovery.
-    #[cfg(test)]
-    pub(crate) fn recovery_result(&self) -> Result<()> {
-        if self.role() != ProcessingRole::Recovery {
-            return Err(Status::NotImplemented.error());
-        }
-        self.faults
-            .service_error()
-            .or_else(|| self.faults.log_error())
-            .map_or(Ok(()), Err)
-    }
-    #[cfg(test)]
-    pub(crate) fn activity(&self, lsn: SequenceNumber) -> Arc<Activity> {
-        self.records()
-            .into_iter()
-            .find(|record| record.node.lsn() == lsn)
-            .expect("admitted LSN exists")
     }
 
     pub(super) fn admit(
@@ -557,46 +477,11 @@ impl LoggingReplicator {
         self.admit_controlled(record, transaction, context)
     }
 
-    #[cfg(test)]
-    fn admit_controlled(
-        &self,
-        mut record: Record,
-        transaction: Option<Arc<Transaction>>,
-        context: Option<Arc<dyn OperationContext>>,
-    ) -> Result<Arc<Activity>> {
-        let _chain = self.map.reserve_primary(&record)?;
-        let wire = record.encode()?;
-        let lsn = self
-            .lower
-            .admit(wire)
-            .inspect_err(|error| self.faults.replication_error(error))?;
-        record.lsn = lsn;
-        let node = RecordNode::new(record, transaction, context)?;
-        let activity = Activity::new(node, true);
-        self.append(activity.clone())?;
-        self.start_completion(activity.clone());
-        Ok(activity)
-    }
-
     pub(crate) fn append(&self, activity: Arc<Activity>) -> Result<()> {
         self.log.append(activity, &self.map, &self.faults, |lsn| {
             self.checkpoints()
                 .map_or(Ok(None), |manager| manager.checkpoint_on_barrier(lsn))
         })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn observe_admission(
-        admitted: Result<Arc<Activity>>,
-    ) -> ApiFuture<'static, SequenceNumber> {
-        match admitted {
-            Err(error) => Box::pin(async move { Err(error) }),
-            Ok(activity) => Box::pin(async move { activity.result.wait().await.as_ref().clone() }),
-        }
-    }
-    #[cfg(test)]
-    pub(crate) fn barrier(&self, advertised: SequenceNumber) -> Result<Arc<Activity>> {
-        self.admit(Record::barrier(advertised), None, None)
     }
 
     /// Local dispatch boundary; no lower LSN is assigned.
@@ -636,19 +521,6 @@ impl LoggingReplicator {
         Self::observe_admission(self.admit(record, transaction, context))
     }
 
-    /// Progress-vector monotonicity is a narrow input seam. Same-epoch success
-    /// precedes native tail equality; a local marker retains the existing tail.
-    #[cfg(test)]
-    pub(crate) fn update_epoch(
-        &self,
-        epoch: Epoch,
-        previous_lsn: SequenceNumber,
-        replica_id: i64,
-        ticks: i64,
-    ) -> Result<Option<Arc<Activity>>> {
-        self.gate()?;
-        self.update_epoch_provider(epoch, previous_lsn, replica_id, ticks)
-    }
     fn update_epoch_provider(
         &self,
         epoch: Epoch,
@@ -862,11 +734,6 @@ impl LoggingReplicator {
         })));
     }
 
-    #[cfg(test)]
-    pub(crate) fn replication(&self, lsn: SequenceNumber, result: Result<()>) {
-        self.complete_replication(&self.activity(lsn), result);
-    }
-
     pub(crate) fn complete_replication(&self, activity: &Arc<Activity>, result: Result<()>) {
         if let Err(error) = &result {
             self.faults.replication_error(error);
@@ -932,113 +799,5 @@ impl IVersionManager for LoggingReplicator {
         next: SequenceNumber,
     ) -> Result<TryRemoveVersionResult> {
         self.versions.try_remove_version(provider, commit, next)
-    }
-}
-
-// Controlled log tests can run without a hosted TransactionalReplicator.
-// Production transactions always use the public replicator as their manager.
-#[cfg(test)]
-impl ITransactionManager for LoggingReplicator {
-    fn get_role(&self) -> ReplicaRole {
-        self.replica_role()
-    }
-    fn create_transaction(&self) -> Result<Arc<Transaction>> {
-        self.new_transaction()
-    }
-    fn create_atomic_operation(&self) -> Result<Arc<dyn AtomicOperation>> {
-        Err(Status::NotImplemented.error())
-    }
-    fn create_atomic_redo_operation(&self) -> Result<Arc<dyn AtomicRedoOperation>> {
-        Err(Status::NotImplemented.error())
-    }
-    fn single_operation_transaction_abort_unlock(
-        &self,
-        provider: StateProviderId,
-        context: &dyn OperationContext,
-    ) -> Result<()> {
-        let _activity = self.cleanup_entry()?;
-        // TransactionalReplicator.cpp:626–635 masks inner cleanup failure.
-        let _ = self
-            .state_manager
-            .single_operation_transaction_abort_unlock(provider, context);
-        Ok(())
-    }
-    fn error_if_state_provider_is_not_registered(
-        &self,
-        provider: StateProviderId,
-        id: TransactionId,
-    ) -> Result<()> {
-        let _activity = self.cleanup_entry()?;
-        self.state_manager
-            .error_if_state_provider_is_not_registered(provider, id)
-    }
-    fn begin_transaction(
-        &self,
-        transaction: &Transaction,
-        metadata: Option<OperationData>,
-        undo: Option<OperationData>,
-        redo: Option<OperationData>,
-        provider: StateProviderId,
-        context: Option<Arc<dyn OperationContext>>,
-    ) -> Result<()> {
-        self.state_manager
-            .begin_transaction(transaction, provider, metadata, undo, redo, context)
-    }
-    fn begin_transaction_async(
-        &self,
-        transaction: Arc<Transaction>,
-        metadata: Option<OperationData>,
-        undo: Option<OperationData>,
-        redo: Option<OperationData>,
-        provider: StateProviderId,
-        context: Option<Arc<dyn OperationContext>>,
-    ) -> ApiFuture<'_, SequenceNumber> {
-        self.state_manager.begin_transaction_async(
-            transaction,
-            provider,
-            metadata,
-            undo,
-            redo,
-            context,
-        )
-    }
-    fn add_operation(
-        &self,
-        transaction: &Transaction,
-        metadata: Option<OperationData>,
-        undo: Option<OperationData>,
-        redo: Option<OperationData>,
-        provider: StateProviderId,
-        context: Option<Arc<dyn OperationContext>>,
-    ) -> Result<()> {
-        self.state_manager
-            .add_operation(transaction, provider, metadata, undo, redo, context)
-    }
-    fn add_atomic_operation(
-        &self,
-        _: Arc<dyn AtomicOperation>,
-        _: Option<OperationData>,
-        _: Option<OperationData>,
-        _: Option<OperationData>,
-        _: StateProviderId,
-        _: Option<Arc<dyn OperationContext>>,
-    ) -> ApiFuture<'_, SequenceNumber> {
-        Box::pin(async { Err(Status::NotImplemented.error()) })
-    }
-    fn add_atomic_redo_operation(
-        &self,
-        _: Arc<dyn AtomicRedoOperation>,
-        _: Option<OperationData>,
-        _: Option<OperationData>,
-        _: StateProviderId,
-        _: Option<Arc<dyn OperationContext>>,
-    ) -> ApiFuture<'_, SequenceNumber> {
-        Box::pin(async { Err(Status::NotImplemented.error()) })
-    }
-    fn commit_transaction(&self, transaction: Arc<Transaction>) -> ApiFuture<'_, SequenceNumber> {
-        self.transactions.end(transaction, true)
-    }
-    fn abort_transaction(&self, transaction: Arc<Transaction>) -> ApiFuture<'_, SequenceNumber> {
-        self.transactions.end(transaction, false)
     }
 }

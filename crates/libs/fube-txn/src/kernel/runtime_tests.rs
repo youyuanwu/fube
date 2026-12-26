@@ -1,10 +1,9 @@
 //! Admission, replication and group commit through a runtime-created V1 replicator.
 use super::{
-    controlled_lower::ControlledLower,
     logging_replicator::{LoggingReplicator, ProcessingRole},
-    point_provider::{PointEvent, PointProvider},
     runtime_lower::RuntimeLower,
     state_manager::StateManager,
+    test_support::{ControlledLower, PointEvent, PointProvider},
     transaction::RetryRuntime,
 };
 use crate::{Cancellation, Epoch, ITransaction, OperationData, ReplicaRole, Result};

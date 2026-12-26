@@ -372,9 +372,9 @@ fn lock(tracking: bool) -> Arc<Lock> {
 #[tokio::test]
 async fn dispose_retains_native_list_and_retries_but_retires_successful_work_permits() {
     use super::{
-        controlled_lower::ControlledLower,
         logging_replicator::{LoggingReplicator, ProcessingRole},
         state_manager::StateManager,
+        test_support::ControlledLower,
         transaction::RetryRuntime,
     };
     let manager = LoggingReplicator::established(

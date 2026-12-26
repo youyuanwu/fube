@@ -1801,10 +1801,10 @@ async fn registry_delete_delay_copy_and_strict_cleanup_frontier() {
 }
 use super::{
     copy_codec::{find_copy_mode, CopyContext, CopyMode, FullReason},
-    point_provider::{CallbackKind, CallbackPlan, PointEvent, PointProvider},
     registry_codec::Metadata,
     state_manager::ProviderMode,
     state_manager::RegistrySettings,
+    test_support::{ApplyPlan, CallbackKind, CallbackPlan, PointEvent, PointProvider},
     transactional_replicator::{RuntimeConfig, TransactionalReplicator},
     version::Completion,
 };
@@ -1897,12 +1897,10 @@ impl IStateProvider2Factory for Providers {
             .insert(provider.id, provider.clone());
         if provider.id == 10 {
             if let Some(gate) = self.apply_gate.lock().unwrap().clone() {
-                provider
-                    .point
-                    .inject_apply(super::point_provider::ApplyPlan {
-                        gate: Some(gate),
-                        ..Default::default()
-                    });
+                provider.point.inject_apply(ApplyPlan {
+                    gate: Some(gate),
+                    ..Default::default()
+                });
             }
             if let Some(kind) = *self.checkpoint_failure.lock().unwrap() {
                 provider.point.inject_callback(
@@ -2926,7 +2924,6 @@ async fn checkpoint_and_history_reclamation_waits_reader_then_retires_old_owners
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn runtime_checkpoint_prepare_fence_and_abort_retains_actual_perform_owner() {
-    use super::point_provider::ApplyPlan;
     let source = Fixture::start(uuid::Uuid::new_v4(), 1, ReplicaRole::Primary, true, rows()).await;
     source.configure(vec![]).await;
     let apply = Completion::new();

@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     internal::IStateProviderManager,
     kernel::record::{Record, RecordKind},
+    kernel::test_support::{operation, ApplyPlan, CallbackKind, CallbackPlan, PointEvent},
     storage::{
         InformationEvent, Operation, PhysicalLogReader, PhysicalLogWriter, ProgressEntry,
         RecordData, Recovery, StateManagerCheckpoint,
@@ -1474,8 +1475,6 @@ async fn durable_retirement_failure_leaves_the_published_tombstone_for_retry() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn durable_primary_swap_does_not_wait_for_checkpoint_perform() {
-    use crate::kernel::point_provider::{CallbackKind, CallbackPlan};
-
     let disk = Disk::interrupted(Uuid::new_v4());
     let f = disk.primary(OpenMode::Existing, 2).await;
     let owner = &f.runtime;
@@ -2014,11 +2013,7 @@ async fn change_handlers_rebuild_before_open_then_notify_once_per_recovered_comm
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn durable_rollback_restores_registry_before_undoing_checkpoint_spanning_redo() {
-    use crate::kernel::{
-        callback_tests::operation,
-        point_provider::{ApplyPlan, PointEvent},
-        secondary_drain_manager::SecondaryDrainManager,
-    };
+    use crate::kernel::secondary_drain_manager::SecondaryDrainManager;
     let f = Fixture::start().await;
     let disk = Disk::interrupted_with_points(f.runtime.identity().0, |key| Operation {
         undo: Some(PointProvider::payload(key, -key)),
@@ -2185,8 +2180,6 @@ async fn rejected_primary(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_overlaps_decisions_but_drains_before_the_next_barrier_group_and_open() {
-    use crate::kernel::point_provider::{ApplyPlan, PointEvent};
-
     let f = Fixture::start().await;
     for fail in [false, true] {
         let disk = Disk::interrupted_log(f.runtime.identity().0, point, true);
@@ -2316,8 +2309,6 @@ async fn recovery_overlaps_decisions_but_drains_before_the_next_barrier_group_an
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_checks_staged_children_only_for_the_deciding_transaction() {
-    use crate::kernel::point_provider::ApplyPlan;
-
     let f = Fixture::start().await;
     let disk = Disk::interrupted(f.runtime.identity().0);
     let insert = |id, name: &str, parent| {
@@ -2417,8 +2408,6 @@ async fn recovery_checks_staged_children_only_for_the_deciding_transaction() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_unlock_failure_drains_the_mapped_chain_and_stops_before_notification() {
-    use crate::kernel::point_provider::PointEvent;
-
     let f = Fixture::start().await;
     let disk = Disk::interrupted(f.runtime.identity().0);
     disk.replace_provider(&StateManager::new_row(
@@ -2471,8 +2460,6 @@ async fn recovery_unlock_failure_drains_the_mapped_chain_and_stops_before_notifi
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn durable_redo_latches_apply_failure_and_unlocks_the_spanning_chain_without_reporting() {
-    use crate::kernel::point_provider::PointEvent;
-
     let disk = Disk::interrupted(Uuid::new_v4());
     {
         let mut log = disk.log();

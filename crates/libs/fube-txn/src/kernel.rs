@@ -4,8 +4,7 @@
 //! Private implementation of the transactional replicator.
 //!
 //! Native authority: Service Fabric 51a7703a1f83749a9234d3ceb4296d8622e42cca.
-//! Controlled lower/callback seams exercise algorithms without claiming native
-//! execution, mixed-replica interoperability or persisted recovery.
+//! Controlled fixtures are compiled only for unit tests.
 
 pub(crate) mod checkpoint;
 mod checkpoint_manager;
@@ -46,16 +45,14 @@ mod callback_tests;
 #[cfg(test)]
 mod checkpoint_copy_tests;
 #[cfg(test)]
-mod controlled_lower;
-#[cfg(test)]
 mod log_and_limits_tests;
-#[cfg(test)]
-mod point_provider;
 #[cfg(test)]
 mod replica_lifecycle_tests;
 #[cfg(test)]
 mod runtime_bootstrap_tests;
 #[cfg(test)]
 mod runtime_tests;
+#[cfg(test)]
+mod test_support;
 #[cfg(test)]
 mod trace_tests;

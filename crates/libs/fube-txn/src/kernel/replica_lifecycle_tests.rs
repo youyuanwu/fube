@@ -21,9 +21,8 @@ async fn initial_state_eos_before_first_data_keeps_native_success_without_begin_
         .is_none());
     assert!(!target.spy.point.events().iter().any(|e| matches!(
         e,
-        super::point_provider::PointEvent::Callback {
-            kind: super::point_provider::CallbackKind::BeginCopy
-                | super::point_provider::CallbackKind::EndCopy,
+        PointEvent::Callback {
+            kind: CallbackKind::BeginCopy | CallbackKind::EndCopy,
             ..
         }
     )));
@@ -80,8 +79,8 @@ async fn interrupted_after_begin_state_eos_is_cancelled_without_replication_end_
         .is_some());
     assert!(!target.spy.point.events().iter().any(|e| matches!(
         e,
-        super::point_provider::PointEvent::Callback {
-            kind: super::point_provider::CallbackKind::EndCopy,
+        PointEvent::Callback {
+            kind: CallbackKind::EndCopy,
             ..
         }
     )));
@@ -698,8 +697,8 @@ async fn native_transient_write_revocation_allows_cache_then_original_lower_retr
     }
 }
 use super::{
-    point_provider::PointProvider,
     record::{InformationEvent, Record, RecordKind},
+    test_support::{CallbackKind, PointEvent, PointProvider},
     transactional_replicator::{RuntimeConfig, TransactionalReplicator},
     version::Completion,
 };
@@ -1840,7 +1839,7 @@ async fn log_batch_copy_preserves_lsns_and_copy_processing_fence_before_active_r
             .events()
             .into_iter()
             .filter_map(|event| match event {
-                super::point_provider::PointEvent::Apply {
+                PointEvent::Apply {
                     operation, commit, ..
                 } => Some((operation, commit)),
                 _ => None,
@@ -2584,8 +2583,8 @@ async fn copied_log_flush_failure_settles_then_acks_batch_but_never_ends_state_o
         assert!(!target.spy.has("apply-start"));
         assert!(!target.spy.point.events().iter().any(|e| matches!(
             e,
-            super::point_provider::PointEvent::Callback {
-                kind: super::point_provider::CallbackKind::EndCopy,
+            PointEvent::Callback {
+                kind: CallbackKind::EndCopy,
                 ..
             }
         )));

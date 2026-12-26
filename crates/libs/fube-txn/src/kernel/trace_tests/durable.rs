@@ -3,8 +3,8 @@ use crate::{
     kernel::{
         log_manager::DurableLog,
         log_truncation_manager::LogTruncationManager,
-        point_provider::{CallbackKind, CallbackPlan},
         state_manager::MetadataManager,
+        test_support::{CallbackKind, CallbackPlan},
     },
     storage::{
         AsyncPhysicalLogWriter, InformationEvent, PhysicalLogReader, PhysicalLogWriter, Recovery,

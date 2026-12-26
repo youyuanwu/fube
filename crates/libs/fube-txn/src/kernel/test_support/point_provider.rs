@@ -5,7 +5,7 @@
 //! StoreTransaction.h:310-358 guide locks, own writes, Apply and Unlock.
 //! Payloads, fault injection and initialization are not product TStore.
 
-use super::{status::Status, transaction::own, version::Completion};
+use crate::kernel::{status::Status, transaction::own, version::Completion};
 use crate::*;
 use std::{
     any::Any,

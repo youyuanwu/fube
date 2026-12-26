@@ -4,7 +4,7 @@ mod durable;
 
 use super::*;
 use crate::kernel::{
-    point_provider::PointProvider,
+    test_support::PointProvider,
     transactional_replicator::{RuntimeConfig, TransactionalReplicator},
     version::Completion,
 };

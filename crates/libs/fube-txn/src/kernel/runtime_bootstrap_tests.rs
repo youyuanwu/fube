@@ -399,8 +399,8 @@ async fn initialized_host_at(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn after_lower_lsn_local_write_error_retains_admission_quorum_and_unlock_on_root_and_bound() {
     use super::{
-        point_provider::{PointEvent, PointProvider},
         state_manager::{ProviderEntry, ProviderMode},
+        test_support::{PointEvent, PointProvider},
     };
     use crate::ITransactionManager;
     for root in [false, true] {
@@ -608,8 +608,8 @@ async fn owned_upper_role_failure_fences_same_lower_on_root_and_bound() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn active_publication_is_fenced_before_final_role_boundary_on_root_and_bound() {
     use super::{
-        point_provider::PointProvider,
         state_manager::{ProviderEntry, ProviderMode},
+        test_support::PointProvider,
     };
     use crate::ITransactionManager;
     use std::time::Duration;
@@ -734,8 +734,8 @@ async fn active_publication_is_fenced_before_final_role_boundary_on_root_and_bou
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn primary_generation_drains_old_scheduler_and_reestablishes_first_barrier() {
     use super::{
-        point_provider::PointProvider,
         state_manager::{ProviderEntry, ProviderMode},
+        test_support::PointProvider,
     };
     use crate::ITransactionManager;
     let (host, core) = initialized_host(false).await;

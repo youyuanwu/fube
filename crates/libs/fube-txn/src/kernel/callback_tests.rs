@@ -10,16 +10,18 @@ use super::{
         CheckpointCoordinator, CheckpointIo, CheckpointState, FlushReason, PhysicalRecord,
         VoidFuture,
     },
-    controlled_lower::ControlledLower,
     logging_replicator::{LoggingReplicator, ProcessingRole},
     named,
-    point_provider::{CallbackKind, CallbackPlan, PointEvent, PointProvider},
     record::{Record, RecordKind},
     state_manager::StateManager,
     state_manager::{
         CheckpointEntry, CopiedMetadata, LocalStateCallbacks, ProviderMode, REGISTRY_ID,
     },
     status::Status,
+    test_support::{
+        operation, raw_operation, CallbackKind, CallbackPlan, ControlledLower, Journal, PointEvent,
+        PointProvider,
+    },
     transaction::{own, RetryRuntime},
     version::Completion,
 };
@@ -27,14 +29,12 @@ use crate::{
     internal::IStateProviderManager, ApiFuture, Cancellation, IOperationDataStream,
     IStateProvider2, ITransaction, OperationData, Result, TransactionBase,
 };
-use fube_data::{IOperation, IOperationStream, OperationMetadata, OperationType};
+use fube_data::{IOperation, IOperationStream};
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::{Arc, Mutex},
     time::Duration,
 };
-
-type Journal = Arc<Mutex<Vec<String>>>;
 
 fn event(journal: &Journal, value: impl Into<String>) {
     journal.lock().unwrap().push(value.into());
@@ -968,27 +968,6 @@ async fn failure_and_rename_error_never_complete_provider() {
     }
 }
 
-struct Operation {
-    data: OperationData,
-    id: usize,
-    journal: Journal,
-}
-impl IOperation for Operation {
-    fn get_metadata(&self) -> Result<OperationMetadata> {
-        Ok(OperationMetadata {
-            operation_type: OperationType::Normal,
-            sequence_number: self.id as i64,
-            atomic_group_id: -1,
-        })
-    }
-    fn get_data(&self) -> Result<OperationData> {
-        Ok(self.data.clone())
-    }
-    fn acknowledge(&self) -> Result<()> {
-        event(&self.journal, format!("ACK:{}", self.id));
-        Ok(())
-    }
-}
 struct StageStream {
     operations: Mutex<VecDeque<StageResult>>,
     on_transition: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -1030,20 +1009,6 @@ fn drain_state(
         .await?;
         Ok(transition.map(|(operation, _)| operation))
     }))
-}
-pub(super) fn operation(
-    journal: &Journal,
-    id: usize,
-    data: OperationData,
-    stage: u32,
-) -> Arc<dyn IOperation> {
-    let mut segments = data.to_segments();
-    segments.push(stage.to_le_bytes().to_vec());
-    Arc::new(Operation {
-        data: OperationData::new(segments).unwrap(),
-        id,
-        journal: journal.clone(),
-    })
 }
 fn stages(operations: &[Arc<dyn IOperation>]) -> StageStream {
     StageStream {
@@ -1105,11 +1070,7 @@ async fn copy_stage_prefix_keeps_length_errors_unsupported_status_and_exact_tran
     invalid.push((vec![3i32.to_be_bytes().to_vec()], None));
     for (segments, length_error) in invalid {
         let f = fixture(&["fabric:/point"]);
-        let operation: Arc<dyn IOperation> = Arc::new(Operation {
-            data: OperationData::new(segments).unwrap(),
-            id: 0,
-            journal: f.journal.clone(),
-        });
+        let operation = raw_operation(&f.journal, 0, segments);
         let error = observe(drain_state(
             f.state_manager.clone(),
             Arc::new(stages(&[operation])),
@@ -1129,16 +1090,8 @@ async fn copy_stage_prefix_keeps_length_errors_unsupported_status_and_exact_tran
     let mut operations = registry_operations(&f, &[7]);
     let mut state_segments = operations[0].get_data().unwrap().to_segments();
     state_segments.last_mut().unwrap().extend([8, 9]);
-    operations[0] = Arc::new(Operation {
-        data: OperationData::new(state_segments).unwrap(),
-        id: 0,
-        journal: f.journal.clone(),
-    });
-    let transition: Arc<dyn IOperation> = Arc::new(Operation {
-        data: OperationData::new(vec![vec![4, 0, 0, 0, 8, 9]]).unwrap(),
-        id: 2,
-        journal: f.journal.clone(),
-    });
+    operations[0] = raw_operation(&f.journal, 0, state_segments);
+    let transition = raw_operation(&f.journal, 2, vec![vec![4, 0, 0, 0, 8, 9]]);
     operations.push(transition.clone());
     let result = observe(drain_state(
         f.state_manager.clone(),

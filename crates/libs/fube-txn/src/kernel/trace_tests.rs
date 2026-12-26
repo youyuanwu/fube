@@ -10,15 +10,16 @@
 mod durable;
 
 use super::{
-    controlled_lower::ControlledLower,
     logging_replicator::{LoggingReplicator, ProcessingRole},
     map::RecordNode,
     named,
-    point_provider::{ApplyPlan, CaptureResult, PointContext, PointEvent, PointProvider},
     record::{Record, RecordKind},
     state_manager::StateManager,
     state_manager::{NamedContext, ProviderMode, RegistryCallbacks, REGISTRY_ID},
     status::Status,
+    test_support::{
+        ApplyPlan, CaptureResult, ControlledLower, PointContext, PointEvent, PointProvider,
+    },
     transaction::RetryRuntime,
     version::Completion,
 };

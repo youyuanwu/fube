@@ -31,17 +31,21 @@ mod provider;
 mod recovery;
 mod registry;
 #[cfg(test)]
+mod test_support;
+#[cfg(test)]
 pub(super) use checkpoint_manager::CheckpointEntry;
 use checkpoint_manager::CheckpointManager;
 pub(super) use checkpoint_manager::CheckpointStorage;
 pub(super) use metadata_manager::MetadataManager;
+#[cfg(test)]
+pub(super) use provider::NamedContext;
 pub use provider::ProviderMode;
 pub(crate) use provider::REGISTRY_ID;
 pub(super) use provider::{CopiedMetadata, ProviderEntry};
-#[cfg(test)]
-pub(super) use provider::{LocalStateCallbacks, NamedContext, RegistryCallbacks};
 pub use recovery::RecoveredProviders;
 pub(crate) use registry::RegistrySettings;
+#[cfg(test)]
+pub(super) use test_support::{LocalStateCallbacks, RegistryCallbacks};
 
 pub(crate) struct StateManager {
     weak: Weak<Self>,
@@ -58,7 +62,7 @@ pub(crate) struct StateManager {
     pub(super) work_folder: PathBuf,
     opened: Mutex<Vec<(StateProviderId, Provider)>>,
     #[cfg(test)]
-    callbacks: OnceLock<provider::ControlledCallbacks>,
+    callbacks: OnceLock<test_support::ControlledCallbacks>,
     #[cfg(test)]
     events: Mutex<Vec<&'static str>>,
     #[cfg(test)]

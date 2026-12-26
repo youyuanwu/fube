@@ -1095,10 +1095,16 @@ results. The [SDK](../../crates/libs/fube-txn/src/lib.rs) cites [SF 51a7703][sf]
 The source review also used fork revision `887a7e5bd2de155adab9d4a74c68faa9e691ee0f`;
 the two V2 trees were not verified identical.
 
-The [scripted admission fixture](../../crates/libs/fube-txn/src/kernel/controlled_lower.rs)
-and [point provider](../../crates/libs/fube-txn/src/kernel/point_provider.rs)
-are compiled only for unit tests. The public runtime tests use the real V1
-replicator and exercise repeated checkpoint and truncation with default settings.
+The [shared unit-test fixtures](../../crates/libs/fube-txn/src/kernel/test_support.rs)
+provide [scripted lower admission](../../crates/libs/fube-txn/src/kernel/test_support/controlled_lower.rs),
+[copy operations with observable ACKs](../../crates/libs/fube-txn/src/kernel/test_support/copy.rs)
+and a [point provider](../../crates/libs/fube-txn/src/kernel/test_support/point_provider.rs)
+for deterministic callback, lock and failure traces. The point provider is
+not TStore. Test-only [logging controls](../../crates/libs/fube-txn/src/kernel/logging_replicator/test_support.rs)
+and [State Manager callbacks](../../crates/libs/fube-txn/src/kernel/state_manager/test_support.rs)
+live under their respective owners. None of these modules is compiled into
+the production library. The public runtime tests use the real V1 replicator
+and exercise repeated checkpoint and truncation with default settings.
 
 | Question | Tests |
 |---|---|
