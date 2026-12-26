@@ -1635,6 +1635,29 @@ async fn lazy_restart_reads_only_requested_values() {
         .conditional_get(&7, None, Cancellation::default())
         .await
         .is_err());
+    // A conditional write must verify the old value before applying a
+    // predicate, invoking an update factory or returning a removed row.
+    for error in [
+        view.try_update(7, vec![71], &vec![70], None, Cancellation::default())
+            .await
+            .unwrap_err(),
+        view.add_or_update(
+            7,
+            |_, _| panic!("unverified value"),
+            None,
+            Cancellation::default(),
+        )
+        .await
+        .unwrap_err(),
+        view.try_remove(7, None, Cancellation::default())
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(matches!(
+            error,
+            Error::InvalidInput("TStore value checksum mismatch")
+        ));
+    }
     tx.dispose().unwrap();
     store.abort();
 }

@@ -1099,8 +1099,9 @@ sentinel (`TRConfigMacros.h`, `TransactionalReplicatorSettings::GetMinLogSizeInM
 Rust does not rescale explicit settings or guarantee progress at exhaustion:
 pending transactions and pinned readers can still prevent reclamation.
 
-Unsupported in the runtime: atomic and redo-only execution, managed formats,
-backup/restore and Reliable Collections.
+[Reliable Dictionary](FubeStore.md#reliable-dictionary) uses these transactions
+through TStore. Atomic and redo-only execution, managed formats, backup/restore
+and the broader Reliable Collections runtime remain unsupported.
 [Dictionary notifications](FubeStore.md#dictionary-change-notifications) are
 provider callbacks, not replicator change handlers. The model-host failover
 tests do not establish native SF deployment or data-loss recovery.

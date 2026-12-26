@@ -6,11 +6,12 @@
 
 mod enumeration;
 mod locks;
+mod write;
 pub use enumeration::{KeyEnumerator, StoreEnumerator};
 use locks::{Grant, Mode, Pending};
 
 use crate::{
-    codec::{Item, Kind, Value},
+    codec::{Item, Value},
     Store,
 };
 use fube_txn::{
@@ -304,15 +305,17 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreTransaction<K, V> 
         mode: Mode,
         timeout: Option<Duration>,
         cancel: &Cancellation,
-    ) -> Result<()> {
+    ) -> Result<Option<Instant>> {
         self.store
             .acquire(&self.lease, None, Mode::Shared, deadline(timeout)?, cancel)
             .await?;
         check_cancel(cancel)?;
         active(self.tx.as_ref())?;
+        let until = deadline(timeout)?;
         self.store
-            .acquire(&self.lease, Some(key), mode, deadline(timeout)?, cancel)
-            .await
+            .acquire(&self.lease, Some(key), mode, until, cancel)
+            .await?;
+        Ok(until)
     }
 
     fn check_readable(&self) -> Result<()> {
@@ -408,25 +411,34 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreTransaction<K, V> 
                 value: Some(value),
                 ..
             }) => {
-                let bytes = match value.resident() {
-                    Some(bytes) => bytes,
-                    None => {
-                        let bytes = self
-                            .store
-                            .worker
-                            .run(async move { value.bytes(cursor_visibility.is_none()) })
-                            .await?;
-                        check_cancel(&cancel)?;
-                        active(self.tx.as_ref())?;
-                        self.check_readable()?;
-                        self.writes(&self.store.state.lock().unwrap())?;
-                        bytes
-                    }
-                };
+                let bytes = self
+                    .value_bytes(value, cursor_visibility.is_none(), &cancel)
+                    .await?;
+                self.check_readable()?;
                 Ok(Some((version, self.store.values.read(&bytes)?)))
             }
             _ => Ok(None),
         }
+    }
+
+    async fn value_bytes(
+        &self,
+        value: Value,
+        cache: bool,
+        cancel: &Cancellation,
+    ) -> Result<Arc<[u8]>> {
+        if let Some(bytes) = value.resident() {
+            return Ok(bytes);
+        }
+        let bytes = self
+            .store
+            .worker
+            .run(async move { value.bytes(cache) })
+            .await?;
+        check_cancel(cancel)?;
+        active(self.tx.as_ref())?;
+        self.writes(&self.store.state.lock().unwrap())?;
+        Ok(bytes)
     }
 
     /// Native ReadMode::Off: retain the read's isolation without loading the value.
@@ -441,121 +453,6 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> StoreTransaction<K, V> 
             .read_item(key, timeout, cancel, None)
             .await?
             .is_some_and(|row| row.value.is_some()))
-    }
-
-    pub async fn add(
-        &self,
-        key: K,
-        value: V,
-        timeout: Option<Duration>,
-        cancel: Cancellation,
-    ) -> Result<()> {
-        self.modify(key, Kind::Add, Some(value), None, timeout, cancel)
-            .await?;
-        Ok(())
-    }
-
-    pub async fn conditional_update(
-        &self,
-        key: K,
-        value: V,
-        version: Option<i64>,
-        timeout: Option<Duration>,
-        cancel: Cancellation,
-    ) -> Result<bool> {
-        self.modify(key, Kind::Update, Some(value), version, timeout, cancel)
-            .await
-    }
-
-    pub async fn conditional_remove(
-        &self,
-        key: K,
-        version: Option<i64>,
-        timeout: Option<Duration>,
-        cancel: Cancellation,
-    ) -> Result<bool> {
-        self.modify(key, Kind::Remove, None, version, timeout, cancel)
-            .await
-    }
-
-    async fn modify(
-        &self,
-        key: K,
-        kind: Kind,
-        value: Option<V>,
-        version: Option<i64>,
-        timeout: Option<Duration>,
-        cancel: Cancellation,
-    ) -> Result<bool> {
-        let guard = Arc::new(self.enter()?);
-        check_cancel(&cancel)?;
-        self.store.check_writable()?;
-        let lease = &self.lease;
-        let item = Item {
-            kind,
-            version: 0,
-            key: self.store.keys.write(&key)?.into(),
-            value: value
-                .map(|v| {
-                    self.store
-                        .values
-                        .write(&v)
-                        .map(|bytes| Value::Memory(bytes.into()))
-                })
-                .transpose()?,
-        };
-        let (metadata, redo) = item.encode(lease.id)?;
-        self.acquire_key(&key, Mode::Exclusive, timeout, &cancel)
-            .await?;
-        check_cancel(&cancel)?;
-        active(self.tx.as_ref())?;
-        self.store.check_writable()?;
-        let current = self
-            .pending(&key)?
-            .or_else(|| {
-                self.store
-                    .state
-                    .lock()
-                    .unwrap()
-                    .versions
-                    .read(&key, i64::MAX)
-                    .cloned()
-            })
-            .filter(|item| item.value.is_some());
-        if kind == Kind::Add {
-            if current.is_some() {
-                return Err(Error::Remote {
-                    code: 0x80071bd6u32 as i32 as i64,
-                    message: "WriteConflict".into(),
-                });
-            }
-        } else if current.is_none_or(|item| version.is_some_and(|v| v >= 0 && v != item.version)) {
-            return Ok(false);
-        }
-
-        replicate_operation(timeout, &cancel, || {
-            let tx = self.tx.clone();
-            let store = self.store.clone();
-            let admission = guard.clone();
-            let original = self.lease.clone();
-            let (key, item, metadata, redo) =
-                (key.clone(), item.clone(), metadata.clone(), redo.clone());
-            self.store.worker.run(async move {
-                let _guard = admission;
-                store.check_writable()?;
-                tx.add_operation(Some(metadata), None, Some(redo), store.id, None)?;
-                let mut state = store.state.lock().unwrap();
-                let session = state
-                    .sessions
-                    .get_mut(&tx.get_transaction_id())
-                    .filter(|session| Arc::ptr_eq(&session.lease, &original))
-                    .ok_or_else(|| Error::Closed.uncertain())?;
-                session.writes.insert(key, item);
-                Ok(())
-            })
-        })
-        .await?;
-        Ok(true)
     }
 }
 

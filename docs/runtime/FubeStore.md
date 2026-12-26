@@ -47,6 +47,66 @@ rollback. `None` is an infinite timeout; zero allows an immediate lock attempt.
 Use finite timeouts for competing upgrades or transactions taking keys in
 different orders. There is no deadlock detector.
 
+## Reliable Dictionary
+
+[fube-rc](../../crates/libs/fube-rc/src/lib.rs) implements
+the point and ordered enumeration subset of SF's `IReliableDictionary`.
+The registration above is unchanged: a dictionary is a typed handle to the
+active TStore, not another provider or log. For the same registered store:
+
+```rust
+use fube_rc::{LockMode, ReliableDictionary};
+use fube_txn::{ITransaction, ITransactionManager, TransactionBase};
+
+let dictionary = ReliableDictionary::<i32, Vec<u8>>::get(root.as_ref(), "fabric:/store")?;
+let tx = root.create_transaction()?;
+let result = async {
+    let value = dictionary.get_or_add(tx.clone(), 7, |_| Ok(vec![1]), Default::default()).await?;
+    let current = dictionary.try_get_value(tx.clone(), &7, LockMode::Default, Default::default()).await?;
+    assert_eq!(current, Some(value));
+    tx.commit().await
+}.await;
+let disposal = tx.dispose();
+result?;
+disposal?;
+```
+
+The API follows `Microsoft.ServiceFabric.Data.Impl/Collections/DistributedDictionary.cs`
+and `IsolationHelper.cs`. `OperationOptions` supplies the four-second default
+timeout and a cancellation token. `None` means infinite. Rust factories
+return `Result<V>` and take a borrowed key; the update factory receives the
+old value by ownership. Use `move |_| Ok(value)` for a constant factory.
+
+- `try_get_value` and `contains_key` select repeatable reads for transactions
+  created on a primary and snapshots otherwise. `LockMode::Update` requests
+  an update grant only for repeatable reads. The next point read sets its own
+  mode even when reusing a session.
+- `count` is best effort. `get_count` enumerates snapshot keys without loading
+  values. `create_enumerator` returns ordered key/value pairs at the transaction's
+  snapshot, not the version LSNs exposed by the underlying TStore cursor.
+- `add` reports a duplicate as a conflict; `try_add` returns false only for a
+  duplicate. `try_update` uses typed `PartialEq`, not a version comparison.
+  `try_remove` returns the prior value, or `None` for an absent key.
+- `get_or_add` requires write access even on a hit. It takes Update first
+  and converts to Exclusive on a miss using the remaining key-lock budget.
+  `add_or_update` chooses one factory under Exclusive; `set` uses the same
+  insert/replace path. A factory error releases the store session only when
+  it has no pending writes. Do not reenter a transaction from its factory.
+
+These [write operations](../../crates/libs/fube-store/src/transaction/write.rs)
+follow managed `ReplicatedStore/DifferentialStore/TStore.cs:1026-1151,1499-1894,2131-2340,5460-5474,6037-6190`.
+They use the existing native-style TStore lock budgets, write set and
+replication retry loop. A retry reuses serialized data without rerunning
+the factory. Dictionary [change notifications](#dictionary-change-notifications)
+share the provider's handler and mask. To observe recovery Rebuild, attach
+the handler during factory creation, before the dictionary is resolved.
+
+This is a Rust API over native-shaped storage, not managed format compatibility.
+`ClearAsync` requires atomic redo-only support and is not emulated by a series
+of removes. There is no automatic Reliable State Manager registration.
+Run `cargo test --locked -p fube-rc -- --test-threads=1` for the
+[public replica tests](../../crates/libs/fube-rc/tests/dictionary.rs).
+
 ## Native semantics and ownership
 
 | Native source | Rust behavior |
@@ -297,7 +357,9 @@ while cursor.move_next(Cancellation::default()).await? {
 
 The [cursors](../../crates/libs/fube-store/src/transaction/enumeration.rs)
 follow `Store.h:4708-4855`, `StoreKeysEnumerator.h` and
-`StoreKeyValueEnumerator.h`. Creation registers or reuses the transaction's
+`StoreKeyValueEnumerator.h`. Cursors own a binding to the same transaction
+and lease rather than borrowing the temporary view that created them.
+Creation registers or reuses the transaction's
 visibility LSN and captures the in-range write-set keys. Each advance merges
 these with active, frozen, consolidated and pinned keys, resolving duplicates and deletions in
 favor of local writes. Key-only advancement is synchronous and does not decode

@@ -497,6 +497,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "fube-rc"
+version = "0.1.0"
+dependencies = [
+ "fube-data",
+ "fube-rap-test-support",
+ "fube-runtime",
+ "fube-store",
+ "fube-txn",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "fube-runtime"
 version = "0.1.0"
 dependencies = [
@@ -1230,6 +1243,7 @@ name = "rust-txn-app"
 version = "0.1.0"
 dependencies = [
  "fube-data",
+ "fube-rc",
  "fube-runtime",
  "fube-store",
  "fube-txn",

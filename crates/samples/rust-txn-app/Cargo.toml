@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 fube-data.workspace = true
+fube-rc.workspace = true
 fube-runtime.workspace = true
 fube-store.workspace = true
 fube-txn.workspace = true
