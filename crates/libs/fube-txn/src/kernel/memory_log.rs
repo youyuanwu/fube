@@ -21,6 +21,7 @@ use std::{
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub(crate) const CHUNK: usize = 64 * 1024;
+pub(super) const MAX_READERS: usize = 16;
 
 /// One checkpoint progress-vector entry, in epoch order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,6 +70,15 @@ pub(crate) struct Checkpoint {
     pub(crate) begin_position: u64,
     pub(crate) reader_position: u64,
     pub(crate) stable: i64,
+}
+impl Checkpoint {
+    pub(super) fn earliest_record_lsn(&self) -> i64 {
+        if self.reader_position < self.begin_position {
+            self.starting_lsn + 1
+        } else {
+            self.lsn
+        }
+    }
 }
 pub(crate) struct Retention {
     _bytes: OwnedSemaphorePermit,
@@ -481,7 +491,7 @@ impl MemoryLog {
         self.next_reader = id
             .checked_add(1)
             .ok_or(Error::ResourceLimit("reader IDs"))?;
-        if self.readers.len() >= 16 {
+        if self.readers.len() >= MAX_READERS {
             return Err(Status::InsufficientResources.error());
         }
         self.readers.insert(id, position);
@@ -498,13 +508,10 @@ impl MemoryLog {
         Ok(id)
     }
     pub(crate) fn safe_provider_lsn(&self) -> i64 {
-        let earliest = self.completed.as_ref().map_or(0, |cp| {
-            if cp.reader_position < cp.begin_position {
-                cp.starting_lsn + 1
-            } else {
-                cp.lsn
-            }
-        });
+        let earliest = self
+            .completed
+            .as_ref()
+            .map_or(0, Checkpoint::earliest_record_lsn);
         self.reader_ranges
             .values()
             .filter(|(_, full)| *full)

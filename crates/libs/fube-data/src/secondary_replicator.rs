@@ -28,6 +28,7 @@ pub(crate) struct SecondaryReplicator {
     horizon: i64,
     primary_epoch: Epoch,
     acks: Option<AckSender>,
+    copy_error: i32,
     pub copy: SecondaryCopyReceiver,
     pub replication: SecondaryReplicationReceiver,
 }
@@ -45,6 +46,7 @@ impl SecondaryReplicator {
             horizon,
             primary_epoch: epoch,
             acks: Some(AckSender::new(from, Some(source))),
+            copy_error: 0,
             copy: SecondaryCopyReceiver::new(settings)?,
             replication: SecondaryReplicationReceiver::start_copy(epoch, horizon),
         })
@@ -56,6 +58,7 @@ impl SecondaryReplicator {
             horizon: progress.applied,
             primary_epoch: epoch,
             acks: None,
+            copy_error: 0,
             copy: SecondaryCopyReceiver::already_copied(settings)?,
             replication: SecondaryReplicationReceiver::transferred(epoch, progress),
         })
@@ -236,6 +239,13 @@ impl SecondaryReplicator {
         }
     }
 
+    pub fn fail_context(&mut self, error: i32) {
+        self.copy_error = error;
+        if let Some(sender) = &mut self.acks {
+            sender.schedule();
+        }
+    }
+
     pub fn flush_ack(
         &mut self,
         transport: &PeerTransport,
@@ -256,7 +266,7 @@ impl SecondaryReplicator {
                     applied: progress.applied,
                     copy_received,
                     copy_applied,
-                    error: 0,
+                    error: self.copy_error,
                 },
             };
             match source {

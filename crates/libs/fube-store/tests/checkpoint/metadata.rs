@@ -49,6 +49,138 @@ fn perform(manager: &mut MetadataManager<i32>, lsn: i64, rows: &[(i32, Versioned
 }
 
 #[test]
+fn partial_merge_keeps_deletes_over_older_unselected_files_until_publication() {
+    for publish in [false, true] {
+        let dir = Directory::new();
+        let mut manager = dir.recover();
+        // One invalid entry out of three truncates to 33%, not greater than 33%.
+        perform(
+            &mut manager,
+            1,
+            &[
+                (1, item(1, Record::Inserted(10))),
+                (2, item(1, Record::Inserted(20))),
+                (3, item(1, Record::Inserted(30))),
+            ],
+        );
+        manager.complete_checkpoint().unwrap();
+        for lsn in 2..=4 {
+            perform(&mut manager, lsn, &[(1, item(lsn, Record::Deleted))]);
+            manager.complete_checkpoint().unwrap();
+        }
+        perform(&mut manager, 5, &[]);
+        manager.complete_checkpoint().unwrap();
+        let before = fs::read(dir.current()).unwrap();
+        perform(&mut manager, 6, &[]);
+        assert_eq!(manager.current().unwrap().files().len(), 4);
+        assert_eq!(fs::read(dir.current()).unwrap(), before);
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 12);
+        drop(manager);
+
+        let mut manager = dir.open();
+        if publish {
+            manager.complete_checkpoint().unwrap();
+        }
+        manager.recover_checkpoint().unwrap();
+        let table = manager.current().unwrap();
+        assert_eq!(table.read_value(&1, &Int32Serializer).unwrap(), None);
+        assert_eq!(table.read_value(&2, &Int32Serializer).unwrap(), Some(20));
+        if publish {
+            assert_eq!(table.files().keys().copied().collect::<Vec<_>>(), [1, 5]);
+            assert_eq!(table.files()[&5].deleted_entries, 1);
+        } else {
+            assert_eq!(table.files().len(), 4);
+        }
+        assert_eq!(
+            fs::read_dir(&dir.0).unwrap().count(),
+            1 + 2 * table.files().len()
+        );
+    }
+}
+
+#[test]
+fn all_obsolete_merge_retires_inputs_without_an_empty_pair_or_id_reuse() {
+    let dir = Directory::new();
+    let mut manager = dir.recover();
+    perform(&mut manager, 1, &[(1, item(1, Record::Inserted(10)))]);
+    manager.complete_checkpoint().unwrap();
+    for lsn in 2..=3 {
+        perform(&mut manager, lsn, &[(1, item(lsn, Record::Deleted))]);
+        manager.complete_checkpoint().unwrap();
+    }
+    assert!(manager.current().unwrap().files().is_empty());
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    perform(&mut manager, 4, &[(1, item(4, Record::Inserted(40)))]);
+    manager.complete_checkpoint().unwrap();
+    assert_eq!(manager.current().unwrap().files()[&5].logical_timestamp, 5);
+    drop(manager);
+    assert_eq!(
+        dir.recover()
+            .current()
+            .unwrap()
+            .read_value(&1, &Int32Serializer)
+            .unwrap(),
+        Some(40)
+    );
+}
+
+#[test]
+fn file_count_merge_checks_winning_values_before_publishing() {
+    let dir = Directory::new();
+    let mut manager = dir.recover();
+    for key in 1..=16 {
+        perform(
+            &mut manager,
+            key,
+            &[(key as i32, item(key, Record::Inserted(key as i32)))],
+        );
+        manager.complete_checkpoint().unwrap();
+    }
+    let table = manager.current().unwrap();
+    assert_eq!(table.files().len(), 16);
+    let path = dir
+        .0
+        .join(&table.files()[&1].file_name)
+        .with_added_extension("sfv");
+    let original = fs::read(&path).unwrap();
+    let mut corrupt = original.clone();
+    corrupt[0] ^= 1;
+    fs::write(&path, corrupt).unwrap();
+    perform(&mut manager, 17, &[]);
+    manager.complete_checkpoint().unwrap();
+    let before = fs::read(dir.current()).unwrap();
+    let delta = BTreeMap::from([(17, item(18, Record::Inserted(17)))]);
+    assert!(manager
+        .perform_checkpoint(18, &delta, &Int32Serializer)
+        .is_err());
+    assert_eq!(fs::read(dir.current()).unwrap(), before);
+    assert!(!dir.temporary().exists());
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 33);
+    fs::write(&path, original).unwrap();
+    manager
+        .perform_checkpoint(18, &delta, &Int32Serializer)
+        .unwrap();
+    assert!(path.exists());
+    manager.complete_checkpoint().unwrap();
+    assert!(!path.exists());
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 5);
+    drop(manager);
+    let manager = dir.recover();
+    let table = manager.current().unwrap();
+    assert_eq!(
+        table
+            .files()
+            .values()
+            .map(|row| row.total_entries)
+            .collect::<Vec<_>>(),
+        [1, 16]
+    );
+    for key in 1..=17 {
+        assert_eq!(table.read_value(&key, &Int32Serializer).unwrap(), Some(key));
+    }
+}
+
+#[test]
 fn differential_checkpoints_restore_latest_live_rows_and_resume_file_ids() {
     let dir = Directory::new();
     let mut manager = dir.recover();

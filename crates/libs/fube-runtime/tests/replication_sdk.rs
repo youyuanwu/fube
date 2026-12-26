@@ -52,6 +52,8 @@ struct StandardOnly {
     copies: Mutex<Vec<i64>>,
     epochs: Mutex<Vec<(Epoch, i64)>>,
     epoch_gate: Mutex<Option<CallbackGate>>,
+    persisted: bool,
+    context: Mutex<Option<PayloadStream>>,
 }
 struct CallbackGate {
     entered: oneshot::Sender<()>,
@@ -59,11 +61,16 @@ struct CallbackGate {
 }
 impl StandardOnly {
     fn new() -> Arc<Self> {
+        Self::with_context(false, None)
+    }
+    fn with_context(persisted: bool, context: Option<PayloadStream>) -> Arc<Self> {
         Arc::new(Self {
             memory: MemoryProvider::new(),
             copies: Mutex::new(vec![]),
             epochs: Mutex::new(vec![]),
             epoch_gate: Mutex::new(None),
+            persisted,
+            context: Mutex::new(context),
         })
     }
 }
@@ -88,6 +95,15 @@ impl IStateProvider for StandardOnly {
         self.memory.on_data_loss(cancel)
     }
     fn get_copy_context(&self) -> Result<Arc<dyn IOperationDataStream>> {
+        if self.persisted {
+            assert_eq!(std::thread::current().name(), Some("fube-provider-call"));
+            return self
+                .context
+                .lock()
+                .unwrap()
+                .take()
+                .ok_or(fube_data::Error::InvalidInput("missing secondary context"));
+        }
         Ok(Arc::new(Payloads(Mutex::new(VecDeque::from([
             OperationData::new(vec![])?,
         ])))))
@@ -97,9 +113,13 @@ impl IStateProvider for StandardOnly {
         horizon: i64,
         context: Option<Arc<dyn IOperationDataStream>>,
     ) -> Result<Arc<dyn IOperationDataStream>> {
-        assert!(context.is_none(), "volatile engine must pass exact None");
         assert_eq!(std::thread::current().name(), Some("fube-provider-call"));
         self.copies.lock().unwrap().push(horizon);
+        if self.persisted {
+            // Echo the live reverse stream through forward copy.
+            return context.ok_or(fube_data::Error::InvalidInput("expected persisted context"));
+        }
+        assert!(context.is_none(), "volatile engine must pass exact None");
         self.memory.get_copy_state(horizon, context)
     }
 }
@@ -451,12 +471,20 @@ impl IPrimaryReplicator for PublicComposite {
 }
 impl Fixture {
     async fn new(partition: uuid::Uuid, replica: i64, role: ReplicaRole) -> Self {
-        let provider = StandardOnly::new();
+        Self::with_provider(partition, replica, role, StandardOnly::new()).await
+    }
+
+    async fn with_provider(
+        partition: uuid::Uuid,
+        replica: i64,
+        role: ReplicaRole,
+        provider: Arc<StandardOnly>,
+    ) -> Self {
         let supplied = provider.clone();
         let controls = Arc::new(ControlCalls::default());
         let control_calls = controls.clone();
         let (send, receive) = oneshot::channel();
-        let host = rap::Host::start_source_at_epoch(
+        let (host, opened) = rap::Host::start_replica(
             partition,
             rap::ReplicaSource {
                 replica_id: replica,
@@ -466,6 +494,11 @@ impl Fixture {
             },
             role,
             EPOCH,
+            if provider.persisted {
+                rap::ReplicaStart::Persisted
+            } else {
+                rap::ReplicaStart::Volatile
+            },
             move |native| {
                 Box::new(Factory {
                     native,
@@ -484,6 +517,7 @@ impl Fixture {
             },
         )
         .await;
+        opened.unwrap();
         let (fabric, native) = receive.await.unwrap();
         Self {
             fabric,
@@ -493,6 +527,183 @@ impl Fixture {
             controls,
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn persisted_build_streams_context_before_forward_copy_and_still_requires_service_ack() {
+    struct Context(tokio::sync::Mutex<tokio::sync::mpsc::Receiver<OperationData>>);
+    impl IOperationDataStream for Context {
+        fn get_next(&self, cancel: Cancellation) -> ApiFuture<'_, Option<OperationData>> {
+            Box::pin(async move {
+                let mut stream = self.0.lock().await;
+                tokio::select! {
+                    data = stream.recv() => Ok(data),
+                    _ = cancel.cancelled() => Err(fube_data::Error::Closed),
+                }
+            })
+        }
+    }
+    let partition = uuid::Uuid::new_v4();
+    let primary = Fixture::with_provider(
+        partition,
+        1,
+        ReplicaRole::Primary,
+        StandardOnly::with_context(true, None),
+    )
+    .await;
+    primary.host.configure(config(vec![], 1)).await.unwrap();
+    let mut first = admit(&primary, "before-copy").await;
+    assert_eq!(
+        first
+            .completion
+            .wait(Cancellation::default())
+            .await
+            .unwrap(),
+        1
+    );
+    let (send, receive) = tokio::sync::mpsc::channel(1);
+    let context = Arc::new(Context(tokio::sync::Mutex::new(receive)));
+    let idle = Fixture::with_provider(
+        partition,
+        2,
+        ReplicaRole::IdleSecondary,
+        StandardOnly::with_context(true, Some(context)),
+    )
+    .await;
+    let copy = idle
+        .fabric
+        .get_state_replicator()
+        .get_copy_stream()
+        .unwrap();
+    let target = idle.descriptor(ReplicaRole::IdleSecondary);
+    let node = primary.host.clone();
+    let mut build = tokio::spawn(async move { node.build(target, Cancellation::default()).await });
+    until(|| {
+        primary
+            .fabric
+            .snapshot()
+            .peers
+            .iter()
+            .any(|p| p.received == 1)
+    })
+    .await;
+    assert!(
+        primary.provider.copies.lock().unwrap().is_empty(),
+        "StartCopy ACK must not establish persisted copy"
+    );
+    let mut held = None;
+    // Exceed the initial reliable send window: forward traffic cannot
+    // substitute for independent CopyContextAck receipts.
+    for (i, chunks) in [vec![], vec![vec![]], vec![vec![1, 2], vec![], vec![3]]]
+        .into_iter()
+        .chain((0..64).map(|n| vec![vec![n]]))
+        .enumerate()
+    {
+        let data = OperationData::new(chunks).unwrap();
+        send.send(data.clone()).await.unwrap();
+        let op = next(copy.as_ref()).await;
+        metadata(op.as_ref(), i as i64 + 1);
+        assert_eq!(op.get_data().unwrap(), data);
+        if i == 0 {
+            held = Some(op);
+        } else {
+            op.acknowledge().unwrap();
+        }
+    }
+    drop(send);
+    assert!(tokio::time::timeout(
+        Duration::from_secs(3),
+        copy.get_operation(Cancellation::default())
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .is_none());
+    assert_eq!(*primary.provider.copies.lock().unwrap(), [1]);
+    assert!(tokio::time::timeout(Duration::from_millis(30), &mut build)
+        .await
+        .is_err());
+    held.take().unwrap().acknowledge().unwrap();
+    build.await.unwrap().unwrap();
+    until(|| {
+        primary.fabric.snapshot().owned_operations == 0
+            && idle.fabric.snapshot().owned_operations == 0
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_persisted_context_still_establishes_a_non_null_provider_stream() {
+    let partition = uuid::Uuid::new_v4();
+    let primary = Fixture::with_provider(
+        partition,
+        1,
+        ReplicaRole::Primary,
+        StandardOnly::with_context(true, None),
+    )
+    .await;
+    primary.host.configure(config(vec![], 1)).await.unwrap();
+    let empty = Arc::new(Payloads(Mutex::default()));
+    let idle = Fixture::with_provider(
+        partition,
+        2,
+        ReplicaRole::IdleSecondary,
+        StandardOnly::with_context(true, Some(empty)),
+    )
+    .await;
+    let copy = idle
+        .fabric
+        .get_state_replicator()
+        .get_copy_stream()
+        .unwrap();
+    primary
+        .host
+        .build(
+            idle.descriptor(ReplicaRole::IdleSecondary),
+            Cancellation::default(),
+        )
+        .await
+        .unwrap();
+    assert!(copy
+        .get_operation(Cancellation::default())
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(*primary.provider.copies.lock().unwrap(), [0]);
+    assert!(idle.provider.context.lock().unwrap().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn persisted_context_factory_failure_fails_build_without_opening_copy_state() {
+    let partition = uuid::Uuid::new_v4();
+    let primary = Fixture::with_provider(
+        partition,
+        1,
+        ReplicaRole::Primary,
+        StandardOnly::with_context(true, None),
+    )
+    .await;
+    primary.host.configure(config(vec![], 1)).await.unwrap();
+    let idle = Fixture::with_provider(
+        partition,
+        2,
+        ReplicaRole::IdleSecondary,
+        StandardOnly::with_context(true, None),
+    )
+    .await;
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        primary.host.build(
+            idle.descriptor(ReplicaRole::IdleSecondary),
+            Cancellation::default(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(result.is_err());
+    assert!(primary.provider.copies.lock().unwrap().is_empty());
+    assert!(primary.fabric.snapshot().peers[0].cleanup_required);
+    assert!(primary.fabric.snapshot().fault.is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -626,7 +837,7 @@ async fn first_primary_samples_actual_nonempty_provider_tail_after_construction(
         assert_eq!(imported.tail(), tail + 1);
         assert_eq!(upper.horizons.lock().unwrap().as_slice(), [tail + 1]);
         assert_eq!(
-            OpenMode::Existing.validate().unwrap_err().kind(),
+            OpenMode::Existing.validate_volatile().unwrap_err().kind(),
             ErrorKind::Unsupported
         );
     }

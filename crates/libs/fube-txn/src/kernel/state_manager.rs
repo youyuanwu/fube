@@ -2,7 +2,7 @@
 // Licensed under the MIT License.
 
 //! SF StateManager.cpp:103-179,3211-3300,3483-3522,3665-3911,4797-5011.
-//! MetadataManager owns metadata and name locks. This owner runs provider
+//! MetadataManager owns metadata and name locks. StateManager runs provider
 //! callbacks and tracks every successful Open through Close or Abort.
 
 use super::{
@@ -10,66 +10,52 @@ use super::{
     provider::{CopiedMetadata, ProviderDirectory, ProviderEntry, ProviderMode},
     registry::Registry,
     registry_codec::Metadata,
-    runtime_owner::ProviderOwner,
     status::Status,
 };
 use crate::{
     ApiFuture, Cancellation, FactoryArguments, IStateProvider2, IStateProvider2Factory,
-    ITransactionalReplicator, ReplicaRole, Result, StateProviderId,
+    ITransactionalReplicator, ProviderWorker, ReplicaRole, Result, StateProviderId,
 };
 use std::{
     collections::BTreeMap,
     fs, io,
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
 };
 
 type Provider = Arc<dyn IStateProvider2>;
 
 mod recovery;
 pub use recovery::RecoveredProviders;
-pub(super) use recovery::RecoveryLifetime;
 
 pub(super) struct StateManager {
-    owner: Arc<dyn ITransactionalReplicator>,
-    registry: Arc<Registry>,
-    directory: Arc<ProviderDirectory>,
+    replicator: Weak<dyn ITransactionalReplicator>,
+    pub(super) registry: Arc<Registry>,
+    pub(super) directory: Arc<ProviderDirectory>,
     factory: Option<Arc<dyn IStateProvider2Factory>>,
+    worker: ProviderWorker,
     identity: (uuid::Uuid, i64),
     pub(super) work_folder: PathBuf,
     opened: Mutex<Vec<(StateProviderId, Provider)>>,
 }
 
 impl StateManager {
-    pub(super) fn new(
-        owner: Arc<ProviderOwner>,
-        factory: Option<Arc<dyn IStateProvider2Factory>>,
-        identity: (uuid::Uuid, i64),
-        work_folder: PathBuf,
-    ) -> Arc<Self> {
-        Self {
-            registry: owner.registry.clone(),
-            directory: owner.manager.directory.clone(),
-            owner,
-            factory,
-            identity,
-            work_folder,
-            opened: Mutex::new(Vec::new()),
-        }
-        .into_shared()
+    // StateManager::CreateReplicaFolderPath uses Guid::ToString('N').
+    pub(super) fn replica_folder(work: &Path, (partition, replica): (uuid::Uuid, i64)) -> PathBuf {
+        work.join(format!("{}_{replica}", partition.simple()))
     }
 
-    fn into_shared(self) -> Arc<Self> {
-        let manager = Arc::new(self);
-        manager.registry.bind_state_manager(&manager);
-        manager
+    pub(super) fn ensure_replica_folder(&self) -> Result<()> {
+        Self::ensure_directory(&self.work_folder)
     }
 
-    fn ensure_work_folder(root: &Path, id: StateProviderId) -> Result<()> {
-        let folder = root.join(id.to_string());
-        match fs::DirBuilder::new().mode(0o700).create(&folder) {
-            Ok(()) => fs::File::open(root)?.sync_all()?,
+    fn ensure_directory(folder: &Path) -> Result<()> {
+        match fs::DirBuilder::new().mode(0o700).create(folder) {
+            Ok(()) => fs::File::open(folder.parent().ok_or(crate::Error::InvalidInput(
+                "missing application work directory",
+            ))?)?
+            .sync_all()?,
             Err(e)
                 if e.kind() == io::ErrorKind::AlreadyExists
                     && folder.symlink_metadata()?.is_dir() => {}
@@ -78,7 +64,100 @@ impl StateManager {
         Ok(())
     }
 
+    fn provider_folder_id(name: &std::ffi::OsStr) -> Option<StateProviderId> {
+        let id = name.to_str()?.parse::<i64>().ok()?;
+        (id != 0 && id != super::provider::REGISTRY_ID && name == id.to_string().as_str())
+            .then_some(id)
+    }
+
+    fn delete_provider_folder(root: &Path, id: StateProviderId) -> Result<()> {
+        let path = root.join(id.to_string());
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+            Ok(meta) if !meta.is_dir() => {
+                return Err(crate::Error::InvalidInput(
+                    "invalid provider work directory",
+                ))
+            }
+            Ok(_) => {}
+        }
+        fs::remove_dir_all(path)?;
+        fs::File::open(root)?.sync_all()?;
+        Ok(())
+    }
+
+    pub(super) fn delete_work_folder(
+        &self,
+        files: Option<&crate::storage::CheckpointFiles>,
+    ) -> Result<()> {
+        let Some(files) = files else {
+            return match self.work_folder.symlink_metadata() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e.into()),
+                Ok(_) => Err(crate::Error::InvalidInput(
+                    "unexpected replica work directory",
+                )),
+            };
+        };
+        files.clean_for_removal(&self.work_folder)?;
+        // Never recurse over the application's shared work directory. Only
+        // provider-ID subdirectories belong to this replica.
+        for entry in fs::read_dir(&self.work_folder)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir()
+                || Self::provider_folder_id(&entry.file_name()).is_none()
+            {
+                return Err(crate::Error::InvalidInput("unexpected replica work entry"));
+            }
+            fs::remove_dir_all(entry.path())?;
+        }
+        fs::remove_dir(&self.work_folder)?;
+        Ok(())
+    }
+
+    pub(super) fn new(
+        replicator: Weak<dyn ITransactionalReplicator>,
+        registry: Arc<Registry>,
+        directory: Arc<ProviderDirectory>,
+        factory: Option<Arc<dyn IStateProvider2Factory>>,
+        worker: ProviderWorker,
+        identity: (uuid::Uuid, i64),
+        work_folder: PathBuf,
+    ) -> Arc<Self> {
+        let manager = Arc::new(Self {
+            registry,
+            directory,
+            replicator,
+            factory,
+            worker,
+            identity,
+            work_folder,
+            opened: Mutex::new(Vec::new()),
+        });
+        manager.registry.bind_state_manager(&manager);
+        manager
+    }
+
+    pub(super) fn replicator(&self) -> Result<Arc<dyn ITransactionalReplicator>> {
+        self.replicator
+            .upgrade()
+            .ok_or_else(|| Status::ObjectClosed.error())
+    }
+
+    fn ensure_work_folder(root: &Path, id: StateProviderId) -> Result<()> {
+        Self::ensure_directory(&root.join(id.to_string()))
+    }
+
     pub(super) fn create_provider(&self, row: &Metadata) -> Result<Provider> {
+        self.create_provider_with_worker(row, &self.worker)
+    }
+
+    fn create_provider_with_worker(
+        &self,
+        row: &Metadata,
+        worker: &ProviderWorker,
+    ) -> Result<Provider> {
         self.factory
             .as_ref()
             .ok_or_else(|| Status::NotImplemented.error())?
@@ -89,6 +168,7 @@ impl StateManager {
                 partition_id: self.identity.0,
                 replica_id: self.identity.1,
                 initialization_parameters: row.initialization.clone(),
+                worker: worker.clone(),
             })
     }
 
@@ -99,7 +179,7 @@ impl StateManager {
         children: &[Provider],
     ) -> Result<()> {
         provider.initialize(
-            Arc::downgrade(&self.owner),
+            self.replicator.clone(),
             &self.work_folder.join(id.to_string()),
             (!children.is_empty()).then_some(children),
         )
@@ -212,7 +292,7 @@ impl StateManager {
         provider.open(Cancellation::default()).await?;
         let ready = async {
             provider.recover_checkpoint(Cancellation::default()).await?;
-            let role = self.owner.get_role();
+            let role = self.replicator()?.get_role();
             match role {
                 ReplicaRole::ActiveSecondary => {
                     provider
@@ -238,7 +318,7 @@ impl StateManager {
         provider: Provider,
         copy: bool,
     ) -> Result<Vec<CopiedMetadata>> {
-        if self.owner.get_has_persisted_state() {
+        if self.replicator()?.get_has_persisted_state() {
             let root = self.work_folder.clone();
             let id = row.id;
             tokio::task::spawn_blocking(move || Self::ensure_work_folder(&root, id))
@@ -284,7 +364,7 @@ impl StateManager {
         provider
             .end_setting_current_state(Cancellation::default())
             .await?;
-        if self.owner.get_role() == ReplicaRole::ActiveSecondary {
+        if self.replicator()?.get_role() == ReplicaRole::ActiveSecondary {
             provider
                 .change_role(ReplicaRole::ActiveSecondary, Cancellation::default())
                 .await?;
@@ -346,7 +426,11 @@ impl StateManager {
 
     pub(super) async fn retire(&self, id: StateProviderId) -> Result<()> {
         let directory = &self.directory;
-        let provider = directory.entry(id)?.provider;
+        let entry = directory.entry(id)?;
+        if entry.mode == ProviderMode::Active {
+            return Err(Status::InvalidOperation.error());
+        }
+        let provider = entry.provider;
         provider
             .change_role(ReplicaRole::None, Cancellation::default())
             .await?;
@@ -358,12 +442,30 @@ impl StateManager {
             .unwrap()
             .retain(|(opened, _)| *opened != id);
         directory.retire_checkpoint_metadata(id);
+        self.registry.metadata.retire(id);
+        if let Some(disk) = self.registry.durable.get() {
+            let disk = disk.clone();
+            let root = self.work_folder.clone();
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                let files = disk.files.lock().unwrap();
+                let files = files.as_ref().ok_or(crate::Error::Closed)?;
+                files.check_directory(&root)?;
+                // Native TryDeleteStateProviderWorkDirectory is best-effort
+                // after Close. Recovery retries unreferenced folders.
+                if let Err(error) = Self::delete_provider_folder(&root, id) {
+                    eprintln!("State Manager: failed to delete retired provider {id}: {error}");
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|_| crate::Error::Closed.uncertain())??;
+        }
         Ok(())
     }
 
     pub(super) async fn close(&self, cancellation: Cancellation) -> Result<()> {
         let opened = std::mem::take(&mut *self.opened.lock().unwrap());
-        await_all(
+        let result = await_all(
             opened
                 .into_iter()
                 .map(|(_, provider)| {
@@ -375,6 +477,39 @@ impl StateManager {
                 })
                 .collect(),
         )
-        .await
+        .await;
+        self.release_checkpoint();
+        result
+    }
+
+    async fn close_standalone(&self) {
+        // Unlike hosted Close, this future can be dropped mid-callback.
+        // Keep each provider tracked until its Close or Abort has finished.
+        loop {
+            let next = self.opened.lock().unwrap().last().cloned();
+            let Some((_, provider)) = next else { return };
+            Self::close_one(&provider, Cancellation::default()).await;
+            self.opened.lock().unwrap().pop();
+        }
+    }
+
+    pub(super) fn abort(&self) {
+        let opened = std::mem::take(&mut *self.opened.lock().unwrap());
+        for (_, provider) in opened.into_iter().rev() {
+            provider.abort();
+        }
+        self.release_checkpoint();
+    }
+
+    fn release_checkpoint(&self) {
+        if let Some(disk) = self.registry.durable.get() {
+            disk.files.lock().unwrap().take();
+        }
+    }
+}
+
+impl Drop for StateManager {
+    fn drop(&mut self) {
+        self.abort();
     }
 }

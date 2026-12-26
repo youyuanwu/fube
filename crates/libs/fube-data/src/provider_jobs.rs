@@ -10,6 +10,7 @@ use super::{copy_sender::CopyResult, Charge, Submit};
 use crate::{extensions::ReplayOperation, wire::Actor, Epoch, Error, Result};
 
 pub(super) enum Completion {
+    Context(CopyResult),
     InitialProgress(Result<i64>),
     Epoch(Result<()>),
     DataLoss(Result<Option<i64>>),

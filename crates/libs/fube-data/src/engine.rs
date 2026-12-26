@@ -4,7 +4,7 @@
 // SecondaryReplicationReceiver,ReplicationSession,CopySender,OperationQueue}
 // at 3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d.
 
-//! Owned volatile, explicit-service-ACK classic replication.
+//! Owned, explicit-service-ACK classic replication.
 //!
 //! Only the native [`IPrimaryReplicator`] controls select roles and membership. A
 //! listener, a role, a receipt, and an application ACK are different facts.
@@ -36,8 +36,8 @@
 //! destructors are enrolled in the runtime's independent fatal watchdog by
 //! [`Engine::bind_hosted`]. Standalone test-only `Engine::bind` callers must supply
 //! their own blocking fence; a Tokio timeout cannot fence a blocked executor.
-//! This is the volatile legacy-null-EOS, trusted clear-TCP profile, not durable
-//! storage, persisted copy context, an election system, or a native qualification.
+//! Persisted services use an independently bounded reverse context queue.
+//! This legacy-null-EOS, trusted clear-TCP engine does not own durable storage.
 
 use std::{
     collections::BTreeMap,
@@ -69,6 +69,8 @@ use provider_jobs::{Completion, ProviderJobs};
 use replicator_control::{Control, ControlResult};
 #[path = "engine_binding.rs"]
 mod binding;
+#[path = "copy_context_receiver.rs"]
+mod copy_context_receiver;
 #[path = "copy_sender.rs"]
 mod copy_sender;
 #[path = "operation_delivery.rs"]
@@ -222,6 +224,13 @@ struct Charge {
 }
 
 impl Budget {
+    fn new(settings: &Settings) -> Self {
+        Self {
+            operations: Arc::new(Semaphore::new(settings.queue_operations)),
+            bytes: Arc::new(Semaphore::new(settings.queue_bytes)),
+        }
+    }
+
     fn acquire(&self, bytes: usize) -> Result<Charge> {
         self.acquire_reserved(bytes, 0, 0)
     }
@@ -310,12 +319,27 @@ pub struct Shared {
     revision: AtomicU64,
     snapshot: Mutex<EngineSnapshot>,
     budget: Budget,
+    // GetNext(copy) may hold a full reservation while awaiting GetNext(context).
+    context_budget: Budget,
     callbacks: Arc<Semaphore>,
     execution: ExecutionRuntime,
     disposal: DisposalTracker,
     engine_id: u64,
     generation: u64,
     shutdown_cleanup: Mutex<(bool, Option<DeferredCleanup>)>,
+}
+
+impl Shared {
+    fn owned_data(&self, settings: &Settings) -> (usize, usize) {
+        (
+            2 * settings.queue_operations
+                - self.budget.operations.available_permits()
+                - self.context_budget.operations.available_permits(),
+            2 * settings.queue_bytes
+                - self.budget.bytes.available_permits()
+                - self.context_budget.bytes.available_permits(),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -406,10 +430,7 @@ impl Engine {
         snapshot.ready &= !snapshot.closed;
         snapshot.operation_captures =
             self.settings.provider_operations - self.shared.callbacks.available_permits();
-        snapshot.owned_operations =
-            self.settings.queue_operations - self.shared.budget.operations.available_permits();
-        snapshot.owned_bytes =
-            self.settings.queue_bytes - self.shared.budget.bytes.available_permits();
+        (snapshot.owned_operations, snapshot.owned_bytes) = self.shared.owned_data(&self.settings);
         snapshot
     }
 
@@ -1073,6 +1094,7 @@ struct Owner {
     epoch: Option<Epoch>,
     primary: PrimaryReplicator,
     secondary: Option<SecondaryReplicator>,
+    context_sender: Option<copy_sender::CopySender>,
     copy_charges: BTreeMap<i64, Arc<Charge>>,
     delivery: OperationDelivery,
     control: Option<Control>,
@@ -1152,6 +1174,7 @@ impl Owner {
             .collect();
         peers.sort_by_key(|peer| peer.replica);
         let progress = self.queue.progress();
+        let (owned_operations, owned_bytes) = self.shared.owned_data(&self.settings);
         let dispatched = self
             .secondary
             .as_ref()
@@ -1173,9 +1196,8 @@ impl Owner {
             dispatched_unacknowledged: dispatched,
             operation_captures: self.settings.provider_operations
                 - self.shared.callbacks.available_permits(),
-            owned_operations: self.settings.queue_operations
-                - self.shared.budget.operations.available_permits(),
-            owned_bytes: self.settings.queue_bytes - self.shared.budget.bytes.available_permits(),
+            owned_operations,
+            owned_bytes,
             peers,
             observed_primary: self
                 .secondary
@@ -1558,6 +1580,9 @@ impl Owner {
                         &self.settings,
                         self.epoch.unwrap(),
                         horizon,
+                        self.host
+                            .as_ref()
+                            .is_some_and(|host| host.has_persisted_state),
                         cancellation,
                         reply,
                     );
@@ -1728,7 +1753,17 @@ impl Owner {
                     from,
                     source,
                 ) {
-                    Ok(secondary) => self.secondary = Some(secondary),
+                    Ok(secondary) => {
+                        if self
+                            .host
+                            .as_ref()
+                            .is_some_and(|host| host.has_persisted_state)
+                        {
+                            self.context_sender =
+                                Some(copy_sender::CopySender::context(&self.settings, epoch));
+                        }
+                        self.secondary = Some(secondary);
+                    }
                     Err(error) => self.fail(error),
                 }
             }
@@ -1938,8 +1973,67 @@ impl Owner {
                     self.fail(Error::Protocol("primary induced replica fault"));
                 }
             }
-            // Native volatile mode never initiates persisted copy context.
-            Body::CopyContext { .. } | Body::CopyContextAck { .. } => {}
+            Body::CopyContext {
+                sequence,
+                data,
+                last,
+            } => {
+                if self.active_primary_epoch().is_none() {
+                    return;
+                }
+                let Some(peer) = self.primary.replicas.session_mut(from.actor.replica) else {
+                    return;
+                };
+                if !peer.matches(&from) || peer.cleanup_required {
+                    return;
+                }
+                let Some(build) = &mut peer.build else { return };
+                let (sequence, error) =
+                    match build.receive_context(&self.settings, &self.shared, sequence, data, last)
+                    {
+                        Ok(Some(received)) => (received, 0),
+                        Ok(None) => return,
+                        Err(error) => {
+                            let code = error.native_result_code() as i32;
+                            peer.fail(error);
+                            (0, code)
+                        }
+                    };
+                // The sender retries unacknowledged operations, including EOS.
+                let sent = self.transport.send_bound(
+                    Packet {
+                        from: self.endpoint.clone(),
+                        to: from.actor,
+                        body: Body::CopyContextAck { sequence, error },
+                    },
+                    &source,
+                );
+                if let Err(error) = sent {
+                    if !matches!(error, Error::Closed | Error::ResourceLimit(_)) {
+                        self.fail(error);
+                    }
+                }
+            }
+            Body::CopyContextAck { sequence, error } => {
+                if self
+                    .secondary
+                    .as_ref()
+                    .and_then(SecondaryReplicator::primary)
+                    != Some(&from)
+                {
+                    return;
+                }
+                if let Some(sender) = &mut self.context_sender {
+                    if error != 0 {
+                        sender.cancel();
+                        if let Some(secondary) = &mut self.secondary {
+                            secondary.fail_context(error);
+                        }
+                    } else {
+                        sender.acknowledge_context(&self.settings, sequence);
+                    }
+                }
+            }
         }
     }
 
@@ -2079,6 +2173,7 @@ impl Owner {
         self.start_control()?;
         self.advance_membership();
         self.dispatch()?;
+        self.advance_context()?;
         self.start_control()?;
         if self.active_primary_epoch().is_some() {
             if let Some(release) = self.primary.update_commit(&mut self.queue)? {
@@ -2119,6 +2214,30 @@ impl Owner {
 
     fn job_done(&mut self, job: Completion) {
         match job {
+            Completion::Context(result) => {
+                let Some(sender) = &mut self.context_sender else {
+                    return;
+                };
+                if let Err(error) = sender.finish_enumeration(
+                    result,
+                    false,
+                    &self.shared.disposal,
+                    &self.settings,
+                    0,
+                ) {
+                    if let Some(secondary) = &mut self.secondary {
+                        secondary.fail_context(error.native_result_code() as i32);
+                        if let Err(send_error) = secondary.flush_ack(
+                            &self.transport,
+                            &self.endpoint,
+                            self.queue.progress(),
+                        ) {
+                            self.fail(send_error);
+                        }
+                    }
+                    self.fail(error);
+                }
+            }
             Completion::InitialProgress(result) => {
                 let cleanup = self
                     .initial_replies
@@ -2259,6 +2378,40 @@ impl Owner {
             }
         }
     }
+    fn advance_context(&mut self) -> Result<()> {
+        let Some(sender) = &mut self.context_sender else {
+            return Ok(());
+        };
+        let secondary = self.secondary.as_ref().ok_or(Error::Closed)?;
+        if secondary.copy.is_complete() {
+            sender.cancel();
+        }
+        if sender.cancelled() {
+            sender.discard_cancelled(&self.shared.disposal);
+            if !sender.busy() {
+                self.context_sender = None;
+            }
+            return Ok(());
+        }
+        let primary = secondary.primary().ok_or(Error::Closed)?.actor;
+        sender.enumerate(
+            primary,
+            0,
+            &self.settings,
+            &self.shared,
+            self.provider.as_ref().unwrap(),
+            &mut self.jobs,
+        )?;
+        sender.drive(&self.settings, Instant::now(), primary.replica, &|body| {
+            self.transport.send(Packet {
+                from: self.endpoint.clone(),
+                to: primary,
+                body,
+            })
+        });
+        Ok(())
+    }
+
     fn advance_builds(&mut self) -> Result<()> {
         for peer in self.primary.replicas.sessions_mut() {
             peer.advance_build(

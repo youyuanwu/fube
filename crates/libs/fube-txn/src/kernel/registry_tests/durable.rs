@@ -1,33 +1,22 @@
 use super::*;
 use crate::{
-    kernel::{
-        checkpoint_manager::CheckpointManager,
-        log_truncation_manager::LogTruncationManager,
-        processor::KernelManager,
-        record::{Record, RecordKind},
-        runtime_owner::ProviderOwner,
-        state_manager::StateManager,
-        RecoveredProviders,
-    },
+    kernel::record::{Record, RecordKind},
     storage::{
         InformationEvent, Operation, PhysicalLogReader, PhysicalLogWriter, ProgressEntry,
         RecordData, Recovery, StateManagerCheckpoint,
     },
 };
 use fube_log::{Geometry, RvdWriter};
+use fube_runtime::IReplicator;
 use std::{fs, sync::atomic::Ordering};
 use uuid::Uuid;
 
 const NAME: &str = "fabric:/recovered";
-const EPOCH: Epoch = Epoch {
-    data_loss_number: 1,
-    configuration_number: 2,
-};
+const EPOCH: Epoch = epoch(1);
 
 struct Disk {
     folder: PathBuf,
     partition: Uuid,
-    stream: Uuid,
 }
 
 impl Drop for Disk {
@@ -46,22 +35,41 @@ fn point(key: i64) -> Operation {
 }
 
 impl Disk {
+    fn state(&self) -> PathBuf {
+        self.folder.join(format!("{}_1", self.partition.simple()))
+    }
+
+    fn log_path(&self) -> PathBuf {
+        self.folder.join(format!("Log_{}_1.SFLog", self.partition))
+    }
+
+    fn alias(&self, suffix: &str) -> PathBuf {
+        self.folder
+            .join(format!("Log_{}_1_{suffix}.SFLog", self.partition))
+    }
+
     fn empty(partition: Uuid) -> Self {
+        let disk = Self::paths(partition);
+        fs::create_dir(&disk.folder).unwrap();
+        disk
+    }
+
+    fn paths(partition: Uuid) -> Self {
         let folder = std::env::temp_dir().join(format!("txn-restart-{partition}"));
-        fs::create_dir(&folder).unwrap();
-        Self {
-            folder,
-            partition,
-            stream: Uuid::new_v4(),
-        }
+        Self { folder, partition }
     }
 
     fn interrupted(partition: Uuid) -> Self {
+        Self::interrupted_with_points(partition, point)
+    }
+
+    fn interrupted_with_points(partition: Uuid, point: impl Fn(i64) -> Operation) -> Self {
         let disk = Self::empty(partition);
-        let folder = &disk.folder;
-        let stream = disk.stream;
+        let folder = disk.state();
+        fs::create_dir(&folder).unwrap();
+        let stream = Uuid::new_v4();
         let mut log = RvdWriter::create_sparse(
-            &folder.join("log"),
+            &disk.log_path(),
             partition,
             "V2",
             256 << 20,
@@ -73,7 +81,7 @@ impl Disk {
         let Recovery::Replay(plan) = scan.recover().unwrap() else {
             panic!()
         };
-        let mut files = StateManagerCheckpoint::recover(folder, partition, 1, &plan).unwrap();
+        let mut files = StateManagerCheckpoint::recover(&folder, partition, 1, &plan).unwrap();
         let mut writer = PhysicalLogWriter::resume(&mut log, stream).unwrap();
         let row = Metadata {
             name: NAME.into(),
@@ -150,65 +158,291 @@ impl Disk {
     }
 
     fn log(&self) -> RvdWriter {
-        RvdWriter::resume(&self.folder.join("log"), self.partition).unwrap()
+        RvdWriter::resume(&self.log_path(), self.partition).unwrap()
     }
 
-    async fn recover(&self, f: &Fixture) -> Result<(Arc<ProviderOwner>, RecoveredProviders)> {
-        let owner = ProviderOwner::new(
-            f.runtime.owner.get_stateful_partition(),
-            Some(vec![]),
-            &[],
-            true,
+    fn replace_provider(&self, inserted: &Metadata) -> Uuid {
+        let original = Registry::new_row(7, NAME.into(), "fixture".into(), None, 0);
+        let mut log = self.log();
+        let stream = log.dedicated_stream(&self.log_path()).unwrap();
+        let mut writer = PhysicalLogWriter::resume(&mut log, stream).unwrap();
+        writer
+            .append(RecordData::End {
+                transaction_id: 12,
+                committed: true,
+            })
+            .unwrap();
+        for (transaction_id, operation) in [
+            (14, Operation::remove_provider(&original).unwrap()),
+            (15, Operation::insert_provider(inserted).unwrap()),
+        ] {
+            writer
+                .append(RecordData::Begin {
+                    transaction_id,
+                    single: true,
+                    operation,
+                })
+                .unwrap();
+        }
+        writer.flush().unwrap();
+        stream
+    }
+
+    fn reader<'a>(&self, log: &'a RvdWriter) -> PhysicalLogReader<'a> {
+        let stream = log.dedicated_stream(&self.log_path()).unwrap();
+        PhysicalLogReader::new(log.recovered_logical_stream(stream).unwrap())
+    }
+
+    async fn recover(&self, f: &Fixture) -> Result<Arc<TransactionalReplicator>> {
+        let replicator = TransactionalReplicator::new(
+            f.runtime.get_stateful_partition(),
+            f.runtime.native.clone(),
+            RuntimeConfig {
+                log_settings: LogSettings::default(),
+                registry: Some(RegistrySettings {
+                    factory: f.providers.clone(),
+                    metadata: vec![],
+                }),
+                providers: vec![],
+                work_folder: self.folder.clone(),
+                storage: RuntimeStorage::Ktl(OpenMode::Existing),
+                data_loss: Arc::new(DataLoss),
+            },
         )?;
-        let manager = &owner.manager;
-        let state = StateManager::new(
-            owner.clone(),
-            Some(f.providers.clone()),
-            (self.partition, 1),
-            self.folder.clone(),
-        );
-        let checkpoints = CheckpointManager::new(
-            manager,
-            LogTruncationManager::new(&VolatileLogSettings::default())?,
-        );
-        let providers = KernelManager::recover_durable(
-            self.log(),
-            self.stream,
-            owner.clone(),
-            state,
-            checkpoints,
-        )
-        .await?;
+        replicator.open(Cancellation::default()).await?;
+        let manager = &replicator.logging;
         manager.lower.script([manager
             .tail()
             .checked_add(1)
             .ok_or(Error::ResourceLimit("lower LSN exhausted"))]);
-        Ok((owner, providers))
+        Ok(replicator)
     }
 
-    async fn primary(&self, mode: OpenMode) -> Fixture {
+    async fn primary(&self, mode: OpenMode, generation: i64) -> Fixture {
         Fixture::with_storage(
             self.partition,
             1,
             ReplicaRole::Primary,
-            RuntimeStorage::Ktl {
-                mode,
-                container: self.partition,
-                stream: self.stream,
-            },
+            epoch(generation),
+            RuntimeStorage::Ktl(mode),
             self.folder.clone(),
         )
         .await
     }
 }
 
+// Controlled replicas have no runtime lower; tests drive their log boundary directly.
+async fn close_recovered(replica: &TransactionalReplicator) {
+    replica.logging.close_activity_gate();
+    replica.ready.store(false, Ordering::Release);
+    replica
+        .close_state_manager(Cancellation::default())
+        .await
+        .unwrap();
+}
+
+async fn remove(f: &Fixture) -> Result<()> {
+    f.runtime
+        .composite()
+        .change_role(
+            f.runtime.get_current_epoch()?,
+            ReplicaRole::None,
+            Cancellation::default(),
+        )
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn role_none_removes_only_this_replica_and_allows_fresh_creation() {
+    let disk = Disk::interrupted(Uuid::new_v4());
+    let sibling = disk.folder.join(format!("{}_2", disk.partition.simple()));
+    fs::create_dir(&sibling).unwrap();
+    fs::write(sibling.join("StateManager.cpt"), b"other replica").unwrap();
+    fs::write(disk.folder.join("app"), b"untouched").unwrap();
+    let f = disk.primary(OpenMode::Existing, 2).await;
+    until(|| f.runtime.logging.stable() >= 7).await;
+    f.providers.state.lock().unwrap().events.clear();
+    remove(&f).await.unwrap();
+    assert_eq!(
+        f.providers.state.lock().unwrap().events,
+        [
+            (NAME.into(), "role:None".into()),
+            (NAME.into(), "remove-state".into()),
+        ]
+    );
+    assert!(f.runtime.create_transaction().is_err());
+    assert!(!disk.state().exists());
+    assert!(!disk.log_path().exists());
+    f.close().await;
+    assert_eq!(
+        fs::read(sibling.join("StateManager.cpt")).unwrap(),
+        b"other replica"
+    );
+    assert_eq!(fs::read(disk.folder.join("app")).unwrap(), b"untouched");
+    let fresh = disk.primary(OpenMode::New, 3).await;
+    assert!(fresh.runtime.state_manager.registry.rows().is_empty());
+    fresh.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_remove_keeps_the_marker_until_an_explicit_none_retry() {
+    let disk = Disk::interrupted(Uuid::new_v4());
+    let f = disk.primary(OpenMode::Existing, 2).await;
+    until(|| f.runtime.logging.stable() >= 7).await;
+    f.providers.state.lock().unwrap().fail_remove_state = true;
+    assert!(matches!(
+        remove(&f).await,
+        Err(Error::InvalidInput("controlled RemoveState failure"))
+    ));
+    assert!(disk.state().join("StateManager.cpt").exists());
+    assert!(RvdWriter::resume(&disk.log_path(), disk.partition).is_err());
+    f.close().await;
+    let marked = {
+        let log = disk.log();
+        let reader = disk.reader(&log);
+        assert!(matches!(reader.recover().unwrap(), Recovery::RemovingState));
+        reader.end()
+    };
+    // The volatile host requests Primary after Open. Refuse it before V1 can
+    // query progress and issue an epoch callback against the removal-only log.
+    let rejected = rejected_primary(&disk, Factory::new(), OpenMode::Existing, 3).await;
+    assert!(rejected.get_last_committed_sequence_number().is_err());
+    let host = Fixture::replica(disk.partition, 1, ReplicaRole::Primary).await;
+    let replica = disk.recover(&host).await.unwrap();
+    assert!(replica
+        .role(ReplicaRole::Primary, Cancellation::default())
+        .await
+        .is_err());
+    assert!(replica.create_transaction().is_err());
+    assert_eq!(replica.get_role(), ReplicaRole::Unknown);
+    assert!(host.providers.state.lock().unwrap().objects[NAME]
+        .point
+        .versions(6)
+        .is_empty());
+    close_recovered(&replica).await;
+    drop(replica);
+    {
+        let log = disk.log();
+        let reader = disk.reader(&log);
+        assert_eq!(reader.end(), marked);
+    }
+    let replica = disk.recover(&host).await.unwrap();
+    replica
+        .role(ReplicaRole::None, Cancellation::default())
+        .await
+        .unwrap();
+    assert!(!disk.state().exists() && !disk.log_path().exists());
+    close_recovered(&replica).await;
+    host.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removal_restart_does_not_follow_a_replaced_replica_directory() {
+    let disk = Disk::empty(Uuid::new_v4());
+    let f = disk.primary(OpenMode::New, 1).await;
+    let saved = disk.folder.join("saved");
+    fs::rename(disk.state(), &saved).unwrap();
+    std::os::unix::fs::symlink(&saved, disk.state()).unwrap();
+    assert!(remove(&f).await.is_err());
+    assert!(saved.join("StateManager.cpt").is_file());
+    f.close().await;
+    let host = Fixture::replica(disk.partition, 1, ReplicaRole::Primary).await;
+    assert!(disk.recover(&host).await.is_err());
+    assert!(disk.log_path().is_file());
+    assert!(saved.join("StateManager.cpt").is_file());
+    host.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn process_exit_during_replica_removal() {
+    const CHILD: &str = "FUBE_TXN_REMOVE_CHILD";
+    if let Ok(window) = std::env::var(CHILD) {
+        let id = Uuid::parse_str(&std::env::var("FUBE_REMOVE_PARTITION").unwrap()).unwrap();
+        let disk = std::mem::ManuallyDrop::new(Disk::paths(id));
+        let mut log = disk.log();
+        let stream = log.dedicated_stream(&disk.log_path()).unwrap();
+        let mut writer = PhysicalLogWriter::resume(&mut log, stream).unwrap();
+        writer
+            .append(RecordData::Information(InformationEvent::RemovingState))
+            .unwrap();
+        writer.flush().unwrap();
+        let (files, _) =
+            StateManagerCheckpoint::open_for_removal(&disk.state(), disk.partition, 1).unwrap();
+        if window != "marker" {
+            fs::remove_file(disk.state().join("7/current")).unwrap();
+            fs::File::open(disk.state().join("7"))
+                .unwrap()
+                .sync_all()
+                .unwrap();
+        }
+        if matches!(window.as_str(), "registry" | "folder") {
+            files.clean_for_removal(&disk.state()).unwrap();
+        }
+        if window == "folder" {
+            fs::remove_dir(disk.state().join("7")).unwrap();
+            fs::remove_dir(disk.state()).unwrap();
+            fs::File::open(&disk.folder).unwrap().sync_all().unwrap();
+        }
+        std::process::exit(73);
+    }
+    for window in ["marker", "provider", "registry", "folder"] {
+        let disk = Disk::interrupted(Uuid::new_v4());
+        let f = disk.primary(OpenMode::Existing, 2).await;
+        until(|| f.runtime.logging.stable() >= 7).await;
+        f.close().await;
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "kernel::registry::tests::durable::process_exit_during_replica_removal",
+            ])
+            .env(CHILD, window)
+            .env("FUBE_REMOVE_PARTITION", disk.partition.to_string())
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(73), "{window}");
+        let host = Fixture::replica(disk.partition, 1, ReplicaRole::Primary).await;
+        let replica = disk.recover(&host).await.unwrap();
+        assert!(disk.log_path().is_file());
+        assert_eq!(disk.state().exists(), window != "folder");
+        assert!(replica.create_transaction().is_err());
+        replica
+            .role(ReplicaRole::None, Cancellation::default())
+            .await
+            .unwrap();
+        let events: Vec<_> = host
+            .providers
+            .state
+            .lock()
+            .unwrap()
+            .events
+            .iter()
+            .map(|(_, event)| event.clone())
+            .collect();
+        if matches!(window, "marker" | "provider") {
+            assert_eq!(
+                events,
+                ["initialize", "open", "recover", "role:None", "remove-state"]
+            );
+        } else {
+            assert!(events.is_empty());
+        }
+        assert!(
+            !disk.state().exists() && !disk.log_path().exists(),
+            "{window}"
+        );
+        close_recovered(&replica).await;
+        host.close().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn runtime_opens_new_log_and_restarts_with_retained_closed_handles() {
     let disk = Disk::empty(Uuid::new_v4());
-    let f = disk.primary(OpenMode::New).await;
-    let owner = f.runtime.owner.clone();
+    let f = disk.primary(OpenMode::New, 1).await;
+    let owner = f.runtime.clone();
     assert!(owner.get_has_persisted_state());
-    assert!(owner.manager.memory().is_none());
+    assert!(owner.logging.memory().is_none());
     let tx = owner.create_transaction().unwrap();
     owner
         .add(
@@ -235,7 +469,7 @@ async fn runtime_opens_new_log_and_restarts_with_retained_closed_handles() {
     );
     let tail = {
         let log = disk.log();
-        let reader = PhysicalLogReader::new(log.recovered_logical_stream(disk.stream).unwrap());
+        let reader = disk.reader(&log);
         let last = reader.read_previous(reader.end()).unwrap().unwrap();
         assert_eq!(last.data, RecordData::Information(InformationEvent::Closed));
         assert!(last.lsn >= lsn);
@@ -251,8 +485,9 @@ async fn runtime_opens_new_log_and_restarts_with_retained_closed_handles() {
         );
         last.lsn
     };
-    let f = disk.primary(OpenMode::Existing).await;
-    let owner = &f.runtime.owner;
+    let f = disk.primary(OpenMode::Existing, 2).await;
+    let owner = &f.runtime;
+    assert_eq!(owner.get_current_epoch().unwrap(), epoch(2));
     assert_eq!(owner.get(NAME).unwrap().get_name(), NAME);
     assert_eq!(f.providers.state.lock().unwrap().arguments.len(), 1);
     let tx = owner.create_transaction().unwrap();
@@ -264,25 +499,1087 @@ async fn runtime_opens_new_log_and_restarts_with_retained_closed_handles() {
     assert!(tx.get_commit_sequence_number() > tail);
     tx.dispose().unwrap();
     f.close().await;
-    let f = disk.primary(OpenMode::Existing).await;
-    assert!(Status::NameDoesNotExist.matches(&f.runtime.owner.get(NAME).err().unwrap()));
+    let f = disk.primary(OpenMode::Existing, 3).await;
+    assert_eq!(f.runtime.get_current_epoch().unwrap(), epoch(3));
+    assert!(Status::NameDoesNotExist.matches(&f.runtime.get(NAME).err().unwrap()));
+    f.close().await;
+    let log = disk.log();
+    let reader = disk.reader(&log);
+    let Recovery::Replay(plan) = reader.recover().unwrap() else {
+        panic!()
+    };
+    let vector = &plan.info().vector;
+    assert_eq!(vector.len(), 4);
+    assert_eq!((vector[2].epoch, vector[2].lsn), (epoch(2), tail));
+    assert_eq!(vector[3].epoch, epoch(3));
+    assert!(vector[3].lsn > tail);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ktl_open_requires_explicit_intent_and_the_correct_replica_log() {
+    let disk = Disk::empty(Uuid::new_v4());
+    rejected_primary(&disk, Factory::new(), OpenMode::Existing, 1).await;
+    assert!(!disk.state().exists() && !disk.log_path().exists());
+    let sibling = Fixture::with_storage(
+        disk.partition,
+        2,
+        ReplicaRole::Primary,
+        epoch(1),
+        RuntimeStorage::Ktl(OpenMode::New),
+        disk.folder.clone(),
+    )
+    .await;
+    sibling.close().await;
+    let path = disk.folder.join(format!("Log_{}_2.SFLog", disk.partition));
+    fs::rename(&path, disk.log_path()).unwrap();
+    let before = disk.log().dedicated_stream(&disk.log_path()).unwrap();
+    for mode in [OpenMode::New, OpenMode::Existing] {
+        rejected_primary(&disk, Factory::new(), mode, 2).await;
+        assert!(!disk.state().exists());
+        assert_eq!(
+            disk.log().dedicated_stream(&disk.log_path()).unwrap(),
+            before
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copy_alias_recovery_never_overrides_current_or_adopts_a_sibling() {
+    let disk = Disk::empty(Uuid::new_v4());
+    disk.primary(OpenMode::New, 1).await.close().await;
+    let backup = disk.alias("Backup");
+    fs::rename(disk.log_path(), &backup).unwrap();
+    fs::write(disk.log_path(), b"damaged current").unwrap();
+    rejected_primary(&disk, Factory::new(), OpenMode::Existing, 2).await;
+    assert_eq!(fs::read(disk.log_path()).unwrap(), b"damaged current");
+    assert!(backup.is_file());
+    fs::remove_file(disk.log_path()).unwrap();
+    let saved = disk.folder.join("saved");
+    fs::rename(&backup, &saved).unwrap();
+    let sibling = disk
+        .folder
+        .join(format!("Log_{}_2_Copy.SFLog", disk.partition));
+    let mut log = RvdWriter::create_sparse(
+        &sibling,
+        disk.partition,
+        "V2",
+        256 << 20,
+        Geometry::default(),
+    )
+    .unwrap();
+    PhysicalLogWriter::create(&mut log, Uuid::new_v4()).unwrap();
+    drop(log);
+    fs::rename(&sibling, &backup).unwrap();
+    rejected_primary(&disk, Factory::new(), OpenMode::Existing, 2).await;
+    assert!(!disk.log_path().exists() && backup.is_file());
+    fs::rename(&backup, disk.alias("Copy")).unwrap();
+    rejected_primary(&disk, Factory::new(), OpenMode::Existing, 2).await;
+    assert!(!disk.log_path().exists());
+    fs::rename(saved, disk.log_path()).unwrap();
+    let replica = disk.primary(OpenMode::Existing, 2).await;
+    assert!(remove(&replica).await.is_err());
+    assert!(disk.alias("Copy").is_file() && disk.log_path().is_file());
+    replica.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn process_exit_during_copy_log_replacement() {
+    use crate::storage::AsyncPhysicalLogWriter;
+    const CHILD: &str = "FUBE_TXN_COPY_EXIT";
+    if let Ok(window) = std::env::var(CHILD) {
+        let id = Uuid::parse_str(&std::env::var("FUBE_COPY_PARTITION").unwrap()).unwrap();
+        let disk = std::mem::ManuallyDrop::new(Disk::paths(id));
+        let current = disk.log();
+        let reader = disk.reader(&current);
+        let Recovery::Replay(plan) = reader.recover().unwrap() else {
+            panic!()
+        };
+        let mut registry = StateManagerCheckpoint::recover(&disk.state(), id, 1, &plan).unwrap();
+        assert_eq!(registry.checkpoint_lsn(), 4);
+        let copy = RvdWriter::create_sparse(
+            &disk.alias("Copy"),
+            id,
+            "V2",
+            256 << 20,
+            Geometry::default(),
+        )
+        .unwrap();
+        let mut writer = AsyncPhysicalLogWriter::create_copy(copy, epoch(3), 1)
+            .await
+            .unwrap();
+        if window == "index" {
+            std::process::exit(73);
+        }
+        let (begin, receipt) = writer
+            .submit(RecordData::BeginCheckpoint {
+                vector: vec![ProgressEntry {
+                    epoch: epoch(3),
+                    lsn: 1,
+                    primary: 3,
+                    ticks: 80,
+                }],
+                earliest_pending: None,
+                epoch: epoch(3),
+                periodic_times: (0, 0),
+            })
+            .unwrap();
+        assert_eq!(receipt.await.unwrap(), begin.next_position);
+        registry.perform_copy_checkpoint(&begin, &[]).unwrap();
+        let (end, receipt) = writer
+            .submit(RecordData::EndCheckpoint {
+                head: writer.head(),
+                begin: begin.position,
+                stable: 1,
+            })
+            .unwrap();
+        assert_eq!(receipt.await.unwrap(), end.next_position);
+        let _copy = writer.close().await.unwrap();
+        let folder = fs::File::open(&disk.folder).unwrap();
+        if window != "end" {
+            fs::rename(disk.log_path(), disk.alias("Backup")).unwrap();
+            folder.sync_all().unwrap();
+        }
+        if matches!(window.as_str(), "promoted" | "registry") {
+            fs::rename(disk.alias("Copy"), disk.log_path()).unwrap();
+            folder.sync_all().unwrap();
+        }
+        if window == "registry" {
+            registry.complete_marked(&end).unwrap();
+        }
+        std::process::exit(73);
+    }
+    for window in ["index", "end", "backup", "promoted", "registry"] {
+        let disk = Disk::interrupted(Uuid::new_v4());
+        let old = disk.primary(OpenMode::Existing, 2).await;
+        until(|| old.runtime.logging.stable() >= 7).await;
+        old.close().await;
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "kernel::registry::tests::durable::process_exit_during_copy_log_replacement",
+            ])
+            .env(CHILD, window)
+            .env("FUBE_COPY_PARTITION", disk.partition.to_string())
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(73), "{window}");
+        let promoted = matches!(window, "promoted" | "registry");
+        assert_eq!(disk.log_path().exists(), window != "backup");
+        let fresh = disk.primary(OpenMode::Existing, 4).await;
+        assert_eq!(fresh.runtime.get(NAME).is_ok(), !promoted, "{window}");
+        assert_eq!(disk.alias("Backup").exists(), promoted);
+        assert!(!disk.state().join("StateManager.tmp").exists());
+        fresh.close().await;
+        {
+            let log = disk.log();
+            let reader = disk.reader(&log);
+            let Recovery::Replay(plan) = reader.recover().unwrap() else {
+                panic!()
+            };
+            assert_eq!(plan.info().checkpoint_lsn, if promoted { 1 } else { 4 });
+            assert!(plan.info().complete_checkpoint.is_some());
+            assert_eq!(
+                reader
+                    .records()
+                    .filter(|r| matches!(
+                        r.as_ref().unwrap().data,
+                        RecordData::CompleteCheckpoint(_)
+                    ))
+                    .count(),
+                if promoted { 1 } else { 2 },
+            );
+        }
+        let cleanup = disk.primary(OpenMode::Existing, 5).await;
+        remove(&cleanup).await.unwrap();
+        cleanup.close().await;
+        assert!(
+            !disk.log_path().exists()
+                && !disk.alias("Backup").exists()
+                && !disk.alias("Copy").exists()
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn durable_copy_retries_an_abandoned_index_and_replaces_a_prior_copy_without_log_records() {
+    use crate::kernel::copy_codec::CopyMetadata;
+    let f = Fixture::start().await;
+    let disk = Disk::interrupted(f.runtime.identity().0);
+    let original = disk.log().dedicated_stream(&disk.log_path()).unwrap();
+    let mut previous = original;
+    for publish in [false, true, true] {
+        let replica = disk.recover(&f).await.unwrap();
+        let manager = &replica.logging;
+        manager.set_role(ReplicaRole::IdleSecondary);
+        let metadata = CopyMetadata {
+            vector: replica.copy_context().unwrap().vector,
+            starting_epoch: EPOCH,
+            starting: 4,
+            checkpoint: 4,
+            upto: 4,
+            highest_provider: 4,
+        };
+        manager
+            .reset_copy_log(&metadata, replica.log_files())
+            .await
+            .unwrap();
+        if publish {
+            replica.checkpoints().start_copy_checkpoint().await.unwrap();
+            replica.checkpoints().finish_copy(4).await.unwrap();
+        }
+        let closed = manager.information(InformationEvent::Closed).unwrap();
+        closed.result.wait().await.as_ref().clone().unwrap();
+        close_recovered(&replica).await;
+        let log = disk.log();
+        let id = log.dedicated_stream(&disk.log_path()).unwrap();
+        if publish {
+            let backup = disk.alias("Backup");
+            let old = RvdWriter::resume(&backup, disk.partition).unwrap();
+            assert_eq!(old.dedicated_stream(&backup).unwrap(), previous);
+            assert_ne!(id, previous);
+            previous = id;
+            let reader = disk.reader(&log);
+            let Recovery::Replay(plan) = reader.recover().unwrap() else {
+                panic!()
+            };
+            assert_eq!((plan.info().head.lsn, plan.info().tail_lsn), (4, 4));
+            assert!(plan.info().complete_checkpoint.is_some());
+        } else {
+            assert_eq!(id, original);
+            assert!(disk.alias("Copy").exists());
+            assert!(!disk.alias("Backup").exists());
+        }
+    }
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn durable_full_copy_restores_the_deleted_object_not_the_newer_uri_binding() {
+    use crate::{
+        internal::IStateProviderManager,
+        kernel::{copy_codec::CopyMetadata, named, provider::REGISTRY_ID},
+    };
+    let f = Fixture::start().await;
+    let disk = Disk::interrupted(f.runtime.identity().0);
+    disk.replace_provider(&Registry::new_row(
+        8,
+        NAME.into(),
+        "fixture".into(),
+        None,
+        0,
+    ));
+    let replica = disk.recover(&f).await.unwrap();
+    let manager = &replica.logging;
+    manager.set_role(ReplicaRole::IdleSecondary);
+    let registry = &replica.state_manager.registry;
+    let directory = &manager.directory;
+    let original = directory.entry(7).unwrap().provider;
+    assert!(!Arc::ptr_eq(&registry.lookup(NAME).unwrap(), &original));
+    let mut row = Registry::new_row(7, NAME.into(), "fixture".into(), None, 0);
+    row.create_lsn = 2;
+    let before = f.providers.state.lock().unwrap().events.len();
+    directory.begin_setting_current_state().await.unwrap();
+    for (n, packet) in registry_codec::encode_copy(vec![row.clone()])
+        .unwrap()
+        .iter()
+        .enumerate()
+    {
+        directory
+            .set_current_state(n as i64, named::encode_copy(REGISTRY_ID, packet).unwrap())
+            .await
+            .unwrap();
+    }
+    directory.end_setting_current_state().await.unwrap();
+    assert_eq!(f.providers.state.lock().unwrap().events.len(), before);
+    assert!(Arc::ptr_eq(&registry.lookup(NAME).unwrap(), &original));
+    let lock = registry
+        .metadata
+        .acquire(NAME, 7, 44, LockKind::Read, None)
+        .await
+        .unwrap();
+    assert_eq!(lock.id(), 7);
+    registry.metadata.release(&lock, true).unwrap();
+
+    let metadata = CopyMetadata {
+        vector: replica.copy_context().unwrap().vector,
+        starting_epoch: EPOCH,
+        starting: 4,
+        checkpoint: 4,
+        upto: 4,
+        highest_provider: 4,
+    };
+    manager
+        .reset_copy_log(&metadata, replica.log_files())
+        .await
+        .unwrap();
+    replica.checkpoints().start_copy_checkpoint().await.unwrap();
+    replica.checkpoints().finish_copy(4).await.unwrap();
+    // The old object was created at LSN 9, above the replacement history.
+    // It cannot be retired in the live checkpoint, but is not in its registry.
+    let stale = disk.state().join("8");
+    assert!(stale.is_dir());
+    close_recovered(&replica).await;
+    drop(replica);
+    let unrelated = disk.state().join("008");
+    fs::create_dir(&unrelated).unwrap();
+    let recovered = disk.recover(&f).await.unwrap();
+    assert_eq!(recovered.state_manager.registry.rows(), [row]);
+    assert!(!stale.exists());
+    assert!(unrelated.is_dir());
+    close_recovered(&recovered).await;
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn durable_copy_switches_at_first_checkpoint_and_replays_a_spanning_commit() {
+    use crate::kernel::copy_codec::CopyMetadata;
+    let f = Fixture::start().await;
+    let disk = Disk::interrupted(f.runtime.identity().0);
+    let replica = disk.recover(&f).await.unwrap();
+    let manager = &replica.logging;
+    manager.set_role(ReplicaRole::IdleSecondary);
+    let mut vector = replica.copy_context().unwrap().vector;
+    vector.push(ProgressEntry {
+        epoch: epoch(2),
+        lsn: 8,
+        primary: 2,
+        ticks: 60,
+    });
+    let metadata = CopyMetadata {
+        vector: vector.clone(),
+        starting_epoch: EPOCH,
+        starting: 7,
+        checkpoint: 9,
+        upto: 11,
+        highest_provider: 11,
+    };
+    manager
+        .reset_copy_log(&metadata, replica.log_files())
+        .await
+        .unwrap();
+    assert!(replica.copy_context().is_err());
+    assert!(disk.alias("Copy").is_file());
+    assert!(!disk.alias("Backup").exists());
+    assert!(RvdWriter::resume(&disk.log_path(), disk.partition).is_err());
+    let op = point(8);
+    for record in [
+        Record {
+            lsn: 8,
+            kind: RecordKind::Begin {
+                transaction_id: 22,
+                single: false,
+                metadata: op.metadata,
+                redo: op.redo,
+                undo: op.undo,
+            },
+        },
+        Record {
+            lsn: 8,
+            kind: RecordKind::UpdateEpoch {
+                epoch: epoch(2),
+                primary_replica_id: 2,
+                timestamp_ticks: 60,
+            },
+        },
+        Record {
+            lsn: 9,
+            kind: RecordKind::Barrier { last_stable_lsn: 8 },
+        },
+        Record {
+            lsn: 10,
+            kind: RecordKind::End {
+                transaction_id: 22,
+                committed: true,
+            },
+        },
+        Record {
+            lsn: 11,
+            kind: RecordKind::Barrier {
+                last_stable_lsn: 10,
+            },
+        },
+    ] {
+        let activity = if matches!(record.kind, RecordKind::UpdateEpoch { .. }) {
+            manager.replay_copied_epoch(record).unwrap().unwrap()
+        } else {
+            manager.replay_decoded(record).unwrap()
+        };
+        manager.flush(Ok(()));
+        activity.flush.wait().await.as_ref().clone().unwrap();
+        if manager.tail() == metadata.checkpoint {
+            replica.checkpoints().start_copy_checkpoint().await.unwrap();
+        }
+    }
+    replica
+        .checkpoints()
+        .finish_copy(metadata.upto)
+        .await
+        .unwrap();
+    assert!(!disk.alias("Copy").exists());
+    assert!(disk.alias("Backup").is_file());
+    assert_eq!(replica.copy_context().unwrap().vector, vector);
+    manager
+        .information(InformationEvent::Closed)
+        .unwrap()
+        .result
+        .wait()
+        .await
+        .as_ref()
+        .clone()
+        .unwrap();
+    close_recovered(&replica).await;
+    {
+        let log = disk.log();
+        let reader = disk.reader(&log);
+        reader.validate().unwrap();
+        let Recovery::Replay(plan) = reader.recover().unwrap() else {
+            panic!()
+        };
+        let info = plan.info();
+        assert_eq!(
+            (
+                info.head.position,
+                info.head.lsn,
+                info.head.psn,
+                info.head.epoch
+            ),
+            (0, 7, 1, EPOCH)
+        );
+        assert_eq!((info.checkpoint_lsn, info.tail_lsn), (9, 11));
+        assert_eq!(info.vector, vector);
+        assert!(info.complete_checkpoint.is_some());
+        let mut redo = Vec::new();
+        plan.replay(|op| {
+            redo.push((op.lsn, op.commit_lsn));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(redo, [(8, 10)]);
+    }
+    let reopened = disk.primary(OpenMode::Existing, 3).await;
+    assert_eq!(
+        reopened.providers.state.lock().unwrap().objects[NAME]
+            .point
+            .versions(8)[0]
+            .commit,
+        10
+    );
+    remove(&reopened).await.unwrap();
+    assert!(!disk.log_path().exists() && !disk.alias("Backup").exists());
+    reopened.close().await;
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_rejects_retained_primary_with_progress_after_the_last_epoch() {
+    let disk = Disk::interrupted(Uuid::new_v4());
+    let rejected = rejected_primary(&disk, Factory::new(), OpenMode::Existing, 1).await;
+    assert_ne!(rejected.get_role(), ReplicaRole::Primary);
+    let f = disk.primary(OpenMode::Existing, 2).await;
+    assert_eq!(f.runtime.get_current_epoch().unwrap(), epoch(2));
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn durable_full_copy_after_restart_includes_checkpoint_providers_and_spanning_log() {
+    use crate::kernel::{
+        copy_codec::{CopyContext, CopyHeader, CopyMessage, CopyMetadata, Stage},
+        copy_stream::CopyStream,
+        named,
+        provider::REGISTRY_ID,
+        registry_codec,
+    };
+    let disk = Disk::interrupted(Uuid::new_v4());
+    let f = disk.primary(OpenMode::Existing, 2).await;
+    let owner = &f.runtime;
+    until(|| owner.logging.stable() >= 7).await;
+    owner.runtime_lower().group_idle().await;
+    let context = CopyContext::decode(&owner.copy_context().unwrap().encode().unwrap()).unwrap();
+    assert_eq!(
+        (context.replica, context.head, context.tail),
+        (1, 0, owner.logging.tail())
+    );
+    assert_eq!(context.vector.last().unwrap().epoch, epoch(2));
+    let same = CopyStream::new(
+        owner,
+        context.tail,
+        Some(context.clone().into_stream().unwrap()),
+    );
+    let header = same
+        .get_next(Cancellation::default())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(CopyHeader::decode(&header).unwrap().stage, Stage::None);
+    assert!(same
+        .get_next(Cancellation::default())
+        .await
+        .unwrap()
+        .is_none());
+
+    let point = f.providers.state.lock().unwrap().objects[NAME]
+        .point
+        .clone();
+    let payload = PointProvider::payload(99, 42);
+    point.set_copy_stream(Some(vec![payload.clone()]));
+    let mut target = context;
+    target.replica = 2;
+    target.vector.truncate(1);
+    target.tail = 2;
+    let copy = CopyStream::new(owner, 6, Some(target.into_stream().unwrap()));
+    let header = copy
+        .get_next(Cancellation::default())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(CopyHeader::decode(&header).unwrap().stage, Stage::State);
+    let mut ids = Vec::new();
+    let mut progress = None;
+    let mut records = Vec::new();
+    while let Some(frame) = copy.get_next(Cancellation::default()).await.unwrap() {
+        match CopyMessage::decode(&frame).unwrap() {
+            CopyMessage::State(data) => {
+                assert!(progress.is_none());
+                let (id, data) = named::decode_copy(&data).unwrap();
+                ids.push(id);
+                if id == REGISTRY_ID {
+                    if let registry_codec::RegistryPacket::Metadata(rows) =
+                        registry_codec::decode_copy(&data).unwrap()
+                    {
+                        assert_eq!(rows[0].name, NAME);
+                    }
+                } else {
+                    assert_eq!(data, payload);
+                }
+            }
+            CopyMessage::Progress(data) => {
+                assert!(progress.is_none());
+                progress = Some(CopyMetadata::decode_payload(&data).unwrap());
+            }
+            CopyMessage::Log(data) => {
+                assert!(progress.is_some());
+                records.extend(Record::decode_batch(&data).unwrap());
+            }
+            _ => panic!("unexpected durable copy stage"),
+        }
+    }
+    assert_eq!(ids, [REGISTRY_ID, REGISTRY_ID, 7]);
+    let progress = progress.unwrap();
+    assert_eq!(
+        (progress.starting, progress.checkpoint, progress.upto),
+        (2, 4, 6)
+    );
+    assert_eq!(progress.vector.last().unwrap().epoch, EPOCH);
+    assert_eq!(
+        records.iter().map(|r| r.lsn).collect::<Vec<_>>(),
+        [3, 3, 4, 5, 6, 6]
+    );
+    assert!(matches!(
+        records[0].kind,
+        RecordKind::Begin {
+            transaction_id: 12,
+            single: false,
+            ..
+        }
+    ));
+    assert!(matches!(
+        records[3].kind,
+        RecordKind::Operation {
+            transaction_id: 12,
+            ..
+        }
+    ));
+    assert!(
+        matches!(records[5].kind, RecordKind::UpdateEpoch { epoch: current, .. } if current == epoch(2))
+    );
+    copy.dispose().unwrap();
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn durable_false_progress_stream_sends_the_source_cut_then_the_bounded_suffix() {
+    use crate::kernel::{copy_codec::CopyMessage, copy_stream::CopyStream};
+    let disk = Disk::interrupted(Uuid::new_v4());
+    let f = disk.primary(OpenMode::Existing, 2).await;
+    until(|| f.runtime.logging.stable() >= 7).await;
+    for cut in [6i64, 5] {
+        let mut target = f.runtime.copy_context().unwrap();
+        target.replica = 2;
+        target.tail = 9;
+        let next = target.vector.pop().unwrap();
+        assert_eq!((next.epoch, next.lsn), (epoch(2), 6));
+        if cut == 5 {
+            // The target made progress in an epoch unknown at the source.
+            target.vector.push(ProgressEntry {
+                epoch: Epoch {
+                    configuration_number: EPOCH.configuration_number + 1,
+                    ..EPOCH
+                },
+                lsn: cut,
+                primary: 2,
+                ticks: 51,
+            });
+        }
+        let copy = CopyStream::new(&f.runtime, 7, Some(target.into_stream().unwrap()));
+        let next = || copy.get_next(Cancellation::default());
+        let mut header = 1u32.to_le_bytes().to_vec();
+        header.extend(5u32.to_le_bytes());
+        header.extend(1i64.to_le_bytes());
+        assert_eq!(next().await.unwrap().unwrap().to_segments(), [header]);
+        assert_eq!(
+            next().await.unwrap().unwrap().to_segments(),
+            [cut.to_le_bytes().to_vec(), 5u32.to_le_bytes().to_vec()]
+        );
+        let mut suffix = Vec::new();
+        while let Some(data) = next().await.unwrap() {
+            let CopyMessage::Log(payload) = CopyMessage::decode(&data).unwrap() else {
+                panic!("expected only log packets after false progress")
+            };
+            suffix.extend(Record::decode_batch(&payload).unwrap());
+        }
+        assert_eq!(
+            suffix.iter().map(|r| r.lsn).collect::<Vec<_>>(),
+            if cut == 6 { vec![6, 7] } else { vec![6, 6, 7] }
+        );
+        assert!(
+            matches!(suffix[suffix.len()-2].kind, RecordKind::UpdateEpoch { epoch: e, .. } if e == epoch(2))
+        );
+        assert!(next().await.unwrap().is_none());
+    }
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn durable_promotion_establishes_stability_for_the_secondary_checkpoint() {
+    use crate::kernel::checkpoint::CheckpointState;
+    let disk = Disk::interrupted(Uuid::new_v4());
+    // Cross the checkpoint interval with no later stability advertisement.
+    // The secondary cannot Perform until its own election barrier commits.
+    {
+        let mut log = disk.log();
+        let id = log.dedicated_stream(&disk.log_path()).unwrap();
+        let mut writer = PhysicalLogWriter::resume(&mut log, id).unwrap();
+        writer
+            .append(RecordData::End {
+                transaction_id: 12,
+                committed: false,
+            })
+            .unwrap();
+        for key in [20, 21] {
+            writer
+                .append(RecordData::Begin {
+                    transaction_id: key,
+                    single: true,
+                    operation: Operation {
+                        undo: Some(OperationData::new(vec![vec![0; 530_000]]).unwrap()),
+                        ..point(key)
+                    },
+                })
+                .unwrap();
+        }
+        writer.append(RecordData::Barrier(4)).unwrap();
+        writer.flush().unwrap();
+    }
+    let source = disk.primary(OpenMode::Existing, 2).await;
+    until(|| source.runtime.logging.stable() >= 11).await;
+    let target = Fixture::with_storage(
+        disk.partition,
+        2,
+        ReplicaRole::IdleSecondary,
+        epoch(2),
+        RuntimeStorage::Ktl(OpenMode::New),
+        disk.folder.clone(),
+    )
+    .await;
+    source.build(&target).await;
+    target
+        .host
+        .change_role(ReplicaRole::ActiveSecondary)
+        .await
+        .unwrap();
+    let checkpoint = target.runtime.checkpoints().pending_checkpoint().unwrap();
+    assert_eq!(checkpoint.state(), CheckpointState::Ready);
+    assert!(checkpoint.lsn > target.runtime.logging.stable());
+    source.close().await;
+    let singleton = |generation| NativeReplicaSetConfiguration {
+        epoch: epoch(generation),
+        write_quorum: 1,
+        replicas: vec![],
+        local_member: true,
+    };
+    target
+        .host
+        .swap_primary(ReplicaRole::Primary, singleton(3), singleton(2))
+        .await
+        .unwrap();
+    target.host.configure(singleton(3)).await.unwrap();
+    until(|| checkpoint.finished.is_completed()).await;
+    checkpoint.finished.wait().await.as_ref().clone().unwrap();
+    assert_eq!(checkpoint.state(), CheckpointState::Completed);
+    assert!(target.runtime.logging.stable() > checkpoint.lsn);
+    target.close().await;
+    let path = disk.folder.join(format!("Log_{}_2.SFLog", disk.partition));
+    let log = RvdWriter::resume(&path, disk.partition).unwrap();
+    let id = log.dedicated_stream(&path).unwrap();
+    let reader = PhysicalLogReader::new(log.recovered_logical_stream(id).unwrap());
+    let Recovery::Replay(plan) = reader.recover().unwrap() else {
+        panic!()
+    };
+    assert_eq!(plan.info().checkpoint_lsn, checkpoint.lsn);
+    assert!(plan.info().complete_checkpoint.is_some());
+}
+
+async fn write_padded_point(
+    owner: &TransactionalReplicator,
+    point: &PointProvider,
+    key: i64,
+    bytes: usize,
+) -> i64 {
+    let tx = owner.create_transaction().unwrap();
+    let context = point.stage(tx.as_ref(), key, key * 10).unwrap();
+    let (row, _) = owner
+        .state_manager
+        .registry
+        .metadata
+        .lookup_metadata(point.get_name())
+        .unwrap();
+    tx.add_operation(
+        None,
+        Some(OperationData::new(vec![vec![key as u8; bytes]]).unwrap()),
+        Some(PointProvider::payload(key, key * 10)),
+        row.id,
+        Some(context),
+    )
+    .unwrap();
+    tx.commit().await.unwrap();
+    let commit = tx.get_commit_sequence_number();
+    tx.dispose().unwrap();
+    commit
+}
+
+async fn wait_for_checkpoint(owner: &TransactionalReplicator, after: i64) {
+    until(|| {
+        owner.logging.records().iter().any(|activity| {
+            activity.node.lsn() >= after
+                && matches!(activity.node.record().kind, RecordKind::BeginCheckpoint)
+                && activity.processing.is_completed()
+        })
+    })
+    .await;
+    assert_eq!(owner.fault_reports.load(Ordering::Acquire), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn durable_retirement_waits_for_spanning_begins_and_full_but_not_partial_readers() {
+    const VICTIM: &str = "fabric:/retire";
+    for spanning in [false, true] {
+        let disk = Disk::interrupted(Uuid::new_v4());
+        let f = disk.primary(OpenMode::Existing, 2).await;
+        let owner = &f.runtime;
+        until(|| owner.logging.stable() >= 7).await;
+        let registry = &owner.state_manager.registry;
+        let point = f.providers.state.lock().unwrap().objects[NAME]
+            .point
+            .clone();
+        let tx = owner.create_transaction().unwrap();
+        owner
+            .add(
+                tx.clone(),
+                VICTIM.into(),
+                "fixture".into(),
+                None,
+                None,
+                Cancellation::default(),
+            )
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        tx.dispose().unwrap();
+        let id = registry.metadata.lookup_metadata(VICTIM).unwrap().0.id;
+        let folder = disk.state().join(id.to_string());
+        fs::write(folder.join("owned"), b"provider state").unwrap();
+        write_padded_point(owner, &point, 20, 530_000).await;
+        let end = write_padded_point(owner, &point, 21, 530_000).await;
+        wait_for_checkpoint(owner, end).await;
+        let mut shared = owner.copy_context().unwrap();
+        shared.replica = 2;
+        let mut old = shared.clone();
+        old.vector.truncate(1);
+        old.tail = 2;
+        let pin = |target| {
+            owner
+                .logging
+                .log
+                .inner
+                .pin_copy(1, owner.logging.tail(), target)
+                .unwrap()
+                .unwrap()
+        };
+        let full = (!spanning).then(|| pin(&old));
+        write_padded_point(owner, &point, 22, 550_000).await;
+        let pending = if spanning {
+            let tx = owner.create_transaction().unwrap();
+            point.write(tx.as_ref(), 7, 30, 300).unwrap();
+            let writing = tx.clone();
+            let provider = point.clone();
+            owner
+                .native
+                .execution()
+                .try_reserve()
+                .unwrap()
+                .run_owned(move || provider.write(writing.as_ref(), 7, 31, 310))
+                .await
+                .unwrap();
+            Some(tx)
+        } else {
+            None
+        };
+        let tx = owner.create_transaction().unwrap();
+        owner
+            .remove(tx.clone(), VICTIM.into(), None, Cancellation::default())
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let deleted = tx.get_commit_sequence_number();
+        tx.dispose().unwrap();
+        until(|| owner.logging.stable() >= deleted).await;
+        let partial = pin(&shared);
+        assert!(partial.checkpoint().is_none());
+        let same_range = full.map(|first| {
+            let later = pin(&old);
+            assert_eq!(
+                first.checkpoint().unwrap().begin_position,
+                later.checkpoint().unwrap().begin_position
+            );
+            drop(first);
+            later
+        });
+        let end = write_padded_point(owner, &point, 23, 510_000).await;
+        wait_for_checkpoint(owner, end).await;
+        assert!(folder.join("owned").is_file());
+        assert!(registry
+            .metadata
+            .snapshot()
+            .iter()
+            .any(|row| row.id == id && row.mode == ProviderMode::DelayDelete));
+        drop(same_range);
+        if let Some(tx) = pending {
+            tx.commit().await.unwrap();
+            tx.dispose().unwrap();
+        }
+        // This range starts replay before the deletion in the spanning case,
+        // but its selection tail is newer and must not block retirement.
+        let recent = pin(&old);
+        if spanning {
+            assert!(recent.checkpoint().unwrap().starting_lsn < deleted);
+        }
+        f.providers.state.lock().unwrap().events.clear();
+        write_padded_point(owner, &point, 24, 530_000).await;
+        let end = write_padded_point(owner, &point, 25, 530_000).await;
+        wait_for_checkpoint(owner, end).await;
+        assert!(!folder.exists());
+        assert!(!registry.rows().iter().any(|row| row.id == id));
+        assert!(!registry.metadata.snapshot().iter().any(|row| row.id == id));
+        assert!(owner.logging.directory.entry(id).is_err());
+        drop(recent);
+        drop(partial);
+        let factory = f.providers.clone();
+        f.close().await;
+        let events: Vec<_> = factory
+            .state
+            .lock()
+            .unwrap()
+            .events
+            .iter()
+            .filter(|(name, _)| name == VICTIM)
+            .map(|(_, event)| event.clone())
+            .collect();
+        assert_eq!(events, ["role:None", "remove-state", "close"]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn durable_retirement_failure_leaves_the_published_tombstone_for_retry() {
+    const KEEP: &str = "fabric:/replacement";
+    let disk = Disk::interrupted(Uuid::new_v4());
+    disk.replace_provider(&Registry::new_row(
+        8,
+        KEEP.into(),
+        "fixture".into(),
+        None,
+        0,
+    ));
+    let old = disk.state().join("7");
+    let f = disk.primary(OpenMode::Existing, 2).await;
+    let point = {
+        let mut state = f.providers.state.lock().unwrap();
+        state.fail_remove_state = true;
+        state.objects[KEEP].point.clone()
+    };
+    write_padded_point(&f.runtime, &point, 20, 530_000).await;
+    write_padded_point(&f.runtime, &point, 21, 530_000).await;
+    until(|| f.runtime.fault_reports.load(Ordering::Acquire) == 1).await;
+    assert!(f.runtime.create_transaction().is_err());
+    assert!(old.join("current").is_file());
+    assert!(f.runtime.logging.directory.entry(7).is_ok());
+    f.close().await;
+    {
+        let log = disk.log();
+        let reader = disk.reader(&log);
+        let Recovery::Replay(plan) = reader.recover().unwrap() else {
+            panic!()
+        };
+        assert!(plan.info().complete_checkpoint.is_none());
+        assert!(!disk.state().join("StateManager.tmp").exists());
+    }
+    let f = disk.primary(OpenMode::Existing, 3).await;
+    assert!(f.runtime.get(NAME).is_err());
+    assert!(old.join("current").is_file());
+    let point = f.providers.state.lock().unwrap().objects[KEEP]
+        .point
+        .clone();
+    write_padded_point(&f.runtime, &point, 22, 530_000).await;
+    let end = write_padded_point(&f.runtime, &point, 23, 530_000).await;
+    wait_for_checkpoint(&f.runtime, end).await;
+    assert!(!old.exists());
+    assert!(f.runtime.get(KEEP).is_ok());
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn durable_primary_swap_does_not_wait_for_checkpoint_perform() {
+    use crate::kernel::point_provider::{CallbackKind, CallbackPlan};
+
+    let disk = Disk::interrupted(Uuid::new_v4());
+    let f = disk.primary(OpenMode::Existing, 2).await;
+    let owner = &f.runtime;
+    until(|| owner.logging.stable() >= 7).await;
+    let point = f.providers.state.lock().unwrap().objects[NAME]
+        .point
+        .clone();
+    let entered = Completion::new();
+    let release = Completion::new();
+    point.inject_callback(
+        CallbackKind::Perform,
+        CallbackPlan {
+            gate: Some(release.clone()),
+            on_enter: Some(Arc::new({
+                let entered = entered.clone();
+                move || {
+                    entered.complete(Ok(()));
+                }
+            })),
+            ..Default::default()
+        },
+    );
+    for key in [20, 21] {
+        write_padded_point(owner, &point, key, 530_000).await;
+    }
+    until(|| entered.is_completed()).await;
+    let checkpoint = owner.checkpoints().pending_checkpoint().unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        f.host.change_role(ReplicaRole::ActiveSecondary),
+    )
+    .await;
+    let pending = !checkpoint.finished.is_completed();
+    release.complete(Ok(()));
+    result.expect("demotion waited for Perform").unwrap();
+    assert!(pending);
+    checkpoint.finished.wait().await.as_ref().clone().unwrap();
+    assert_eq!(owner.get_role(), ReplicaRole::ActiveSecondary);
+    assert_eq!(owner.fault_reports.load(Ordering::Acquire), 0);
+    f.close().await;
+    let log = disk.log();
+    let reader = disk.reader(&log);
+    let Recovery::Replay(plan) = reader.recover().unwrap() else {
+        panic!()
+    };
+    assert_eq!(plan.info().checkpoint_lsn, checkpoint.lsn);
+    let swap = reader
+        .records()
+        .map(Result::unwrap)
+        .find(|record| record.data == RecordData::Information(InformationEvent::PrimarySwap))
+        .unwrap();
+    assert!(
+        plan.info().begin_checkpoint < swap.position && swap.position < plan.info().end_checkpoint
+    );
+    assert!(plan.info().complete_checkpoint.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn durable_copy_stops_at_selected_tail_and_releases_bounded_readers() {
+    use crate::kernel::{copy_codec::CopyMessage, copy_stream::CopyStream};
+    let disk = Disk::interrupted(Uuid::new_v4());
+    let f = disk.primary(OpenMode::Existing, 2).await;
+    let owner = &f.runtime;
+    let point = f.providers.state.lock().unwrap().objects[NAME]
+        .point
+        .clone();
+    let write = |key| write_padded_point(owner, &point, key, 150_000);
+    let first = write(20).await;
+    let upto = write(21).await;
+    let mut target = owner.copy_context().unwrap();
+    target.replica = 2;
+    target.vector.truncate(1);
+    target.tail = 2;
+    let missing = CopyStream::new(owner, upto, None);
+    assert!(missing.get_next(Cancellation::default()).await.is_err());
+    let select = async || -> Result<_> {
+        let copy = CopyStream::new(owner, upto, Some(target.clone().into_stream()?));
+        copy.get_next(Cancellation::default()).await?.unwrap();
+        Ok(copy)
+    };
+    let copy = select().await.unwrap();
+    let mut holders = Vec::new();
+    for _ in 1..16 {
+        holders.push(select().await.unwrap());
+    }
+    assert!(Status::InsufficientResources.matches(&select().await.err().unwrap()));
+    holders[0].dispose().unwrap();
+    let extra = select().await.unwrap();
+    assert!(write(22).await > upto);
+    let mut commits = Vec::new();
+    while let Some(frame) = copy.get_next(Cancellation::default()).await.unwrap() {
+        if let CopyMessage::Log(data) = CopyMessage::decode(&frame).unwrap() {
+            for record in Record::decode_batch(&data).unwrap() {
+                assert!(record.lsn <= upto);
+                if let RecordKind::Begin {
+                    undo: Some(undo), ..
+                } = record.kind
+                {
+                    commits.push(record.lsn);
+                    assert_eq!(
+                        undo.segments()[0].as_ref(),
+                        vec![19 + commits.len() as u8; 150_000]
+                    );
+                }
+            }
+        }
+    }
+    assert_eq!(commits, [first, upto]);
+    // EOS releases the range even while the stream object is retained.
+    drop(select().await.unwrap());
+    drop(extra);
+    drop(holders);
     f.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn runtime_recovers_interrupted_checkpoint_and_reconciles_at_v1_tail() {
     let disk = Disk::interrupted(Uuid::new_v4());
-    let f = disk.primary(OpenMode::Existing).await;
-    let owner = &f.runtime.owner;
+    let f = disk.primary(OpenMode::Existing, 2).await;
+    let owner = &f.runtime;
     let point = f.providers.state.lock().unwrap().objects[NAME]
         .point
         .clone();
     assert_eq!(point.versions(6).len(), 1);
     assert_eq!(
-        fs::read(disk.folder.join("7/current")).unwrap(),
+        fs::read(disk.state().join("7/current")).unwrap(),
         b"checkpoint"
     );
-    until(|| owner.manager.map.pending().is_empty() && owner.manager.stable() >= 7).await;
+    until(|| owner.logging.map.pending().is_empty() && owner.logging.stable() >= 7).await;
     assert!(point.versions(3).is_empty());
     let tx = owner.create_transaction().unwrap();
     point.write(tx.as_ref(), 7, 9, 90).unwrap();
@@ -293,7 +1590,12 @@ async fn runtime_recovers_interrupted_checkpoint_and_reconciles_at_v1_tail() {
     f.close().await;
     {
         let log = disk.log();
-        let reader = PhysicalLogReader::new(log.recovered_logical_stream(disk.stream).unwrap());
+        let reader = disk.reader(&log);
+        let Recovery::Replay(plan) = reader.recover().unwrap() else {
+            panic!()
+        };
+        let last = plan.info().vector.last().unwrap();
+        assert_eq!((last.epoch, last.lsn), (epoch(2), 6));
         let first = reader
             .records()
             .map(Result::unwrap)
@@ -308,7 +1610,7 @@ async fn runtime_recovers_interrupted_checkpoint_and_reconciles_at_v1_tail() {
             }
         ));
     }
-    let f = disk.primary(OpenMode::Existing).await;
+    let f = disk.primary(OpenMode::Existing, 3).await;
     let point = f.providers.state.lock().unwrap().objects[NAME]
         .point
         .clone();
@@ -319,12 +1621,12 @@ async fn runtime_recovers_interrupted_checkpoint_and_reconciles_at_v1_tail() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn restored_owner_continues_pending_chain_and_reopens_without_duplicate_apply() {
+async fn restored_replica_continues_pending_chain_and_reopens_without_duplicate_apply() {
     let f = Fixture::start().await;
     let disk = Disk::interrupted(f.runtime.identity().0);
-    let (owner, providers) = disk.recover(&f).await.unwrap();
+    let owner = disk.recover(&f).await.unwrap();
     assert_eq!(
-        fs::read(disk.folder.join("7/current")).unwrap(),
+        fs::read(disk.state().join("7/current")).unwrap(),
         b"checkpoint"
     );
     assert!(owner.get_has_persisted_state());
@@ -334,29 +1636,29 @@ async fn restored_owner_continues_pending_chain_and_reopens_without_duplicate_ap
     assert_eq!(owner.get_current_epoch().unwrap(), EPOCH);
     assert_eq!(owner.get_last_committed_sequence_number().unwrap(), 6);
     assert_eq!(owner.get_last_stable_sequence_number().unwrap(), 4);
-    assert_eq!(owner.manager.map.covered_prefix(), 4);
-    assert_eq!(owner.manager.map.latest(12).unwrap().lsn(), 5);
-    assert_eq!(owner.manager.map.pending()[0].lsn(), 3);
+    assert_eq!(owner.logging.map.covered_prefix(), 4);
+    assert_eq!(owner.logging.map.latest(12).unwrap().lsn(), 5);
+    assert_eq!(owner.logging.map.pending()[0].lsn(), 3);
     let point = f.providers.state.lock().unwrap().objects[NAME]
         .point
         .clone();
     assert!(point.versions(3).is_empty());
     assert_eq!(point.versions(6).len(), 1);
     assert_eq!(point.versions(6)[0].commit, 6);
-    let manager = &owner.manager;
+    let manager = &owner.logging;
     manager.set_role(ReplicaRole::ActiveSecondary);
-    providers
-        .manager
+    owner
+        .state_manager
         .change_role(ReplicaRole::ActiveSecondary, Cancellation::default())
         .await
         .unwrap();
     manager.open_activity_gate().unwrap();
     owner.ready.store(true, Ordering::Release);
     assert!(Arc::ptr_eq(
-        &providers.get(NAME).unwrap(),
+        &owner.state_manager.registry.lookup(NAME).unwrap(),
         &owner.get(NAME).unwrap()
     ));
-    assert!(f.runtime.owner.get(NAME).is_err());
+    assert!(f.runtime.get(NAME).is_err());
     let end = manager
         .replay_decoded(Record {
             lsn: 7,
@@ -385,13 +1687,13 @@ async fn restored_owner_continues_pending_chain_and_reopens_without_duplicate_ap
         .wait()
         .await
         .is_ok());
-    providers.close().await;
+    close_recovered(&owner).await;
     assert!(owner.get(NAME).is_err());
     assert!(owner.create_transaction().is_err());
     assert!(owner.get_last_committed_sequence_number().is_err());
     drop(owner);
 
-    let (owner, providers) = disk.recover(&f).await.unwrap();
+    let owner = disk.recover(&f).await.unwrap();
     let point = f.providers.state.lock().unwrap().objects[NAME]
         .point
         .clone();
@@ -399,41 +1701,41 @@ async fn restored_owner_continues_pending_chain_and_reopens_without_duplicate_ap
         assert_eq!(point.versions(key).len(), 1);
         assert_eq!(point.versions(key)[0].commit, commit);
     }
-    assert_eq!(owner.manager.stable(), 7);
-    assert_eq!(owner.manager.tail(), 8);
-    assert!(owner.manager.map.pending().is_empty());
-    owner.manager.set_role(ReplicaRole::Primary);
-    providers
-        .manager
+    assert_eq!(owner.logging.stable(), 7);
+    assert_eq!(owner.logging.tail(), 8);
+    assert!(owner.logging.map.pending().is_empty());
+    owner.logging.set_role(ReplicaRole::Primary);
+    owner
+        .state_manager
         .change_role(ReplicaRole::Primary, Cancellation::default())
         .await
         .unwrap();
-    owner.manager.open_activity_gate().unwrap();
+    owner.logging.open_activity_gate().unwrap();
     owner.ready.store(true, Ordering::Release);
     let tx = owner.create_transaction().unwrap();
     point.write(tx.as_ref(), 7, 9, 90).unwrap();
     let commit = tx.commit();
-    let barrier = owner.manager.barrier(7).unwrap();
-    owner.manager.flush(Ok(()));
-    owner.manager.replication(9, Ok(()));
-    owner.manager.replication(10, Ok(()));
+    let barrier = owner.logging.barrier(7).unwrap();
+    owner.logging.flush(Ok(()));
+    owner.logging.replication(9, Ok(()));
+    owner.logging.replication(10, Ok(()));
     commit.await.unwrap();
     assert!(barrier.result.wait().await.is_ok());
     assert_eq!(tx.get_commit_sequence_number(), 9);
     assert_eq!(point.versions(9)[0].commit, 9);
     tx.dispose().unwrap();
     assert!(owner
-        .manager
+        .logging
         .information(InformationEvent::Closed)
         .unwrap()
         .result
         .wait()
         .await
         .is_ok());
-    providers.close().await;
+    close_recovered(&owner).await;
     drop(owner);
     let log = disk.log();
-    let scan = PhysicalLogReader::new(log.recovered_logical_stream(disk.stream).unwrap());
+    let scan = disk.reader(&log);
     let Recovery::Replay(plan) = scan.recover().unwrap() else {
         panic!()
     };
@@ -459,11 +1761,11 @@ async fn restored_owner_continues_pending_chain_and_reopens_without_duplicate_ap
 async fn recovered_registry_mutations_survive_reopen() {
     let f = Fixture::start().await;
     let disk = Disk::interrupted(f.runtime.identity().0);
-    let (owner, providers) = disk.recover(&f).await.unwrap();
-    let manager = &owner.manager;
+    let owner = disk.recover(&f).await.unwrap();
+    let manager = &owner.logging;
     manager.set_role(ReplicaRole::Primary);
-    providers
-        .manager
+    owner
+        .state_manager
         .change_role(ReplicaRole::Primary, Cancellation::default())
         .await
         .unwrap();
@@ -536,9 +1838,9 @@ async fn recovered_registry_mutations_survive_reopen() {
     assert!(owner.get(REMOVE).is_ok());
     commit(tx).await;
     assert!(Status::NameDoesNotExist.matches(&owner.get(REMOVE).err().unwrap()));
-    let rows = providers.metadata();
+    let rows = owner.state_manager.registry.rows();
     let retained = rows.iter().find(|row| row.name == KEEP).unwrap();
-    assert!(disk.folder.join(retained.id.to_string()).is_dir());
+    assert!(disk.state().join(retained.id.to_string()).is_dir());
     assert_eq!(
         rows.iter().find(|row| row.name == REMOVE).unwrap().mode,
         ProviderMode::DelayDelete
@@ -550,17 +1852,17 @@ async fn recovered_registry_mutations_survive_reopen() {
         .wait()
         .await
         .is_ok());
-    providers.close().await;
+    close_recovered(&owner).await;
     drop(owner);
 
-    let (owner, providers) = disk.recover(&f).await.unwrap();
-    assert_eq!(providers.metadata(), rows);
-    assert!(providers.get(KEEP).is_ok());
-    assert!(providers.get(REMOVE).is_err());
-    let manager = &owner.manager;
+    let owner = disk.recover(&f).await.unwrap();
+    assert_eq!(owner.state_manager.registry.rows(), rows);
+    assert!(owner.state_manager.registry.lookup(KEEP).is_ok());
+    assert!(owner.state_manager.registry.lookup(REMOVE).is_err());
+    let manager = &owner.logging;
     manager.set_role(ReplicaRole::ActiveSecondary);
-    providers
-        .manager
+    owner
+        .state_manager
         .change_role(ReplicaRole::ActiveSecondary, Cancellation::default())
         .await
         .unwrap();
@@ -584,7 +1886,7 @@ async fn recovered_registry_mutations_survive_reopen() {
         })
         .unwrap();
     assert!(owner
-        .manager
+        .logging
         .information(InformationEvent::Closed)
         .unwrap()
         .result
@@ -612,37 +1914,159 @@ async fn recovered_registry_mutations_survive_reopen() {
             "role:ActiveSecondary"
         ]
     );
-    providers.close().await;
+    close_recovered(&owner).await;
     drop(owner);
     f.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn provider_failure_aborts_opened_objects_without_marking_completion() {
-    let disk = Disk::interrupted(Uuid::new_v4());
-    let providers = Factory::new();
-    providers.state.lock().unwrap().fail_recover = true;
-    let input = providers.clone();
-    let work_folder = disk.folder.clone();
-    let storage = RuntimeStorage::Ktl {
-        mode: OpenMode::Existing,
-        container: disk.partition,
-        stream: disk.stream,
+async fn durable_rollback_restores_registry_before_undoing_checkpoint_spanning_redo() {
+    use crate::kernel::{
+        callback_tests::operation,
+        point_provider::{ApplyPlan, PointEvent},
+        secondary_drain_manager::SecondaryDrainManager,
     };
+    let f = Fixture::start().await;
+    let disk = Disk::interrupted_with_points(f.runtime.identity().0, |key| Operation {
+        undo: Some(PointProvider::payload(key, -key)),
+        ..point(key)
+    });
+    let inserted = Registry::new_row(8, "fabric:/discard".into(), "fixture".into(), None, 0);
+    let stream = disk.replace_provider(&inserted);
+    let replica = disk.recover(&f).await.unwrap();
+    let manager = &replica.logging;
+    manager.set_role(ReplicaRole::IdleSecondary);
+    let registry = &replica.state_manager.registry;
+    assert!(registry.lookup(NAME).is_err());
+    assert!(registry.lookup(&inserted.name).is_ok());
+    let provider = f.providers.state.lock().unwrap().objects[NAME].clone();
+    let before = f.providers.state.lock().unwrap().events.len();
+    let journal = Arc::new(Mutex::new(Vec::new()));
+    let packet = |lsn: i64| {
+        operation(
+            &journal,
+            2,
+            OperationData::new(vec![lsn.to_le_bytes().to_vec()]).unwrap(),
+            5,
+        )
+    };
+    assert!(
+        SecondaryDrainManager::truncate_tail(&replica, packet(manager.tail()))
+            .await
+            .is_err()
+    );
+    assert!(journal.lock().unwrap().is_empty());
+    let observed = journal.clone();
+    provider.point.inject_apply(ApplyPlan {
+        on_enter: Some(Arc::new(move || {
+            assert_eq!(*observed.lock().unwrap(), ["ACK:2"])
+        })),
+        ..ApplyPlan::default()
+    });
+    SecondaryDrainManager::truncate_tail(&replica, packet(5))
+        .await
+        .unwrap();
+    assert_eq!(replica.read_after.load(Ordering::Acquire), 5);
+    assert_eq!(manager.map.covered_prefix(), 4);
+    assert_eq!(manager.map.pending()[0].lsn(), 3);
+    assert_eq!(manager.map.pending()[0].transaction_id(), Some(12));
+    let restored: Arc<dyn IStateProvider2> = provider.clone();
+    assert!(Arc::ptr_eq(&registry.lookup(NAME).unwrap(), &restored));
+    assert!(registry.lookup(&inserted.name).is_err());
+    let rows = registry.rows();
+    assert_eq!(rows.iter().find(|r| r.id == 7).unwrap().delete_lsn, -1);
+    assert_eq!(
+        rows.iter().find(|r| r.id == 8).unwrap().mode,
+        ProviderMode::Stale
+    );
+    assert_eq!(
+        &f.providers.state.lock().unwrap().events[before..],
+        &[(NAME.into(), "role:IdleSecondary".into())]
+    );
+    let undo: Vec<_> = provider
+        .point
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            PointEvent::Apply {
+                operation,
+                commit,
+                role: ApplyContext::SecondaryFalseProgress,
+                value,
+                ..
+            } => Some((operation, commit, value)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(undo, [(5, 7, -5), (3, 7, -3), (6, 6, -6)]);
+    manager
+        .replay_decoded(Record {
+            lsn: 6,
+            kind: RecordKind::End {
+                transaction_id: 12,
+                committed: true,
+            },
+        })
+        .unwrap();
+    manager
+        .information(InformationEvent::Closed)
+        .unwrap()
+        .result
+        .wait()
+        .await
+        .as_ref()
+        .clone()
+        .unwrap();
+    assert_eq!(provider.point.versions(3)[0].commit, 6);
+    assert!(provider.point.versions(6).is_empty());
+    close_recovered(&replica).await;
+    drop(replica);
+
+    let replica = disk.recover(&f).await.unwrap();
+    assert_eq!(replica.state_manager.registry.rows().len(), 1);
+    assert!(replica.state_manager.registry.lookup(NAME).is_ok());
+    let point = f.providers.state.lock().unwrap().objects[NAME]
+        .point
+        .clone();
+    assert_eq!(point.versions(3)[0].commit, 6);
+    assert_eq!(point.versions(5)[0].commit, 6);
+    assert!(point.versions(6).is_empty());
+    replica
+        .logging
+        .information(InformationEvent::Closed)
+        .unwrap()
+        .result
+        .wait()
+        .await
+        .as_ref()
+        .clone()
+        .unwrap();
+    close_recovered(&replica).await;
+    assert_eq!(
+        disk.log().dedicated_stream(&disk.log_path()).unwrap(),
+        stream
+    );
+    f.close().await;
+}
+
+async fn rejected_primary(
+    disk: &Disk,
+    providers: Arc<Factory>,
+    mode: OpenMode,
+    generation: i64,
+) -> Arc<TransactionalReplicator> {
+    let work_folder = disk.folder.clone();
+    let storage = RuntimeStorage::Ktl(mode);
     let (send, receive) = oneshot::channel();
-    let (host, result) = rap::Host::start_source_outcome(
+    let (host, result) = rap::Host::start_source_outcome_at_epoch(
         disk.partition,
-        rap::ReplicaSource {
-            replica_id: 1,
-            native_incarnation: 11,
-            node_id: [1; 16],
-            node_instance: 1,
-        },
+        source(1),
         ReplicaRole::Primary,
+        epoch(generation),
         move |native| {
             Box::new(ServiceFactory {
                 native,
-                providers: input,
+                providers,
                 created: Arc::new(Mutex::new(Some(send))),
                 storage,
                 work_folder,
@@ -652,17 +2076,109 @@ async fn provider_failure_aborts_opened_objects_without_marking_completion() {
     .await;
     let runtime = receive.await.unwrap();
     assert!(result.is_err());
-    assert!(runtime.owner.create_transaction().is_err());
-    assert!(runtime.owner.get_last_committed_sequence_number().is_err());
+    assert!(runtime.create_transaction().is_err());
     drop(host);
-    assert!(providers
-        .state
-        .lock()
-        .unwrap()
-        .events
-        .contains(&(NAME.into(), "abort".into())));
+    runtime
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn durable_redo_latches_apply_failure_and_unlocks_the_spanning_chain_without_reporting() {
+    use crate::kernel::point_provider::PointEvent;
+
+    let disk = Disk::interrupted(Uuid::new_v4());
+    {
+        let mut log = disk.log();
+        let stream = log.dedicated_stream(&disk.log_path()).unwrap();
+        let mut writer = PhysicalLogWriter::resume(&mut log, stream).unwrap();
+        let mut bad = point(7);
+        bad.redo = None;
+        writer
+            .append(RecordData::Operation {
+                transaction_id: 12,
+                operation: bad,
+            })
+            .unwrap();
+        writer
+            .append(RecordData::End {
+                transaction_id: 12,
+                committed: true,
+            })
+            .unwrap();
+        writer.flush().unwrap();
+    }
+    let factory = Factory::new();
+    let replica = rejected_primary(&disk, factory.clone(), OpenMode::Existing, 2).await;
+    assert!(matches!(
+        replica.logging.recovery_result(),
+        Err(Error::InvalidInput("point fixture requires redo data"))
+    ));
+    assert!(replica.logging.faults.reported().is_empty());
+    let events = factory.state.lock().unwrap().objects[NAME].point.events();
+    assert!(
+        matches!(
+            &events[..],
+            [
+                PointEvent::Apply {
+                    operation: 6,
+                    commit: 6,
+                    ..
+                },
+                PointEvent::Unlock {
+                    transaction: 13,
+                    ..
+                },
+                PointEvent::Apply {
+                    operation: 3,
+                    commit: 8,
+                    role: ApplyContext::RecoveryRedo,
+                    ..
+                },
+                PointEvent::Apply {
+                    operation: 5,
+                    commit: 8,
+                    role: ApplyContext::RecoveryRedo,
+                    ..
+                },
+                PointEvent::Unlock {
+                    transaction: 12,
+                    ..
+                },
+                PointEvent::Unlock {
+                    transaction: 12,
+                    ..
+                }
+            ]
+        ),
+        "{events:?}"
+    );
     let log = disk.log();
-    let scan = PhysicalLogReader::new(log.recovered_logical_stream(disk.stream).unwrap());
+    let reader = disk.reader(&log);
+    let Recovery::Replay(plan) = reader.recover().unwrap() else {
+        panic!()
+    };
+    assert!(plan.info().complete_checkpoint.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn provider_failure_aborts_opened_objects_without_marking_completion() {
+    let disk = Disk::interrupted(Uuid::new_v4());
+    let providers = Factory::new();
+    providers.state.lock().unwrap().fail_recover = true;
+    let runtime = rejected_primary(&disk, providers.clone(), OpenMode::Existing, 2).await;
+    assert!(runtime.get_last_committed_sequence_number().is_err());
+    assert_eq!(
+        providers
+            .state
+            .lock()
+            .unwrap()
+            .events
+            .iter()
+            .map(|(_, event)| event.as_str())
+            .collect::<Vec<_>>(),
+        ["initialize", "open", "complete", "recover", "abort"]
+    );
+    let log = disk.log();
+    let scan = disk.reader(&log);
     let Recovery::Replay(plan) = scan.recover().unwrap() else {
         panic!()
     };
@@ -675,7 +2191,7 @@ async fn provider_failure_aborts_opened_objects_without_marking_completion() {
         }
     ));
     drop(log);
-    let retry = disk.primary(OpenMode::Existing).await;
-    assert!(retry.runtime.owner.get(NAME).is_ok());
+    let retry = disk.primary(OpenMode::Existing, 2).await;
+    assert!(retry.runtime.get(NAME).is_ok());
     retry.close().await;
 }

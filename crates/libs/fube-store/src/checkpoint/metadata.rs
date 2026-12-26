@@ -12,10 +12,23 @@ use std::{
     collections::{btree_map::Entry, BTreeMap, BTreeSet},
     fs::{self, File},
     os::unix::fs::MetadataExt,
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 use uuid::Uuid;
+
+mod merge;
+use merge::{Merge, RetiredPair};
+
+fn owned_name(name: &str) -> bool {
+    name.starts_with('{') && name.ends_with('}') && Uuid::parse_str(name).is_ok()
+}
+
+pub(crate) struct CopySnapshot {
+    pub directory: PathBuf,
+    pub manifest: Manifest,
+    pub values: BTreeMap<u32, Arc<File>>,
+}
 
 /// The current checkpoint and its recovered key index. Values stay on disk.
 pub struct MetadataTable<K> {
@@ -60,14 +73,31 @@ impl<K: Ord + 'static> MetadataTable<K> {
         }
     }
 
-    fn load(directory: &Path, manifest: Manifest, keys: &dyn StateSerializer<K>) -> Result<Self> {
+    fn load(
+        directory: &Path,
+        manifest: Manifest,
+        keys: &dyn StateSerializer<K>,
+        removing: bool,
+    ) -> Result<Self> {
         let mut index = BTreeMap::<K, (u32, KeyData)>::new();
         let mut values = BTreeMap::new();
         for row in manifest.files.values() {
             let base = directory.join(&row.file_name);
             let (key_path, value_path) = paths(&base)?;
             for path in [key_path, value_path] {
-                let stat = path.symlink_metadata()?;
+                let stat = match path.symlink_metadata() {
+                    Ok(stat) => stat,
+                    // Earlier writers unlinked pairs first. Never rebuild a
+                    // partial index or substitute an older version.
+                    Err(e) if removing && e.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(Self {
+                            manifest: Manifest::default(),
+                            index: BTreeMap::new(),
+                            values: BTreeMap::new(),
+                        });
+                    }
+                    Err(e) => return Err(e.into()),
+                };
                 if !stat.is_file() || stat.nlink() != 1 {
                     return Err(Error::InvalidInput(
                         "expected private TStore checkpoint pair",
@@ -154,7 +184,11 @@ pub struct MetadataManager<K> {
     files: CheckpointFiles,
     keys: Arc<dyn StateSerializer<K>>,
     current: Option<MetadataTable<K>>,
-    staged: Option<Manifest>,
+    staged: Option<(Manifest, Option<Merge>)>,
+    retired: Vec<RetiredPair>,
+    deltas: usize,
+    file_id: u32,
+    file_stamp: u64,
 }
 
 impl<K: Ord + 'static> MetadataManager<K> {
@@ -171,6 +205,10 @@ impl<K: Ord + 'static> MetadataManager<K> {
             keys,
             current: None,
             staged: None,
+            retired: Vec::new(),
+            deltas: 0,
+            file_id: 0,
+            file_stamp: 0,
         })
     }
 
@@ -180,6 +218,50 @@ impl<K: Ord + 'static> MetadataManager<K> {
         self.current
             .as_ref()
             .ok_or(Error::InvalidInput("TStore checkpoint not recovered"))
+    }
+
+    pub(crate) fn copy_snapshot(&self) -> Result<Arc<CopySnapshot>> {
+        let table = self.current()?;
+        Ok(Arc::new(CopySnapshot {
+            directory: self.files.path().to_owned(),
+            manifest: table.manifest.clone(),
+            values: table.values.clone(),
+        }))
+    }
+
+    pub(crate) fn copy_directory(&self) -> Result<&Path> {
+        self.files.check()?;
+        if self.staged.is_some() {
+            return Err(Error::InvalidInput("TStore copy during checkpoint"));
+        }
+        Ok(self.files.path())
+    }
+
+    // Store.h:4654-4705: EndCopy installs a table, not a durable checkpoint.
+    pub(crate) fn install_copy(&mut self, manifest: Manifest) -> Result<BTreeMap<K, crate::Item>>
+    where
+        K: Clone,
+    {
+        let table =
+            MetadataTable::load(self.copy_directory()?, manifest, self.keys.as_ref(), false)?;
+        let items = table.recovered_items(self.keys.as_ref())?;
+        let old = self.current()?;
+        let retired = old
+            .files()
+            .iter()
+            .map(|(id, row)| {
+                if !owned_name(&row.file_name) {
+                    return Err(Error::InvalidInput("unexpected TStore copy replacement"));
+                }
+                Ok(RetiredPair {
+                    name: row.file_name.clone(),
+                    readers: Arc::downgrade(&old.values[id]),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.retired.extend(retired);
+        self.install_table(table);
+        Ok(items)
     }
 
     /// Recover current, or create an initial empty table at LSN zero. A
@@ -206,15 +288,43 @@ impl<K: Ord + 'static> MetadataManager<K> {
             self.files.publish()?;
             empty
         };
-        let table = MetadataTable::load(self.files.path(), manifest, self.keys.as_ref())?;
+        let table = MetadataTable::load(self.files.path(), manifest, self.keys.as_ref(), false)?;
         self.files.cleanup()?;
         self.trim_files(&table)?;
+        self.install_table(table);
+        Ok(())
+    }
+
+    fn install_table(&mut self, table: MetadataTable<K>) {
+        self.deltas = 0;
+        self.file_id = table.files().keys().next_back().copied().unwrap_or(0);
+        self.file_stamp = table
+            .files()
+            .values()
+            .map(|row| row.logical_timestamp)
+            .max()
+            .unwrap_or(0);
         self.current = Some(table);
+    }
+
+    // Store.h:2037 treats absent current metadata as an empty checkpoint.
+    // During marked removal, leave surviving files untouched until Role None.
+    pub(crate) fn recover_for_removal(&mut self) -> Result<()> {
+        let manifest = match self.files.current()? {
+            Some(path) => Manifest::read(path)?,
+            None => Manifest::default(),
+        };
+        self.current = Some(MetadataTable::load(
+            self.files.path(),
+            manifest,
+            self.keys.as_ref(),
+            true,
+        )?);
         Ok(())
     }
 
     /// Persist a prepared, ordered differential including tombstones. An empty
-    /// differential still writes the table, but does not allocate a new pair.
+    /// differential still writes the table and participates in consolidation.
     pub fn perform_checkpoint<V: 'static>(
         &mut self,
         prepared_lsn: i64,
@@ -227,14 +337,13 @@ impl<K: Ord + 'static> MetadataManager<K> {
         }
         let mut next = current.manifest.clone();
         next.lsn = next.lsn.max(prepared_lsn);
+        let mut new_pair = None;
         if !delta.is_empty() {
-            let mut deleted = 0;
             for (key, item) in delta {
                 if item.version <= 0 || item.version > next.lsn {
                     return Err(invalid());
                 }
                 let tombstone = matches!(item.record, Record::Deleted);
-                deleted += u64::from(tombstone);
                 if let Some((id, old)) = current.index.get(key) {
                     let live = !matches!(old.record, Record::Deleted);
                     if item.version < old.version
@@ -248,87 +357,142 @@ impl<K: Ord + 'static> MetadataManager<K> {
                     }
                 }
             }
-            let id = next
-                .files
-                .keys()
-                .next_back()
-                .copied()
-                .unwrap_or(0)
-                .checked_add(1)
-                .ok_or(Error::ResourceLimit("TStore file ID exhausted"))?;
-            let stamp = next
-                .files
-                .values()
-                .map(|row| row.logical_timestamp)
-                .max()
-                .unwrap_or(0)
-                .checked_add(1)
-                .ok_or(Error::ResourceLimit("TStore file stamp exhausted"))?;
-            let name = Uuid::new_v4().braced().to_string();
-            CheckpointFile::create(
-                &self.files.path().join(&name),
-                id,
-                delta,
-                self.keys.as_ref(),
-                values,
-                stamp,
-            )?;
-            next.files.insert(
-                id,
-                FileMetadata {
-                    file_id: id,
-                    file_name: name,
-                    total_entries: delta.len() as u64,
-                    valid_entries: delta.len() as u64,
-                    deleted_entries: deleted,
-                    logical_timestamp: stamp,
-                },
-            );
+            let id = self.write_pair(&mut next, delta, |value| values.write(value))?;
+            new_pair = Some(next.files[&id].file_name.clone());
         }
+        let (next, merge) = if self.deltas + 1 == crate::versions::CONSOLIDATION_THRESHOLD {
+            match self.merge(next) {
+                Ok(result) => result,
+                Err(error) => {
+                    // No temporary metadata has been written. A retry must
+                    // not accumulate unreferenced differentials.
+                    if let Some(name) = new_pair {
+                        self.unlink_pair(&name)?;
+                        File::open(self.files.path())?.sync_all()?;
+                    }
+                    return Err(error);
+                }
+            }
+        } else {
+            (next, None)
+        };
         self.files.write_temporary(&next.encode()?)?;
-        self.staged = Some(next);
+        self.staged = Some((next, merge));
         Ok(())
+    }
+
+    fn reserve_file(&mut self) -> Result<(u32, u64)> {
+        let id = self
+            .file_id
+            .checked_add(1)
+            .ok_or(Error::ResourceLimit("TStore file ID exhausted"))?;
+        let stamp = self
+            .file_stamp
+            .checked_add(1)
+            .ok_or(Error::ResourceLimit("TStore file stamp exhausted"))?;
+        self.file_id = id;
+        self.file_stamp = stamp;
+        Ok((id, stamp))
+    }
+
+    fn write_pair<V>(
+        &mut self,
+        next: &mut Manifest,
+        rows: &BTreeMap<K, VersionedItem<V>>,
+        serialize: impl Fn(&V) -> Result<Vec<u8>>,
+    ) -> Result<u32> {
+        let (id, stamp) = self.reserve_file()?;
+        let name = Uuid::new_v4().braced().to_string();
+        CheckpointFile::create_with(
+            &self.files.path().join(&name),
+            id,
+            rows,
+            self.keys.as_ref(),
+            serialize,
+            stamp,
+        )?;
+        next.files.insert(
+            id,
+            FileMetadata {
+                file_id: id,
+                file_name: name,
+                total_entries: rows.len() as u64,
+                valid_entries: rows.len() as u64,
+                deleted_entries: rows
+                    .values()
+                    .filter(|item| matches!(item.record, Record::Deleted))
+                    .count() as u64,
+                logical_timestamp: stamp,
+            },
+        );
+        Ok(id)
     }
 
     /// Finish publication after the caller's durable EndCheckpoint. On cold
     /// open this completes the file moves only; Recover loads the live index.
     pub fn complete_checkpoint(&mut self) -> Result<()> {
+        self.publish_checkpoint(false)?;
+        self.reap_retired()
+    }
+
+    pub(crate) fn publish_checkpoint(&mut self, replacing: bool) -> Result<Option<u32>> {
         let Some(path) = self.files.temporary()? else {
             if self.staged.is_some() {
                 return Err(Error::InvalidInput("missing staged TStore metadata"));
             }
-            return Ok(());
+            return Ok(None);
         };
         let next = Manifest::read(path)?;
-        if self.current.is_some() && self.staged.as_ref() != Some(&next) {
+        if self.current.is_some() && self.staged.as_ref().map(|(m, _)| m) != Some(&next) {
             return Err(Error::InvalidInput("unexpected staged TStore metadata"));
         }
         for path in [self.files.current()?, self.files.backup()?]
             .into_iter()
             .flatten()
         {
-            if Manifest::read(path)?.lsn > next.lsn {
+            // Validate both manifests even when their LSNs are incomparable.
+            if Manifest::read(path)?.lsn > next.lsn && !replacing {
                 return Err(Error::InvalidInput("regressing TStore checkpoint LSN"));
             }
         }
-        let table = MetadataTable::load(self.files.path(), next, self.keys.as_ref())?;
+        let mut table = MetadataTable::load(self.files.path(), next, self.keys.as_ref(), false)?;
+        if let Some(current) = &self.current {
+            // Keep one file identity for all lazy values, including snapshots
+            // retained across several metadata swaps.
+            for (id, file) in &mut table.values {
+                if let Some(old) = current.values.get(id) {
+                    let a = old.metadata()?;
+                    let b = file.metadata()?;
+                    if (a.dev(), a.ino()) != (b.dev(), b.ino()) {
+                        return Err(Error::InvalidInput("TStore value file replaced"));
+                    }
+                    *file = old.clone();
+                }
+            }
+        }
         self.files.publish()?;
         if self.current.is_some() {
             self.current = Some(table);
+            self.deltas = (self.deltas + 1) % crate::versions::CONSOLIDATION_THRESHOLD;
         }
-        self.staged = None;
-        Ok(())
+        if let Some((_, Some(merge))) = self.staged.take() {
+            self.retired.extend(merge.retired);
+            return Ok(merge.output);
+        }
+        Ok(None)
     }
 
     // Only native GUID-named files in this directory are owned by this store.
-    pub(crate) fn remove_state(self) -> Result<()> {
-        let mut paths = self.pair_paths()?;
+    pub(crate) fn remove_state(mut self) -> Result<()> {
+        let paths = self.pair_paths()?;
         for path in &paths {
             let stat = path.symlink_metadata()?;
             if !stat.is_file() || stat.nlink() != 1 {
                 return Err(Error::InvalidInput("unexpected TStore checkpoint path"));
             }
         }
+        self.current = None;
+        let directory = File::open(self.files.path())?;
         for path in [
             self.files.current()?,
             self.files.temporary()?,
@@ -337,12 +501,13 @@ impl<K: Ord + 'static> MetadataManager<K> {
         .into_iter()
         .flatten()
         {
-            paths.push(path.to_owned());
+            fs::remove_file(path)?;
         }
+        directory.sync_all()?;
         for path in paths {
             fs::remove_file(path)?;
         }
-        File::open(self.files.path())?.sync_all()?;
+        directory.sync_all()?;
         Ok(())
     }
 
@@ -353,9 +518,11 @@ impl<K: Ord + 'static> MetadataManager<K> {
             if matches!(
                 path.extension().and_then(|s| s.to_str()),
                 Some("sfk" | "sfv")
-            ) && path.file_stem().and_then(|s| s.to_str()).is_some_and(|s| {
-                s.starts_with('{') && s.ends_with('}') && Uuid::parse_str(s).is_ok()
-            }) {
+            ) && path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(owned_name)
+            {
                 pairs.push(path);
             }
         }

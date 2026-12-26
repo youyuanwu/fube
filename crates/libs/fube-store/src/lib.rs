@@ -5,8 +5,8 @@
 //! Register a [`StoreFactory`] with V2, add a provider with its configured
 //! type name, then resolve the committed provider with [`Store::get`].
 //! Transactions are V2-owned: commit or abort and explicitly dispose them.
-//! Persisted owners use [`checkpoint`] for native files and lazy recovery.
-//! The built-in volatile replicator does not enable persistence.
+//! With [`fube_txn::RuntimeStorage::Ktl`], replicas use [`checkpoint`] for
+//! native files, Full copy and lazy recovery. Memory storage remains the default.
 
 pub mod checkpoint;
 mod codec;
@@ -24,10 +24,10 @@ pub use transaction::{
 };
 
 use codec::Item;
-use fube_runtime::extensions::ExecutionRuntime;
 use fube_txn::{
-    Error, FactoryArguments, IStateProvider2, IStateProvider2Factory, ITransactionalReplicator,
-    ReplicaRole, Result,
+    Error, ErrorKind, FactoryArguments, IStateProvider2, IStateProvider2Factory,
+    ITransactionalReplicator, ProviderWorker, ReplicaRole, Result,
+    ServicePartitionAccessStatus as Access,
 };
 use std::{
     any::Any,
@@ -42,7 +42,6 @@ use versions::VersionIndex;
 /// Factory for a single application-defined, versioned key/value schema.
 pub struct StoreFactory<K, V> {
     type_name: String,
-    execution: ExecutionRuntime,
     keys: Arc<dyn StateSerializer<K>>,
     values: Arc<dyn StateSerializer<V>>,
 }
@@ -50,13 +49,11 @@ pub struct StoreFactory<K, V> {
 impl<K, V> StoreFactory<K, V> {
     pub fn new(
         type_name: String,
-        execution: ExecutionRuntime,
         keys: Arc<dyn StateSerializer<K>>,
         values: Arc<dyn StateSerializer<V>>,
     ) -> Self {
         Self {
             type_name,
-            execution,
             keys,
             values,
         }
@@ -84,7 +81,7 @@ impl<K: Ord + Clone, V> StoreFactory<K, V> {
             this: weak.clone(),
             id: args.state_provider_id,
             name: args.name.clone(),
-            execution: self.execution.clone(),
+            worker: args.worker.clone(),
             keys: self.keys.clone(),
             values: self.values.clone(),
             owner: OnceLock::new(),
@@ -101,6 +98,7 @@ impl<K: Ord + Clone, V> StoreFactory<K, V> {
                 completed: Arc::default(),
                 disk: None,
                 checkpoint_lsn: None,
+                copy_snapshot: None,
             }),
         }))
     }
@@ -111,7 +109,7 @@ pub struct Store<K, V> {
     this: Weak<Self>,
     id: i64,
     name: String,
-    execution: ExecutionRuntime,
+    worker: ProviderWorker,
     keys: Arc<dyn StateSerializer<K>>,
     values: Arc<dyn StateSerializer<V>>,
     owner: OnceLock<Binding>,
@@ -131,6 +129,7 @@ enum Phase<K> {
     Closed,
     Ready,
     Receiving(copy::Receiver<K>),
+    ReceivingFiles(Box<copy::CopyManager>),
     Decoding,
     CopyFailed,
 }
@@ -143,10 +142,11 @@ struct State<K, V> {
     sessions: BTreeMap<i64, Session<K, V>>,
     next_ticket: u64,
     versions: VersionIndex<K>,
-    prepared: Option<(i64, Arc<[Item]>)>,
+    prepared: Option<Arc<[Item]>>,
     completed: Arc<[Item]>,
     disk: Option<persistence::Disk<K>>,
     checkpoint_lsn: Option<i64>,
+    copy_snapshot: Option<Arc<checkpoint::CopySnapshot>>,
 }
 
 impl<K, V> State<K, V> {
@@ -192,30 +192,15 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
             .is_some_and(|binding| binding.directory.is_some())
     }
 
-    fn check_access(&self, write: bool) -> Result<ReplicaRole> {
-        let owner = self.owner()?;
-        let role = owner.get_role();
-        if write
-            && (role != ReplicaRole::Primary
-                || owner.get_stateful_partition().get_write_status()?
-                    == fube_runtime::ServicePartitionAccessStatus::NotPrimary)
-        {
-            return Err(Error::new(
-                fube_runtime::ErrorKind::NotPrimary,
-                "TStore not primary",
-            ));
-        }
-        let current = Self::get(owner.as_ref(), &self.name)?;
-        if !std::ptr::eq(self, current.as_ref()) {
+    fn check_writable(&self) -> Result<()> {
+        if !self.state.lock().unwrap().ready() {
             return Err(Error::Closed);
         }
-        let state = self.state.lock().unwrap();
-        if !state.ready()
-            || role != state.role
-            || !matches!(role, ReplicaRole::Primary | ReplicaRole::ActiveSecondary)
-        {
-            return Err(Error::Closed);
+        // Store.h:5224-5245 leaves transient write revocations to replication.
+        match self.owner()?.get_stateful_partition().get_write_status()? {
+            Access::Invalid => Err(Error::InvalidInput("invalid partition write status")),
+            Access::NotPrimary => Err(Error::new(ErrorKind::NotPrimary, "TStore not primary")),
+            _ => Ok(()),
         }
-        Ok(role)
     }
 }

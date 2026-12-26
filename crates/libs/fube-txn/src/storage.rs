@@ -26,6 +26,7 @@ pub use checkpoint::StateManagerCheckpoint;
 pub use checkpoint_files::CheckpointFiles;
 pub use reader::PhysicalLogReader;
 pub use recovery::{Recovery, RecoveryInfo, RecoveryOperation, RecoveryPlan};
+pub(crate) use writer::LogReader;
 pub use writer::{AsyncPhysicalLogWriter, PhysicalLogWriter};
 
 use crate::{Epoch, OperationData, TransactionId};
@@ -161,6 +162,8 @@ pub enum RecordData {
         /// Native periodic truncation timestamp.
         ticks: i64,
     },
+    /// Physical record following a successful logical tail cut. Not redo data.
+    TruncateTail,
     /// Physical lifecycle event.
     Information(InformationEvent),
 }

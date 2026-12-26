@@ -6,71 +6,84 @@
 
 use super::*;
 use crate::{
-    kernel::{
-        identity,
-        runtime_owner::ProviderOwner,
-        state_manager::{RecoveryLifetime, StateManager},
-        RecoveredProviders,
-    },
-    storage::{
-        codec::logical_kind, AsyncPhysicalLogWriter, PhysicalLogReader, RecordData, Recovery,
-        RecoveryInfo,
-    },
+    kernel::{identity, memory_log::Checkpoint},
+    storage::{codec::logical_kind, PhysicalLogReader, RecordData, RecoveryInfo},
 };
-use fube_log::RvdWriter;
-use uuid::Uuid;
 
-impl KernelManager {
-    // The plan borrows the locked stream throughout redo. Run on a blocking
-    // caller and keep the provider session through the replica's Close.
-    pub(in crate::kernel) async fn recover_durable(
-        container: RvdWriter,
-        stream: Uuid,
-        owner: Arc<ProviderOwner>,
-        state: Arc<StateManager>,
-        checkpoints: Arc<CheckpointManager>,
-    ) -> Result<RecoveredProviders> {
-        let manager = &owner.manager;
-        if manager.tail() != 0 {
-            return Err(Error::InvalidInput("durable open repeated"));
-        }
-        let reader = PhysicalLogReader::new(container.recovered_logical_stream(stream)?);
-        let Recovery::Replay(plan) = reader.recover()? else {
-            return Err(Error::Closed);
+impl Checkpoint {
+    pub(in crate::kernel) fn recovered(
+        reader: &PhysicalLogReader<'_>,
+        info: &RecoveryInfo,
+    ) -> Result<Self> {
+        let begin = reader
+            .read_at(info.begin_checkpoint)?
+            .ok_or(Error::InvalidInput("missing copy BeginCheckpoint"))?;
+        let end = reader
+            .read_at(info.end_checkpoint)?
+            .ok_or(Error::InvalidInput("missing copy EndCheckpoint"))?;
+        let (RecordData::BeginCheckpoint { vector, .. }, RecordData::EndCheckpoint { stable, .. }) =
+            (begin.data, end.data)
+        else {
+            return Err(Error::InvalidInput("invalid copy checkpoint anchors"));
         };
-        let info = plan.info();
-        let files = state.recover_registry(&plan)?;
-        manager.map.set_covered(info.checkpoint_lsn);
-        let pending_head = manager.restore_chains(&reader, info)?;
-        manager.log.restore_progress(info.tail_lsn, &info.vector);
-        manager.operations.reset_progress(info.tail_lsn, 0);
-        manager.operations.advance_stable(info.stable_lsn);
-        owner.open_for_callbacks();
-        let providers =
-            RecoveredProviders::restore(state, RecoveryLifetime::Kernel(owner.clone()), &plan)
-                .await?;
-        let vector = info.vector.clone();
-        let complete = info.complete_checkpoint.is_none();
-        let mut writer = AsyncPhysicalLogWriter::resume(container, stream).await?;
-        if complete {
+        let starting_lsn = if info.replay_start == info.begin_checkpoint {
+            info.checkpoint_lsn
+        } else {
+            let pending = reader
+                .read_at(info.replay_start)?
+                .ok_or(Error::InvalidInput("missing copy replay anchor"))?;
+            if pending.lsn <= 0 || !matches!(pending.data, RecordData::Begin { single: false, .. })
+            {
+                return Err(Error::InvalidInput("invalid copy replay anchor"));
+            }
+            pending.lsn - 1
+        };
+        Ok(Self {
+            lsn: info.checkpoint_lsn,
+            starting_lsn,
+            starting_epoch: info.replay_epoch,
+            vector,
+            begin_position: info.begin_checkpoint,
+            reader_position: info.replay_start,
+            stable,
+        })
+    }
+}
+
+impl LoggingReplicator {
+    pub(in crate::kernel) fn restore_log(
+        &self,
+        reader: &PhysicalLogReader<'_>,
+        info: &RecoveryInfo,
+    ) -> Result<Option<(i64, u64)>> {
+        self.map.set_covered(info.checkpoint_lsn);
+        let pending_head = self.restore_chains(reader, info)?;
+        self.log.restore_progress(info.tail_lsn, &info.vector);
+        self.operations.reset_progress(info.tail_lsn, 0);
+        self.operations.advance_stable(info.stable_lsn);
+        Ok(pending_head)
+    }
+
+    pub(in crate::kernel) async fn finish_recovery(
+        &self,
+        mut storage: DurableLog,
+        complete_checkpoint: bool,
+    ) -> Result<()> {
+        if complete_checkpoint {
+            let writer = &mut storage.writer;
             let (record, receipt) = writer.submit(RecordData::CompleteCheckpoint(writer.head()))?;
             if receipt.await? != record.next_position {
                 return Err(Error::InvalidInput("invalid recovery completion marker").uncertain());
             }
         }
-        manager.log.install_durable(DurableLog {
-            writer,
-            registry: owner.registry.clone(),
-            files,
-            checkpoints,
-            vector,
-            pending_head,
-        });
-        let recovered = manager.information(InformationEvent::Recovered)?;
+        self.log.install_durable(storage);
+        let recovered = self.information(InformationEvent::Recovered)?;
         recovered.flush.wait().await.as_ref().clone()?;
         recovered.processing.wait().await.as_ref().clone()?;
         recovered.result.wait().await.as_ref().clone()?;
-        Ok(providers)
+        // Recovery has ended even though the initial UpdateEpoch precedes ChangeRole.
+        self.set_role(ReplicaRole::Unknown);
+        Ok(())
     }
 
     fn restore_chains(

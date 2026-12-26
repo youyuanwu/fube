@@ -56,9 +56,27 @@ fn mixed_volatile_types_are_owned_and_configuration_only_refresh_stays_compatibl
     assert!(old.code_compatible_with(&new));
 }
 #[test]
-fn persisted_implicit_duplicate_unknown_and_digest_mismatches_are_rejected() {
+fn persisted_state_must_match_the_digest_and_cannot_change_on_config_refresh() {
+    let fixture = Fixture::new();
+    mixed(&fixture, 1);
+    let volatile = fixture.read_public().unwrap();
+    let persisted = STATEFUL.replace("false", "true");
+    let manifest = fixture.base.join("RustService.Manifest.1.xml");
+    let current = fixture.base.join("RustService.Package.Current.xml");
+    let change = |path: &std::path::Path| {
+        let text = std::fs::read_to_string(path).unwrap();
+        std::fs::write(path, text.replace(STATEFUL, &persisted)).unwrap();
+    };
+    change(&manifest);
+    assert!(fixture.read_public().is_err());
+    change(&current);
+    let durable = fixture.read_public().unwrap();
+    assert!(durable.has_persisted_state("StatefulType"));
+    assert!(!volatile.code_compatible_with(&durable));
+}
+#[test]
+fn implicit_duplicate_unknown_and_digest_mismatches_are_rejected() {
     for replacement in [
-        r#"<StatefulServiceType ServiceTypeName="StatefulType" HasPersistedState="true"/>"#,
         r#"<StatefulServiceType ServiceTypeName="StatefulType" HasPersistedState="invalid"/>"#,
         r#"<StatefulServiceType ServiceTypeName="StatefulType" UseImplicitHost="false"/>"#,
         r#"<StatefulServiceType ServiceTypeName="Type" HasPersistedState="false"/>"#,

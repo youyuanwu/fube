@@ -7,23 +7,30 @@
 //! is requested while the writer is outside the lock performing I/O.
 
 mod durable;
+mod files;
+mod log_records;
+pub(super) use files::LogFiles;
+pub(super) use log_records::LogRecords;
 
 use super::{
     checkpoint::PhysicalRecord,
     checkpoint_manager::CheckpointManager,
-    memory_log::{MemoryLog, ProgressEntry},
+    copy_codec::{find_copy_mode, CopyContext, CopyMode},
+    logging_replicator::{Activity, LoggingReplicator},
+    memory_log::{Checkpoint, MemoryLog, ProgressEntry, MAX_READERS},
     operation_processor::FaultState,
-    processor::{Activity, KernelManager},
     record::{InformationEvent, RecordKind},
     registry::{DurableRegistry, Registry},
     status::Status,
     version::Completion,
 };
 use crate::{
-    storage::{AsyncPhysicalLogWriter, StateManagerCheckpoint},
-    Result,
+    storage::{
+        AsyncPhysicalLogWriter, CheckpointFiles, LogHead, LogReader, StateManagerCheckpoint,
+    },
+    Error, Result,
 };
-use std::sync::{atomic::Ordering, Arc, Mutex};
+use std::sync::{atomic::Ordering, Arc, Mutex, Weak};
 use tokio::sync::Notify;
 
 pub(super) enum Flush {
@@ -34,11 +41,18 @@ pub(super) enum Flush {
 
 pub(super) struct DurableLog {
     pub(super) writer: AsyncPhysicalLogWriter,
+    pub(super) completed: Checkpoint,
     pub(super) registry: Arc<Registry>,
     pub(super) files: StateManagerCheckpoint,
     pub(super) checkpoints: Arc<CheckpointManager>,
     pub(super) vector: Vec<ProgressEntry>,
     pub(super) pending_head: Option<(i64, u64)>,
+}
+
+// Keep both exclusive locks from the terminal marker through DeleteLog.
+pub(super) struct PendingRemoval {
+    pub(super) container: fube_log::RvdWriter,
+    pub(super) files: Option<CheckpointFiles>,
 }
 
 struct Frame {
@@ -55,10 +69,65 @@ struct KLogManager {
     running: bool,
     checkpoints: Arc<CheckpointManager>,
     registry: Arc<DurableRegistry>,
-    last_begin: u64,
+    completed: Option<Checkpoint>,
+    copy: Option<CopyLog>,
+    preparing: Option<Checkpoint>,
+    head: LogHead,
+    marked_end: u64,
+    reader: LogReader,
+    readers: Vec<Weak<DurableReader>>,
     vector: Vec<ProgressEntry>,
     pending_head: Option<(i64, u64)>,
     frame: Option<Frame>,
+}
+
+struct CopyLog {
+    files: LogFiles,
+    current: fube_log::RvdWriter,
+    checkpoint: i64,
+    upto: i64,
+}
+
+pub(super) struct DurableReader {
+    pub(super) checkpoint: Option<Checkpoint>,
+    full_copy_lsn: Option<i64>,
+    pub(super) start: u64,
+    pub(super) starting_lsn: i64,
+    false_progress: bool,
+    pub(super) end: u64,
+    reader: LogReader,
+}
+
+impl DurableReader {
+    pub(super) async fn read(&self, position: u64) -> Result<Vec<crate::storage::PhysicalRecord>> {
+        if position < self.start || position > self.end {
+            return Err(crate::Error::InvalidInput("read outside pinned copy range"));
+        }
+        self.reader.read(position, self.end).await
+    }
+}
+
+impl Writer {
+    fn durable_context(&self, replica: i64) -> Result<CopyContext> {
+        let disk = self
+            .durable
+            .as_ref()
+            .ok_or_else(|| Status::ObjectClosed.error())?;
+        if self.removal.is_some()
+            || disk.completed.is_none()
+            || (disk.writer.is_none() && !disk.running)
+        {
+            return Err(Status::ObjectClosed.error());
+        }
+        Ok(CopyContext {
+            replica,
+            vector: disk.vector.clone(),
+            head_epoch: disk.head.epoch,
+            head: disk.head.lsn,
+            tail: self.flushed_lsn,
+            atomic_redo: 0,
+        })
+    }
 }
 
 #[derive(Default)]
@@ -68,6 +137,7 @@ struct Writer {
     requested: usize,
     flushed_lsn: i64,
     durable: Option<Box<KLogManager>>,
+    removal: Option<Arc<PendingRemoval>>,
 }
 
 impl Writer {
@@ -89,7 +159,7 @@ impl Writer {
         }
     }
 
-    fn publish(&mut self, manager: &KernelManager, count: usize, result: Result<()>) -> bool {
+    fn publish(&mut self, manager: &LoggingReplicator, count: usize, result: Result<()>) -> bool {
         let end = self.flushed + count;
         assert!(end <= self.requested);
         let batch = self.ordered[self.flushed..end].to_vec();
@@ -116,8 +186,192 @@ pub(super) struct LogManager {
 }
 
 impl LogManager {
+    pub(super) fn select_durable_copy(
+        &self,
+        replica: i64,
+        target: &CopyContext,
+    ) -> Result<Option<Arc<DurableReader>>> {
+        let mut state = self.state.lock().unwrap();
+        let mode = find_copy_mode(&state.durable_context(replica)?, target)?;
+        let tail = state.flushed_lsn;
+        let disk = state.durable.as_mut().unwrap();
+        let (start, starting_lsn, checkpoint) = match mode {
+            CopyMode::None => return Ok(None),
+            CopyMode::Full(_) => {
+                let checkpoint = disk.completed.clone().ok_or(Error::Closed)?;
+                (
+                    checkpoint.reader_position,
+                    checkpoint.starting_lsn,
+                    Some(checkpoint),
+                )
+            }
+            CopyMode::Partial {
+                source,
+                target: target_lsn,
+            }
+            | CopyMode::FalseProgress {
+                source,
+                target: target_lsn,
+            } => {
+                let starting = source.min(target_lsn);
+                if starting < disk.head.lsn {
+                    return Err(Error::InvalidInput("copy start precedes retained history"));
+                }
+                // Start strictly before the shared LSN to include same-LSN
+                // epoch changes. During a flush the worker owns the indices.
+                let start = disk
+                    .writer
+                    .as_ref()
+                    .and_then(|writer| {
+                        writer.indices().values().rev().find(|index| {
+                            index.position >= disk.head.position && index.lsn < starting
+                        })
+                    })
+                    .map_or(disk.head.position, |index| index.position);
+                (start, starting, None)
+            }
+        };
+        disk.readers.retain(|pin| pin.strong_count() != 0);
+        if disk.readers.len() >= MAX_READERS {
+            return Err(Status::InsufficientResources.error());
+        }
+        // CheckpointManager.cpp:695 and LogManager.cpp:738 use the tail at
+        // first pin of a Full range, not the LSN where replay starts.
+        let full_copy_lsn = checkpoint.as_ref().map(|_| {
+            disk.readers
+                .iter()
+                .filter_map(Weak::upgrade)
+                .find(|reader| reader.start == start)
+                .and_then(|reader| reader.full_copy_lsn)
+                .unwrap_or(tail)
+        });
+        let reader = Arc::new(DurableReader {
+            checkpoint,
+            full_copy_lsn,
+            start,
+            starting_lsn,
+            false_progress: matches!(mode, CopyMode::FalseProgress { .. }),
+            end: disk.marked_end,
+            reader: disk.reader.clone(),
+        });
+        disk.readers.push(Arc::downgrade(&reader));
+        Ok(Some(reader))
+    }
+
+    // Called under checkpoint consistency after State Manager publication,
+    // before CompleteCheckpoint promotes the new descriptor to a copy source.
+    pub(super) fn provider_cleanup_lsn(&self) -> Result<i64> {
+        if let Some(memory) = self.memory() {
+            return Ok(memory.lock().unwrap().safe_provider_lsn());
+        }
+        let log = self.state.lock().unwrap();
+        let disk = log.durable.as_ref().ok_or(Error::Closed)?;
+        let checkpoint = disk.preparing.as_ref().ok_or(Error::Closed)?;
+        let files = disk.registry.files.lock().unwrap();
+        if files.as_ref().ok_or(Error::Closed)?.begin_position() != checkpoint.begin_position {
+            return Err(Error::InvalidInput(
+                "unpublished provider cleanup checkpoint",
+            ));
+        }
+        Ok(disk
+            .readers
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter_map(|reader| reader.full_copy_lsn)
+            .fold(checkpoint.earliest_record_lsn(), i64::min))
+    }
+
+    pub(super) fn resume_removal(&self, pending: PendingRemoval) {
+        self.state.lock().unwrap().removal = Some(Arc::new(pending));
+    }
+
+    pub(super) fn pending_removal(&self) -> Option<Arc<PendingRemoval>> {
+        self.state.lock().unwrap().removal.clone()
+    }
+
+    pub(super) fn release_containers(&self) {
+        let mut log = self.state.lock().unwrap();
+        log.removal.take();
+        if let Some(disk) = &mut log.durable {
+            disk.copy.take();
+        }
+    }
+
     pub(super) fn memory(&self) -> Option<Arc<Mutex<MemoryLog>>> {
         self.memory.lock().unwrap().clone()
+    }
+
+    pub(super) fn durable_copy_vector(&self) -> Option<Vec<ProgressEntry>> {
+        self.state
+            .lock()
+            .unwrap()
+            .durable
+            .as_ref()
+            .map(|disk| disk.vector.clone())
+    }
+
+    pub(super) fn validate_tail_cut(&self, tail: i64, target: i64) -> Result<()> {
+        let state = self.state.lock().unwrap();
+        let disk = state
+            .durable
+            .as_ref()
+            .ok_or_else(|| Status::InvalidOperation.error())?;
+        if state.flushed_lsn != tail
+            || state.ordered.iter().any(|a| !a.processing.is_completed())
+            || disk.copy.is_some()
+            || disk.preparing.is_some()
+            || disk.completed.as_ref().is_none_or(|cp| target < cp.lsn)
+        {
+            return Err(Status::InvalidOperation.error());
+        }
+        Ok(())
+    }
+
+    pub(super) fn install_truncated(
+        &self,
+        writer: AsyncPhysicalLogWriter,
+        info: &crate::storage::RecoveryInfo,
+        pending_head: Option<(i64, u64)>,
+    ) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let disk = state.durable.as_mut().ok_or(Error::Closed)?;
+        // The cut may reissue End and Complete, but never changes the
+        // completed Begin or its State Manager checkpoint.
+        if disk
+            .completed
+            .as_ref()
+            .is_none_or(|cp| cp.begin_position != info.begin_checkpoint)
+        {
+            return Err(Error::InvalidInput("V2 checkpoint changed during rollback").uncertain());
+        }
+        disk.head = writer.head();
+        disk.marked_end = writer.tail_position();
+        disk.reader = writer.reader();
+        disk.writer = Some(writer);
+        disk.pending_head = pending_head;
+        disk.vector = info.vector.clone();
+        *state = Writer {
+            flushed_lsn: info.tail_lsn,
+            durable: state.durable.take(),
+            ..Writer::default()
+        };
+        self.changed.notify_waiters();
+        Ok(())
+    }
+
+    pub(super) fn should_throttle_secondary(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .durable
+            .as_ref()
+            .is_some_and(|disk| {
+                disk.completed.is_some()
+                    && disk
+                        .checkpoints
+                        .policy
+                        .should_throttle_range(disk.head.position, disk.marked_end)
+            })
     }
 
     pub(super) fn install_memory(&self, memory: MemoryLog) {
@@ -137,7 +391,10 @@ impl LogManager {
     pub(super) fn install_durable(&self, storage: DurableLog, tail: i64) {
         let mut state = self.state.lock().unwrap();
         assert!(state.durable.is_none() && self.memory().is_none());
-        let last_begin = storage.files.begin_position();
+        debug_assert_eq!(
+            storage.completed.begin_position,
+            storage.files.begin_position()
+        );
         let registry = Arc::new(DurableRegistry {
             files: Mutex::new(Some(storage.files)),
             marked: Mutex::new(None),
@@ -148,11 +405,17 @@ impl LogManager {
         );
         state.flushed_lsn = tail;
         state.durable = Some(Box::new(KLogManager {
+            head: storage.writer.head(),
+            marked_end: storage.writer.tail_position(),
+            reader: storage.writer.reader(),
+            readers: Vec::new(),
+            completed: Some(storage.completed),
+            copy: None,
+            preparing: None,
             writer: Some(storage.writer),
             running: false,
             registry,
             checkpoints: storage.checkpoints,
-            last_begin,
             vector: storage.vector,
             pending_head: storage.pending_head,
             frame: None,
@@ -232,6 +495,9 @@ impl LogManager {
             InformationEvent::Closed | InformationEvent::RemovingState
         ) {
             if let Some(disk) = &self.state.lock().unwrap().durable {
+                if event == InformationEvent::RemovingState && disk.copy.is_some() {
+                    return Err(Status::InvalidOperation.error());
+                }
                 disk.checkpoints.fence_terminal()?;
             }
         }
@@ -265,7 +531,7 @@ impl LogManager {
         }
     }
 
-    pub(super) fn flush(&self, manager: &KernelManager, result: Result<()>) -> Flush {
+    pub(super) fn flush(&self, manager: &LoggingReplicator, result: Result<()>) -> Flush {
         let mut state = self.state.lock().unwrap();
         let start = state.requested;
         state.requested = state.ordered.len();

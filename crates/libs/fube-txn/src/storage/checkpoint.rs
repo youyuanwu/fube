@@ -24,6 +24,38 @@ pub struct StateManagerCheckpoint {
 }
 
 impl StateManagerCheckpoint {
+    fn open_files(directory: &Path) -> Result<CheckpointFiles> {
+        CheckpointFiles::open(
+            directory,
+            "StateManager.cpt",
+            "StateManager.tmp",
+            "StateManager.bkp",
+        )
+    }
+
+    pub(crate) fn into_files(self) -> CheckpointFiles {
+        self.files
+    }
+
+    pub(crate) fn check_directory(&self, directory: &Path) -> Result<()> {
+        self.files.check_directory(directory)
+    }
+
+    // RemovingState skips log replay and never publishes or recreates a
+    // checkpoint. The current file may already have been removed by Clean.
+    pub(crate) fn open_for_removal(
+        directory: &Path,
+        partition: Uuid,
+        replica: i64,
+    ) -> Result<(CheckpointFiles, Vec<RegistryMetadata>)> {
+        let files = Self::open_files(directory)?;
+        let rows = match files.current()? {
+            Some(path) => Self::read_file(path, partition, replica, 0..=i64::MAX)?,
+            None => Vec::new(),
+        };
+        Ok((files, rows))
+    }
+
     /// Recover the selected registry before opening providers. Supply the
     /// authoritative marked log for this replica, never a copy or stale plan.
     /// Only the initial zero-LSN checkpoint can initialize an empty directory.
@@ -35,12 +67,7 @@ impl StateManagerCheckpoint {
     ) -> Result<Self> {
         let info = plan.info();
         let mut checkpoint = Self {
-            files: CheckpointFiles::open(
-                directory,
-                "StateManager.cpt",
-                "StateManager.tmp",
-                "StateManager.bkp",
-            )?,
+            files: Self::open_files(directory)?,
             partition,
             replica,
             begin: info.begin_checkpoint,
@@ -52,8 +79,16 @@ impl StateManagerCheckpoint {
         let temporary = checkpoint.files.temporary()?;
         let backup = checkpoint.files.backup()?;
         let lsn = checkpoint.lsn;
+        // After copy-log promotion the old registry belongs to another
+        // history. Validate its identity and contents, not its LSN against
+        // the replacement. The staged snapshot must still match exactly.
+        let previous_max = if plan.completing_first_checkpoint()? {
+            i64::MAX
+        } else {
+            lsn
+        };
         if let Some(path) = backup {
-            checkpoint.read(path, 0..=lsn)?;
+            checkpoint.read(path, 0..=previous_max)?;
         }
         if current.is_none() && backup.is_none() && lsn == 0 {
             if temporary.is_none() {
@@ -67,7 +102,7 @@ impl StateManagerCheckpoint {
             checkpoint.files.publish()?;
         } else if info.complete_checkpoint.is_none() && temporary.is_some() {
             if let Some(path) = current {
-                checkpoint.read(path, 0..=lsn)?;
+                checkpoint.read(path, 0..=previous_max)?;
             }
             checkpoint.rows = checkpoint.read_temporary(lsn)?;
             checkpoint.files.publish()?;
@@ -102,12 +137,20 @@ impl StateManagerCheckpoint {
         begin: &PhysicalRecord,
         rows: &[RegistryMetadata],
     ) -> Result<()> {
+        if begin.position <= self.begin || begin.lsn < self.lsn {
+            return Err(Error::InvalidInput("invalid registry checkpoint boundary"));
+        }
+        self.perform_copy_checkpoint(begin, rows)
+    }
+
+    // A replacement log has its own positions, independent of the old log.
+    pub(crate) fn perform_copy_checkpoint(
+        &mut self,
+        begin: &PhysicalRecord,
+        rows: &[RegistryMetadata],
+    ) -> Result<()> {
         self.files.check()?;
-        if !matches!(begin.data, RecordData::BeginCheckpoint { .. })
-            || begin.position <= self.begin
-            || begin.lsn < self.lsn
-            || self.staged.is_some()
-        {
+        if !matches!(begin.data, RecordData::BeginCheckpoint { .. }) || self.staged.is_some() {
             return Err(Error::InvalidInput("invalid registry checkpoint boundary"));
         }
         let bytes = file::encode(self.partition, self.replica, begin.lsn, rows)?;
@@ -164,6 +207,15 @@ impl StateManagerCheckpoint {
         path: &Path,
         expected: std::ops::RangeInclusive<i64>,
     ) -> Result<Vec<RegistryMetadata>> {
+        Self::read_file(path, self.partition, self.replica, expected)
+    }
+
+    fn read_file(
+        path: &Path,
+        partition: Uuid,
+        replica: i64,
+        expected: std::ops::RangeInclusive<i64>,
+    ) -> Result<Vec<RegistryMetadata>> {
         let mut bytes = Vec::new();
         File::open(path)?
             .take(file::max_size() as u64 + 1)
@@ -171,7 +223,7 @@ impl StateManagerCheckpoint {
         if bytes.len() > file::max_size() {
             return Err(Error::ResourceLimit("State Manager checkpoint size"));
         }
-        file::decode(&bytes, self.partition, self.replica, expected)
+        file::decode(&bytes, partition, replica, expected)
     }
 
     fn read_temporary(&self, lsn: i64) -> Result<Vec<RegistryMetadata>> {

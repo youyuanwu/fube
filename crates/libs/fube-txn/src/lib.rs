@@ -1,15 +1,14 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-//! Volatile Service Fabric V2 transactional replication.
+//! Service Fabric V2 transactional replication with volatile or KTL-backed replicas.
 //!
-//! Construct a [`VolatileTransactionalReplicator`] in the service's Open
-//! callback. Return its [composite replicator](VolatileTransactionalReplicator::into_service_replicator)
-//! to the runtime and retain the owner for the lifetime of the replica.
-//! Use [`ITransactionalReplicator`] for transactions and provider registration.
+//! Construct a [`TransactionalReplicator`] in the service's Open callback.
+//! Return its [composite replicator](TransactionalReplicator::into_service_replicator)
+//! to the runtime and keep the same `Arc` for transactions and provider registration.
 //!
 //! The private kernel handles incremental transactions, versions, Apply/Unlock,
-//! checkpoints and Full copy. Production and tests use the public V1 replicator
+//! checkpoints and copy. Production and tests use the public V1 replicator
 //! contracts for admission, replication and operation streams. The runtime
 //! supplies partition access and controls lifecycle. Providers own isolation
 //! and rollback; this crate does not implement Reliable Collections.
@@ -20,7 +19,8 @@
 //! and pinned implementation or caller evidence. Contracts describe native
 //! semantics; private deterministic tests execute supported source-derived paths.
 //! Neither declarations nor those tests establish COM ABI, executed native
-//! interoperability, deployment qualification or persisted-state support.
+//! interoperability or deployment qualification. Persisted swap and failover
+//! tests run against the model RAP host.
 //!
 //! Rust follows the existing fube SDK representation: object-safe Send futures,
 //! Result for native status/exception results, UTF-8 URI/type names, UUIDs,
@@ -50,17 +50,19 @@ mod types;
 
 pub use fube_data::OperationData;
 pub use fube_runtime::{
-    ApiFuture, Cancellation, Epoch, Error, IStatefulServicePartition, ReplicaRole, Result,
+    ApiFuture, Cancellation, Epoch, Error, ErrorKind, FaultType, IStatefulServicePartition,
+    OpenMode, ReplicaRole, Result, ServicePartitionAccessStatus, ServicePartitionInformation,
 };
+pub use kernel::transactional_replicator::TransactionalReplicator;
 pub use provider::{
     IOperationDataStream, IStateProvider2, IStateProvider2Factory, IStateProviderEnumerator,
 };
 pub use replicator::{
     EnumerationCompletionResult, IBackupCallbackHandler, IDataLossHandler,
-    IStateManagerChangeHandler, IStateProviderMap, ITransactionChangeHandler, ITransactionManager,
-    ITransactionVersionManager, ITransactionalReplicator, IVersionManager,
+    IStateManagerChangeHandler, IStateProviderMap, IStatefulPartition, ITransactionChangeHandler,
+    ITransactionManager, ITransactionVersionManager, ITransactionalReplicator, IVersionManager,
 };
-pub use runtime::{VolatileLogSettings, VolatileRuntimeSettings, VolatileTransactionalReplicator};
+pub use runtime::{LogSettings, ProviderWorker, RuntimeStorage, TransactionalReplicatorSettings};
 pub use transaction::{
     AtomicOperation, AtomicRedoOperation, ITransaction, LockContext, OperationContext, Transaction,
     TransactionBase,

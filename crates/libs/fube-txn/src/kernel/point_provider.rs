@@ -772,6 +772,7 @@ impl IStateProvider2 for PointProvider {
                 ApplyContext::PrimaryRedo
                     | ApplyContext::SecondaryRedo
                     | ApplyContext::RecoveryRedo
+                    | ApplyContext::SecondaryFalseProgress
             ) {
                 return Err(Status::NotImplemented.error());
             }
@@ -812,16 +813,24 @@ impl IStateProvider2 for PointProvider {
                 return Err(Status::ObjectClosed.error());
             }
             let versions = state.versions.entry(key).or_default();
-            let position = versions
-                .partition_point(|entry| (entry.commit, entry.operation) <= (commit, operation));
-            versions.insert(
-                position,
-                PointVersion {
-                    commit,
-                    operation,
-                    value,
-                },
-            );
+            if role == ApplyContext::SecondaryFalseProgress {
+                if versions.last().map(|v| (v.commit, v.operation)) != Some((commit, operation)) {
+                    return Err(Error::InvalidInput("unexpected point rollback order"));
+                }
+                versions.pop();
+            } else {
+                let position = versions.partition_point(|entry| {
+                    (entry.commit, entry.operation) <= (commit, operation)
+                });
+                versions.insert(
+                    position,
+                    PointVersion {
+                        commit,
+                        operation,
+                        value,
+                    },
+                );
+            }
             if matches!(plan.capture, CaptureResult::RetainOriginal) {
                 return Ok(None);
             }

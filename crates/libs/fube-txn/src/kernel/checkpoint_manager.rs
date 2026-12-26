@@ -9,16 +9,19 @@ use super::{
         CheckpointActivity, CheckpointCoordinator, CheckpointIo, FlushReason, PhysicalRecord,
         VoidFuture,
     },
+    copy_codec::CopyContext,
+    log_manager::LogRecords,
     log_truncation_manager::LogTruncationManager,
+    logging_replicator::{Activity, LoggingReplicator, ProcessingRole},
     map::RecordNode,
-    processor::{Activity, KernelManager, ProcessingRole},
+    memory_log::Checkpoint,
     record::{Record, RecordKind},
     status::Status,
     transaction::own,
     version::Completion,
 };
 use crate::{
-    storage::{AsyncPhysicalLogWriter, ProgressEntry, RecordData},
+    storage::{AsyncPhysicalLogWriter, ProgressEntry},
     ApiFuture, Cancellation, Error, Result,
 };
 use std::sync::{
@@ -77,7 +80,7 @@ pub(super) struct CheckpointManager {
     pub(crate) secondary_blocked: Completion<()>,
     live: Arc<Live>,
     weak: Weak<Self>,
-    kernel: Weak<KernelManager>,
+    kernel: Weak<LoggingReplicator>,
     pub(super) policy: LogTruncationManager,
     pending: Mutex<Pending>,
     #[cfg(test)]
@@ -85,7 +88,7 @@ pub(super) struct CheckpointManager {
 }
 struct Io {
     lifecycle_applied: std::sync::atomic::AtomicBool,
-    manager: Arc<KernelManager>,
+    manager: Arc<LoggingReplicator>,
     begin: Arc<Activity>,
     cancel: Cancellation,
     error: Mutex<Option<Error>>,
@@ -187,7 +190,13 @@ impl CheckpointIo for Io {
         })
     }
     fn rename_copy_log(&self) -> ApiFuture<'_, ()> {
-        Box::pin(async move { self.status_value() })
+        Box::pin(async move {
+            self.status_value()?;
+            if self.manager.memory().is_none() {
+                self.manager.log.inner.rename_copy_log().await?;
+            }
+            Ok(())
+        })
     }
 }
 
@@ -198,8 +207,8 @@ struct Started<T> {
 }
 
 impl CheckpointManager {
-    pub(super) fn new(kernel: &Arc<KernelManager>, policy: LogTruncationManager) -> Arc<Self> {
-        let checkpoints = Arc::new_cyclic(|weak| Self {
+    pub(super) fn new(kernel: &Arc<LoggingReplicator>, policy: LogTruncationManager) -> Arc<Self> {
+        Arc::new_cyclic(|weak| Self {
             consistency: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(test)]
             copy_selection_entered: Completion::new(),
@@ -212,11 +221,9 @@ impl CheckpointManager {
             pending: Mutex::default(),
             #[cfg(test)]
             flush_gate: Mutex::new(None),
-        });
-        kernel.bind_checkpoints(&checkpoints);
-        checkpoints
+        })
     }
-    fn manager(&self) -> Arc<KernelManager> {
+    fn manager(&self) -> Arc<LoggingReplicator> {
         self.kernel.upgrade().expect("checkpoint kernel is alive")
     }
     fn work(&self) -> Work {
@@ -289,6 +296,16 @@ impl CheckpointManager {
             changed.await;
         }
     }
+    pub(super) async fn start_copy_checkpoint(&self) -> Result<()> {
+        let manager = self.manager();
+        if manager.memory().is_some() {
+            self.start_checkpoint(true)?
+                .ok_or_else(|| Status::InvalidOperation.error())?;
+            return Ok(());
+        }
+        manager.log.inner.begin_copy_checkpoint(&manager).await
+    }
+
     pub(crate) fn start_checkpoint(
         &self,
         first_copy: bool,
@@ -544,38 +561,61 @@ impl CheckpointManager {
             .map(|pair| pair.map(|(begin, _)| begin))
     }
 
-    pub(super) fn durable_checkpoint_on_barrier(
+    pub(super) fn durable_checkpoint(
         &self,
         lsn: i64,
         writer: &AsyncPhysicalLogWriter,
-        last_begin: u64,
+        last_begin: Option<u64>,
         vector: &[ProgressEntry],
-    ) -> Result<Option<(Arc<Activity>, RecordData)>> {
+    ) -> Result<Option<(Arc<Activity>, Checkpoint)>> {
         let pending = self.pending.lock().unwrap();
         let position = |node: &Arc<RecordNode>| {
             node.transaction_id()
                 .and_then(|id| writer.pending_begin(id))
         };
         let tail = writer.tail_position();
-        if !self.should_checkpoint(&pending, tail, last_begin, position) {
-            return Ok(None);
+        if let Some(last_begin) = last_begin {
+            if !self.should_checkpoint(&pending, tail, last_begin, position) {
+                return Ok(None);
+            }
+        } else if pending.cancel.is_cancelled()
+            || pending.checkpoint.is_some()
+            || self.manager().role() != ProcessingRole::Secondary
+        {
+            return Err(Status::InvalidOperation.error());
         }
-        let started = self.begin_checkpoint_at(lsn, false, pending, |earliest| {
+        let started = self.begin_checkpoint_at(lsn, last_begin.is_none(), pending, |earliest| {
             let earliest_pending = earliest
                 .map(|node| {
                     position(node).ok_or(Error::InvalidInput("missing durable pending Begin"))
                 })
                 .transpose()?;
-            let data = RecordData::BeginCheckpoint {
+            let checkpoint = Checkpoint {
+                lsn,
+                begin_position: tail,
+                reader_position: earliest_pending.unwrap_or(tail),
+                starting_lsn: earliest.map_or(lsn, |node| node.lsn() - 1),
+                starting_epoch: earliest
+                    .map_or_else(|| vector.last().unwrap().epoch, |node| node.epoch()),
                 vector: vector.to_vec(),
-                earliest_pending,
-                epoch: earliest.map_or_else(|| vector.last().unwrap().epoch, |node| node.epoch()),
-                periodic_times: (0, 0),
+                stable: lsn,
             };
-            Ok((tail, data))
+            Ok((tail, checkpoint))
         })?;
         Ok(started.map(|cp| (cp.begin, cp.frame)))
     }
+    pub(super) async fn get_log_records_to_copy(
+        &self,
+        replica: i64,
+        target: &CopyContext,
+    ) -> Result<Option<LogRecords>> {
+        #[cfg(test)]
+        self.copy_selection_entered.complete(Ok(()));
+        let _held = self.consistency.lock().await;
+        let logging = self.manager();
+        logging.log.inner.pin_copy(replica, logging.tail(), target)
+    }
+
     pub(crate) fn check_truncation(&self) -> Result<bool> {
         let mut pending = self.pending.lock().unwrap();
         if pending.truncate.is_some() || pending.cancel.is_cancelled() {
@@ -691,20 +731,15 @@ impl CheckpointManager {
         // TransactionManager requests group commit for an inserted TruncateHead.
         Ok(true)
     }
-    pub(crate) fn safe_lsn(&self) -> i64 {
-        let manager = self.manager();
-        let memory = manager.memory().unwrap();
-        let memory = memory.lock().unwrap();
-        memory.safe_provider_lsn()
-    }
     pub(crate) async fn block_secondary(&self) {
         let manager = self.manager();
-        {
-            let memory = manager.memory().unwrap();
+        if let Some(memory) = manager.memory() {
             let memory = memory.lock().unwrap();
             if memory.completed.is_none() || !self.policy.should_throttle(&memory) {
                 return;
             }
+        } else if !manager.log.inner.should_throttle_secondary() {
+            return;
         }
         let (checkpoint, trunc) = {
             let pending = self.pending.lock().unwrap();

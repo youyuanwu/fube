@@ -5,6 +5,7 @@
 
 mod asynchronous;
 pub use asynchronous::AsyncPhysicalLogWriter;
+pub(crate) use asynchronous::LogReader;
 
 use super::{
     codec::{self, Layout},
@@ -18,7 +19,7 @@ use fube_log::{LogicalLogWriter, RvdWriter};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct State {
     layout: Layout,
     lsn: i64,
@@ -43,8 +44,13 @@ impl State {
         for record in reader.records() {
             state.accept(&record?)?;
         }
-        if state.head.is_none() || state.completed.is_none() {
-            return Err(Error::InvalidInput("missing V2 bootstrap checkpoint"));
+        if state.completed.is_none() {
+            // A promoted copy log can have its first durable End but no
+            // Complete yet. An index or an unfinished Begin alone is not a log.
+            if state.ended.is_none() {
+                return Err(Error::InvalidInput("missing V2 bootstrap checkpoint"));
+            }
+            reader.discover(reader.read_previous(reader.end())?.ok_or_else(invalid)?)?;
         }
         Ok(state)
     }
@@ -53,6 +59,17 @@ impl State {
         reader: &PhysicalLogReader<'_>,
         start: u64,
         info: &mut RecoveryInfo,
+    ) -> Result<Self> {
+        Self::restore_at(reader, start, info, reader.end())
+    }
+
+    // Validate the entire marked history even when restoring an earlier
+    // writer cursor. The suffix may carry the authoritative checkpoint.
+    fn restore_at(
+        reader: &PhysicalLogReader<'_>,
+        start: u64,
+        info: &mut RecoveryInfo,
+        boundary: u64,
     ) -> Result<Self> {
         use RecordData::*;
         let mut state = Self::default();
@@ -74,8 +91,12 @@ impl State {
         let mut epoch = info.replay_epoch;
         let mut found_end = false;
         let mut complete = None;
+        let mut retained = None;
         for record in records {
             let record = record?;
+            if record.position == boundary {
+                retained = Some(state.clone());
+            }
             if start != 0 && state.accept_historical(&record, start, info)? {
                 continue;
             }
@@ -111,7 +132,84 @@ impl State {
         {
             return Err(invalid());
         }
-        Ok(state)
+        if boundary == reader.end() {
+            Ok(state)
+        } else {
+            retained.ok_or_else(invalid)
+        }
+    }
+
+    // TruncateTailManager.cpp:82-138,537-789. Stop at the *last* record
+    // with the requested LSN, including physical records and UpdateEpoch.
+    fn plan_tail_cut(reader: &PhysicalLogReader<'_>, target: i64) -> Result<(Self, u64, Vec<u8>)> {
+        use RecordData::*;
+        let mut record = reader.read_previous(reader.end())?.ok_or_else(invalid)?;
+        if matches!(record.data, Information(InformationEvent::RemovingState)) {
+            return Err(Error::Closed);
+        }
+        let tail = record.lsn;
+        if target < 0 || target >= tail {
+            return Err(Error::InvalidInput("invalid V2 tail truncation LSN"));
+        }
+        let mut end_stable = None;
+        let mut complete = false;
+        while record.lsn > target {
+            match record.data {
+                UpdateEpoch { .. } if record.lsn != tail => {
+                    return Err(Error::InvalidInput("cannot truncate across a V2 epoch"));
+                }
+                TruncateHead { stable: true, .. } => {
+                    return Err(Error::InvalidInput("cannot undo stable V2 head truncation"));
+                }
+                Barrier(stable) | EndCheckpoint { stable, .. } if stable > target => {
+                    return Err(Error::InvalidInput("cannot truncate stable V2 history"));
+                }
+                EndCheckpoint { stable, .. } => end_stable = Some(stable),
+                CompleteCheckpoint(_) => complete = true,
+                _ => {}
+            }
+            record = reader.read_previous(record.position)?.ok_or_else(invalid)?;
+        }
+        if record.lsn != target {
+            return Err(invalid());
+        }
+        let cut = record.next_position;
+        let last = reader.read_previous(reader.end())?.ok_or_else(invalid)?;
+        let mut info = reader.discover(last)?;
+        if info.complete_checkpoint.is_none() || target < info.checkpoint_lsn {
+            return Err(Error::InvalidInput("invalid V2 tail checkpoint boundary"));
+        }
+        let mut state = Self::restore_at(reader, reader.start(), &mut info, cut)?;
+        if target < info.stable_lsn {
+            return Err(Error::InvalidInput("cannot truncate stable V2 history"));
+        }
+        let head = state.head.ok_or_else(invalid)?;
+        if state.indices.get(&head.position) != Some(&head) {
+            return Err(Error::InvalidInput(
+                "V2 tail cut would restore a reclaimed head",
+            ));
+        }
+
+        // Re-encode against the retained PSN and links before mutating KTL.
+        let mut bytes = Vec::new();
+        let mut append = |data| -> Result<()> {
+            let (frame, encoded) = state.encode(data)?;
+            state.advance(&frame);
+            bytes.extend(encoded);
+            Ok(())
+        };
+        if let Some(stable) = end_stable {
+            append(EndCheckpoint {
+                head,
+                begin: info.begin_checkpoint,
+                stable,
+            })?;
+        }
+        if complete {
+            append(CompleteCheckpoint(head))?;
+        }
+        append(TruncateTail)?;
+        Ok((state, cut, bytes))
     }
 
     // Superseded checkpoints, intermediate heads and covered transaction
@@ -157,9 +255,23 @@ impl State {
     }
 
     fn accept(&mut self, record: &PhysicalRecord) -> Result<()> {
+        if self.layout.position == 0 {
+            let RecordData::Indexing(epoch) = record.data else {
+                return Err(invalid());
+            };
+            self.set_start(epoch, record.lsn)?;
+        }
         let (layout, lsn, parent) = self.plan(&record.data)?;
         Self::check(record, layout, lsn, parent)?;
         self.advance(record);
+        Ok(())
+    }
+
+    fn set_start(&mut self, epoch: Epoch, lsn: i64) -> Result<()> {
+        if lsn < 0 || epoch.data_loss_number < 0 || epoch.configuration_number < 0 {
+            return Err(invalid());
+        }
+        self.lsn = lsn;
         Ok(())
     }
 
@@ -333,7 +445,7 @@ impl State {
                 self.head = Some(*head);
                 self.indices.retain(|&p, _| p >= head.position);
             }
-            Information(InformationEvent::Recovered) => self.preparing = None,
+            Information(InformationEvent::Recovered) | TruncateTail => self.preparing = None,
             Information(InformationEvent::RemovingState) => self.removing = true,
             _ => {}
         }
@@ -341,7 +453,7 @@ impl State {
 }
 
 impl RecordData {
-    pub(super) fn is_logical(&self) -> bool {
+    pub(crate) fn is_logical(&self) -> bool {
         matches!(
             self,
             Self::Begin { .. }
@@ -410,6 +522,19 @@ impl<'a> PhysicalLogWriter<'a> {
         Ok(writer)
     }
 
+    fn create_copy(container: &'a mut RvdWriter, id: Uuid, epoch: Epoch, lsn: i64) -> Result<Self> {
+        let mut state = State::default();
+        state.set_start(epoch, lsn)?;
+        let mut writer = Self {
+            stream: container.create_logical_stream(id)?,
+            state,
+            failed: false,
+        };
+        writer.append(RecordData::Indexing(epoch))?;
+        writer.flush()?;
+        Ok(writer)
+    }
+
     /// Continue an intact, marked V2 history under the existing exclusive lock.
     /// This reconstructs frame links, not provider or replica state.
     pub fn resume(container: &'a mut RvdWriter, id: Uuid) -> Result<Self> {
@@ -422,6 +547,30 @@ impl<'a> PhysicalLogWriter<'a> {
             stream: container.resume_logical_stream(id)?,
             state,
             failed: false,
+        })
+    }
+
+    /// Cut a quiescent, marked log to `target_lsn` and resume it. The caller
+    /// must first undo any applied suffix and exclude readers. This storage
+    /// operation does not roll back providers or coordinate a live replica.
+    /// An uncertain error requires recovery, not retry on the old cursor.
+    pub fn truncate_tail(container: &'a mut RvdWriter, id: Uuid, target_lsn: i64) -> Result<Self> {
+        Self::prepare_tail_cut(container, id, target_lsn)?.apply()
+    }
+
+    pub(crate) fn prepare_tail_cut(
+        container: &'a mut RvdWriter,
+        id: Uuid,
+        target_lsn: i64,
+    ) -> Result<TailCut<'a>> {
+        let reader = PhysicalLogReader::new(container.recovered_logical_stream(id)?);
+        let (state, cut, bytes) = State::plan_tail_cut(&reader, target_lsn)?;
+        Ok(TailCut {
+            container,
+            id,
+            state,
+            cut,
+            bytes,
         })
     }
 
@@ -461,5 +610,38 @@ impl<'a> PhysicalLogWriter<'a> {
             return Err(Error::from(error).uncertain());
         }
         Ok(self.flushed_position())
+    }
+}
+
+// Keep the verified history exclusively borrowed across provider undo.
+pub(crate) struct TailCut<'a> {
+    container: &'a mut RvdWriter,
+    id: Uuid,
+    state: State,
+    cut: u64,
+    bytes: Vec<u8>,
+}
+
+impl<'a> TailCut<'a> {
+    pub(crate) fn suffix(&self) -> Result<(PhysicalLogReader<'_>, u64)> {
+        let stream = self.container.recovered_logical_stream(self.id)?;
+        Ok((PhysicalLogReader::new(stream), self.cut))
+    }
+
+    pub(crate) fn apply(self) -> Result<PhysicalLogWriter<'a>> {
+        let mut stream = self.container.resume_logical_stream(self.id)?;
+        stream
+            .truncate_tail(self.cut)
+            .and_then(|()| stream.append(&self.bytes))
+            .and_then(|()| stream.flush_with_marker())
+            .map_err(|error| Error::from(error).uncertain())?;
+        if stream.marked_position() != self.state.layout.position {
+            return Err(Error::InvalidInput("invalid V2 tail truncation marker").uncertain());
+        }
+        Ok(PhysicalLogWriter {
+            stream,
+            state: self.state,
+            failed: false,
+        })
     }
 }

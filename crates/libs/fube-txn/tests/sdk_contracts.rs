@@ -7,7 +7,7 @@ use fube_txn::{
     Cancellation, EnumerationCompletionResult, Epoch, FactoryArguments, GetOrAddResult,
     IBackupCallbackHandler, IDataLossHandler, IOperationDataStream, IStateManagerChangeHandler,
     IStateProvider2, IStateProvider2Factory, IStateProviderEnumerator, IStateProviderMap,
-    IStatefulServicePartition, ITransaction, ITransactionChangeHandler, ITransactionManager,
+    IStatefulPartition, ITransaction, ITransactionChangeHandler, ITransactionManager,
     ITransactionVersionManager, ITransactionalReplicator, IVersionManager, LockContext,
     OperationContext, OperationData, ReplicaRole, RestorePolicy, Result, SequenceNumber,
     StateProviderEntry, StateProviderInfo, Transaction, TransactionBase, TransactionState,
@@ -227,7 +227,11 @@ fn replicator(
     cancellation: Cancellation,
 ) {
     let _: bool = root.get_is_readable();
-    let _: Arc<dyn IStatefulServicePartition> = root.get_stateful_partition();
+    let partition: Arc<dyn IStatefulPartition> = root.get_stateful_partition();
+    let _: Result<fube_txn::ServicePartitionInformation> = partition.get_partition_info();
+    let _: Result<fube_txn::ServicePartitionAccessStatus> = partition.get_read_status();
+    let _: Result<fube_txn::ServicePartitionAccessStatus> = partition.get_write_status();
+    let _: Result<()> = partition.report_fault(fube_txn::FaultType::Transient);
     let _: bool = root.get_has_persisted_state();
     let _: Result<SequenceNumber> = root.get_last_stable_sequence_number();
     let _: Result<SequenceNumber> = root.get_last_committed_sequence_number();

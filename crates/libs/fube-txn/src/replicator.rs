@@ -3,9 +3,10 @@
 
 use crate::{
     ApiFuture, AtomicOperation, AtomicRedoOperation, BackupInfo, BackupOption, Cancellation, Epoch,
-    GetOrAddResult, IStateProvider2, IStateProviderEnumerator, IStatefulServicePartition,
-    ITransaction, OperationContext, OperationData, ReplicaRole, RestorePolicy, Result,
-    SequenceNumber, StateProviderId, Transaction, TransactionId, TryRemoveVersionResult,
+    FaultType, GetOrAddResult, IStateProvider2, IStateProviderEnumerator, ITransaction,
+    OperationContext, OperationData, ReplicaRole, RestorePolicy, Result, SequenceNumber,
+    ServicePartitionAccessStatus, ServicePartitionInformation, StateProviderId, Transaction,
+    TransactionId, TryRemoveVersionResult,
 };
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
@@ -139,7 +140,8 @@ pub trait ITransactionManager: ITransactionVersionManager {
     /// Validate registered ID before caching, including own transient-delete rejection.
     ///
     /// Reserved registry ID succeeds; missing ID is invalid-parameter and own
-    /// transient deletion is object-closed. Not name/visibility/read-access validation.
+    /// transient deletion is object-closed. This does not check name, visibility
+    /// or partition access. Caching is not write admission.
     /// [Check](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/statemanager/StateManager.cpp#L4566-L4620).
     fn error_if_state_provider_is_not_registered(
         &self,
@@ -438,6 +440,29 @@ pub trait IDataLossHandler: Send + Sync + 'static {
     fn data_loss(&self, cancellation: Cancellation) -> ApiFuture<'_, bool>;
 }
 
+/// Native `Data::Utilities::IStatefulPartition` used by transactional state providers.
+///
+/// The service retains load, move-cost and health reporting on its runtime partition.
+/// [Interface](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/utilities/IStatefulPartition.h).
+///
+/// ```compile_fail
+/// use fube_txn::ITransactionalReplicator;
+/// fn report_load(replicator: &dyn ITransactionalReplicator) {
+///     replicator.get_stateful_partition().report_load(&[]).unwrap();
+/// }
+/// ```
+pub trait IStatefulPartition: Send + Sync + 'static {
+    /// Get the runtime's partition identity and key range or name, if applicable.
+    fn get_partition_info(&self) -> Result<ServicePartitionInformation>;
+    /// Observe current read access, not a grant for subsequent requests.
+    fn get_read_status(&self) -> Result<ServicePartitionAccessStatus>;
+    /// Observe current write access; replication admission can still fail.
+    fn get_write_status(&self) -> Result<ServicePartitionAccessStatus>;
+    /// Report a fault synchronously from a runtime execution entry.
+    /// Success does not imply that recovery has completed.
+    fn report_fault(&self, fault: FaultType) -> Result<()>;
+}
+
 /// Native common/ITransactionalReplicator.h public surface and inheritance.
 /// Native test hooks and internal log/control interfaces are excluded. This is
 /// not the runtime-facing IPrimaryReplicator and grants no membership authority.
@@ -458,12 +483,12 @@ pub trait ITransactionalReplicator:
     /// [Forwarder](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/TransactionalReplicator.cpp#L858-L893);
     /// [underlying](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/loggingreplicator/LoggingReplicatorImpl.cpp#L422-L456).
     fn get_is_readable(&self) -> bool;
-    /// Obtain shared fube partition representation for native partition utility.
+    /// Obtain the shared partition utility for state providers.
     ///
     /// Getter grants no new epoch/control authority; Arc represents retained
     /// interface lifetime, not continued read/write access.
     /// [Getter](https://github.com/microsoft/service-fabric/blob/51a7703a1f83749a9234d3ceb4296d8622e42cca/src/prod/src/data/txnreplicator/TransactionalReplicator.cpp#L858-L893).
-    fn get_stateful_partition(&self) -> Arc<dyn IStatefulServicePartition>;
+    fn get_stateful_partition(&self) -> Arc<dyn IStatefulPartition>;
     /// Observe configured persistence capability, not checkpoint/durable-commit proof.
     ///
     /// Does not enable persistence through this contract surface.

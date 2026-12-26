@@ -4,8 +4,8 @@
 1.1 file layout, not an alternative application log format. Its blocking APIs
 operate on single offline physical files. The [standalone V2 physical
 log](FubeTxn.md#standalone-physical-log) stores frames in KTL logical streams.
-The built-in V2 replica runtime remains volatile. Standalone recovery can
-replay the log into a [persisted TStore](FubeStore.md#persisted-provider-callbacks).
+Each [persisted V2 replica](FubeTxn.md#durable-secondary-build) uses a dedicated
+container and can recover a [persisted TStore](FubeStore.md#persisted-provider-callbacks).
 
 ## Container boundaries
 
@@ -76,6 +76,14 @@ the final name. Container readers hold shared locks. A conflict returns
 `WouldBlock` rather than waiting. These locks coordinate cooperating Fube
 handles only: do not open a file in use by another logger.
 
+`RvdWriter::dedicated_stream(path)` verifies that the named file still
+identifies the locked container and returns its sole user stream ID. Zero
+or multiple user streams are errors. `check_dedicated(path, stream_id)`
+also checks the expected ID. The caller must keep the writer locked through deletion.
+The check neither deletes the file nor authorizes deleting a shared container.
+`dedicated_stream_if_present(path)` performs the same identity check but permits
+an empty container left by a crash before a staged stream was created.
+
 Resumption rejects a final symlink, a nonregular or multiply linked file,
 degraded or disagreeing masters, unsupported stream types, a physical gap
 or a torn write. Unlike offline inspection, it checks the retained physical
@@ -126,6 +134,11 @@ Use a geometry with a block-aligned logical block size of at least 4 KiB
   cannot retroactively mark a previous block. Dropping the writer does not
   flush. A failed block write fences this logical handle because earlier
   blocks of the same append may already have reached disk.
+- `LogicalLogWriter::read_at(position, output)` reads the marked prefix
+  through the live ASN index, using the same record and payload checks as
+  offline reads. Pending head changes, buffered bytes and unmarked writes
+  do not change the readable interval. The caller serializes access with
+  writes; no second container handle or disk recovery scan is needed.
 - After physical recovery, `open_logical_stream(&directory, id)` filters
   obsolete higher ASNs left by tail overwrites and walks backward to the
   last marker. `highest_operation_id()` includes unmarked writes, while

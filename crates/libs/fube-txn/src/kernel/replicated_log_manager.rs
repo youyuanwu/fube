@@ -8,10 +8,10 @@
 use super::{
     copy_codec::{epoch_key, CopyMetadata},
     log_manager::{DurableLog, Flush, LogManager},
+    logging_replicator::{Activity, LoggingReplicator, ProcessingRole},
     map::{RecordNode, TransactionMap},
     memory_log::{MemoryLog, ProgressEntry},
     operation_processor::FaultState,
-    processor::{Activity, KernelManager, ProcessingRole},
     record::{InformationEvent, Record, RecordKind},
     status::Status,
 };
@@ -65,6 +65,14 @@ impl ReplicatedLogManager {
         *state = LogState::new(tail, last.epoch, last.lsn);
     }
 
+    pub(super) fn validate_tail_cut(&self, target: i64) -> Result<()> {
+        let log = self.state.lock().unwrap();
+        if !log.queue.is_empty() || target >= log.tail {
+            return Err(Status::InvalidOperation.error());
+        }
+        self.inner.validate_tail_cut(log.tail, target)
+    }
+
     pub(super) fn install_durable(&self, storage: DurableLog) {
         let state = self.state.lock().unwrap();
         self.inner.install_durable(storage, state.tail);
@@ -76,6 +84,16 @@ impl ReplicatedLogManager {
 
     pub(super) fn epoch(&self) -> Epoch {
         self.state.lock().unwrap().epoch
+    }
+
+    pub(super) fn validate_recovered_primary(&self) -> Result<()> {
+        // BecomePrimaryAsync does not support retaining Primary across a restart
+        // when progress after the last epoch still needs an UpdateEpoch barrier.
+        let log = self.state.lock().unwrap();
+        if log.tail > log.epoch_lsn {
+            return Err(Status::InvalidOperation.error());
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -113,24 +131,20 @@ impl ReplicatedLogManager {
     }
 
     pub(super) fn reset_copy(&self, metadata: &CopyMetadata) -> Result<()> {
-        let mut memory = self
-            .inner
-            .memory()
-            .ok_or_else(|| Status::ObjectClosed.error())?
-            .lock()
-            .unwrap()
-            .new_copy_log()?;
-        memory.indexing(metadata.starting, metadata.starting_epoch)?;
-        memory.tail_lsn = metadata.starting;
-        memory.vector = metadata.vector.clone();
-        memory.flush();
         let mut log = self.state.lock().unwrap();
+        if let Some(previous) = self.inner.memory() {
+            let mut memory = previous.lock().unwrap().new_copy_log()?;
+            memory.indexing(metadata.starting, metadata.starting_epoch)?;
+            memory.tail_lsn = metadata.starting;
+            memory.vector = metadata.vector.clone();
+            memory.flush();
+            self.inner.install_memory(memory);
+        }
         *log = LogState::new(
             metadata.starting,
             metadata.starting_epoch,
             metadata.starting,
         );
-        self.inner.install_memory(memory);
         Ok(())
     }
 
@@ -356,9 +370,14 @@ impl ReplicatedLogManager {
         }
         let memory = self.inner.memory();
         let mut memory = memory.as_ref().map(|m| m.lock().unwrap());
-        let last_epoch = memory
-            .as_ref()
-            .and_then(|m| m.vector.last())
+        let durable = if memory.is_none() {
+            self.inner.durable_copy_vector()
+        } else {
+            None
+        };
+        let vector = memory.as_ref().map(|m| &m.vector).or(durable.as_ref());
+        let last_epoch = vector
+            .and_then(|vector| vector.last())
             .map_or(log.epoch, |v| v.epoch);
         let full_prefix = epoch_key(log.epoch) < epoch_key(last_epoch)
             && epoch_key(epoch) <= epoch_key(last_epoch);
@@ -367,24 +386,24 @@ impl ReplicatedLogManager {
         }
         let mut insert = None;
         if !full_prefix {
-            if let Some(memory) = memory.as_mut() {
-                if let Some(existing) = memory.vector.iter().find(|v| v.epoch == epoch) {
+            if let Some(vector) = vector {
+                if let Some(existing) = vector.iter().find(|v| v.epoch == epoch) {
                     if existing.lsn != record.lsn {
                         return Err(Error::InvalidInput("copied PV epoch has different LSN"));
                     }
                     return Ok(None);
                 }
-                let position = memory
-                    .vector
-                    .partition_point(|v| epoch_key(v.epoch) < epoch_key(epoch));
-                if memory.vector[position..]
-                    .iter()
-                    .any(|v| v.lsn != record.lsn)
-                {
+                let position = vector.partition_point(|v| epoch_key(v.epoch) < epoch_key(epoch));
+                if vector[position..].iter().any(|v| v.lsn != record.lsn) {
                     return Err(Error::InvalidInput("copied retry PV LSN differs"));
                 }
-                Self::reserve_epoch(memory)?;
-                insert = Some(position);
+                if durable.is_some() && vector.len() >= 128 {
+                    return Err(Status::InsufficientResources.error());
+                }
+                if let Some(memory) = memory.as_mut() {
+                    Self::reserve_epoch(memory)?;
+                    insert = Some(position);
+                }
             } else if epoch == log.epoch {
                 return Ok(None);
             }
@@ -426,7 +445,7 @@ impl ReplicatedLogManager {
         operation(&self.inner)
     }
 
-    pub(super) fn flush(&self, manager: &KernelManager, result: Result<()>) -> Flush {
+    pub(super) fn flush(&self, manager: &LoggingReplicator, result: Result<()>) -> Flush {
         self.ordered(|inner| inner.flush(manager, result))
     }
 }

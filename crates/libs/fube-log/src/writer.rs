@@ -94,6 +94,46 @@ pub struct RvdWriter {
 }
 
 impl RvdWriter {
+    pub(super) fn logical_block(
+        &self,
+        id: Uuid,
+        requested: u64,
+    ) -> Result<(super::UserRecord, Option<u64>)> {
+        self.check_writer()?;
+        let stream = self
+            .streams
+            .iter()
+            .find(|s| s.id == id && s.kind == LOGICAL_STREAM)
+            .ok_or(ErrorKind::NotFound)?;
+        let (&asn, &(version, location)) = stream
+            .asns
+            .range(..=requested)
+            .next_back()
+            .ok_or_else(|| super::invalid("missing KTL logical record"))?;
+        let next = stream
+            .asns
+            .range((Bound::Excluded(asn), Bound::Unbounded))
+            .next()
+            .map(|(&n, _)| n);
+        let record = self.log.read_indexed(
+            (id, stream.kind),
+            asn,
+            version,
+            location.lsn,
+            &super::LsnEntry {
+                header_and_metadata_size: location.header,
+                io_buffer_size: location.io,
+            },
+            true,
+        )?;
+        Ok((record, next))
+    }
+
+    /// Inspect the locked container's master without opening a second handle.
+    pub fn master(&self) -> &super::MasterBlock {
+        self.log.master()
+    }
+
     /// Create a sparse file without replacing or resuming an existing container.
     pub fn create_sparse(
         path: &Path,

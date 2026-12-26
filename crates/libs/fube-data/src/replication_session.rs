@@ -79,6 +79,7 @@ impl ReplicationSession {
         settings: &Settings,
         epoch: Epoch,
         horizon: i64,
+        persisted: bool,
         cancellation: Cancellation,
         reply: Reply<()>,
     ) {
@@ -88,6 +89,7 @@ impl ReplicationSession {
             settings,
             epoch,
             horizon,
+            persisted,
             cancellation,
             reply,
         ));
@@ -236,10 +238,9 @@ impl ReplicationSession {
         }
     }
 
-    fn fail(&mut self, error: Error) {
+    pub(super) fn fail(&mut self, error: Error) {
         self.cleanup_required = true;
         if let Some(build) = &mut self.build {
-            build.cancel();
             build.fail(error);
         }
     }
@@ -282,6 +283,10 @@ impl ReplicationSession {
         }
         let progress = queue.progress();
         let mut from = self.received().saturating_add(1);
+        if let Some(build) = &self.build {
+            // Context can establish copy before the combined StartCopy ACK.
+            from = from.max(build.horizon + 1);
+        }
         if from < progress.first_retained && from <= progress.assigned {
             if self.needs_replay()
                 || self
@@ -397,6 +402,7 @@ mod tests {
             &settings,
             Epoch::ZERO,
             3,
+            false,
             Cancellation::default(),
             reply.into(),
         );

@@ -1,6 +1,6 @@
 //! Actual constructor/Open/role routing, not an established-tail injection.
 use super::{
-    processor::KernelManager, provider::ProviderDirectory, record::InformationEvent,
+    logging_replicator::LoggingReplicator, provider::ProviderDirectory, record::InformationEvent,
     runtime_lower::RuntimeLower, transaction::RetryRuntime,
 };
 use crate::{ApiFuture, Cancellation, Epoch, Result};
@@ -20,7 +20,7 @@ use tokio::sync::oneshot;
 struct Core {
     partition: uuid::Uuid,
     fail_role: AtomicBool,
-    manager: Arc<KernelManager>,
+    manager: Arc<LoggingReplicator>,
     lower: std::sync::OnceLock<Arc<dyn IPrimaryReplicator>>,
     state: std::sync::OnceLock<Arc<dyn IStateReplicator>>,
     native: NativeRuntimeIntegration,
@@ -171,17 +171,10 @@ impl IStateProvider for Bridge {
     }
     fn update_epoch(&self, epoch: Epoch, previous: i64, _: Cancellation) -> ApiFuture<'_, ()> {
         Box::pin(async move {
-            let core = self.core()?;
-            if let Some(marker) = core.manager.update_epoch(
-                epoch,
-                previous,
-                1,
-                super::identity::native_system_time()?,
-            )? {
-                core.manager.flush(Ok(()));
-                marker.processing.wait().await.as_ref().clone()?;
-            }
-            Ok(())
+            self.core()?
+                .manager
+                .update_epoch_async(epoch, previous, 1)
+                .await
         })
     }
     fn on_data_loss(&self, _: Cancellation) -> ApiFuture<'_, bool> {
@@ -304,9 +297,10 @@ impl IStatefulServiceFactory for Factory {
             core: Arc::new(Core {
                 partition,
                 fail_role: AtomicBool::new(false),
-                manager: KernelManager::fresh(
+                manager: LoggingReplicator::fresh(
                     ProviderDirectory::preinitialized([], None)?,
                     Arc::new(RetryRuntime::default()),
+                    None,
                 ),
                 lower: std::sync::OnceLock::new(),
                 state: std::sync::OnceLock::new(),
@@ -325,7 +319,7 @@ impl IStatefulServiceReplica for Replica {
         _: Cancellation,
     ) -> ApiFuture<'_, Box<dyn IPrimaryReplicator>> {
         Box::pin(async move {
-            mode.validate()?;
+            mode.validate_volatile()?;
             let bridge = Arc::new(Bridge(Arc::downgrade(&self.core)));
             let lower = self.native.create_replicator_with_capabilities(
                 partition,

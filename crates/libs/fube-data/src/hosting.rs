@@ -81,6 +81,8 @@ pub trait HealthClient: Send + Sync {
 /// neither this factory nor the engine interprets that ancestry.
 #[derive(Clone)]
 pub struct HostServices {
+    /// ComStatefulServicePartition::CreateReplicator passes the service declaration.
+    pub has_persisted_state: bool,
     pub execution: ExecutionRuntime,
     pub generation: u64,
     pub validity: Arc<dyn MutationCheck>,

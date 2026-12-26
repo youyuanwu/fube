@@ -8,8 +8,10 @@ mod metadata;
 mod metadata_file;
 mod writer;
 
+pub(crate) use metadata::CopySnapshot;
 pub use metadata::{MetadataManager, MetadataTable};
 pub use metadata_file::FileMetadata;
+pub(crate) use metadata_file::Manifest;
 
 use crate::{codec::Kind, StateSerializer};
 use fube_txn::{
@@ -120,22 +122,28 @@ fn properties(size: u64, count: u64, file_id: u32) -> Vec<u8> {
 
 fn read_property_block(file: &File) -> Result<(u64, Vec<u8>)> {
     let stat = file.metadata()?;
-    let footer_start = stat
-        .len()
-        .checked_sub(FOOTER_SIZE as u64)
-        .ok_or_else(invalid)?;
     if !stat.is_file() {
         return Err(invalid());
     }
+    read_property_block_at(stat.len(), &|bytes, offset| {
+        file.read_exact_at(bytes, offset)
+    })
+}
+
+fn read_property_block_at(
+    length: u64,
+    read: &impl Fn(&mut [u8], u64) -> std::io::Result<()>,
+) -> Result<(u64, Vec<u8>)> {
+    let footer_start = length.checked_sub(FOOTER_SIZE as u64).ok_or_else(invalid)?;
     let mut footer = [0; FOOTER_SIZE];
-    file.read_exact_at(&mut footer, footer_start)?;
+    read(&mut footer, footer_start)?;
     let handle = BlockHandle::from_footer(&footer)?;
     if handle.size > PAGE as u64 || footer_start.checked_sub(handle.offset) != Some(handle.size + 8)
     {
         return Err(invalid());
     }
     let mut block = vec![0; handle.size as usize + 8];
-    file.read_exact_at(&mut block, handle.offset)?;
+    read(&mut block, handle.offset)?;
     verified(&block)?;
     block.truncate(handle.size as usize);
     Ok((handle.offset, block))

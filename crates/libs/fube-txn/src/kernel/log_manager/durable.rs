@@ -6,11 +6,11 @@
 //! reach dispatch, regardless of the order of lower completions.
 
 use super::{
-    Activity, Completion, Flush, Frame, InformationEvent, KLogManager, LogManager, PhysicalRecord,
-    ProgressEntry, RecordKind, Status, Writer,
+    Activity, Completion, Flush, Frame, InformationEvent, KLogManager, LogManager, PendingRemoval,
+    PhysicalRecord, ProgressEntry, RecordKind, Status, Writer,
 };
 use crate::{
-    kernel::processor::KernelManager,
+    kernel::{copy_codec::epoch_key, logging_replicator::LoggingReplicator},
     storage::{AsyncPhysicalLogWriter, Operation, RecordData},
     Error, Result,
 };
@@ -87,33 +87,64 @@ impl LogManager {
             log.release_before(position);
         }
         let disk = log.durable.as_mut().unwrap();
+        disk.marked_end = record.next_position;
         match frame.kind {
-            PhysicalRecord::EndCheckpoint => *disk.registry.marked.lock().unwrap() = Some(record),
-            PhysicalRecord::CompleteCheckpoint => disk.last_begin = frame.begin,
+            PhysicalRecord::EndCheckpoint => {
+                disk.preparing.as_mut().ok_or(Error::Closed)?.stable = frame.stable;
+                *disk.registry.marked.lock().unwrap() = Some((record, false));
+            }
+            PhysicalRecord::CompleteCheckpoint => {
+                disk.completed = Some(disk.preparing.take().ok_or(Error::Closed)?);
+            }
         }
         Ok(())
+    }
+
+    pub(in crate::kernel) async fn begin_copy_checkpoint(
+        &self,
+        manager: &Arc<LoggingReplicator>,
+    ) -> Result<()> {
+        let mut writer = self.take_idle_writer().await?;
+        let position = writer.tail_position();
+        let result = self.begin_checkpoint(manager, &mut writer, position).await;
+        self.state.lock().unwrap().durable.as_mut().unwrap().writer = Some(writer);
+        if result.is_err() {
+            manager
+                .checkpoints()
+                .unwrap()
+                .settle_failed_copy(manager.tail())
+                .await;
+        }
+        result
     }
 
     // The writer has submitted exactly through the selected barrier. Later
     // admissions may already be in the map but cannot pass this Prepare fence.
     async fn begin_checkpoint(
         &self,
-        manager: &Arc<KernelManager>,
+        manager: &Arc<LoggingReplicator>,
         writer: &mut AsyncPhysicalLogWriter,
         position: u64,
     ) -> Result<()> {
         let selected = manager.log.ordered(|inner| -> Result<_> {
             let mut log = inner.state.lock().unwrap();
             let index = log.flushed;
-            let lsn = log.ordered[index - 1].node.lsn();
+            let lsn = log.flushed_lsn;
             let disk = log.durable.as_ref().unwrap();
-            let Some((begin, data)) = disk.checkpoints.durable_checkpoint_on_barrier(
+            let first_copy = disk.completed.is_none();
+            if first_copy && disk.copy.as_ref().is_none_or(|copy| copy.checkpoint != lsn) {
+                return Err(Error::InvalidInput("wrong first copy checkpoint LSN"));
+            }
+            let Some((begin, checkpoint)) = disk.checkpoints.durable_checkpoint(
                 lsn,
                 writer,
-                disk.last_begin,
+                disk.completed.as_ref().map(|cp| cp.begin_position),
                 &disk.vector,
             )?
             else {
+                if first_copy {
+                    return Err(Status::InvalidOperation.error());
+                }
                 return Ok(None);
             };
             manager.map.admit(begin.node.clone())?;
@@ -122,24 +153,39 @@ impl LogManager {
             log.requested += 1;
             Ok(Some((
                 begin,
-                data,
+                checkpoint,
+                first_copy,
                 log.durable.as_ref().unwrap().registry.clone(),
             )))
         })?;
-        let Some((begin, data, registry)) = selected else {
+        let Some((begin, checkpoint, first_copy, registry)) = selected else {
             return Ok(());
         };
         let result = async {
+            let data = RecordData::BeginCheckpoint {
+                vector: checkpoint.vector.clone(),
+                earliest_pending: (checkpoint.reader_position != position)
+                    .then_some(checkpoint.reader_position),
+                epoch: checkpoint.starting_epoch,
+                periodic_times: (0, 0),
+            };
             let (record, receipt) = writer.submit_ordered(data, Some(begin.node.lsn()), None)?;
             if record.position != position || receipt.await? != record.next_position {
                 return Err(Error::InvalidInput("invalid BeginCheckpoint marker").uncertain());
             }
-            *registry.marked.lock().unwrap() = Some(record);
-            Ok(())
+            *registry.marked.lock().unwrap() = Some((record, first_copy));
+            self.state
+                .lock()
+                .unwrap()
+                .durable
+                .as_mut()
+                .unwrap()
+                .preparing = Some(checkpoint);
+            Ok(writer.tail_position())
         }
         .await;
         self.publish_durable(manager, 1, result.clone());
-        result
+        result.map(|_| ())
     }
 
     // Only called between fully settled batches. Thus every index visible
@@ -148,6 +194,9 @@ impl LogManager {
         let epoch = {
             let log = self.state.lock().unwrap();
             let disk = log.durable.as_ref().unwrap();
+            if disk.completed.is_none() {
+                return Ok(());
+            }
             let latest = writer.indices().last_key_value().unwrap().0;
             (writer.tail_position() - latest >= disk.checkpoints.policy.index_interval())
                 .then(|| disk.vector.last().unwrap().epoch)
@@ -183,18 +232,15 @@ impl LogManager {
             if receipt.await? != trim.next_position {
                 return Err(Error::InvalidInput("invalid TruncateHead marker").uncertain());
             }
-            self.state
-                .lock()
-                .unwrap()
-                .durable
-                .as_mut()
-                .unwrap()
-                .pending_head = Some((trim.lsn, position));
+            let mut state = self.state.lock().unwrap();
+            let disk = state.durable.as_mut().unwrap();
+            disk.head = writer.head();
+            disk.pending_head = Some((trim.lsn, position));
         }
         Ok(())
     }
 
-    pub(in crate::kernel) async fn drain_durable(&self, manager: &Arc<KernelManager>) {
+    pub(in crate::kernel) async fn drain_durable(&self, manager: &Arc<LoggingReplicator>) {
         let mut writer = self
             .state
             .lock()
@@ -215,6 +261,13 @@ impl LogManager {
                 let reclaim = durable
                     .pending_head
                     .filter(|(lsn, _)| manager.stable() >= *lsn && !manager.faults.is_closing())
+                    .filter(|(_, position)| {
+                        durable
+                            .readers
+                            .iter()
+                            .filter_map(|r| r.upgrade())
+                            .all(|r| r.start >= *position)
+                    })
                     .map(|(_, position)| position);
                 let boundary = durable
                     .frame
@@ -226,6 +279,7 @@ impl LogManager {
                 } else if start == requested {
                     durable.writer = writer;
                     durable.running = false;
+                    self.changed.notify_waiters();
                     return;
                 } else {
                     let end = boundary
@@ -276,11 +330,11 @@ impl LogManager {
                         if matches!(record.data, RecordData::Barrier(_)) {
                             let log = self.state.lock().unwrap();
                             let disk = log.durable.as_ref().unwrap();
-                            if disk
-                                .checkpoints
-                                .policy
-                                .checkpoint_due(record.next_position, disk.last_begin)
-                            {
+                            if disk.completed.as_ref().is_some_and(|cp| {
+                                disk.checkpoints
+                                    .policy
+                                    .checkpoint_due(record.next_position, cp.begin_position)
+                            }) {
                                 checkpoint = Some(record.next_position);
                                 break;
                             }
@@ -310,15 +364,48 @@ impl LogManager {
                     }
                 }
                 if terminal(&batch[index]) {
-                    if let Err(error) = writer.take().unwrap().close().await {
-                        failure = Some(error);
-                        break;
+                    match writer.take().unwrap().close().await {
+                        Ok(container)
+                            if matches!(
+                                batch[index].node.record().kind,
+                                RecordKind::Information(InformationEvent::RemovingState)
+                            ) =>
+                        {
+                            let mut log = self.state.lock().unwrap();
+                            let disk = log.durable.as_ref().unwrap();
+                            let files = disk
+                                .registry
+                                .files
+                                .lock()
+                                .unwrap()
+                                .take()
+                                .expect("open State Manager checkpoint")
+                                .into_files();
+                            log.removal = Some(Arc::new(PendingRemoval {
+                                container,
+                                files: Some(files),
+                            }));
+                        }
+                        Ok(_) => {
+                            self.state
+                                .lock()
+                                .unwrap()
+                                .durable
+                                .as_mut()
+                                .unwrap()
+                                .copy
+                                .take();
+                        }
+                        Err(error) => {
+                            failure = Some(error);
+                            break;
+                        }
                     }
                 }
                 if let Some(position) = reclaim.take() {
                     self.state.lock().unwrap().release_before(position);
                 }
-                self.publish_durable(manager, index + 1 - completed, Ok(()));
+                self.publish_durable(manager, index + 1 - completed, Ok(end));
                 completed = index + 1;
             }
             if let Some(error) = failure {
@@ -349,8 +436,12 @@ impl LogManager {
         }
     }
 
-    fn publish_durable(&self, manager: &KernelManager, count: usize, result: Result<()>) {
-        let launch = self.state.lock().unwrap().publish(manager, count, result);
+    fn publish_durable(&self, manager: &LoggingReplicator, count: usize, result: Result<u64>) {
+        let launch = {
+            let mut log = self.state.lock().unwrap();
+            let result = result.map(|end| log.durable.as_mut().unwrap().marked_end = end);
+            log.publish(manager, count, result)
+        };
         self.changed.notify_waiters();
         if launch {
             manager.start_dispatch();
@@ -367,12 +458,26 @@ impl KLogManager {
                 timestamp_ticks,
             } = activity.node.record().kind
             {
-                self.vector.push(ProgressEntry {
-                    epoch,
-                    lsn: activity.node.lsn(),
-                    primary: primary_replica_id,
-                    ticks: timestamp_ticks,
-                });
+                // Copied prefix epochs already belong to the checkpoint vector.
+                let position = self
+                    .vector
+                    .partition_point(|entry| epoch_key(entry.epoch) < epoch_key(epoch));
+                if self
+                    .vector
+                    .get(position)
+                    .is_some_and(|entry| entry.epoch == epoch)
+                {
+                    continue;
+                }
+                self.vector.insert(
+                    position,
+                    ProgressEntry {
+                        epoch,
+                        lsn: activity.node.lsn(),
+                        primary: primary_replica_id,
+                        ticks: timestamp_ticks,
+                    },
+                );
             }
         }
     }

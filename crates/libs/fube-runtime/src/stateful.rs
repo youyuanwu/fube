@@ -51,6 +51,7 @@ struct State {
     service: Option<Arc<dyn IStatefulServiceReplica>>,
     replicator: Option<Arc<dyn IPrimaryReplicator>>,
     service_open: bool,
+    open_mode: OpenMode,
     generation: u64,
     live: Option<OwnedSemaphorePermit>,
     operation: NativeServiceOperation,
@@ -353,9 +354,13 @@ impl Registry {
     pub(crate) async fn dispatch(&self, kind: RapAction, request: w::ProxyRequest) -> Result<()> {
         self.authority.check()?;
         let action = kind.action();
-        match action {
-            "ReplicaOpen" | "ReplicaClose" | "ProxyUpdateServiceDescription" => {
-                self.validate_service(&request)?;
+        let full = match action {
+            "ReplicaOpen"
+            | "StatefulServiceReopen"
+            | "ReplicaClose"
+            | "ProxyUpdateServiceDescription" => {
+                self.validate_service(kind, &request)?;
+                true
             }
             "UpdateConfiguration"
             | "ReplicatorBuildIdleReplica"
@@ -365,9 +370,10 @@ impl Registry {
             | "CancelCatchupReplicaSet"
             | "ProxyReplicaEndpointUpdatedReply" => {
                 self.validate_control(action, &request)?;
+                false
             }
             _ => return Err(Error::Protocol("unsupported stateful RAP action")),
-        }
+        };
         if request.local.node.id.0.len() != 16
             || request.local.id <= 0
             || request.local.instance <= 0
@@ -376,7 +382,11 @@ impl Registry {
         }
         let unit = match self.get(request.unit.id.id.0) {
             Some(unit) => unit,
-            None if matches!(action, "ReplicaOpen" | "ReplicaClose") => {
+            None if matches!(
+                action,
+                "ReplicaOpen" | "StatefulServiceReopen" | "ReplicaClose"
+            ) =>
+            {
                 let mut units = self.units.lock().unwrap();
                 units
                     .entry(request.unit.id.id.0)
@@ -390,14 +400,19 @@ impl Registry {
             if stale(&state.request, &request) {
                 return Ok(());
             }
+            if request.service.persisted
+                && state.request.local.id != request.local.id
+                && state.status.lock().unwrap().lifecycle != ReplicaLifecycle::Closed
+            {
+                return Err(Error::Protocol(
+                    "persisted command targets a different live replica",
+                ));
+            }
             self.execution.set_current_generation(state.generation);
-            let full = matches!(
-                action,
-                "ReplicaOpen" | "ReplicaClose" | "ProxyUpdateServiceDescription"
-            );
             if (full
                 && (state.request.service.name != request.service.name
                     || state.request.service.instance != request.service.instance
+                    || state.request.service.persisted != request.service.persisted
                     || state.request.service.service_type.name
                         != request.service.service_type.name))
                 || state.request.local.node.id.0 != request.local.node.id.0
@@ -425,10 +440,7 @@ impl Registry {
                 return Ok(());
             }
         }
-        if !matches!(
-            action,
-            "ReplicaOpen" | "ReplicaClose" | "ProxyUpdateServiceDescription"
-        ) {
+        if !full {
             let result = self.control(&unit, action, request).await;
             if matches!(result, Err(Error::Closed))
                 && self.authority.check().is_ok()
@@ -461,18 +473,30 @@ impl Registry {
             return Ok(());
         }
         match action {
-            "ReplicaOpen" => self.open(&unit, request).await,
+            "ReplicaOpen" => self.open(&unit, request, ProxyReplyKind::ReplicaOpen).await,
+            "StatefulServiceReopen" => {
+                self.open(&unit, request, ProxyReplyKind::StatefulServiceReopen)
+                    .await
+            }
             "ReplicaClose" => self.close(&unit, request).await,
             "ProxyUpdateServiceDescription" => self.update(&unit, request).await,
             _ => unreachable!(),
         }
     }
 
-    fn validate_service(&self, request: &w::ProxyRequest) -> Result<()> {
+    fn validate_service(&self, kind: RapAction, request: &w::ProxyRequest) -> Result<()> {
+        if kind == RapAction::StatefulServiceReopen
+            && !(request.service.persisted && request.local.state == w::NativeReplicaState::StandBy)
+        {
+            return Err(Error::Protocol("Reopen requires a persisted standby"));
+        }
         let current = self.current.snapshot();
         if request.runtime != current.runtime.id
             || !request.service.stateful
-            || request.service.persisted
+            || current.packages.as_ref().is_some_and(|packages| {
+                packages.has_persisted_state(&request.service.service_type.name)
+                    != request.service.persisted
+            })
             || request.service.group
             || request.service.service_type.package != current.runtime.code.id.package.package
             || request.service.application != current.application_name
@@ -485,9 +509,7 @@ impl Registry {
             || request.unit.current.data_loss < 0
             || (request.unit.current.configuration == 0 && request.unit.current.data_loss != 0)
         {
-            return Err(Error::Protocol(
-                "unsupported/mismatched volatile stateful context",
-            ));
+            return Err(Error::Protocol("unsupported/mismatched stateful context"));
         }
         match request.unit.consistency.kind {
             NativePartitionKind::Singleton | NativePartitionKind::Named => {}

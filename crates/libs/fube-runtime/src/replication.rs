@@ -213,7 +213,7 @@ impl NativeRuntimeIntegration {
     ) -> Result<Arc<RuntimeReplicator>> {
         settings.validate()?;
         let information = partition.get_partition_information()?;
-        self.validate()?;
+        let has_persisted_state = self.validated_persistence()?;
         let partition_id = match information {
             ServicePartitionInformation::Singleton(info) => info.id,
             ServicePartitionInformation::Int64Range(info) => info.id,
@@ -243,6 +243,7 @@ impl NativeRuntimeIntegration {
             settings,
             capabilities,
             HostServices {
+                has_persisted_state,
                 execution: self.execution(),
                 generation: self.binding().generation,
                 validity: Arc::new(Validity(self.clone())),

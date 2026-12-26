@@ -6,8 +6,8 @@
 //! Application captures never enter lower Submit or its owner/destructor locks.
 
 use super::{
+    logging_replicator::{Activity, LoggingReplicator, ProcessingRole},
     map::{PrimaryAdmission, RecordNode},
-    processor::{Activity, KernelManager, ProcessingRole},
     publication_gate::{Publication, PublicationGate},
     record::{InformationEvent, Record, RecordKind},
     status::Status,
@@ -136,11 +136,15 @@ impl RuntimeLower {
         self.copy_limits
     }
 
+    pub(super) fn state_replicator(&self) -> Arc<dyn IStateReplicator> {
+        self.lower.clone()
+    }
+
     pub(super) fn execution(&self) -> &ExecutionRuntime {
         &self.execution
     }
 
-    pub(crate) fn become_primary(self: &Arc<Self>, manager: &Arc<KernelManager>) -> Result<()> {
+    pub(crate) fn become_primary(self: &Arc<Self>, manager: &Arc<LoggingReplicator>) -> Result<()> {
         if manager.role() != ProcessingRole::Primary {
             return Err(Status::NotPrimary.error());
         }
@@ -155,7 +159,7 @@ impl RuntimeLower {
         Ok(())
     }
 
-    pub(crate) fn request_group(self: &Arc<Self>, manager: Arc<KernelManager>) {
+    pub(crate) fn request_group(self: &Arc<Self>, manager: Arc<LoggingReplicator>) {
         let Some((election, driver)) = self.gate.request_group() else {
             return;
         };
@@ -171,7 +175,7 @@ impl RuntimeLower {
 
     pub(crate) fn admit(
         self: &Arc<Self>,
-        manager: Arc<KernelManager>,
+        manager: Arc<LoggingReplicator>,
         record: Record,
         transaction: Option<Arc<dyn TransactionBase>>,
         context: Option<Arc<dyn OperationContext>>,
@@ -195,7 +199,7 @@ impl RuntimeLower {
 
     pub(crate) fn admit_async(
         self: &Arc<Self>,
-        manager: Arc<KernelManager>,
+        manager: Arc<LoggingReplicator>,
         record: Record,
         transaction: Option<Arc<dyn TransactionBase>>,
         context: Option<Arc<dyn OperationContext>>,
@@ -206,7 +210,7 @@ impl RuntimeLower {
 
     pub(super) async fn abort_inherited(
         self: &Arc<Self>,
-        manager: &Arc<KernelManager>,
+        manager: &Arc<LoggingReplicator>,
         begin: &RecordNode,
     ) -> Result<Arc<Activity>> {
         let id = begin
@@ -224,7 +228,7 @@ impl RuntimeLower {
 
     fn prepare(
         &self,
-        manager: &KernelManager,
+        manager: &LoggingReplicator,
         record: Record,
         transaction: Option<Arc<dyn TransactionBase>>,
         context: Option<Arc<dyn OperationContext>>,
@@ -276,7 +280,7 @@ impl RuntimeLower {
 
     fn start(
         self: &Arc<Self>,
-        manager: Arc<KernelManager>,
+        manager: Arc<LoggingReplicator>,
         record: Record,
         transaction: Option<Arc<dyn TransactionBase>>,
         context: Option<Arc<dyn OperationContext>>,
@@ -293,7 +297,7 @@ impl RuntimeLower {
 
     fn start_inner(
         self: &Arc<Self>,
-        manager: Arc<KernelManager>,
+        manager: Arc<LoggingReplicator>,
         record: Record,
         transaction: Option<Arc<dyn TransactionBase>>,
         context: Option<Arc<dyn OperationContext>>,
@@ -348,7 +352,7 @@ impl RuntimeLower {
 
     async fn replicate(
         self: Arc<Self>,
-        manager: Arc<KernelManager>,
+        manager: Arc<LoggingReplicator>,
         submission: Submission,
         admission: Arc<Admission>,
     ) -> Result<Accepted> {
@@ -400,7 +404,7 @@ impl RuntimeLower {
 
     async fn complete(
         self: &Arc<Self>,
-        manager: Arc<KernelManager>,
+        manager: Arc<LoggingReplicator>,
         accepted: Accepted,
         publication: Publication,
     ) {
@@ -455,7 +459,7 @@ impl RuntimeLower {
     /// Information, then quiesces the generation even on flush/Apply failure.
     pub(crate) async fn finish_generation(
         &self,
-        manager: &Arc<KernelManager>,
+        manager: &Arc<LoggingReplicator>,
         event: InformationEvent,
     ) -> Result<()> {
         self.gate.fence();
@@ -471,7 +475,7 @@ impl RuntimeLower {
 
 #[cfg(test)]
 impl RuntimeLower {
-    pub(super) fn enable_barriers(&self, manager: &KernelManager) -> Result<()> {
+    pub(super) fn enable_barriers(&self, manager: &LoggingReplicator) -> Result<()> {
         if manager.role() != ProcessingRole::Primary {
             return Err(Status::NotPrimary.error());
         }

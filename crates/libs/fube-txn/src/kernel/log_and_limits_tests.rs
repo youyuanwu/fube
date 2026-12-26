@@ -373,11 +373,11 @@ fn lock(tracking: bool) -> Arc<Lock> {
 async fn dispose_retains_native_list_and_retries_but_retires_successful_work_permits() {
     use super::{
         controlled_lower::ControlledLower,
-        processor::{KernelManager, ProcessingRole},
+        logging_replicator::{LoggingReplicator, ProcessingRole},
         provider::ProviderDirectory,
         transaction::RetryRuntime,
     };
-    let manager = KernelManager::established(
+    let manager = LoggingReplicator::established(
         ProviderDirectory::preinitialized([], None).unwrap(),
         Arc::new(ControlledLower::new(2)),
         ProcessingRole::Primary,
@@ -435,15 +435,19 @@ async fn dispose_retains_native_list_and_retries_but_retires_successful_work_per
 
 #[test]
 fn uniform_allocation_has_no_control_preference_or_synthetic_information_on_failure() {
-    use super::{processor::KernelManager, provider::ProviderDirectory, transaction::RetryRuntime};
+    use super::{
+        logging_replicator::LoggingReplicator, provider::ProviderDirectory,
+        transaction::RetryRuntime,
+    };
     let execution = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     let _entry = execution.enter();
-    let manager = KernelManager::fresh(
+    let manager = LoggingReplicator::fresh(
         ProviderDirectory::preinitialized([], None).unwrap(),
         Arc::new(RetryRuntime::default()),
+        None,
     );
     manager.open_memory(512 * 1024).unwrap();
     let memory = manager.memory().unwrap();
@@ -509,10 +513,14 @@ fn uniform_allocation_has_no_control_preference_or_synthetic_information_on_fail
 
 #[test]
 fn epoch_pressure_rejects_before_log_map_pv_or_physical_publication() {
-    use super::{processor::KernelManager, provider::ProviderDirectory, transaction::RetryRuntime};
-    let manager = KernelManager::fresh(
+    use super::{
+        logging_replicator::LoggingReplicator, provider::ProviderDirectory,
+        transaction::RetryRuntime,
+    };
+    let manager = LoggingReplicator::fresh(
         ProviderDirectory::preinitialized([], None).unwrap(),
         Arc::new(RetryRuntime::default()),
+        None,
     );
     // open_memory starts owned processing on a Tokio executor; local fixture owns it.
     let runtime = tokio::runtime::Builder::new_current_thread()

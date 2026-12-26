@@ -216,7 +216,7 @@ impl IStatefulServiceReplica for ModelReplica {
         _: Cancellation,
     ) -> ServiceFuture<'_, Box<dyn IPrimaryReplicator>> {
         Box::pin(async move {
-            mode.validate()?;
+            mode.validate_volatile()?;
             let engine = self.native.create_replicator(
                 partition,
                 self.provider.clone(),

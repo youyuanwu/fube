@@ -11,9 +11,9 @@ use super::{
         VoidFuture,
     },
     controlled_lower::ControlledLower,
+    logging_replicator::{LoggingReplicator, ProcessingRole},
     named,
     point_provider::{CallbackKind, CallbackPlan, PointEvent, PointProvider},
-    processor::{KernelManager, ProcessingRole},
     provider::{
         CopiedMetadata, LocalStateCallbacks, ProviderDirectory, ProviderMode, RegistryMetadata,
         REGISTRY_ID,
@@ -806,7 +806,7 @@ async fn local_perform_complete_cleanup_failure_preserves_prior_effects() {
 #[tokio::test(flavor = "current_thread")]
 async fn first_copy_delayed_finish_uses_actual_tail_and_rename_order() {
     let f = fixture(&["fabric:/point"]);
-    let manager = KernelManager::established(
+    let manager = LoggingReplicator::established(
         f.directory.clone(),
         Arc::new(ControlledLower::new(2)),
         ProcessingRole::Secondary,
@@ -1015,7 +1015,12 @@ fn drain_state(
         Ok(transition.map(|(operation, _)| operation))
     }))
 }
-fn operation(journal: &Journal, id: usize, data: OperationData, stage: u32) -> Arc<dyn IOperation> {
+pub(super) fn operation(
+    journal: &Journal,
+    id: usize,
+    data: OperationData,
+    stage: u32,
+) -> Arc<dyn IOperation> {
     let mut segments = data.to_segments();
     segments.push(stage.to_le_bytes().to_vec());
     Arc::new(Operation {
@@ -1578,7 +1583,7 @@ async fn copy_registry_begin_failure_admission_modes_and_begin_local_failure_pre
 #[tokio::test(flavor = "current_thread")]
 async fn checkpoint_captures_registry_before_mutation_and_point_snapshot_not_later_writes() {
     let f = fixture(&["fabric:/point"]);
-    let manager = KernelManager::established(
+    let manager = LoggingReplicator::established(
         f.directory.clone(),
         Arc::new(ControlledLower::new(2)),
         ProcessingRole::Primary,

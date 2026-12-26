@@ -123,7 +123,7 @@ impl<K: Ord + Clone + 'static, V: 'static> Store<K, V> {
             else {
                 return Ok(());
             };
-            (handler.clone(), state.versions.prepare(i64::MAX))
+            (handler.clone(), state.versions.checkpoint_image())
         };
         handler
             .on_rebuilt(RebuiltState {

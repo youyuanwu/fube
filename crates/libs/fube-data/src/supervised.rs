@@ -310,9 +310,9 @@ impl OwnedProvider {
     pub(crate) fn disposal_receipt(&self) -> fube_core::hosting::DisposalReceipt {
         self.inner.receipt()
     }
-    pub(crate) fn copy_state_constructed(
+    pub(crate) fn construct_copy_stream(
         &self,
-        up_to: i64,
+        create: impl FnOnce(&dyn IStateProvider) -> Result<Arc<dyn IOperationDataStream>>,
     ) -> Result<(
         Arc<dyn IOperationDataStream>,
         fube_core::hosting::ObjectPublication,
@@ -320,12 +320,7 @@ impl OwnedProvider {
         let reserved = self
             .runtime
             .reserve_construction(&self.streams, &self.tracker)?;
-        let stream = self
-            .inner
-            .get()
-            .provider
-            .get_copy_state(up_to, None)
-            .map_err(provider_error)?;
+        let stream = create(self.inner.get().provider.as_ref()).map_err(provider_error)?;
         let stream = reserved.construct(stream);
         let publication = stream.publication();
         Ok((Arc::new(OwnedStream(stream)), publication))

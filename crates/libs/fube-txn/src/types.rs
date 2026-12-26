@@ -103,6 +103,9 @@ pub struct FactoryArguments {
     pub replica_id: i64,
     /// Optional initialization payload, passed before separate Initialize.
     pub initialization_parameters: Option<OperationData>,
+    /// Rust worker binding, not part of the serialized provider metadata.
+    /// Use the supplied worker for hosted providers and `Default` for offline work.
+    pub worker: crate::ProviderWorker,
 }
 
 /// Native KeyValuePair<KUri, IStateProvider2> enumerator item.

@@ -11,10 +11,10 @@ mod durable;
 
 use super::{
     controlled_lower::ControlledLower,
+    logging_replicator::{LoggingReplicator, ProcessingRole},
     map::RecordNode,
     named,
     point_provider::{ApplyPlan, CaptureResult, PointContext, PointEvent, PointProvider},
-    processor::{KernelManager, ProcessingRole},
     provider::{NamedContext, ProviderDirectory, ProviderMode, RegistryCallbacks, REGISTRY_ID},
     record::{Record, RecordKind},
     status::Status,
@@ -40,12 +40,12 @@ fn fixture_with(
     role: ProcessingRole,
     covered: i64,
     retry: Arc<RetryRuntime>,
-) -> (Arc<KernelManager>, Arc<PointProvider>) {
+) -> (Arc<LoggingReplicator>, Arc<PointProvider>) {
     let point = PointProvider::preinitialized("fabric:/point");
     let provider: Arc<dyn IStateProvider2> = point.clone();
     let directory = ProviderDirectory::preinitialized([(7, provider)], None).unwrap();
     (
-        KernelManager::established(
+        LoggingReplicator::established(
             directory,
             Arc::new(ControlledLower::new(2)),
             role,
@@ -55,7 +55,7 @@ fn fixture_with(
         point,
     )
 }
-fn fixture() -> (Arc<KernelManager>, Arc<PointProvider>) {
+fn fixture() -> (Arc<LoggingReplicator>, Arc<PointProvider>) {
     fixture_with(
         ProcessingRole::Primary,
         0,
@@ -65,7 +65,7 @@ fn fixture() -> (Arc<KernelManager>, Arc<PointProvider>) {
 fn lsns(nodes: Vec<Arc<RecordNode>>) -> Vec<i64> {
     nodes.iter().map(|node| node.lsn()).collect()
 }
-fn log(manager: &KernelManager) -> Vec<(char, i64, Option<i64>)> {
+fn log(manager: &LoggingReplicator) -> Vec<(char, i64, Option<i64>)> {
     manager
         .records()
         .iter()
@@ -139,7 +139,7 @@ async fn settle() {
         tokio::task::yield_now().await;
     }
 }
-fn group_tick(manager: &KernelManager) {
+fn group_tick(manager: &LoggingReplicator) {
     if manager.get_role() == crate::ReplicaRole::Primary {
         manager.barrier(0).unwrap();
     } else {
@@ -154,7 +154,7 @@ fn group_tick(manager: &KernelManager) {
             .unwrap();
     }
 }
-async fn finish(manager: &KernelManager) {
+async fn finish(manager: &LoggingReplicator) {
     manager.flush(Ok(()));
     for activity in manager.records() {
         let _ = activity.apply.wait().await;
@@ -1887,6 +1887,48 @@ async fn first_multi_apply_failure_retains_all_originals_and_suppresses_remainin
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn abandoned_recovery_apply_drains_prior_contexts_and_latches_the_first_unlock_error() {
+    use super::operation_processor::OperationProcessor;
+    use crate::storage::{Operation, RecoveryOperation};
+
+    let (manager, point) = fixture_with(
+        ProcessingRole::Recovery,
+        0,
+        Arc::new(RetryRuntime::default()),
+    );
+    point.inject_apply(ApplyPlan::default());
+    point.inject_apply(ApplyPlan::default());
+    point.inject_apply(ApplyPlan {
+        gate: Some(Completion::new()),
+        ..ApplyPlan::default()
+    });
+    point.inject_unlock(Err(Status::InvalidOperation.error()));
+    point.inject_unlock(Err(Status::InvalidParameter.error()));
+    let batch = (2..=4).map(|lsn| {
+        Ok(RecoveryOperation {
+            transaction_id: 800,
+            lsn,
+            commit_lsn: 5,
+            operation: Operation {
+                redo: Some(PointProvider::payload(lsn, 100)),
+                ..Default::default()
+            }
+            .named(7)?,
+        })
+    });
+    tokio::select! {
+        biased;
+        result = OperationProcessor::process_streamed_batch(&manager.directory, ApplyContext::RecoveryRedo, batch) =>
+            panic!("third Apply should be pending: {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+    assert_eq!(applies(&point), [(2, 5, 800), (3, 5, 800), (4, 5, 800)]);
+    assert_eq!(unlocks(&point).len(), 2);
+    code(manager.recovery_result(), Status::InvalidOperation);
+    assert!(manager.faults.reported().is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn recovery_service_apply_unlock_and_log_failures_surface_exact_status_without_report_fault()
 {
     for boundary in ["apply", "unlock", "flush"] {
@@ -1931,7 +1973,7 @@ async fn recovery_service_apply_unlock_and_log_failures_surface_exact_status_wit
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn only_delaydelete_apply_skips_and_stale_falseprogress_is_excluded() {
+async fn only_delaydelete_apply_skips_and_primary_cannot_undo_false_progress() {
     for mode in [ProviderMode::DelayDelete, ProviderMode::Stale] {
         let (manager, point) = fixture();
         let transaction = manager.new_transaction().unwrap();
@@ -1974,7 +2016,7 @@ async fn only_delaydelete_apply_skips_and_stale_falseprogress_is_excluded() {
             Some(PointProvider::payload(10, 100)),
         ))
         .await,
-        Status::NotImplemented,
+        Status::InvalidOperation,
     );
     assert!(point.events().is_empty());
     let (manager, _) = fixture();
@@ -2145,6 +2187,30 @@ async fn supported_version_traits_retain_and_signal_real_reader_release() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn initial_epoch_flush_fault_is_reported_after_recovery_before_role_publication() {
+    let manager = LoggingReplicator::fresh(
+        ProviderDirectory::preinitialized([], None).unwrap(),
+        Arc::new(RetryRuntime::default()),
+        None,
+    );
+    manager.open_memory(512 * 1024).unwrap();
+    assert_eq!(manager.get_role(), crate::ReplicaRole::Unknown);
+    let epoch = crate::Epoch {
+        data_loss_number: 1,
+        configuration_number: 1,
+    };
+    let marker = manager.update_epoch(epoch, 1, 42, 123).unwrap().unwrap();
+    manager.flush(Err(Status::InvalidOperation.error()));
+    marker.processing.wait().await.as_ref().clone().unwrap();
+    code(
+        marker.flush.wait().await.as_ref().clone(),
+        Status::InvalidOperation,
+    );
+    assert!(manager.faults.is_closing());
+    assert_eq!(manager.faults.reported().len(), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn update_epoch_does_not_wait_for_an_unassigned_lsn() {
     let (manager, _) = fixture();
     let current = manager.epoch();
@@ -2155,7 +2221,7 @@ async fn update_epoch_does_not_wait_for_an_unassigned_lsn() {
     for epoch in [current, next] {
         let result = tokio::time::timeout(
             Duration::from_secs(1),
-            manager.update_epoch_async(epoch, 2, 42, 123),
+            manager.update_epoch_async(epoch, 2, 42),
         )
         .await
         .expect("no accepted publication or LSN gap to drain");
@@ -2195,7 +2261,13 @@ async fn update_epoch_owned_prefix_waits_primary_gap_then_appends_at_tail_withou
         data_loss_number: 0,
         configuration_number: 1,
     };
-    let observer = manager.update_epoch_async(epoch, 3, 42, 123);
+    let observer = manager.update_epoch_async(epoch, 3, 42);
+    tokio::pin!(observer);
+    tokio::select! {
+        biased;
+        result = &mut observer => panic!("epoch crossed an ordering gap: {result:?}"),
+        _ = tokio::task::yield_now() => {}
+    }
     assert_eq!(manager.tail(), 1);
     assert!(log(&manager).is_empty());
     let cb = point.stage(b.as_ref(), 20, 200).unwrap();
@@ -2209,7 +2281,7 @@ async fn update_epoch_owned_prefix_waits_primary_gap_then_appends_at_tail_withou
         Some(cb),
     )
     .unwrap();
-    settle().await;
+    observe(Box::pin(observer)).await.unwrap();
     assert_eq!(manager.tail(), 3);
     assert_eq!(
         log(&manager)
@@ -2219,8 +2291,7 @@ async fn update_epoch_owned_prefix_waits_primary_gap_then_appends_at_tail_withou
         vec!['B', 'B', 'E']
     );
     assert_eq!(manager.lower.attempts().len(), 2);
-    manager.flush(Ok(()));
-    observe(observer).await.unwrap();
+    assert!(manager.records().last().unwrap().processing.is_completed());
     let enda = manager.abort_transaction(a.clone());
     let endb = manager.abort_transaction(b.clone());
     group_tick(&manager);
@@ -2272,7 +2343,7 @@ impl RegistryCallbacks for OpaqueRegistry {
 async fn reserved_registry_apply_unlock_routes_opaque_callbacks_without_metadata_interpretation() {
     let registry = Arc::new(OpaqueRegistry::default());
     let directory = ProviderDirectory::preinitialized([], Some(registry.clone())).unwrap();
-    let manager = KernelManager::established(
+    let manager = LoggingReplicator::established(
         directory,
         Arc::new(ControlledLower::new(2)),
         ProcessingRole::Primary,

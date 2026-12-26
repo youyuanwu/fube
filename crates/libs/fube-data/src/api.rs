@@ -162,8 +162,9 @@ pub trait IStateProvider: Send + Sync + 'static {
     /// True means authoritative provider state changed, not merely an epoch
     /// notification. The actual bool reaches canonical primary control.
     fn on_data_loss(&self, cancellation: Cancellation) -> ServiceFuture<'_, bool>;
-    /// Synchronous payload-stream factory. This volatile engine does not send
-    /// a bidirectional/persisted context to get_copy_state; it supplies None.
+    /// Synchronous secondary payload-stream factory for persisted builds.
+    /// The primary receives the ordered stream in `get_copy_state`. Volatile
+    /// builds skip this callback and pass `None` instead.
     fn get_copy_context(&self) -> Result<Arc<dyn IOperationDataStream>>;
     /// Return coherent copy state for the inclusive requested `up_to`; the included
     /// MemoryProvider copies exact history AND its request-result ledger. A native
@@ -181,7 +182,7 @@ pub trait IStateProvider: Send + Sync + 'static {
 }
 
 /// Supported native operation kind. Atomic groups and synthetic application EOS
-/// operations are not supported by this volatile, RequireServiceAck profile.
+/// operations are not supported by this RequireServiceAck profile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum OperationType {

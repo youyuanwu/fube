@@ -40,7 +40,12 @@ impl Plan {
         let replicator = status.replicator_role;
         let aligned = service == requested && replicator == requested;
 
-        if same_epoch && catch_up && stage == ConfigurationStage::Current && requested == Primary {
+        if same_epoch
+            && catch_up
+            && stage == ConfigurationStage::Current
+            && requested == Primary
+            && replicator != ReplicaRole::Unknown
+        {
             return None;
         }
         if state.operations.catching_up() {

@@ -8,20 +8,67 @@ use crate::{
     kernel::{memory_log::CHUNK, native_bytes::invalid},
     Result,
 };
-use fube_log::LogicalLogReader;
+use fube_log::{LogicalLogReader, LogicalLogWriter};
 use std::io::{self, BufReader, Read};
 
+enum LogicalStream<'a> {
+    Recovered(&'a LogicalLogReader<'a>),
+    Live(&'a LogicalLogWriter<'a>),
+}
+
 struct Cursor<'a> {
-    stream: &'a LogicalLogReader<'a>,
+    stream: LogicalStream<'a>,
     position: u64,
 }
 
 impl Read for Cursor<'_> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        let count = self.stream.read_at(self.position, bytes)?;
+        let count = match self.stream {
+            LogicalStream::Recovered(stream) => stream.read_at(self.position, bytes)?,
+            LogicalStream::Live(stream) => stream.read_at(self.position, bytes)?,
+        };
         self.position += count as u64;
         Ok(count)
     }
+}
+
+pub(super) fn read_marked_batch(
+    stream: &LogicalLogWriter<'_>,
+    mut position: u64,
+    end: u64,
+) -> Result<Vec<PhysicalRecord>> {
+    if end > stream.marked_position() || position > end {
+        return Err(invalid());
+    }
+    let limit = position.saturating_add(CHUNK as u64).min(end);
+    let reader = Cursor {
+        stream: LogicalStream::Live(stream),
+        position,
+    };
+    let mut source = BufReader::with_capacity(CHUNK, reader.take(end - position));
+    let mut records = Vec::new();
+    while position < limit {
+        let record = read_frame(&mut source, position, end)?;
+        position = record.next_position;
+        records.push(record);
+    }
+    Ok(records)
+}
+
+fn read_frame(source: &mut impl Read, position: u64, end: u64) -> Result<PhysicalRecord> {
+    if position > end || end - position < 8 {
+        return Err(invalid());
+    }
+    let size = length(source)?;
+    if size as u64 + 8 > end - position {
+        return Err(invalid());
+    }
+    let mut body = vec![0; size + 4];
+    source.read_exact(&mut body)?;
+    if body[size..] != (size as u32).to_le_bytes() {
+        return Err(invalid());
+    }
+    codec::decode(position, &body[..size])
 }
 
 fn length(source: &mut impl Read) -> Result<usize> {
@@ -41,7 +88,7 @@ pub struct PhysicalLogReader<'a> {
 }
 
 impl<'a> PhysicalLogReader<'a> {
-    /// Use a recovered logical stream, without touching any transaction owners.
+    /// Borrow recovered KTL history without reconstructing live transactions.
     pub fn new(stream: LogicalLogReader<'a>) -> Self {
         Self { stream }
     }
@@ -65,13 +112,7 @@ impl<'a> PhysicalLogReader<'a> {
         &self,
         mut position: u64,
     ) -> impl Iterator<Item = Result<PhysicalRecord>> + '_ {
-        let mut source = BufReader::with_capacity(
-            CHUNK,
-            Cursor {
-                stream: &self.stream,
-                position,
-            },
-        );
+        let mut source = BufReader::with_capacity(CHUNK, self.cursor(position));
         std::iter::from_fn(move || {
             let record = self.next(&mut source, position).transpose()?;
             position = record.as_ref().map_or(self.end(), |r| r.next_position);
@@ -81,32 +122,24 @@ impl<'a> PhysicalLogReader<'a> {
 
     /// Decode the record starting at `position`. Only the exact end returns `None`.
     pub fn read_at(&self, position: u64) -> Result<Option<PhysicalRecord>> {
-        self.next(
-            &mut Cursor {
-                stream: &self.stream,
-                position,
-            },
+        self.next(&mut self.cursor(position), position)
+    }
+
+    fn cursor(&self, position: u64) -> Cursor<'_> {
+        Cursor {
+            stream: LogicalStream::Recovered(&self.stream),
             position,
-        )
+        }
     }
 
     fn next(&self, source: &mut impl Read, position: u64) -> Result<Option<PhysicalRecord>> {
         if position == self.end() {
             return Ok(None);
         }
-        if position < self.start() || position > self.end() || self.end() - position < 8 {
+        if position < self.start() {
             return Err(invalid());
         }
-        let size = length(source)?;
-        if size as u64 + 8 > self.end() - position {
-            return Err(invalid());
-        }
-        let mut body = vec![0; size + 4];
-        source.read_exact(&mut body)?;
-        if body[size..] != (size as u32).to_le_bytes() {
-            return Err(invalid());
-        }
-        codec::decode(position, &body[..size]).map(Some)
+        read_frame(source, position, self.end()).map(Some)
     }
 
     /// Follow the trailing length word immediately before `end`.
@@ -117,10 +150,7 @@ impl<'a> PhysicalLogReader<'a> {
         if end > self.end() || end < self.start() + 8 {
             return Err(invalid());
         }
-        let size = length(&mut Cursor {
-            stream: &self.stream,
-            position: end - 4,
-        })?;
+        let size = length(&mut self.cursor(end - 4))?;
         let position = end.checked_sub(size as u64 + 8).ok_or_else(invalid)?;
         let record = self.read_at(position)?.ok_or_else(invalid)?;
         if record.next_position != end {

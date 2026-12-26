@@ -1,0 +1,289 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+//! KLogManager.cpp:63-183,678-751 and PhysicalLog.cpp:880-1200.
+//! Dedicated files stand in for KTL aliases in the application work folder.
+
+use super::{CopyLog, LogManager, Writer};
+use crate::{
+    kernel::copy_codec::CopyMetadata,
+    storage::{AsyncPhysicalLogWriter, PhysicalLogReader, PhysicalLogWriter, Recovery},
+    Error, Result,
+};
+use fube_log::{Geometry, RvdWriter};
+use fube_runtime::OpenMode;
+use std::{
+    fs::{self, File},
+    io,
+    path::{Path, PathBuf},
+};
+use uuid::Uuid;
+
+pub(in crate::kernel) struct LogFiles {
+    partition: Uuid,
+    current: PathBuf,
+    copy: PathBuf,
+    backup: PathBuf,
+}
+
+fn exists(path: &Path) -> Result<bool> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+impl LogFiles {
+    pub(in crate::kernel) fn new(folder: &Path, (partition, replica): (Uuid, i64)) -> Self {
+        let alias = format!("Log_{partition}_{replica}");
+        Self {
+            partition,
+            current: folder.with_file_name(format!("{alias}.SFLog")),
+            copy: folder.with_file_name(format!("{alias}_Copy.SFLog")),
+            backup: folder.with_file_name(format!("{alias}_Backup.SFLog")),
+        }
+    }
+}
+
+impl LogManager {
+    // The secondary drain is the only producer during copy. A marked
+    // receipt can wake it before the writer has returned from maintenance.
+    pub(in crate::kernel) async fn take_idle_writer(&self) -> Result<AsyncPhysicalLogWriter> {
+        loop {
+            let idle = self.changed.notified();
+            tokio::pin!(idle);
+            idle.as_mut().enable();
+            {
+                let mut state = self.state.lock().unwrap();
+                if state.flushed != state.ordered.len() || state.removal.is_some() {
+                    return Err(Error::InvalidInput("unflushed V2 log switch"));
+                }
+                let disk = state.durable.as_mut().ok_or(Error::Closed)?;
+                if !disk.running {
+                    if disk.frame.is_some()
+                        || disk.readers.iter().any(|pin| pin.strong_count() != 0)
+                    {
+                        return Err(Error::InvalidInput("busy V2 log switch"));
+                    }
+                    return disk.writer.take().ok_or(Error::Closed);
+                }
+            }
+            idle.await;
+        }
+    }
+
+    pub(in crate::kernel) async fn create_copy_log(
+        &self,
+        files: LogFiles,
+        metadata: &CopyMetadata,
+    ) -> Result<()> {
+        let current = self.take_idle_writer().await?.close().await?;
+        let (copy, container) = tokio::task::spawn_blocking({
+            let checkpoint = metadata.checkpoint;
+            let upto = metadata.upto;
+            move || -> Result<_> {
+                let container = files.create_copy(&current)?;
+                Ok((
+                    CopyLog {
+                        files,
+                        current,
+                        checkpoint,
+                        upto,
+                    },
+                    container,
+                ))
+            }
+        })
+        .await
+        .map_err(|_| Error::Closed.uncertain())??;
+        let writer = AsyncPhysicalLogWriter::create_copy(
+            container,
+            metadata.starting_epoch,
+            metadata.starting,
+        )
+        .await?;
+        let mut state = self.state.lock().unwrap();
+        let mut disk = state.durable.take().ok_or(Error::Closed)?;
+        disk.head = writer.head();
+        disk.marked_end = writer.tail_position();
+        disk.reader = writer.reader();
+        disk.writer = Some(writer);
+        disk.copy = Some(copy);
+        disk.completed = None;
+        disk.preparing = None;
+        disk.pending_head = None;
+        disk.vector = metadata.vector.clone();
+        *state = Writer {
+            flushed_lsn: metadata.starting,
+            durable: Some(disk),
+            ..Writer::default()
+        };
+        Ok(())
+    }
+
+    pub(in crate::kernel) async fn rename_copy_log(&self) -> Result<()> {
+        let writer = self.take_idle_writer().await?;
+        let copy = self
+            .state
+            .lock()
+            .unwrap()
+            .durable
+            .as_mut()
+            .and_then(|disk| disk.copy.take())
+            .ok_or(Error::InvalidInput("missing V2 copy log"))?;
+        let container = writer.close().await?;
+        let (container, id) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let id = copy
+                .files
+                .replace(&copy.current, &container, copy.checkpoint, copy.upto)?;
+            Ok((container, id))
+        })
+        .await
+        .map_err(|_| Error::Closed.uncertain())??;
+        let writer = AsyncPhysicalLogWriter::resume(container, id).await?;
+        let mut state = self.state.lock().unwrap();
+        let disk = state.durable.as_mut().ok_or(Error::Closed)?;
+        disk.reader = writer.reader();
+        disk.writer = Some(writer);
+        Ok(())
+    }
+}
+
+impl LogFiles {
+    fn sync(&self) -> Result<()> {
+        File::open(self.current.parent().expect("replica log parent"))
+            .and_then(|dir| dir.sync_all())
+            .map_err(|e| Error::from(e).uncertain())
+    }
+
+    fn create(&self, path: &Path) -> Result<RvdWriter> {
+        Ok(RvdWriter::create_sparse(
+            path,
+            self.partition,
+            "V2",
+            256 << 20,
+            Geometry::default(),
+        )?)
+    }
+
+    fn lock(&self, path: &Path) -> Result<RvdWriter> {
+        let log = RvdWriter::resume(path, self.partition)?;
+        let master = log.master();
+        let created = String::from_utf16(&master.creation_directory)
+            .map_err(|_| Error::InvalidInput("invalid KTL creation path"))?;
+        // Promotion changes the alias, not the immutable RVD master blocks.
+        let name = Path::new(&created).file_name();
+        if !master.log_type.iter().copied().eq("V2".encode_utf16())
+            || !(name == self.copy.file_name()
+                || (path != self.copy && name == self.current.file_name()))
+        {
+            return Err(Error::InvalidInput("KTL replica log identity mismatch"));
+        }
+        Ok(log)
+    }
+
+    pub(in crate::kernel) fn open(
+        &self,
+        folder: &Path,
+        mode: OpenMode,
+    ) -> Result<(RvdWriter, Uuid)> {
+        let log = match mode {
+            OpenMode::New => {
+                if exists(folder)? || exists(&self.backup)? || exists(&self.copy)? {
+                    return Err(Error::InvalidInput("replica state already exists"));
+                }
+                let mut log = self.create(&self.current)?;
+                PhysicalLogWriter::bootstrap(&mut log, Uuid::new_v4())?;
+                log
+            }
+            OpenMode::Existing if !exists(&self.current)? && exists(&self.backup)? => {
+                // Interrupted between the two moves: roll back, never promote
+                // a staged copy merely because it contains an EndCheckpoint.
+                let log = self.lock(&self.backup)?;
+                let id = log.dedicated_stream(&self.backup)?;
+                // A concurrent publisher may have completed both moves
+                // between the first lookup and our acquisition of the old log.
+                if exists(&self.current)? {
+                    return Err(Error::InvalidInput("V2 log alias changed during recovery"));
+                }
+                PhysicalLogReader::new(log.recovered_logical_stream(id)?).recover()?;
+                fs::rename(&self.backup, &self.current)?;
+                self.sync()?;
+                log
+            }
+            OpenMode::Existing => self.lock(&self.current)?,
+            OpenMode::Invalid => return Err(Error::InvalidInput("invalid open mode")),
+        };
+        let stream = log.dedicated_stream(&self.current)?;
+        Ok((log, stream))
+    }
+
+    fn discard(&self, path: &Path) -> Result<()> {
+        if exists(path)? {
+            let log = self.lock(path)?;
+            if path == self.copy {
+                log.dedicated_stream_if_present(path)?;
+            } else {
+                log.dedicated_stream(path)?;
+            }
+            fs::remove_file(path)?;
+            self.sync()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn create_copy(&self, current: &RvdWriter) -> Result<RvdWriter> {
+        current.dedicated_stream(&self.current)?;
+        self.discard(&self.copy)?;
+        self.create(&self.copy)
+    }
+
+    pub(super) fn replace(
+        &self,
+        current: &RvdWriter,
+        copy: &RvdWriter,
+        checkpoint: i64,
+        upto: i64,
+    ) -> Result<Uuid> {
+        let id = copy.dedicated_stream(&self.copy)?;
+        let reader = PhysicalLogReader::new(copy.recovered_logical_stream(id)?);
+        let Recovery::Replay(plan) = reader.recover()? else {
+            return Err(Error::InvalidInput("removed V2 copy log"));
+        };
+        let info = plan.info();
+        if info.complete_checkpoint.is_some()
+            || info.checkpoint_lsn != checkpoint
+            || info.tail_lsn != upto
+            || reader
+                .read_previous(reader.end())?
+                .is_none_or(|r| r.position != info.end_checkpoint)
+        {
+            return Err(Error::InvalidInput("incomplete V2 copy checkpoint"));
+        }
+        current.dedicated_stream(&self.current)?;
+        self.discard(&self.backup)?;
+        fs::rename(&self.current, &self.backup)?;
+        self.sync()?;
+        fs::rename(&self.copy, &self.current).map_err(|e| Error::from(e).uncertain())?;
+        self.sync()?;
+        copy.check_dedicated(&self.current, id)
+            .map_err(|e| Error::from(e).uncertain())?;
+        Ok(id)
+    }
+
+    pub(in crate::kernel) fn delete(
+        &self,
+        current: &RvdWriter,
+        remove_state: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let stream = current.dedicated_stream(&self.current)?;
+        remove_state()?;
+        self.sync()?;
+        self.discard(&self.backup)?;
+        self.discard(&self.copy)?;
+        current.check_dedicated(&self.current, stream)?;
+        fs::remove_file(&self.current)?;
+        self.sync()
+    }
+}

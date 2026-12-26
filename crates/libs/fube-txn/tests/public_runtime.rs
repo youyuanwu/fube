@@ -180,7 +180,15 @@ impl IStateProvider2 for Provider {
             Ok(())
         })
     }
-    callback!(close, "close");
+    fn close(&self, _: Cancellation) -> ApiFuture<'_, ()> {
+        Box::pin(async move {
+            self.event("close");
+            if self.recovery.is_some() && self.id == 1 {
+                tokio::task::yield_now().await;
+            }
+            Ok(())
+        })
+    }
     fn abort(&self) {
         self.event("abort");
     }
@@ -429,7 +437,7 @@ type Created = Arc<
     Mutex<
         Option<
             oneshot::Sender<(
-                VolatileTransactionalReplicator,
+                Arc<TransactionalReplicator>,
                 NativeRuntimeIntegration,
                 PublicControl,
             )>,
@@ -449,7 +457,7 @@ struct Replica {
     native: NativeRuntimeIntegration,
     providers: Arc<Providers>,
     created: Created,
-    owner: Mutex<Option<VolatileTransactionalReplicator>>,
+    owner: Mutex<Option<Arc<TransactionalReplicator>>>,
     delegating: bool,
     settings: Settings,
 }
@@ -481,7 +489,7 @@ impl IStatefulServiceReplica for Replica {
         _: Cancellation,
     ) -> ApiFuture<'_, Box<dyn IPrimaryReplicator>> {
         Box::pin(async move {
-            mode.validate()?;
+            mode.validate_volatile()?;
             let partition: Arc<dyn IStatefulServicePartition> = match &self.access {
                 Some(access) => Arc::new(AccessPartition {
                     inner: partition,
@@ -489,7 +497,7 @@ impl IStatefulServiceReplica for Replica {
                 }),
                 None => partition,
             };
-            let owner = VolatileTransactionalReplicator::create(
+            let owner = TransactionalReplicator::create(
                 partition,
                 self.native.clone(),
                 ReplicationEndpointOptions {
@@ -500,9 +508,9 @@ impl IStatefulServiceReplica for Replica {
                 self.settings.clone(),
                 self.providers.clone(),
                 Arc::new(DataLoss(self.providers.events.clone())),
-                VolatileRuntimeSettings {
+                TransactionalReplicatorSettings {
                     work_folder: PathBuf::from("public-fixture"),
-                    ..VolatileRuntimeSettings::default()
+                    ..Default::default()
                 },
             )?;
             let inner = owner.replicator();
@@ -533,7 +541,7 @@ impl IStatefulServiceReplica for Replica {
 }
 struct Fixture {
     host: Arc<rap::Host>,
-    owner: VolatileTransactionalReplicator,
+    owner: Arc<TransactionalReplicator>,
     native: NativeRuntimeIntegration,
     providers: Arc<Providers>,
     control: PublicControl,
@@ -626,7 +634,7 @@ impl Fixture {
         }
     }
     async fn add(&self, name: &str) {
-        let root = self.owner.transactional_replicator();
+        let root = &self.owner;
         let tx = root.create_transaction().unwrap();
         let before = root.get_last_committed_sequence_number().unwrap();
         root.add(
@@ -661,7 +669,7 @@ impl Fixture {
         assert_eq!(root.get(name).unwrap().get_name(), name);
     }
     async fn write(&self, name: &str, markers: &[u8], bytes: usize) {
-        let root = self.owner.transactional_replicator();
+        let root = &self.owner;
         let id = self.provider(name).id;
         let tx = root.create_transaction().unwrap();
         let input = tx.clone();
@@ -694,7 +702,7 @@ impl Fixture {
         .await;
     }
     async fn dropped_commit(&self) {
-        let root = self.owner.transactional_replicator();
+        let root = &self.owner;
         let provider = self.provider("fabric:/public");
         let gate = Arc::new(ApplyGate::default());
         let release = ReleaseApply(gate.clone());
@@ -791,14 +799,7 @@ async fn default_volatile_runtime_reclaims_log_across_multiple_budgets() {
     let checkpoint = provider.completed.lock().unwrap().clone();
     assert!(checkpoint.len() > 42 && markers.starts_with(&checkpoint));
     drop(source.host);
-    until(|| {
-        source
-            .owner
-            .transactional_replicator()
-            .get_last_committed_sequence_number()
-            .is_err()
-    })
-    .await;
+    until(|| source.owner.get_last_committed_sequence_number().is_err()).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -812,7 +813,7 @@ async fn public_full_hierarchy_and_observer(delegating: bool) {
     let partition = uuid::Uuid::new_v4();
     let source = Fixture::start(partition, 1, ReplicaRole::Primary, delegating).await;
     source.configure(vec![]).await;
-    let root = source.owner.transactional_replicator();
+    let root = source.owner.clone();
     assert!(root.get_last_committed_sequence_number().unwrap() >= 1);
     source.add("fabric:/public").await;
     source.add("fabric:/public/absent").await;
@@ -886,17 +887,13 @@ async fn public_full_hierarchy_and_observer(delegating: bool) {
         *copied_child.state.lock().unwrap(),
         *child.state.lock().unwrap()
     );
-    let copied_all = target
-        .owner
-        .transactional_replicator()
-        .create_enumerator(false)
-        .unwrap();
+    let copied_all = target.owner.create_enumerator(false).unwrap();
     let mut copied_names = vec![];
     while copied_all.move_next().unwrap() {
         copied_names.push(copied_all.current().unwrap().0);
     }
     assert_eq!(copied_names, all_names);
-    assert!(target.owner.transactional_replicator().get_is_readable());
+    assert!(target.owner.get_is_readable());
     let events = target.providers.events.lock().unwrap().clone();
     let index = |event: &str| events.iter().position(|e| e == event).unwrap();
     assert!(index("fabric:/public:initialize") < index("fabric:/public:open"));
@@ -941,7 +938,7 @@ async fn public_full_hierarchy_and_observer(delegating: bool) {
     assert!(root.create_atomic_operation().is_err());
     assert!(root.create_atomic_redo_operation().is_err());
     assert!(root.restore(PathBuf::from("unsupported")).await.is_err());
-    assert!(OpenMode::Existing.validate().is_err());
+    assert!(OpenMode::Existing.validate_volatile().is_err());
     let remove = root.create_transaction().unwrap();
     root.remove(
         remove.clone(),
@@ -1108,7 +1105,7 @@ async fn public_controls_and_progress_error(delegating: bool) {
     )
     .await;
     let progress_error = incomplete.control.get_current_progress();
-    let root = incomplete.owner.transactional_replicator();
+    let root = incomplete.owner.clone();
     let transaction = root.create_transaction().unwrap();
     let fenced = root
         .add(

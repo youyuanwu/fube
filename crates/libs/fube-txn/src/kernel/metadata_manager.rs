@@ -6,7 +6,7 @@
 
 use super::{
     provider::{ProviderDirectory, ProviderMode, RegistryMetadata},
-    registry_codec::{Metadata, RegistryOperation},
+    registry_codec::{ApplyType, Metadata, RegistryOperation},
     status::Status,
 };
 use crate::{Error, IStateProvider2, LockContext, OperationContext, Result, Transaction};
@@ -194,7 +194,7 @@ impl MetadataManager {
         );
     }
 
-    fn directory(&self) -> Result<Arc<ProviderDirectory>> {
+    pub(super) fn directory(&self) -> Result<Arc<ProviderDirectory>> {
         self.directory
             .get()
             .and_then(Weak::upgrade)
@@ -596,15 +596,18 @@ impl MetadataManager {
             .rows
             .get_mut(&row.id)
             .ok_or_else(|| Status::InvalidParameter.error())?;
+        // Reuse the open object, not lifecycle LSNs from the displaced history.
         retained.mode = row.mode;
-        if row.mode == ProviderMode::DelayDelete {
-            retained.delete_lsn = row.delete_lsn;
-        }
+        retained.create_lsn = row.create_lsn;
+        retained.delete_lsn = row.delete_lsn;
         Ok(())
     }
-    pub(super) fn obsolete(&self, safe: i64) -> Vec<Metadata> {
-        self.rows()
-            .into_iter()
+    pub(super) fn obsolete(&self, safe: i64) -> Vec<i64> {
+        self.state
+            .lock()
+            .unwrap()
+            .rows
+            .values()
             .filter(|row| match row.mode {
                 ProviderMode::DelayDelete => row.delete_lsn < safe,
                 ProviderMode::Stale => {
@@ -616,6 +619,7 @@ impl MetadataManager {
                 }
                 ProviderMode::Active => false,
             })
+            .map(|row| row.id)
             .collect()
     }
     pub(super) fn retire(&self, id: i64) {
@@ -647,13 +651,20 @@ impl MetadataManager {
     pub(super) fn snapshot(&self) -> Vec<Metadata> {
         self.state.lock().unwrap().published.clone()
     }
-    pub(super) fn begin_copy(&self) {
+    pub(super) fn begin_copy(&self) -> Result<()> {
         let mut s = self.state.lock().unwrap();
+        if !s.inflight.is_empty() || !s.pending.is_empty() || !s.staged.is_empty() {
+            return Err(Status::InvalidOperation.error());
+        }
+        // StateManager.cpp:3592 reinitializes name locks. The same URI may
+        // belong to a different provider ID in the incoming checkpoint.
+        s.locks.clear();
         s.version = false;
         s.seen.clear();
         for row in s.rows.values_mut() {
             row.mode = ProviderMode::Stale;
         }
+        Ok(())
     }
     pub(super) fn accept_version(&self) -> Result<()> {
         let mut s = self.state.lock().unwrap();
@@ -678,6 +689,7 @@ impl MetadataManager {
                 if existing.name != row.name
                     || existing.type_name != row.type_name
                     || existing.parent != row.parent
+                    || existing.initialization != row.initialization
                 {
                     return Err(Status::InvalidParameter.error());
                 }
@@ -780,6 +792,54 @@ impl MetadataManager {
         directory.set_mode(op.id, ProviderMode::DelayDelete, None);
         Ok(())
     }
+
+    // StateManager.cpp:1957-2042. Undoing a delete restores the same instance,
+    // not the empty state installed when redoing an insert over a stale row.
+    pub(super) fn undo(
+        &self,
+        op: &RegistryOperation,
+        lsn: i64,
+        commit: i64,
+    ) -> Result<Option<Arc<dyn IStateProvider2>>> {
+        let directory = self.directory()?;
+        let mut state = self.state.lock().unwrap();
+        if state
+            .rows
+            .values()
+            .any(|row| row.mode == ProviderMode::Active && row.name == op.name && row.id != op.id)
+        {
+            return Err(Status::InvalidParameter.error());
+        }
+        let row = state
+            .rows
+            .get_mut(&op.id)
+            .filter(|row| row.name == op.name)
+            .ok_or_else(|| Status::InvalidParameter.error())?;
+        let entry = directory.entry(op.id)?;
+        if entry.mode != row.mode {
+            return Err(Status::InvalidOperation.error());
+        }
+        let restored = match op.kind {
+            ApplyType::Insert
+                if row.mode == ProviderMode::Active && [lsn, commit].contains(&row.create_lsn) =>
+            {
+                row.mode = ProviderMode::Stale;
+                None
+            }
+            ApplyType::Delete
+                if row.mode == ProviderMode::DelayDelete
+                    && [lsn, commit].contains(&row.delete_lsn) =>
+            {
+                row.mode = ProviderMode::Active;
+                row.delete_lsn = -1;
+                Some(entry.provider)
+            }
+            _ => return Err(Status::InvalidParameter.error()),
+        };
+        directory.set_mode(op.id, row.mode, None);
+        Ok(restored)
+    }
+
     pub(super) fn pending_provider(
         &self,
         row: &Metadata,
@@ -815,6 +875,8 @@ impl MetadataManager {
                 let directory = self.directory()?;
                 let provider = directory.entry(id)?.provider;
                 existing.mode = ProviderMode::Active;
+                existing.create_lsn = row.create_lsn;
+                existing.delete_lsn = -1;
                 directory.set_mode(id, ProviderMode::Active, None);
                 Some(provider)
             } else {

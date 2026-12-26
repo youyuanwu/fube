@@ -44,6 +44,7 @@ impl NamedStateStream {
 
 impl IOperationDataStream for NamedStateStream {
     fn get_next(&self, cancellation: Cancellation) -> ApiFuture<'_, Option<OperationData>> {
+        // An admitted child read must retain this exact stream through EOS.
         let named_stream = self.self_weak.upgrade().expect("shared named stream");
         own(Box::pin(async move {
             loop {
@@ -65,6 +66,9 @@ impl IOperationDataStream for NamedStateStream {
                     Some(data) => return named::encode_copy(id, &data).map(Some),
                     None => {
                         let mut cursor = named_stream.cursor.lock().expect("named stream poisoned");
+                        if cursor.disposed {
+                            return Err(Status::ObjectClosed.error());
+                        }
                         cursor.index += 1;
                         if cursor.index == cursor.streams.len() {
                             return Ok(None);
@@ -75,18 +79,17 @@ impl IOperationDataStream for NamedStateStream {
         }))
     }
     fn dispose(&self) -> Result<()> {
-        let mut cursor = self.cursor.lock().expect("named stream poisoned");
-        if cursor.disposed {
-            return Ok(());
-        }
+        let streams = {
+            let mut cursor = self.cursor.lock().expect("named stream poisoned");
+            cursor.disposed = true;
+            std::mem::take(&mut cursor.streams)
+        };
         let mut first_error = None;
-        for (_, stream) in &cursor.streams {
+        for (_, stream) in streams {
             if let Err(error) = stream.dispose() {
                 first_error.get_or_insert(error);
             }
         }
-        cursor.streams.clear();
-        cursor.disposed = true;
         first_error.map_or(Ok(()), Err)
     }
 }

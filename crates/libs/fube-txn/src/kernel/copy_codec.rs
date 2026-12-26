@@ -76,6 +76,13 @@ pub(crate) struct CopyContext {
     pub(crate) atomic_redo: i64,
 }
 impl CopyContext {
+    pub(super) fn is_brand_new(&self) -> bool {
+        self.vector.len() == 1
+            && self.vector[0].epoch.data_loss_number == 0
+            && self.vector[0].lsn == 0
+            && self.tail == 1
+    }
+
     pub(crate) fn volatile_null(ticks: i64) -> Self {
         let epoch = Epoch {
             data_loss_number: 0,
@@ -135,7 +142,10 @@ pub(crate) struct CopyHeader {
 }
 impl CopyHeader {
     pub(crate) fn encode(&self) -> Result<OperationData> {
-        if !matches!(self.stage, Stage::None | Stage::State | Stage::Log) {
+        if !matches!(
+            self.stage,
+            Stage::None | Stage::State | Stage::FalseProgress | Stage::Log
+        ) {
             return Err(unsupported("unsupported initial copy stage"));
         }
         let mut b = 1u32.to_le_bytes().to_vec();
@@ -151,7 +161,10 @@ impl CopyHeader {
         let stage = Stage::read(r.i32()?)?;
         let primary = r.i64()?;
         r.finish()?;
-        if !matches!(stage, Stage::None | Stage::State | Stage::Log) {
+        if !matches!(
+            stage,
+            Stage::None | Stage::State | Stage::FalseProgress | Stage::Log
+        ) {
             return Err(unsupported("copy initial stage"));
         }
         Ok(Self { stage, primary })
@@ -231,6 +244,19 @@ impl CopyMessage {
             CopyMessage::Log(payload) => payload.into_owned(),
             _ => Err(Status::NotImplemented.error()),
         }
+    }
+
+    pub(crate) fn decode_false_progress(data: &OperationData, tail: i64) -> Result<i64> {
+        let CopyMessage::FalseProgress(CopyPayload([bytes])) =
+            CopyMessage::<CopyPayload<'_>>::decode_borrowed(data)?
+        else {
+            return Err(invalid());
+        };
+        let target = i64::from_le_bytes(bytes.as_ref().try_into().map_err(|_| invalid())?);
+        if !(0..tail).contains(&target) {
+            return Err(Error::InvalidInput("invalid false-progress copy LSN"));
+        }
+        Ok(target)
     }
 }
 impl<'a> CopyMessage<CopyPayload<'a>> {
@@ -408,9 +434,7 @@ pub(crate) fn find_copy_mode(source: &CopyContext, target: &CopyContext) -> Resu
     if equal(s.last().unwrap(), t.last().unwrap()) && source.tail == target.tail {
         return Ok(CopyMode::None);
     }
-    let brand_new =
-        t.len() == 1 && t[0].epoch.data_loss_number == 0 && t[0].lsn == 0 && target.tail == 1;
-    if !brand_new
+    if !target.is_brand_new()
         && (s[i].epoch.data_loss_number != s.last().unwrap().epoch.data_loss_number
             || t[j].epoch.data_loss_number != t.last().unwrap().epoch.data_loss_number
             || source.head_epoch.data_loss_number > t[j].epoch.data_loss_number
@@ -487,8 +511,31 @@ mod tests {
     }
 
     #[test]
+    fn false_progress_requires_one_exact_cut_before_the_tail() {
+        let packet =
+            |segments: Vec<Vec<u8>>| CopyMessage::FalseProgress(segments).encode().unwrap();
+        let start = 5i64.to_le_bytes().to_vec();
+        assert_eq!(
+            CopyMessage::decode_false_progress(&packet(vec![start.clone()]), 6).unwrap(),
+            5
+        );
+        for malformed in [
+            packet(vec![]),
+            packet(vec![start.clone(), vec![]]),
+            packet(vec![vec![0; 7]]),
+            packet(vec![vec![0; 9]]),
+            packet(vec![(-1i64).to_le_bytes().to_vec()]),
+            packet(vec![6i64.to_le_bytes().to_vec()]),
+            packet(vec![7i64.to_le_bytes().to_vec()]),
+            CopyMessage::Log(vec![start]).encode().unwrap(),
+        ] {
+            assert!(CopyMessage::decode_false_progress(&malformed, 6).is_err());
+        }
+    }
+
+    #[test]
     fn typed_copy_header_and_metadata_keep_their_distinct_native_framing() {
-        for stage in [Stage::None, Stage::State, Stage::Log] {
+        for stage in [Stage::None, Stage::State, Stage::FalseProgress, Stage::Log] {
             let header = CopyHeader {
                 stage,
                 primary: -17,

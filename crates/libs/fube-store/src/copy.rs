@@ -4,6 +4,9 @@
 //! VolatileStoreCopyStream.h: protocol 2, separate ordered key and value
 //! buffers, with the copy operation byte at the end of the first buffer.
 
+mod persisted;
+pub(crate) use persisted::{CopyManager, StoreCopyStream};
+
 use crate::{
     codec::{Item, Kind, Value},
     transaction::check_cancel,

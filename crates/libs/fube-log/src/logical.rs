@@ -111,6 +111,22 @@ impl LogicalLogWriter<'_> {
         self.marked
     }
 
+    /// Read only the published logical prefix using the live writer index.
+    /// Buffered bytes and a head request awaiting a marker are invisible.
+    pub fn read_at(&self, position: u64, output: &mut [u8]) -> Result<usize> {
+        if self.failed {
+            return Err(ErrorKind::BrokenPipe.into());
+        }
+        read_logical(
+            self.id,
+            self.published_head,
+            self.marked,
+            position,
+            output,
+            |asn| self.writer.logical_block(self.id, asn),
+        )
+    }
+
     /// Requested head, including a change not yet published by a marked write.
     pub fn head_truncation_position(&self) -> Option<u64> {
         self.head
@@ -337,46 +353,68 @@ impl LogicalLogReader<'_> {
     }
 
     /// Read up to the marked end. Returns zero at EOF or before the retained head.
-    pub fn read_at(&self, mut position: u64, output: &mut [u8]) -> Result<usize> {
-        if self.head.is_some_and(|head| position < head) {
-            return Ok(0);
-        }
-        let mut copied = 0;
-        while position < self.tail && copied < output.len() {
-            let record = self
-                .stream
-                .read_inner(position + 1, ReadType::Containing, true)
-                .map_err(|error| {
-                    if error.kind() == ErrorKind::NotFound {
-                        invalid("missing KTL logical record")
-                    } else {
-                        error
-                    }
-                })?;
-            let next = self
-                .stream
-                .index
-                .asns
-                .range((Excluded(record.asn), Unbounded))
-                .next()
-                .map_or(self.tail, |(&asn, _)| (asn - 1).min(self.tail));
-            let block = LogicalBlock::decode(record, self.stream.id)?;
-            let offset = (position - block.start) as usize;
-            let bytes = block
-                .data
-                .get(offset..)
-                .filter(|data| !data.is_empty())
-                .ok_or_else(|| invalid("gap in KTL logical stream"))?;
-            let count = bytes
-                .len()
-                .min(output.len() - copied)
-                .min((next - position) as usize);
-            output[copied..copied + count].copy_from_slice(&bytes[..count]);
-            copied += count;
-            position += count as u64;
-        }
-        Ok(copied)
+    pub fn read_at(&self, position: u64, output: &mut [u8]) -> Result<usize> {
+        read_logical(
+            self.stream.id,
+            self.head,
+            self.tail,
+            position,
+            output,
+            |asn| {
+                let record = self
+                    .stream
+                    .read_inner(asn, ReadType::Containing, true)
+                    .map_err(|error| {
+                        if error.kind() == ErrorKind::NotFound {
+                            invalid("missing KTL logical record")
+                        } else {
+                            error
+                        }
+                    })?;
+                let next = self
+                    .stream
+                    .index
+                    .asns
+                    .range((Excluded(record.asn), Unbounded))
+                    .next()
+                    .map(|(&asn, _)| asn);
+                Ok((record, next))
+            },
+        )
     }
+}
+
+fn read_logical(
+    id: Uuid,
+    head: Option<u64>,
+    tail: u64,
+    mut position: u64,
+    output: &mut [u8],
+    read: impl Fn(u64) -> Result<(UserRecord, Option<u64>)>,
+) -> Result<usize> {
+    if head.is_some_and(|head| position < head) {
+        return Ok(0);
+    }
+    let mut copied = 0;
+    while position < tail && copied < output.len() {
+        let (record, next) = read(position + 1)?;
+        let next = next.map_or(tail, |asn| (asn - 1).min(tail));
+        let block = LogicalBlock::decode(record, id)?;
+        let offset = (position - block.start) as usize;
+        let bytes = block
+            .data
+            .get(offset..)
+            .filter(|data| !data.is_empty())
+            .ok_or_else(|| invalid("gap in KTL logical stream"))?;
+        let count = bytes
+            .len()
+            .min(output.len() - copied)
+            .min((next - position) as usize);
+        output[copied..copied + count].copy_from_slice(&bytes[..count]);
+        copied += count;
+        position += count as u64;
+    }
+    Ok(copied)
 }
 
 struct LogicalBlock {

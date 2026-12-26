@@ -8,22 +8,33 @@ use crate::{
     checkpoint::{MetadataManager, Record, VersionedItem},
     codec::Kind,
     transaction::check_cancel,
+    versions::DifferentialStoreComponent,
     Phase, State, StateSerializer, Store, VersionIndex,
 };
-use fube_txn::{Cancellation, Error, ReplicaRole, Result};
+use fube_txn::{Cancellation, Error, IVersionManager, OperationData, ReplicaRole, Result};
 use std::{collections::BTreeMap, sync::Arc};
 
 type Delta<K> = BTreeMap<K, VersionedItem<Arc<[u8]>>>;
 
-enum Stage<K> {
+enum Stage {
     Idle,
-    Prepared(i64, Delta<K>),
-    Performed(i64),
+    Prepared(i64),
+    Performed,
 }
 
 pub(crate) struct Disk<K> {
     manager: MetadataManager<K>,
-    stage: Stage<K>,
+    stage: Stage,
+    replacing: bool,
+}
+
+impl<K> Disk<K> {
+    pub(crate) fn check_idle(&self) -> Result<()> {
+        if !matches!(self.stage, Stage::Idle) {
+            return Err(Error::InvalidInput("TStore checkpoint in progress"));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -48,21 +59,26 @@ impl StateSerializer<Arc<[u8]>> for Serialized {
 }
 
 impl<K: Ord + Clone, V> State<K, V> {
-    pub(crate) fn prepare_disk(&mut self, lsn: i64) -> Result<()> {
-        let previous = self.checkpoint_lsn.ok_or(Error::Closed)?;
+    pub(crate) fn prepare_disk(
+        &mut self,
+        owner: &dyn IVersionManager,
+        id: i64,
+        lsn: i64,
+    ) -> Result<()> {
         let disk = self.disk.as_mut().ok_or(Error::Closed)?;
-        if lsn < 0 || matches!(disk.stage, Stage::Performed(_)) {
+        if matches!(disk.stage, Stage::Performed) {
             return Err(Error::InvalidInput("invalid TStore PrepareCheckpoint"));
         }
+        self.versions.prepare(owner, id, lsn)?;
+        disk.stage = Stage::Prepared(lsn);
+        Ok(())
+    }
+}
+
+impl<K: Ord + Clone> DifferentialStoreComponent<K> {
+    fn checkpoint_delta(&self) -> Result<Delta<K>> {
         let mut delta = BTreeMap::new();
-        for key in self.versions.current.keys() {
-            let Some(item) = self
-                .versions
-                .read(key, lsn)
-                .filter(|row| row.version > previous)
-            else {
-                continue;
-            };
+        for (key, item) in &self.current {
             let record = match (item.kind, item.memory_value()?) {
                 (Kind::Add, Some(value)) => Record::Inserted(value.clone()),
                 (Kind::Update, Some(value)) => Record::Updated(value.clone()),
@@ -77,18 +93,89 @@ impl<K: Ord + Clone, V> State<K, V> {
                 },
             );
         }
-        disk.stage = Stage::Prepared(lsn, delta);
-        Ok(())
+        Ok(delta)
     }
 }
 
 impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
+    pub(crate) async fn receive_file_copy(
+        &self,
+        data: Option<OperationData>,
+        cancel: Cancellation,
+    ) -> Result<()> {
+        let store = self.this.upgrade().ok_or(Error::Closed)?;
+        self.worker
+            .run(async move {
+                let (mut receiver, mut disk) = {
+                    let mut state = store.state.lock().unwrap();
+                    if !matches!(state.phase, Phase::ReceivingFiles(_)) {
+                        return Err(Error::InvalidInput("missing persisted TStore BeginCopy"));
+                    }
+                    let disk = state.disk.take().ok_or(Error::Closed)?;
+                    let Phase::ReceivingFiles(receiver) =
+                        std::mem::replace(&mut state.phase, Phase::Decoding)
+                    else {
+                        unreachable!()
+                    };
+                    (receiver, disk)
+                };
+                let result = (|| {
+                    check_cancel(&cancel)?;
+                    let directory = disk.manager.copy_directory()?;
+                    if let Some(data) = data {
+                        receiver.push(directory, data)?;
+                        return Ok(None);
+                    }
+                    let manifest = receiver.finish(directory)?;
+                    let items = disk.manager.install_copy(manifest)?;
+                    disk.replacing = true;
+                    Ok(Some(VersionIndex::new(items)))
+                })();
+                {
+                    let mut state = store.state.lock().unwrap();
+                    if !matches!(state.phase, Phase::Decoding) {
+                        return Err(Error::Closed);
+                    }
+                    state.disk = Some(disk);
+                    match result {
+                        Ok(None) => {
+                            state.phase = Phase::ReceivingFiles(receiver);
+                            return Ok(());
+                        }
+                        Err(error) => {
+                            state.phase = Phase::CopyFailed;
+                            drop(state);
+                            receiver.abort()?;
+                            return Err(error);
+                        }
+                        Ok(Some(versions)) => state.versions = versions,
+                    }
+                }
+                let rebuilt = store.notify_rebuilt().await;
+                let mut state = store.state.lock().unwrap();
+                if !matches!(state.phase, Phase::Decoding) {
+                    return Err(Error::Closed);
+                }
+                state.phase = Phase::CopyFailed;
+                if let Err(error) = rebuilt {
+                    state.versions = VersionIndex::new(Default::default());
+                    return Err(error);
+                }
+                let manager = &state.disk.as_ref().ok_or(Error::Closed)?.manager;
+                let snapshot = manager.copy_snapshot()?;
+                state.checkpoint_lsn = Some(snapshot.manifest.lsn);
+                state.copy_snapshot = Some(snapshot);
+                state.phase = Phase::Ready;
+                Ok(())
+            })
+            .await
+    }
+
     pub(crate) async fn disk_action(&self, action: Action, cancel: Cancellation) -> Result<()> {
         check_cancel(&cancel)?;
         let store = self.this.upgrade().ok_or(Error::Closed)?;
-        self.execution
-            .try_reserve()?
-            .run_owned(move || {
+        self.worker
+            .run(async move {
                 check_cancel(&cancel)?;
                 store.run_disk_action(action)
             })
@@ -116,6 +203,7 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
         state.disk = Some(Disk {
             manager,
             stage: Stage::Idle,
+            replacing: false,
         });
         state.phase = Phase::Recovering;
         Ok(())
@@ -128,15 +216,13 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
         let (mut disk, cold) = {
             let mut state = self.state.lock().unwrap();
             let cold = matches!(state.phase, Phase::Recovering);
-            if !cold && !state.ready() {
+            let removing = matches!(action, Action::Remove)
+                && matches!(state.phase, Phase::ReceivingFiles(_) | Phase::CopyFailed);
+            if !cold && !state.ready() && !removing {
                 return Err(Error::Closed);
             }
-            if matches!(action, Action::Remove)
-                && (state.role != ReplicaRole::None || !state.sessions.is_empty())
-            {
-                return Err(Error::InvalidInput(
-                    "TStore RemoveState requires a drained provider",
-                ));
+            if matches!(action, Action::Remove) && state.role != ReplicaRole::None {
+                return Err(Error::InvalidInput("TStore RemoveState requires Role None"));
             }
             let disk = state.disk.take().ok_or(Error::InvalidInput(
                 "TStore checkpoint operation in progress",
@@ -158,9 +244,16 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
 
     fn checkpoint_work(&self, disk: &mut Disk<K>, action: Action, cold: bool) -> Result<()> {
         match (action, cold, &disk.stage) {
-            (Action::Complete, true, Stage::Idle) => disk.manager.complete_checkpoint(),
+            (Action::Complete, true, Stage::Idle) => disk
+                .manager
+                .publish_checkpoint(self.worker.is_completing_copy())
+                .map(|_| ()),
             (Action::Recover, true, Stage::Idle) => {
-                disk.manager.recover_checkpoint()?;
+                if self.worker.is_removing_state() {
+                    disk.manager.recover_for_removal()?;
+                } else {
+                    disk.manager.recover_checkpoint()?;
+                }
                 let table = disk.manager.current()?;
                 let versions = VersionIndex::new(table.recovered_items(self.keys.as_ref())?);
                 let mut state = self.state.lock().unwrap();
@@ -169,23 +262,41 @@ impl<K: Ord + Clone + Send + Sync + 'static, V: 'static> Store<K, V> {
                 }
                 state.versions = versions;
                 state.checkpoint_lsn = Some(table.checkpoint_lsn());
+                state.copy_snapshot = Some(disk.manager.copy_snapshot()?);
                 state.phase = Phase::Ready;
                 Ok(())
             }
-            (Action::Perform, false, Stage::Prepared(lsn, delta)) => {
-                disk.manager.perform_checkpoint(*lsn, delta, &Serialized)?;
-                disk.stage = Stage::Performed(*lsn);
-                Ok(())
-            }
-            (Action::Complete, false, Stage::Performed(lsn)) => {
-                disk.manager.complete_checkpoint()?;
+            (Action::Perform, false, Stage::Prepared(lsn)) => {
+                let delta = {
+                    let frozen = self.state.lock().unwrap().versions.prepared()?;
+                    frozen.checkpoint_delta()?
+                };
+                disk.manager.perform_checkpoint(*lsn, &delta, &Serialized)?;
                 let owner = self.owner()?;
                 let mut state = self.state.lock().unwrap();
                 if !state.ready() {
                     return Err(Error::Closed);
                 }
-                state.checkpoint_lsn = Some(disk.manager.current()?.checkpoint_lsn());
-                state.versions.consolidate(owner.as_ref(), self.id, *lsn)?;
+                state.versions.consolidate(owner.as_ref(), self.id)?;
+                disk.stage = Stage::Performed;
+                Ok(())
+            }
+            (Action::Complete, false, Stage::Performed) => {
+                let output = disk.manager.publish_checkpoint(disk.replacing)?;
+                disk.replacing = false;
+                {
+                    let mut state = self.state.lock().unwrap();
+                    if !state.ready() {
+                        return Err(Error::Closed);
+                    }
+                    let table = disk.manager.current()?;
+                    if let Some(id) = output {
+                        state.versions.relocate(table, id)?;
+                    }
+                    state.checkpoint_lsn = Some(table.checkpoint_lsn());
+                    state.copy_snapshot = Some(disk.manager.copy_snapshot()?);
+                }
+                disk.manager.reap_retired()?;
                 disk.stage = Stage::Idle;
                 Ok(())
             }

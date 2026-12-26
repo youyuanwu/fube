@@ -1,7 +1,6 @@
 use super::*;
 use crate::{
     kernel::{
-        checkpoint_manager::CheckpointManager,
         log_manager::DurableLog,
         log_truncation_manager::LogTruncationManager,
         point_provider::{CallbackKind, CallbackPlan},
@@ -11,7 +10,7 @@ use crate::{
         AsyncPhysicalLogWriter, InformationEvent, PhysicalLogReader, PhysicalLogWriter, Recovery,
         StateManagerCheckpoint,
     },
-    VolatileLogSettings,
+    LogSettings,
 };
 use fube_log::{Geometry, RvdContainer, RvdWriter};
 use std::{fs, path::PathBuf};
@@ -25,14 +24,14 @@ impl Drop for File {
     }
 }
 
-async fn durable(role: ProcessingRole) -> (Arc<KernelManager>, Arc<PointProvider>, File) {
+async fn durable(role: ProcessingRole) -> (Arc<LoggingReplicator>, Arc<PointProvider>, File) {
     durable_with_size(role, 1 << 20).await
 }
 
 async fn durable_with_size(
     role: ProcessingRole,
     size: u64,
-) -> (Arc<KernelManager>, Arc<PointProvider>, File) {
+) -> (Arc<LoggingReplicator>, Arc<PointProvider>, File) {
     let id = Uuid::new_v4();
     let file = File(
         std::env::temp_dir().join(format!("kernel-{id}")),
@@ -59,6 +58,7 @@ async fn durable_with_size(
     };
     let files = StateManagerCheckpoint::recover(&file.0, id, 1, &plan).unwrap();
     let vector = plan.info().vector.clone();
+    let completed = crate::kernel::memory_log::Checkpoint::recovered(&reader, plan.info()).unwrap();
     let writer = AsyncPhysicalLogWriter::resume(container, file.2)
         .await
         .unwrap();
@@ -68,37 +68,39 @@ async fn durable_with_size(
     let registry = Registry::new(None, &providers).unwrap();
     let directory = ProviderDirectory::preinitialized(providers, Some(registry.clone())).unwrap();
     registry.metadata.bind(&directory);
-    let policy = LogTruncationManager::new(&VolatileLogSettings {
+    let policy = LogTruncationManager::new(&LogSettings {
         checkpoint_mb: 1,
         min_log_mb: 1,
         ..Default::default()
     })
     .unwrap();
     directory.set_local_callbacks(registry.clone());
-    let manager = KernelManager::established(
+    let manager = LoggingReplicator::established(
         directory,
         Arc::new(ControlledLower::new(2)),
         role,
         0,
         Arc::new(RetryRuntime::default()),
     );
+    manager.configure_checkpoints(policy);
     manager.log.install_durable(DurableLog {
         writer,
+        completed,
         registry,
         files,
-        checkpoints: CheckpointManager::new(&manager, policy),
+        checkpoints: manager.checkpoints().unwrap().clone(),
         vector,
         pending_head: None,
     });
     (manager, point, file)
 }
 
-async fn pressure(manager: &KernelManager, point: &PointProvider, key: i64, stabilize: bool) {
+async fn pressure(manager: &LoggingReplicator, point: &PointProvider, key: i64, stabilize: bool) {
     pressure_bytes(manager, point, key, stabilize, 530_000).await;
 }
 
 async fn pressure_bytes(
-    manager: &KernelManager,
+    manager: &LoggingReplicator,
     point: &PointProvider,
     key: i64,
     stabilize: bool,
@@ -126,7 +128,9 @@ async fn pressure_bytes(
     tx.dispose().unwrap();
 }
 
-async fn checkpoint(manager: &KernelManager) -> Arc<crate::kernel::processor::Activity> {
+async fn checkpoint(
+    manager: &LoggingReplicator,
+) -> Arc<crate::kernel::logging_replicator::Activity> {
     let tail = manager.tail();
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
@@ -153,9 +157,10 @@ async fn checkpoint(manager: &KernelManager) -> Arc<crate::kernel::processor::Ac
 #[tokio::test]
 async fn a_flush_covers_only_the_buffered_prefix_on_both_logs() {
     let (disk, _, _file) = durable(ProcessingRole::Secondary).await;
-    let memory = KernelManager::fresh(
+    let memory = LoggingReplicator::fresh(
         ProviderDirectory::preinitialized([], None).unwrap(),
         Arc::new(RetryRuntime::default()),
+        None,
     );
     memory.open_memory(512 * 1024).unwrap();
     memory.set_role(crate::ReplicaRole::ActiveSecondary);
@@ -306,7 +311,6 @@ async fn old_secondary_chain_waits_for_the_replicated_end_then_checkpoints() {
     assert!(manager
         .checkpoints()
         .unwrap()
-        .unwrap()
         .pending_checkpoint()
         .is_some());
     manager
@@ -375,6 +379,342 @@ async fn head_stays_before_the_completed_checkpoints_pending_begin_even_after_co
     })
     .unwrap();
     assert_eq!(redo, [(8, 12), (9, 12), (14, 14)]);
+}
+
+#[tokio::test]
+async fn durable_partial_copy_preserves_epoch_and_only_sends_the_missing_suffix() {
+    let (manager, point, _file) = durable(ProcessingRole::Primary).await;
+    let log = &manager.log.inner;
+    let fresh = log.copy_context(2, manager.tail()).unwrap();
+    let epoch = crate::Epoch {
+        data_loss_number: 1,
+        configuration_number: 2,
+    };
+    let marker = manager.update_epoch(epoch, 1, 9, 42).unwrap().unwrap();
+    manager.flush(Ok(()));
+    assert!(marker.result.wait().await.is_ok());
+    let mut records = log.pin_copy(1, manager.tail(), &fresh).unwrap().unwrap();
+    assert!(records.checkpoint().is_none());
+    let retained = log.copy_context(2, manager.tail()).unwrap();
+    pressure_bytes(&manager, &point, 1, true, 100_000).await;
+    let limit = (1024, 1 << 20);
+    let batch = records
+        .next_batch(manager.tail(), limit)
+        .await
+        .unwrap()
+        .unwrap();
+    let decoded = Record::decode_batch(&OperationData::new(batch).unwrap()).unwrap();
+    assert_eq!(decoded, [marker.node.record().clone()]);
+    assert!(records
+        .next_batch(manager.tail(), limit)
+        .await
+        .unwrap()
+        .is_none());
+    let mut suffix = log.pin_copy(1, manager.tail(), &retained).unwrap().unwrap();
+    assert!(suffix.checkpoint().is_none());
+    let mut copied = Vec::new();
+    while let Some(batch) = suffix.next_batch(manager.tail(), limit).await.unwrap() {
+        let decoded = Record::decode_batch(&OperationData::new(batch).unwrap()).unwrap();
+        copied.extend(decoded.iter().map(|r| r.lsn));
+    }
+    assert_eq!(copied, [1, 2, 3]);
+    let mut retained = log.copy_context(2, manager.tail()).unwrap();
+    assert!(log
+        .pin_copy(1, manager.tail(), &retained)
+        .unwrap()
+        .is_none());
+    // The first bounded disk read contains only covered operations. It
+    // must not look like EOS or hide an epoch at the shared tail.
+    let next_epoch = crate::Epoch {
+        configuration_number: 3,
+        ..epoch
+    };
+    let next = manager.update_epoch(next_epoch, 3, 9, 43).unwrap().unwrap();
+    manager.flush(Ok(()));
+    assert!(next.result.wait().await.is_ok());
+    let mut retry = log.pin_copy(1, manager.tail(), &retained).unwrap().unwrap();
+    let batch = retry
+        .next_batch(manager.tail(), limit)
+        .await
+        .unwrap()
+        .unwrap();
+    let decoded = Record::decode_batch(&OperationData::new(batch).unwrap()).unwrap();
+    assert_eq!(decoded, [next.node.record().clone()]);
+    retained.tail += 1;
+    let mut rollback = log.pin_copy(1, manager.tail(), &retained).unwrap().unwrap();
+    assert_eq!(rollback.false_progress(), Some(3));
+    let batch = rollback
+        .next_batch(manager.tail(), limit)
+        .await
+        .unwrap()
+        .unwrap();
+    let decoded = Record::decode_batch(&OperationData::new(batch).unwrap()).unwrap();
+    assert_eq!(decoded, [next.node.record().clone()]);
+    assert!(manager
+        .information(InformationEvent::Closed)
+        .unwrap()
+        .result
+        .wait()
+        .await
+        .is_ok());
+}
+
+async fn divergent_secondary() -> (Arc<LoggingReplicator>, Arc<PointProvider>, File) {
+    let (manager, point, file) = durable(ProcessingRole::Secondary).await;
+    let kinds = [
+        begin_kind(10, false, 1, 20),
+        op_kind(10, 1, 30),
+        begin_kind(11, false, 2, 40),
+        begin_kind(12, true, 3, 50),
+        RecordKind::End {
+            transaction_id: 10,
+            committed: true,
+        },
+        RecordKind::End {
+            transaction_id: 11,
+            committed: false,
+        },
+        begin_kind(13, false, 4, 80),
+        RecordKind::Barrier { last_stable_lsn: 3 },
+    ];
+    for mut kind in kinds {
+        let lsn = manager.tail() + 1;
+        if let RecordKind::Begin { undo, metadata, .. }
+        | RecordKind::Operation { undo, metadata, .. } = &mut kind
+        {
+            *undo = Some(PointProvider::payload(if lsn == 5 { 3 } else { 1 }, -lsn));
+            *metadata = Some(named::encode(7, Some(&PointProvider::payload(0, lsn))).unwrap());
+        }
+        manager.replay_decoded(Record { lsn, kind }).unwrap();
+    }
+    let epoch = crate::Epoch {
+        data_loss_number: 1,
+        configuration_number: 2,
+    };
+    let last = manager.update_epoch(epoch, 9, 2, 42).unwrap().unwrap();
+    manager.flush(Ok(()));
+    last.result.wait().await.as_ref().clone().unwrap();
+    assert_eq!(manager.epoch(), epoch);
+    assert_eq!(point.versions(1).len(), 2);
+    assert_eq!(point.versions(3).len(), 1);
+    (manager, point, file)
+}
+
+#[tokio::test]
+async fn durable_rollback_reverses_decisions_and_continues_both_reopened_chains() {
+    let (manager, point, file) = divergent_secondary().await;
+    let before = point.events().len();
+    manager.truncate_tail(4).await.unwrap();
+    assert_eq!(
+        (manager.tail(), manager.stable(), manager.version()),
+        (4, 4, 4)
+    );
+    assert_eq!(lsns(manager.map.pending()), [2, 4]);
+    assert!(manager.map.unstable().is_empty());
+    let context = manager.log.inner.copy_context(2, 4).unwrap();
+    assert_eq!(context.tail, 4);
+    assert_eq!(context.vector, crate::kernel::memory_log::zero_vector());
+    assert_eq!(manager.epoch(), context.vector[0].epoch);
+    assert!(point.versions(1).is_empty() && point.versions(3).is_empty());
+    let events = point.events();
+    let undo = &events[before..];
+    assert_eq!(undo.len(), 6);
+    for (index, operation, commit, transaction, key) in
+        [(0, 3, 6, 10, 1), (1, 2, 6, 10, 1), (4, 5, 5, 12, 3)]
+    {
+        assert_eq!(
+            undo[index],
+            PointEvent::Apply {
+                operation,
+                commit,
+                transaction,
+                key,
+                role: ApplyContext::SecondaryFalseProgress,
+                metadata: Some(PointProvider::payload(0, operation)),
+                value: -operation,
+            }
+        );
+    }
+    for (index, capture, transaction) in [(2, 4, 10), (3, 5, 10), (5, 6, 12)] {
+        assert_eq!(
+            undo[index],
+            PointEvent::Unlock {
+                capture,
+                transaction
+            }
+        );
+    }
+    for (transaction_id, committed) in [(10, true), (11, false)] {
+        manager
+            .replay_decoded(Record {
+                lsn: manager.tail() + 1,
+                kind: RecordKind::End {
+                    transaction_id,
+                    committed,
+                },
+            })
+            .unwrap();
+    }
+    manager
+        .information(InformationEvent::Closed)
+        .unwrap()
+        .result
+        .wait()
+        .await
+        .as_ref()
+        .clone()
+        .unwrap();
+    assert!(manager.map.pending().is_empty());
+    assert_eq!(point.versions(1).last().unwrap().value, 30);
+    assert_eq!(point.versions(1).last().unwrap().commit, 5);
+    assert!(manager.lower.attempts().is_empty());
+    let log = RvdWriter::resume(&file.0.join("log"), file.1).unwrap();
+    let reader = PhysicalLogReader::new(log.recovered_logical_stream(file.2).unwrap());
+    let Recovery::Replay(plan) = reader.recover().unwrap() else {
+        panic!()
+    };
+    assert_eq!(plan.info().tail_lsn, 6);
+    assert!(plan.info().pending.is_empty());
+    let mut redo = Vec::new();
+    plan.replay(|op| {
+        redo.push((op.lsn, op.commit_lsn));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(redo, [(2, 5), (3, 5)]);
+    assert_eq!(
+        reader
+            .records()
+            .filter(|r| matches!(
+                r.as_ref().unwrap().data,
+                crate::storage::RecordData::TruncateTail
+            ))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn durable_rollback_failure_drains_captures_and_never_cuts_the_log() {
+    for fail_apply in [true, false] {
+        let (manager, point, file) = divergent_secondary().await;
+        let before = point.events().len();
+        if fail_apply {
+            point.inject_apply(ApplyPlan::default());
+            point.inject_apply(ApplyPlan {
+                result: Err(Status::InvalidOperation.error()),
+                ..ApplyPlan::default()
+            });
+        } else {
+            point.inject_unlock(Err(Status::InvalidOperation.error()));
+        }
+        point.inject_unlock(Err(Status::InvalidParameter.error()));
+        code(manager.truncate_tail(4).await, Status::InvalidOperation);
+        let events = point.events();
+        let suffix = &events[before..];
+        assert_eq!(suffix.len(), if fail_apply { 3 } else { 4 });
+        assert!(suffix[2..].iter().all(|event| matches!(
+            event,
+            PointEvent::Unlock {
+                transaction: 10,
+                ..
+            }
+        )));
+        assert_eq!(point.versions(3).len(), 1);
+        assert_eq!(manager.faults.reported().len(), 1);
+        assert!(manager.faults.log_error().is_none());
+        assert!(manager.open_activity_gate().is_err());
+        let log = RvdWriter::resume(&file.0.join("log"), file.1).unwrap();
+        let reader = PhysicalLogReader::new(log.recovered_logical_stream(file.2).unwrap());
+        let Recovery::Replay(plan) = reader.recover().unwrap() else {
+            panic!()
+        };
+        assert_eq!(plan.info().tail_lsn, 9);
+        assert_eq!(plan.info().vector.len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn durable_rollback_rejects_unsettled_pinned_and_stable_history_before_apply() {
+    let (manager, point, _file) = divergent_secondary().await;
+    let before = point.events();
+    for target in [2, 9, 10] {
+        code(
+            manager.truncate_tail(target).await,
+            Status::InvalidOperation,
+        );
+    }
+    manager.set_role(crate::ReplicaRole::ActiveSecondary);
+    code(manager.truncate_tail(4).await, Status::InvalidOperation);
+    manager.set_role(crate::ReplicaRole::IdleSecondary);
+    let pin = manager
+        .log
+        .inner
+        .select_durable_copy(2, &crate::kernel::copy_codec::CopyContext::volatile_null(1))
+        .unwrap()
+        .unwrap();
+    assert!(manager.truncate_tail(4).await.is_err());
+    assert_eq!(point.events(), before);
+    assert!(!pin.read(pin.start).await.unwrap().is_empty());
+    drop(pin);
+    assert!(!manager.faults.is_closing());
+    manager
+        .replay_decoded(Record {
+            lsn: 10,
+            kind: begin_kind(14, true, 5, 100),
+        })
+        .unwrap();
+    code(manager.truncate_tail(4).await, Status::InvalidOperation);
+    assert_eq!(point.events(), before);
+    manager
+        .information(InformationEvent::Closed)
+        .unwrap()
+        .result
+        .wait()
+        .await
+        .as_ref()
+        .clone()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn durable_reader_pins_marked_history_until_release_without_stopping_writes() {
+    use crate::kernel::copy_codec::CopyContext;
+    let (manager, point, file) = durable_with_size(ProcessingRole::Primary, 8 << 20).await;
+    let log = &manager.log.inner;
+    let target = CopyContext::volatile_null(1);
+    let pin = log.select_durable_copy(1, &target).unwrap().unwrap();
+    let position = pin.start;
+    for key in 1..=6 {
+        pressure(&manager, &point, key, true).await;
+        if key % 2 == 0 {
+            checkpoint(&manager).await.processing.wait().await;
+        }
+    }
+    assert!(log.copy_context(1, manager.tail()).unwrap().head > 0);
+    let records = pin.read(position).await.unwrap();
+    assert_eq!(records[0].position, position);
+    assert_eq!(records.last().unwrap().next_position, pin.end);
+    assert!(records.iter().all(|r| r.lsn <= 1));
+    let latest = log.select_durable_copy(1, &target).unwrap().unwrap();
+    assert_eq!(latest.checkpoint.as_ref().unwrap().lsn, manager.tail());
+    assert!(latest.start > position);
+    drop(pin);
+    pressure(&manager, &point, 7, true).await;
+    assert!(latest.read(position).await.is_err());
+    assert!(latest.read(latest.start).await.is_ok());
+    assert!(manager
+        .information(InformationEvent::Closed)
+        .unwrap()
+        .result
+        .wait()
+        .await
+        .is_ok());
+    assert!(latest.read(latest.start).await.is_err());
+    let container = RvdWriter::resume(&file.0.join("log"), file.1).unwrap();
+    let reader = PhysicalLogReader::new(container.recovered_logical_stream(file.2).unwrap());
+    assert!(reader.start() > position && reader.start() <= latest.start);
+    reader.validate().unwrap();
 }
 
 #[tokio::test]
@@ -672,7 +1012,22 @@ async fn disk_failure_after_admission_skips_apply_and_waits_for_quorum_before_un
     let commit = tx.commit();
     manager.flush(Ok(()));
     let barrier = manager.barrier(0).unwrap();
-    manager.flush(Ok(()));
+    // The epoch joins the failing drain. Its callback waits for processing
+    // but the failed receipt goes to the fault path, not back to V1.
+    let epoch = crate::Epoch {
+        data_loss_number: 1,
+        configuration_number: 1,
+    };
+    manager.update_epoch_async(epoch, 3, 9).await.unwrap();
+    let marker = manager.records().pop().unwrap();
+    assert!(matches!(
+        marker.node.record().kind,
+        RecordKind::UpdateEpoch { .. }
+    ));
+    assert!(marker.processing.is_completed());
+    assert!(marker.flush.wait().await.is_err());
+    assert!(manager.faults.log_error().unwrap().is_uncertain());
+    assert!(manager.faults.is_closing());
     let activity = manager.activity(2);
     assert!(activity
         .flush

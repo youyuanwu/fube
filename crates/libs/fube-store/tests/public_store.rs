@@ -1,5 +1,5 @@
 use fube_data::{extensions::ReplicationEndpointOptions, Settings};
-use fube_rap_test_support::{Host, ReplicaSource};
+use fube_rap_test_support::{Host, ReplicaSource, ReplicaStart};
 use fube_runtime::{
     extensions::{
         NativeIntegrationProvider, NativeReplicaDescriptor, NativeReplicaSetConfiguration,
@@ -41,7 +41,7 @@ type Map = Store<i32, Vec<u8>>;
 type Created = Mutex<Option<oneshot::Sender<Opened>>>;
 
 struct Opened {
-    owner: VolatileTransactionalReplicator,
+    owner: Arc<TransactionalReplicator>,
     native: NativeRuntimeIntegration,
     buffers: Arc<CountingBuffers>,
 }
@@ -60,8 +60,18 @@ impl StateSerializer<Vec<u8>> for CountingBuffers {
 }
 
 type Handler = Arc<dyn IDictionaryChangeHandler<i32, Vec<u8>>>;
-struct Factory(NativeIntegrationProvider, Arc<Created>, Option<Handler>);
-struct Replica(NativeRuntimeIntegration, Arc<Created>, Option<Handler>);
+struct Factory(
+    NativeIntegrationProvider,
+    Arc<Created>,
+    Option<Handler>,
+    Option<std::path::PathBuf>,
+);
+struct Replica(
+    NativeRuntimeIntegration,
+    Arc<Created>,
+    Option<Handler>,
+    Option<std::path::PathBuf>,
+);
 struct ObservedFactory(StoreFactory<i32, Vec<u8>>, Handler);
 impl IStateProvider2Factory for ObservedFactory {
     fn create(&self, args: &FactoryArguments) -> Result<Arc<dyn IStateProvider2>> {
@@ -89,6 +99,7 @@ impl IStatefulServiceFactory for Factory {
             self.0.capture(partition, id)?,
             self.1.clone(),
             self.2.clone(),
+            self.3.clone(),
         )))
     }
 }
@@ -100,19 +111,28 @@ impl IStatefulServiceReplica for Replica {
         _: Cancellation,
     ) -> ApiFuture<'_, Box<dyn IPrimaryReplicator>> {
         Box::pin(async move {
-            mode.validate()?;
+            let settings = match &self.3 {
+                Some(folder) => TransactionalReplicatorSettings {
+                    work_folder: folder.clone(),
+                    storage: RuntimeStorage::Ktl(mode),
+                    ..Default::default()
+                },
+                None => {
+                    mode.validate_volatile()?;
+                    TransactionalReplicatorSettings {
+                        work_folder: "store-fixture".into(),
+                        ..Default::default()
+                    }
+                }
+            };
             let buffers = Arc::new(CountingBuffers::default());
-            let factory = StoreFactory::new(
-                TYPE.into(),
-                self.0.execution(),
-                Arc::new(Int32Serializer),
-                buffers.clone(),
-            );
+            let factory =
+                StoreFactory::new(TYPE.into(), Arc::new(Int32Serializer), buffers.clone());
             let factory: Arc<dyn IStateProvider2Factory> = match &self.2 {
                 Some(handler) => Arc::new(ObservedFactory(factory, handler.clone())),
                 None => Arc::new(factory),
             };
-            let owner = VolatileTransactionalReplicator::create(
+            let owner = TransactionalReplicator::create(
                 partition,
                 self.0.clone(),
                 ReplicationEndpointOptions {
@@ -126,10 +146,7 @@ impl IStatefulServiceReplica for Replica {
                 },
                 factory,
                 Arc::new(DataLoss),
-                VolatileRuntimeSettings {
-                    work_folder: "store-fixture".into(),
-                    ..Default::default()
-                },
+                settings,
             )?;
             let control = owner.into_service_replicator();
             self.1
@@ -157,7 +174,7 @@ impl IStatefulServiceReplica for Replica {
 
 struct Fixture {
     host: Arc<Host>,
-    owner: VolatileTransactionalReplicator,
+    owner: Arc<TransactionalReplicator>,
     native: NativeRuntimeIntegration,
     buffers: Arc<CountingBuffers>,
 }
@@ -173,17 +190,44 @@ impl Fixture {
         epoch: Epoch,
         handler: Option<Handler>,
     ) -> Self {
+        Self::start_with_settings(
+            partition,
+            id,
+            role,
+            epoch,
+            handler,
+            ReplicaStart::Volatile,
+            None,
+        )
+        .await
+    }
+    async fn start_with_settings(
+        partition: Uuid,
+        id: i64,
+        role: ReplicaRole,
+        epoch: Epoch,
+        handler: Option<Handler>,
+        start: ReplicaStart,
+        folder: Option<std::path::PathBuf>,
+    ) -> Self {
         let (send, recv) = oneshot::channel();
         let source = ReplicaSource {
             replica_id: id,
-            native_incarnation: id + 10,
+            native_incarnation: id + 10 + i64::from(start == ReplicaStart::Reopen),
             node_id: [id as u8; 16],
             node_instance: 1,
         };
-        let host = Host::start_source_at_epoch(partition, source, role, epoch, move |native| {
-            Box::new(Factory(native, Arc::new(Mutex::new(Some(send))), handler))
-        })
-        .await;
+        let (host, opened) =
+            Host::start_replica(partition, source, role, epoch, start, move |native| {
+                Box::new(Factory(
+                    native,
+                    Arc::new(Mutex::new(Some(send))),
+                    handler,
+                    folder,
+                ))
+            })
+            .await;
+        opened.unwrap();
         let Opened {
             owner,
             native,
@@ -197,7 +241,7 @@ impl Fixture {
         }
     }
     fn root(&self) -> Arc<dyn ITransactionalReplicator> {
-        self.owner.transactional_replicator()
+        self.owner.clone()
     }
     fn descriptor(&self, role: ReplicaRole) -> NativeReplicaDescriptor {
         let identity = self.native.identity();
@@ -256,7 +300,11 @@ impl Fixture {
     async fn primary(partition: Uuid) -> Self {
         let fixture = Self::start(partition, 1, ReplicaRole::Primary).await;
         fixture.configure(INITIAL, &[]).await;
-        let root = fixture.root();
+        fixture.add_store().await;
+        fixture
+    }
+    async fn add_store(&self) {
+        let root = self.root();
         let tx = root.create_transaction().unwrap();
         root.add(
             tx.clone(),
@@ -270,7 +318,6 @@ impl Fixture {
         .unwrap();
         assert!(root.get(NAME).is_err());
         commit(&tx).await;
-        fixture
     }
     fn store(&self) -> Arc<Map> {
         Map::get(self.root().as_ref(), NAME).unwrap()
@@ -379,7 +426,11 @@ async fn verify_checkpoint(replica: &Fixture, receipts: &Receipts, after: u8) {
     assert!(expected.next().is_none(), "checkpoint missing live keys");
 }
 
-async fn verify_replicas(replicas: [&Fixture; 3], epoch: Epoch, receipts: &Receipts) -> i64 {
+async fn verify_replicas<const N: usize>(
+    replicas: [&Fixture; N],
+    epoch: Epoch,
+    receipts: &Receipts,
+) -> i64 {
     let last = *receipts.commits.values().next_back().unwrap();
     let primary = replicas[0].root();
     let tail = tokio::time::timeout(Duration::from_secs(10), async {
@@ -407,7 +458,7 @@ async fn verify_replicas(replicas: [&Fixture; 3], epoch: Epoch, receipts: &Recei
         }
     })
     .await
-    .expect("three replicas did not converge");
+    .expect("replicas did not converge");
     for (index, replica) in replicas.iter().enumerate() {
         let root = replica.root();
         assert_eq!(
@@ -436,9 +487,90 @@ async fn verify_replicas(replicas: [&Fixture; 3], epoch: Epoch, receipts: &Recei
     tail
 }
 
+async fn swap_primary(
+    original: &Fixture,
+    target: &Fixture,
+    third: &Fixture,
+    initial: Epoch,
+    before: i64,
+    receipts: &Receipts,
+) {
+    use ReplicaRole::{ActiveSecondary, Primary};
+    let (reader, secondary_view) = target.begin();
+    secondary_view.set_read_isolation_level(ReadIsolationLevel::ReadRepeatable);
+    let denied = secondary_view
+        .contains_key(&1, None, Cancellation::default())
+        .await
+        .unwrap_err();
+    assert_eq!(denied.native_result_code() as u32, 0x80071c7c);
+    secondary_view.set_read_isolation_level(ReadIsolationLevel::Snapshot);
+    assert!(secondary_view
+        .contains_key(&1, None, Cancellation::default())
+        .await
+        .unwrap());
+    let peer = third.descriptor(ActiveSecondary);
+    let old = original.descriptor(Primary);
+    original
+        .host
+        .swap_primary(
+            ActiveSecondary,
+            configuration(SWAP, vec![target.descriptor(Primary), peer.clone()]),
+            membership(initial, &[target, third]),
+        )
+        .await
+        .expect("demote original primary");
+    third
+        .host
+        .change_epoch(SWAP)
+        .await
+        .expect("advance remaining secondary");
+    target
+        .host
+        .swap_primary(
+            Primary,
+            membership(SWAP, &[original, third]),
+            configuration(initial, vec![old, peer]),
+        )
+        .await
+        .expect("promote caught-up secondary");
+    target.configure(SWAP, &[original, third]).await;
+    // ChangeRole does not release the old snapshot or turn it into a primary transaction.
+    assert!(secondary_view
+        .contains_key(&1, None, Cancellation::default())
+        .await
+        .unwrap());
+    let rebound = target
+        .store()
+        .create_or_find_transaction(reader.clone())
+        .unwrap();
+    assert_eq!(rebound.read_isolation_level(), ReadIsolationLevel::Snapshot);
+    assert!(rebound
+        .add(99, vec![1], None, Cancellation::default())
+        .await
+        .is_err());
+    reader.dispose().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while target.root().get_last_stable_sequence_number().unwrap() <= before {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("promotion did not establish without application writes");
+    verify_replicas([target, original, third], SWAP, receipts).await;
+    let (tx, view) = original.begin();
+    assert_eq!(
+        view.add(99, vec![99], None, Cancellation::default())
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotPrimary
+    );
+    tx.dispose().unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn three_replicas_reclaim_across_primary_swap_and_replacement_copy() {
-    use ReplicaRole::{ActiveSecondary, IdleSecondary, Primary};
+    use ReplicaRole::IdleSecondary;
     let partition = Uuid::new_v4();
     let original = Fixture::primary(partition).await;
     let target = Fixture::start(partition, 2, IdleSecondary).await;
@@ -456,63 +588,7 @@ async fn three_replicas_reclaim_across_primary_swap_and_replacement_copy() {
     for replica in [&original, &target, &third] {
         verify_checkpoint(replica, &receipts, 0).await;
     }
-    let (reader, secondary_view) = target.begin();
-    assert!(secondary_view
-        .contains_key(&1, None, Cancellation::default())
-        .await
-        .unwrap());
-    let peer = third.descriptor(ActiveSecondary);
-    let old = original.descriptor(Primary);
-    original
-        .host
-        .swap_primary(
-            ActiveSecondary,
-            configuration(SWAP, vec![target.descriptor(Primary), peer.clone()]),
-            membership(initial, &[&target, &third]),
-        )
-        .await
-        .expect("demote original primary");
-    third
-        .host
-        .change_epoch(SWAP)
-        .await
-        .expect("advance remaining secondary");
-    target
-        .host
-        .swap_primary(
-            Primary,
-            membership(SWAP, &[&original, &third]),
-            configuration(initial, vec![old, peer]),
-        )
-        .await
-        .expect("promote caught-up secondary");
-    target.configure(SWAP, &[&original, &third]).await;
-    assert!(secondary_view
-        .contains_key(&1, None, Cancellation::default())
-        .await
-        .is_err());
-    assert!(target
-        .store()
-        .create_or_find_transaction(reader.clone())
-        .is_err());
-    reader.dispose().unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while target.root().get_last_stable_sequence_number().unwrap() <= before {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("promotion did not establish without application writes");
-    verify_replicas([&target, &original, &third], SWAP, &receipts).await;
-    let (tx, view) = original.begin();
-    assert_eq!(
-        view.add(99, vec![99], None, Cancellation::default())
-            .await
-            .unwrap_err()
-            .kind(),
-        ErrorKind::NotPrimary
-    );
-    tx.dispose().unwrap();
+    swap_primary(&original, &target, &third, initial, before, &receipts).await;
 
     write_batch(&target, &mut receipts, 43..=84).await;
     verify_replicas([&target, &original, &third], SWAP, &receipts).await;
@@ -1422,7 +1498,6 @@ async fn retained_provider_replaces_its_copy_image_and_fences_an_aborted_transfe
     // live replica or asking V2 to publish an incomplete transfer.
     let factory = StoreFactory::new(
         TYPE.into(),
-        source.native.execution(),
         Arc::new(Int32Serializer),
         Arc::new(BufferSerializer),
     );
@@ -1434,6 +1509,7 @@ async fn retained_provider_replaces_its_copy_image_and_fences_an_aborted_transfe
             replica_id: 2,
             state_provider_id: 42,
             initialization_parameters: None,
+            worker: Default::default(),
         })
         .unwrap();
     retained

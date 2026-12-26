@@ -57,6 +57,26 @@ impl CheckpointFiles {
         &self.path
     }
 
+    pub(crate) fn check_directory(&self, directory: &Path) -> Result<()> {
+        let current = directory.symlink_metadata()?;
+        let locked = self.directory.metadata()?;
+        if !current.is_dir() || (current.dev(), current.ino()) != (locked.dev(), locked.ino()) {
+            return Err(Error::InvalidInput("replica work directory changed"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn clean_for_removal(&self, directory: &Path) -> Result<()> {
+        self.check_directory(directory)?;
+        for path in [self.temporary()?, self.current()?, self.backup()?]
+            .into_iter()
+            .flatten()
+        {
+            self.remove(path)?;
+        }
+        Ok(())
+    }
+
     /// Reject further work after an uncertain mutation.
     pub fn check(&self) -> Result<()> {
         if self.failed {

@@ -1,12 +1,15 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-//! DifferentialStoreComponent.h:116-228 and ConsolidationManager.h:537-625.
-//! Only the current and previous versions stay in the differential index.
+//! Store.h:1799-1864,4265-4286, DifferentialStoreComponent.h:116-228 and
+//! ConsolidationManager.h:130-169,537-625,1072-1100.
 
-use crate::codec::Item;
+use crate::codec::{Item, Kind, Value};
 use fube_txn::{EnumerationCompletionResult, Error, IVersionManager, Result};
 use std::{collections::BTreeMap, sync::Arc};
+
+// Constants::DefaultNumberOfDeltasTobeConsolidated.
+pub(crate) const CONSOLIDATION_THRESHOLD: usize = 3;
 
 struct Snapshot<K> {
     rows: BTreeMap<K, Item>,
@@ -22,14 +25,37 @@ impl<K> Default for Snapshot<K> {
     }
 }
 
-struct Snapshots<K> {
+struct SnapshotContainer<K> {
     by_visibility: BTreeMap<i64, Snapshot<K>>,
 }
 
-pub(crate) struct VersionIndex<K> {
-    pub current: BTreeMap<K, Item>,
+#[derive(Clone)]
+pub(crate) struct DifferentialStoreComponent<K> {
+    pub(crate) current: BTreeMap<K, Item>,
     previous: BTreeMap<K, Item>,
-    snapshots: Snapshots<K>,
+    highest: i64,
+}
+
+impl<K> Default for DifferentialStoreComponent<K> {
+    fn default() -> Self {
+        Self {
+            current: BTreeMap::new(),
+            previous: BTreeMap::new(),
+            highest: 0,
+        }
+    }
+}
+
+struct ConsolidationManager<K> {
+    consolidated: BTreeMap<K, Item>,
+    deltas: Vec<BTreeMap<K, Item>>,
+    frozen: Option<Arc<DifferentialStoreComponent<K>>>,
+}
+
+pub(crate) struct VersionIndex<K> {
+    differential: DifferentialStoreComponent<K>,
+    consolidation: ConsolidationManager<K>,
+    snapshots: SnapshotContainer<K>,
     count: usize,
 }
 
@@ -38,9 +64,13 @@ impl<K: Ord + Clone> VersionIndex<K> {
     pub fn new(current: BTreeMap<K, Item>) -> Self {
         Self {
             count: current.len(),
-            current,
-            previous: BTreeMap::new(),
-            snapshots: Snapshots {
+            differential: DifferentialStoreComponent::default(),
+            consolidation: ConsolidationManager {
+                consolidated: current,
+                deltas: Vec::new(),
+                frozen: None,
+            },
+            snapshots: SnapshotContainer {
                 by_visibility: BTreeMap::new(),
             },
         }
@@ -50,7 +80,7 @@ impl<K: Ord + Clone> VersionIndex<K> {
         self.count
     }
 
-    pub fn snapshot(&self, visibility: i64) -> Option<&BTreeMap<K, Item>> {
+    fn snapshot(&self, visibility: i64) -> Option<&BTreeMap<K, Item>> {
         self.snapshots
             .by_visibility
             .get(&visibility)
@@ -58,6 +88,25 @@ impl<K: Ord + Clone> VersionIndex<K> {
     }
 
     pub fn read(&self, key: &K, visibility: i64) -> Option<&Item> {
+        self.differential
+            .read(key, visibility)
+            .or_else(|| self.snapshot(visibility)?.get(key))
+            .or_else(|| self.consolidation.frozen.as_ref()?.read(key, visibility))
+            .or_else(|| self.consolidation.read(key, visibility))
+    }
+
+    pub fn key_sources(&self, visibility: i64) -> impl Iterator<Item = &BTreeMap<K, Item>> {
+        let manager = &self.consolidation;
+        std::iter::once(&self.differential.current)
+            .chain(self.snapshot(visibility))
+            .chain(manager.frozen.iter().map(|delta| &delta.current))
+            .chain(&manager.deltas)
+            .chain(std::iter::once(&manager.consolidated))
+    }
+}
+
+impl<K: Ord + Clone> DifferentialStoreComponent<K> {
+    fn read(&self, key: &K, visibility: i64) -> Option<&Item> {
         self.current
             .get(key)
             .filter(|row| row.version <= visibility)
@@ -66,11 +115,62 @@ impl<K: Ord + Clone> VersionIndex<K> {
                     .get(key)
                     .filter(|row| row.version <= visibility)
             })
-            .or_else(|| self.snapshot(visibility)?.get(key))
+    }
+
+    fn add(
+        &mut self,
+        owner: &dyn IVersionManager,
+        id: i64,
+        snapshots: &mut SnapshotContainer<K>,
+        key: K,
+        item: Item,
+    ) -> Result<()> {
+        if let Some(current) = self.current.get(&key) {
+            if current.version > item.version {
+                return Err(Error::InvalidInput("regressing TStore version"));
+            }
+            if current.version < item.version {
+                if let Some(previous) = self.previous.get(&key) {
+                    snapshots.preserve(owner, id, &key, previous, current.version)?;
+                }
+                self.previous.insert(key.clone(), current.clone());
+            }
+        }
+        self.highest = self.highest.max(item.version);
+        self.current.insert(key, item);
+        Ok(())
+    }
+
+    // DifferentialStoreComponent.h:232-302. Same-commit writes share a
+    // single version, so later undo callbacks for that key are duplicates.
+    fn undo(&mut self, key: &K, commit: i64, kind: Kind) -> Result<bool> {
+        let previous = self.previous.get(key).filter(|row| row.version == commit);
+        let Some(item) =
+            previous.or_else(|| self.current.get(key).filter(|row| row.version == commit))
+        else {
+            return Ok(false);
+        };
+        if item.kind != kind && !(kind == Kind::Update && item.kind == Kind::Add) {
+            return Err(Error::InvalidInput("TStore undo modification mismatch"));
+        }
+        if previous.is_some() {
+            self.previous.remove(key);
+        } else if let Some(old) = self.previous.remove(key) {
+            self.current.insert(key.clone(), old);
+        } else {
+            self.current.remove(key);
+        }
+        Ok(true)
+    }
+
+    fn exceeds(&self, lsn: i64) -> bool {
+        // After rollback highest is an upper bound. Only a checkpoint
+        // below that bound needs to inspect the remaining active rows.
+        self.highest > lsn && self.current.values().any(|row| row.version > lsn)
     }
 }
 
-impl<K: Ord + Clone> Snapshots<K> {
+impl<K: Ord + Clone> SnapshotContainer<K> {
     fn reap(&mut self, owner: &dyn IVersionManager, id: i64) -> Result<()> {
         // V2 emits a notification only for the first (provider, VSN)
         // registration. If another caller owns it, recheck that exact VSN.
@@ -116,7 +216,15 @@ impl<K: Ord + Clone> Snapshots<K> {
             // the successor, never this item (even if the successor is a delete).
             for vsn in readers.range(old.version..next) {
                 let snapshot = self.by_visibility.entry(*vsn).or_default();
-                snapshot.rows.insert(key.clone(), old.clone());
+                // Consolidating older deltas can visit the same VSN after
+                // the differential has already retained a newer version.
+                if snapshot
+                    .rows
+                    .get(key)
+                    .is_none_or(|row| row.version < old.version)
+                {
+                    snapshot.rows.insert(key.clone(), old.clone());
+                }
             }
         }
         Ok(())
@@ -132,56 +240,183 @@ impl<K: Ord + Clone> VersionIndex<K> {
         item: Item,
     ) -> Result<()> {
         self.snapshots.reap(owner, id)?;
-        let current = self.current.get(&key);
+        let current = self.read(&key, i64::MAX);
         let present = current.is_some_and(|row| row.value.is_some());
-        if let Some(current) = current {
-            if current.version > item.version {
-                return Err(Error::InvalidInput("regressing TStore version"));
-            }
-            // Repeated writes at the same End LSN replace only the current row.
-            if current.version < item.version {
-                if let Some(previous) = self.previous.get(&key) {
-                    self.snapshots
-                        .preserve(owner, id, &key, previous, current.version)?;
-                }
-                self.previous.insert(key.clone(), current.clone());
-            }
+        if current.is_some_and(|row| row.version > item.version) {
+            return Err(Error::InvalidInput("regressing TStore version"));
         }
         let live = item.value.is_some();
-        self.current.insert(key, item);
+        self.differential
+            .add(owner, id, &mut self.snapshots, key, item)?;
         self.count = self.count + usize::from(live) - usize::from(present);
         Ok(())
     }
 
-    pub fn prepare(&self, lsn: i64) -> Arc<[Item]> {
-        self.current
-            .iter()
-            .filter_map(|(key, row)| {
-                if row.version <= lsn {
-                    Some(row)
-                } else {
-                    self.read(key, lsn)
+    pub fn undo(
+        &mut self,
+        key: &K,
+        commit: i64,
+        kind: Kind,
+    ) -> Result<Option<(Kind, Option<Value>)>> {
+        let live = self
+            .differential
+            .current
+            .get(key)
+            .is_some_and(|row| row.value.is_some());
+        if !self.differential.undo(key, commit, kind)? {
+            return Ok(None);
+        }
+        let restored = self.read(key, i64::MAX).and_then(|row| row.value.clone());
+        let change = match (live, restored.is_some()) {
+            (true, false) => Kind::Remove,
+            (true, true) => Kind::Update,
+            (false, true) => Kind::Add,
+            (false, false) => return Ok(None),
+        };
+        Ok(Some((change, restored)))
+    }
+
+    pub fn finish_undo(&mut self, change: Kind) {
+        match change {
+            Kind::Add => self.count += 1,
+            Kind::Remove => self.count -= 1,
+            Kind::Update => {}
+        }
+    }
+
+    pub fn prepare(&mut self, owner: &dyn IVersionManager, id: i64, lsn: i64) -> Result<()> {
+        // V2 fences Apply at BeginCheckpoint. Never rotate a future commit
+        // into an earlier checkpoint.
+        let frozen = &mut self.consolidation.frozen;
+        if lsn < 0
+            || self.differential.exceeds(lsn)
+            || frozen.as_ref().is_some_and(|d| d.exceeds(lsn))
+        {
+            return Err(Error::InvalidInput("TStore checkpoint precedes Apply"));
+        }
+        if let Some(previous) = frozen {
+            // Double Prepare after an abandoned checkpoint. Merge in version
+            // order, preserving both components if a retention query fails.
+            let mut merged = previous.as_ref().clone();
+            for (key, current) in &self.differential.current {
+                for item in self
+                    .differential
+                    .previous
+                    .get(key)
+                    .into_iter()
+                    .chain([current])
+                {
+                    merged.add(owner, id, &mut self.snapshots, key.clone(), item.clone())?;
                 }
-            })
-            .filter(|item| item.value.is_some())
+            }
+            *previous = Arc::new(merged);
+            self.differential = DifferentialStoreComponent::default();
+        } else {
+            *frozen = Some(Arc::new(std::mem::take(&mut self.differential)));
+        }
+        Ok(())
+    }
+
+    pub fn prepared(&self) -> Result<Arc<DifferentialStoreComponent<K>>> {
+        self.consolidation
+            .frozen
+            .clone()
+            .ok_or(Error::InvalidInput("missing TStore PrepareCheckpoint"))
+    }
+
+    pub fn consolidate(&mut self, owner: &dyn IVersionManager, id: i64) -> Result<()> {
+        self.snapshots.reap(owner, id)?;
+        self.consolidation
+            .consolidate(owner, id, &mut self.snapshots)
+    }
+
+    // Only the consolidated winners move. Snapshots and outstanding reads
+    // retain their original immutable file until they release it.
+    pub fn relocate(
+        &mut self,
+        table: &crate::checkpoint::MetadataTable<K>,
+        output: u32,
+    ) -> Result<()> {
+        for (key, version, file, reference) in table.merged_values(output) {
+            let value = self
+                .consolidation
+                .consolidated
+                .get_mut(key)
+                .filter(|item| item.version == version)
+                .and_then(|item| item.value.as_mut())
+                .ok_or(Error::InvalidInput("merged TStore version mismatch"))?;
+            value.relocate(file, reference);
+        }
+        Ok(())
+    }
+
+    /// Ordered volatile copy or Rebuild image; exclude post-Prepare Apply.
+    pub fn checkpoint_image(&self) -> Arc<[Item]> {
+        let manager = &self.consolidation;
+        if manager.deltas.is_empty() {
+            return manager.consolidated.values().cloned().collect();
+        }
+        let mut rows = BTreeMap::new();
+        for component in std::iter::once(&manager.consolidated).chain(&manager.deltas) {
+            rows.extend(component.iter());
+        }
+        rows.into_values()
+            .filter(|row| row.value.is_some())
             .cloned()
             .collect()
     }
+}
 
-    pub fn consolidate(&mut self, owner: &dyn IVersionManager, id: i64, lsn: i64) -> Result<()> {
-        self.snapshots.reap(owner, id)?;
-        // Apply may have advanced the differential after Prepare. Only fold
-        // versions whose successor is covered by this checkpoint.
-        for (key, previous) in &self.previous {
-            let next = self.current[key].version;
-            if next <= lsn {
-                self.snapshots.preserve(owner, id, key, previous, next)?;
+impl<K: Ord + Clone> ConsolidationManager<K> {
+    fn read(&self, key: &K, visibility: i64) -> Option<&Item> {
+        self.deltas
+            .iter()
+            .rev()
+            .chain([&self.consolidated])
+            .find_map(|rows| rows.get(key).filter(|row| row.version <= visibility))
+    }
+
+    fn consolidate(
+        &mut self,
+        owner: &dyn IVersionManager,
+        id: i64,
+        snapshots: &mut SnapshotContainer<K>,
+    ) -> Result<()> {
+        let frozen = self
+            .frozen
+            .as_ref()
+            .ok_or(Error::InvalidInput("missing TStore PrepareCheckpoint"))?;
+        for (key, old) in &frozen.previous {
+            snapshots.preserve(owner, id, key, old, frozen.current[key].version)?;
+        }
+        let merge = self.deltas.len() + 1 >= CONSOLIDATION_THRESHOLD;
+        if merge {
+            for (index, delta) in self.deltas.iter().chain([&frozen.current]).enumerate() {
+                for (key, next) in delta {
+                    let old = self.deltas[..index]
+                        .iter()
+                        .rev()
+                        .chain([&self.consolidated])
+                        .find_map(|rows| rows.get(key));
+                    if let Some(old) = old.filter(|row| row.version < next.version) {
+                        snapshots.preserve(owner, id, key, old, next.version)?;
+                    }
+                }
             }
         }
-        self.previous
-            .retain(|key, _| self.current[key].version > lsn);
-        self.current
-            .retain(|_, item| item.version > lsn || item.value.is_some());
+        self.deltas
+            .push(Arc::unwrap_or_clone(self.frozen.take().unwrap()).current);
+        if merge {
+            for delta in self.deltas.drain(..) {
+                for (key, item) in delta {
+                    if item.value.is_some() {
+                        self.consolidated.insert(key, item);
+                    } else {
+                        self.consolidated.remove(&key);
+                    }
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -271,23 +506,113 @@ mod tests {
     }
 
     #[test]
+    fn false_progress_removes_only_the_matching_version_and_preserves_pinned_history() {
+        let reader = Reader::default();
+        let mut index = VersionIndex::new(BTreeMap::new());
+        for version in [3, 6, 8] {
+            index.apply(&reader, 7, 1, item(1, version)).unwrap();
+        }
+        assert!(index.undo(&1, 6, Kind::Remove).is_err());
+        assert_eq!(index.read(&1, 6).unwrap().version, 6);
+        assert_eq!(
+            index.undo(&1, 6, Kind::Update).unwrap().unwrap().0,
+            Kind::Update
+        );
+        assert!(index.undo(&1, 6, Kind::Update).unwrap().is_none());
+        assert_eq!(index.read(&1, i64::MAX).unwrap().version, 8);
+        assert!(index.read(&1, 6).is_none());
+        assert_eq!(index.read(&1, 5).unwrap().version, 3);
+        assert!(index.prepare(&reader, 7, 7).is_err());
+        index.apply(&reader, 7, 2, item(2, 10)).unwrap();
+        let (change, _) = index.undo(&2, 10, Kind::Update).unwrap().unwrap();
+        index.finish_undo(change);
+        assert!(index.prepare(&reader, 7, 7).is_err());
+        index.prepare(&reader, 7, 9).unwrap();
+        index.consolidate(&reader, 7).unwrap();
+        assert_eq!(index.count(), 1);
+        assert_eq!(index.read(&1, 5).unwrap().version, 3);
+    }
+
+    #[test]
     fn consolidation_keeps_post_prepare_successors_out_of_the_copy() {
         let reader = Reader::default();
         let mut index = VersionIndex::new(BTreeMap::new());
         index.apply(&reader, 7, 1, item(1, 3)).unwrap();
-        let prepared = index.prepare(4);
+        index.prepare(&reader, 7, 4).unwrap();
         let mut delete = item(1, 6);
         delete.kind = Kind::Remove;
         delete.value = None;
         index.apply(&reader, 7, 1, delete).unwrap();
-        index.consolidate(&reader, 7, 4).unwrap();
-        assert_eq!(prepared[0].version, 3);
+        index.consolidate(&reader, 7).unwrap();
+        assert_eq!(index.checkpoint_image()[0].version, 3);
         assert_eq!(index.read(&1, 5).unwrap().version, 3);
         assert!(!reader.notified.load(Ordering::SeqCst));
-        index.consolidate(&reader, 7, 7).unwrap();
-        assert!(index.current.is_empty());
+        index.prepare(&reader, 7, 7).unwrap();
+        index.consolidate(&reader, 7).unwrap();
+        assert!(index.checkpoint_image().is_empty());
+        assert!(!reader.notified.load(Ordering::SeqCst));
+        index.prepare(&reader, 7, 8).unwrap();
+        index.consolidate(&reader, 7).unwrap();
+        assert!(reader.notified.load(Ordering::SeqCst));
         assert_eq!(index.read(&1, 5).unwrap().version, 3);
         assert!(index.read(&1, 6).is_none());
-        assert!(index.prepare(7).is_empty());
+        assert!(index.checkpoint_image().is_empty());
+    }
+
+    #[test]
+    fn double_prepare_preserves_the_newest_pinned_version_across_consolidation() {
+        let reader = Reader::default();
+        let mut index = VersionIndex::new([(1, item(1, 1))].into());
+        for version in [2, 3] {
+            index.apply(&reader, 7, 1, item(1, version)).unwrap();
+            index.prepare(&reader, 7, version).unwrap();
+            index.consolidate(&reader, 7).unwrap();
+        }
+        index.apply(&reader, 7, 1, item(1, 4)).unwrap();
+        index.prepare(&reader, 7, 4).unwrap();
+        for version in [5, 6, 7] {
+            index.apply(&reader, 7, 1, item(1, version)).unwrap();
+        }
+        index.prepare(&reader, 7, 8).unwrap();
+        assert_eq!(index.read(&1, 5).unwrap().version, 5);
+        index.apply(&reader, 7, 1, item(1, 9)).unwrap();
+        index.consolidate(&reader, 7).unwrap();
+        assert_eq!(index.read(&1, 5).unwrap().version, 5);
+        assert_eq!(index.read(&1, i64::MAX).unwrap().version, 9);
+        assert_eq!(index.checkpoint_image()[0].version, 7);
+        assert_eq!(index.count(), 1);
+    }
+
+    #[test]
+    fn sparse_prepare_does_not_compare_or_clone_consolidated_keys() {
+        use std::sync::atomic::AtomicUsize;
+        static ACCESSES: AtomicUsize = AtomicUsize::new(0);
+        #[derive(Eq, PartialEq)]
+        struct Key(u32);
+        impl Clone for Key {
+            fn clone(&self) -> Self {
+                ACCESSES.fetch_add(1, Ordering::Relaxed);
+                Self(self.0)
+            }
+        }
+        impl Ord for Key {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                ACCESSES.fetch_add(1, Ordering::Relaxed);
+                self.0.cmp(&other.0)
+            }
+        }
+        impl PartialOrd for Key {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        let reader = Reader::default();
+        let mut index = VersionIndex::new((0..4096).map(|k| (Key(k), item(1, 1))).collect());
+        index.apply(&reader, 7, Key(103), item(1, 2)).unwrap();
+        ACCESSES.store(0, Ordering::Relaxed);
+        index.prepare(&reader, 7, 3).unwrap();
+        assert_eq!(ACCESSES.load(Ordering::Relaxed), 0);
+        assert_eq!(index.prepared().unwrap().current.len(), 1);
+        assert_eq!(index.count(), 4096);
     }
 }

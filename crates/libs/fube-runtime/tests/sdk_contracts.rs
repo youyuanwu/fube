@@ -173,7 +173,7 @@ impl IStatefulServiceReplica for Replica {
         _: Cancellation,
     ) -> ApiFuture<'_, Box<dyn IPrimaryReplicator>> {
         Box::pin(async move {
-            mode.validate()?;
+            mode.validate_volatile()?;
             let _ = partition.get_partition_information()?;
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(Box::new(Control(AtomicUsize::new(0))) as Box<dyn IPrimaryReplicator>)

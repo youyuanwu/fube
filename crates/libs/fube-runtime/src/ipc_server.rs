@@ -85,6 +85,7 @@ impl RuntimeServer {
             .map_err(native_error)?;
         for kind in [
             RapAction::ReplicaOpen,
+            RapAction::StatefulServiceReopen,
             RapAction::ReplicaClose,
             RapAction::UpdateService,
             RapAction::UpdateConfiguration,
@@ -140,6 +141,7 @@ pub(crate) enum RapCall {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RapAction {
     ReplicaOpen,
+    StatefulServiceReopen,
     ReplicaClose,
     UpdateService,
     UpdateConfiguration,
@@ -155,6 +157,7 @@ impl RapAction {
     pub(crate) fn action(self) -> &'static str {
         match self {
             Self::ReplicaOpen => "ReplicaOpen",
+            Self::StatefulServiceReopen => "StatefulServiceReopen",
             Self::ReplicaClose => "ReplicaClose",
             Self::UpdateService => "ProxyUpdateServiceDescription",
             Self::UpdateConfiguration => "UpdateConfiguration",

@@ -277,6 +277,16 @@ impl Owner {
             _ => None,
         };
         let (work, boundary) = control.work(current, self.queue.progress().assigned);
+        if matches!(target, Some(ReplicaRole::Primary | ReplicaRole::None)) {
+            if let Some(sender) = &mut self.context_sender {
+                sender.cancel();
+                sender.discard_cancelled(&self.shared.disposal);
+                if sender.busy() {
+                    return Ok(());
+                }
+                self.context_sender = None;
+            }
+        }
         if current == ReplicaRole::Primary && target.is_some() {
             if target == Some(ReplicaRole::None)
                 && (self.primary.replay_running() || self.jobs.busy())

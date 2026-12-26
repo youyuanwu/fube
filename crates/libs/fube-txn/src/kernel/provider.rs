@@ -10,9 +10,9 @@
 use super::{
     checkpoint::await_all,
     copy::NamedStateStream,
+    logging_replicator::{LoggingReplicator, ProcessingRole},
     named,
     operation_processor::FaultState,
-    processor::{KernelManager, ProcessingRole},
     status::Status,
     transaction::own,
     transaction_manager::{Operation, Write},
@@ -45,7 +45,7 @@ pub enum ProviderMode {
     Active,
     /// Removed but retained until safe cleanup.
     DelayDelete,
-    /// Local replacement-copy state, not a checkpoint row.
+    /// Retained after replacement copy or false progress, not a checkpoint row.
     Stale,
 }
 
@@ -123,7 +123,7 @@ pub(crate) struct ProviderDirectory {
     self_weak: Weak<Self>,
     pub(crate) entries: Mutex<BTreeMap<StateProviderId, ProviderEntry>>,
     pub(crate) faults: Arc<FaultState>,
-    manager: Mutex<Option<Weak<KernelManager>>>,
+    manager: Mutex<Option<Weak<LoggingReplicator>>>,
     role: Mutex<ProcessingRole>,
     registry: Option<Arc<dyn RegistryCallbacks>>,
     local: Mutex<Option<Arc<dyn LocalStateCallbacks>>>,
@@ -213,11 +213,14 @@ impl ProviderDirectory {
             .published
             .clone()
     }
-    pub(crate) fn bind(&self, manager: Weak<KernelManager>, role: ProcessingRole) {
+    pub(super) fn restore_checkpoint_metadata(&self, metadata: Vec<RegistryMetadata>) {
+        self.checkpoint.lock().unwrap().published = metadata;
+    }
+    pub(crate) fn bind(&self, manager: Weak<LoggingReplicator>, role: ProcessingRole) {
         *self.manager.lock().expect("directory binding poisoned") = Some(manager);
         *self.role.lock().expect("directory role poisoned") = role;
     }
-    fn manager(&self) -> Result<Arc<KernelManager>> {
+    pub(super) fn manager(&self) -> Result<Arc<LoggingReplicator>> {
         self.manager
             .lock()
             .expect("directory binding poisoned")
@@ -429,13 +432,22 @@ impl IStateProviderManager for ProviderDirectory {
     ) -> ApiFuture<'_, Option<Arc<dyn OperationContext>>> {
         if !matches!(
             context,
-            ApplyContext::PrimaryRedo | ApplyContext::SecondaryRedo | ApplyContext::RecoveryRedo
+            ApplyContext::PrimaryRedo
+                | ApplyContext::SecondaryRedo
+                | ApplyContext::RecoveryRedo
+                | ApplyContext::SecondaryFalseProgress
         ) {
             return Box::pin(async { Err(Status::NotImplemented.error()) });
         }
         // Native primed metadata has the same fields as this checked envelope;
         // provider contents never enter the record/processor interpretation.
         let routed = (|| {
+            if context == ApplyContext::SecondaryFalseProgress
+                && crate::ITransactionManager::get_role(self.manager()?.as_ref())
+                    != ReplicaRole::IdleSecondary
+            {
+                return Err(Status::InvalidOperation.error());
+            }
             let metadata = metadata.ok_or(Error::InvalidInput("missing named Apply metadata"))?;
             let (provider, metadata) = named::decode(&metadata)?;
             if provider == 0 {

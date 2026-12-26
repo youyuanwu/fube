@@ -41,6 +41,7 @@ fube-rap-test-support = { path = "./crates/libs/fube-rap-test-support" }
 fube-data = { path = "./crates/libs/fube-data" }
 fube-log = { path = "./crates/libs/fube-log" }
 fube-txn = { path = "./crates/libs/fube-txn" }
+fube-store = { path = "./crates/libs/fube-store" }
 fube-hosting = { path = "./crates/libs/fube-hosting" }
 fube-local-host = { path = "./crates/libs/fube-local-host" }
 fube-node = { path = "./crates/libs/fube-node" }

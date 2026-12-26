@@ -1,30 +1,85 @@
-//! Supported ordinary volatile service composition over one lower replicator.
+//! Service composition over one lower replicator.
 //! Native construction/lifecycle authority: TransactionalReplicator.cpp:257–459
 //! and StateManager.cpp:103–179 at the crate's pinned source. This module is a
 //! FUBE ADAPTATION for SDK construction, not a second control or logging engine.
 
 use crate::{
-    kernel::{
-        registry::RegistrySettings,
-        runtime::{ReplicaRuntime, RuntimeConfig, RuntimeStorage},
-    },
-    Error, IDataLossHandler, IStateProvider2Factory, IStatefulServicePartition,
-    ITransactionalReplicator, Result,
+    kernel::{registry::RegistrySettings, transactional_replicator::RuntimeConfig},
+    Error, IDataLossHandler, IStateProvider2Factory, IStatefulServicePartition, OpenMode, Result,
+    TransactionalReplicator,
 };
 use fube_data::{extensions::ReplicationEndpointOptions, Settings};
-use fube_runtime::extensions::NativeRuntimeIntegration;
+use fube_runtime::extensions::{CallLane, CallOrigin, ExecutionRuntime, NativeRuntimeIntegration};
 use fube_runtime::IPrimaryReplicator;
-use std::{path::PathBuf, sync::Arc};
+use std::{future::Future, path::PathBuf, sync::Arc, time::Duration};
 
-/// Native MB-based checkpoint/truncation policy for the volatile log.
+/// Worker supplied by the State Manager for blocking provider work, including
+/// synchronous transaction admission. Standalone storage has no service runtime.
+#[derive(Clone, Default)]
+pub struct ProviderWorker {
+    pub(crate) execution: Option<ExecutionRuntime>,
+    pub(crate) removing_state: bool,
+    pub(crate) completing_copy: bool,
+}
+
+impl std::fmt::Debug for ProviderWorker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderWorker").finish_non_exhaustive()
+    }
+}
+
+impl ProviderWorker {
+    /// True only for providers opened from a durable RemovingState marker.
+    /// Their checkpoint files may already be partially removed.
+    pub fn is_removing_state(&self) -> bool {
+        self.removing_state
+    }
+
+    /// True for cold CompleteCheckpoint after copy-log promotion. The previous
+    /// provider checkpoint belongs to a different log and may have a higher LSN.
+    pub fn is_completing_copy(&self) -> bool {
+        self.completing_copy
+    }
+
+    /// Run owned work off the caller's reactor. Hosted work remains subject
+    /// to the service's admission, callback deadline and disposal supervision.
+    pub async fn run<T: Send + 'static>(
+        &self,
+        work: impl Future<Output = Result<T>> + Send + 'static,
+    ) -> Result<T> {
+        let Some(execution) = &self.execution else {
+            let runtime = tokio::runtime::Handle::current();
+            return tokio::task::spawn_blocking(move || runtime.block_on(work))
+                .await
+                .map_err(|_| Error::Closed.uncertain())?;
+        };
+        // Role None can arrive under a retained native callback. Recursively
+        // reserving that lane would fail before RemoveState could run.
+        let permit = if execution.is_current_entry() && ExecutionRuntime::is_cleanup_entry() {
+            execution
+                .reserve(
+                    CallLane::Provider,
+                    CallOrigin::default(),
+                    Duration::from_secs(30),
+                    true,
+                )?
+                .with_deadline(execution.current_deadline()?)?
+        } else {
+            execution.try_reserve()?
+        };
+        permit.run_future(work).await
+    }
+}
+
+/// Native MB-based checkpoint/truncation policy shared by memory and KTL logs.
 ///
 /// Explicit Rust defaults retain 50 MiB for both thresholds and factors 2/4.
 /// Native SF instead derives a 25 MiB minimum from a 50 MiB checkpoint when
 /// its minimum is unspecified. The finite Rust log may fill first: no checkpoint or preferential
 /// admission progress is promised at allocation exhaustion. The default
-/// [`VolatileRuntimeSettings`] instead uses 1 MiB thresholds with an 8 MiB log.
+/// [`TransactionalReplicatorSettings`] instead uses 1 MiB thresholds with an 8 MiB log.
 #[derive(Clone, Debug)]
-pub struct VolatileLogSettings {
+pub struct LogSettings {
     /// Checkpoint interval in MiB (1 through 1024).
     pub checkpoint_mb: u64,
     /// Minimum retained log size in MiB (1 through 1024).
@@ -34,7 +89,7 @@ pub struct VolatileLogSettings {
     /// Native writer throttle multiplier; greater than truncate_factor.
     pub throttle_factor: u64,
 }
-impl Default for VolatileLogSettings {
+impl Default for LogSettings {
     fn default() -> Self {
         Self {
             checkpoint_mb: 50,
@@ -45,48 +100,60 @@ impl Default for VolatileLogSettings {
     }
 }
 
-/// Explicit Rust allocation/profile settings, not native allocator equivalence.
-#[derive(Clone, Debug)]
-pub struct VolatileRuntimeSettings {
+/// Select the replica's log and state-provider persistence together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuntimeStorage {
     /// Ordinary shared log allocation budget, 512 KiB through 16 MiB.
     ///
     /// Default: 8 MiB. Logical and physical records share it; there are no
     /// protected End, Barrier, epoch or maintenance pools.
-    pub memory_bytes: usize,
-    /// Provider Initialize work-folder root; this runtime does not persist a log.
+    Memory(usize),
+    /// Dedicated KTL log. `New` creates a fresh primary or idle secondary;
+    /// `Existing` requires intact state and never falls back to creation.
+    /// For persisted services pass the mode supplied to the replica's Open.
+    Ktl(OpenMode),
+}
+
+/// V2 settings for [`TransactionalReplicator::create`].
+#[derive(Clone, Debug)]
+pub struct TransactionalReplicatorSettings {
+    /// Defaults to an 8 MiB memory log and volatile providers.
+    pub storage: RuntimeStorage,
+    /// Application work directory assigned by the runtime.
     ///
-    /// The host must provide a suitable per-replica location for its provider.
+    /// V2 derives the replica and provider subdirectories. Volatile replicas
+    /// supply the resulting path to Initialize without creating it.
     pub work_folder: PathBuf,
     /// Defaults to 1 MiB checkpoint and minimum log, with native factors 2/4.
     /// Explicit settings are not rescaled when the allocation budget changes.
-    pub log: VolatileLogSettings,
+    pub log: LogSettings,
 }
-impl Default for VolatileRuntimeSettings {
+impl Default for TransactionalReplicatorSettings {
     fn default() -> Self {
         Self {
-            memory_bytes: 8 * 1024 * 1024,
+            storage: RuntimeStorage::Memory(8 * 1024 * 1024),
             work_folder: PathBuf::new(),
-            log: VolatileLogSettings {
+            log: LogSettings {
                 checkpoint_mb: 1,
                 min_log_mb: 1,
-                ..VolatileLogSettings::default()
+                ..LogSettings::default()
             },
         }
     }
 }
 
-/// Volatile transactional service owner and its public composite.
+/// Service construction and public composite.
 ///
 /// Construct during the stateful replica's `open` callback with the runtime-
-/// issued native binding. Retain this owner in that service replica through
+/// issued native binding. Retain the returned `Arc` in that service replica through
 /// native Close/Abort; return [`Self::into_service_replicator`] as the canonical
 /// `IPrimaryReplicator`. The composite delegates lower-first Open/role/Close/Abort
 /// and owns the upper lifecycle; one normally constructed lower remains authority.
 ///
-/// [`Self::transactional_replicator`] exposes ordinary transactions and primary
+/// [`crate::ITransactionalReplicator`] exposes ordinary transactions and primary
 /// Add/GetOrAdd/Get/Remove/enumeration using the supplied provider factory. The
-/// initial registry is empty; normal null-context Full Build constructs copied
-/// providers through that same factory. No test-only provider or Host is needed
+/// factory constructs providers during registration, KTL recovery or replica
+/// Build. No test-only provider or Host is needed
 /// by an SDK consumer. Provider payload/rollback semantics remain its obligation.
 ///
 /// Direct synchronous second/later `Transaction::add_operation` requires the
@@ -96,15 +163,16 @@ impl Default for VolatileRuntimeSettings {
 /// internally. Observer Drop is not rollback; explicit transaction Dispose
 /// releases native retained registry locks, including after read-only commit.
 ///
-/// Atomic/redo-only execution, managed/false-progress formats, persisted recovery,
-/// restore, backup and change-handler products are explicitly unsupported.
+/// Persisted Build supports Full and Partial copy on fresh and reopened idle
+/// secondaries. Reopened replicas also support None and false-progress copy.
+/// Providers must handle `ApplyContext::SecondaryFalseProgress` for
+/// discarded commits above the stable and checkpoint frontiers.
+/// KTL replicas can change primary through a planned swap or surviving-quorum
+/// promotion under runtime direction. Atomic/redo-only execution, managed formats, restore,
+/// backup and change-handler products are explicitly unsupported.
 /// This is source-derived offline integration, not executed native-binary,
 /// mixed-native or collection-product qualification.
-#[derive(Clone)]
-pub struct VolatileTransactionalReplicator {
-    runtime: Arc<ReplicaRuntime>,
-}
-impl VolatileTransactionalReplicator {
+impl TransactionalReplicator {
     /// Create the callback-ready composition; application readiness awaits native
     /// Open/bootstrap/role or copy completion and native partition access.
     ///
@@ -112,7 +180,8 @@ impl VolatileTransactionalReplicator {
     /// integration, not manufactured membership. `settings` are the existing
     /// lower finite queue/capture settings. The factory is mandatory, including
     /// on empty replicas. Invalid upper settings reject before lower creation.
-    /// An empty work-folder root is invalid; the runtime does not create directories.
+    /// Supply the assigned application work directory. KTL creates replica
+    /// files during Open, not construction. Volatile Open creates no directories.
     pub fn create(
         partition: Arc<dyn IStatefulServicePartition>,
         native: NativeRuntimeIntegration,
@@ -120,51 +189,44 @@ impl VolatileTransactionalReplicator {
         settings: Settings,
         factory: Arc<dyn IStateProvider2Factory>,
         data_loss: Arc<dyn IDataLossHandler>,
-        config: VolatileRuntimeSettings,
-    ) -> Result<Self> {
-        if !(512 * 1024..=16 * 1024 * 1024).contains(&config.memory_bytes)
-            || config.work_folder.as_os_str().is_empty()
-        {
-            return Err(Error::InvalidInput(
-                "invalid volatile runtime allocation/work folder",
-            ));
+        config: TransactionalReplicatorSettings,
+    ) -> Result<Arc<Self>> {
+        if config.work_folder.as_os_str().is_empty() {
+            return Err(Error::InvalidInput("missing application work directory"));
         }
-        Ok(Self {
-            runtime: ReplicaRuntime::create(
-                partition,
-                native,
-                endpoint,
-                settings,
-                RuntimeConfig {
-                    log_settings: config.log,
-                    registry: Some(RegistrySettings {
-                        factory,
-                        metadata: vec![],
-                    }),
-                    providers: vec![],
-                    work_folder: config.work_folder,
-                    storage: RuntimeStorage::Memory(config.memory_bytes),
-                    data_loss,
-                },
-            )?,
-        })
-    }
-
-    /// Obtain the existing transaction/provider registry facade.
-    ///
-    /// Retain the service owner as documented above; this handle alone does not
-    /// replace its native lifecycle ownership or grant partition access.
-    pub fn transactional_replicator(&self) -> Arc<dyn ITransactionalReplicator> {
-        self.runtime.owner.clone()
+        match config.storage {
+            RuntimeStorage::Memory(bytes) if !(512 * 1024..=16 * 1024 * 1024).contains(&bytes) => {
+                return Err(Error::InvalidInput("invalid volatile log allocation"));
+            }
+            RuntimeStorage::Ktl(mode) => mode.validate()?,
+            RuntimeStorage::Memory(_) => {}
+        }
+        Self::create_with_config(
+            partition,
+            native,
+            endpoint,
+            settings,
+            RuntimeConfig {
+                log_settings: config.log,
+                registry: Some(RegistrySettings {
+                    factory,
+                    metadata: vec![],
+                }),
+                providers: vec![],
+                work_folder: config.work_folder,
+                storage: config.storage,
+                data_loss,
+            },
+        )
     }
 
     /// Obtain the actual public composite common/primary control returned by
     /// service Open. No lower engine/data or execution accessor is exposed.
     pub fn replicator(&self) -> Arc<dyn IPrimaryReplicator> {
-        self.runtime.composite()
+        self.composite()
     }
     /// Box the same composite for the stateful service's Open return contract.
     pub fn into_service_replicator(&self) -> Box<dyn IPrimaryReplicator> {
-        Box::new((*self.runtime.composite()).clone())
+        Box::new((*self.composite()).clone())
     }
 }

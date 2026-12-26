@@ -4,9 +4,9 @@
 //! One logging primary generation. LoggingReplicatorImpl.cpp:611-672,989-1245.
 use super::{
     group_commit_manager::GroupCommitManager,
+    logging_replicator::{Activity, LoggingReplicator},
     map::RecordNode,
     operation_processor::FaultState,
-    processor::{Activity, KernelManager},
     record::Record,
     runtime_lower::RuntimeLower,
 };
@@ -30,7 +30,7 @@ impl PrimaryElection {
     pub(super) async fn establish(
         &self,
         logging: &Arc<RuntimeLower>,
-        manager: &Arc<KernelManager>,
+        manager: &Arc<LoggingReplicator>,
     ) -> Result<Option<Arc<Activity>>> {
         let mut established = self.established.lock().await;
         if self.retired.is_cancelled() {
@@ -54,7 +54,7 @@ impl PrimaryElection {
     pub(super) async fn reconcile(
         &self,
         logging: &Arc<RuntimeLower>,
-        manager: &Arc<KernelManager>,
+        manager: &Arc<LoggingReplicator>,
         pending: Vec<Arc<RecordNode>>,
     ) {
         let mut delay = Duration::from_millis(100);

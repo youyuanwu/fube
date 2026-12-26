@@ -1057,7 +1057,7 @@ impl Harness {
             if action == "ReportHealth" { 7 } else { 12 }
         );
         let identity = match action {
-            "ReplicaOpenReply" | "ReplicaCloseReply" => {
+            "ReplicaOpenReply" | "StatefulServiceReopenReply" | "ReplicaCloseReply" => {
                 let reply: ProxyReply = from_slice(&msg.body).unwrap();
                 Some((reply.unit.id.id.0, reply.local.instance))
             }
@@ -1081,7 +1081,10 @@ impl Harness {
                     .await
                     .expect("stateless dispatch gate released");
                 }
-            } else if matches!(action, "ReplicaOpenReply" | "ReplicaCloseReply") {
+            } else if matches!(
+                action,
+                "ReplicaOpenReply" | "StatefulServiceReopenReply" | "ReplicaCloseReply"
+            ) {
                 let stateful = self.engine.shared.owners.lock().unwrap().get(&id) == Some(&true);
                 if stateful {
                     self.engine.shared.stateful.wait_idle(id).await;
