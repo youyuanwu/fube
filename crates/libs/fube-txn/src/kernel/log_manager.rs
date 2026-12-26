@@ -71,6 +71,7 @@ struct KLogManager {
     checkpoints: Arc<CheckpointManager>,
     registry: Arc<CheckpointStorage>,
     completed: Option<Checkpoint>,
+    backup_start: Option<u64>,
     copy: Option<CopyLog>,
     preparing: Option<Checkpoint>,
     head: LogHead,
@@ -93,6 +94,26 @@ pub(super) struct LogPressure {
 }
 
 impl KLogManager {
+    // The drain can own the writer during capture. Remember the last index
+    // strictly before the completed checkpoint's earliest required record.
+    fn backup_index(writer: &AsyncPhysicalLogWriter, checkpoint: &Checkpoint) -> Option<u64> {
+        writer
+            .indices()
+            .range(..checkpoint.reader_position)
+            .next_back()
+            .map(|(&position, _)| position)
+    }
+
+    fn pin(&mut self, reader: DurableReader) -> Result<Arc<DurableReader>> {
+        self.readers.retain(|pin| pin.strong_count() != 0);
+        if self.readers.len() >= MAX_READERS {
+            return Err(Status::InsufficientResources.error());
+        }
+        let reader = Arc::new(reader);
+        self.readers.push(Arc::downgrade(&reader));
+        Ok(reader)
+    }
+
     fn head_blocked(&self, position: u64) -> bool {
         self.head.position != position
             || self
@@ -232,6 +253,34 @@ pub(super) struct LogManager {
 }
 
 impl LogManager {
+    pub(super) fn pin_full_backup(&self) -> Result<Arc<DurableReader>> {
+        let mut log = self.state.lock().unwrap();
+        let disk = log
+            .durable
+            .as_mut()
+            .ok_or_else(|| Status::NotImplemented.error())?;
+        let checkpoint = disk.completed.as_ref().ok_or(Error::Closed)?;
+        let start = disk
+            .backup_start
+            .ok_or(Error::InvalidInput("missing V2 backup index"))?;
+        if start < disk.head.position
+            || disk.registry.begin_position()? != checkpoint.begin_position
+            || (disk.writer.is_none() && !disk.running)
+        {
+            return Err(Error::InvalidInput("unavailable V2 backup checkpoint"));
+        }
+        disk.pin(DurableReader {
+            checkpoint: None,
+            full_copy_lsn: None,
+            start,
+            starting_lsn: checkpoint.starting_lsn,
+            false_progress: false,
+            end: disk.marked_end,
+            reader: disk.reader.clone(),
+            changed: self.changed.clone(),
+        })
+    }
+
     pub(super) fn select_durable_copy(
         &self,
         replica: i64,
@@ -277,21 +326,17 @@ impl LogManager {
                 (start, starting, None)
             }
         };
-        disk.readers.retain(|pin| pin.strong_count() != 0);
-        if disk.readers.len() >= MAX_READERS {
-            return Err(Status::InsufficientResources.error());
-        }
         // CheckpointManager.cpp:695 and LogManager.cpp:738 use the tail at
         // first pin of a Full range, not the LSN where replay starts.
         let full_copy_lsn = checkpoint.as_ref().map(|_| {
             disk.readers
                 .iter()
                 .filter_map(Weak::upgrade)
-                .find(|reader| reader.start == start)
-                .and_then(|reader| reader.full_copy_lsn)
+                .filter(|reader| reader.start == start)
+                .find_map(|reader| reader.full_copy_lsn)
                 .unwrap_or(tail)
         });
-        let reader = Arc::new(DurableReader {
+        disk.pin(DurableReader {
             checkpoint,
             full_copy_lsn,
             start,
@@ -300,9 +345,8 @@ impl LogManager {
             end: disk.marked_end,
             reader: disk.reader.clone(),
             changed: self.changed.clone(),
-        });
-        disk.readers.push(Arc::downgrade(&reader));
-        Ok(Some(reader))
+        })
+        .map(Some)
     }
 
     // Called under checkpoint consistency after State Manager publication,
@@ -392,6 +436,7 @@ impl LogManager {
             return Err(Error::InvalidInput("V2 checkpoint changed during rollback").uncertain());
         }
         disk.head = writer.head();
+        disk.backup_start = KLogManager::backup_index(&writer, disk.completed.as_ref().unwrap());
         disk.marked_end = writer.tail_position();
         disk.reader = writer.reader();
         disk.writer = Some(writer);
@@ -471,6 +516,7 @@ impl LogManager {
             pending_flush_bytes: 0,
             reader: storage.writer.reader(),
             readers: Vec::new(),
+            backup_start: KLogManager::backup_index(&storage.writer, &storage.completed),
             completed: Some(storage.completed),
             copy: None,
             preparing: None,

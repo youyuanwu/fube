@@ -104,7 +104,9 @@ impl LogManager {
                 disk.registry.mark(record, false);
             }
             PhysicalRecord::CompleteCheckpoint => {
-                disk.completed = Some(disk.preparing.take().ok_or(Error::Closed)?);
+                let completed = disk.preparing.take().ok_or(Error::Closed)?;
+                disk.backup_start = KLogManager::backup_index(writer, &completed);
+                disk.completed = Some(completed);
             }
         }
         Ok(())

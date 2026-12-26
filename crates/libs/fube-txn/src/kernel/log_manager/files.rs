@@ -111,6 +111,7 @@ impl LogManager {
         disk.writer = Some(writer);
         disk.copy = Some(copy);
         disk.completed = None;
+        disk.backup_start = None;
         disk.preparing = None;
         disk.pending_head = None;
         disk.vector = metadata.vector.clone();

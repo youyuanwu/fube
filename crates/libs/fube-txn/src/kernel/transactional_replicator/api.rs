@@ -290,17 +290,27 @@ impl ITransactionalReplicator for TransactionalReplicator {
         self.state_manager.set_change_handler(None);
         Ok(())
     }
-    fn backup(&self, _: Arc<dyn IBackupCallbackHandler>) -> ApiFuture<'_, BackupInfo> {
-        Box::pin(async { Err(Status::NotImplemented.error()) })
+    fn backup(&self, handler: Arc<dyn IBackupCallbackHandler>) -> ApiFuture<'_, BackupInfo> {
+        self.backup_with_options(handler, BackupOption::Full, None, Cancellation::default())
     }
     fn backup_with_options(
         &self,
-        _: Arc<dyn IBackupCallbackHandler>,
-        _: BackupOption,
-        _: Option<Duration>,
-        _: Cancellation,
+        handler: Arc<dyn IBackupCallbackHandler>,
+        option: BackupOption,
+        timeout: Option<Duration>,
+        cancel: Cancellation,
     ) -> ApiFuture<'_, BackupInfo> {
-        Box::pin(async { Err(Status::NotImplemented.error()) })
+        let replica = self.shared();
+        crate::kernel::transaction::own(Box::pin(async move {
+            replica.api()?;
+            if !replica.get_has_persisted_state() || option == BackupOption::Incremental {
+                return Err(Status::NotImplemented.error());
+            }
+            if option != BackupOption::Full {
+                return Err(Status::InvalidParameter.error());
+            }
+            replica.full_backup(handler, timeout, cancel).await
+        }))
     }
     fn restore(&self, _: PathBuf) -> ApiFuture<'_, ()> {
         Box::pin(async { Err(Status::NotImplemented.error()) })

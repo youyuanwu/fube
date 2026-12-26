@@ -484,6 +484,7 @@ impl TransactionalReplicator {
         }
         self.ready.store(false, Ordering::Release);
         self.logging.fence_application();
+        self.logging.operations.backups.drain().await;
         if self.terminal_started.load(Ordering::Acquire) || self.logging.faults.is_closing() {
             return Err(Status::ObjectClosed.error());
         }
@@ -681,6 +682,7 @@ impl TransactionalReplicator {
         let _life = self.logging.life.lock().await;
         self.ready.store(false, Ordering::Release);
         self.logging.fence_application();
+        self.logging.operations.backups.drain().await;
         let drained = self.secondary.wait_for_drain().await;
         self.checkpoints().stop().await;
         // LoggingReplicatorImpl::CloseAsync leaves RemovingState as the final record.

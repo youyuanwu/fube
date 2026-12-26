@@ -8,7 +8,10 @@ use super::{
     StateManager,
 };
 use crate::{
-    kernel::{backup_manager::RestoreToken, status::Status},
+    kernel::{
+        backup_manager::{check_cancel, RestoreToken},
+        status::Status,
+    },
     storage::StateManagerCheckpoint,
     Cancellation, Error, ReplicaRole, Result,
 };
@@ -23,13 +26,6 @@ use std::{
 pub(super) enum Transfer {
     Backup,
     Restore,
-}
-
-fn check_cancel(cancel: &Cancellation) -> Result<()> {
-    if cancel.is_cancelled() {
-        return Err(Status::Cancelled.error());
-    }
-    Ok(())
 }
 
 async fn acquire<'a>(
@@ -74,15 +70,10 @@ impl StateManager {
         if logging.restoring.load(Ordering::Acquire) || self.copy_progress().is_some() {
             return Err(Status::InvalidOperation.error());
         }
-        let storage = self
-            .checkpoints
-            .storage
-            .get()
-            .ok_or_else(|| Status::NotImplemented.error())?
-            .clone();
         match transfer {
-            Transfer::Backup => self.backup_state(storage, directory, cancel).await,
+            Transfer::Backup => self.backup_state(directory, cancel).await,
             Transfer::Restore => {
+                let storage = self.checkpoint_storage()?;
                 if logging.replica_role() != ReplicaRole::Unknown
                     || logging.gate().is_ok()
                     || checkpoints.checkpoint_active()
@@ -96,12 +87,21 @@ impl StateManager {
         }
     }
 
-    async fn backup_state(
+    fn checkpoint_storage(&self) -> Result<Arc<CheckpointStorage>> {
+        self.checkpoints
+            .storage
+            .get()
+            .cloned()
+            .ok_or_else(|| Status::NotImplemented.error())
+    }
+
+    // Caller owns the consistency and State Manager API locks, in that order.
+    pub(in crate::kernel) async fn backup_state(
         &self,
-        storage: Arc<CheckpointStorage>,
         directory: PathBuf,
         cancel: Cancellation,
     ) -> Result<()> {
+        let storage = self.checkpoint_storage()?;
         let entries = self.checkpoints.backup_snapshot();
         let work = self.work_folder.clone();
         let rows: Vec<_> = entries.iter().map(|(row, _)| row.clone()).collect();

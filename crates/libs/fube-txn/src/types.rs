@@ -135,7 +135,7 @@ pub struct TryRemoveVersionResult {
     pub enumeration_completion_notifications: Option<Vec<Arc<dyn EnumerationCompletionResult>>>,
 }
 
-/// Native FABRIC_BACKUP_OPTION values. Declaration does not enable backup.
+/// Native FABRIC_BACKUP_OPTION values. Persisted primaries support Full.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i32)]
 pub enum BackupOption {
@@ -171,7 +171,8 @@ pub struct BackupVersion {
 /// Native common/BackupInfo.h callback/result fields.
 #[derive(Clone, Debug)]
 pub struct BackupInfo {
-    /// Owned local backup directory supplied to external upload callback.
+    /// Replica working directory. Upload its contents before returning true;
+    /// the next backup can reuse this path.
     pub directory: PathBuf,
     /// Full versus incremental capture option.
     pub option: BackupOption,

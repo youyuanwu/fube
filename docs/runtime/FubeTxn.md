@@ -1058,8 +1058,44 @@ and a divergent suffix still requires false-progress reconciliation.
 [Replication and failure traces](../../crates/libs/fube-txn/src/kernel/trace_tests.rs),
 [KTL rollback](../../crates/libs/fube-txn/src/kernel/trace_tests/durable.rs)
 and [hosted restart](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/durable.rs)
-exercise this internal path. The upload coordinator must still submit a
-marker only after successful upload; public backup and restore remain disabled.
+exercise this path independently of the upload callback.
+
+### Full replica backup
+
+On a persisted primary, call `ITransactionalReplicator::backup(handler)` or
+`backup_with_options(handler, BackupOption::Full, timeout, cancellation)`.
+The default has no timeout. The [coordinator](../../crates/libs/fube-txn/src/kernel/backup_manager/full.rs)
+follows OpenSF `da1d4462` `BackupManager.cpp:163-407,905-985,1102-1217`.
+Incremental backup, replica restore and Reliable State Manager wrappers
+remain unsupported.
+
+1. Serialize backups per replica. The working directory is
+   `<work>/<hyphenated-partition-guid>/<replica-id>/trbackup`. **The next
+   backup reuses this directory.** A failed attempt can leave partial files.
+2. Hold the consistency and State Manager API locks while copying `sm/`.
+   If Perform has staged a new registry, release the locks and wait for
+   Complete rather than mixing the new provider list with the old log anchor.
+   Under the consistency lock, pin the marked byte range starting at the
+   last index strictly before the earliest pending Begin, or before the
+   completed BeginCheckpoint if no transaction spans the checkpoint.
+3. Stream the pinned range to `lr/backup.log` outside both locks. Release
+   the pin, write self-parented `backup.metadata` and, if needed, replicate
+   and await a barrier to stabilize the captured tail.
+4. `IBackupCallbackHandler::upload_backup` receives the local `BackupInfo`
+   and cancellation token. Copy the complete directory to external storage
+   before returning `true`. Returning `false` gives InvalidOperation; callback
+   errors propagate. Only an accepted upload on a still-writable primary
+   can submit a [completion marker](#backup-completion-records). Success
+   requires that marker and its barrier, not just a successful upload.
+
+Timeouts bound individual lock and capture waits, not the whole operation.
+Entry timeout reports BackupInProgress. Cancellation is cooperative and
+does not revoke an admitted marker. Dropping the observer does not abandon
+the work; role changes and close fence new work and drain the active call.
+The [hosted tests](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/durable.rs)
+exercise spanning transactions, publication races, stabilization, overlap,
+upload outcomes and demotion. These are Rust model tests, not native restore
+qualification.
 
 ### Standalone checkpoint recovery
 
@@ -1244,10 +1280,10 @@ pending transactions and pinned readers can still prevent reclamation.
 [Reliable State Manager](FubeStore.md#reliable-state-manager) uses the V2
 provider map for typed dictionary registration, lookup and removal.
 [Reliable Dictionary](FubeStore.md#reliable-dictionary) uses these transactions
-through TStore. [State Manager checkpoint transfer](#state-manager-checkpoint-backup-and-restore)
-and [backup files](#standalone-v2-backup-files) are separate. Consistent
-replica capture, upload, incremental chains and restored log replay are not
-implemented. Public replica-level backup/restore, managed formats and queue
+through TStore. [Full replica backup](#full-replica-backup) combines
+[State Manager checkpoint transfer](#state-manager-checkpoint-backup-and-restore)
+and [backup files](#standalone-v2-backup-files) on persisted primaries.
+Incremental chains, replica restore, managed formats and queue
 collections remain unsupported.
 See the [runtime roadmap](Roadmap.md#priority-1-replica-backup-and-restore)
 for the remaining backup and restore milestones.

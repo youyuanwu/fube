@@ -1,7 +1,9 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-//! BackupManager.cpp:70-129,418-555,668-695,1477-1583,1634-1747.
+//! BackupManager.cpp:70-129,163-407,418-555,668-695,1477-1583,1634-1747.
+
+mod full;
 
 use super::{
     logging_replicator::{Activity, LoggingReplicator, ProcessingRole},
@@ -9,7 +11,7 @@ use super::{
     state_manager::StateManager,
     status::Status,
 };
-use crate::{storage::backup::History, Error, Result};
+use crate::{storage::backup::History, Cancellation, Error, Result};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
@@ -20,8 +22,18 @@ use std::{
     time::Duration,
 };
 
+pub(super) fn check_cancel(cancel: &Cancellation) -> Result<()> {
+    if cancel.is_cancelled() {
+        return Err(Status::Cancelled.error());
+    }
+    Ok(())
+}
+
 #[derive(Default)]
-pub(super) struct Backups(Mutex<Progress>);
+pub(super) struct Backups {
+    progress: Mutex<Progress>,
+    entry: tokio::sync::Mutex<()>,
+}
 
 #[derive(Default)]
 struct Progress {
@@ -30,9 +42,14 @@ struct Progress {
 }
 
 impl Backups {
+    // Called after fencing primary admission, before retiring the writer.
+    pub(super) async fn drain(&self) {
+        drop(self.entry.lock().await);
+    }
+
     pub(super) fn start(&self, lsn: i64, history: History, primary: bool) -> Result<()> {
         history.validate_marker(lsn)?;
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.progress.lock().unwrap();
         if state.pending.contains_key(&lsn) {
             return Err(Error::InvalidInput("duplicate V2 backup marker"));
         }
@@ -41,7 +58,7 @@ impl Backups {
     }
 
     pub(super) fn settle(&self, lsn: i64, success: bool) {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.progress.lock().unwrap();
         let (history, _) = state.pending.remove(&lsn).expect("admitted backup marker");
         if success && state.completed.is_none_or(|(last, _)| last < lsn) {
             state.completed = Some((lsn, history));
@@ -49,14 +66,14 @@ impl Backups {
     }
 
     pub(super) fn reset(&self, lsn: i64, history: History) {
-        *self.0.lock().unwrap() = Progress {
+        *self.progress.lock().unwrap() = Progress {
             completed: (history != History::EMPTY).then_some((lsn, history)),
             pending: BTreeMap::new(),
         };
     }
 
     pub(super) fn truncate(&self, target: i64, removed_backup: bool) {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.progress.lock().unwrap();
         // BackupManager::UndoLastCompletedBackupLogRecord never selects an older
         // parent. A second cut without a marker must not resurrect it either.
         if removed_backup {
@@ -69,7 +86,7 @@ impl Backups {
     }
 
     pub(super) fn checkpoint(&self, lsn: i64) -> Option<History> {
-        let state = self.0.lock().unwrap();
+        let state = self.progress.lock().unwrap();
         if state.completed.is_some_and(|(last, _)| last > lsn) {
             return None;
         }
@@ -89,12 +106,13 @@ impl Backups {
 }
 
 impl LoggingReplicator {
-    // Admission of the marker has already succeeded. The completion owner
-    // outlives the observer and must settle both records even on barrier failure.
-    pub(super) async fn complete_backup(self: &Arc<Self>, marker: &Activity) -> Result<()> {
+    async fn backup_barrier(self: &Arc<Self>) -> Result<()> {
         let mut delay = Duration::ZERO;
         let barrier = loop {
-            if self.faults.is_closing() || self.role() != ProcessingRole::Primary {
+            if self.faults.is_closing()
+                || self.role() != ProcessingRole::Primary
+                || self.gate().is_err()
+            {
                 break Err(Status::NotPrimary.error());
             }
             let record = Record::barrier(self.stable());
@@ -112,16 +130,19 @@ impl LoggingReplicator {
             }
         };
         self.flush(Ok(()));
-        let result = match barrier {
-            Ok(barrier) => barrier.result.wait().await.as_ref().clone().map(|_| ()),
-            Err(error) => {
-                // There may be no further group boundary before demotion.
-                // A marker has no provider Apply or transaction locks to drain.
-                marker.flush.wait().await;
-                marker.apply.complete(Err(error.clone()));
-                Err(error)
-            }
-        };
+        barrier?.result.wait().await.as_ref().clone().map(|_| ())
+    }
+
+    // Admission of the marker has already succeeded. The completion owner
+    // outlives the observer and must settle both records even on barrier failure.
+    pub(super) async fn complete_backup(self: &Arc<Self>, marker: &Activity) -> Result<()> {
+        let result = self.backup_barrier().await;
+        if let Err(error) = &result {
+            // There may be no further group boundary before demotion.
+            // A marker has no provider Apply or transaction locks to drain.
+            marker.flush.wait().await;
+            marker.apply.complete(Err(error.clone()));
+        }
         let result = result.and(marker.primary_result().await);
         self.operations
             .backups
