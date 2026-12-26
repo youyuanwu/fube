@@ -14,7 +14,7 @@ use fube_runtime::{
 use fube_txn::*;
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock, Weak},
     time::Duration,
 };
 use uuid::Uuid;
@@ -25,15 +25,43 @@ mod persistence;
 const NAME: &str = "fabric:/numbers";
 const TYPE: &str = "IntDictionary";
 type Numbers = ReliableDictionary<i32, i32>;
-type Opened = Arc<OnceLock<ReliableStateManager>>;
 
-struct Factory(NativeIntegrationProvider, Opened, Option<PathBuf>);
-struct Replica(NativeRuntimeIntegration, Opened, Option<PathBuf>);
-struct DataLoss;
+#[derive(Default)]
+struct Opened {
+    manager: OnceLock<ReliableStateManager>,
+    control: OnceLock<Arc<dyn IPrimaryReplicator>>,
+    restore: Mutex<Option<(PathBuf, RestorePolicy)>>,
+}
+
+struct Factory(NativeIntegrationProvider, Arc<Opened>, Option<PathBuf>);
+struct Replica(NativeRuntimeIntegration, Arc<Opened>, Option<PathBuf>);
+struct DataLoss(Weak<Opened>);
 
 impl IDataLossHandler for DataLoss {
-    fn data_loss(&self, _: Cancellation) -> ApiFuture<'_, bool> {
-        Box::pin(async { Ok(false) })
+    fn data_loss(&self, cancellation: Cancellation) -> ApiFuture<'_, bool> {
+        Box::pin(async move {
+            let opened = self.0.upgrade().ok_or(Error::Closed)?;
+            let Some((folder, policy)) = opened.restore.lock().unwrap().take() else {
+                return Ok(false);
+            };
+            let manager = opened.manager.get().unwrap();
+            match policy {
+                RestorePolicy::Safe => manager.restore(folder).await?,
+                _ => {
+                    manager
+                        .restore_with_options(
+                            folder,
+                            policy,
+                            OperationOptions {
+                                cancellation,
+                                ..Default::default()
+                            },
+                        )
+                        .await?
+                }
+            }
+            Ok(true)
+        })
     }
 }
 
@@ -98,11 +126,16 @@ impl IStatefulServiceReplica for Replica {
                 },
                 Default::default(),
                 factory.clone(),
-                Arc::new(DataLoss),
+                Arc::new(DataLoss(Arc::downgrade(&self.1))),
                 settings,
             )?;
             let control = root.into_service_replicator();
             self.1
+                .control
+                .set(root.replicator())
+                .map_err(|_| Error::InvalidInput("duplicate Open"))?;
+            self.1
+                .manager
                 .set(ReliableStateManager::new(root, factory))
                 .map_err(|_| Error::InvalidInput("duplicate Open"))?;
             Ok(control)
@@ -118,13 +151,13 @@ impl IStatefulServiceReplica for Replica {
 }
 
 async fn replica(partition: Uuid, id: i64, role: ReplicaRole) -> (Arc<Host>, ReliableStateManager) {
-    let opened = Opened::default();
+    let opened = Arc::new(Opened::default());
     let send = opened.clone();
     let host = Host::start(partition, id, role, move |native| {
         Box::new(Factory(native, send, None))
     })
     .await;
-    (host, opened.get().unwrap().clone())
+    (host, opened.manager.get().unwrap().clone())
 }
 
 fn membership(generation: i64) -> NativeReplicaSetConfiguration {
@@ -137,6 +170,26 @@ fn membership(generation: i64) -> NativeReplicaSetConfiguration {
         write_quorum: 1,
         local_member: true,
     }
+}
+
+async fn build_secondary(source: &Host, target: &Host) -> Result<NativeReplicaDescriptor> {
+    let mut peer = NativeReplicaDescriptor {
+        node_id: [2; 16],
+        node_instance: 1,
+        replica_id: 2,
+        incarnation: 12,
+        role: ReplicaRole::IdleSecondary,
+        previous_role: ReplicaRole::None,
+        up: true,
+        ready: true,
+        address: target.replication_address()?,
+        progress: ReplicationProgress::EMPTY,
+        must_catch_up: false,
+    };
+    source.build(peer.clone(), Cancellation::default()).await?;
+    peer.role = ReplicaRole::ActiveSecondary;
+    target.change_role(peer.role).await?;
+    Ok(peer)
 }
 
 async fn primary(partition: Uuid) -> Result<(Arc<Host>, ReliableStateManager, Numbers)> {
@@ -655,25 +708,7 @@ async fn copied_dictionary_reads_secondary_snapshots_but_rejects_get_or_add_even
     tx.commit().await?;
     tx.dispose()?;
     let (target, secondary) = replica(partition, 2, ReplicaRole::IdleSecondary).await;
-    source
-        .build(
-            NativeReplicaDescriptor {
-                node_id: [2; 16],
-                node_instance: 1,
-                replica_id: 2,
-                incarnation: 12,
-                role: ReplicaRole::IdleSecondary,
-                previous_role: ReplicaRole::None,
-                up: true,
-                ready: true,
-                address: target.replication_address()?,
-                progress: ReplicationProgress::EMPTY,
-                must_catch_up: false,
-            },
-            Cancellation::default(),
-        )
-        .await?;
-    target.change_role(ReplicaRole::ActiveSecondary).await?;
+    build_secondary(&source, &target).await?;
     let copied = secondary.try_get_dictionary::<i32, i32>(NAME)?.unwrap();
     assert_eq!(
         secondary

@@ -1067,7 +1067,8 @@ On a persisted primary, call `ITransactionalReplicator::backup(handler)` or
 The default has no timeout. The [coordinator](../../crates/libs/fube-txn/src/kernel/backup_manager/capture.rs)
 follows OpenSF `da1d4462` `BackupManager.cpp:163-407,905-985,1102-1217`.
 See [in-place restore](#in-place-replica-restore) for the V2 restore path.
-Reliable State Manager backup and restore wrappers remain unsupported.
+[Reliable State Manager](FubeStore.md#reliable-state-backup-and-restore)
+forwards both operations to this same replica.
 
 1. Serialize backups per replica. The working directory is
    `<work>/<hyphenated-partition-guid>/<replica-id>/trbackup`. **The next
@@ -1447,8 +1448,8 @@ and [backup files](#standalone-v2-backup-files) on persisted primaries.
 [Incremental backup](#incremental-replica-backup) exports the logical
 suffix. [Replica restore](#in-place-replica-restore) requires `OnDataLoss`.
 Managed formats and queue collections remain unsupported.
-See the [runtime roadmap](Roadmap.md#priority-1-replica-backup-and-restore)
-for the remaining backup and restore milestones.
+See the [runtime roadmap](Roadmap.md#priority-1-reliable-collections)
+for the remaining collection work.
 [Dictionary notifications](FubeStore.md#dictionary-change-notifications) are
 provider callbacks, not replicator change handlers. The model-host failover
 tests do not establish native SF deployment or data-loss recovery.

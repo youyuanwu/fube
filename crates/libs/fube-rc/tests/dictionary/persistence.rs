@@ -2,18 +2,23 @@ use super::*;
 use fube_rap_test_support::{ReplicaSource, ReplicaStart};
 use std::{env, fs, path::Path, process::Command};
 
+#[path = "backup.rs"]
+mod backup;
+
 const BUFFERS: &str = "fabric:/buffers";
 const CLEARED: &str = "fabric:/cleared";
 const PAYLOAD: usize = 200 * 1024;
 
-async fn persisted_primary(
+async fn persisted_replica(
     partition: Uuid,
     folder: &Path,
     generation: i64,
-) -> Result<(Arc<Host>, ReliableStateManager)> {
-    let opened = Opened::default();
+    role: ReplicaRole,
+) -> Result<(Arc<Host>, Arc<Opened>)> {
+    let opened = Arc::new(Opened::default());
     let send = opened.clone();
     let folder = folder.to_owned();
+    let id = if role == ReplicaRole::Primary { 1 } else { 2 };
     let previous = membership((generation - 1).max(1));
     let start = if generation == 1 {
         ReplicaStart::Persisted
@@ -23,25 +28,37 @@ async fn persisted_primary(
     let (host, result) = Host::start_replica(
         partition,
         ReplicaSource {
-            replica_id: 1,
-            native_incarnation: 10 + generation,
-            node_id: [1; 16],
+            replica_id: id,
+            native_incarnation: 10 + id + (generation - 1),
+            node_id: [id as u8; 16],
             node_instance: 1,
         },
-        ReplicaRole::Primary,
+        role,
         previous.epoch,
         start,
         move |native| Box::new(Factory(native, send, Some(folder))),
     )
     .await;
     result?;
-    let manager = opened.get().unwrap().clone();
+    let manager = opened.manager.get().unwrap();
     if start == ReplicaStart::Reopen {
         assert!(manager.create_transaction().is_err(), "reopened on standby");
         host.catch_up(membership(generation), previous).await?;
     }
-    host.configure(membership(generation)).await?;
-    Ok((host, manager))
+    if role == ReplicaRole::Primary {
+        host.configure(membership(generation)).await?;
+    }
+    Ok((host, opened))
+}
+
+async fn persisted_primary(
+    partition: Uuid,
+    folder: &Path,
+    generation: i64,
+) -> Result<(Arc<Host>, ReliableStateManager)> {
+    let (host, opened) =
+        persisted_replica(partition, folder, generation, ReplicaRole::Primary).await?;
+    Ok((host, opened.manager.get().unwrap().clone()))
 }
 
 async fn seed(manager: &ReliableStateManager, registry: &Path) -> Result<()> {
@@ -101,7 +118,7 @@ async fn seed(manager: &ReliableStateManager, registry: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn replace(manager: &ReliableStateManager) -> Result<()> {
+async fn verify_seed(manager: &ReliableStateManager, first: u8) -> Result<()> {
     let cleared = manager.try_get_dictionary::<i32, i32>(CLEARED)?.unwrap();
     assert_eq!(cleared.count(), 1);
     let numbers = manager.try_get_dictionary::<i32, i32>(NAME)?.unwrap();
@@ -124,14 +141,17 @@ async fn replace(manager: &ReliableStateManager) -> Result<()> {
             .try_get_value(tx.clone(), &key, LockMode::Default, immediate())
             .await?;
         if key == 1 {
-            assert_eq!((n, b), (Some(77), Some(vec![77])));
+            assert_eq!((n, b), (Some(i32::from(first)), Some(vec![first])));
         } else {
             assert_eq!(n, Some(key * 10));
             assert!(b.is_some_and(|bytes| bytes == vec![key as u8; PAYLOAD]));
         }
     }
-    tx.dispose()?;
+    tx.dispose()
+}
 
+async fn replace(manager: &ReliableStateManager) -> Result<()> {
+    verify_seed(manager, 77).await?;
     let tx = manager.create_transaction()?;
     manager
         .remove_in(tx.clone(), NAME, Default::default())
