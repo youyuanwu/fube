@@ -2,7 +2,9 @@
 
 [`fube-log`](../../crates/libs/fube-log) implements the Linux x86-64 KTL RVD
 1.1 file layout, not an alternative application log format. Its blocking APIs
-operate on offline physical files, including [paired recovery](#shared-and-dedicated-log-recovery).
+operate on exclusively owned files for writes, including
+[paired recovery](#shared-and-dedicated-log-recovery) and
+[shared writes](#shared-and-dedicated-writes).
 The [standalone V2 physical
 log](FubeTxn.md#standalone-physical-log) stores frames in KTL logical streams.
 Each [persisted V2 replica](FubeTxn.md#durable-secondary-build) uses a dedicated
@@ -169,8 +171,8 @@ coalescing, without bypassing the outer KTL checks.
 `shared.recover_stream(stream_id, dedicated_path, dedicated_id)` locks the
 matching single-stream dedicated container and returns its `RvdWriter` after
 reconciliation. The caller supplies the pairing; there is no alias lookup or
-automatic file creation. This is an offline recovery API, not a live write
-path. Hosted replicas still write directly to dedicated logs.
+automatic file creation. This recovery-only API returns a dedicated writer.
+Hosted replicas still write directly to dedicated logs.
 
 As in OpenSF `OverlayStream.cpp` (`OpenDedicatedStream` and
 `AsyncCopySharedToDedicatedContext`), a shared stream can start in the
@@ -192,6 +194,42 @@ copies. A full dedicated log leaves the shared source intact.
 cover process exit, sparse and conflicting histories, tail overwrites,
 retained heads, disk exhaustion and sibling stream isolation. These are
 Rust file tests, not native KTL interoperability qualification.
+
+### Shared and dedicated writes
+
+`SharedLog::create_sparse(path, id, size, geometry)` creates a shared
+container. `shared.create_logical_stream(stream_id, dedicated)` pairs a new
+stream with an empty `RvdWriter`. Creation is not atomic across the two
+files. On restart use `shared.open_logical_stream(stream_id, dedicated_path,
+dedicated_id)` to reconcile first. Both return a `LogicalLogWriter` owning
+its dedicated container and a reference to the shared container. Multiple
+streams can be open on one shared log; a second Open of the same stream
+returns `WouldBlock`. These low-level APIs do not yet manage the file
+pairing or implement SF's persistent overlay metadata.
+
+Following `OverlayStream.cpp` (`ShouldSendToSharedStream` and
+`ProcessWriteCompletion`), eligible writes go to **both** logs. Two bounded,
+ordered workers per stream race the writes; the shared container serializes
+physical access across streams. An ordinary flush completes on the first
+successful sync. The first write after Open and tail cuts wait for both
+paths and require dedicated success. A shared write cannot acknowledge a
+record at or below its truncation point. Oversized records and shared-log
+exhaustion fall back to dedicated completion. A shared I/O failure disables
+staging; a dedicated failure fences the stream even after a shared success.
+
+`drain()` waits for submitted work and reports late dedicated failures.
+Reads queue behind dedicated writes. Drop joins the workers but does not
+flush buffered bytes. `configure_writes_to_only_dedicated_log()` and
+`configure_writes_to_shared_and_dedicated_log()` drain before switching
+subsequent writes. Dedicated-only routing does not delete the shared stream.
+
+Shared records retire only after their dedicated writes complete. If
+staging has advanced, the latest version's completion retires the batch.
+The shared writer reserves checkpoint space for every nonempty stream.
+Unlike native coalescing, each sealed logical block has its own dedicated
+write. [Worker tests](../../crates/libs/fube-log/src/writer/overlay/write/tests.rs)
+exercise both completion orders, process exit with dedicated writes pending,
+write failures, routing changes, tail cuts and shared-log exhaustion.
 
 ### Truncation and ring reuse
 

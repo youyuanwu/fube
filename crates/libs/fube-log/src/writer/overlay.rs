@@ -4,21 +4,102 @@
 //! OverlayStream::OpenDedicatedStream and AsyncCopySharedToDedicatedContext.
 
 use super::{resume::Recovery, RvdWriter, Trim, WriteMode, HEADER, LOGICAL_STREAM, NULL, PREFIX};
-use crate::{invalid, logical::LogicalBlock, ErrorKind, Path, Result, Uuid};
-use std::ops::Bound::{Excluded, Unbounded};
+use crate::{
+    invalid, logical::LogicalBlock, ErrorKind, Geometry, LogicalLogWriter, Path, Result, Uuid,
+};
+use std::{
+    collections::HashSet,
+    ops::Bound::{Excluded, Unbounded},
+    sync::{Arc, Mutex, MutexGuard},
+};
+
+mod write;
+pub(crate) use write::OverlayWriter;
 
 /// An exclusively locked shared RVD container. A shared stream can contain
 /// just part of a logical log and cannot be resumed as an independent writer.
 pub struct SharedLog {
+    inner: Arc<Mutex<SharedContainer>>,
+}
+
+struct SharedContainer {
     writer: RvdWriter,
+    active: HashSet<Uuid>,
 }
 
 impl SharedLog {
+    fn new(writer: RvdWriter) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(SharedContainer {
+                writer,
+                active: HashSet::new(),
+            })),
+        }
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, SharedContainer>> {
+        self.inner.lock().map_err(|_| ErrorKind::BrokenPipe.into())
+    }
+
+    /// Create a sparse shared container; never replace an existing file.
+    pub fn create_sparse(
+        path: &Path,
+        container: Uuid,
+        size: u64,
+        geometry: Geometry,
+    ) -> Result<Self> {
+        Ok(Self::new(RvdWriter::create_sparse(
+            path,
+            container,
+            "Winfab Logical Log",
+            size,
+            geometry,
+        )?))
+    }
+
     /// Open a shared container without creating streams or changing any records.
     pub fn resume(path: &Path, container: Uuid) -> Result<Self> {
-        Ok(Self {
-            writer: RvdWriter::resume_inner(path, container, Recovery::Overlay)?,
-        })
+        Ok(Self::new(RvdWriter::resume_inner(
+            path,
+            container,
+            Recovery::Overlay,
+        )?))
+    }
+
+    /// Create matching streams in this log and an empty dedicated container.
+    /// The caller owns the file pairing; stream creation is not atomic.
+    pub fn create_logical_stream(
+        &mut self,
+        id: Uuid,
+        mut dedicated: RvdWriter,
+    ) -> Result<LogicalLogWriter<'static>> {
+        if !dedicated.streams.is_empty() {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        {
+            let mut shared = self.lock()?;
+            let writer = &mut shared.writer;
+            let directory = super::checkpoint_size(writer.geometry().max_streams)
+                .next_multiple_of(crate::BLOCK as u64);
+            writer.check_retirement_space(
+                writer.last.map_or(0, super::Location::end) + directory,
+                None,
+            )?;
+            writer.create_typed_stream(id, LOGICAL_STREAM)?;
+        }
+        dedicated.create_typed_stream(id, LOGICAL_STREAM)?;
+        LogicalLogWriter::overlay(self, id, dedicated)
+    }
+
+    /// Recover interrupted writes, then route new writes to both containers.
+    pub fn open_logical_stream(
+        &mut self,
+        id: Uuid,
+        dedicated_path: &Path,
+        dedicated_container: Uuid,
+    ) -> Result<LogicalLogWriter<'static>> {
+        let dedicated = self.recover_stream(id, dedicated_path, dedicated_container)?;
+        LogicalLogWriter::overlay(self, id, dedicated)
     }
 
     /// Reconcile one logical stream with its existing dedicated container.
@@ -31,7 +112,22 @@ impl SharedLog {
         dedicated_path: &Path,
         dedicated_container: Uuid,
     ) -> Result<RvdWriter> {
+        self.lock()?
+            .recover_stream(id, dedicated_path, dedicated_container)
+    }
+}
+
+impl SharedContainer {
+    fn recover_stream(
+        &mut self,
+        id: Uuid,
+        dedicated_path: &Path,
+        dedicated_container: Uuid,
+    ) -> Result<RvdWriter> {
         self.writer.check_writer()?;
+        if self.active.contains(&id) {
+            return Err(ErrorKind::WouldBlock.into());
+        }
         let slot = self
             .writer
             .streams
@@ -141,6 +237,7 @@ impl SharedLog {
     // write arrives. The physical checkpoint then publishes its new low LSN.
     fn retire(&mut self, slot: usize) -> Result<()> {
         let writer = &mut self.writer;
+        writer.check_writer()?;
         let stream = &writer.streams[slot];
         let Some((&through_asn, _)) = stream.asns.last_key_value() else {
             return Ok(());

@@ -7,6 +7,7 @@
 mod overlay;
 mod resume;
 
+pub(super) use overlay::OverlayWriter;
 pub use overlay::SharedLog;
 
 use super::{
@@ -85,6 +86,7 @@ struct Frame<'a> {
 
 pub(super) enum WriteMode {
     Physical,
+    Shared,
     Logical { new_head: Option<u64> },
 }
 
@@ -302,7 +304,7 @@ impl RvdWriter {
             WriteMode::Logical { new_head } => {
                 new_head.and_then(|position| stream.plan_trim(position, asn))
             }
-            WriteMode::Physical => None,
+            WriteMode::Shared | WriteMode::Physical => None,
         };
         let truncation = trim.or(stream.trim).map_or(0, |t| t.through_asn);
         let mut user = self.frame(
@@ -349,12 +351,15 @@ impl RvdWriter {
         } else {
             None
         };
+        if matches!(mode, WriteMode::Shared) {
+            self.check_retirement_space(frames.last().unwrap().location.end(), Some(id))?;
+        }
         self.persist(frames)?;
         self.physical = Some(physical);
         let stream = &mut self.streams[slot];
         // Physical overlay replay can fill a hole before a newer record.
         // Only a live logical write replaces the entire suffix.
-        if matches!(mode, WriteMode::Logical { .. })
+        if !matches!(mode, WriteMode::Physical)
             && stream
                 .asns
                 .last_key_value()
@@ -388,6 +393,32 @@ impl RvdWriter {
         Ok(())
     }
 
+    // Keep one empty stream checkpoint and directory checkpoint per pending
+    // stream. Even a full shared ring must be able to retire its last batch.
+    fn check_retirement_space(&self, end: u64, pending: Option<Uuid>) -> Result<()> {
+        let streams = self
+            .streams
+            .iter()
+            .filter(|s| Some(s.id) == pending || !s.asns.is_empty())
+            .count() as u64;
+        let directory = checkpoint_size(self.geometry().max_streams).next_multiple_of(BLOCK as u64);
+        self.check_space(end + streams * (BLOCK as u64 + directory))
+    }
+
+    fn check_space(&self, end: u64) -> Result<()> {
+        let reserve = 2 * u64::from(self.geometry().max_record_size);
+        if end > i64::MAX as u64 {
+            return Err(io::Error::new(
+                ErrorKind::FileTooLarge,
+                "RVD address space exhausted",
+            ));
+        }
+        if end - self.reclaimed + reserve > self.log.ring_size() {
+            return Err(io::Error::new(ErrorKind::StorageFull, "RVD log full"));
+        }
+        Ok(())
+    }
+
     fn frame<'a>(
         &self,
         lsn: u64,
@@ -403,16 +434,7 @@ impl RvdWriter {
             header: size as u32,
             io: io.len() as u32,
         };
-        let reserve = 2 * u64::from(self.log.master.geometry.max_record_size);
-        if location.end() > i64::MAX as u64 {
-            return Err(io::Error::new(
-                ErrorKind::FileTooLarge,
-                "RVD address space exhausted",
-            ));
-        }
-        if location.end() - self.reclaimed + reserve > self.log.ring_size() {
-            return Err(io::Error::new(ErrorKind::StorageFull, "RVD log full"));
-        }
+        self.check_space(location.end())?;
         let mut header = Vec::new();
         header
             .try_reserve_exact(size)
