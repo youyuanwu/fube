@@ -198,6 +198,57 @@ order through the public manager:
 
 These scenarios use Rust replicas and the RAP model, not native SF peers.
 
+## Reliable Concurrent Queue
+
+[ReliableConcurrentQueue](../../crates/libs/fube-rc/src/concurrent_queue.rs)
+is a standalone V2 provider, not a wrapper around Reliable Queue. Choose it
+when consumers must be able to reserve different items independently and
+strict FIFO order is not required. Register the same versioned type and
+item serializer on every replica before Open:
+
+```rust
+schemas.register_concurrent_queue("Tasks.v1", Arc::new(Int32Serializer))?;
+// After Open:
+let tasks = manager.get_or_add_concurrent_queue::<i32>(
+    "fabric:/tasks", Default::default(),
+).await?;
+```
+
+`get_or_add_concurrent_queue_in` stages registration in a caller-owned
+transaction. `try_get_concurrent_queue` resolves a committed root. A strict
+queue at the same URI is a type error.
+
+The [item transitions](../../crates/libs/fube-rc/src/concurrent_queue/state.rs)
+follow OpenSF `ReliableConcurrentQueue.cs:203-616,1367-1586` and `DataStore.cs`.
+
+- `enqueue` reserves an ID. The primary links the item at the tail on
+  provider Unlock after Apply, not at admission. Even the enqueuing
+  transaction cannot dequeue its pending item.
+- `try_dequeue` unlinks one available item. Another transaction can take
+  the next one without waiting for the first commit. Replication removes
+  by ID, not by the secondary's current head. Dispose an aborted transaction
+  to return each reserved item to the front. This can change their order.
+- `count()` reports currently available items, not a transaction snapshot.
+  Only a primary admits enqueues and dequeues. As in OpenSF `Constants.cs`,
+  the default is **nonblocking**: an empty queue returns `None`. Timeout
+  and cancellation govern the lifecycle lock and admission retries, not
+  a wait for future items. The separate blocking mode is not exposed.
+
+The [checkpoint](../../crates/libs/fube-rc/src/concurrent_queue/checkpoint.rs)
+includes applied enqueues and in-flight dequeues but excludes pending
+enqueues and applied dequeues. Removed values remain available for undo
+until their commits are stable. Recovery and copy rebuild in increasing
+item-ID order, which may differ from the original unlock order.
+
+The Rust profile uses version-1 `.sfc` markers, CRC64 and one item per
+frame because `StateSerializer::read` takes a complete value slice. Values
+must serialize to 1 through 1,044,480 bytes, subject to replication limits.
+Multi-item managed frames and native peer interoperability are not supported.
+The [public transaction tests](../../crates/libs/fube-rc/tests/dictionary/concurrent_queue.rs)
+and [persisted replica tests](../../crates/libs/fube-rc/tests/dictionary/concurrent_persistence.rs)
+exercise independent consumers, removal waits, process exit with pending
+operations, incremental restore, secondary Build and primary swap.
+
 ## Reliable Dictionary
 
 [fube-rc](../../crates/libs/fube-rc/src/lib.rs) implements

@@ -4,8 +4,9 @@
 //! ReliableStateManagerImpl.cs:123-136,169-327,416-449,517-580 and StateManagerTypeCache.cs.
 
 use super::{
-    queue, BackupInfo, BackupOption, IBackupCallbackHandler, OperationOptions, ReliableDictionary,
-    ReliableQueue, RestorePolicy, StateSerializer, StoreFactory,
+    concurrent_queue, queue, BackupInfo, BackupOption, IBackupCallbackHandler, OperationOptions,
+    ReliableConcurrentQueue, ReliableDictionary, ReliableQueue, RestorePolicy, StateSerializer,
+    StoreFactory,
 };
 use fube_store::Store;
 use fube_txn::{
@@ -70,6 +71,19 @@ impl ReliableStateFactory {
                 type_name: metadata,
             },
         ])
+    }
+
+    /// Register a standalone concurrent queue, distinct from the two-store FIFO.
+    pub fn register_concurrent_queue<T: 'static>(
+        &mut self,
+        type_name: &str,
+        values: Arc<dyn StateSerializer<T>>,
+    ) -> Result<()> {
+        self.register([Schema {
+            collection: Some(TypeId::of::<ReliableConcurrentQueue<T>>()),
+            type_name: type_name.into(),
+            factory: Arc::new(concurrent_queue::Factory(values)),
+        }])
     }
 
     fn register<const N: usize>(&mut self, schemas: [Schema; N]) -> Result<()> {
@@ -302,6 +316,46 @@ impl ReliableStateManager {
         let name = name.into();
         self.auto_commit(move |manager, tx| async move {
             manager.get_or_add_queue_in(tx, name, options).await
+        })
+        .await
+    }
+
+    /// Only an absent name returns `None`; a strict FIFO is a different type.
+    pub fn try_get_concurrent_queue<T: 'static>(
+        &self,
+        name: &str,
+    ) -> Result<Option<ReliableConcurrentQueue<T>>> {
+        match self.owner.get(name) {
+            Ok(provider) => ReliableConcurrentQueue::from_provider(provider).map(Some),
+            Err(error) if is_name_not_found_error(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Commit a new registration before using the returned handle.
+    pub async fn get_or_add_concurrent_queue_in<T: 'static>(
+        &self,
+        tx: Arc<Transaction>,
+        name: impl Into<String>,
+        options: OperationOptions,
+    ) -> Result<ReliableConcurrentQueue<T>> {
+        let provider = self
+            .get_or_add_in::<ReliableConcurrentQueue<T>>(tx, name.into(), options)
+            .await?;
+        ReliableConcurrentQueue::from_provider(provider)
+    }
+
+    /// Get or create a concurrent queue in a private transaction.
+    pub async fn get_or_add_concurrent_queue<T: 'static>(
+        &self,
+        name: impl Into<String>,
+        options: OperationOptions,
+    ) -> Result<ReliableConcurrentQueue<T>> {
+        let name = name.into();
+        self.auto_commit(move |manager, tx| async move {
+            manager
+                .get_or_add_concurrent_queue_in(tx, name, options)
+                .await
         })
         .await
     }

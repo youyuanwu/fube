@@ -4,6 +4,8 @@ use std::{env, fs, path::Path, process::Command};
 
 #[path = "backup.rs"]
 mod backup;
+#[path = "concurrent_persistence.rs"]
+mod concurrent_queue;
 #[path = "queue_persistence.rs"]
 mod queue;
 
@@ -109,6 +111,32 @@ fn progress(opened: &Opened) -> Result<ReplicationProgress> {
         first: control.get_catch_up_capability()?,
         last: control.get_current_progress()?,
     })
+}
+
+async fn swap_primary(
+    original: &Host,
+    opened: &Opened,
+    target: &Host,
+    peer: &Opened,
+    mut initial: NativeReplicaSetConfiguration,
+) -> Result<()> {
+    use ReplicaRole::{ActiveSecondary, Primary};
+    let mut old = descriptor(original, 1, Primary)?;
+    old.progress = progress(opened)?;
+    initial.replicas[0].progress = progress(peer)?;
+    let mut next = initial.clone();
+    next.epoch = membership(2).epoch;
+    next.replicas[0].role = Primary;
+    next.replicas[0].must_catch_up = true;
+    original
+        .swap_primary(ActiveSecondary, next.clone(), initial.clone())
+        .await?;
+    initial.replicas = vec![old];
+    let mut demoted = descriptor(original, 1, ActiveSecondary)?;
+    demoted.progress = progress(opened)?;
+    next.replicas = vec![demoted];
+    target.swap_primary(Primary, next.clone(), initial).await?;
+    target.configure(next).await
 }
 
 async fn wait_for_checkpoint(registry: &Path, empty: u64) {

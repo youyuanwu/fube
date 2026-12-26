@@ -132,36 +132,20 @@ async fn queue_reopens_after_exit_with_pending_writes() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn persisted_queue_continues_on_promoted_secondary() -> Result<()> {
-    use ReplicaRole::{ActiveSecondary, Primary};
     let scratch = Scratch::new()?;
     let partition = Uuid::new_v4();
     let work = scratch.folder("primary")?;
-    let (original, opened) = persisted_replica(partition, &work, 1, Primary).await?;
+    let (original, opened) = persisted_replica(partition, &work, 1, ReplicaRole::Primary).await?;
     let source = opened.manager.get().unwrap();
     let jobs = seed_jobs(source, &work, partition).await?;
-    let (target, peer, mut initial) =
+    let (target, peer, initial) =
         join_secondary(partition, &original, &scratch.folder("secondary")?).await?;
     let destination = peer.manager.get().unwrap();
     let copied = verify(destination, 2).await?;
     let before = advance(source, &jobs, 2).await?;
     verify(destination, 3).await?;
 
-    let mut old = descriptor(&original, 1, Primary)?;
-    old.progress = progress(&opened)?;
-    initial.replicas[0].progress = progress(&peer)?;
-    let mut next = initial.clone();
-    next.epoch = membership(2).epoch;
-    next.replicas[0].role = Primary;
-    next.replicas[0].must_catch_up = true;
-    original
-        .swap_primary(ActiveSecondary, next.clone(), initial.clone())
-        .await?;
-    initial.replicas = vec![old];
-    let mut demoted = descriptor(&original, 1, ActiveSecondary)?;
-    demoted.progress = progress(&opened)?;
-    next.replicas = vec![demoted];
-    target.swap_primary(Primary, next.clone(), initial).await?;
-    target.configure(next).await?;
+    swap_primary(&original, &opened, &target, &peer, initial).await?;
 
     let denied = source.create_transaction()?;
     assert_eq!(

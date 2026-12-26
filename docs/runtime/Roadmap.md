@@ -1,6 +1,6 @@
 # Replication, storage and Reliable Collections roadmap
 
-**Next: Reliable Concurrent Queue.** Reliable Queue now covers persisted
+**Next: Dictionary and TStore gaps.** Both queue types support persisted
 restart, primary swap and backup chain restore on Rust replicas. Native
 backup and restore interoperability remains unverified.
 
@@ -19,6 +19,7 @@ and tests. Record native interoperability separately from Rust-only results.
 | [Reliable Collections](FubeStore.md#reliable-state-manager) | Typed dictionary registration, lookup, removal, enumeration, conditional operations and [Clear](FubeStore.md#clear). |
 | [Reliable Queue](FubeStore.md#reliable-queue) | Typed root with two TStore children. [Public tests](../../crates/libs/fube-rc/tests/dictionary/queue.rs) cover FIFO, Peek, abort across a queue and dictionary, count, ordered enumeration, lock contention, dropped writes, removal and volatile secondary Build. |
 | [Reliable Queue persistence](FubeStore.md#reliable-queue) | [Persisted replica tests](../../crates/libs/fube-rc/tests/dictionary/queue_persistence.rs) cover checkpoint and redo, process exit with uncommitted operations, secondary Build, primary swap, incremental restore and continued quorum writes. |
+| [Reliable Concurrent Queue](FubeStore.md#reliable-concurrent-queue) | OpenSF's nonblocking mode. [Public tests](../../crates/libs/fube-rc/tests/dictionary/concurrent_queue.rs) cover unlock visibility, independent consumers, disposal, timeout and cancellation. [Persisted tests](../../crates/libs/fube-rc/tests/dictionary/concurrent_persistence.rs) cover pending operations at process exit, incremental restore, Build, out-of-order dequeue and promotion. |
 | [Checkpoint backup and restore](FubeTxn.md#state-manager-checkpoint-backup-and-restore) | [TStore file transfer](FubeStore.md#provider-checkpoint-backup-and-restore), registry and active-provider backup, in-place provider restore, restore token and interrupted-restore cleanup. |
 | [B1: backup files](FubeTxn.md#standalone-v2-backup-files) | Streaming `lr/backup.log`, `backup.metadata` and `incremental.metadata`. [Tests](../../crates/libs/fube-txn/tests/storage/backup.rs) compare OpenSF `da1d4462` C++ serializer fixtures and exercise Rust KTL export, multi-block reads and corrupt files. No native replica interoperability claim. |
 | [B2: backup completion](FubeTxn.md#backup-completion-records) | Type-6 replication, ordered barrier, checkpoint history, restart and false-progress invalidation. [Failure traces](../../crates/libs/fube-txn/src/kernel/trace_tests.rs) and [hosted recovery](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/durable.rs) exercise marker processing independently of upload. |
@@ -34,9 +35,6 @@ and tests. Record native interoperability separately from Rust-only results.
 Use `src/prod/src/managed/Microsoft.ServiceFabric.Data.Impl/Collections/` for
 collection semantics and `src/prod/src/data/tstore/` for native store behavior.
 
-- [ ] **Reliable Concurrent Queue.** Trace `ReliableConcurrentQueue/ReliableConcurrentQueue.cs`
-  separately. Verify its ordering guarantees, concurrent consumers, waits,
-  cancellation and recovery rather than assuming Reliable Queue semantics.
 - [ ] **Dictionary and TStore gaps.** Compare enumeration options, comparer
   and serializer selection, and `NoLock` and `ReadPast` with SF. Require
   contention tests and consistent ordering across recovery and copy before
@@ -66,7 +64,8 @@ collection semantics and `src/prod/src/data/tstore/` for native store behavior.
   model replicas and process-exit tests for durable transitions. Run affected
   Rust suites, formatting, Clippy and Rustdoc before marking work complete.
 
-**Deferred:** mixed-native V2 peers, managed-format interoperability, mounting
+**Deferred:** blocking concurrent queue mode, mixed-native V2 peers,
+managed-format interoperability (including multi-item queue frames), mounting
 Rust-written logs in a native KTL logger, and additional live onebox
 qualification. Running Rust replicas under native SF is not a substitute for
 these checks. A full port of the simulated FM, node RA and Hosting components

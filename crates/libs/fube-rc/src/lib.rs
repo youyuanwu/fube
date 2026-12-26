@@ -1,16 +1,18 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-//! Service Fabric Reliable State Manager, Dictionary and Queue over TStore.
+//! Service Fabric Reliable State Manager and transactional collections over V2.
 //! Use a transaction from the same V2 replica, one operation at a time.
 //! The caller owns commit, abort and disposal for caller-supplied transactions.
 //!
 //! SF references: Microsoft.ServiceFabric.Data.Impl/Collections/
 //! DistributedDictionary.cs, IsolationHelper.cs and ../ReliableStateManagerImpl.cs.
 
+mod concurrent_queue;
 mod queue;
 mod state_manager;
 
+pub use concurrent_queue::ReliableConcurrentQueue;
 pub use queue::{QueueEnumerator, ReliableQueue};
 pub use state_manager::{ReliableStateFactory, ReliableStateManager};
 

@@ -19,6 +19,8 @@ use std::{
 };
 use uuid::Uuid;
 
+#[path = "dictionary/concurrent_queue.rs"]
+mod concurrent_queue;
 #[path = "dictionary/persistence.rs"]
 mod persistence;
 #[path = "dictionary/queue.rs"]
@@ -119,6 +121,9 @@ impl IStatefulServiceReplica for Replica {
             )?;
             factory.register_queue("Queue.Int32.v1", Arc::new(Int32Serializer))?;
             factory.register_queue("Queue.Buffer.v1", Arc::new(BufferSerializer))?;
+            factory.register_concurrent_queue("Concurrent.Int32.v1", Arc::new(Int32Serializer))?;
+            factory
+                .register_concurrent_queue("Concurrent.Buffer.v1", Arc::new(BufferSerializer))?;
             let factory = Arc::new(factory);
             let root = TransactionalReplicator::create(
                 partition,
