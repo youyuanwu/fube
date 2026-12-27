@@ -6,6 +6,8 @@ use fube_ra::protocol::{
 use std::sync::Arc;
 use tokio::net::TcpListener;
 
+mod startup;
+
 fn node(id: u8, instance: u64) -> NodeInstance {
     NodeInstance {
         id: [id; 16],

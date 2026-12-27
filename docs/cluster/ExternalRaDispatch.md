@@ -75,7 +75,7 @@ struct Offer {
   A write cannot clear the batch. Apply native reply rules to each
   reported lifetime; a stale completion cannot clear a newer report.
   The host cannot split, merge or acknowledge a batch.
-- The initial profile supports the ordinary FM and existing single-entity
+- The live profile supports the ordinary FM and existing single-entity
   reporting. Reject unsupported manager or batch operations explicitly
   before dispatch. Representing these variants does not enable FMM,
   multi-partition reporting or FM-service replica execution.
@@ -151,6 +151,14 @@ Exposing `Executor::take_effects` would bypass local execution. Exposing only
 adapter would lose timers, ACK tracking and retired peer identities.
 
 ## Configured transport profile
+
+Before live dispatch, [RA startup](RustRaPort.md#r1-startup-and-replica-reporting)
+can use `Targets::bootstrap_ra` for an exclusive executor with empty or
+closed volatile inventory. The startup driver alone receives on that FM link.
+It handles batched reports separately from the live single-FT report slot.
+Do not run `bootstrap_fresh` as well, race another receiver, or interpret
+startup completion as serving authority. Existing launchers use only
+`bootstrap_fresh`; neither launcher reloads an RA store.
 
 [`control::ControlledNode`](../../crates/libs/fube-node/src/control/controlled.rs)
 is Fube's caller-driven API for configured links.

@@ -482,7 +482,7 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 
 | Order | RA work and current gap | Required behavior and evidence |
 |---|---|---|
-| R1. [Startup and reporting](#r1-startup-and-replica-reporting) | Shared model/store supports empty and closed volatile startup, pending uploads and batched replies. Launchers still bootstrap fresh-empty. | Extend to deferred uploads and the Node/dispatch boundary. Separate node readiness, upload completion and serving authority. |
+| R1. [Startup and reporting](#r1-startup-and-replica-reporting) | Shared RA and configured startup transport support empty and closed volatile inventory, pending uploads and batched replies. Launchers still bootstrap fresh-empty. | Extend to deferred uploads, persisted reopen and live Node admission. Separate node readiness, upload completion and serving authority. |
 | R2. RAP faults | [Hosting intake](../../crates/libs/fube-hosting/src/ipc/server.rs) does not admit RAP `ReportFault`. Host loss is not a substitute. | Follow `ReconfigurationAgent.cpp:3742–3773`: ignore a fault during pending close; permanent selects Abort, transient selects Drop for volatile or Restart for persisted. Exercise real callbacks, retry and reporting. Gate persisted execution until reopen is supported; never substitute volatile Drop. |
 | R3. Replica lifecycle | [Peer handling](../../crates/libs/fube-ra/src/peer.rs) and [progress queries](../../crates/libs/fube-ra/src/swap.rs) cover bounded live identities. | Port missing/closed FT handling, replacement and close races. For closed `GetLSN`, distinguish the same replica (Dropped with the requested instance) from a different replica (NotFound), per `ReconfigurationAgent.cpp:2419–2491`. Verify the base-only reply wire variant. Preserve tombstones and fence late completions. |
 | R4. Reconfiguration | Live swaps and failover exist, but not general supersession, phase-0 abort or `DatalossReport`. | Port demotion abort and cancel-catch-up retry (`FailoverUnit.cpp:2552–2564`), RAP cancellation and access-revocation handling. Preserve previous/current quorum, epoch and writer fences. Retry `DatalossReport` until the data-loss version advances (`FailoverUnit.cpp:3470–3484,3774`); do not invent an ACK. |
@@ -515,6 +515,24 @@ successful FT commit stands independently. Retry only unresolved entries.
 The [executor cases](../../crates/libs/fube-ra/tests/entity.rs) cover private
 creation, stale instances, partial replies, mixed lists, commit veto, late
 resolution and closing during a commit.
+
+**R1b implemented: [configured startup dispatch](../../crates/libs/fube-node/src/control/wire/targets/startup.rs).**
+`Targets::bootstrap_ra` borrows the sole executor handle before live dispatch.
+The RA builds `NodeUp` from committed records, not caller-supplied inventory.
+As in `LocalStorageInitializer.cpp:120–142` and
+`common/NodeUpOperationFactory.cpp:40–68`, a closed application FT sets
+`any_replica_found` but contributes no open package. A locally deleted FT
+still counts here even though it is excluded from `ReplicaUp`.
+
+The driver pins the local incarnation, ordinary FM, generation and physical
+link through registration, retries and final completion. It waits for each
+reply group's ticket and sends committed Remove/Delete replies before
+returning success. Timeout, cancellation or rejection after acquisition
+retires the link; an accepted store operation remains with the executor.
+The [loopback cases](../../crates/libs/fube-node/src/control/wire/targets/tests/startup.rs)
+exercise both TCP directions, partial ACK and retry, deleted-only inventory,
+loss of the empty final ACK, wrong generation, exclusive ownership and
+cancellation. These are scripted FM exchanges, not an FM implementation.
 
 **Remaining scope.** This is not a restart loader. The launchers still
 complete their fresh-empty exchange before constructing the Node; do not

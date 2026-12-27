@@ -10,6 +10,107 @@ pub enum ReplicaUploadStatus {
     Complete,
 }
 
+/// Exclusive pre-Hosting exchange. The native registration and all reports
+/// belong to the same executor, ordinary FM and configured generation.
+pub struct InitialDiscovery<'a> {
+    executor: &'a mut Executor,
+    source: NodeInstance,
+    header: GenerationHeader,
+    registration: NodeUp,
+}
+
+impl InitialDiscovery<'_> {
+    pub fn registration(&self) -> Result<&NodeUp> {
+        if self.executor.admit_fm(&self.source, &self.header)? != FmAdmission::Admitted {
+            return Err(Failure::Admission("stale initial registration"));
+        }
+        Ok(&self.registration)
+    }
+
+    pub fn accept_node_up_ack(
+        &self,
+        ack: &NodeUpAck,
+        header: &GenerationHeader,
+    ) -> Result<Disposition> {
+        if header != &self.header {
+            return Err(Failure::Admission("foreign NodeUpAck generation"));
+        }
+        self.executor.process_node_up_ack(
+            &self.source,
+            header,
+            ack,
+            &self.registration.node.version,
+        )
+    }
+
+    pub fn submit_reply(&self, body: ReplicaUp, header: GenerationHeader) -> Result<Ticket> {
+        if header != self.header {
+            return Err(Failure::Admission(
+                "foreign initial ReplicaUpReply generation",
+            ));
+        }
+        let mut view = lock(&self.executor.shared.view);
+        if view.initial_upload.is_none() {
+            return Err(Failure::Admission("ReplicaUpReply before NodeUpAck"));
+        }
+        self.executor
+            .submit_upload_reply(&mut view, body, self.source.clone(), header)
+    }
+
+    /// None means that the final ACK has committed. A pending reply group
+    /// must be joined through its original ticket before polling again.
+    pub fn next_report_in(&self) -> Result<Option<Duration>> {
+        let shared = &self.executor.shared;
+        let view = lock(&shared.view);
+        if !view.accepting {
+            return Err(Failure::Closed);
+        }
+        if shared.admit_fm(&self.source, &self.header, &view.generations)? != FmAdmission::Admitted
+        {
+            return Err(Failure::Admission("initial discovery generation changed"));
+        }
+        let upload = view
+            .initial_upload
+            .as_ref()
+            .ok_or(Failure::Admission("missing NodeUpAck"))?;
+        if upload.reply.is_some() {
+            return Err(Failure::Capacity);
+        }
+        if upload.complete {
+            return Ok(None);
+        }
+        let ticks = upload.delay(shared.notification_clock.now_ticks(), &shared.config);
+        Ok(Some(
+            Duration::from_secs(ticks / 10_000_000)
+                + Duration::from_nanos(ticks % 10_000_000 * 100),
+        ))
+    }
+
+    pub fn take_report(&self, max_bytes: usize) -> Result<Option<ReplicaUp>> {
+        self.executor.take_initial_replica_up_bounded(max_bytes)
+    }
+
+    /// A processed-list ACK can commit a separate Remove/Delete reply.
+    /// Leave it with the executor until the original write succeeds.
+    pub fn pending_effect(&self) -> Option<Dispatched> {
+        lock(&self.executor.shared.view).effects.front().cloned()
+    }
+
+    pub fn effect_written(&self, operation: u64) -> Result<()> {
+        let mut view = lock(&self.executor.shared.view);
+        if view
+            .effects
+            .front()
+            .is_none_or(|e| e.operation != operation)
+        {
+            return Err(Failure::Admission("unexpected startup effect completion"));
+        }
+        view.effects.pop_front();
+        view.stats.effects = view.effects.len();
+        Ok(())
+    }
+}
+
 struct ReplyGroup {
     remaining: usize,
     last: bool,
@@ -27,6 +128,37 @@ pub(super) struct PendingUpload {
 }
 
 impl PendingUpload {
+    fn delay(&self, now: i64, config: &NativeConfig) -> u64 {
+        let remaining = |then: i64, property| {
+            then.saturating_add(config.node(property).max(1))
+                .saturating_sub(now)
+                .max(0) as u64
+        };
+        let Some(last) = self.last_batch else {
+            return 0;
+        };
+        if self.sent.is_empty() {
+            return remaining(
+                self.last_timer,
+                NodeProperty::LastReplicaUpTimerIntervalTicks,
+            );
+        }
+        let next = self
+            .sent
+            .values()
+            .map(|sent| {
+                sent.map_or(0, |then| {
+                    remaining(then, NodeProperty::FmMessageRetryIntervalTicks)
+                })
+            })
+            .min()
+            .unwrap();
+        next.max(remaining(
+            last,
+            NodeProperty::PerNodeMinimumIntervalBetweenMessageToFmTicks,
+        ))
+    }
+
     pub(super) fn status(&self) -> ReplicaUploadStatus {
         if self.complete {
             ReplicaUploadStatus::Complete
@@ -78,6 +210,50 @@ impl PendingUpload {
 }
 
 impl Executor {
+    /// Capture NodeUp before submitting registration on the configured link.
+    /// No other executor handle may enqueue work or drain effects mid-exchange.
+    pub fn initial_discovery(
+        &mut self,
+        local: &NodeInstance,
+        source: &NodeInstance,
+        header: &GenerationHeader,
+        node: NodeDescription,
+    ) -> Result<InitialDiscovery<'_>> {
+        if self.sender.strong_count() != 1 || local != &self.shared.local_node {
+            return Err(Failure::Admission(
+                "initial discovery requires the exclusive local RA",
+            ));
+        }
+        let view = lock(&self.shared.view);
+        if !view.accepting || !self.shared.node_open {
+            return Err(Failure::Closed);
+        }
+        if self.shared.admit_fm(source, header, &view.generations)? != FmAdmission::Admitted
+            || view.activation_seeded
+            || view.node.activation.sequence >= 0
+        {
+            return Err(Failure::Admission("stale or duplicate initial discovery"));
+        }
+        self.startup_entities(&view)?;
+        // NodeUpOperationFactory::AddClosedFailoverUnitFromLfumLoad marks
+        // presence even for deleted records, but adds no open package.
+        let any_replica_found = view
+            .entities
+            .values()
+            .any(|entry| entry.committed.is_some());
+        drop(view);
+        Ok(InitialDiscovery {
+            executor: self,
+            source: source.clone(),
+            header: header.clone(),
+            registration: NodeUp {
+                node,
+                any_replica_found,
+                ..NodeUp::default()
+            },
+        })
+    }
+
     pub fn replica_upload_status(&self) -> ReplicaUploadStatus {
         lock(&self.shared.view).initial_upload.as_ref().map_or(
             ReplicaUploadStatus::AwaitingNodeUpAck,
@@ -108,45 +284,12 @@ impl Executor {
         if view.activation_seeded || view.node.activation.sequence >= 0 {
             return Ok(Disposition::IgnoredStale);
         }
-        if self.shared.fabric_upgrading
-            || body.activation_sequence < 0
-            || &body.version != version
-            || !body.upgrades.0.is_empty()
-        {
+        if body.activation_sequence < 0 || &body.version != version || !body.upgrades.0.is_empty() {
             return Err(Failure::Unsupported(
                 "NodeUpAck version, upgrade or sequence",
             ));
         }
-        if view.stats.outstanding != 0
-            || !view.effects.is_empty()
-            || !view.lfum.is_empty()
-            || view.generations.upload_pending
-        {
-            return Err(Failure::Capacity);
-        }
-        let mut sent = BTreeMap::new();
-        for (&id, snapshot) in &view.entities {
-            let Some(state) = &snapshot.committed else {
-                continue;
-            };
-            if state.phase != Phase::Closed || state.body.service.persisted {
-                return Err(Failure::Unsupported(
-                    "startup requires closed volatile replicas",
-                ));
-            }
-            if !state.local_deleted {
-                if id == FM_SERVICE_ID {
-                    return Err(Failure::Unsupported(
-                        "FM-service startup requires FMM support",
-                    ));
-                }
-                if state.body.service.stateful && !state.fm_primary && !state.peer_terminal_report()
-                {
-                    return Err(Failure::Unsupported("unowned stateful startup report"));
-                }
-                sent.insert(id, None);
-            }
-        }
+        let sent = self.startup_entities(&view)?;
         view.generations.receive = header.number.clone();
         view.generations.send = header.number.clone();
         if view.generations.proposed.older_than(&header.number) {
@@ -169,9 +312,50 @@ impl Executor {
         Ok(Disposition::Applied)
     }
 
+    fn startup_entities(&self, view: &View) -> Result<BTreeMap<EntityId, Option<i64>>> {
+        if self.shared.fabric_upgrading {
+            return Err(Failure::Unsupported("startup during fabric upgrade"));
+        }
+        if view.stats.outstanding != 0
+            || !view.effects.is_empty()
+            || !view.lfum.is_empty()
+            || view.generations.upload_pending
+        {
+            return Err(Failure::Capacity);
+        }
+        let mut sent = BTreeMap::new();
+        for (&id, snapshot) in &view.entities {
+            let Some(state) = &snapshot.committed else {
+                continue;
+            };
+            if state.phase != Phase::Closed || state.body.service.persisted {
+                return Err(Failure::Unsupported(
+                    "startup requires closed volatile replicas",
+                ));
+            }
+            if id == FM_SERVICE_ID {
+                return Err(Failure::Unsupported(
+                    "FM-service startup requires FMM support",
+                ));
+            }
+            if !state.local_deleted {
+                if state.body.service.stateful && !state.fm_primary && !state.peer_terminal_report()
+                {
+                    return Err(Failure::Unsupported("unowned stateful startup report"));
+                }
+                sent.insert(id, None);
+            }
+        }
+        Ok(sent)
+    }
+
     /// Take one due initial report. The caller owns delivery, not completion:
     /// a lost report remains eligible for retry until a committed reply.
     pub fn take_initial_replica_up(&self) -> Result<Option<ReplicaUp>> {
+        self.take_initial_replica_up_bounded(self.shared.settings.max_command_bytes)
+    }
+
+    fn take_initial_replica_up_bounded(&self, max_bytes: usize) -> Result<Option<ReplicaUp>> {
         let mut view = lock(&self.shared.view);
         if !view.accepting {
             return Err(Failure::Closed);
@@ -192,27 +376,18 @@ impl Executor {
         }
         let now = self.shared.notification_clock.now_ticks();
         let config = &self.shared.config;
+        if upload.delay(now, config) != 0 {
+            return Ok(None);
+        }
         let due = |then, property| now.saturating_sub(then) >= config.node(property).max(1);
         let mut body = ReplicaUp::default();
         if upload.sent.is_empty() {
-            if upload.last_batch.is_some()
-                && !due(
-                    upload.last_timer,
-                    NodeProperty::LastReplicaUpTimerIntervalTicks,
-                )
-            {
-                return Ok(None);
+            body.last = true;
+            if encoded(&body)?.len() > max_bytes {
+                return Err(Failure::Capacity);
             }
             upload.last_timer = now;
         } else {
-            if upload.last_batch.is_some_and(|then| {
-                !due(
-                    then,
-                    NodeProperty::PerNodeMinimumIntervalBetweenMessageToFmTicks,
-                )
-            }) {
-                return Ok(None);
-            }
             let settings = &self.shared.settings;
             let limit = (config
                 .node(NodeProperty::MaxNumberOfReplicasInMessageToFm)
@@ -236,7 +411,9 @@ impl Executor {
                 // The sum of single-entry messages bounds the combined body.
                 wire_bound += encoded(&single)?.len();
                 let queued = wire_bound + (body.dropped.0.len() + 1) * SUBMISSION_OVERHEAD;
-                if wire_bound > settings.max_command_bytes || queued > settings.max_queued_bytes {
+                if wire_bound > settings.max_command_bytes.min(max_bytes)
+                    || queued > settings.max_queued_bytes
+                {
                     if body.dropped.0.is_empty() {
                         return Err(Failure::Capacity);
                     }

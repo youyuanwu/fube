@@ -51,10 +51,10 @@ exchanges to real local RA/Hosting/RAP and independent application contact.
 Its bootstrap completes the final empty ReplicaUp/Reply before Node admission;
 other rebuild/FMM and unsupported families remain staged. The historical entity
 seam mapping below does not itself describe that separate runnable profile.
-The [R1a executor profile](RustRaPort.md#r1-startup-and-replica-reporting)
-separately exercises ordinary-FM `NodeUpAck` over closed volatile FTs,
+The [R1a executor and R1b configured startup profiles](RustRaPort.md#r1-startup-and-replica-reporting)
+separately exercise ordinary-FM `NodeUpAck` over closed volatile FTs,
 bounded `ReplicaUp` batches and the final `ReplicaUpReply` commit barrier.
-It does not enable deployed nonempty startup or persisted reopen.
+Neither enables deployed nonempty startup or persisted reopen.
 The [same-Primary configuration increment](MinimalFmCluster.md#same-primary-active-configuration-stage-5-increment)
 adds DoReconfiguration/Reply and peer Activate/Reply, including inherited
 configuration bodies, exact actors/generation/priority and action dispatch.
