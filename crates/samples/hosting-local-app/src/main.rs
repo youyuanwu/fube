@@ -596,6 +596,7 @@ impl IPrimaryReplicator for ObservedReplicator {
         replica: ReplicaInformation,
         cancel: Cancellation,
     ) -> ApiFuture<'_, ()> {
+        marker("LOCAL_CALLBACK build_replica");
         self.inner.build_replica(replica, cancel)
     }
     fn remove_replica(&self, replica: i64) -> Result<()> {

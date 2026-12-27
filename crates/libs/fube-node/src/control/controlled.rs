@@ -382,6 +382,10 @@ impl ControlledNode {
     pub fn process_status(&self) -> Option<fube_hosting::local::ProcessStatus> {
         self.node.activation().process_status()
     }
+    /// Snapshot the bounded output of the owned application, without exposing its lease.
+    pub fn application_logs(&self) -> Vec<String> {
+        self.node.activation().logs()
+    }
     pub fn cleanup_status(&self) -> fube_hosting::local::CleanupStatus {
         self.node.activation().cleanup_status()
     }
@@ -410,7 +414,12 @@ impl ControlledNode {
             .map_err(err)
     }
     pub fn terminate(&mut self) -> Result<bool> {
-        self.node.terminate().map_err(err)
+        match self.node.terminate() {
+            Err(crate::local::Error::Activation(fube_hosting::local::LocalError::Busy)) => {
+                Ok(false)
+            }
+            result => result.map_err(err),
+        }
     }
     pub async fn close_executor(&self, budget: Duration) -> Result<()> {
         self.node.close_executor(budget).await.map_err(err)

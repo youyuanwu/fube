@@ -1,0 +1,699 @@
+//! Two real application children driven only through the configured control API.
+use super::*;
+use crate::fm::{Bootstrap, Command, Ledger};
+use fube_node::control::{
+    controlled::{Admission, BindingId, ControlEvent, RebindPermit},
+    dispatch::{ActionKind, Destination, PendingAction},
+    ControlledNode,
+};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+// Only the one preconfigured successor may negotiate; ordinary control changes
+// source at the RA's accepted generation update, not when its socket connects.
+struct Authority {
+    original: NodeInstance,
+    successor: ra::FmSession,
+    changed: AtomicBool,
+}
+
+impl ra::FmAuthority for Authority {
+    fn source(&self) -> NodeInstance {
+        if self.changed.load(Ordering::SeqCst) {
+            self.successor.source.clone()
+        } else {
+            self.original.clone()
+        }
+    }
+
+    fn admit(
+        &self,
+        source: &NodeInstance,
+        header: &GenerationHeader,
+        message: ra::FmMessage,
+        state: &ra::GenerationState,
+    ) -> ra::Result<()> {
+        let allowed = match message {
+            ra::FmMessage::GenerationProposal | ra::FmMessage::GenerationUpdate => {
+                source == &self.successor.source && header.number == self.successor.generation
+            }
+            _ => source == &self.source() && header.number == state.receive,
+        };
+        if allowed && !header.for_fm_replica {
+            Ok(())
+        } else {
+            Err(ra::Failure::Admission("ungranted FM"))
+        }
+    }
+
+    fn generation_updated(&self, _: &NodeInstance, _: &GenerationHeader) {
+        self.changed.store(true, Ordering::SeqCst);
+    }
+}
+
+fn successor(launch: &Launch) -> ra::FmSession {
+    let mut source = launch.fm.clone();
+    source.instance += 1;
+    let mut generation = launch.generation.number.clone();
+    generation.generation += 1;
+    ra::FmSession { source, generation }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Interruption {
+    Copy,
+    BuildReply,
+    Activation,
+    End,
+}
+
+struct Host {
+    launch: Launch,
+    owner: ControlledNode,
+    store: Arc<Store>,
+    profile: ActualProfile,
+    fm: Link,
+    local: Link,
+    fm_id: BindingId,
+    peer: Link,
+    peer_id: BindingId,
+    traffic: Traffic,
+    creates: usize,
+}
+
+impl Host {
+    async fn new(launch: &Launch, peer: Link) -> Result<Self> {
+        let (fm, local) = links(launch).await?;
+        let authority = Arc::new(Authority {
+            original: launch.fm.clone(),
+            successor: successor(launch),
+            changed: AtomicBool::new(false),
+        });
+        let (mut node, store) = create_node_with_authority(launch, 32, authority).await?;
+        let arguments = if launch.placement == 1 {
+            "--stateful-primary"
+        } else {
+            "--stateful-lifecycle --data-replicator"
+        };
+        node.start(
+            &launch.package,
+            APPLICATION,
+            &[("Arguments".into(), arguments.into())],
+        )
+        .map_err(err)?;
+        let profile = actual_profile(&node)?;
+        let (mut owner, fm_id) =
+            ControlledNode::new(node, launch.ingress()?, NodeDescription::default(), &local)
+                .map_err(err)?;
+        let peer_id = owner.register_peer(peer.remote(), peer.clone())?;
+        Ok(Self {
+            launch: launch.clone(),
+            owner,
+            store,
+            profile,
+            fm,
+            local,
+            fm_id,
+            peer,
+            peer_id,
+            traffic: Traffic::default(),
+            creates: 0,
+        })
+    }
+
+    async fn command(&mut self, message: furpc::Message) -> Result<()> {
+        self.fm.send(message).await?;
+        self.read_command().await
+    }
+
+    async fn read_command(&mut self) -> Result<()> {
+        let frame = self
+            .local
+            .receive(wire::deadline())
+            .await?
+            .ok_or("missing FM input")?;
+        match self.owner.admit_fm(self.fm_id, frame)? {
+            Admission::Accepted => Ok(()),
+            Admission::Retained(_) => {
+                Err("unexpected FM backpressure in single-command fixture".into())
+            }
+        }
+    }
+
+    fn drive(&mut self) -> Result<()> {
+        self.owner.drive()?;
+        self.owner.collect(Instant::now())?;
+        self.owner.advance(Instant::now())?;
+        if let Some(error) = self.owner.peer_command_error() {
+            return Err(format!("peer command failed: {error}"));
+        }
+        Ok(())
+    }
+
+    async fn event(&mut self) -> Result<ControlEvent> {
+        tokio::time::timeout_at(wire::deadline(), self.owner.next_event())
+            .await
+            .map_err(err)?
+    }
+
+    async fn fence_fm(&mut self) -> Result<()> {
+        let deadline = wire::deadline();
+        while !self.owner.pending().drained {
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "predecessor did not drain: {:?}",
+                    self.owner.pending()
+                ));
+            }
+            self.drive()?;
+            tokio::task::yield_now().await;
+        }
+        self.owner.begin_fm_drain(self.fm_id, wire::deadline())?;
+        self.owner.revoke_fm(self.fm_id, wire::deadline())?;
+        if self.event().await? != ControlEvent::Closed(self.fm_id) {
+            return Err("FM join not observed".into());
+        }
+        self.fm.close().await
+    }
+
+    async fn negotiate(&mut self, permit: RebindPermit) -> Result<()> {
+        let next = successor(&self.launch);
+        self.launch.fm = next.source.clone();
+        self.launch.generation.number = next.generation.clone();
+        let (fm, local) = links(&self.launch).await?;
+        self.fm_id = self.owner.rebind_fm(permit, local.clone())?;
+        self.fm = fm;
+        self.local = local;
+        let header = self.launch.generation.clone();
+        let fm = self.fm.clone();
+        let (reply, result) = tokio::join!(fm.generation_proposal(&header), async {
+            self.read_command().await?;
+            if self.event().await? != ControlEvent::ProposalApplied
+                || self.event().await? != ControlEvent::GenerationReply
+            {
+                return Err("generation proposal did not complete in order".to_string());
+            }
+            Ok(())
+        });
+        result?;
+        if reply?.current != next.generation {
+            return Err("wrong proposed generation".into());
+        }
+        self.command(
+            generation_update_message(&GenerationUpdate::default(), &header).map_err(err)?,
+        )
+        .await?;
+        if self.owner.fm_session() != next
+            || self.owner.generation_state().send == next.generation
+            || self.owner.activate_fm(self.fm_id).is_ok()
+        {
+            return Err("generation update incorrectly completed inventory".into());
+        }
+        let until = wire::deadline();
+        let mut upload = loop {
+            self.drive()?;
+            tokio::select! {
+                result = self.owner.next_event() => return Err(format!("unexpected event before LFUM: {result:?}")),
+                frame = fm.receive(until) => break frame?.ok_or("missing LFUM")?,
+                _ = tokio::time::sleep(Duration::from_millis(2)) => {}
+            }
+        };
+        let unit = self
+            .owner
+            .snapshot()
+            .committed
+            .ok_or("missing replica")?
+            .body
+            .unit
+            .id
+            .clone();
+        upload
+            .reply
+            .take()
+            .ok_or("missing LFUM context")?
+            .lfum_upload(&fm, |body| {
+                if body.generation != next.generation
+                    || body.units.0.len() != 1
+                    || body.units.0[0].unit.id != unit
+                {
+                    return Err("wrong inventory for new FM".into());
+                }
+                Ok(header.clone())
+            })
+            .await?;
+        if !matches!(self.event().await?, ControlEvent::Upload(_))
+            || self.owner.generation_state().send != next.generation
+        {
+            return Err("matching upload did not advance send generation".into());
+        }
+        Ok(())
+    }
+
+    fn work(&self) -> std::path::PathBuf {
+        self.profile
+            .runtime_root
+            .join("deployment/HostingLocalStatefulApp_App1/work")
+    }
+
+    fn observed(&self, role: &str, last: i64) -> bool {
+        self.owner
+            .application_logs()
+            .iter()
+            .rev()
+            .find_map(|line| line.split_once("LOCAL_IDLE_DATA ").map(|(_, data)| data))
+            .and_then(|data| serde_json::from_str::<crate::status::ProviderObservation>(data).ok())
+            .is_some_and(|data| {
+                data.details["role"] == role
+                    && data.details["write"] != "Granted"
+                    && data.provider.last == last
+                    && !data.provider.copy_in_progress
+                    && data.provider.results.get("primary-write") == Some(&1)
+            })
+    }
+
+    fn callbacks(&self, name: &str) -> usize {
+        let marker = format!("LOCAL_CALLBACK {name}");
+        self.owner
+            .application_logs()
+            .iter()
+            .filter(|line| line.contains(&marker))
+            .count()
+    }
+
+    async fn send(&mut self, offer: PendingAction, destination: &mut Host) -> Result<()> {
+        let route = match offer.destination {
+            Destination::Manager(Owner::Fm) => self.fm_id,
+            Destination::Peer(ref target) if target == &destination.launch.node => self.peer_id,
+            _ => return Err("unexpected destination".into()),
+        };
+        self.owner.start_send(offer.id, route, wire::deadline())?;
+        let event = self.event().await?;
+        if event != ControlEvent::Written(offer.id) {
+            return Err(format!("unexpected control completion {event:?}"));
+        }
+        if route == self.peer_id {
+            let frame = destination
+                .peer
+                .receive(wire::deadline())
+                .await?
+                .ok_or("missing peer input")?;
+            if !matches!(
+                destination.owner.admit_peer(destination.peer_id, frame)?,
+                Admission::Accepted
+            ) {
+                return Err("unexpected peer backpressure".into());
+            }
+            self.creates += usize::from(offer.kind == ActionKind::CreateReplica);
+        } else {
+            receive_report(&self.launch, &self.fm, &mut self.traffic, wire::deadline()).await?;
+            if matches!(
+                offer.kind,
+                ActionKind::ServiceTypeNotification
+                    | ActionKind::ServiceTypeEnabled
+                    | ActionKind::ServiceTypeDisabled
+            ) {
+                self.read_command().await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn cleanup(&mut self) -> Result<()> {
+        let until = Instant::now() + Duration::from_secs(12);
+        self.owner.begin_shutdown(until);
+        if self
+            .owner
+            .snapshot()
+            .committed
+            .is_some_and(|s| !matches!(s.phase, ra::Phase::Closed | ra::Phase::Closing))
+        {
+            self.owner.close(ra::CloseMode::Drop)?;
+        }
+        loop {
+            self.owner.drive()?;
+            self.owner.collect(Instant::now())?;
+            if Instant::now() >= until {
+                return Err(format!("cleanup timed out: {:?}", self.owner.pending()));
+            }
+            if self
+                .owner
+                .snapshot()
+                .committed
+                .is_none_or(|s| s.phase == ra::Phase::Closed)
+                && self.owner.terminate()?
+                && !self.owner.pending().executing
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        self.owner.close_executor(Duration::from_secs(3)).await?;
+        if !self.store.close().await.map_err(err)?.is_clean()
+            || !self.owner.cleanup_status().directory_released
+            || self.profile.runtime_root.exists()
+            || !self
+                .owner
+                .process_status()
+                .is_some_and(|p| p.reaped && p.group_drained)
+        {
+            return Err("application or store cleanup not confirmed".into());
+        }
+        self.owner.retire_peer_link(self.peer_id, until)?;
+        if self.event().await? != ControlEvent::Closed(self.peer_id) {
+            return Err("peer cleanup did not join its link".into());
+        }
+        if self.local.is_live() {
+            self.owner.revoke_fm(self.fm_id, until)?;
+            if self.event().await? != ControlEvent::Closed(self.fm_id) {
+                return Err("FM cleanup did not join its link".into());
+            }
+        }
+        self.fm.closed(until).await
+    }
+}
+
+async fn until(
+    primary: &mut Host,
+    secondary: &mut Host,
+    ready: impl Fn(&Host, &Host) -> bool,
+) -> Result<()> {
+    let end = Instant::now() + Duration::from_secs(12);
+    loop {
+        primary.drive()?;
+        secondary.drive()?;
+        if ready(primary, secondary) {
+            return Ok(());
+        }
+        if Instant::now() >= end {
+            return Err(format!(
+                "control deadline: {:?} / {:?}",
+                primary.owner.pending(),
+                secondary.owner.pending()
+            ));
+        }
+        if let Some(offer) = primary.owner.offers().into_iter().next() {
+            primary.send(offer, secondary).await?;
+        }
+        if let Some(offer) = secondary.owner.offers().into_iter().next() {
+            secondary.send(offer, primary).await?;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+async fn refuse_late_reply(
+    primary: &mut Host,
+    secondary: &mut Host,
+    barrier: &str,
+    expected: ActionKind,
+) -> Result<()> {
+    let work = primary.work();
+    let held = work.join(format!("{barrier}.held"));
+    until(primary, secondary, |p, _| {
+        held.exists() && p.owner.pending().drained
+    })
+    .await?;
+    let state = primary
+        .owner
+        .snapshot()
+        .committed
+        .ok_or("missing active Primary")?;
+    let pending = match expected {
+        ActionKind::AddReplicaReply => state
+            .remote_idle(&secondary.launch.node)
+            .is_some_and(|r| !r.ready && r.build.as_ref().is_some_and(|b| b.result.is_none())),
+        ActionKind::DoReconfigurationReply => state
+            .reconfiguration
+            .as_ref()
+            .is_some_and(|c| c.stage == ra::ConfigurationStage::End),
+        _ => false,
+    };
+    if !pending {
+        return Err(format!("wrong native stage at {barrier}"));
+    }
+    primary.fence_fm().await?;
+    let target = successor(&primary.launch);
+    if primary
+        .owner
+        .prepare_fm_rebind(primary.fm_id, target.clone())
+        .is_ok()
+    {
+        return Err("transport drain incorrectly completed a pending callback".into());
+    }
+    fs::write(
+        work.join(format!("{barrier}.release")),
+        b"finish original callback",
+    )
+    .map_err(err)?;
+    until(primary, secondary, |p, _| {
+        let work = p.owner.pending();
+        !work.executing && work.actions.iter().any(|a| a.kind == expected)
+    })
+    .await?;
+    let completed = primary
+        .owner
+        .snapshot()
+        .committed
+        .ok_or("lost completed Primary")?;
+    let successful = match expected {
+        ActionKind::AddReplicaReply => completed
+            .remote_idle(&secondary.launch.node)
+            .is_some_and(|r| r.ready && r.add_reply().is_some_and(|reply| reply.error == 0)),
+        ActionKind::DoReconfigurationReply => completed
+            .reconfiguration
+            .as_ref()
+            .is_some_and(|c| c.stage == ra::ConfigurationStage::Complete && c.error == 0),
+        _ => false,
+    };
+    let retained = primary.owner.pending().actions;
+    if !successful
+        || primary
+            .owner
+            .prepare_fm_rebind(primary.fm_id, target)
+            .is_ok()
+        || primary.owner.pending().actions != retained
+        || !primary.owner.offers().is_empty()
+    {
+        return Err(format!("late {expected:?} lost or retargeted"));
+    }
+    Ok(())
+}
+
+async fn handover(primary: &mut Host, secondary: &mut Host, hold_activation: bool) -> Result<()> {
+    let old = primary.fm_id;
+    primary.fence_fm().await?;
+    let permit = primary
+        .owner
+        .prepare_fm_rebind(old, successor(&primary.launch))?;
+    if hold_activation {
+        // Deliver the old-generation peer reply only after the initial drain.
+        let ack = secondary
+            .owner
+            .offers()
+            .into_iter()
+            .find(|a| a.kind == ActionKind::ActivateReply)
+            .ok_or("lost deferred activation reply")?;
+        secondary.send(ack, primary).await?;
+    }
+    secondary.fence_fm().await?;
+    let secondary_permit = secondary
+        .owner
+        .prepare_fm_rebind(secondary.fm_id, successor(&secondary.launch))?;
+    secondary.negotiate(secondary_permit).await?;
+    secondary.owner.activate_fm(secondary.fm_id)?;
+    primary.negotiate(permit).await
+}
+
+async fn exercise(
+    primary: &mut Host,
+    secondary: &mut Host,
+    interruption: Interruption,
+) -> Result<()> {
+    let mut ledger = Ledger::new([primary.launch.clone(), secondary.launch.clone()]);
+    for (placement, host) in ledger.placements.iter_mut().zip([&*primary, &*secondary]) {
+        placement.bootstrap = Bootstrap::Metadata;
+        placement.admit_profile(host.profile.clone())?;
+    }
+    ledger.accept(Command {
+        op: "primary".into(),
+        action: "create".into(),
+        node: Some(1),
+        ..Command::default()
+    })?;
+    let mut generation = primary.launch.generation.clone();
+    let body = add_body(&primary.launch, &primary.profile);
+    primary
+        .command(add_primary_message(&body, &generation).map_err(err)?)
+        .await?;
+    until(primary, secondary, |p, _| {
+        p.traffic.added && p.owner.pending().drained
+    })
+    .await?;
+    let reply = primary
+        .traffic
+        .add_reply
+        .take()
+        .ok_or("missing Primary reply")?;
+    let endpoint = reply.replica.service_endpoint.clone();
+    ledger.reply(0, reply, false)?;
+    let ready = wire::deadline();
+    while !data_request(&endpoint, b"read\n").await?.starts_with("OK ") {
+        if Instant::now() >= ready {
+            return Err("Primary did not become ready".into());
+        }
+        primary.drive()?;
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    if !data_request(&endpoint, b"write\n")
+        .await?
+        .contains("committed=1")
+    {
+        return Err("failed to seed nonempty state".into());
+    }
+
+    let build = ledger.request_idle(Instant::now())?;
+    if interruption == Interruption::Copy {
+        fs::write(primary.work().join("local-copy-state.block"), b"hold copy").map_err(err)?;
+        primary
+            .command(add_replica_message(&build, &generation).map_err(err)?)
+            .await?;
+        return refuse_late_reply(
+            primary,
+            secondary,
+            "local-copy-state",
+            ActionKind::AddReplicaReply,
+        )
+        .await;
+    }
+    // The first result is written but withheld from the FM ledger. Retry the
+    // committed intent and check the application, not just the peer wire count.
+    for count in 1..=2 {
+        let recovering = count == 2 && interruption == Interruption::BuildReply;
+        if recovering {
+            until(primary, secondary, |p, s| {
+                p.owner.pending().drained && s.owner.pending().drained
+            })
+            .await?;
+            handover(primary, secondary, false).await?;
+            generation = primary.launch.generation.clone();
+            let mut changed = build.clone();
+            changed.replica.instance += 1;
+            if primary
+                .command(add_replica_message(&changed, &generation).map_err(err)?)
+                .await
+                .is_ok()
+            {
+                return Err("successor adopted a different build".into());
+            }
+        }
+        primary
+            .command(add_replica_message(&build, &generation).map_err(err)?)
+            .await?;
+        if recovering {
+            primary.owner.activate_fm(primary.fm_id)?;
+        }
+        until(primary, secondary, |p, s| {
+            p.traffic.idle_adds.len() == count && s.observed("IdleSecondary", 1)
+        })
+        .await?;
+    }
+    let replies = &primary.traffic.idle_adds;
+    if replies[0] != replies[1]
+        || replies[0].error != 0
+        || primary.creates != 1
+        || primary.callbacks("build_replica") != 1
+    {
+        return Err("lost build reply did not replay the original ready Idle".into());
+    }
+    ledger.idle_reply(0, replies[1].clone())?;
+    let request = ledger.request_configuration(Instant::now())?;
+    if interruption == Interruption::End {
+        fs::write(
+            primary.work().join("local-current-configuration.block"),
+            b"hold End",
+        )
+        .map_err(err)?;
+    }
+    primary
+        .command(do_reconfiguration_message(&request, &generation).map_err(err)?)
+        .await?;
+    if interruption == Interruption::End {
+        return refuse_late_reply(
+            primary,
+            secondary,
+            "local-current-configuration",
+            ActionKind::DoReconfigurationReply,
+        )
+        .await;
+    }
+    if interruption == Interruption::Activation {
+        until(primary, secondary, |_, s| {
+            s.owner
+                .offers()
+                .iter()
+                .any(|a| a.kind == ActionKind::ActivateReply)
+        })
+        .await?;
+
+        handover(primary, secondary, true).await?;
+        generation = primary.launch.generation.clone();
+        let mut changed = request.clone();
+        changed.configuration.replicas.0[1].instance += 1;
+        if primary
+            .command(do_reconfiguration_message(&changed, &generation).map_err(err)?)
+            .await
+            .is_ok()
+            || primary.owner.activate_fm(primary.fm_id).is_ok()
+            || primary.owner.pending().held_replies != 1
+        {
+            return Err("nonmatching replay released activation".into());
+        }
+        primary
+            .command(do_reconfiguration_message(&request, &generation).map_err(err)?)
+            .await?;
+        primary.owner.activate_fm(primary.fm_id)?;
+    }
+    until(primary, secondary, |p, _| p.traffic.configuration.is_some()).await?;
+    ledger.configuration_reply(0, primary.traffic.configuration.take().unwrap())?;
+    if ledger.configuration_status()["ready"] != true
+        || primary.owner.pending().held_replies != 0
+        || !data_request(&endpoint, b"write-more\n")
+            .await?
+            .contains("committed=2")
+    {
+        return Err("replication did not resume after activation replay".into());
+    }
+    until(primary, secondary, |_, s| s.observed("ActiveSecondary", 2)).await?;
+    if primary.callbacks("open") != 1
+        || secondary.callbacks("open") != 1
+        || secondary.callbacks("role ActiveSecondary") != 1
+    {
+        return Err("application reopened or reactivated during replay".into());
+    }
+    Ok(())
+}
+
+pub(crate) async fn run(launches: &[Launch; 2], interruption: Interruption) -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await.map_err(err)?;
+    let address = listener.local_addr().map_err(err)?;
+    let (source, target) = tokio::join!(dial_peer(&launches[0], address), async {
+        let (stream, _) = listener.accept().await.map_err(err)?;
+        accept_peer(&launches[1], stream).await
+    });
+    let (source, target) = (source?, target?);
+    let mut primary = Host::new(&launches[0], source).await?;
+    let mut secondary = match Host::new(&launches[1], target).await {
+        Ok(host) => host,
+        Err(error) => {
+            primary.cleanup().await?;
+            return Err(error);
+        }
+    };
+    let result = exercise(&mut primary, &mut secondary, interruption).await;
+    if result.is_err() {
+        for name in ["local-copy-state", "local-current-configuration"] {
+            let _ = fs::write(primary.work().join(format!("{name}.release")), b"cleanup");
+        }
+    }
+    let (first, second) = tokio::join!(primary.cleanup(), secondary.cleanup());
+    result.and(first).and(second)
+}

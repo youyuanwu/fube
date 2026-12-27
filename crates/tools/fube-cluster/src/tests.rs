@@ -7008,6 +7008,42 @@ async fn three_replica_service_copies_each_peer_replays_replies_and_preserves_ma
 }
 
 #[tokio::test]
+async fn controlled_node_activation_continues_after_fm_handover() {
+    controlled_node_case(node::report_tests::controlled::Interruption::Activation).await;
+}
+
+#[tokio::test]
+async fn controlled_node_completed_build_replays_to_successor_without_another_copy() {
+    controlled_node_case(node::report_tests::controlled::Interruption::BuildReply).await;
+}
+
+#[tokio::test]
+async fn controlled_node_refuses_takeover_during_copy_and_with_a_late_build_reply() {
+    controlled_node_case(node::report_tests::controlled::Interruption::Copy).await;
+}
+
+#[tokio::test]
+async fn controlled_node_refuses_takeover_at_end_and_with_a_late_configuration_reply() {
+    controlled_node_case(node::report_tests::controlled::Interruption::End).await;
+}
+
+async fn controlled_node_case(interruption: node::report_tests::controlled::Interruption) {
+    let fixture = Fixture::new("controlled-node");
+    let mut config = fixture.config();
+    config.profile = ServiceProfile::StatefulPeerIdle;
+    config.app = support::binary("hosting-local-app", "FUBE_CLUSTER_STATEFUL_APP");
+    let mut cluster = Cluster::new(config).unwrap();
+    cluster.prepare().unwrap();
+    let launches = [
+        cluster.ledger.placements[0].launch.clone(),
+        cluster.ledger.placements[1].launch.clone(),
+    ];
+    let result = node::report_tests::controlled::run(&launches, interruption).await;
+    assert_eq!(cluster.shutdown().await["clean"], true);
+    result.unwrap();
+}
+
+#[tokio::test]
 async fn same_primary_configuration_lost_final_reply_retries_without_reapplying_roles() {
     let fixture = Fixture::new("active-secondary-reply-retry");
     let mut config = fixture.config();

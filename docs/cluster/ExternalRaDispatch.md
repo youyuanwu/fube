@@ -1,7 +1,7 @@
 # Fube RA dispatch contract and configured transport
 
-**Status: native core and caller-driven `ControlledNode` implemented;
-end-to-end recovery qualification pending.**
+**Status: native core and caller-driven `ControlledNode` implemented.
+Two-node Hosting/RAP qualification covers selected FM handovers and refusals.**
 The contract follows the [Fube RA port design](RustRaPort.md#native-reliability-message-preservation)
 and [native message catalog](NativeRaProtocol.md). The Rust sketches
 describe the target API, not a complete available implementation.
@@ -595,16 +595,27 @@ backpressure, failed writes, peer fencing, same-FM reconnect and grant
 revocation. They do not establish application-level takeover or native
 Federation interoperability. Neither launcher switches profiles.
 
-1. **D5: qualify the configured profile.** Exercise real Hosting/RAP,
-   replacement build, activation continuation, shutdown and the failure
-   cases below through the controlled API.
-2. **Qualify lost build replies separately.** Interrupt copy across FM
-   replacement, lose or duplicate the result, and prove one completed copy,
-   no second allocation and no admission from stale evidence. Prefer
-   regeneration over explicit queue retirement if the receiver and retry
-   path can demonstrate convergence. Test configuration and promotion
-   independently: retiring a late reply cannot reverse a handover already
-   refused during final RAP completion.
+**D5: [configured two-node process fixture](../../crates/tools/fube-cluster/src/node/report_tests/controlled.rs).**
+The cluster test process owns two `ControlledNode`s, an in-memory FM ledger
+and loopback links. Each Node hosts a separate `hosting-local-app` child.
+The fixture writes before copy, observes the Idle's copied provider state
+and checks physical application, store and link cleanup. Its preconfigured
+successor changes both FM incarnation and generation. Both Nodes negotiate
+and acknowledge their own LFUM before the successor uses ordinary control.
+
+| Interruption | Observed result |
+|---|---|
+| `AddReplicaReply` written but withheld from the ledger | The successor rejects a changed lifetime and recovers success by exact `AddReplica` replay. One peer create and one application build callback occur. |
+| `ActivateReply` delayed across the initial drain | The owner holds it through negotiation. A changed configuration and early activation fail. Exact replay permits continuation, with one Secondary role callback and no reopen. |
+| Primary's public copy-state enumeration held | Even a drained transport cannot authorize handover during copy. After release, the ready Idle and unsent build reply coexist; the reply remains queued and blocks takeover. |
+| Final `UpdateCurrentReplicaSetConfiguration` held at `End` | Handover fails during the callback and remains blocked by the successful but undelivered configuration reply after release. |
+
+Both successful paths commit a second write and observe it on the active
+Secondary. The distinction is whether the predecessor's delivery was
+settled, not just whether RAP finished. This does not qualify arbitrary
+FM rebuild, promotion, Node restart, replacement Pod orchestration or
+discarding an unsent reply. The fixture does not run Kubernetes, a native
+FM or separate Node processes.
 
 ### Native core acceptance cases
 
