@@ -176,7 +176,12 @@ impl TransactionalReplicator {
                 Some(weak.clone()),
             );
             logging.fence_application();
-            logging.configure_checkpoints(policy);
+            logging.configure_live_log(
+                policy,
+                config
+                    .log_settings
+                    .enable_secondary_commit_apply_acknowledgement,
+            );
             Self {
                 #[cfg(test)]
                 control_events: Mutex::new(Vec::new()),

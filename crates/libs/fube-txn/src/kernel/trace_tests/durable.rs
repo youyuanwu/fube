@@ -43,6 +43,15 @@ async fn durable_with_staging(
     size: u64,
     staging: Option<Arc<SharedLog>>,
 ) -> (Arc<LoggingReplicator>, Arc<PointProvider>, File) {
+    durable_with_commit_ack(role, size, staging, false).await
+}
+
+async fn durable_with_commit_ack(
+    role: ProcessingRole,
+    size: u64,
+    staging: Option<Arc<SharedLog>>,
+    enabled: bool,
+) -> (Arc<LoggingReplicator>, Arc<PointProvider>, File) {
     let id = Uuid::new_v4();
     let file = File(
         std::env::temp_dir().join(format!("kernel-{id}")),
@@ -100,7 +109,7 @@ async fn durable_with_staging(
         0,
         Arc::new(RetryRuntime::default()),
     );
-    manager.configure_checkpoints(policy);
+    manager.configure_live_log(policy, enabled);
     manager.log.install_durable(DurableLog {
         writer,
         completed,
@@ -1610,6 +1619,94 @@ async fn secondary_reads_a_ready_prefix_and_flushes_before_waiting_for_more() {
     drop(sender);
     work.await.unwrap();
     assert_eq!(point.versions(3)[0].commit, 3);
+    assert!(manager
+        .information(InformationEvent::Closed)
+        .unwrap()
+        .result
+        .wait()
+        .await
+        .is_ok());
+}
+
+#[tokio::test]
+async fn secondary_commit_acks_allow_read_ahead_but_hold_eos_until_apply() {
+    let (manager, point, _file) =
+        durable_with_commit_ack(ProcessingRole::Secondary, 1 << 20, None, true).await;
+    let gate = Completion::new();
+    point.inject_apply(ApplyPlan {
+        gate: Some(gate.clone()),
+        ..Default::default()
+    });
+    let journal = Journal::default();
+    let (sender, items) = tokio::sync::mpsc::channel(4);
+    let send = |lsn, kind| {
+        let data = replay_wire(kind, -1);
+        sender
+            .try_send(raw_operation(&journal, lsn, data.to_segments()))
+            .unwrap();
+    };
+    send(2, begin_kind(101, false, 1, 10));
+    send(
+        3,
+        RecordKind::End {
+            transaction_id: 101,
+            committed: true,
+        },
+    );
+    let stream = Arc::new(ReplayStream {
+        journal: journal.clone(),
+        items: tokio::sync::Mutex::new(items),
+    });
+    let drain = SecondaryDrainManager::new(manager.clone());
+    let work = drain.drain_replication(stream, manager.checkpoints().unwrap());
+    tokio::pin!(work);
+    let acked = |lsn| journal.lock().unwrap().contains(&format!("ACK:{lsn}"));
+    tokio::select! {
+        result = &mut work => panic!("unexpected drain result: {result:?}"),
+        _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("commit did not dispatch"),
+        _ = async {
+            while point.events().is_empty() || !acked(2) {
+                tokio::task::yield_now().await;
+            }
+        } => {}
+    }
+    assert!(!acked(3));
+    send(4, begin_kind(102, false, 2, 20));
+    send(
+        5,
+        RecordKind::End {
+            transaction_id: 102,
+            committed: false,
+        },
+    );
+    send(6, op_kind(-103, 3, 30));
+    let mut redo = op_kind(-104, 4, 40);
+    let RecordKind::Operation { redo_only, .. } = &mut redo else {
+        unreachable!()
+    };
+    *redo_only = true;
+    send(7, redo);
+    drop(sender);
+    tokio::select! {
+        result = &mut work => panic!("EOS passed pending Apply: {result:?}"),
+        _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("noncommit ACKs stalled"),
+        _ = async {
+            while !acked(5) || !manager.activity(7).flush.is_completed() {
+                tokio::task::yield_now().await;
+            }
+        } => {}
+    }
+    assert!(acked(4) && !acked(3) && !acked(6) && !acked(7));
+    gate.complete(Ok(()));
+    tokio::time::timeout(Duration::from_secs(3), work)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(acked(3) && acked(6) && acked(7));
+    assert_eq!(point.versions(1)[0].commit, 3);
+    assert!(point.versions(2).is_empty());
+    assert_eq!(point.versions(3)[0].commit, 6);
+    assert_eq!(point.versions(4)[0].commit, 7);
     assert!(manager
         .information(InformationEvent::Closed)
         .unwrap()

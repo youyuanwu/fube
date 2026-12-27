@@ -110,6 +110,9 @@ pub struct LogSettings {
     /// Permit a different configuration epoch if the previous epoch is still
     /// in the progress vector and its data-loss number has not changed.
     pub enable_incremental_backups_across_replicas: bool,
+    /// SF EnableSecondaryCommitApplyAcknowledgement. Treat live commits as
+    /// dispatch boundaries and wait for their Apply before secondary ACK.
+    pub enable_secondary_commit_apply_acknowledgement: bool,
 }
 impl Default for LogSettings {
     fn default() -> Self {
@@ -128,6 +131,7 @@ impl Default for LogSettings {
             throttle_factor: 4,
             max_accumulated_backup_log_mb: 800,
             enable_incremental_backups_across_replicas: false,
+            enable_secondary_commit_apply_acknowledgement: false,
         }
     }
 }

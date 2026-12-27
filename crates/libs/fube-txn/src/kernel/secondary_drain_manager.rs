@@ -15,13 +15,13 @@ use super::{
     transactional_replicator::TransactionalReplicator,
     version::Completion,
 };
-use crate::{storage::AsyncPhysicalLogWriter, Cancellation, Error, Result};
+use crate::{storage::AsyncPhysicalLogWriter, ApiFuture, Cancellation, Error, Result};
 use fube_data::{IOperation, IOperationStream};
+use futures_util::{stream::FuturesOrdered, StreamExt};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
 };
-use std::task::Poll;
 
 pub(super) struct Generation {
     pub(super) copy_done: Completion<()>,
@@ -51,6 +51,8 @@ struct Replicated {
     operation: Arc<dyn IOperation>,
     activity: Arc<Activity>,
 }
+
+type CommitAcks = FuturesOrdered<ApiFuture<'static, Arc<dyn IOperation>>>;
 
 impl FirstCheckpoint {
     // The checkpoint can start and finish on the progress operation itself,
@@ -319,6 +321,10 @@ impl SecondaryDrainManager {
             || (record.lsn == tail && !matches!(record.kind, RecordKind::UpdateEpoch { .. }))
     }
 
+    fn needs_apply(&self, activity: &Activity) -> bool {
+        self.logging.commit_apply_ack() && activity.node.record().is_commit()
+    }
+
     async fn flush_copy(
         &self,
         checkpoints: &CheckpointManager,
@@ -331,9 +337,15 @@ impl SecondaryDrainManager {
         for activity in pending.drain(..) {
             if let Err(error) = activity.flush.wait().await.as_ref() {
                 failure.get_or_insert(error.clone());
-            } else {
-                checkpoints.after_record(activity.node.record())?;
+                continue;
             }
+            if self.needs_apply(&activity) {
+                if let Err(error) = activity.apply.wait().await.as_ref() {
+                    failure.get_or_insert(error.clone());
+                    continue;
+                }
+            }
+            checkpoints.after_record(activity.node.record())?;
         }
         Ok(())
     }
@@ -404,7 +416,7 @@ impl SecondaryDrainManager {
             }
             self.flush_copy(checkpoints, &mut pending, &mut failure)
                 .await?;
-            // A copied batch acknowledges settlement, even on failed flush.
+            // Copy acknowledges settlement even on a failed flush or Apply.
             self.acknowledge(operation, "copy")?;
             if let Some(error) = failure {
                 return Err(error);
@@ -427,6 +439,7 @@ impl SecondaryDrainManager {
         &self,
         checkpoints: &CheckpointManager,
         pending: &mut Vec<Replicated>,
+        commits: &mut CommitAcks,
     ) -> Result<()> {
         if !pending.is_empty() {
             self.logging.flush(Ok(()));
@@ -441,7 +454,17 @@ impl SecondaryDrainManager {
             if matches!(activity.node.record().kind, RecordKind::Barrier { .. }) {
                 checkpoints.block_secondary().await;
             }
-            self.acknowledge(operation, "replication")?;
+            if self.needs_apply(&activity) {
+                commits.push_back(Box::pin(async move {
+                    activity.apply.wait().await.as_ref().clone()?;
+                    Ok(operation)
+                }));
+                if commits.len() == AsyncPhysicalLogWriter::MAX_BATCH {
+                    self.acknowledge(commits.next().await.unwrap()?, "replication")?;
+                }
+            } else {
+                self.acknowledge(operation, "replication")?;
+            }
         }
         Ok(())
     }
@@ -453,19 +476,21 @@ impl SecondaryDrainManager {
     ) -> Result<()> {
         let manager = &self.logging;
         let mut pending = Vec::new();
+        let mut commits = CommitAcks::new();
         let result = async {
             loop {
                 let mut next = stream.get_operation(Cancellation::default());
-                // Like IsComplete() in DrainReplicationStreamAsync, keep the
-                // same read alive while flushing before an idle stream wait.
-                let received = if pending.is_empty() {
-                    next.await
-                } else {
-                    match futures_util::poll!(&mut next) {
-                        Poll::Ready(result) => result,
-                        Poll::Pending => {
-                            self.flush_replication(checkpoints, &mut pending).await?;
-                            next.await
+                // Keep one read alive. Give completed Apply waits priority,
+                // then take ready input, flushing only when the read stalls.
+                let received = loop {
+                    tokio::select! {
+                        biased;
+                        Some(applied) = commits.next(), if !commits.is_empty() => {
+                            self.acknowledge(applied?, "replication")?;
+                        }
+                        received = &mut next => break received,
+                        _ = std::future::ready(()), if !pending.is_empty() => {
+                            self.flush_replication(checkpoints, &mut pending, &mut commits).await?;
                         }
                     }
                 };
@@ -477,7 +502,8 @@ impl SecondaryDrainManager {
                 let tail = manager.tail();
                 self.preflight(&record, tail)?;
                 if Self::duplicate(&record, tail) {
-                    self.flush_replication(checkpoints, &mut pending).await?;
+                    self.flush_replication(checkpoints, &mut pending, &mut commits)
+                        .await?;
                     manager.wait_flushed(record.lsn).await?;
                     self.acknowledge(operation, "replication")?;
                     continue;
@@ -490,13 +516,20 @@ impl SecondaryDrainManager {
                 if pending.len() == AsyncPhysicalLogWriter::MAX_BATCH
                     || manager.log.inner.needs_flush(false)
                 {
-                    self.flush_replication(checkpoints, &mut pending).await?;
+                    self.flush_replication(checkpoints, &mut pending, &mut commits)
+                        .await?;
                 }
             }
         }
         .await;
         // A malformed later operation cannot strand an accepted prefix.
-        self.flush_replication(checkpoints, &mut pending).await?;
+        let flushed = self
+            .flush_replication(checkpoints, &mut pending, &mut commits)
+            .await;
+        while let Some(applied) = commits.next().await {
+            self.acknowledge(applied?, "replication")?;
+        }
+        flushed?;
         result?;
         self.boundary(InformationEvent::ReplicationFinished).await
     }

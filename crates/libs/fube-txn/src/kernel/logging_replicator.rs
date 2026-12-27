@@ -41,6 +41,12 @@ pub(crate) enum ProcessingRole {
     Recovery,
     Inactive,
 }
+
+struct LiveSettings {
+    checkpoints: Arc<CheckpointManager>,
+    commit_apply_ack: bool,
+}
+
 impl LoggingReplicator {
     pub(crate) async fn stable_permission(&self, lsn: i64) -> Result<()> {
         self.operations.stable_permission(lsn).await
@@ -62,19 +68,26 @@ impl LoggingReplicator {
         self.flush(Ok(()));
         Ok(Some(result))
     }
-    pub(super) fn configure_checkpoints(
+    pub(super) fn configure_live_log(
         self: &Arc<Self>,
         policy: super::log_truncation_manager::LogTruncationManager,
+        commit_apply_ack: bool,
     ) {
         assert!(
-            self.checkpoints
-                .set(CheckpointManager::new(self, policy))
+            self.live
+                .set(LiveSettings {
+                    checkpoints: CheckpointManager::new(self, policy),
+                    commit_apply_ack,
+                })
                 .is_ok(),
-            "checkpoint manager already bound"
+            "live log already configured"
         );
     }
     pub(super) fn checkpoints(&self) -> Option<&Arc<CheckpointManager>> {
-        self.checkpoints.get()
+        self.live.get().map(|live| &live.checkpoints)
+    }
+    pub(super) fn commit_apply_ack(&self) -> bool {
+        self.live.get().is_some_and(|live| live.commit_apply_ack)
     }
     #[cfg(test)]
     fn pause_physical_insertion(&self, kind: PhysicalRecordType) {
@@ -192,7 +205,7 @@ pub(crate) struct LoggingReplicator {
     #[cfg(test)]
     pub(crate) lower: Arc<ControlledLower>,
     runtime: OnceLock<Arc<RuntimeLower>>,
-    checkpoints: OnceLock<Arc<CheckpointManager>>,
+    live: OnceLock<LiveSettings>,
     pub(super) transactions: TransactionManager,
     pub(crate) state_manager: Arc<StateManager>,
     pub(crate) map: Arc<TransactionMap>,
@@ -237,7 +250,7 @@ impl LoggingReplicator {
             #[cfg(test)]
             lower,
             runtime: OnceLock::new(),
-            checkpoints: OnceLock::new(),
+            live: OnceLock::new(),
             transactions: TransactionManager::new(self_weak.clone(), retry),
             state_manager: state_manager.clone(),
             map,
@@ -753,7 +766,10 @@ impl LoggingReplicator {
     pub(super) fn start_dispatch(&self) {
         let manager = self.shared();
         drop(own(Box::pin(async move {
-            manager.dispatcher.run(&manager.operations).await;
+            manager
+                .dispatcher
+                .run(&manager.operations, manager.commit_apply_ack())
+                .await;
             Ok(())
         })));
     }

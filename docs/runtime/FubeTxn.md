@@ -231,7 +231,7 @@ Live replication uses V1's assigned LSN; copy preserves the embedded LSN.
 ### Dispatch, Apply and Unlock
 
 The [dispatcher](../../crates/libs/fube-txn/src/kernel/log_records_dispatcher.rs)
-groups live flushed records across batches until Barrier,
+normally groups live flushed records across batches until Barrier,
 UpdateEpoch, BeginCheckpoint or Information. It publishes the boundary's
 Apply completion before starting a nonempty group. Independent chains can
 run concurrently; each chain runs in log order. Visibility advances after
@@ -494,10 +494,40 @@ has three stages:
 
 KTL copy batches flush at the byte threshold, barriers, epochs, the first
 checkpoint's start and completion positions and the end of each packet.
-A copied packet is acknowledged once all its flush results settle, even
-on failure. A failed live flush is **not** acknowledged. Live ACK does not
-require transaction commit or Apply. The volatile writer settles contiguous
-flushes inline and releases each V1 capture before polling again.
+A copied packet is acknowledged once all required results settle, even
+on failure. A failed live flush is **not** acknowledged. By default live
+ACK does not require transaction commit or Apply. The volatile writer
+settles contiguous flushes inline.
+
+### Secondary commit Apply acknowledgment
+
+`TransactionalReplicatorSettings.log.enable_secondary_commit_apply_acknowledgement`
+corresponds to SF `EnableSecondaryCommitApplyAcknowledgement`. The default
+is `false`. Set it before creating the replica. It applies to both volatile
+and KTL storage.
+
+When enabled, a successful flush of a single-operation Begin, committed
+End or atomic Operation (including redo-only) is followed by a wait for
+provider Apply. Nonterminal transaction records and aborted Ends still
+require only the flush. An Apply failure faults the replica: live
+replication withholds that ACK, while copy acknowledges the packet after
+settlement and fails the drain. The wait is for Apply, not Unlock or quorum.
+
+The primary can fail before sending the next Barrier. To avoid waiting
+forever, each commit also ends a live dispatch group on either role.
+The dispatcher processes preceding chains, then runs normal transaction
+Apply on the commit itself. It fences version registration without
+inventing a replicated Barrier or advancing stable progress. Recovery
+keeps its original grouping. See OpenSF `LogRecord.cpp:127-147,390-416`,
+`OperationProcessor.cpp:169-215` and `SecondaryDrainManager.cpp:713-778,908-964`.
+
+Live replication keeps reading while commit Apply is pending, with at
+most eight deferred commit ACKs. A later noncommit can acknowledge its
+flush independently. The drain settles outstanding commit waits before
+finishing replication. [Hosted cases](../../crates/libs/fube-txn/src/kernel/replica_lifecycle_tests.rs)
+exercise quorum, version registration and failure on both streams.
+[KTL traces](../../crates/libs/fube-txn/src/kernel/trace_tests/durable.rs)
+cover continued reads, atomic commits, abort and EOS.
 
 ## Standalone physical log
 
@@ -740,7 +770,8 @@ An Idle `ReplicaOpen` then starts a new drain on the recovered objects.
 The primary uses ordinary V1 Build. The target drains copy before replication
 and keeps application access fenced until the ActiveSecondary transition
 waits for copy and provider role callbacks. Each live ACK waits for the
-corresponding KTL flush, not for Apply. Only a live replication barrier
+corresponding KTL flush and optionally [commit Apply](#secondary-commit-apply-acknowledgment).
+Only a live replication barrier
 checks maintenance pressure before ACK, never a copy batch. After the
 first completed checkpoint, the secondary counts marked, pending-flush
 and buffered bytes from the current logical head, just like the primary.
@@ -754,11 +785,11 @@ marker and earlier readers, not the next write that reclaims space
 The [secondary drain](../../crates/libs/fube-txn/src/kernel/secondary_drain_manager.rs)
 buffers ready operations up to one physical writer batch (eight records)
 or the [byte threshold](#buffered-flush-policy). If the next read is
-pending, it flushes and acknowledges the accepted prefix in order before
-awaiting that same read (`SecondaryDrainManager.cpp:803-863`). Barriers,
+pending, it flushes the accepted prefix and services ACKs while keeping
+that same read alive (`SecondaryDrainManager.cpp:803-863`). Barriers,
 duplicates and EOS also drain the prefix. A malformed next operation
 cannot strand earlier accepted writes. Unlike SF's independent ACK tasks,
-Fube bounds outstanding operations and settles each group before continuing.
+Fube bounds the flush batch and deferred commit ACKs separately.
 
 The KTL source reports the marked progress vector, logical head epoch and
 LSN, and flushed tail. It requires a real target context; only volatile
