@@ -1827,7 +1827,14 @@ async fn durable_full_copy_after_restart_includes_checkpoint_providers_and_spann
         state_manager::REGISTRY_ID,
     };
     let disk = Disk::interrupted(Uuid::new_v4());
-    let f = disk.primary(OpenMode::Existing, 2).await;
+    let mut settings = TransactionalReplicatorSettings {
+        storage: RuntimeStorage::Ktl(OpenMode::Existing),
+        work_folder: disk.folder.clone(),
+        ..Default::default()
+    };
+    settings.log.copy_batch_size_kb = 0;
+    let f =
+        Fixture::with_settings(disk.partition, 1, ReplicaRole::Primary, epoch(2), settings).await;
     let owner = &f.runtime;
     until(|| owner.logging.stable() >= 7).await;
     owner.runtime_lower().group_idle().await;
@@ -1895,7 +1902,8 @@ async fn durable_full_copy_after_restart_includes_checkpoint_providers_and_spann
             }
             CopyMessage::Log(data) => {
                 assert!(progress.is_some());
-                records.extend(Record::decode_batch(&data).unwrap());
+                // Zero disables batching, including epochs that share an LSN.
+                records.push(Record::decode(&data).unwrap());
             }
             _ => panic!("unexpected durable copy stage"),
         }

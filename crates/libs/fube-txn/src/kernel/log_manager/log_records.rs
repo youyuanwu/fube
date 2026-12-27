@@ -8,10 +8,7 @@ use super::{
     find_copy_mode, Checkpoint, CopyContext, CopyMode, DurableReader, LogManager, MemoryLog, Status,
 };
 use crate::{
-    kernel::{
-        memory_log::CHUNK,
-        record::{Record, RecordKind},
-    },
+    kernel::record::{Record, RecordKind},
     storage::codec::logical_kind,
     Error, ErrorKind, Result,
 };
@@ -137,17 +134,24 @@ impl LogRecords {
         &mut self,
         upto: i64,
         (max_segments, max_bytes): (usize, usize),
+        copy_batch_size_kb: u32,
     ) -> Result<Option<Vec<Vec<u8>>>> {
+        // CopyStream.cpp:459-465,589-599. The record crossing the soft
+        // threshold belongs to this packet; the V1 limits are hard caps.
+        let batch_bytes = (copy_batch_size_kb as usize)
+            .checked_mul(1024)
+            .filter(|&size| size <= max_bytes)
+            .unwrap_or(0);
         let mut segments = Vec::new();
         let mut bytes = 0;
-        let mut append = |record: &Record, segments: &mut Vec<Vec<u8>>| -> Result<bool> {
+        let mut append = |record: &Record, bytes: &mut usize| -> Result<bool> {
             if record.lsn < self.starting
                 || (record.lsn == self.starting
                     && !matches!(record.kind, RecordKind::UpdateEpoch { .. }))
             {
                 return Ok(true);
             }
-            if record.lsn > upto || bytes > CHUNK {
+            if record.lsn > upto {
                 return Ok(false);
             }
             let data = record.encode()?;
@@ -159,11 +163,11 @@ impl LogRecords {
                 ));
             }
             if segments.len() + data.segments().len() + 1 > max_segments
-                || bytes + data.bytes() + 4 > max_bytes
+                || *bytes + data.bytes() + 4 > max_bytes
             {
                 return Ok(false);
             }
-            bytes += data.bytes();
+            *bytes += data.bytes();
             segments.extend(data.to_segments());
             Ok(true)
         };
@@ -175,11 +179,14 @@ impl LogRecords {
                         continue;
                     }
                     if let Some(node) = &entry.logical {
-                        if !append(node.record(), &mut segments)? {
+                        if !append(node.record(), &mut bytes)? {
                             break;
                         }
                     }
                     self.position = entry.position + 1;
+                    if bytes > batch_bytes {
+                        break;
+                    }
                 }
             }
             Source::Durable(reader) => {
@@ -191,18 +198,59 @@ impl LogRecords {
                                 lsn: frame.lsn,
                                 kind: logical_kind(&frame.data)?,
                             };
-                            if !append(&record, &mut segments)? {
+                            if !append(&record, &mut bytes)? {
                                 break 'read;
                             }
                         }
                         self.position = frame.next_position;
-                    }
-                    if !segments.is_empty() {
-                        break;
+                        if bytes > batch_bytes {
+                            break 'read;
+                        }
                     }
                 }
             }
         }
         Ok((!segments.is_empty()).then_some(segments))
+    }
+}
+
+#[tokio::test]
+async fn copy_batch_crosses_soft_threshold_but_reserves_the_stage_for_hard_limits() {
+    use crate::{kernel::map::RecordNode, OperationData};
+
+    let mut memory = MemoryLog::new(1 << 20).unwrap();
+    memory.bootstrap().unwrap();
+    let target = memory.copy_context(2, 1);
+    for lsn in 2..=35 {
+        let mut barrier = Record::barrier(lsn - 1);
+        barrier.lsn = lsn;
+        memory
+            .append_logical(RecordNode::new(barrier, None, None).unwrap())
+            .unwrap();
+    }
+    memory.flush();
+    let log = LogManager::default();
+    log.install_memory(memory);
+
+    // Each Barrier is 32 bytes in three segments. At exactly 1 KiB the
+    // next Barrier still belongs to the packet, unless the stage won't fit.
+    for (kb, limits, expected) in [
+        (1, (1024, 2048), vec![33, 1]),
+        (1, (1024, 1056), vec![32, 2]),
+        (1, (99, 2048), vec![32, 2]),
+        (1, (1024, 1024), vec![31, 3]),
+        (1, (1024, 1023), vec![1; 34]),
+        (u32::MAX, (1024, 2048), vec![1; 34]),
+    ] {
+        let mut records = log.pin_copy(1, 35, &target).unwrap().unwrap();
+        let mut lsns = Vec::new();
+        let mut packets = Vec::new();
+        while let Some(batch) = records.next_batch(35, limits, kb).await.unwrap() {
+            let decoded = Record::decode_batch(&OperationData::new(batch).unwrap()).unwrap();
+            packets.push(decoded.len());
+            lsns.extend(decoded.iter().map(|r| r.lsn));
+        }
+        assert_eq!(packets, expected, "{kb} KiB, limits {limits:?}");
+        assert_eq!(lsns, (2..=35).collect::<Vec<_>>());
     }
 }

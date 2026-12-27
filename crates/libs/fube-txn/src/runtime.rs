@@ -101,6 +101,10 @@ pub struct LogSettings {
     /// SF TruncationInterval. Zero disables periodic checkpoints and head
     /// truncation. Nonzero intervals must fit the native millisecond timer.
     pub truncation_interval: Duration,
+    /// SF CopyBatchSizeInKb. Send a log packet once its logical records
+    /// exceed this threshold. Zero or a value above the replication message
+    /// limit sends one record per packet.
+    pub copy_batch_size_kb: u32,
     /// Minimum retained log size in MiB. Zero derives half the checkpoint, at least 1.
     pub min_log_mb: u64,
     /// Native truncation multiplier; at least 2.
@@ -130,6 +134,7 @@ impl Default for LogSettings {
             max_metadata_size_kb: 4,
             checkpoint_mb: 50,
             truncation_interval: Duration::ZERO,
+            copy_batch_size_kb: 64,
             min_log_mb: 0,
             truncate_factor: 2,
             throttle_factor: 4,

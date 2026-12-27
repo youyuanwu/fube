@@ -1,6 +1,6 @@
 # Replication, storage and Reliable Collections roadmap
 
-**KTL milestones K1-K7 and V2 milestones K9-K12 are implemented for Rust replicas.**
+**KTL milestones K1-K7 and V2 milestones K9-K13 are implemented for Rust replicas.**
 Native KTL mounting and backup and restore interoperability remain unverified.
 
 Keep this backlog in priority order. When a milestone passes its acceptance
@@ -25,6 +25,7 @@ and tests. Record native interoperability separately from Rust-only results.
 | [K10: buffered V2 flushing](FubeTxn.md#buffered-flush-policy) | [Hosted tests](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/durable.rs) cover primary thresholds, group commit and crash recovery. [Durable traces](../../crates/libs/fube-txn/src/kernel/trace_tests/durable.rs) cover ordered copy waits, secondary read-ahead, idle flush and ACK failures. |
 | [K11: secondary commit Apply acknowledgment](FubeTxn.md#secondary-commit-apply-acknowledgment) | Opt-in commit dispatch boundaries and Apply-gated ACKs. [Hosted tests](../../crates/libs/fube-txn/src/kernel/replica_lifecycle_tests.rs) cover quorum without a later barrier and copy versus live failure. [KTL tests](../../crates/libs/fube-txn/src/kernel/trace_tests/durable.rs) cover read-ahead and EOS. |
 | [K12: periodic checkpoint and truncation](FubeTxn.md#periodic-checkpoint-and-truncation) | Opt-in timer and primary group commit. [Volatile tests](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests.rs) cover idle checkpoints and demotion. [KTL tests](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/durable.rs) cover small trims and recovery of unfinished maintenance. |
+| [K13: copy log batching](FubeTxn.md#copy-log-batching) | Configurable source packets independent of physical read size. [Boundary tests](../../crates/libs/fube-txn/src/kernel/log_manager/log_records.rs) cover thresholds and V1 framing limits. [Full copy](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/durable.rs) and [partial copy](../../crates/libs/fube-txn/src/kernel/trace_tests/durable.rs) cover single-record packets and multi-read batches. |
 | [TStore](FubeStore.md) | Transactions, locking, snapshots, notifications, checkpoint files, lazy recovery, copy, sweeping, consolidation and compaction. |
 | [Reliable Collections](FubeStore.md#reliable-state-manager) | Typed dictionary registration, lookup, removal, enumeration, conditional operations and [Clear](FubeStore.md#clear). |
 | [Dictionary snapshots and serializers](FubeStore.md#reliable-dictionary) | Key-only and filtered cursors, enumeration modes, exact URI and type-wide serializers. [Public tests](../../crates/libs/fube-rc/tests/dictionary/enumeration.rs) verify custom `Ord` across checkpoint, copy and reopen. |

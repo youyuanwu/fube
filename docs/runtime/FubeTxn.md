@@ -526,6 +526,21 @@ on failure. A failed live flush is **not** acknowledged. By default live
 ACK does not require transaction commit or Apply. The volatile writer
 settles contiguous flushes inline.
 
+### Copy log batching
+
+`TransactionalReplicatorSettings.log.copy_batch_size_kb` sets the source's
+`CopyBatchSizeInKb` before replica creation. The default is 64 KiB. Zero or
+a threshold above V1's `operation_bytes` sends one logical record per log
+packet. The setting applies to volatile and KTL log copy, not provider state
+or live replication.
+
+As in `CopyStream.cpp:407-465,589-599`, the source includes the whole record
+that takes the serialized logical data **above** the threshold. Exactly at
+the threshold, another record can still fit. V1's byte and segment limits
+are hard caps and include the four-byte stage trailer. A record that fits
+only in a fresh packet starts the next one. KTL packets can span several
+physical reads without passing the selected copy horizon.
+
 ### Secondary commit Apply acknowledgment
 
 `TransactionalReplicatorSettings.log.enable_secondary_commit_apply_acknowledgement`

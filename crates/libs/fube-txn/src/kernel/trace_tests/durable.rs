@@ -734,26 +734,40 @@ async fn durable_partial_copy_preserves_epoch_and_only_sends_the_missing_suffix(
     let retained = log.copy_context(2, manager.tail()).unwrap();
     pressure_bytes(&manager, &point, 1, true, 100_000).await;
     let limit = (1024, 1 << 20);
+    let batch_kb = LogSettings::default().copy_batch_size_kb;
     let batch = records
-        .next_batch(manager.tail(), limit)
+        .next_batch(manager.tail(), limit, batch_kb)
         .await
         .unwrap()
         .unwrap();
     let decoded = Record::decode_batch(&OperationData::new(batch).unwrap()).unwrap();
     assert_eq!(decoded, [marker.node.record().clone()]);
     assert!(records
-        .next_batch(manager.tail(), limit)
+        .next_batch(manager.tail(), limit, batch_kb)
         .await
         .unwrap()
         .is_none());
     let mut suffix = log.pin_copy(1, manager.tail(), &retained).unwrap().unwrap();
     assert!(suffix.checkpoint().is_none());
     let mut copied = Vec::new();
-    while let Some(batch) = suffix.next_batch(manager.tail(), limit).await.unwrap() {
+    while let Some(batch) = suffix
+        .next_batch(manager.tail(), limit, batch_kb)
+        .await
+        .unwrap()
+    {
         let decoded = Record::decode_batch(&OperationData::new(batch).unwrap()).unwrap();
-        copied.extend(decoded.iter().map(|r| r.lsn));
+        copied.push(decoded.iter().map(|r| r.lsn).collect::<Vec<_>>());
     }
-    assert_eq!(copied, [1, 2, 3]);
+    assert_eq!(copied, [vec![1, 2], vec![3]]);
+    // The 100 KB Begin ends one bounded disk read, not the 128 KiB packet.
+    let mut larger = log.pin_copy(1, manager.tail(), &retained).unwrap().unwrap();
+    let batch = larger
+        .next_batch(manager.tail(), limit, 128)
+        .await
+        .unwrap()
+        .unwrap();
+    let decoded = Record::decode_batch(&OperationData::new(batch).unwrap()).unwrap();
+    assert_eq!(decoded.iter().map(|r| r.lsn).collect::<Vec<_>>(), [1, 2, 3]);
     let mut retained = log.copy_context(2, manager.tail()).unwrap();
     assert!(log
         .pin_copy(1, manager.tail(), &retained)
@@ -770,7 +784,7 @@ async fn durable_partial_copy_preserves_epoch_and_only_sends_the_missing_suffix(
     assert!(next.result.wait().await.is_ok());
     let mut retry = log.pin_copy(1, manager.tail(), &retained).unwrap().unwrap();
     let batch = retry
-        .next_batch(manager.tail(), limit)
+        .next_batch(manager.tail(), limit, batch_kb)
         .await
         .unwrap()
         .unwrap();
@@ -780,7 +794,7 @@ async fn durable_partial_copy_preserves_epoch_and_only_sends_the_missing_suffix(
     let mut rollback = log.pin_copy(1, manager.tail(), &retained).unwrap().unwrap();
     assert_eq!(rollback.false_progress(), Some(3));
     let batch = rollback
-        .next_batch(manager.tail(), limit)
+        .next_batch(manager.tail(), limit, batch_kb)
         .await
         .unwrap()
         .unwrap();
