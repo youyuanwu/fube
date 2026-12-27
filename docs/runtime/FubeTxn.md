@@ -470,6 +470,33 @@ failure leaves the logical head unchanged. Reclaiming physical history
 requires successful TruncateHead flush, stability covering that record and
 release of all earlier readers.
 
+### Periodic checkpoint and truncation
+
+Set `TransactionalReplicatorSettings.log.truncation_interval` before creating
+the replica. Like SF `TruncationInterval`, it defaults to `Duration::ZERO`
+(disabled). Both volatile and KTL replicas accept intervals from 1 ms through
+`u32::MAX` milliseconds. Size-based maintenance remains active.
+
+The [timer](../../crates/libs/fube-txn/src/kernel/checkpoint_manager/periodic.rs)
+requests a checkpoint at the next barrier. Only a primary requests group
+commit, so an idle primary can make progress without a client write.
+A secondary waits for replication. A tick cannot replace an active checkpoint
+or advance stability. Stopping checkpoint work cancels and drains the timer.
+
+A periodic checkpoint bypasses the byte threshold and retains any spanning
+transaction. After Complete, the next head selection ignores the minimum trim
+and retained size, but still requires a newer flushed index before the replay
+anchor. If none exists the head stays put and another interval can run.
+Stability, reader pins and the KTL marker still govern physical reclamation.
+
+BeginCheckpoint records carry both periodic timestamps in native 100 ns ticks.
+TruncateHead updates the truncation timestamp only for a periodic trim.
+Recovery uses the selected BeginCheckpoint and the newest retained truncation
+time. If the checkpoint time is newer, head selection resumes even if the
+timer is now disabled. Otherwise the timer waits only the remaining interval.
+
+### Copy stages
+
 Volatile V2 opts into copy through the latest assigned LSN. KTL-backed V2
 uses V1's committed horizon and persisted [copy context](FubeData.md#copy-horizon-and-build-completion).
 One `CopyStream`
@@ -498,6 +525,37 @@ A copied packet is acknowledged once all required results settle, even
 on failure. A failed live flush is **not** acknowledged. By default live
 ACK does not require transaction commit or Apply. The volatile writer
 settles contiguous flushes inline.
+
+### Copy log batching
+
+`TransactionalReplicatorSettings.log.copy_batch_size_kb` sets the source's
+`CopyBatchSizeInKb` before replica creation. The default is 64 KiB. Zero or
+a threshold above V1's `operation_bytes` sends one logical record per log
+packet. The setting applies to volatile and KTL log copy, not provider state
+or live replication.
+
+As in `CopyStream.cpp:407-465,589-599`, the source includes the whole record
+that takes the serialized logical data **above** the threshold. Exactly at
+the threshold, another record can still fit. V1's byte and segment limits
+are hard caps and include the four-byte stage trailer. A record that fits
+only in a fresh packet starts the next one. KTL packets can span several
+physical reads without passing the selected copy horizon.
+
+### Sequential log read-ahead
+
+Set `TransactionalReplicatorSettings.log.read_ahead_cache_size_kb` before
+replica creation. SF `ReadAheadCacheSizeInKb` defaults to 1024 KiB. Zero
+disables read-ahead, and the byte count saturates at `i32::MAX`
+(`LogManager.cpp:922-937`). The setting does not change volatile logs,
+copy packet sizes, secondary operation queues or flush thresholds.
+
+Forward recovery scans use the configured buffer. Point reads and reverse
+scans, including false-progress undo, read individual frames. Each KTL copy
+or backup cursor keeps its own [byte window](../../crates/libs/fube-txn/src/storage/reader.rs)
+across packets and decodes records on demand. Reads stop at the pinned
+marked end, even if later writes have flushed. A frame larger than the
+window is read in full; a partial trailing frame starts the next read.
+With read-ahead disabled, each live read returns exactly one frame.
 
 ### Secondary commit Apply acknowledgment
 

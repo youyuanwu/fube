@@ -197,7 +197,7 @@ impl LogManager {
                     .then_some(checkpoint.reader_position),
                 epoch: checkpoint.starting_epoch,
                 history,
-                periodic_times: (0, 0),
+                periodic_times: checkpoint.periodic_times,
             };
             let (record, receipt) = writer.submit_ordered(data, Some(begin.node.lsn()), None)?;
             self.track_maintenance(&record);
@@ -260,18 +260,18 @@ impl LogManager {
             if disk.pending_head.is_some() {
                 return Ok(());
             }
-            disk.checkpoints.policy.select_head(
+            disk.checkpoints.durable_head(
                 writer.head().position,
                 writer.tail_position(),
                 anchor,
                 writer.indices().keys().rev().copied(),
-            )
+            )?
         };
-        if let Some(position) = candidate {
+        if let Some((position, ticks)) = candidate {
             let (trim, receipt) = writer.submit(RecordData::TruncateHead {
                 head: writer.indices()[&position],
                 stable: false,
-                ticks: 0,
+                ticks,
             })?;
             self.track_maintenance(&trim);
             if receipt.await? != trim.next_position {
@@ -392,8 +392,7 @@ impl LogManager {
                             let disk = log.durable.as_ref().unwrap();
                             if disk.completed.as_ref().is_some_and(|cp| {
                                 disk.checkpoints
-                                    .policy
-                                    .checkpoint_due(record.next_position, cp.begin_position)
+                                    .durable_checkpoint_due(record.next_position, cp.begin_position)
                             }) {
                                 checkpoint = Some(record.next_position);
                                 break;

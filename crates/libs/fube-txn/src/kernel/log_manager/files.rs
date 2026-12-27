@@ -33,6 +33,7 @@ pub(in crate::kernel) struct LogFiles {
     staging_id: Uuid,
     private_staging: bool,
     dedicated_only: bool,
+    read_ahead: usize,
     options: LogicalLogOptions,
 }
 
@@ -149,6 +150,7 @@ impl LogFiles {
             staging_id,
             private_staging,
             dedicated_only: settings.optimize_for_local_ssd,
+            read_ahead: settings.read_ahead_bytes(),
             options: LogicalLogOptions {
                 size: settings.effective_stream_mb() << 20,
                 max_record_size: settings.max_record_size_kb * 1024,
@@ -264,6 +266,7 @@ impl LogManager {
             container,
             metadata.starting_epoch,
             metadata.starting,
+            copy.files.read_ahead,
         )
         .await?;
         let mut state = self.state.lock().unwrap();
@@ -277,6 +280,7 @@ impl LogManager {
         disk.backup_start = None;
         disk.preparing = None;
         disk.pending_head = None;
+        disk.checkpoints.head_reclaimed();
         disk.vector = metadata.vector.clone();
         *state = Writer {
             flushed_lsn: metadata.starting,
@@ -297,6 +301,7 @@ impl LogManager {
             .and_then(|disk| disk.copy.take())
             .ok_or(Error::InvalidInput("missing V2 copy log"))?;
         let container = writer.close().await?;
+        let read_ahead = copy.files.read_ahead;
         let (container, id) = tokio::task::spawn_blocking(move || -> Result<_> {
             let id = copy
                 .files
@@ -305,7 +310,8 @@ impl LogManager {
         })
         .await
         .map_err(|_| Error::Closed.uncertain())??;
-        let writer = AsyncPhysicalLogWriter::resume(container, id).await?;
+        let writer =
+            AsyncPhysicalLogWriter::resume_with_read_ahead(container, id, read_ahead).await?;
         let mut state = self.state.lock().unwrap();
         let disk = state.durable.as_mut().ok_or(Error::Closed)?;
         disk.reader = writer.reader();
@@ -389,7 +395,8 @@ impl LogFiles {
             if exists(&self.current)? {
                 return Err(Error::InvalidInput("V2 log alias changed during recovery"));
             }
-            PhysicalLogReader::new(log.recovered_logical_stream(id)?).recover()?;
+            PhysicalLogReader::with_read_ahead(log.recovered_logical_stream(id)?, self.read_ahead)
+                .recover()?;
             fs::rename(&self.backup, &self.current)?;
             self.sync()?;
             log
@@ -463,7 +470,8 @@ impl LogFiles {
         } else {
             copy.dedicated_stream(&self.copy)?
         };
-        let reader = PhysicalLogReader::new(copy.recovered_logical_stream(id)?);
+        let reader =
+            PhysicalLogReader::with_read_ahead(copy.recovered_logical_stream(id)?, self.read_ahead);
         let Recovery::Replay(plan) = reader.recover()? else {
             return Err(Error::InvalidInput("removed V2 copy log"));
         };

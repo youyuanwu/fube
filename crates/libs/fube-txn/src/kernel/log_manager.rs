@@ -26,7 +26,8 @@ use super::{
 };
 use crate::{
     storage::{
-        AsyncPhysicalLogWriter, CheckpointFiles, LogHead, LogReader, StateManagerCheckpoint,
+        AsyncPhysicalLogWriter, CheckpointFiles, LogHead, LogReader, ReadWindow,
+        StateManagerCheckpoint,
     },
     Error, Result,
 };
@@ -190,9 +191,21 @@ impl Drop for DurableReader {
 }
 
 impl DurableReader {
-    pub(super) async fn read(&self, position: u64) -> Result<Vec<crate::storage::PhysicalRecord>> {
-        if position < self.start || position > self.end {
-            return Err(crate::Error::InvalidInput("read outside pinned copy range"));
+    pub(super) fn cached_record(
+        &self,
+        window: &ReadWindow,
+        position: u64,
+    ) -> Result<Option<crate::storage::PhysicalRecord>> {
+        // A retained window cannot extend the lifetime of a closed writer.
+        if self.reader.is_closed() {
+            return Err(Error::Closed);
+        }
+        window.record(position)
+    }
+
+    pub(super) async fn read(&self, position: u64) -> Result<ReadWindow> {
+        if position < self.start || position >= self.end {
+            return Err(Error::InvalidInput("read outside pinned log range"));
         }
         self.reader.read(position, self.end).await
     }
@@ -248,6 +261,7 @@ impl Writer {
                 frame.after -= removed;
             }
             disk.pending_head = None;
+            disk.checkpoints.head_reclaimed();
         }
     }
 

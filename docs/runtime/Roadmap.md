@@ -1,6 +1,6 @@
 # Replication, storage and Reliable Collections roadmap
 
-**KTL milestones K1-K7 and V2 milestones K9-K11 are implemented for Rust replicas.**
+**KTL milestones K1-K7 and V2 milestones K9-K14 are implemented for Rust replicas.**
 Native KTL mounting and backup and restore interoperability remain unverified.
 
 Keep this backlog in priority order. When a milestone passes its acceptance
@@ -24,6 +24,9 @@ and tests. Record native interoperability separately from Rust-only results.
 | [K9: V2 log sizing](FubeTxn.md#dedicated-log-sizing) | SF settings validation, sparse and preallocated dedicated streams, derived retention and incremental backup limits. [Hosted tests](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/durable.rs) cover restart without resizing. [Ring tests](../../crates/libs/fube-log/src/tests/logical.rs) cover reclamation with reserved space. |
 | [K10: buffered V2 flushing](FubeTxn.md#buffered-flush-policy) | [Hosted tests](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/durable.rs) cover primary thresholds, group commit and crash recovery. [Durable traces](../../crates/libs/fube-txn/src/kernel/trace_tests/durable.rs) cover ordered copy waits, secondary read-ahead, idle flush and ACK failures. |
 | [K11: secondary commit Apply acknowledgment](FubeTxn.md#secondary-commit-apply-acknowledgment) | Opt-in commit dispatch boundaries and Apply-gated ACKs. [Hosted tests](../../crates/libs/fube-txn/src/kernel/replica_lifecycle_tests.rs) cover quorum without a later barrier and copy versus live failure. [KTL tests](../../crates/libs/fube-txn/src/kernel/trace_tests/durable.rs) cover read-ahead and EOS. |
+| [K12: periodic checkpoint and truncation](FubeTxn.md#periodic-checkpoint-and-truncation) | Opt-in timer and primary group commit. [Volatile tests](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests.rs) cover idle checkpoints and demotion. [KTL tests](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/durable.rs) cover small trims and recovery of unfinished maintenance. |
+| [K13: copy log batching](FubeTxn.md#copy-log-batching) | Configurable source packets independent of physical read size. [Boundary tests](../../crates/libs/fube-txn/src/kernel/log_manager/log_records.rs) cover thresholds and V1 framing limits. [Full copy](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/durable.rs) and [partial copy](../../crates/libs/fube-txn/src/kernel/trace_tests/durable.rs) cover single-record packets and multi-read batches. |
+| [K14: sequential log read-ahead](FubeTxn.md#sequential-log-read-ahead) | Configurable KTL recovery, copy and backup reads. [Hosted tests](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/durable.rs) cover disabled and bounded windows, oversized frames and pinned ends. [Backup tests](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/incremental.rs) cover full and incremental export with a small cache. |
 | [TStore](FubeStore.md) | Transactions, locking, snapshots, notifications, checkpoint files, lazy recovery, copy, sweeping, consolidation and compaction. |
 | [Reliable Collections](FubeStore.md#reliable-state-manager) | Typed dictionary registration, lookup, removal, enumeration, conditional operations and [Clear](FubeStore.md#clear). |
 | [Dictionary snapshots and serializers](FubeStore.md#reliable-dictionary) | Key-only and filtered cursors, enumeration modes, exact URI and type-wide serializers. [Public tests](../../crates/libs/fube-rc/tests/dictionary/enumeration.rs) verify custom `Ord` across checkpoint, copy and reopen. |
@@ -57,6 +60,10 @@ and tests. Record native interoperability separately from Rust-only results.
 is available.** Qualification requires opening logs in both directions,
 then verifying append, truncation, restart and shared/dedicated recovery.
 Running Rust replicas under native SF is not a substitute for these checks.
+
+**K15: progress-vector retention is deferred.** Fube retains the 128-entry
+limit. Revisit SF's `ProgressVectorMaxEntries` and checkpoint-time trimming
+when longer reconfiguration histories are needed.
 
 **Also deferred:** coalescing performance qualification, blocking concurrent
 queue mode, mixed-native V2 peers, managed-format interoperability (including

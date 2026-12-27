@@ -183,7 +183,11 @@ impl Cursor {
                 let replicator = replicator()?;
                 replicator.logging.wait_flushed(self.upto).await?;
                 if let Some(segments) = records
-                    .next_batch(self.upto, replicator.copy_limits())
+                    .next_batch(
+                        self.upto,
+                        replicator.copy_limits(),
+                        replicator.log_settings.copy_batch_size_kb,
+                    )
                     .await?
                 {
                     return CopyMessage::Log(segments).encode().map(Some);

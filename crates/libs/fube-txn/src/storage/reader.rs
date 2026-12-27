@@ -4,55 +4,78 @@
 //! LogRecord::ReadNextRecordAsync and ReadPreviousRecordAsync.
 
 use super::{codec, writer::State, PhysicalRecord};
-use crate::{
-    kernel::{memory_log::CHUNK, native_bytes::invalid},
-    Result,
-};
+use crate::{kernel::native_bytes::invalid, Result};
 use fube_log::{LogicalLogReader, LogicalLogWriter};
 use std::io::{self, BufReader, Read};
 
-enum LogicalStream<'a> {
-    Recovered(&'a LogicalLogReader<'a>),
-    Live(&'a LogicalLogWriter<'a>),
-}
-
 struct Cursor<'a> {
-    stream: LogicalStream<'a>,
+    stream: &'a LogicalLogReader<'a>,
     position: u64,
 }
 
 impl Read for Cursor<'_> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        let count = match self.stream {
-            LogicalStream::Recovered(stream) => stream.read_at(self.position, bytes)?,
-            LogicalStream::Live(stream) => stream.read_at(self.position, bytes)?,
-        };
+        let count = self.stream.read_at(self.position, bytes)?;
         self.position += count as u64;
         Ok(count)
     }
 }
 
-pub(super) fn read_marked_batch(
-    stream: &LogicalLogWriter<'_>,
-    mut position: u64,
-    end: u64,
-) -> Result<Vec<PhysicalRecord>> {
-    if end > stream.marked_position() || position > end {
-        return Err(invalid());
+// Keep raw bytes, not a potentially much larger list of decoded records.
+// Each copy or backup cursor retains its window across packet boundaries.
+#[derive(Default)]
+pub(crate) struct ReadWindow {
+    start: u64,
+    bytes: Vec<u8>,
+}
+
+impl ReadWindow {
+    pub(super) fn load(
+        stream: &LogicalLogWriter<'_>,
+        start: u64,
+        end: u64,
+        read_ahead: usize,
+    ) -> Result<Self> {
+        if end > stream.marked_position() || end.saturating_sub(start) < 8 {
+            return Err(invalid());
+        }
+        let remaining = end - start;
+        let mut bytes = vec![0; remaining.min(read_ahead.max(4) as u64) as usize];
+        if stream.read_at(start, &mut bytes)? != bytes.len() {
+            return Err(invalid());
+        }
+        // Even with read-ahead off, one complete frame must make progress.
+        let frame = length(&mut bytes.as_slice())? + 8;
+        if frame as u64 > remaining {
+            return Err(invalid());
+        }
+        if frame > bytes.len() {
+            let offset = bytes.len();
+            bytes.resize(frame, 0);
+            if stream.read_at(start + offset as u64, &mut bytes[offset..])? != frame - offset {
+                return Err(invalid());
+            }
+        }
+        Ok(Self { start, bytes })
     }
-    let limit = position.saturating_add(CHUNK as u64).min(end);
-    let reader = Cursor {
-        stream: LogicalStream::Live(stream),
-        position,
-    };
-    let mut source = BufReader::with_capacity(CHUNK, reader.take(end - position));
-    let mut records = Vec::new();
-    while position < limit {
-        let record = read_frame(&mut source, position, end)?;
-        position = record.next_position;
-        records.push(record);
+
+    pub(crate) fn record(&self, position: u64) -> Result<Option<PhysicalRecord>> {
+        let Some(offset) = position.checked_sub(self.start) else {
+            return Ok(None);
+        };
+        if offset >= self.bytes.len() as u64 {
+            return Ok(None);
+        }
+        let mut source = &self.bytes[offset as usize..];
+        if source.len() < 4 {
+            return Ok(None);
+        }
+        let size = length(&mut source)?;
+        let Some(body) = source.get(..size + 4) else {
+            return Ok(None);
+        };
+        decode_frame(position, body).map(Some)
     }
-    Ok(records)
 }
 
 fn read_frame(source: &mut impl Read, position: u64, end: u64) -> Result<PhysicalRecord> {
@@ -65,6 +88,11 @@ fn read_frame(source: &mut impl Read, position: u64, end: u64) -> Result<Physica
     }
     let mut body = vec![0; size + 4];
     source.read_exact(&mut body)?;
+    decode_frame(position, &body)
+}
+
+fn decode_frame(position: u64, body: &[u8]) -> Result<PhysicalRecord> {
+    let size = body.len() - 4;
     if body[size..] != (size as u32).to_le_bytes() {
         return Err(invalid());
     }
@@ -85,12 +113,17 @@ fn length(source: &mut impl Read) -> Result<usize> {
 /// Seekable V2 frame reader limited to the recovered KTL marker.
 pub struct PhysicalLogReader<'a> {
     stream: LogicalLogReader<'a>,
+    read_ahead: usize,
 }
 
 impl<'a> PhysicalLogReader<'a> {
     /// Borrow recovered KTL history without reconstructing live transactions.
     pub fn new(stream: LogicalLogReader<'a>) -> Self {
-        Self { stream }
+        Self::with_read_ahead(stream, super::DEFAULT_READ_AHEAD)
+    }
+
+    pub(crate) fn with_read_ahead(stream: LogicalLogReader<'a>, read_ahead: usize) -> Self {
+        Self { stream, read_ahead }
     }
 
     /// Exclusive upper byte boundary of the marked prefix.
@@ -112,7 +145,11 @@ impl<'a> PhysicalLogReader<'a> {
         &self,
         mut position: u64,
     ) -> impl Iterator<Item = Result<PhysicalRecord>> + '_ {
-        let mut source = BufReader::with_capacity(CHUNK, self.cursor(position));
+        let capacity = self
+            .end()
+            .saturating_sub(position)
+            .min(self.read_ahead as u64);
+        let mut source = BufReader::with_capacity(capacity as usize, self.cursor(position));
         std::iter::from_fn(move || {
             let record = self.next(&mut source, position).transpose()?;
             position = record.as_ref().map_or(self.end(), |r| r.next_position);
@@ -127,7 +164,7 @@ impl<'a> PhysicalLogReader<'a> {
 
     fn cursor(&self, position: u64) -> Cursor<'_> {
         Cursor {
-            stream: LogicalStream::Recovered(&self.stream),
+            stream: &self.stream,
             position,
         }
     }

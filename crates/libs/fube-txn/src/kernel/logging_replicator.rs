@@ -371,6 +371,9 @@ impl LoggingReplicator {
             }
         }
         self.flush(Ok(()));
+        if let Some(checkpoints) = self.checkpoints() {
+            checkpoints.recover_periodic(memory.periodic_times);
+        }
         self.log.inner.install_memory(memory);
         self.set_role(ReplicaRole::Unknown);
         Ok(())
