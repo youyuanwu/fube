@@ -6,6 +6,16 @@ pub struct NodeActivationInfo {
     pub activated: bool,
     pub sequence: i64,
 }
+impl NodeActivationInfo {
+    pub(super) fn activate(&mut self, sequence: i64) -> bool {
+        if sequence < self.sequence || (sequence == self.sequence && !self.activated) {
+            return false;
+        }
+        self.activated = true;
+        self.sequence = sequence;
+        true
+    }
+}
 #[derive(Clone)]
 struct Deactivation {
     sequence: i64,
@@ -44,13 +54,7 @@ impl Coordinator {
         }
     }
     pub fn activate(&mut self, request: &NodeActivationRequest) -> Vec<Effect> {
-        if request.sequence > self.activation.sequence
-            || (request.sequence == self.activation.sequence && self.activation.activated)
-        {
-            self.activation = NodeActivationInfo {
-                activated: true,
-                sequence: request.sequence,
-            };
+        if self.activation.activate(request.sequence) {
             self.deactivation = None;
         }
         vec![Effect::NodeActivateReply(NodeActivationReply {

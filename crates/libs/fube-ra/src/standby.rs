@@ -3,6 +3,10 @@
 //! loader, a RAP implementation or a path to serving authority.
 use super::*;
 
+#[path = "mixed.rs"]
+mod mixed;
+pub use mixed::MixedDiscovery;
+
 enum Reopen {
     Down,
     Proposed,
@@ -10,6 +14,13 @@ enum Reopen {
     Fenced,
     Opening,
     Open,
+}
+
+/// NodeActivateReply acknowledges the request, not the listed store updates.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ActivationWork {
+    pub reply: NodeActivateReply,
+    pub updates: Vec<EntityId>,
 }
 
 struct Standby {
@@ -56,6 +67,7 @@ impl Standby {
 /// Ordinary-FM reporting model. The caller serializes events and supplies
 /// monotonic 100 ns ticks. This model never starts a host or enables access.
 pub struct StandbyDiscovery {
+    local: NodeInstance,
     registration: NodeUp,
     owner: FmSession,
     units: BTreeMap<EntityId, Standby>,
@@ -157,6 +169,7 @@ impl StandbyDiscovery {
             );
         }
         Ok(Self {
+            local: local.clone(),
             registration,
             owner,
             units,
@@ -220,15 +233,46 @@ impl StandbyDiscovery {
             activated: ack.activated,
             sequence: ack.activation_sequence,
         });
-        let mut updates = vec![];
-        if ack.activated {
-            for (&id, unit) in &mut self.units {
-                unit.reopen = Reopen::Proposed;
-                updates.push(id);
-            }
-        }
+        let updates = self.propose_reopens(ack.activated);
         self.try_start_upload(now);
         Ok(updates)
+    }
+
+    /// Before owner readiness the native RA ignores activation entirely.
+    /// Afterwards even a stale sequence gets an immediate correlated reply.
+    pub fn node_activate(
+        &mut self,
+        source: &NodeInstance,
+        header: &GenerationHeader,
+        request: &NodeActivateRequest,
+    ) -> Result<Option<ActivationWork>> {
+        self.admit(source, header)?;
+        if request.from_fmm {
+            return Err(Failure::Unsupported("FMM node control is gated"));
+        }
+        if self.upload.is_none() {
+            return Ok(None);
+        }
+        let accepted = self.activation.as_mut().unwrap().activate(request.sequence);
+        Ok(Some(ActivationWork {
+            reply: NodeActivationReply {
+                sequence: request.sequence,
+            },
+            updates: self.propose_reopens(accepted),
+        }))
+    }
+
+    fn propose_reopens(&mut self, activated: bool) -> Vec<EntityId> {
+        let mut updates = Vec::new();
+        if activated {
+            for (&id, unit) in &mut self.units {
+                if matches!(unit.reopen, Reopen::Down) {
+                    unit.reopen = Reopen::Proposed;
+                    updates.push(id);
+                }
+            }
+        }
+        updates
     }
 
     /// The store adapter supplies the durable record encoding for the proposed
@@ -289,6 +333,11 @@ impl StandbyDiscovery {
     }
 
     fn try_start_upload(&mut self, now: i64) {
+        // Activation after deactivated startup cannot reset upload membership,
+        // the final ACK, or the original report timers.
+        if self.upload.is_some() {
+            return;
+        }
         if self.units.values().any(|u| {
             matches!(
                 u.reopen,
@@ -369,6 +418,14 @@ impl StandbyDiscovery {
 
     /// Poll the native last-upload timer and FM report scheduler.
     pub fn take_report(&mut self, now: i64) -> Result<Option<ReplicaUp>> {
+        self.take_combined_report(now, &BTreeMap::new())
+    }
+
+    fn take_combined_report(
+        &mut self,
+        now: i64,
+        closed: &BTreeMap<EntityId, Snapshot>,
+    ) -> Result<Option<ReplicaUp>> {
         let Some(upload) = &mut self.upload else {
             return Ok(None);
         };
@@ -396,7 +453,10 @@ impl StandbyDiscovery {
             &self.config,
             &self.settings,
             self.settings.max_command_bytes,
-            |id| self.units[&id].report(),
+            |id| match self.units.get(&id) {
+                Some(unit) => unit.report(),
+                None => lifecycle::report(closed[&id].committed.as_ref().unwrap()),
+            },
         )?;
         if let Some(report) = &body {
             for info in &report.replicas.0 {
@@ -417,7 +477,7 @@ impl StandbyDiscovery {
         reply: &ReplicaUp,
     ) -> Result<Disposition> {
         self.admit(source, header)?;
-        let Some(upload) = &mut self.upload else {
+        let Some(upload) = &self.upload else {
             return Ok(Disposition::IgnoredNotReady);
         };
         if reply.from_fmm
@@ -429,9 +489,33 @@ impl StandbyDiscovery {
         if encoded(reply)?.len() > self.settings.max_command_bytes {
             return Err(Failure::Capacity);
         }
+        let matched = self.match_standbys(reply.replicas.0.iter(), upload)?;
+        let upload = self.upload.as_mut().unwrap();
+        let mut applied = Self::apply_standbys(upload, matched);
+        if reply.last
+            && upload.final_sent
+            && upload.pending.is_empty()
+            && !upload.complete
+            && (applied || reply.replicas.0.is_empty())
+        {
+            upload.complete = true;
+            applied = true;
+        }
+        Ok(if applied {
+            Disposition::Applied
+        } else {
+            Disposition::IgnoredStale
+        })
+    }
+
+    fn match_standbys<'a>(
+        &self,
+        entries: impl Iterator<Item = &'a FailoverUnitInfo>,
+        upload: &PendingUpload,
+    ) -> Result<Vec<(EntityId, bool)>> {
         let mut seen = BTreeSet::new();
         let mut matched = Vec::new();
-        for info in &reply.replicas.0 {
+        for info in entries {
             let id = info.unit.id.guid.0;
             if !seen.insert(id) || info.replicas.0.len() != 1 {
                 return Err(Failure::Admission("invalid StandBy reply group"));
@@ -456,6 +540,10 @@ impl StandbyDiscovery {
                 matched.push((id, !up || current_up));
             }
         }
+        Ok(matched)
+    }
+
+    fn apply_standbys(upload: &mut PendingUpload, matched: Vec<(EntityId, bool)>) -> bool {
         let mut applied = false;
         for (id, clear_stage) in matched {
             // OnReplicaUploaded precedes the per-stage instance check. A late
@@ -465,19 +553,6 @@ impl StandbyDiscovery {
                 applied |= upload.sent.remove(&id).is_some();
             }
         }
-        if reply.last
-            && upload.final_sent
-            && upload.pending.is_empty()
-            && !upload.complete
-            && (applied || seen.is_empty())
-        {
-            upload.complete = true;
-            applied = true;
-        }
-        Ok(if applied {
-            Disposition::Applied
-        } else {
-            Disposition::IgnoredStale
-        })
+        applied
     }
 }

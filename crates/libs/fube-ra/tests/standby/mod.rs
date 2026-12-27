@@ -5,6 +5,249 @@ use fube_ra_store::{Record, RecordId};
 const TIMER: i64 = 150_000_000;
 const WAIT_FOR_REOPEN: i64 = 3_000_000_000;
 
+fn activation(sequence: i64) -> NodeActivateRequest {
+    NodeActivateRequest {
+        sequence,
+        from_fmm: false,
+    }
+}
+
+#[tokio::test]
+async fn activation_reopens_once_without_resetting_initial_reporting() {
+    // Node.NodeDeactivationMessageProcessor.cpp:43-60; Node.NodeDeactivationState.cpp:23-76.
+    for acknowledged in [false, true] {
+        let (mut model, store, hooks) = discovery(vec![down(1)], WAIT).await;
+        let header = generation_header(7);
+        let fm = admission().fm_source;
+        let activate = |model: &mut StandbyDiscovery, sequence| {
+            model
+                .node_activate(&fm, &header, &activation(sequence))
+                .unwrap()
+        };
+        assert!(activate(&mut model, 5).is_none());
+        start(&mut model, false);
+        let old = model.take_report(0).unwrap().unwrap();
+        if acknowledged {
+            reply(&mut model, &old).unwrap();
+        }
+        let status = model.status();
+        for seq in [3, 4] {
+            let work = activate(&mut model, seq).unwrap();
+            assert_eq!(work.reply.sequence, seq);
+            assert!(work.updates.is_empty());
+            assert!(!model.activation().unwrap().activated);
+        }
+        let mut foreign = activation(5);
+        foreign.from_fmm = true;
+        assert!(model.node_activate(&fm, &header, &foreign).is_err());
+        assert!(model
+            .node_activate(&fm, &generation_header(6), &activation(5))
+            .is_err());
+        let work = activate(&mut model, 5).unwrap();
+        assert_eq!(work.reply.sequence, 5);
+        assert_eq!(work.updates, [[1; 16]]);
+        assert_eq!(model.status(), status);
+        assert!(model.reopening().next().is_none());
+        let (entered, release) = hooks.pause(false);
+        let op = model.submit_reopen([1; 16], encode).unwrap();
+        entered.await.unwrap();
+        for seq in [5, 6] {
+            assert!(activate(&mut model, seq).unwrap().updates.is_empty());
+        }
+        assert_eq!(model.activation().unwrap().sequence, 6);
+        release.send(()).unwrap();
+        op.wait().await.unwrap();
+        model.poll_reopen([1; 16], TIMER).unwrap();
+        assert_eq!(model.status(), status);
+        let update = model.reopening().next().unwrap().clone();
+        model.reopen_reply(&reopened(&update)).unwrap();
+        let up = model.take_report(TIMER).unwrap().unwrap();
+        assert_eq!(up.last, !acknowledged);
+        assert_eq!(local(&up).instance, 51);
+        reply(&mut model, &old).unwrap();
+        assert_eq!(model.status(), ReplicaUploadStatus::Complete);
+        let retry = model.take_report(3 * TIMER).unwrap().unwrap();
+        assert!(!retry.last);
+        reply(&mut model, &retry).unwrap();
+        assert!(activate(&mut model, 7).unwrap().updates.is_empty());
+        assert_eq!(operations(&hooks), ["Insert", "Update"]);
+        store.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn mixed_startup_joins_lists_and_retries_only_failed_closed_metadata() {
+    let (store, mut executor, hooks) = setup(WAIT).await;
+    closed_for_upload(&executor, 2).await;
+    closed_for_upload(&executor, 3).await;
+    run(&executor, remove(body(4), false)).await;
+    effects(&executor);
+    let (model, persisted, _) = discovery(vec![down(1)], WAIT).await;
+    let header = generation_header(7);
+    let mut mixed = model.with_volatile(&mut executor).unwrap();
+    let registration = mixed.registration().unwrap();
+    assert!(registration.any_replica_found);
+    assert_eq!(registration.packages.0.len(), 1);
+    assert_eq!(
+        mixed
+            .node_up_ack(&header, &NodeUpAck::default(), 0)
+            .unwrap(),
+        [[1; 16]]
+    );
+    assert!(mixed
+        .node_activate(&header, &activation(1))
+        .unwrap()
+        .is_none());
+    assert!(mixed.take_report(TIMER).unwrap().is_none());
+    mixed
+        .submit_reopen([1; 16], encode)
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    mixed.poll_reopen([1; 16], TIMER).unwrap();
+    let open = mixed.reopening().next().unwrap().clone();
+    mixed.reopen_reply(&reopened(&open)).unwrap();
+    let mut report = mixed.take_report(TIMER).unwrap().unwrap();
+    assert!(report.last);
+    assert_eq!(report.dropped.0.len(), 2);
+    assert_eq!(report.replicas.0.len(), 1);
+    assert!(report.replicas.0[0].replicas.0[0].description.up);
+    let mut invalid = report.clone();
+    invalid.replicas.0.push(invalid.dropped.0[0].clone());
+    assert!(mixed.submit_reply(invalid, header.clone()).is_err());
+    assert_eq!(mixed.status(), ReplicaUploadStatus::Pending { replicas: 3 });
+    report.replicas.0.push(report.dropped.0.pop().unwrap());
+    let (entered, release) = hooks.pause(true);
+    mixed.submit_reply(report.clone(), header.clone()).unwrap();
+    entered.await.unwrap();
+    assert_eq!(
+        mixed.finish_reply(Duration::ZERO).await,
+        Err(Failure::Unknown)
+    );
+    assert_eq!(
+        mixed.submit_reply(report, header.clone()),
+        Err(Failure::Capacity)
+    );
+    assert!(mixed.take_report(3 * TIMER).unwrap().is_none());
+    release.send(()).unwrap();
+    assert!(matches!(
+        mixed.finish_reply(WAIT).await,
+        Err(Failure::Store(_))
+    ));
+    assert_eq!(mixed.status(), ReplicaUploadStatus::Pending { replicas: 1 });
+    let mut retry = mixed.take_report(3 * TIMER).unwrap().unwrap();
+    assert!(retry.last && retry.replicas.0.is_empty());
+    assert_eq!(retry.dropped.0.len(), 1);
+    if retry.dropped.0[0].unit.id.guid.0 == [3; 16] {
+        retry.replicas = std::mem::take(&mut retry.dropped);
+    }
+    mixed.submit_reply(retry, header).unwrap();
+    assert_eq!(mixed.finish_reply(WAIT).await, Ok(Disposition::Applied));
+    assert_eq!(mixed.status(), ReplicaUploadStatus::Complete);
+    let effect = mixed.pending_effect().unwrap();
+    assert!(matches!(effect.effect, Effect::RemoveReply(_)));
+    assert_eq!(effect.entity, [3; 16]);
+    mixed.effect_written(effect.operation).unwrap();
+    assert!(mixed.pending_effect().is_none());
+    drop(mixed);
+    assert!(!executor.consumer_lifetime().is_accepting());
+    finish(&store, &executor).await;
+    persisted.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn mixed_deferred_ft_prevents_early_final_even_after_the_closed_ack() {
+    let (store, mut executor, _) = setup(WAIT).await;
+    closed_for_upload(&executor, 2).await;
+    let (overlap, other, _) = discovery(vec![down(2)], WAIT).await;
+    assert!(matches!(
+        overlap.with_volatile(&mut executor),
+        Err(Failure::Admission(_))
+    ));
+    other.close().await.unwrap();
+    let (model, persisted, _) = discovery(vec![down(1)], WAIT).await;
+    let mut mixed = model.with_volatile(&mut executor).unwrap();
+    let header = generation_header(7);
+    mixed
+        .node_up_ack(&header, &NodeUpAck::default(), 0)
+        .unwrap();
+    mixed
+        .submit_reopen([1; 16], encode)
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    mixed.poll_reopen([1; 16], 0).unwrap();
+    let mut first = mixed.take_report(0).unwrap().unwrap();
+    assert!(!first.last && first.replicas.0.is_empty());
+    assert_eq!(first.dropped.0.len(), 1);
+    first.last = true;
+    mixed.submit_reply(first, header.clone()).unwrap();
+    mixed.finish_reply(WAIT).await.unwrap();
+    assert_eq!(mixed.status(), ReplicaUploadStatus::Pending { replicas: 1 });
+    assert!(mixed.take_report(WAIT_FOR_REOPEN).unwrap().is_none());
+    let old = mixed.take_report(WAIT_FOR_REOPEN + TIMER).unwrap().unwrap();
+    assert!(old.last && !local(&old).up);
+    assert_eq!(local(&old).instance, 50);
+    mixed.submit_reply(old, header).unwrap();
+    mixed.finish_reply(WAIT).await.unwrap();
+    assert_eq!(mixed.status(), ReplicaUploadStatus::Complete);
+    drop(mixed);
+    finish(&store, &executor).await;
+    persisted.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn mixed_activation_does_not_reintroduce_acknowledged_closed_units() {
+    let (store, mut executor, _) = setup(WAIT).await;
+    closed_for_upload(&executor, 2).await;
+    let (model, persisted, _) = discovery(vec![down(1)], WAIT).await;
+    let mut mixed = model.with_volatile(&mut executor).unwrap();
+    let header = generation_header(7);
+    let ack = NodeUpAck {
+        activated: false,
+        activation_sequence: 4,
+        ..Default::default()
+    };
+    assert!(mixed.node_up_ack(&header, &ack, 0).unwrap().is_empty());
+    let mut report = mixed.take_report(0).unwrap().unwrap();
+    assert!(report.last && !report.replicas.0[0].replicas.0[0].description.up);
+    report.replicas.0.clear();
+    mixed.submit_reply(report, header.clone()).unwrap();
+    mixed.finish_reply(WAIT).await.unwrap();
+    assert_eq!(mixed.status(), ReplicaUploadStatus::Pending { replicas: 1 });
+    let work = mixed
+        .node_activate(&header, &activation(5))
+        .unwrap()
+        .unwrap();
+    assert_eq!(work.updates, [[1; 16]]);
+    mixed
+        .submit_reopen([1; 16], encode)
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    mixed.poll_reopen([1; 16], TIMER).unwrap();
+    let open = mixed.reopening().next().unwrap().clone();
+    mixed.reopen_reply(&reopened(&open)).unwrap();
+    let up = mixed.take_report(TIMER).unwrap().unwrap();
+    assert!(up.last && local(&up).up);
+    mixed.submit_reply(up, header).unwrap();
+    mixed.finish_reply(WAIT).await.unwrap();
+    assert_eq!(mixed.status(), ReplicaUploadStatus::Complete);
+    drop(mixed);
+    assert_eq!(
+        executor.node_activation(),
+        NodeActivationInfo {
+            activated: true,
+            sequence: 5
+        }
+    );
+    finish(&store, &executor).await;
+    persisted.close().await.unwrap();
+}
+
 fn down(id: u8) -> AddInstance {
     let mut ft = primary_body();
     ft.unit.id.guid.0 = [id; 16];

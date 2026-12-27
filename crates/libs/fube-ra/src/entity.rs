@@ -48,7 +48,9 @@ mod generation;
 pub use generation::{FmSession, GenerationState, GenerationUpdateOutcome, LfumInventory};
 #[path = "replica_upload.rs"]
 mod replica_upload;
-pub use replica_upload::{InitialDiscovery, ReplicaUploadStatus, StandbyDiscovery};
+pub use replica_upload::{
+    ActivationWork, InitialDiscovery, MixedDiscovery, ReplicaUploadStatus, StandbyDiscovery,
+};
 #[path = "admission.rs"]
 mod admission;
 pub use admission::{FmAdmission, FmAuthority, FmMessage};
@@ -1598,12 +1600,7 @@ impl Executor {
     }
     /// Close only this executor, not the caller-owned shared store.
     pub async fn close(&self, budget: Duration) -> Result<Statistics> {
-        self.shared
-            .consumer_lifetime
-            .accepting
-            .store(false, Ordering::SeqCst);
-        lock(&self.shared.view).accepting = false;
-        self.shared.shutdown.notify_one();
+        self.stop_admission();
         let mut receiver = self.closed.clone();
         tokio::time::timeout(budget, async {
             loop {
@@ -1615,6 +1612,15 @@ impl Executor {
         })
         .await
         .map_err(|_| Failure::Unknown)?
+    }
+
+    fn stop_admission(&self) {
+        self.shared
+            .consumer_lifetime
+            .accepting
+            .store(false, Ordering::SeqCst);
+        lock(&self.shared.view).accepting = false;
+        self.shared.shutdown.notify_one();
     }
 }
 
@@ -2484,6 +2490,16 @@ struct Stored<'a> {
     close_token: u64,
     fm_stage: i64,
 }
+fn entity_key(entity: EntityId) -> RecordId {
+    RecordId::new(
+        "ra/entity/v1",
+        entity
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>(),
+    )
+}
+
 async fn persist(
     store: &dyn KeyValueStore,
     shared: &Shared,
@@ -2509,13 +2525,7 @@ async fn persist(
     })
     .map_err(|_| Failure::Capacity)?;
     let record = Record {
-        key: RecordId::new(
-            "ra/entity/v1",
-            work.entity
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>(),
-        ),
+        key: entity_key(work.entity),
         value,
     };
     // Exactly one submit; uncertainty never resubmits/reopens a conflicting write.
