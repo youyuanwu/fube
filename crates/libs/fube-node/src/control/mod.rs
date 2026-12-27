@@ -6,10 +6,13 @@
 //! retains bounded sends, timers and ACK observations.
 
 use fube_ra::protocol::NativeReplicaRole;
+pub mod dispatch;
 pub mod ingress;
 pub mod wire;
 
 use crate::local::{FmWork, LocalDisposition, Node};
+pub use dispatch::peer_target;
+use dispatch::{ActionId, Destination, ManagerId, PendingAction, Queue};
 use fube_ra::{entity as ra, protocol::*};
 use std::{collections::VecDeque, future::Future, pin::Pin, task::Poll, time::Duration};
 use tokio::time::Instant;
@@ -24,6 +27,7 @@ pub(crate) fn err(error: impl std::fmt::Debug) -> String {
 
 #[doc(hidden)]
 pub struct Escrow {
+    id: ActionId,
     pub original: ra::Dispatched,
     pub due: Instant,
     pub submitted: Option<u64>,
@@ -38,8 +42,8 @@ pub struct Adapter {
     status_cleanup_command: Option<u64>,
     status_capture: Option<u64>,
     escrow: VecDeque<Escrow>,
-    replies: VecDeque<ra::Dispatched>,
-    peer_replies: VecDeque<ra::Dispatched>,
+    replies: Queue,
+    peer_replies: Queue,
     peer_last_reply: Option<CreateReplicaReply>,
     peer_error: Option<String>,
     peer_command_error: Option<String>,
@@ -171,20 +175,6 @@ impl LfumUploadState {
     }
 }
 
-pub fn peer_target(effect: &ra::Effect) -> Option<&NodeInstance> {
-    match effect {
-        ra::Effect::PeerCreateReplica { target, .. }
-        | ra::Effect::PeerCreateReplicaReply { target, .. }
-        | ra::Effect::PeerActivate { target, .. }
-        | ra::Effect::PeerActivateReply { target, .. }
-        | ra::Effect::PeerDeactivate { target, .. }
-        | ra::Effect::PeerDeactivateReply { target, .. }
-        | ra::Effect::PeerContinueSwap { target, .. }
-        | ra::Effect::PeerGetLsn { target, .. }
-        | ra::Effect::PeerGetLsnReply { target, .. } => Some(target),
-        _ => None,
-    }
-}
 const REPORT_RETRY: Duration = Duration::from_secs(15);
 const STATEFUL_REPORT_RETRY: Duration = Duration::from_secs(30);
 
@@ -337,6 +327,23 @@ impl Adapter {
         &self.replies
     }
 
+    /// Retained outbound actions in original Node handoff order, not send eligibility.
+    pub fn pending_actions(&self) -> Vec<PendingAction> {
+        let mut actions: Vec<_> = self
+            .replies
+            .pending()
+            .chain(self.peer_replies.pending())
+            .chain(
+                self.escrow
+                    .iter()
+                    .filter(|item| !item.sent)
+                    .filter_map(|item| PendingAction::describe(item.id, &item.original)),
+            )
+            .collect();
+        actions.sort_unstable_by_key(|action| action.id);
+        actions
+    }
+
     pub fn retained_effects(&self) -> impl Iterator<Item = &ra::Dispatched> {
         self.escrow.iter().map(|item| &item.original)
     }
@@ -403,7 +410,7 @@ impl Adapter {
     }
 
     pub fn capture(&mut self, node: &mut Node) {
-        for dispatch in node.take_external_up_to(32 - self.escrow.len()) {
+        for (id, dispatch) in node.take_ordered_external(32 - self.escrow.len()) {
             if matches!(dispatch.effect, ra::Effect::RequestReportRetry)
                 && self.escrow.iter().any(|item| {
                     item.original.entity == dispatch.entity
@@ -428,6 +435,7 @@ impl Adapter {
                 _ => Duration::ZERO,
             };
             self.escrow.push_back(Escrow {
+                id,
                 original: dispatch,
                 due: Instant::now() + delay,
                 submitted: None,
@@ -437,52 +445,29 @@ impl Adapter {
         // Receipt capacity is separate from original external-effect escrow.
         // Never transfer a whole receipt batch unless all 32 slots are free.
         if self.replies.is_empty() && self.peer_replies.is_empty() {
-            for receipt in node.take_effect_receipts() {
-                if matches!(receipt.disposition, LocalDisposition::LocalResponse)
-                    && matches!(
-                        receipt.dispatch.effect,
-                        ra::Effect::PeerCreateReplica { .. }
-                            | ra::Effect::PeerCreateReplicaReply { .. }
-                            | ra::Effect::PeerActivate { .. }
-                            | ra::Effect::PeerActivateReply { .. }
-                            | ra::Effect::PeerDeactivate { .. }
-                            | ra::Effect::PeerDeactivateReply { .. }
-                            | ra::Effect::PeerContinueSwap { .. }
-                            | ra::Effect::PeerGetLsn { .. }
-                            | ra::Effect::PeerGetLsnReply { .. }
-                    )
-                {
-                    if peer_target(&receipt.dispatch.effect)
-                        .is_some_and(|peer| self.retired_peers.contains(peer))
-                    {
-                        continue;
-                    }
-                    if let ra::Effect::PeerCreateReplicaReply { body, .. } =
-                        &receipt.dispatch.effect
-                    {
-                        self.peer_last_reply = Some((**body).clone());
-                    }
-                    self.peer_replies.push_back(receipt.dispatch);
+            for (id, receipt) in node.take_ordered_receipts() {
+                if !matches!(receipt.disposition, LocalDisposition::LocalResponse) {
                     continue;
                 }
-                if matches!(receipt.disposition, LocalDisposition::LocalResponse)
-                    && matches!(
-                        receipt.dispatch.effect,
-                        ra::Effect::NodeActivateReply(_)
-                            | ra::Effect::ChangeConfiguration(_)
-                            | ra::Effect::DoReconfigurationReply(_)
-                            | ra::Effect::ReplicaEndpointUpdated(_)
-                            | ra::Effect::NodeDeactivateReply(_)
-                            | ra::Effect::NodeUpdateServiceReply(_)
-                            | ra::Effect::Reply(_)
-                            | ra::Effect::PrimaryReply(_)
-                            | ra::Effect::AddReplicaReply(_)
-                            | ra::Effect::RemoveReplicaReply(_)
-                            | ra::Effect::RemoveReply(_)
-                            | ra::Effect::DeleteReplicaReply(_)
-                    )
-                {
-                    self.replies.push_back(receipt.dispatch);
+                let Some(action) = PendingAction::describe(id, &receipt.dispatch) else {
+                    continue;
+                };
+                match action.destination {
+                    Destination::Peer(peer) => {
+                        if self.retired_peers.contains(&peer) {
+                            continue;
+                        }
+                        if let ra::Effect::PeerCreateReplicaReply { body, .. } =
+                            &receipt.dispatch.effect
+                        {
+                            self.peer_last_reply = Some((**body).clone());
+                        }
+                        self.peer_replies.push(id, receipt.dispatch);
+                    }
+                    Destination::Manager(ManagerId::Fm) => self.replies.push(id, receipt.dispatch),
+                    Destination::Manager(ManagerId::Fmm) => {
+                        unreachable!("ordinary FM replies only")
+                    }
                 }
             }
         }

@@ -5,6 +5,7 @@
 //! RA, IPC, lease and process supervision remain independently owned. Retain
 //! this owner on Busy, Unknown or error; abandonment is not a cleanup receipt.
 use super::{command, service_type, version};
+use crate::control::dispatch::{ActionId, ActionScope, Queue};
 use fube_hosting::{self as h, ipc, local::Activation};
 use fube_ra::protocol::NativeProxyFlags;
 use fube_ra::protocol::{NativeReplicaRole, NativeReplicaState};
@@ -466,7 +467,8 @@ pub struct Node {
     commands: VecDeque<CommandReceipt>,
     effects: VecDeque<ra::Dispatched>,
     receipts: VecDeque<EffectReceipt>,
-    external: Vec<ra::Dispatched>,
+    receipt_base: u128,
+    external: Queue,
     usage: Vec<Usage>,
     sending: Option<Sending>,
     selected: Option<AddInstance>,
@@ -567,7 +569,8 @@ impl Node {
             commands: VecDeque::new(),
             effects: VecDeque::new(),
             receipts: VecDeque::new(),
-            external: vec![],
+            receipt_base: 0,
+            external: Queue::default(),
             usage: vec![],
             sending: None,
             selected: None,
@@ -714,7 +717,7 @@ impl Node {
         self.usage.len()
     }
     pub fn external_pending(&self) -> &[ra::Dispatched] {
-        &self.external
+        self.external.as_slice()
     }
     /// Transfer original external obligations into a bounded FM adapter escrow.
     /// This does not acknowledge them. The caller must retain each transferred
@@ -722,8 +725,15 @@ impl Node {
     /// notification/report pending state remains in RA until a matched reply.
     pub fn take_external_up_to(&mut self, maximum: usize) -> Vec<ra::Dispatched> {
         self.external
-            .drain(..maximum.min(self.external.len()))
+            .take_up_to(maximum)
+            .map(|(_, dispatch)| dispatch)
             .collect()
+    }
+    pub(crate) fn take_ordered_external(
+        &mut self,
+        maximum: usize,
+    ) -> Vec<(ActionId, ra::Dispatched)> {
+        self.external.take_up_to(maximum).collect()
     }
     pub(crate) fn admit_fm(
         &self,
@@ -1303,7 +1313,20 @@ impl Node {
         self.commands.drain(..).collect()
     }
     pub fn take_effect_receipts(&mut self) -> Vec<EffectReceipt> {
-        self.receipts.drain(..).collect()
+        self.take_ordered_receipts()
+            .map(|(_, receipt)| receipt)
+            .collect()
+    }
+    pub(crate) fn take_ordered_receipts(
+        &mut self,
+    ) -> impl Iterator<Item = (ActionId, EffectReceipt)> + '_ {
+        // Every local disposition occupies one position, even when it produces no send.
+        let base = self.receipt_base;
+        self.receipt_base += self.receipts.len() as u128;
+        self.receipts
+            .drain(..)
+            .enumerate()
+            .map(move |(index, receipt)| (ActionId(base + index as u128), receipt))
     }
     pub fn pending_commands(&self) -> usize {
         self.pending.len()
@@ -3236,6 +3259,17 @@ impl Node {
             | ra::Effect::LocalStatefulOpenReply(_)
             | ra::Effect::RemoveReply(_)
             | ra::Effect::DeleteReplicaReply(_) => LocalDisposition::LocalResponse,
+            // Final inventory is a separate bootstrap exchange, not a live RA report.
+            ra::Effect::ReplicaUp(body)
+                if body.from_fmm
+                    || body.last
+                    || ActionScope::replica_up(body) == ActionScope::Batch =>
+            {
+                return Err(Error::Unsupported);
+            }
+            ra::Effect::ReportLoad(body) if ActionScope::load(body) == ActionScope::Batch => {
+                return Err(Error::Unsupported);
+            }
             ra::Effect::RequestReportRetry
             | ra::Effect::ServiceTypeStatusWork
             | ra::Effect::ServiceTypeStatus { .. }
@@ -3251,7 +3285,9 @@ impl Node {
                 if self.external.len() == SLOTS {
                     return Ok(());
                 }
-                self.external.push(dispatch.clone());
+                // The escrow copy and its observation share one handoff position.
+                let id = ActionId(self.receipt_base + self.receipts.len() as u128);
+                self.external.push(id, dispatch.clone());
                 LocalDisposition::ExternalPending
             } // These are outside the preflighted local command/action allowlist.
               // Retain original effect, fail explicitly, never acknowledge success.
@@ -3506,6 +3542,7 @@ fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
 mod ingress_tests {
     use super::*;
     use crate::control::{
+        dispatch::{ActionKind, Destination, ManagerId},
         ingress::{Admission, Ingress, Placement, Profile},
         wire::tests::links,
         Adapter, SemanticAck,
@@ -3812,6 +3849,126 @@ mod ingress_tests {
             },
             disposition: LocalDisposition::LocalResponse,
         }
+    }
+
+    #[tokio::test]
+    async fn adapter_preserves_handoff_order_across_queues_and_deferred_receipts() {
+        let (mut node, store) = control_node(GenerationNumber::default()).await;
+        let mut adapter = Adapter::default();
+        let old = NodeInstance {
+            id: [2; 16],
+            instance: 1,
+        };
+        let other = NodeInstance {
+            id: [3; 16],
+            instance: 1,
+        };
+        let mut info = FailoverUnitInfo::default();
+        info.unit.id.guid.0 = [1; 16];
+        info.unit.current.configuration = 42;
+        let scope = ActionScope::Entity {
+            partition: info.unit.id.clone(),
+            epoch: Some(info.unit.current),
+        };
+        let mut report = ReplicaUp::default();
+        report.dropped.0.push(info);
+        for effect in [
+            ra::Effect::PeerCreateReplica {
+                target: old.clone(),
+                body: Box::default(),
+            },
+            ra::Effect::LocalStatefulOpenReply(Box::default()),
+            ra::Effect::ReplicaUp(Box::new(report)),
+            ra::Effect::PeerCreateReplica {
+                target: other.clone(),
+                body: Box::default(),
+            },
+        ] {
+            node.effects.push_back(ra::Dispatched {
+                operation: 8,
+                entity: [1; 16],
+                effect,
+            });
+            node.effect().unwrap();
+        }
+        adapter.capture(&mut node);
+        let first = adapter.pending_actions();
+        assert_eq!(first.len(), 3);
+        assert!(first.iter().all(|action| action.operation == 8));
+        assert!(first.windows(2).all(|pair| pair[0].id < pair[1].id));
+        assert_eq!(first[0].destination, Destination::Peer(old.clone()));
+        assert_eq!(first[1].kind, ActionKind::ReplicaUp);
+        assert_eq!(first[1].destination, Destination::Manager(ManagerId::Fm));
+        assert_eq!(first[1].scope, scope);
+        assert_eq!(first[2].destination, Destination::Peer(other.clone()));
+
+        // External work can transfer while the original reply batch is still held.
+        for effect in [
+            ra::Effect::NodeDeactivateReply(NodeActivationReply { sequence: 2 }),
+            ra::Effect::ServiceTypeStatus {
+                enabled: true,
+                body: Box::default(),
+            },
+        ] {
+            node.effects.push_back(ra::Dispatched {
+                operation: 9,
+                entity: [0; 16],
+                effect,
+            });
+            node.effect().unwrap();
+        }
+        adapter.capture(&mut node);
+        adapter.retire_peer(&old).unwrap();
+        let held = adapter.pending_actions();
+        assert_eq!(held[..2], first[1..]);
+        assert_eq!(held[2].kind, ActionKind::ServiceTypeEnabled);
+        adapter.retire_peer(&other).unwrap();
+        adapter.capture(&mut node);
+        let remaining = adapter.pending_actions();
+        assert_eq!(remaining.len(), 3);
+        assert_eq!(remaining[0], first[1]);
+        assert_eq!(remaining[1].kind, ActionKind::NodeDeactivateReply);
+        assert_eq!(remaining[1].scope, ActionScope::Node);
+        assert!(remaining[1].id < held[2].id);
+        assert_eq!(remaining[2], held[2]);
+        close_control_node(node, store).await;
+    }
+
+    #[tokio::test]
+    async fn unsupported_reports_stay_with_the_original_node() {
+        let (mut node, store) = control_node(GenerationNumber::default()).await;
+        let mut fmm = ReplicaUp {
+            from_fmm: true,
+            ..Default::default()
+        };
+        fmm.replicas.0.push(FailoverUnitInfo::default());
+        let mut batch = ReplicaUp::default();
+        batch.replicas.0.push(FailoverUnitInfo::default());
+        batch.dropped.0.push(FailoverUnitInfo::default());
+        let mut load = ReportLoad::default();
+        for partition in [1, 2] {
+            load.reports.0.push(LoadDescription {
+                partition: fubst::serde::Guid([partition; 16]),
+                ..Default::default()
+            });
+        }
+        for effect in [
+            ra::Effect::ReplicaUp(Box::new(fmm)),
+            ra::Effect::ReplicaUp(Box::new(batch)),
+            ra::Effect::ReportLoad(Box::new(load)),
+        ] {
+            let original = ra::Dispatched {
+                operation: 1,
+                entity: [0; 16],
+                effect,
+            };
+            node.effects.push_back(original.clone());
+            assert_eq!(node.effect(), Err(Error::Unsupported));
+            assert!(node.external_pending().is_empty());
+            assert!(node.take_effect_receipts().is_empty());
+            assert_eq!(node.effects.pop_front(), Some(original));
+        }
+        close_control_node(node, store).await;
     }
 
     #[tokio::test]

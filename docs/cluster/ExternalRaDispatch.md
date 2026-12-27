@@ -1,8 +1,9 @@
 # Fube RA dispatch contract and configured transport
 
-**Status: proposed.** The contract follows the [Fube RA port design](RustRaPort.md#native-reliability-message-preservation)
-and [native message catalog](NativeRaProtocol.md). The Rust API is
-illustrative, not available today.
+**Status: dispatch metadata implemented; controlled transport proposed.**
+The contract follows the [Fube RA port design](RustRaPort.md#native-reliability-message-preservation)
+and [native message catalog](NativeRaProtocol.md). The Rust sketches
+describe the target API, not a complete available implementation.
 
 ## Decision
 
@@ -550,8 +551,17 @@ before mutation; pruning requires proof that no old work can reappear.
 **D1 implemented in the existing adapter.** [Regression tests](../../crates/libs/fube-node/src/local.rs)
 cover command-batch error handling, peer send generation with a newer link,
 and rejection of stale `ChangeConfiguration` recommendations independently
-of `DoReconfigurationReply`. The dispatch core and `ControlledNode` remain
-proposed.
+of `DoReconfigurationReply`.
+
+**D2 implemented: [logical action metadata](../../crates/libs/fube-node/src/control/dispatch.rs).**
+`ManagerId` reuses the native protocol's `Owner`. `Adapter::pending_actions`
+returns a read-only snapshot of adapter-owned outbound work in Node handoff
+order. Each receipt occupies one position, including local-only work;
+an external obligation and its receipt share that position. IDs remain
+stable when queue collection is deferred or another peer is retired.
+The snapshot excludes local work, timers and uncollected Node receipts.
+It is neither the proposed `offers()` interface nor a quiescence check.
+Existing transport scheduling is unchanged.
 
 1. **Extract the native core.** Move ordered action accounting, native
    eligibility, timer and ACK state behind `Adapter`. Keep links, physical
