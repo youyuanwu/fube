@@ -50,10 +50,13 @@ and tests. Record native interoperability separately from Rust-only results.
   model replicas and process-exit tests for durable transitions. Run affected
   Rust suites, formatting, Clippy and Rustdoc before marking work complete.
 
-**Deferred:** coalescing performance qualification, blocking concurrent
-queue mode, mixed-native V2 peers,
-managed-format interoperability (including multi-item queue frames), mounting
-Rust-written logs in a native KTL logger, and additional live onebox
-qualification. Running Rust replicas under native SF is not a substitute for
-these checks. A full port of the simulated FM, node RA and Hosting components
-is outside this roadmap.
+**K8: native KTL interoperability is deferred until native KTL API access
+is available.** Qualification requires opening logs in both directions,
+then verifying append, truncation, restart and shared/dedicated recovery.
+Running Rust replicas under native SF is not a substitute for these checks.
+
+**Also deferred:** coalescing performance qualification, blocking concurrent
+queue mode, mixed-native V2 peers, managed-format interoperability (including
+multi-item queue frames) and additional live onebox qualification. A full
+port of the simulated FM, node RA and Hosting components is outside this
+roadmap.
