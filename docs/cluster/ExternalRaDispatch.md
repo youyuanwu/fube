@@ -197,7 +197,7 @@ impl ControlledNode {
     fn register_peer(&mut self, peer: &NodeInstance, link: Link) -> Result<BindingId>;
     fn retire_peer_link(&mut self, expected: BindingId, until: Instant) -> Result<()>;
     fn replace_peer_after_fencing(&mut self, old: &NodeInstance, new: Placement)
-        -> Result<()>;
+        -> std::result::Result<(), PeerReplacementError>;
     fn begin_shutdown(&mut self, until: Instant);
 }
 ```
@@ -574,9 +574,16 @@ Changing the incarnation requires additional steps:
    Failure or cancellation after the RA changes is terminal; never resume
    with mixed bindings or redirect old work.
 
-Retry transient RA capacity refusal only within the original deadline.
-The current 64-entry retired-peer limit is not transient. Report exhaustion
-before mutation; pruning requires proof that no old work can reappear.
+Match `control::controlled::PeerReplacementError` rather than parsing
+diagnostic strings. Only `Busy` permits retry within the original deadline.
+
+| Refusal | Host action |
+|---|---|
+| `Busy` | Finish link retirement or drain pending commands, held input or a send. Native RA `Capacity` also maps here. |
+| `RetiredPeerLimit` | The 64-entry fence history is full for this Node lifetime. Do not retry or prune it. |
+| `InvalidPlacement(reason)` | Correct the predecessor or replacement placement. |
+| `NotActive` | Reassess shutdown, FM handover or failed link closure before proceeding. |
+| `Rejected(failure)` | Inspect the original non-capacity RA refusal. Do not retry as a capacity wait. |
 
 ## Implementation and acceptance
 

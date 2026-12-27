@@ -167,11 +167,17 @@ async fn peer_registration_checks_physical_source_and_fences_reused_addresses() 
         replica: 3,
         incarnation: 2,
     };
-    assert!(f
-        .owner
-        .replace_peer_after_fencing(&peer(), placement.clone())
-        .is_err());
+    assert_eq!(
+        f.owner
+            .replace_peer_after_fencing(&peer(), placement.clone()),
+        Err(PeerReplacementError::Busy)
+    );
     f.owner.retire_peer_link(current, deadline()).unwrap();
+    assert_eq!(
+        f.owner
+            .replace_peer_after_fencing(&peer(), placement.clone()),
+        Err(PeerReplacementError::Busy)
+    );
     assert_eq!(event(&mut f.owner).await, ControlEvent::Closed(current));
     f.owner
         .replace_peer_after_fencing(&peer(), placement)
@@ -183,6 +189,69 @@ async fn peer_registration_checks_physical_source_and_fences_reused_addresses() 
     for link in [remote, other, new_remote] {
         link.close().await.unwrap();
     }
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn peer_replacement_preserves_refusals_and_exhausts_only_on_success() {
+    use PeerReplacementError::*;
+
+    let mut f = Fixture::new().await;
+    let mut old = peer();
+    let mut next = Placement {
+        node: old.clone(),
+        replica: 2,
+        incarnation: 1,
+    };
+    assert!(matches!(
+        f.owner.replace_peer_after_fencing(&old, next.clone()),
+        Err(InvalidPlacement(_))
+    ));
+    next.replica += 1;
+    next.incarnation += 1;
+    assert!(matches!(
+        f.owner.replace_peer_after_fencing(&old, next.clone()),
+        Err(Rejected(ra::Failure::Admission(_)))
+    ));
+
+    for _ in 0..64 {
+        next.node.instance += 1;
+        f.owner
+            .replace_peer_after_fencing(&old, next.clone())
+            .unwrap();
+        old = next.node.clone();
+        next.replica += 1;
+        next.incarnation += 1;
+    }
+    next.node.instance += 1;
+    assert_eq!(
+        f.owner.replace_peer_after_fencing(&old, next),
+        Err(RetiredPeerLimit)
+    );
+    let (link, remote) = links_to(true, old.clone()).await;
+    let binding = f.owner.register_peer(&old, link).unwrap();
+    f.owner.retire_peer_link(binding, deadline()).unwrap();
+    assert_eq!(event(&mut f.owner).await, ControlEvent::Closed(binding));
+    remote.close().await.unwrap();
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn peer_replacement_during_fm_handover_is_not_retryable_capacity() {
+    let mut f = Fixture::new().await;
+    f.owner.begin_fm_drain(f.id, deadline()).unwrap();
+    let next = Placement {
+        node: NodeInstance {
+            instance: 2,
+            ..peer()
+        },
+        replica: 3,
+        incarnation: 2,
+    };
+    assert_eq!(
+        f.owner.replace_peer_after_fencing(&peer(), next),
+        Err(PeerReplacementError::NotActive)
+    );
     f.finish().await;
 }
 

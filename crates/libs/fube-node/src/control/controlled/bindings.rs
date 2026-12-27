@@ -7,6 +7,37 @@ use uuid::Uuid;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BindingId(Uuid);
 
+/// A refusal before the peer binding or its queued work is changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PeerReplacementError {
+    /// Drain outstanding work or finish closing the original link, then retry.
+    Busy,
+    /// No more peer incarnations can be retired in this Node lifetime.
+    RetiredPeerLimit,
+    /// The proposed placement does not fit the configured topology.
+    InvalidPlacement(String),
+    /// Shutdown, FM handover or failed link closure prevents replacement.
+    NotActive,
+    /// Native RA refusal other than transient capacity exhaustion.
+    Rejected(ra::Failure),
+}
+
+impl std::fmt::Display for PeerReplacementError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Busy => f.write_str("peer link or outstanding work has not drained"),
+            Self::RetiredPeerLimit => f.write_str("retired peer incarnation capacity exhausted"),
+            Self::InvalidPlacement(reason) => write!(f, "invalid peer placement: {reason}"),
+            Self::NotActive => {
+                f.write_str("peer replacement requires active control and successful link closure")
+            }
+            Self::Rejected(reason) => write!(f, "RA rejected peer replacement: {reason:?}"),
+        }
+    }
+}
+
+impl std::error::Error for PeerReplacementError {}
+
 enum State {
     Open,
     Closing(Write),
@@ -176,33 +207,52 @@ impl ControlledNode {
     }
 
     /// The host must prove predecessor termination and assignment before this call.
-    pub fn replace_peer_after_fencing(&mut self, old: &NodeInstance, new: Placement) -> Result<()> {
-        if self.shutdown.is_some()
-            || !matches!(self.handover, Handover::Active)
-            || self.retired.len() >= 64
-            || !self.core.peer_commands().is_empty()
+    /// Only [`PeerReplacementError::Busy`] is retryable within the original deadline.
+    pub fn replace_peer_after_fencing(
+        &mut self,
+        old: &NodeInstance,
+        new: Placement,
+    ) -> std::result::Result<(), PeerReplacementError> {
+        use PeerReplacementError::*;
+
+        if self.shutdown.is_some() || !matches!(self.handover, Handover::Active) {
+            return Err(NotActive);
+        }
+        if self.retired.len() >= 64 {
+            return Err(RetiredPeerLimit);
+        }
+        if !self.core.peer_commands().is_empty()
             || self.node.pending_commands() != 0
             || !self.held.is_empty()
         {
-            return Err("peer replacement is blocked".into());
+            return Err(Busy);
         }
         let slot = self.peers.iter().position(|p| p.link.remote() == old);
         if let Some(index) = slot {
             let binding = &self.peers[index];
+            if matches!(binding.state, State::Failed) {
+                return Err(NotActive);
+            }
             if !matches!(binding.state, State::Closed)
                 || self
                     .delivery
                     .as_ref()
                     .is_some_and(|d| d.binding == binding.id)
             {
-                return Err("peer link has not settled".into());
+                return Err(Busy);
             }
         }
         let successor = new.node.clone();
-        let ingress = self.ingress.replacement(old, new)?;
+        let ingress = self
+            .ingress
+            .replacement(old, new)
+            .map_err(InvalidPlacement)?;
         self.node
-            .replace_peer_after_fencing(old, successor)
-            .map_err(err)?;
+            .replace_peer_binding(old, successor)
+            .map_err(|failure| match failure {
+                ra::Failure::Capacity => Busy,
+                other => Rejected(other),
+            })?;
         self.retired.push(old.clone());
         self.core.discard_peer(old);
         self.ingress = ingress;

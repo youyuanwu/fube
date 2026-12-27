@@ -1028,7 +1028,15 @@ impl Node {
         previous: &NodeInstance,
         replacement: NodeInstance,
     ) -> Result<()> {
-        Ok(self.ra.replace_peer_after_fencing(previous, replacement)?)
+        self.replace_peer_binding(previous, replacement)
+            .map_err(Into::into)
+    }
+    pub(crate) fn replace_peer_binding(
+        &self,
+        previous: &NodeInstance,
+        replacement: NodeInstance,
+    ) -> ra::Result<()> {
+        self.ra.replace_peer_after_fencing(previous, replacement)
     }
     pub fn create_idle_on_peer(&mut self, replica: Replica) -> Result<u64> {
         if !self.fm_primary_profile()

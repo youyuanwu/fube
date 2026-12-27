@@ -13,7 +13,7 @@ use super::{
 };
 use crate::local::Node;
 use bindings::{Binding, Handover};
-pub use bindings::{BindingId, RebindPermit};
+pub use bindings::{BindingId, PeerReplacementError, RebindPermit};
 use fube_ra::{entity as ra, protocol::*};
 use std::{
     collections::VecDeque,
