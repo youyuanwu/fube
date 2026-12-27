@@ -1338,6 +1338,7 @@ async fn cleanup(
 #[cfg(test)]
 pub(crate) mod report_tests {
     use super::*;
+    pub(crate) mod controlled;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub(crate) enum StatefulDown {
@@ -1370,6 +1371,7 @@ pub(crate) mod report_tests {
         remove_reply: Option<AddInstanceReply>,
         idle_removals: Vec<RemoveReplicaReply>,
         idle_adds: Vec<AddReplicaReply>,
+        configuration: Option<ConfigurationReply>,
         activations: Vec<i64>,
         deactivations: Vec<i64>,
         service_updates: Vec<NodeUpdateServiceReply>,
@@ -1436,10 +1438,22 @@ pub(crate) mod report_tests {
         node.drive().map_err(err)?;
         adapter.advance(node, Some(link)).await?;
         receive(launch, node, adapter, link).await?;
-        if let Some(incoming) = fm
-            .receive(Instant::now() + Duration::from_millis(1))
-            .await?
-        {
+        receive_report(
+            launch,
+            fm,
+            traffic,
+            Instant::now() + Duration::from_millis(1),
+        )
+        .await
+    }
+
+    async fn receive_report(
+        launch: &Launch,
+        fm: &Link,
+        traffic: &mut Traffic,
+        until: Instant,
+    ) -> Result<()> {
+        if let Some(incoming) = fm.receive(until).await? {
             match wire::action(&incoming.message)?.as_str() {
                 "NodeActivateReply" | "NodeDeactivateReply" => {
                     let activate = wire::action(&incoming.message)? == "NodeActivateReply";
@@ -1555,6 +1569,14 @@ pub(crate) mod report_tests {
                         return Err("unexpected Idle build reply or unbounded retry".into());
                     }
                     traffic.idle_adds.push(body);
+                }
+                "DoReconfigurationReply" => {
+                    let (body, owner) =
+                        decode_do_reconfiguration_reply(&incoming.message).map_err(err)?;
+                    if owner != Owner::Fm || body.error != 0 {
+                        return Err("unexpected configuration reply".into());
+                    }
+                    traffic.configuration = Some(body);
                 }
                 other => return Err(format!("unexpected FM test ingress {other}")),
             }
@@ -3257,6 +3279,14 @@ pub(crate) mod report_tests {
         launch: &Launch,
         maximum: usize,
     ) -> Result<(Node, Arc<Store>)> {
+        create_node_with_authority(launch, maximum, Arc::new(launch.fm.clone())).await
+    }
+
+    async fn create_node_with_authority(
+        launch: &Launch,
+        maximum: usize,
+        authority: Arc<dyn ra::FmAuthority>,
+    ) -> Result<(Node, Arc<Store>)> {
         private_dir(&launch.directory)?;
         private_dir(&launch.directory.join("hosting"))?;
         let mut options = Options::new(launch.directory.join("hosting"));
@@ -3285,7 +3315,7 @@ pub(crate) mod report_tests {
                 .await
                 .map_err(err)?,
         );
-        let node = Node::new(
+        let node = Node::new_with_fm_authority(
             Activation::new(options).map_err(err)?,
             store.clone(),
             ra::Admission {
@@ -3305,6 +3335,7 @@ pub(crate) mod report_tests {
                 max_queued_bytes: 2 * 1024 * 1024,
                 ..ra::Settings::default()
             },
+            authority,
         )
         .map_err(err)?;
         if let Some(peer) = launch.peers.first() {

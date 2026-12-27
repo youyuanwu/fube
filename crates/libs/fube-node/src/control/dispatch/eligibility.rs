@@ -1,0 +1,169 @@
+//! Revalidate committed state before handing off a retained reply.
+use crate::local::Node;
+use fube_ra::{entity as ra, protocol::NativeReplicaRole};
+
+pub(super) fn peer_obsolete(node: &Node, reply: &ra::Dispatched) -> bool {
+    let swap_unit = match &reply.effect {
+        ra::Effect::PeerContinueSwap { body, .. } => Some(&body.configuration.unit),
+        ra::Effect::PeerGetLsn { body, .. } => Some(&body.unit),
+        ra::Effect::PeerGetLsnReply { body, .. } => Some(&body.replica.unit),
+        _ => None,
+    };
+    if let Some(unit) = swap_unit {
+        let snapshot = node.snapshot(reply.entity);
+        if snapshot.fenced
+            || snapshot.committed.is_none_or(|s| {
+                s.phase != ra::Phase::Ready
+                    || (s.swap.is_none() && s.progress_query.is_none())
+                    || s.body.unit.current != unit.current
+                    || (matches!(reply.effect, ra::Effect::PeerGetLsn { .. })
+                        && s.swap
+                            .as_ref()
+                            .is_none_or(|swap| swap.stage != ra::SwapStage::GetLsn))
+            })
+        {
+            return true;
+        }
+    }
+    if let ra::Effect::PeerDeactivateReply { body, target } = &reply.effect {
+        let snapshot = node.snapshot(reply.entity);
+        if snapshot.fenced
+            || snapshot.committed.is_none_or(|state| {
+                let survivor_ack = state.phase == ra::Phase::Ready
+                    && (state
+                        .reconfiguration
+                        .as_ref()
+                        .is_some_and(|c| c.stage == ra::ConfigurationStage::Deactivated)
+                        || state
+                            .swap
+                            .as_ref()
+                            .is_some_and(|s| s.failover && s.stage == ra::SwapStage::Deactivated));
+                (!survivor_ack && state.phase != ra::Phase::Closed)
+                    || state.body.unit != body.unit
+                    || state.body.replica.id != body.replica.id
+                    || state.body.replica.instance != body.replica.instance
+                    || (!survivor_ack
+                        && !state.forced_deactivation.as_ref().is_some_and(|owner| {
+                            owner.source == *target && owner.request.configuration.unit == body.unit
+                        })
+                        && state
+                            .peer_creation
+                            .as_ref()
+                            .is_none_or(|p| !p.close_completed || p.host_down))
+            })
+        {
+            return true;
+        }
+    }
+    if let ra::Effect::PeerActivateReply { body, .. } = &reply.effect {
+        let snapshot = node.snapshot(reply.entity);
+        if snapshot.fenced
+            || snapshot.committed.is_none_or(|state| {
+                state.phase != ra::Phase::Ready
+                    || state.body.unit != body.unit
+                    || state.body.replica != body.replica
+                    || if state
+                        .reconfiguration
+                        .as_ref()
+                        .is_some_and(|c| c.request.unit.current == body.unit.current)
+                    {
+                        state
+                            .reconfiguration
+                            .as_ref()
+                            .is_none_or(|config| config.stage != ra::ConfigurationStage::Complete)
+                    } else {
+                        state
+                            .swap
+                            .as_ref()
+                            .is_none_or(|swap| swap.stage != ra::SwapStage::Complete)
+                    }
+            })
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+pub(super) fn fm_obsolete(node: &Node, reply: &ra::Dispatched) -> bool {
+    if let ra::Effect::ReplicaEndpointUpdated(body) = &reply.effect {
+        let snapshot = node.snapshot(reply.entity);
+        if snapshot.fenced
+            || snapshot.committed.is_none_or(|s| {
+                s.phase != ra::Phase::Ready
+                    || s.body.as_ref() != body.as_ref()
+                    || s.body.replica.current_role != NativeReplicaRole::Primary
+                    || s.swap.as_ref().is_none_or(|swap| !swap.endpoint_available)
+            })
+        {
+            return true;
+        }
+    }
+    if let ra::Effect::DoReconfigurationReply(body) = &reply.effect {
+        let snapshot = node.snapshot(reply.entity);
+        if snapshot.fenced
+            || snapshot.committed.is_none_or(|state| {
+                state.phase != ra::Phase::Ready
+                    || state.body.replica.current_role != NativeReplicaRole::Primary
+                    || state.body.unit != body.unit
+                    || if state
+                        .reconfiguration
+                        .as_ref()
+                        .is_some_and(|config| config.request.unit.current == body.unit.current)
+                    {
+                        state
+                            .reconfiguration
+                            .as_ref()
+                            .is_none_or(|config| config.stage != ra::ConfigurationStage::Complete)
+                    } else {
+                        state.swap.as_ref().is_none_or(|swap| {
+                            swap.stage != ra::SwapStage::Complete || swap.body.unit != body.unit
+                        })
+                    }
+            })
+        {
+            return true;
+        }
+    }
+    if let ra::Effect::ChangeConfiguration(body) = &reply.effect {
+        let snapshot = node.snapshot(reply.entity);
+        if snapshot.fenced
+            || snapshot.committed.is_none_or(|s| {
+                s.phase != ra::Phase::Ready
+                    || s.swap.as_ref().is_none_or(|swap| {
+                        swap.stage != ra::SwapStage::ChangeConfiguration
+                            || swap.change.as_ref() != Some(body.as_ref())
+                    })
+            })
+        {
+            return true;
+        }
+    }
+    if let ra::Effect::AddReplicaReply(body) | ra::Effect::RemoveReplicaReply(body) = &reply.effect
+    {
+        let removing = matches!(reply.effect, ra::Effect::RemoveReplicaReply(_));
+        let snapshot = node.snapshot(reply.entity);
+        if snapshot.fenced
+            || snapshot.committed.as_ref().is_none_or(|state| {
+                state.phase != ra::Phase::Ready
+                    || !state.fm_primary
+                    || state
+                        .remote_idle(&body.replica.node)
+                        .and_then(|remote| {
+                            if removing {
+                                remote.remove_reply()
+                            } else {
+                                remote.add_reply()
+                            }
+                        })
+                        .as_ref()
+                        != Some(body)
+            })
+        {
+            return true;
+        }
+    }
+
+    false
+}

@@ -48,6 +48,15 @@ pub fn compare_service_types(left: &ServiceType, right: &ServiceType) -> Orderin
     compare_names(&left.name, &right.name)
 }
 
+impl ServiceTypeInfo {
+    /// SF acknowledges the native service-type key and package version instance,
+    /// not the code package, rollout version or original spelling.
+    pub fn matches_notification_ack(&self, reply: &Self) -> bool {
+        self.versioned.version.instance == reply.versioned.version.instance
+            && compare_service_types(&self.versioned.id, &reply.versioned.id).is_eq()
+    }
+}
+
 /// Stopwatch observations and intervals are signed native 100ns ticks.
 pub trait NotificationClock: Send + Sync {
     fn now_ticks(&self) -> i64;
@@ -232,11 +241,12 @@ impl Coordinator {
         // Hosting.ServiceTypeMap.cpp:116-126: generic generation admission is
         // outside this map; acknowledgment has only key + version instance.
         for info in &body.infos.0 {
-            if let Some(index) = self.index(&info.versioned.id) {
-                let entry = &mut self.entries[index].value;
-                if entry.info.versioned.version.instance == info.versioned.version.instance {
-                    entry.pending = false;
-                }
+            if let Some(entry) = self
+                .entries
+                .iter_mut()
+                .find(|e| e.value.info.matches_notification_ack(info))
+            {
+                entry.value.pending = false;
             }
         }
     }

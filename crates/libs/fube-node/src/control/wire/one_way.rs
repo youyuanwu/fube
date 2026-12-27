@@ -16,6 +16,7 @@ use std::{
     task::{Context, Poll},
 };
 use tokio::sync::oneshot;
+use tokio::time::Instant;
 use tower_service::Service;
 
 pub(super) fn request<T>(
@@ -62,21 +63,73 @@ pub(super) fn headers(
     Ok(headers)
 }
 
-pub(super) async fn send<T: Serialize + Send>(
-    link: &Link,
-    client: &mut OneWayClient<PeerSendService>,
-    mut request: Request<T>,
-) -> Result<()> {
-    link.seal_headers(request.headers_mut())?;
-    if !link.is_live() {
-        return Err(err(Error::Closed));
+// The typed client can fail during encoding or readiness. Only a call to
+// the byte service can have handed a frame to the transport.
+struct TrackedSend {
+    inner: PeerSendService,
+    called: bool,
+}
+
+impl Service<Request<furpc::Body>> for TrackedSend {
+    type Response = furpc::WriteReceipt;
+    type Error = Error;
+    type Future = <PeerSendService as Service<Request<furpc::Body>>>::Future;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<furpc::Result<()>> {
+        self.inner.poll_ready(cx)
     }
-    outbound_headers(link.session.role(), request.headers(), false).map_err(err)?;
-    client
-        .send(request, FubstEncoder::<T>::default(), deadline())
-        .await
-        .map(|_| ())
-        .map_err(err)
+
+    fn call(&mut self, request: Request<furpc::Body>) -> Self::Future {
+        self.called = true;
+        self.inner.call(request)
+    }
+}
+
+pub(in crate::control) struct Sender {
+    link: Link,
+    client: OneWayClient<TrackedSend>,
+    pub until: Option<Instant>,
+}
+
+impl Sender {
+    pub(super) fn new(link: &Link) -> Result<Self> {
+        let service = TrackedSend {
+            inner: PeerSendService::new(link.session.peer.clone()),
+            called: false,
+        };
+        Ok(Self {
+            link: link.clone(),
+            client: OneWayClient::new(service)
+                .max_encoded_body_bytes(LIMIT)
+                .map_err(err)?,
+            until: None,
+        })
+    }
+
+    pub fn submitted(&mut self) -> bool {
+        self.client.get_mut().called
+    }
+
+    pub(super) async fn send<T: Serialize + Send>(
+        &mut self,
+        mut request: Request<T>,
+    ) -> Result<()> {
+        self.client.get_mut().called = false;
+        self.link.seal_headers(request.headers_mut())?;
+        if !self.link.is_live() {
+            return Err(err(Error::Closed));
+        }
+        outbound_headers(self.link.session.role(), request.headers(), false).map_err(err)?;
+        self.client
+            .send(
+                request,
+                FubstEncoder::<T>::default(),
+                self.until.unwrap_or_else(deadline),
+            )
+            .await
+            .map(|_| ())
+            .map_err(err)
+    }
 }
 
 pub(super) struct Budgeted<T>(PhantomData<fn() -> T>);
@@ -372,9 +425,7 @@ mod tests {
         use fube_ra::protocol::{decode_node_deactivate_reply, Owner, FM_ACTOR};
 
         let (sender, receiver) = links(false).await;
-        let mut client = OneWayClient::new(PeerSendService::new(sender.session.peer.clone()))
-            .max_encoded_body_bytes(LIMIT)
-            .unwrap();
+        let mut client = Sender::new(&sender).unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
         let body = Counted {
             calls: calls.clone(),
@@ -383,15 +434,19 @@ mod tests {
         let make_request = || request(&body, "NodeDeactivateReply", FM_ACTOR, false, None).unwrap();
         let prepared = make_request();
         assert_eq!(calls.load(Ordering::SeqCst), 0);
-        drop(send(&sender, &mut client, prepared));
+        drop(client.send(prepared));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
 
         let mut expired = make_request();
         expired.set_deadline(tokio::time::Instant::now() - Duration::from_secs(1));
-        assert!(send(&sender, &mut client, expired)
+        assert!(client.send(expired).await.unwrap_err().contains("Timeout"));
+        client.until = Some(tokio::time::Instant::now());
+        assert!(client
+            .send(make_request())
             .await
             .unwrap_err()
             .contains("Timeout"));
+        assert!(!client.submitted());
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert!(receiver
             .receive(tokio::time::Instant::now() + Duration::from_millis(5))
@@ -399,7 +454,9 @@ mod tests {
             .unwrap()
             .is_none());
 
-        send(&sender, &mut client, make_request()).await.unwrap();
+        client.until = Some(deadline());
+        client.send(make_request()).await.unwrap();
+        assert!(client.submitted());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         let incoming = receiver.receive_checked(deadline()).await.unwrap().unwrap();
         assert_eq!(
@@ -418,20 +475,19 @@ mod tests {
         use fube_ra::protocol::{FM_ACTOR, RA_ACTOR};
 
         let (sender, receiver) = links(false).await;
-        let mut client = OneWayClient::new(PeerSendService::new(sender.session.peer.clone()))
-            .max_encoded_body_bytes(LIMIT)
-            .unwrap();
+        let mut client = Sender::new(&sender).unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
         let mut body = Counted {
             calls: calls.clone(),
             fail: false,
         };
         let invalid = request(&body, "GetLSN", RA_ACTOR, true, Some(&sender.generation())).unwrap();
-        assert!(send(&sender, &mut client, invalid).await.is_err());
+        assert!(client.send(invalid).await.is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         body.fail = true;
         let invalid = request(&body, "NodeDeactivateReply", FM_ACTOR, false, None).unwrap();
-        let error = send(&sender, &mut client, invalid).await.unwrap_err();
+        let error = client.send(invalid).await.unwrap_err();
+        assert!(!client.submitted());
         assert!(error.contains("phase: \"encode\""), "{error}");
         assert!(error.contains("InvalidPayload"), "{error}");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -444,16 +500,14 @@ mod tests {
 
         body.fail = false;
         let valid = request(&body, "NodeDeactivateReply", FM_ACTOR, false, None).unwrap();
-        send(&sender, &mut client, valid).await.unwrap();
+        client.send(valid).await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         receiver.receive_checked(deadline()).await.unwrap().unwrap();
 
         sender.retire();
         let retired = request(&body, "NodeDeactivateReply", FM_ACTOR, false, None).unwrap();
-        assert!(send(&sender, &mut client, retired)
-            .await
-            .unwrap_err()
-            .contains("Closed"));
+        assert!(client.send(retired).await.unwrap_err().contains("Closed"));
+        assert!(!client.submitted());
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         sender.close().await.unwrap();
         receiver.close().await.unwrap();

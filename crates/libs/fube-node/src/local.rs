@@ -5,6 +5,7 @@
 //! RA, IPC, lease and process supervision remain independently owned. Retain
 //! this owner on Busy, Unknown or error; abandonment is not a cleanup receipt.
 use super::{command, service_type, version};
+use crate::control::dispatch::{ActionId, ActionScope, Queue};
 use fube_hosting::{self as h, ipc, local::Activation};
 use fube_ra::protocol::NativeProxyFlags;
 use fube_ra::protocol::{NativeReplicaRole, NativeReplicaState};
@@ -460,13 +461,15 @@ struct OpenFailureWitness {
 pub struct Node {
     activation: Activation,
     ra: Arc<ra::Executor>,
+    authority: Arc<dyn ra::FmAuthority>,
     admission: ra::Admission,
     live: Arc<AtomicBool>,
     pending: VecDeque<Pending>,
     commands: VecDeque<CommandReceipt>,
     effects: VecDeque<ra::Dispatched>,
     receipts: VecDeque<EffectReceipt>,
-    external: Vec<ra::Dispatched>,
+    receipt_base: u128,
+    external: Queue,
     usage: Vec<Usage>,
     sending: Option<Sending>,
     selected: Option<AddInstance>,
@@ -551,7 +554,7 @@ impl Node {
             store,
             admission.clone(),
             settings,
-            authority,
+            authority.clone(),
         )?);
         let live = Arc::new(AtomicBool::new(true));
         activation.bind_consumer(Arc::new(Gate {
@@ -561,13 +564,15 @@ impl Node {
         Ok(Self {
             activation,
             ra,
+            authority,
             admission,
             live,
             pending: VecDeque::new(),
             commands: VecDeque::new(),
             effects: VecDeque::new(),
             receipts: VecDeque::new(),
-            external: vec![],
+            receipt_base: 0,
+            external: Queue::default(),
             usage: vec![],
             sending: None,
             selected: None,
@@ -714,7 +719,7 @@ impl Node {
         self.usage.len()
     }
     pub fn external_pending(&self) -> &[ra::Dispatched] {
-        &self.external
+        self.external.as_slice()
     }
     /// Transfer original external obligations into a bounded FM adapter escrow.
     /// This does not acknowledge them. The caller must retain each transferred
@@ -722,8 +727,15 @@ impl Node {
     /// notification/report pending state remains in RA until a matched reply.
     pub fn take_external_up_to(&mut self, maximum: usize) -> Vec<ra::Dispatched> {
         self.external
-            .drain(..maximum.min(self.external.len()))
+            .take_up_to(maximum)
+            .map(|(_, dispatch)| dispatch)
             .collect()
+    }
+    pub(crate) fn take_ordered_external(
+        &mut self,
+        maximum: usize,
+    ) -> Vec<(ActionId, ra::Dispatched)> {
+        self.external.take_up_to(maximum).collect()
     }
     pub(crate) fn admit_fm(
         &self,
@@ -1016,7 +1028,15 @@ impl Node {
         previous: &NodeInstance,
         replacement: NodeInstance,
     ) -> Result<()> {
-        Ok(self.ra.replace_peer_after_fencing(previous, replacement)?)
+        self.replace_peer_binding(previous, replacement)
+            .map_err(Into::into)
+    }
+    pub(crate) fn replace_peer_binding(
+        &self,
+        previous: &NodeInstance,
+        replacement: NodeInstance,
+    ) -> ra::Result<()> {
+        self.ra.replace_peer_after_fencing(previous, replacement)
     }
     pub fn create_idle_on_peer(&mut self, replica: Replica) -> Result<u64> {
         if !self.fm_primary_profile()
@@ -1228,6 +1248,31 @@ impl Node {
     pub fn fm_session(&self) -> ra::FmSession {
         self.ra.fm_session()
     }
+    pub(crate) fn control_topology(
+        &self,
+        local: &NodeInstance,
+        peers: &[crate::control::ingress::Placement],
+    ) -> bool {
+        &self.admission.local_node == local
+            && self.ra.peer_count() == peers.len()
+            && peers.iter().all(|p| self.ra.is_peer(&p.node))
+    }
+    pub(crate) fn control_receipts(&self) -> (usize, usize) {
+        (self.commands.len(), self.receipts.len())
+    }
+    pub(crate) fn check_candidate(&self, target: &ra::FmSession) -> Result<()> {
+        self.with_generation_state(|state| {
+            self.authority.admit(
+                &target.source,
+                &GenerationHeader {
+                    number: target.generation.clone(),
+                    for_fm_replica: false,
+                },
+                ra::FmMessage::GenerationProposal,
+                state,
+            )
+        })
+    }
     /// Coordinate bounded host-authority state with native generation admission.
     /// The callback must not block or call back into this Node.
     pub fn with_generation_state<T>(
@@ -1303,7 +1348,20 @@ impl Node {
         self.commands.drain(..).collect()
     }
     pub fn take_effect_receipts(&mut self) -> Vec<EffectReceipt> {
-        self.receipts.drain(..).collect()
+        self.take_ordered_receipts()
+            .map(|(_, receipt)| receipt)
+            .collect()
+    }
+    pub(crate) fn take_ordered_receipts(
+        &mut self,
+    ) -> impl Iterator<Item = (ActionId, EffectReceipt)> + '_ {
+        // Every local disposition occupies one position, even when it produces no send.
+        let base = self.receipt_base;
+        self.receipt_base += self.receipts.len() as u128;
+        self.receipts
+            .drain(..)
+            .enumerate()
+            .map(move |(index, receipt)| (ActionId(base + index as u128), receipt))
     }
     pub fn pending_commands(&self) -> usize {
         self.pending.len()
@@ -2699,7 +2757,8 @@ impl Node {
         if self.room() {
             self.reply()?;
         }
-        if self.room() {
+        // A configured Node can negotiate control before starting its application.
+        if self.room() && self.activation.identity().is_some() {
             self.delivery()?;
         }
         if self.live.load(Ordering::SeqCst)
@@ -3236,6 +3295,17 @@ impl Node {
             | ra::Effect::LocalStatefulOpenReply(_)
             | ra::Effect::RemoveReply(_)
             | ra::Effect::DeleteReplicaReply(_) => LocalDisposition::LocalResponse,
+            // Final inventory is a separate bootstrap exchange, not a live RA report.
+            ra::Effect::ReplicaUp(body)
+                if body.from_fmm
+                    || body.last
+                    || ActionScope::replica_up(body) == ActionScope::Batch =>
+            {
+                return Err(Error::Unsupported);
+            }
+            ra::Effect::ReportLoad(body) if ActionScope::load(body) == ActionScope::Batch => {
+                return Err(Error::Unsupported);
+            }
             ra::Effect::RequestReportRetry
             | ra::Effect::ServiceTypeStatusWork
             | ra::Effect::ServiceTypeStatus { .. }
@@ -3251,7 +3321,9 @@ impl Node {
                 if self.external.len() == SLOTS {
                     return Ok(());
                 }
-                self.external.push(dispatch.clone());
+                // The escrow copy and its observation share one handoff position.
+                let id = ActionId(self.receipt_base + self.receipts.len() as u128);
+                self.external.push(id, dispatch.clone());
                 LocalDisposition::ExternalPending
             } // These are outside the preflighted local command/action allowlist.
               // Retain original effect, fail explicitly, never acknowledge success.
@@ -3506,8 +3578,10 @@ fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
 mod ingress_tests {
     use super::*;
     use crate::control::{
+        dispatch::{ActionKind, Destination, ManagerId},
         ingress::{Admission, Ingress, Placement, Profile},
-        SemanticAck,
+        wire::tests::links,
+        Adapter, SemanticAck,
     };
     use fube_hosting::local::Options;
     use fube_ra_store::{Settings as StoreSettings, Store};
@@ -3776,16 +3850,15 @@ mod ingress_tests {
         assert!(store.close().await.unwrap().is_clean());
     }
 
-    #[tokio::test]
-    async fn encoding_failure_retains_the_original_rap_effect_without_a_failed_write_receipt() {
+    async fn control_node(generation: GenerationNumber) -> (Node, Arc<Store>) {
         let store = Arc::new(Store::memory(StoreSettings::default()).await.unwrap());
-        let mut node = Node::new(
+        let node = Node::new(
             Activation::new(Options::new(std::env::temp_dir())).unwrap(),
             store.clone(),
             ra::Admission {
                 local_node: NodeInstance::default(),
                 fm_source: NodeInstance::default(),
-                generation: GenerationNumber::default(),
+                generation,
                 owner_ready: true,
                 node_open: true,
                 node_activated: true,
@@ -3794,6 +3867,399 @@ mod ingress_tests {
             ra::Settings::default(),
         )
         .unwrap();
+        (node, store)
+    }
+
+    async fn close_control_node(mut node: Node, store: Arc<Store>) {
+        assert!(node.terminate().unwrap());
+        node.close_executor(Duration::from_secs(3)).await.unwrap();
+        assert!(store.close().await.unwrap().is_clean());
+    }
+
+    fn local_response(operation: u64, effect: ra::Effect) -> EffectReceipt {
+        EffectReceipt {
+            dispatch: ra::Dispatched {
+                operation,
+                entity: [1; 16],
+                effect,
+            },
+            disposition: LocalDisposition::LocalResponse,
+        }
+    }
+
+    #[tokio::test]
+    async fn adapter_preserves_handoff_order_across_queues_and_deferred_receipts() {
+        let (mut node, store) = control_node(GenerationNumber::default()).await;
+        let mut adapter = Adapter::default();
+        let old = NodeInstance {
+            id: [2; 16],
+            instance: 1,
+        };
+        let other = NodeInstance {
+            id: [3; 16],
+            instance: 1,
+        };
+        let mut info = FailoverUnitInfo::default();
+        info.unit.id.guid.0 = [1; 16];
+        info.unit.current.configuration = 42;
+        let scope = ActionScope::Entity {
+            partition: info.unit.id.clone(),
+            epoch: Some(info.unit.current),
+        };
+        let mut report = ReplicaUp::default();
+        report.dropped.0.push(info);
+        for effect in [
+            ra::Effect::PeerCreateReplica {
+                target: old.clone(),
+                body: Box::default(),
+            },
+            ra::Effect::LocalStatefulOpenReply(Box::default()),
+            ra::Effect::ReplicaUp(Box::new(report)),
+            ra::Effect::PeerCreateReplica {
+                target: other.clone(),
+                body: Box::default(),
+            },
+        ] {
+            node.effects.push_back(ra::Dispatched {
+                operation: 8,
+                entity: [1; 16],
+                effect,
+            });
+            node.effect().unwrap();
+        }
+        adapter.capture(&mut node);
+        let first = adapter.pending_actions();
+        assert_eq!(first.len(), 3);
+        assert!(first.iter().all(|action| action.operation == 8));
+        assert!(first.windows(2).all(|pair| pair[0].id < pair[1].id));
+        assert_eq!(first[0].destination, Destination::Peer(old.clone()));
+        assert_eq!(first[1].kind, ActionKind::ReplicaUp);
+        assert_eq!(first[1].destination, Destination::Manager(ManagerId::Fm));
+        assert_eq!(first[1].scope, scope);
+        assert_eq!(first[2].destination, Destination::Peer(other.clone()));
+
+        // External work can transfer while the original reply batch is still held.
+        for effect in [
+            ra::Effect::NodeDeactivateReply(NodeActivationReply { sequence: 2 }),
+            ra::Effect::ServiceTypeStatus {
+                enabled: true,
+                body: Box::default(),
+            },
+        ] {
+            node.effects.push_back(ra::Dispatched {
+                operation: 9,
+                entity: [0; 16],
+                effect,
+            });
+            node.effect().unwrap();
+        }
+        adapter.capture(&mut node);
+        adapter.retire_peer(&old).unwrap();
+        let held = adapter.pending_actions();
+        assert_eq!(held[..2], first[1..]);
+        assert_eq!(held[2].kind, ActionKind::ServiceTypeEnabled);
+        adapter.retire_peer(&other).unwrap();
+        adapter.capture(&mut node);
+        let remaining = adapter.pending_actions();
+        assert_eq!(remaining.len(), 3);
+        assert_eq!(remaining[0], first[1]);
+        assert_eq!(remaining[1].kind, ActionKind::NodeDeactivateReply);
+        assert_eq!(remaining[1].scope, ActionScope::Node);
+        assert!(remaining[1].id < held[2].id);
+        assert_eq!(remaining[2], held[2]);
+        close_control_node(node, store).await;
+    }
+
+    #[tokio::test]
+    async fn unsupported_reports_stay_with_the_original_node() {
+        let (mut node, store) = control_node(GenerationNumber::default()).await;
+        let mut fmm = ReplicaUp {
+            from_fmm: true,
+            ..Default::default()
+        };
+        fmm.replicas.0.push(FailoverUnitInfo::default());
+        let mut batch = ReplicaUp::default();
+        batch.replicas.0.push(FailoverUnitInfo::default());
+        batch.dropped.0.push(FailoverUnitInfo::default());
+        let mut load = ReportLoad::default();
+        for partition in [1, 2] {
+            load.reports.0.push(LoadDescription {
+                partition: fubst::serde::Guid([partition; 16]),
+                ..Default::default()
+            });
+        }
+        for effect in [
+            ra::Effect::ReplicaUp(Box::new(fmm)),
+            ra::Effect::ReplicaUp(Box::new(batch)),
+            ra::Effect::ReportLoad(Box::new(load)),
+        ] {
+            let original = ra::Dispatched {
+                operation: 1,
+                entity: [0; 16],
+                effect,
+            };
+            node.effects.push_back(original.clone());
+            assert_eq!(node.effect(), Err(Error::Unsupported));
+            assert!(node.external_pending().is_empty());
+            assert!(node.take_effect_receipts().is_empty());
+            assert_eq!(node.effects.pop_front(), Some(original));
+        }
+        close_control_node(node, store).await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_peer_waiter_resumes_the_original_action_before_another_send() {
+        let (sender, peer) = links(true).await;
+        let (mut node, store) = control_node(sender.generation().number).await;
+        let mut adapter = Adapter::default();
+        for operation in [1, 2] {
+            node.receipts.push_back(local_response(
+                operation,
+                ra::Effect::PeerCreateReplica {
+                    target: sender.remote().clone(),
+                    body: Box::default(),
+                },
+            ));
+        }
+        // The single-threaded transport driver cannot finish the write in this poll.
+        tokio::select! {
+            biased;
+            result = adapter.advance_with_peer(&mut node, None, Some(&sender), Some(sender.remote())) => {
+                panic!("peer write unexpectedly settled: {result:?}");
+            }
+            _ = std::future::ready(()) => {}
+        }
+        let pending = adapter.pending_actions();
+        assert_eq!(pending.len(), 2);
+        assert!(adapter.retire_peer(sender.remote()).is_err());
+        assert!(!adapter.fm_quiescent(&node));
+        adapter.advance(&mut node, None).await.unwrap();
+        assert_eq!(adapter.pending_actions(), pending[1..]);
+        let incoming = peer
+            .receive(crate::control::wire::deadline())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(incoming.action().unwrap(), "CreateReplica");
+        adapter.retire_peer(sender.remote()).unwrap();
+        assert!(adapter.fm_quiescent(&node));
+        sender.close().await.unwrap();
+        peer.close().await.unwrap();
+        close_control_node(node, store).await;
+    }
+
+    #[tokio::test]
+    async fn failed_notification_encoding_preserves_work_without_adding_ack_debt() {
+        let (sender, fm) = links(false).await;
+        let (mut node, store) = control_node(sender.generation().number).await;
+        let mut adapter = Adapter::default();
+        let mut body = ServiceTypeNotification::default();
+        body.infos.0.push(ServiceTypeInfo {
+            code_package: "x".repeat(crate::control::MAX_BODY_BYTES),
+            ..Default::default()
+        });
+        node.effects.push_back(ra::Dispatched {
+            operation: 1,
+            entity: [0; 16],
+            effect: ra::Effect::ServiceTypeWorkCaptured {
+                work: 3,
+                body: Some(Box::new(body)),
+            },
+        });
+        node.effect().unwrap();
+        adapter.capture(&mut node);
+        let before = adapter.pending_actions();
+        assert_eq!(before.len(), 1);
+        assert!(adapter
+            .advance(&mut node, Some(&sender))
+            .await
+            .unwrap_err()
+            .contains("ResourceLimit"));
+        assert!(adapter.notification_pending().is_none());
+        assert_eq!(adapter.pending_actions(), before);
+        assert_eq!(node.pending_commands(), 0);
+        assert!(sender.is_live());
+        sender.close().await.unwrap();
+        fm.close().await.unwrap();
+        close_control_node(node, store).await;
+    }
+
+    #[tokio::test]
+    async fn notification_ack_before_write_observation_is_not_recreated_by_settlement() {
+        let (sender, fm) = links(false).await;
+        let (mut node, store) = control_node(sender.generation().number).await;
+        let mut adapter = Adapter::default();
+        let mut body = ServiceTypeNotification::default();
+        let mut info = ServiceTypeInfo::default();
+        info.versioned.id.name = "ExampleType".into();
+        body.infos.0.push(info);
+        node.effects.push_back(ra::Dispatched {
+            operation: 1,
+            entity: [0; 16],
+            effect: ra::Effect::ServiceTypeWorkCaptured {
+                work: 3,
+                body: Some(Box::new(body.clone())),
+            },
+        });
+        node.effect().unwrap();
+        adapter.advance(&mut node, None).await.unwrap();
+        assert!(adapter.notification_pending().is_none());
+        tokio::select! {
+            biased;
+            result = adapter.advance(&mut node, Some(&sender)) => {
+                panic!("notification unexpectedly settled: {result:?}");
+            }
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(adapter.notification_pending(), Some(&body));
+        let mut stale = body.clone();
+        stale.infos.0[0].versioned.version.instance += 1;
+        adapter
+            .track_acknowledgement((19, SemanticAck::Notification(stale)))
+            .unwrap();
+        node.commands.push_back(CommandReceipt {
+            id: 19,
+            result: Ok(ra::Disposition::Applied),
+        });
+        adapter.commands(&mut node).unwrap();
+        assert_eq!(adapter.notification_pending(), Some(&body));
+        body.infos.0[0].versioned.id.name = "exampletype".into();
+        body.infos.0[0].versioned.version.version.value.major += 1;
+        body.infos.0[0].code_package = "different".into();
+        adapter
+            .track_acknowledgement((20, SemanticAck::Notification(body)))
+            .unwrap();
+        node.commands.push_back(CommandReceipt {
+            id: 20,
+            result: Ok(ra::Disposition::Applied),
+        });
+        adapter.commands(&mut node).unwrap();
+        assert!(adapter.notification_pending().is_none());
+        adapter.advance(&mut node, None).await.unwrap();
+        assert!(adapter.notification_pending().is_none());
+        assert!(adapter.pending_actions().is_empty());
+        let incoming = fm
+            .receive(crate::control::wire::deadline())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(incoming.action().unwrap(), "ServiceTypeNotification");
+        let work = node.pending.pop_front().unwrap();
+        assert!(matches!(
+            work.work,
+            Work::Fm(FmWork::CompleteServiceTypeWork(3))
+        ));
+        node.commands.push_back(CommandReceipt {
+            id: work.id,
+            result: Ok(ra::Disposition::Applied),
+        });
+        adapter.commands(&mut node).unwrap();
+        assert!(adapter.fm_quiescent(&node));
+        sender.close().await.unwrap();
+        fm.close().await.unwrap();
+        close_control_node(node, store).await;
+    }
+
+    #[tokio::test]
+    async fn adapter_accounts_for_the_entire_command_batch_after_failure() {
+        let (mut node, store) = control_node(GenerationNumber::default()).await;
+        let mut adapter = Adapter::default();
+        for id in [1, 2] {
+            adapter
+                .track_acknowledgement((id, SemanticAck::Notification(Default::default())))
+                .unwrap();
+        }
+        adapter.track_peer_command(3).unwrap();
+        node.commands.extend([
+            CommandReceipt {
+                id: 1,
+                result: Err(ra::Failure::Closed),
+            },
+            CommandReceipt {
+                id: 2,
+                result: Ok(ra::Disposition::Applied),
+            },
+            CommandReceipt {
+                id: 3,
+                result: Err(ra::Failure::Capacity),
+            },
+            CommandReceipt {
+                id: 4,
+                result: Err(ra::Failure::Unknown),
+            },
+        ]);
+        assert_eq!(adapter.commands(&mut node).unwrap_err(), "Closed");
+        assert!(adapter.acknowledgements().is_empty());
+        assert!(adapter.peer_commands().is_empty());
+        assert_eq!(adapter.peer_command_error(), Some("Capacity"));
+        close_control_node(node, store).await;
+    }
+
+    #[tokio::test]
+    async fn adapter_suppresses_obsolete_change_configuration_without_losing_next_reply() {
+        let (sender, fm) = links(false).await;
+        let (mut node, store) = control_node(sender.generation().number).await;
+        let mut adapter = Adapter::default();
+        node.receipts.extend([
+            local_response(1, ra::Effect::ChangeConfiguration(Box::default())),
+            local_response(
+                2,
+                ra::Effect::NodeActivateReply(NodeActivationReply { sequence: 4 }),
+            ),
+        ]);
+        for _ in 0..2 {
+            adapter.advance(&mut node, Some(&sender)).await.unwrap();
+        }
+        let incoming = fm
+            .receive(crate::control::wire::deadline())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(incoming.action().unwrap(), "NodeActivateReply");
+        assert!(adapter.replies().is_empty());
+        sender.close().await.unwrap();
+        fm.close().await.unwrap();
+        close_control_node(node, store).await;
+    }
+
+    #[tokio::test]
+    async fn adapter_uses_ra_send_generation_even_when_peer_link_is_ahead() {
+        let (sender, peer) = links(true).await;
+        let expected = sender.generation();
+        let (mut node, store) = control_node(expected.number.clone()).await;
+        let mut newer = expected.clone();
+        newer.number.generation += 1;
+        sender.advance_generation(&newer);
+        let mut adapter = Adapter::default();
+        node.receipts.push_back(local_response(
+            1,
+            ra::Effect::PeerCreateReplica {
+                target: sender.remote().clone(),
+                body: Box::default(),
+            },
+        ));
+        adapter
+            .advance_with_peer(&mut node, None, Some(&sender), Some(sender.remote()))
+            .await
+            .unwrap();
+        let incoming = peer
+            .receive(crate::control::wire::deadline())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            decode_create_replica(&incoming.message).unwrap().1,
+            expected
+        );
+        assert_eq!(sender.generation(), newer);
+        sender.close().await.unwrap();
+        peer.close().await.unwrap();
+        close_control_node(node, store).await;
+    }
+
+    #[tokio::test]
+    async fn encoding_failure_retains_the_original_rap_effect_without_a_failed_write_receipt() {
+        let (mut node, store) = control_node(GenerationNumber::default()).await;
         let dispatch = |operation| ra::Dispatched {
             operation,
             entity: [1; 16],
@@ -3852,9 +4318,7 @@ mod ingress_tests {
             ));
             assert!(node.effects.is_empty());
         }
-        assert!(node.terminate().unwrap());
-        node.close_executor(Duration::from_secs(3)).await.unwrap();
-        assert!(store.close().await.unwrap().is_clean());
+        close_control_node(node, store).await;
     }
 
     #[tokio::test]

@@ -342,6 +342,24 @@ enum LinkKind {
     Peer,
 }
 impl Link {
+    pub(super) fn check_binding(
+        &self,
+        local: &NodeInstance,
+        remote: &NodeInstance,
+        role: Role,
+    ) -> Result<()> {
+        if &self.local != local
+            || &self.remote != remote
+            || self.session.role() != role
+            || (self.kind == LinkKind::Peer) != (role == Role::Peer)
+            || self.generation().for_fm_replica
+            || !self.is_live()
+        {
+            return Err("invalid or retired control binding".into());
+        }
+        Ok(())
+    }
+
     pub fn remote(&self) -> &NodeInstance {
         &self.remote
     }
@@ -574,11 +592,22 @@ fn validate_source(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use fube_ra::protocol::*;
 
-    pub(super) async fn links(peer: bool) -> (Link, Link) {
+    pub(crate) async fn links(peer: bool) -> (Link, Link) {
+        links_to(
+            peer,
+            NodeInstance {
+                id: [2; 16],
+                instance: 20,
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn links_to(peer: bool, remote: NodeInstance) -> (Link, Link) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let sender = connect(
             listener.local_addr().unwrap(),
@@ -592,10 +621,6 @@ mod tests {
         let local = NodeInstance {
             id: [1; 16],
             instance: 10,
-        };
-        let remote = NodeInstance {
-            id: [2; 16],
-            instance: 20,
         };
         let generation = GenerationHeader {
             number: GenerationNumber {

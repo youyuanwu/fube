@@ -1,7 +1,7 @@
 //! FM-to-Node profiles; selection, generation advancement and retries stay in FM.
 use super::{err, one_way, Link, Result, Role, LIMIT};
 use fube_ra::protocol::*;
-use furpc::{OneWayClient, PeerSendService, Request};
+use furpc::Request;
 use serde::Serialize;
 
 /// Typed one-way snapshot with its action and FM-selected generation.
@@ -170,8 +170,7 @@ impl NodeRequest<GenerationUpdate> {
 
 /// Typed one-way sends on one original FM Link, with no reconnect or retry.
 pub struct NodeClient {
-    link: Link,
-    client: OneWayClient<PeerSendService>,
+    sender: one_way::Sender,
 }
 
 impl NodeClient {
@@ -180,16 +179,13 @@ impl NodeClient {
             return Err("FM-to-Node client requires an original FM Link".into());
         }
         Ok(Self {
-            link: link.clone(),
-            client: OneWayClient::new(PeerSendService::new(link.session.peer.clone()))
-                .max_encoded_body_bytes(LIMIT)
-                .map_err(err)?,
+            sender: one_way::Sender::new(link)?,
         })
     }
 
     /// Await the actual local-write receipt, not remote execution or a semantic ACK.
     pub async fn send<T: Serialize + Send>(&mut self, request: NodeRequest<T>) -> Result<()> {
-        one_way::send(&self.link, &mut self.client, request.0).await
+        self.sender.send(request.0).await
     }
 }
 
