@@ -204,7 +204,8 @@ async fn incremental_preserves_new_epoch_at_shared_lsn_and_rejects_oversize_befo
             lsn: 6,
         },
         count: 12,
-        size_kb: 1024,
+        // Exercise the old fixed stream ceiling without writing a large backup.
+        size_kb: 256 * 1024,
     };
     let update = |n| RecordData::UpdateEpoch {
         epoch: epoch(n),
@@ -212,12 +213,12 @@ async fn incremental_preserves_new_epoch_at_shared_lsn_and_rejects_oversize_befo
         timestamp_ticks: n,
     };
     disk.append([update(2), update(3), RecordData::Backup(parent)]);
-    let f = reopen(&disk, epoch(4), 2).await;
+    let f = reopen(&disk, epoch(4), 257).await;
     require_full(&f.runtime).await;
     assert_eq!(completed(&f.runtime), parent);
     f.close().await;
 
-    let f = reopen(&disk, epoch(5), 3).await;
+    let f = reopen(&disk, epoch(5), 258).await;
     let info = incremental(&f.runtime, uploader(true)).await.unwrap();
     assert_eq!(
         info.start_version,

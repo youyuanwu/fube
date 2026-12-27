@@ -36,6 +36,9 @@ to open or remove anything. The type field holds 16 units including its NUL.
 ## Physical writer
 
 `RvdWriter::create_sparse` accepts the same arguments as container creation.
+`RvdWriter::create` also takes `LogCreationFlags::UseSparseFile` or
+`UseNonSparseFile`. The latter reserves the file with `fallocate` before
+publication and zeros retired ranges without punching holes.
 It **only creates new files**. Use `RvdWriter::resume` explicitly to continue
 an existing file. There is no conversion from a read-only handle to a writer.
 The API is synchronous and should run off the service reactor.
@@ -71,7 +74,7 @@ in-memory location and version indexes grow with the retained records.
 
 ### Exclusive write resumption
 
-Use `RvdWriter::resume(path, expected_id)` on an offline sparse RVD file in a
+Use `RvdWriter::resume(path, expected_id)` on an offline sparse or preallocated RVD file in a
 trusted directory. It opens the existing file without creating, replacing,
 repairing or truncating it. Both new and resumed writers hold an exclusive
 advisory file lock for their lifetime. Creation takes the lock before publishing
@@ -126,8 +129,8 @@ fn continue_log(path: &Path, log_id: Uuid, stream_id: Uuid) -> io::Result<()> {
 `RvdWriter::create_logical_stream(id)` creates a logical-type stream and
 returns a buffered writer borrowing the container exclusively. Default
 stream appends cannot bypass its framing.
-Use a geometry with a block-aligned logical block size of at least 4 KiB
-(`max_record_size / 4 - 4096`); the default geometry qualifies.
+The logical block size is a quarter of the maximum record size rounded
+down to a 4 KiB boundary, minus 4 KiB. It must be at least 4 KiB.
 
 - `append(bytes)` advances `write_position()` including buffered bytes.
   A full block flushes without a marker only when more input remains.
@@ -361,6 +364,8 @@ container and its `:MBInfo` catalog in a trusted directory. Use
 with a new dedicated path. Sizes are bytes. As in `OverlayStreamFS.cpp`,
 the dedicated container ID is the stream ID, its stream count is four and
 its ring includes an extra 25% before rounding to the queued write depth.
+`create_container_with_options` accepts `LogicalLogOptions` to choose
+preallocation instead of the default sparse policy for a new dedicated file.
 The catalog records absolute paths (at most 295 UTF-16 units). Paths must
 remain stable across restarts; disk-ID-based discovery is not implemented.
 
@@ -439,9 +444,10 @@ retire blocks below **all** streams' low bounds, preserving the prior
 physical checkpoint and the final queued-write-depth recovery window.
 An older default stream can therefore pin the ring.
 
-Retired whole blocks are punched out with Linux `FALLOC_FL_PUNCH_HOLE`
-and `FALLOC_FL_KEEP_SIZE` and synced before reuse. The filesystem must
-support hole punching. A trim or sync failure fences the writer; the
+Sparse logs punch out retired whole blocks with Linux `FALLOC_FL_PUNCH_HOLE`
+and `FALLOC_FL_KEEP_SIZE`. Preallocated logs retain their disk reservation,
+using `FALLOC_FL_ZERO_RANGE` or explicit zero writes where unsupported.
+Both paths sync before reuse. A trim or sync failure fences the writer; the
 marker may already be durable. Writes split at the ring boundary without
 touching either master. This synchronous, marker-gated policy differs
 from native background truncation and does not support default-stream

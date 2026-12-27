@@ -74,7 +74,7 @@ impl Dedicated {
         // Native MaxCoreLoggerRecordSize reserves a quarter for the stream
         // checkpoint, plus fixed metadata and the physical directory.
         let directory = (checkpoint_size(geometry.max_streams) as usize).next_multiple_of(BLOCK);
-        let io = 3 * (geometry.max_record_size as usize / 4) - BLOCK - directory;
+        let io = 3 * (geometry.max_record_size as usize / 4) / BLOCK * BLOCK - BLOCK - directory;
         Self {
             writer,
             id,

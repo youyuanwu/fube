@@ -13,7 +13,7 @@ use crate::{
     storage::{AsyncPhysicalLogWriter, PhysicalLogReader, PhysicalLogWriter, Recovery},
     Error, LogSettings, Result,
 };
-use fube_log::{Geometry, RvdWriter, SharedLog};
+use fube_log::{Geometry, LogCreationFlags, LogicalLogOptions, RvdWriter, SharedLog};
 use fube_runtime::OpenMode;
 use std::{
     collections::HashMap,
@@ -33,6 +33,7 @@ pub(in crate::kernel) struct LogFiles {
     staging_id: Uuid,
     private_staging: bool,
     dedicated_only: bool,
+    options: LogicalLogOptions,
 }
 
 // LogManagerHandle.cpp: default application ID maps to a per-replica
@@ -66,10 +67,51 @@ fn exists(path: &Path) -> Result<bool> {
     }
 }
 
-impl LogFiles {
-    pub(in crate::kernel) const STREAM_MB: u64 = 256;
+#[test]
+fn logger_settings_require_aligned_kib_and_at_least_sixteen_records() {
+    let mut settings = LogSettings {
+        max_record_size_kb: 132,
+        max_write_queue_depth_kb: 4,
+        max_metadata_size_kb: 0,
+        ..Default::default()
+    };
+    assert!(LogFiles::validate(&settings).is_ok());
+    for record in [64, 130, 1 << 22] {
+        assert!(LogFiles::validate(&LogSettings {
+            max_record_size_kb: record,
+            ..settings.clone()
+        })
+        .is_err());
+    }
+    settings.max_metadata_size_kb = 13;
+    assert!(LogFiles::validate(&settings).is_err());
+    settings.max_metadata_size_kb = 4;
+    settings.max_write_queue_depth_kb = 6;
+    assert!(LogFiles::validate(&settings).is_err());
+    settings.max_write_queue_depth_kb = 0;
+    settings.max_stream_size_mb = 1024;
+    settings.optimize_log_for_lower_disk_usage = false;
+    settings.max_record_size_kb = 65536;
+    assert!(LogFiles::validate(&settings).is_ok());
+    settings.max_record_size_kb += 4;
+    assert!(LogFiles::validate(&settings).is_err());
+}
 
+impl LogFiles {
     pub(in crate::kernel) fn validate(settings: &LogSettings) -> Result<()> {
+        let record = settings.max_record_size_kb;
+        if record < 128
+            || !record.is_multiple_of(4)
+            || record.checked_mul(1024).is_none()
+            || !settings.max_write_queue_depth_kb.is_multiple_of(4)
+            || !settings.max_metadata_size_kb.is_multiple_of(4)
+            || settings.max_stream_size_mb > u64::from(u32::MAX)
+            || settings.effective_stream_mb() * 1024 < 16 * u64::from(record)
+        {
+            return Err(Error::InvalidInput(
+                "invalid transactional replicator log geometry",
+            ));
+        }
         match (settings.shared_log_id, &settings.shared_log_path) {
             (None, None) => Ok(()),
             (Some(id), Some(path))
@@ -107,6 +149,18 @@ impl LogFiles {
             staging_id,
             private_staging,
             dedicated_only: settings.optimize_for_local_ssd,
+            options: LogicalLogOptions {
+                size: settings.effective_stream_mb() << 20,
+                max_record_size: settings.max_record_size_kb * 1024,
+                // PhysicalLog::OnCreateAndOpenLogicalLogAsync uses the KTL
+                // metadata default, not the replicator's MaxMetadataSizeInKB.
+                max_metadata_size: 4096,
+                flags: if settings.optimize_log_for_lower_disk_usage {
+                    LogCreationFlags::UseSparseFile
+                } else {
+                    LogCreationFlags::UseNonSparseFile
+                },
+            },
         }
     }
 
@@ -272,12 +326,17 @@ impl LogFiles {
             return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
         }
         let staging = self.staging(true)?;
-        Ok(RvdWriter::create_sparse(
+        Ok(RvdWriter::create(
             path,
             self.partition,
             PAIRED,
-            Self::STREAM_MB << 20,
-            Geometry::default(),
+            self.options.size,
+            Geometry {
+                max_streams: 4,
+                max_record_size: self.options.max_record_size,
+                max_queued_write_depth: self.options.max_record_size,
+            },
+            self.options.flags,
         )?
         .with_staging(staging, self.dedicated_only)?)
     }

@@ -18,29 +18,61 @@ pub(super) struct LogTruncationManager {
     throttle: u64,
 }
 
+#[test]
+fn derived_minimum_and_strict_throttle_boundary_use_the_effective_stream_size() {
+    let mut settings = LogSettings {
+        checkpoint_mb: 51,
+        max_stream_size_mb: 204,
+        max_accumulated_backup_log_mb: 100,
+        ..Default::default()
+    };
+    let policy = LogTruncationManager::new(&settings).unwrap();
+    assert_eq!(policy.minimum, 25 << 20);
+    assert_eq!(policy.truncate, 50 << 20);
+    assert!(!policy.should_throttle_range(0, 204 << 20));
+    assert!(policy.should_throttle_range(0, (204 << 20) + 1));
+    settings.optimize_log_for_lower_disk_usage = false;
+    assert!(LogTruncationManager::new(&settings).is_err());
+    settings.max_stream_size_mb += 1;
+    assert!(LogTruncationManager::new(&settings).is_ok());
+    settings.min_log_mb = 52;
+    assert!(LogTruncationManager::new(&settings).is_err());
+    settings.min_log_mb = 0;
+    settings.checkpoint_mb = 1;
+    assert_eq!(
+        LogTruncationManager::new(&settings).unwrap().minimum,
+        1 << 20
+    );
+    settings.checkpoint_mb = u64::MAX;
+    assert!(LogTruncationManager::new(&settings).is_err());
+}
+
 impl LogTruncationManager {
     pub(super) fn new(settings: &LogSettings) -> Result<Self> {
-        if !(1..=1024).contains(&settings.checkpoint_mb)
-            || !(1..=1024).contains(&settings.min_log_mb)
+        let minimum_mb = match settings.min_log_mb {
+            0 => (settings.checkpoint_mb / 2).max(1),
+            mb => mb,
+        };
+        let stream_mb = settings.effective_stream_mb();
+        if settings.checkpoint_mb == 0
+            || stream_mb > u64::from(u32::MAX)
             || settings.truncate_factor < 2
             || settings.throttle_factor <= settings.truncate_factor
         {
             return Err(Status::InvalidParameter.error());
         }
-        let checkpoint = settings.checkpoint_mb * 1024 * 1024;
-        let minimum = settings.min_log_mb * 1024 * 1024;
-        let truncate = minimum
-            .checked_mul(settings.truncate_factor)
-            .ok_or_else(|| Status::InvalidParameter.error())?;
-        let throttle = checkpoint
-            .max(minimum)
+        // The throttle dominates both checkpoint and truncation thresholds.
+        let throttle_mb = settings
+            .checkpoint_mb
+            .max(minimum_mb)
             .checked_mul(settings.throttle_factor)
+            .filter(|&mb| mb < stream_mb)
             .ok_or_else(|| Status::InvalidParameter.error())?;
         Ok(Self {
-            checkpoint,
-            minimum,
-            truncate,
-            throttle,
+            checkpoint: settings.checkpoint_mb << 20,
+            minimum: minimum_mb << 20,
+            truncate: (minimum_mb * settings.truncate_factor) << 20,
+            throttle: throttle_mb << 20,
         })
     }
 

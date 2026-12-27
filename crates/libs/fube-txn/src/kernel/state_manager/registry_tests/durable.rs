@@ -1058,11 +1058,63 @@ async fn process_exit_during_replica_removal() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dedicated_allocation_uses_creation_settings_without_resizing_on_restart() {
+    use std::os::unix::fs::MetadataExt;
+
+    let disk = Disk::empty(Uuid::new_v4());
+    let mut settings = TransactionalReplicatorSettings {
+        storage: RuntimeStorage::Ktl(OpenMode::New),
+        work_folder: disk.folder.clone(),
+        ..Default::default()
+    };
+    settings.log.optimize_log_for_lower_disk_usage = false;
+    settings.log.max_stream_size_mb = 8;
+    settings.log.max_accumulated_backup_log_mb = 6;
+    settings.log.max_record_size_kb = 132;
+    settings.log.max_write_queue_depth_kb = 64;
+    settings.log.max_metadata_size_kb = 8;
+    Fixture::with_settings(disk.partition, 1, ReplicaRole::Primary, epoch(1), settings)
+        .await
+        .close()
+        .await;
+    let expected = (10_u64 << 20).next_multiple_of(132 << 10) + 8192;
+    let id = {
+        let writer = disk.registered(1);
+        let master = writer.master();
+        assert_eq!(master.file_size, expected);
+        assert_eq!(master.creation_flags, 0);
+        assert_eq!(master.geometry.max_record_size, 132 << 10);
+        assert_eq!(master.geometry.max_queued_write_depth, 132 << 10);
+        master.id
+    };
+    let path = disk.folder.join(format!("{id}.SFLog"));
+    assert!(path.metadata().unwrap().blocks() * 512 >= expected);
+    disk.primary(OpenMode::Existing, 2).await.close().await;
+    let writer = disk.registered(1);
+    assert_eq!(writer.master().id, id);
+    assert_eq!(writer.master().file_size, expected);
+    assert_eq!(writer.master().creation_flags, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn default_staging_is_required_for_existing_paired_history() {
     let disk = Disk::empty(Uuid::new_v4());
     let path = disk.folder.join(format!("{}_1.stlog", disk.partition));
     disk.primary(OpenMode::New, 1).await.close().await;
-    let id = disk.registered(1).master().id;
+    let id = {
+        use std::os::unix::fs::MetadataExt;
+        let writer = disk.registered(1);
+        let master = writer.master();
+        assert_eq!(master.file_size, (250_u64 << 30) + 8192);
+        assert_eq!(master.creation_flags, 1);
+        let metadata = disk
+            .folder
+            .join(format!("{}.SFLog", master.id))
+            .metadata()
+            .unwrap();
+        assert!(metadata.blocks() * 512 < 1 << 20);
+        master.id
+    };
     assert!(disk.folder.join(format!("{id}.SFLog")).is_file());
     assert!(!disk.log_path().exists());
     {

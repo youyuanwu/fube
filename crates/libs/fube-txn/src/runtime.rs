@@ -73,10 +73,8 @@ impl ProviderWorker {
 
 /// Native MB-based checkpoint/truncation policy shared by memory and KTL logs.
 ///
-/// Explicit Rust defaults retain 50 MiB for both thresholds and factors 2/4.
-/// Native SF instead derives a 25 MiB minimum from a 50 MiB checkpoint when
-/// its minimum is unspecified. The finite Rust log may fill first: no checkpoint or preferential
-/// admission progress is promised at allocation exhaustion. The default
+/// The SF defaults derive a 25 MiB minimum from a 50 MiB checkpoint.
+/// A finite log may fill before maintenance can reclaim space. The default
 /// [`TransactionalReplicatorSettings`] instead uses 1 MiB thresholds with an 8 MiB log.
 #[derive(Clone, Debug)]
 pub struct LogSettings {
@@ -88,9 +86,19 @@ pub struct LogSettings {
     pub shared_log_path: Option<PathBuf>,
     /// SF OptimizeForLocalSSD: recover staging first, then bypass shared writes.
     pub optimize_for_local_ssd: bool,
-    /// Checkpoint interval in MiB (1 through 1024).
+    /// SF OptimizeLogForLowerDiskUsage: create sparse 200 GiB dedicated streams.
+    pub optimize_log_for_lower_disk_usage: bool,
+    /// SF MaxStreamSizeInMB. Controls dedicated allocation when sparse mode is off.
+    pub max_stream_size_mb: u64,
+    /// SF MaxRecordSizeInKB. At least 128 KiB and a multiple of 4.
+    pub max_record_size_kb: u32,
+    /// SF MaxWriteQueueDepthInKB. Validated but not forwarded by SF V2 to KTL.
+    pub max_write_queue_depth_kb: u32,
+    /// SF MaxMetadataSizeInKB. Validated but not forwarded by SF V2 to KTL.
+    pub max_metadata_size_kb: u32,
+    /// Checkpoint interval in MiB.
     pub checkpoint_mb: u64,
-    /// Minimum retained log size in MiB (1 through 1024).
+    /// Minimum retained log size in MiB. Zero derives half the checkpoint, at least 1.
     pub min_log_mb: u64,
     /// Native truncation multiplier; at least 2.
     pub truncate_factor: u64,
@@ -109,12 +117,27 @@ impl Default for LogSettings {
             shared_log_id: None,
             shared_log_path: None,
             optimize_for_local_ssd: false,
+            optimize_log_for_lower_disk_usage: true,
+            max_stream_size_mb: 1024,
+            max_record_size_kb: 1024,
+            max_write_queue_depth_kb: 0,
+            max_metadata_size_kb: 4,
             checkpoint_mb: 50,
-            min_log_mb: 50,
+            min_log_mb: 0,
             truncate_factor: 2,
             throttle_factor: 4,
             max_accumulated_backup_log_mb: 800,
             enable_incremental_backups_across_replicas: false,
+        }
+    }
+}
+
+impl LogSettings {
+    pub(crate) fn effective_stream_mb(&self) -> u64 {
+        if self.optimize_log_for_lower_disk_usage {
+            200 * 1024
+        } else {
+            self.max_stream_size_mb
         }
     }
 }

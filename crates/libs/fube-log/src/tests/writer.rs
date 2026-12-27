@@ -239,6 +239,27 @@ fn full_log_rejects_a_user_record_that_fits_without_its_required_checkpoint() {
 }
 
 #[test]
+fn multipart_checkpoints_accept_a_record_limit_not_divisible_by_eight_blocks() {
+    let path = TempFile::new();
+    let geometry = Geometry {
+        max_streams: 2,
+        max_record_size: 132 << 10,
+        max_queued_write_depth: 132 << 10,
+    };
+    let mut writer = RvdWriter::create_sparse(&path.0, ID, "", 8 << 20, geometry).unwrap();
+    writer.create_stream(FIRST).unwrap();
+    for asn in 1..=850 {
+        writer.append(FIRST, asn, 1, &[], &[]).unwrap();
+    }
+    drop(writer);
+    let log = RvdContainer::open(&path.0, ID).unwrap();
+    let directory = log.recover_physical_log().unwrap().unwrap().directory;
+    let index = log.recover_stream_index(&directory, FIRST).unwrap();
+    assert_eq!(index.asns.len(), 850);
+    assert!(!index.lsns.contains_key(&index.checkpoint_lsn.unwrap()));
+}
+
+#[test]
 fn large_stream_checkpoint_round_trips_all_versions_and_segments() {
     let path = TempFile::new();
     let geometry = Geometry {

@@ -28,6 +28,12 @@ impl Default for Geometry {
 }
 
 impl Geometry {
+    // Each non-final multipart checkpoint segment occupies half the
+    // metadata quota, rounded down to whole blocks on both write and replay.
+    pub(super) fn checkpoint_stride(self) -> usize {
+        self.max_record_size as usize / 8 / BLOCK * BLOCK
+    }
+
     pub(super) fn valid(self, size: u64) -> bool {
         let record = u64::from(self.max_record_size);
         let depth = u64::from(self.max_queued_write_depth);

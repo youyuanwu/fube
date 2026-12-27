@@ -60,7 +60,7 @@ impl RvdWriter {
         Ok(())
     }
 
-    /// Exclusively lock an existing sparse container and reconstruct its writer
+    /// Exclusively lock an existing container and reconstruct its writer
     /// state. This never creates, repairs or truncates a file. Only use on an
     /// offline container whose other users honor the same advisory locks.
     pub fn resume(path: &Path, id: Uuid) -> Result<Self> {
@@ -91,7 +91,7 @@ impl RvdWriter {
                 return Err(invalid("inconsistent or noncanonical RVD master blocks"));
             }
         }
-        if master.creation_flags != SPARSE {
+        if master.creation_flags & !SPARSE != 0 {
             return Err(ErrorKind::Unsupported.into());
         }
         Self::check_geometry(master.geometry)?;

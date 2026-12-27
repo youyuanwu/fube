@@ -861,9 +861,10 @@ constructs its State Manager, logging replicator and V1 adapter before
 Open. New requires an existing work directory and no directory or log
 for this replica. It registers `Log_<partition>_<replica>` in the shared
 catalog and creates a GUID-named `.SFLog` and its `:MBInfo` sidecar. The
-stream UUID is the dedicated container ID. A 256 MiB stream gets a sparse
-320 MiB ring including KTL's 25% overhead, with 1 MiB maximum records and
-4 KiB of stream metadata. Bootstrap marks the initial six frames.
+stream UUID is the dedicated container ID. The default 200 GiB logical
+stream gets a 250 GiB **sparse** ring including KTL's 25% overhead, with
+1 MiB maximum records and 4 KiB of stream metadata. This is address space,
+not an upfront disk reservation. Bootstrap marks the initial six frames.
 Existing resolves the alias and validates the dedicated identity under
 the exclusive lock. It never falls back to New.
 Other replicas can share the work directory. Both modes run discovery
@@ -948,6 +949,11 @@ Set these `TransactionalReplicatorSettings.log` fields before `create`:
 | `shared_log_id: Option<Uuid>` | `SharedLogId` | `None` |
 | `shared_log_path: Option<PathBuf>` | `SharedLogPath` | `None` |
 | `optimize_for_local_ssd: bool` | `OptimizeForLocalSSD` | `false` |
+| `optimize_log_for_lower_disk_usage: bool` | `OptimizeLogForLowerDiskUsage` | `true` |
+| `max_stream_size_mb: u64` | `MaxStreamSizeInMB` | `1024` before the sparse override |
+| `max_record_size_kb: u32` | `MaxRecordSizeInKB` | `1024` |
+| `max_write_queue_depth_kb: u32` | `MaxWriteQueueDepthInKB` | `0` |
+| `max_metadata_size_kb: u32` | `MaxMetadataSizeInKB` | `4` |
 
 Supply both overrides or neither. A custom ID must be non-nil and the
 path absolute. Replicas in one process with the same custom path and ID
@@ -963,6 +969,41 @@ Existing filename-based histories retain the old file-move protocol:
 stream. There is no in-place conversion. A conflict between a catalog and
 legacy filenames is rejected. No collection, transaction or provider API
 changes are required.
+
+### Dedicated log sizing
+
+As in OpenSF `TRInternalSettings::LoadDefaultsFromCodeIfInvalid` and
+`KLogManager.cpp:631-644`, sparse mode overrides the configured stream
+size with 200 GiB. Turning off `optimize_log_for_lower_disk_usage` selects
+a preallocated file using `max_stream_size_mb`. The overlay adds 25% and
+rounds up to the record size before adding the two master blocks. This
+setting is independent of SSD routing and does not resize the staging log.
+Existing files keep the allocation mode and geometry in their masters.
+The current settings apply to new streams, including copy and restore
+replacements, not to an in-place conversion on Open.
+
+The SF settings validation rules apply before creation:
+
+- Maximum records are at least 128 KiB, a multiple of 4 KiB and representable
+  as a KTL `u32` byte count. The stream must fit at least 16 maximum records.
+- Queue depth and metadata size are multiples of 4 KiB (zero allowed).
+  OpenSF validates both, but `PhysicalLog::OnCreateAndOpenLogicalLogAsync`
+  does not forward either setting to the dedicated logger. The RVD queue
+  depth follows the maximum record size and stream metadata stays at 4 KiB.
+- The checkpoint must be positive. A zero minimum selects half the checkpoint
+  rounded down, at least 1 MiB. The truncation factor is at least two and the
+  throttle factor must be larger. The larger of checkpoint and minimum,
+  multiplied by the throttle factor, must be strictly below the effective
+  stream size. The accumulated backup limit must be positive and below the
+  configured stream size before the sparse override.
+
+`max_record_size_kb` controls physical geometry, not the maximum transaction
+size. Fube still requests a flush after each accepted primary or secondary
+record; OpenSF also uses this setting as a buffered-write flush threshold.
+
+For Rust struct literals, use `..LogSettings::default()` to inherit the new
+fields. [Hosted tests](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/durable.rs)
+exercise sparse allocation, preallocation and restart under changed settings.
 
 ### Persisted Role None and interrupted removal
 
@@ -1161,8 +1202,8 @@ The [log settings](../../crates/libs/fube-txn/src/runtime.rs) follow OpenSF
   exported LSN (`ProgressVector.cpp:542-565`).
 - Each marker carries the prior rounded KiB total plus this log's bytes,
   rounded up to KiB. Before upload, the rounded-up MiB total must be below
-  both `max_accumulated_backup_log_mb` (default 800) and this profile's
-  256 MiB dedicated log size. Full backup resets the total. OpenSF
+  both `max_accumulated_backup_log_mb` (default 800) and the effective
+  [dedicated stream size](#dedicated-log-sizing). Full backup resets the total. OpenSF
   `da1d4462` `BackupManager.cpp:1331-1382` checks only Full despite the
   method name. Fube checks **incrementals**, following the managed
   `BackupManager.cs:1410-1455` guard so a new full can restart the chain.
@@ -1469,9 +1510,8 @@ instead of advancing progress. Accepted records still drain.
 | Admission | 32 payload captures. A record plus the copy stage segment must fit V1's operation limits. |
 
 The runtime defaults allow automatic maintenance within the 8 MiB log.
-Explicit `LogSettings::default()` retains the previous Rust values
-of 50 MiB each, larger than any supported volatile log. Native SF instead
-defaults to a 50 MiB checkpoint and derives a 25 MiB minimum from its zero
+Explicit `LogSettings::default()` follows SF: it defaults to a 50 MiB
+checkpoint and derives a 25 MiB minimum from its zero
 sentinel (`TRConfigMacros.h`, `TransactionalReplicatorSettings::GetMinLogSizeInMB`).
 Rust does not rescale explicit settings or guarantee progress at exhaustion:
 pending transactions and pinned readers can still prevent reclamation.

@@ -133,8 +133,8 @@ impl RvdWriter {
     fn logical_buffer(&self) -> Result<(Vec<u8>, usize)> {
         // RvdLogOnDiskConfig::GetMaxUserMetadataSize is the maximum block
         // size reported by QueryLogicalLogTailAsnAndHighestOperation.
-        let block_size = self.geometry().max_record_size as usize / 4 - BLOCK;
-        if block_size < BLOCK || !block_size.is_multiple_of(BLOCK) {
+        let block_size = self.geometry().max_record_size as usize / 4 / BLOCK * BLOCK - BLOCK;
+        if block_size < BLOCK {
             return Err(std::io::Error::new(
                 ErrorKind::InvalidInput,
                 "invalid KTL logical block geometry",

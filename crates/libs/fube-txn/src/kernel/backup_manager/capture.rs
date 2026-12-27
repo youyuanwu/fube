@@ -8,7 +8,7 @@ use super::check_cancel;
 use crate::{
     kernel::{
         checkpoint::CheckpointState,
-        log_manager::{DurableReader, LogFiles},
+        log_manager::DurableReader,
         record::{Record, RecordKind},
         state_manager::StateManager,
         status::Status,
@@ -148,7 +148,7 @@ impl Incremental {
         let total = (u64::from(self.parent.size_kb) * 1024)
             .checked_add(bytes)
             .ok_or_else(|| Status::MissingFullBackup.error())?;
-        if total.div_ceil(1 << 20) >= self.limit_mb.min(LogFiles::STREAM_MB) {
+        if total.div_ceil(1 << 20) >= self.limit_mb {
             return Err(Status::MissingFullBackup.error());
         }
         Ok(total)
@@ -339,7 +339,10 @@ impl TransactionalReplicator {
                 Incremental {
                     parent,
                     vector,
-                    limit_mb: self.log_settings.max_accumulated_backup_log_mb,
+                    limit_mb: self
+                        .log_settings
+                        .max_accumulated_backup_log_mb
+                        .min(self.log_settings.effective_stream_mb()),
                 },
             ))
         } else {
