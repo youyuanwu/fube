@@ -494,6 +494,41 @@ fn split_payload_wraps_without_touching_the_master_blocks() {
 }
 
 #[test]
+fn preallocated_ring_keeps_its_reservation_through_reclaim_wrap_and_resume() {
+    use std::os::unix::fs::MetadataExt;
+
+    let path = TempFile::new();
+    let mut writer = RvdWriter::create(
+        &path.0,
+        ID,
+        "KTL",
+        SIZE,
+        GEOMETRY,
+        LogCreationFlags::UseNonSparseFile,
+    )
+    .unwrap();
+    let mut stream = writer.create_logical_stream(STREAM).unwrap();
+    for i in 0..96_u64 {
+        if i > 1 {
+            stream.truncate_head((i - 1) * 9000).unwrap();
+        }
+        stream.append(&[i as u8; 9000]).unwrap();
+        stream.flush_with_marker().unwrap();
+    }
+    drop(writer);
+    let metadata = path.0.metadata().unwrap();
+    assert!(metadata.blocks() * 512 >= metadata.len());
+    let mut writer = RvdWriter::resume(&path.0, ID).unwrap();
+    let mut stream = writer.resume_logical_stream(STREAM).unwrap();
+    assert_eq!(stream.write_position(), 96 * 9000);
+    let mut bytes = [0; 2];
+    assert_eq!(stream.read_at(95 * 9000 - 1, &mut bytes).unwrap(), 2);
+    assert_eq!(bytes, [94, 95]);
+    stream.append(b"!").unwrap();
+    stream.flush_with_marker().unwrap();
+}
+
+#[test]
 fn reclamation_never_overwrites_a_different_stream() {
     let path = TempFile::new();
     let mut writer = RvdWriter::create_sparse(&path.0, ID, "", SIZE, GEOMETRY).unwrap();

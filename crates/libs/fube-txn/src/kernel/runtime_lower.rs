@@ -415,11 +415,16 @@ impl RuntimeLower {
             payload,
         } = accepted;
         manager.start_completion(activity.clone());
-        manager.flush(Ok(()));
-        if manager
-            .transactions
-            .needs_group_commit(activity.node.record())
+        let record = activity.node.record();
+        if manager.faults.is_closing()
+            || manager
+                .log
+                .inner
+                .needs_flush(record.is_terminal_transaction())
         {
+            manager.flush(Ok(()));
+        }
+        if manager.transactions.needs_group_commit(record) {
             self.request_group(manager.clone());
         }
         // Apply/quorum can depend on the retiring generation's final boundary.

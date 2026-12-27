@@ -363,6 +363,14 @@ impl OperationProcessor {
         }
     }
 
+    pub(super) async fn process_commit_boundary(&self, activity: &Activity) {
+        // IdentifyProcessingModeForRecord: a commit can fence visibility,
+        // but still needs ordinary transaction Apply and is not a stable LSN.
+        self.last_barrier
+            .store(activity.node.lsn(), Ordering::Release);
+        self.process_logged_record(activity).await;
+    }
+
     pub(super) async fn process_logged_record(&self, activity: &Activity) {
         let role = self.role();
         let faults = &self.state_manager.faults;

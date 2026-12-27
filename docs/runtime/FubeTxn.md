@@ -166,6 +166,26 @@ under the same writer lock. Apply runs outside it. Memory completes inline;
 KTL waits for a marker without holding either the ordering or writer lock.
 An accepted writer failure remains owned work, not a rejected submission.
 
+### Buffered flush policy
+
+For KTL primaries, ordinary transaction records request a flush when
+unrequested physical bytes are **strictly greater** than
+`max_record_size_kb * 1024` (`TransactionManager.cpp:438-453`). Bytes
+already in flight do not count again. Single-operation Begins, atomic
+operations and Ends request group commit instead. An ordered barrier
+flushes the contiguous prefix, even when an earlier publication closes
+an LSN gap and releases the barrier from the ordering queue. The volatile
+writer still flushes inline.
+
+A copy request drives a flush once its required LSN is ordered, even
+when the request arrived before publication. It does not need a new group
+barrier or a later transaction. Epoch changes, checkpoint frames, backup
+capture and lifecycle Information records still request explicit flushes.
+Their own physical completions matter even when they share an LSN.
+The [hosted cases](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/durable.rs)
+exercise the exact threshold, a paused group commit and process exit
+between a marked prefix and a later buffered Begin.
+
 Role retirement fences new submissions and waits for outstanding publication
 before appending the final Information record. It then drains accepted work
 through processing and disposal. Waiting for quorum before that boundary
@@ -211,7 +231,7 @@ Live replication uses V1's assigned LSN; copy preserves the embedded LSN.
 ### Dispatch, Apply and Unlock
 
 The [dispatcher](../../crates/libs/fube-txn/src/kernel/log_records_dispatcher.rs)
-groups live flushed records across batches until Barrier,
+normally groups live flushed records across batches until Barrier,
 UpdateEpoch, BeginCheckpoint or Information. It publishes the boundary's
 Apply completion before starting a nonempty group. Independent chains can
 run concurrently; each chain runs in log order. Visibility advances after
@@ -472,11 +492,42 @@ has three stages:
    checkpoint at the required copy horizon, which may exceed the original
    request. Build completion alone does not establish upper readiness.
 
-A copied log batch is acknowledged once all flush results settle, even on
-failure. A failed live flush is **not** acknowledged. Live ACK does not
-require transaction commit or Apply. The volatile writer settles contiguous
-flushes inline and releases each V1 capture before polling again. Native
-asynchronous storage can overlap outstanding acknowledgments.
+KTL copy batches flush at the byte threshold, barriers, epochs, the first
+checkpoint's start and completion positions and the end of each packet.
+A copied packet is acknowledged once all required results settle, even
+on failure. A failed live flush is **not** acknowledged. By default live
+ACK does not require transaction commit or Apply. The volatile writer
+settles contiguous flushes inline.
+
+### Secondary commit Apply acknowledgment
+
+`TransactionalReplicatorSettings.log.enable_secondary_commit_apply_acknowledgement`
+corresponds to SF `EnableSecondaryCommitApplyAcknowledgement`. The default
+is `false`. Set it before creating the replica. It applies to both volatile
+and KTL storage.
+
+When enabled, a successful flush of a single-operation Begin, committed
+End or atomic Operation (including redo-only) is followed by a wait for
+provider Apply. Nonterminal transaction records and aborted Ends still
+require only the flush. An Apply failure faults the replica: live
+replication withholds that ACK, while copy acknowledges the packet after
+settlement and fails the drain. The wait is for Apply, not Unlock or quorum.
+
+The primary can fail before sending the next Barrier. To avoid waiting
+forever, each commit also ends a live dispatch group on either role.
+The dispatcher processes preceding chains, then runs normal transaction
+Apply on the commit itself. It fences version registration without
+inventing a replicated Barrier or advancing stable progress. Recovery
+keeps its original grouping. See OpenSF `LogRecord.cpp:127-147,390-416`,
+`OperationProcessor.cpp:169-215` and `SecondaryDrainManager.cpp:713-778,908-964`.
+
+Live replication keeps reading while commit Apply is pending, with at
+most eight deferred commit ACKs. A later noncommit can acknowledge its
+flush independently. The drain settles outstanding commit waits before
+finishing replication. [Hosted cases](../../crates/libs/fube-txn/src/kernel/replica_lifecycle_tests.rs)
+exercise quorum, version registration and failure on both streams.
+[KTL traces](../../crates/libs/fube-txn/src/kernel/trace_tests/durable.rs)
+cover continued reads, atomic commits, abort and EOS.
 
 ## Standalone physical log
 
@@ -635,8 +686,10 @@ Each Begin retains its physical position once assigned, including during
 recovery. An unpositioned Begin cannot qualify for an old-transaction abort.
 
 As in `LoggingReplicatorImpl.cpp:1279-1339`, a failed group reports the
-log error before settling flush waiters and dispatching failures. Earlier
-marked groups keep their success. Primary transactions still require Apply
+log error before settling flush waiters and dispatching failures. The
+drain also fails accepted records waiting for a later group, since the
+failed marker cancels that group's barrier. Earlier marked groups keep
+their success. Primary transactions still require Apply
 and quorum before Unlock and caller completion. Secondary flush progress
 can precede Apply. Closed releases the writer. RemovingState drains the
 writer and retains its exclusive container lock until deletion or Close.
@@ -717,7 +770,8 @@ An Idle `ReplicaOpen` then starts a new drain on the recovered objects.
 The primary uses ordinary V1 Build. The target drains copy before replication
 and keeps application access fenced until the ActiveSecondary transition
 waits for copy and provider role callbacks. Each live ACK waits for the
-corresponding KTL flush, not for Apply. Only a live replication barrier
+corresponding KTL flush and optionally [commit Apply](#secondary-commit-apply-acknowledgment).
+Only a live replication barrier
 checks maintenance pressure before ACK, never a copy batch. After the
 first completed checkpoint, the secondary counts marked, pending-flush
 and buffered bytes from the current logical head, just like the primary.
@@ -727,6 +781,15 @@ blocks the pump: the next barrier may be needed for stability. A stable
 checkpoint waits for processing; a stable KTL truncation waits for its
 marker and earlier readers, not the next write that reclaims space
 (`LogTruncationManager.cpp:106-165`, `SecondaryDrainManager.cpp:1100-1145`).
+
+The [secondary drain](../../crates/libs/fube-txn/src/kernel/secondary_drain_manager.rs)
+buffers ready operations up to one physical writer batch (eight records)
+or the [byte threshold](#buffered-flush-policy). If the next read is
+pending, it flushes the accepted prefix and services ACKs while keeping
+that same read alive (`SecondaryDrainManager.cpp:803-863`). Barriers,
+duplicates and EOS also drain the prefix. A malformed next operation
+cannot strand earlier accepted writes. Unlike SF's independent ACK tasks,
+Fube bounds the flush batch and deferred commit ACKs separately.
 
 The KTL source reports the marked progress vector, logical head epoch and
 LSN, and flushed tail. It requires a real target context; only volatile
@@ -861,9 +924,10 @@ constructs its State Manager, logging replicator and V1 adapter before
 Open. New requires an existing work directory and no directory or log
 for this replica. It registers `Log_<partition>_<replica>` in the shared
 catalog and creates a GUID-named `.SFLog` and its `:MBInfo` sidecar. The
-stream UUID is the dedicated container ID. A 256 MiB stream gets a sparse
-320 MiB ring including KTL's 25% overhead, with 1 MiB maximum records and
-4 KiB of stream metadata. Bootstrap marks the initial six frames.
+stream UUID is the dedicated container ID. The default 200 GiB logical
+stream gets a 250 GiB **sparse** ring including KTL's 25% overhead, with
+1 MiB maximum records and 4 KiB of stream metadata. This is address space,
+not an upfront disk reservation. Bootstrap marks the initial six frames.
 Existing resolves the alias and validates the dedicated identity under
 the exclusive lock. It never falls back to New.
 Other replicas can share the work directory. Both modes run discovery
@@ -948,6 +1012,11 @@ Set these `TransactionalReplicatorSettings.log` fields before `create`:
 | `shared_log_id: Option<Uuid>` | `SharedLogId` | `None` |
 | `shared_log_path: Option<PathBuf>` | `SharedLogPath` | `None` |
 | `optimize_for_local_ssd: bool` | `OptimizeForLocalSSD` | `false` |
+| `optimize_log_for_lower_disk_usage: bool` | `OptimizeLogForLowerDiskUsage` | `true` |
+| `max_stream_size_mb: u64` | `MaxStreamSizeInMB` | `1024` before the sparse override |
+| `max_record_size_kb: u32` | `MaxRecordSizeInKB` | `1024` |
+| `max_write_queue_depth_kb: u32` | `MaxWriteQueueDepthInKB` | `0` |
+| `max_metadata_size_kb: u32` | `MaxMetadataSizeInKB` | `4` |
 
 Supply both overrides or neither. A custom ID must be non-nil and the
 path absolute. Replicas in one process with the same custom path and ID
@@ -963,6 +1032,41 @@ Existing filename-based histories retain the old file-move protocol:
 stream. There is no in-place conversion. A conflict between a catalog and
 legacy filenames is rejected. No collection, transaction or provider API
 changes are required.
+
+### Dedicated log sizing
+
+As in OpenSF `TRInternalSettings::LoadDefaultsFromCodeIfInvalid` and
+`KLogManager.cpp:631-644`, sparse mode overrides the configured stream
+size with 200 GiB. Turning off `optimize_log_for_lower_disk_usage` selects
+a preallocated file using `max_stream_size_mb`. The overlay adds 25% and
+rounds up to the record size before adding the two master blocks. This
+setting is independent of SSD routing and does not resize the staging log.
+Existing files keep the allocation mode and geometry in their masters.
+The current settings apply to new streams, including copy and restore
+replacements, not to an in-place conversion on Open.
+
+The SF settings validation rules apply before creation:
+
+- Maximum records are at least 128 KiB, a multiple of 4 KiB and representable
+  as a KTL `u32` byte count. The stream must fit at least 16 maximum records.
+- Queue depth and metadata size are multiples of 4 KiB (zero allowed).
+  OpenSF validates both, but `PhysicalLog::OnCreateAndOpenLogicalLogAsync`
+  does not forward either setting to the dedicated logger. The RVD queue
+  depth follows the maximum record size and stream metadata stays at 4 KiB.
+- The checkpoint must be positive. A zero minimum selects half the checkpoint
+  rounded down, at least 1 MiB. The truncation factor is at least two and the
+  throttle factor must be larger. The larger of checkpoint and minimum,
+  multiplied by the throttle factor, must be strictly below the effective
+  stream size. The accumulated backup limit must be positive and below the
+  configured stream size before the sparse override.
+
+`max_record_size_kb` controls physical geometry and the KTL
+[buffered flush threshold](#buffered-flush-policy), not the maximum
+transaction size.
+
+For Rust struct literals, use `..LogSettings::default()` to inherit the new
+fields. [Hosted tests](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/durable.rs)
+exercise sparse allocation, preallocation and restart under changed settings.
 
 ### Persisted Role None and interrupted removal
 
@@ -1161,8 +1265,8 @@ The [log settings](../../crates/libs/fube-txn/src/runtime.rs) follow OpenSF
   exported LSN (`ProgressVector.cpp:542-565`).
 - Each marker carries the prior rounded KiB total plus this log's bytes,
   rounded up to KiB. Before upload, the rounded-up MiB total must be below
-  both `max_accumulated_backup_log_mb` (default 800) and this profile's
-  256 MiB dedicated log size. Full backup resets the total. OpenSF
+  both `max_accumulated_backup_log_mb` (default 800) and the effective
+  [dedicated stream size](#dedicated-log-sizing). Full backup resets the total. OpenSF
   `da1d4462` `BackupManager.cpp:1331-1382` checks only Full despite the
   method name. Fube checks **incrementals**, following the managed
   `BackupManager.cs:1410-1455` guard so a new full can restart the chain.
@@ -1469,9 +1573,8 @@ instead of advancing progress. Accepted records still drain.
 | Admission | 32 payload captures. A record plus the copy stage segment must fit V1's operation limits. |
 
 The runtime defaults allow automatic maintenance within the 8 MiB log.
-Explicit `LogSettings::default()` retains the previous Rust values
-of 50 MiB each, larger than any supported volatile log. Native SF instead
-defaults to a 50 MiB checkpoint and derives a 25 MiB minimum from its zero
+Explicit `LogSettings::default()` follows SF: it defaults to a 50 MiB
+checkpoint and derives a 25 MiB minimum from its zero
 sentinel (`TRConfigMacros.h`, `TransactionalReplicatorSettings::GetMinLogSizeInMB`).
 Rust does not rescale explicit settings or guarantee progress at exhaustion:
 pending transactions and pinned readers can still prevent reclamation.

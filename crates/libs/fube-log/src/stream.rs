@@ -98,7 +98,7 @@ impl RvdContainer {
             if let Some(table) = table {
                 let count = u32_at(&prefix, 24);
                 let segment = u32_at(&prefix, 28);
-                let stride = u64::from(self.master.geometry.max_record_size) / 8;
+                let stride = self.master.geometry.checkpoint_stride() as u64;
                 if count == 0
                     || segment >= count
                     || (count > 1 && u64::from(record.header_size) > stride)

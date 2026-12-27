@@ -7,7 +7,10 @@ use super::{
     mbinfo::{self, u32_at, u64_at, Metadata, Section},
     Geometry, LogicalLogWriter, Recovery, RvdWriter, SharedLog, WriteBufferPool, LOGICAL_STREAM,
 };
-use crate::{directory::INVALID_ID, invalid, ErrorKind, Result, Uuid, BLOCK, CHECKPOINT_STREAM_ID};
+use crate::{
+    directory::INVALID_ID, invalid, ErrorKind, LogCreationFlags, LogicalLogOptions, Result, Uuid,
+    BLOCK, CHECKPOINT_STREAM_ID,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
@@ -130,7 +133,7 @@ impl Entry {
             || self.metadata.checked_add(BLOCK as u32).is_none()
             || !self.metadata.is_multiple_of(BLOCK as u32)
             || self.record < 8 * BLOCK as u32
-            || !self.record.is_multiple_of(4 * BLOCK as u32)
+            || !self.record.is_multiple_of(BLOCK as u32)
             || !self.geometry().valid(self.ring_size()?)
         {
             return Err(ErrorKind::InvalidInput.into());
@@ -422,6 +425,33 @@ impl OverlayLog {
         max_record_size: u32,
         max_metadata_size: u32,
     ) -> Result<RvdWriter> {
+        self.create_container_with_options(
+            id,
+            alias,
+            path,
+            LogicalLogOptions {
+                size,
+                max_record_size,
+                max_metadata_size,
+                flags: LogCreationFlags::UseSparseFile,
+            },
+        )
+    }
+
+    /// Register a stream with explicit dedicated file allocation and size limits.
+    pub fn create_container_with_options(
+        &mut self,
+        id: Uuid,
+        alias: Option<&str>,
+        path: &Path,
+        options: LogicalLogOptions,
+    ) -> Result<RvdWriter> {
+        let LogicalLogOptions {
+            size,
+            max_record_size,
+            max_metadata_size,
+            flags,
+        } = options;
         self.check()?;
         if let Some(name) = alias {
             if self.resolve_alias(name)?.is_some() {
@@ -459,12 +489,13 @@ impl OverlayLog {
         stage("creating");
         self.shared.create_shared_stream(id)?;
         stage("shared");
-        let mut dedicated = RvdWriter::create_sparse(
+        let mut dedicated = RvdWriter::create(
             &entry.path,
             id,
             DEDICATED,
             entry.ring_size()?,
             entry.geometry(),
+            flags,
         )?;
         stage("container");
         let mut header = [0; BLOCK];

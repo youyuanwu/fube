@@ -127,7 +127,10 @@ impl TransactionalReplicator {
         config: RuntimeConfig,
     ) -> Result<Arc<Self>> {
         let policy = LogTruncationManager::new(&config.log_settings)?;
-        if config.log_settings.max_accumulated_backup_log_mb == 0 {
+        if config.log_settings.max_accumulated_backup_log_mb == 0
+            || config.log_settings.max_accumulated_backup_log_mb
+                >= config.log_settings.max_stream_size_mb
+        {
             return Err(Status::InvalidParameter.error());
         }
         let mut names = std::collections::BTreeSet::new();
@@ -173,7 +176,12 @@ impl TransactionalReplicator {
                 Some(weak.clone()),
             );
             logging.fence_application();
-            logging.configure_checkpoints(policy);
+            logging.configure_live_log(
+                policy,
+                config
+                    .log_settings
+                    .enable_secondary_commit_apply_acknowledgement,
+            );
             Self {
                 #[cfg(test)]
                 control_events: Mutex::new(Vec::new()),

@@ -70,14 +70,7 @@ impl LogFiles {
     fn register(&self, log: &mut OverlayLog, name: &Path) -> Result<RvdWriter> {
         let id = Uuid::new_v4();
         let path = self.current.with_file_name(format!("{id}.SFLog"));
-        Ok(log.create_container(
-            id,
-            Some(alias(name)),
-            &path,
-            Self::STREAM_MB << 20,
-            1024 * 1024,
-            4096,
-        )?)
+        Ok(log.create_container_with_options(id, Some(alias(name)), &path, self.options)?)
     }
 
     pub(super) fn open_alias(&self, create: bool, reset: bool) -> Result<(RvdWriter, Uuid)> {

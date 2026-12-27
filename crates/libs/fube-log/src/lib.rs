@@ -29,13 +29,32 @@ pub use writer::{
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, ErrorKind, Result},
-    os::unix::fs::{FileExt, OpenOptionsExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{FileExt, OpenOptionsExt},
+    },
     path::Path,
 };
 use uuid::Uuid;
 
 const BLOCK: usize = 4096;
 const VERSION: [u8; 4] = [1, 0, 1, 0];
+
+/// Allocation policy for a new KTL container. Existing files retain their policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogCreationFlags {
+    UseSparseFile,
+    UseNonSparseFile,
+}
+
+/// Creation settings for a dedicated logical stream. All sizes are in bytes.
+#[derive(Clone, Copy, Debug)]
+pub struct LogicalLogOptions {
+    pub size: u64,
+    pub max_record_size: u32,
+    pub max_metadata_size: u32,
+    pub flags: LogCreationFlags,
+}
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, message)
@@ -89,7 +108,15 @@ impl RvdContainer {
         size: u64,
         geometry: Geometry,
     ) -> Result<Self> {
-        Self::create(path, id, log_type, size, geometry, false)
+        Self::create(
+            path,
+            id,
+            log_type,
+            size,
+            geometry,
+            LogCreationFlags::UseSparseFile,
+            false,
+        )
     }
 
     fn create(
@@ -98,11 +125,15 @@ impl RvdContainer {
         log_type: &str,
         size: u64,
         geometry: Geometry,
+        flags: LogCreationFlags,
         exclusive: bool,
     ) -> Result<Self> {
         let path = std::path::absolute(path)?;
         let parent = path.parent().ok_or(ErrorKind::InvalidInput)?;
-        let master = MasterBlock::new(&path, id, log_type, size, geometry)?;
+        let mut master = MasterBlock::new(&path, id, log_type, size, geometry)?;
+        if flags == LogCreationFlags::UseNonSparseFile {
+            master.creation_flags = 0;
+        }
         let directory = File::open(parent)?;
         let staging = parent.join(format!(".{}.tmp", Uuid::new_v4()));
         let file = OpenOptions::new()
@@ -118,6 +149,13 @@ impl RvdContainer {
                 file.try_lock_shared()?;
             }
             file.set_len(master.file_size)?;
+            if flags == LogCreationFlags::UseNonSparseFile {
+                // SAFETY: the unpublished, locked file owns this entire range.
+                if unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, master.file_size as i64) } != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+            }
             for offset in [0, master.file_size - BLOCK as u64] {
                 file.write_all_at(&master.encode(offset), offset)?;
             }

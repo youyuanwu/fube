@@ -112,12 +112,13 @@ impl LogRecordsDispatcher {
         Ok(pause)
     }
 
-    fn next_group(&self) -> Option<Group> {
+    fn next_group(&self, commit_as_barrier: bool) -> Option<Group> {
         let mut queue = self.queue.lock().unwrap();
         while let Some((activity, flush)) = queue.flushed.pop_front() {
             // Failed records release a successful prefix but never publish
             // an Apply fence or advance the sampled barrier version.
             if flush.is_err()
+                || (commit_as_barrier && activity.node.record().is_commit())
                 || matches!(
                     activity.node.record().kind,
                     RecordKind::Barrier { .. }
@@ -147,9 +148,10 @@ impl LogRecordsDispatcher {
         None
     }
 
-    pub(super) async fn run(&self, processor: &Arc<OperationProcessor>) {
-        while let Some(group) = self.next_group() {
-            if !group.chains.ordered.is_empty() {
+    pub(super) async fn run(&self, processor: &Arc<OperationProcessor>, commit_as_barrier: bool) {
+        while let Some(group) = self.next_group(commit_as_barrier) {
+            let commit = group.flush.is_ok() && group.boundary.node.record().is_commit();
+            if commit || !group.chains.ordered.is_empty() {
                 let _permit = self.pause.lock().await;
                 if group.flush.is_ok() {
                     let apply = group.boundary.apply.clone();
@@ -169,6 +171,12 @@ impl LogRecordsDispatcher {
                     })
                     .await
                     .expect("record errors are published on their activities");
+                if commit {
+                    // The primary can disappear before its next Barrier.
+                    // Dispatch the commit itself, even with no preceding chain.
+                    processor.process_commit_boundary(&group.boundary).await;
+                    continue;
+                }
             }
             // A pending pause can wait on this very boundary. Its processing
             // must not require another dispatch permit.

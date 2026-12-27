@@ -646,6 +646,21 @@ impl LogManager {
                 crate::storage::codec::buffered_size(&activity.node.record().kind);
         }
         state.ordered.push(activity);
+        // A copy request can arrive before V1's assigned LSN is published.
+        self.changed.notify_waiters();
+    }
+
+    pub(super) fn needs_flush(&self, group_commit: bool) -> bool {
+        let state = self.state.lock().unwrap();
+        let Some(disk) = &state.durable else {
+            return true;
+        };
+        // A gap-closing append may also publish a previously queued barrier.
+        // In-flight bytes are not part of the next buffer's threshold.
+        (!group_commit && disk.buffered_bytes > disk.checkpoints.policy.max_record_bytes)
+            || state.ordered[state.requested..]
+                .iter()
+                .any(|activity| matches!(activity.node.record().kind, RecordKind::Barrier { .. }))
     }
 
     pub(super) fn insert_checkpoint(
@@ -753,9 +768,32 @@ impl LogManager {
         .await
     }
 
-    pub(super) async fn wait_flushed(&self, upto: i64, faults: &FaultState) -> Result<()> {
-        self.wait_for_progress(faults, |state| state.flushed_lsn >= upto)
-            .await
+    pub(super) async fn wait_flushed(&self, upto: i64, manager: &LoggingReplicator) -> Result<()> {
+        loop {
+            let changed = self.changed.notified();
+            if let Some(error) = manager.faults.log_error() {
+                return Err(error);
+            }
+            let request = {
+                let state = self.state.lock().unwrap();
+                if state.flushed_lsn >= upto {
+                    return Ok(());
+                }
+                // Copy must drive a buffered prefix even if no group will
+                // arrive. Do not pull in a later batch for an in-flight LSN.
+                state.durable.is_some()
+                    && state.ordered[..state.requested]
+                        .last()
+                        .is_none_or(|a| a.node.lsn() < upto)
+                    && state.ordered[state.requested..]
+                        .last()
+                        .is_some_and(|a| a.node.lsn() >= upto)
+            };
+            if request {
+                manager.flush(Ok(()));
+            }
+            changed.await;
+        }
     }
 
     async fn wait_for_progress(
@@ -777,11 +815,10 @@ impl LogManager {
 
     pub(super) fn flush(&self, manager: &LoggingReplicator, result: Result<()>) -> Flush {
         let mut state = self.state.lock().unwrap();
-        let start = state.requested;
-        state.requested = state.ordered.len();
         if state.durable.is_some() {
-            return state.request_durable_flush(start, result);
+            return state.request_durable_flush(result);
         }
+        state.requested = state.ordered.len();
         let batch = &state.ordered[state.flushed..state.requested];
         let failed = manager
             .faults

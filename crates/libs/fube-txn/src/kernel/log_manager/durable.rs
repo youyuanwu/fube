@@ -20,7 +20,9 @@ use crate::{
 use std::sync::{atomic::Ordering, Arc};
 
 impl Writer {
-    pub(super) fn request_durable_flush(&mut self, start: usize, result: Result<()>) -> Flush {
+    pub(super) fn request_durable_flush(&mut self, result: Result<()>) -> Flush {
+        let start = self.requested;
+        self.requested = self.ordered.len();
         let durable = self.durable.as_mut().unwrap();
         if let Some(frame) = &mut durable.frame {
             frame.requested = true;
@@ -304,6 +306,11 @@ impl LogManager {
         loop {
             let (batch, frame, mut reclaim) = {
                 let mut log = self.state.lock().unwrap();
+                // A group waiting on the failed marker will never post its
+                // barrier. Fail its already accepted suffix in order, too.
+                if writer.is_none() && manager.faults.log_error().is_some() {
+                    log.request_durable_flush(Ok(()));
+                }
                 let start = log.flushed;
                 let requested = log.requested;
                 let durable = log.durable.as_mut().unwrap();

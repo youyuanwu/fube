@@ -590,6 +590,7 @@ async fn provider_roles_start_all_peers_wait_all_and_preserve_first_array_failur
                     created: Arc::new(Mutex::new(Some(send))),
                     provider: a,
                     extra: Some(b),
+                    commit_apply_ack: false,
                     root,
                     settings: Default::default(),
                 })
@@ -932,6 +933,7 @@ struct Factory {
     created: Created,
     provider: Arc<Spy>,
     extra: Option<Arc<Spy>>,
+    commit_apply_ack: bool,
     root: bool,
     settings: fube_data::Settings,
 }
@@ -940,6 +942,7 @@ struct Replica {
     created: Created,
     provider: Arc<Spy>,
     extra: Option<Arc<Spy>>,
+    commit_apply_ack: bool,
     root: bool,
     settings: fube_data::Settings,
     runtime: Mutex<Option<Arc<TransactionalReplicator>>>,
@@ -958,6 +961,7 @@ impl IStatefulServiceFactory for Factory {
             created: self.created.clone(),
             provider: self.provider.clone(),
             extra: self.extra.clone(),
+            commit_apply_ack: self.commit_apply_ack,
             root: self.root,
             settings: self.settings.clone(),
             runtime: Mutex::new(None),
@@ -987,7 +991,10 @@ impl IStatefulServiceReplica for Replica {
                 },
                 self.settings.clone(),
                 RuntimeConfig {
-                    log_settings: Default::default(),
+                    log_settings: LogSettings {
+                        enable_secondary_commit_apply_acknowledgement: self.commit_apply_ack,
+                        ..Default::default()
+                    },
                     registry: None,
                     providers,
                     work_folder: PathBuf::from("/tmp/fube-lifecycle"),
@@ -1041,6 +1048,17 @@ impl Fixture {
         root: bool,
         spy: Arc<Spy>,
     ) -> Self {
+        Self::with_commit_ack(partition, id, role, root, spy, false).await
+    }
+
+    async fn with_commit_ack(
+        partition: uuid::Uuid,
+        id: i64,
+        role: ReplicaRole,
+        root: bool,
+        spy: Arc<Spy>,
+        commit_apply_ack: bool,
+    ) -> Self {
         let (send, recv) = oneshot::channel();
         let input = spy.clone();
         let host = rap::Host::start(partition, id, role, move |native| {
@@ -1049,6 +1067,7 @@ impl Fixture {
                 created: Arc::new(Mutex::new(Some(send))),
                 provider: input,
                 extra: None,
+                commit_apply_ack,
                 root,
                 settings: fube_data::Settings {
                     provider_operations: 1,
@@ -1585,8 +1604,20 @@ async fn copy_wait_idle_active_keeps_live_replication_and_single_capture_reaches
 }
 
 async fn promotion_pair(root: bool) -> (Source, Fixture) {
+    promotion_pair_with_commit_ack(root, false).await
+}
+
+async fn promotion_pair_with_commit_ack(root: bool, enabled: bool) -> (Source, Fixture) {
     let partition = uuid::Uuid::new_v4();
-    let target = Fixture::start(partition, 2, ReplicaRole::IdleSecondary, root, Spy::new()).await;
+    let target = Fixture::with_commit_ack(
+        partition,
+        2,
+        ReplicaRole::IdleSecondary,
+        root,
+        Spy::new(),
+        enabled,
+    )
+    .await;
     let source = Source::start(partition, vec![header(2)], None).await;
     source
         .host
@@ -1611,6 +1642,134 @@ async fn promotion_pair(root: bool) -> (Source, Fixture) {
         .await
         .unwrap();
     (source, target)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn commit_ack_waits_for_apply_without_a_replicated_barrier() {
+    let (source, target) = promotion_pair_with_commit_ack(true, true).await;
+    let gate = Completion::new();
+    *target.spy.apply_gate.lock().unwrap() = Some(gate.clone());
+    let manager = &target.runtime.logging;
+    let stable = manager.stable();
+    let mut admitted = source
+        .state
+        .replicate(single(301, 1).encode().unwrap(), Cancellation::default())
+        .await
+        .unwrap();
+    let lsn = admitted.sequence_number;
+    source.provider.tail.store(lsn, Ordering::Release);
+    until(|| target.spy.has("apply-start")).await;
+    let commit = manager.activity(lsn);
+    assert!(commit.flush.wait().await.is_ok());
+    assert!(!commit.apply.is_completed());
+    let mut reader = manager.versions.register();
+    assert!(futures_util::poll!(&mut reader).is_pending());
+    let quorum = admitted.completion.wait(Cancellation::default());
+    tokio::pin!(quorum);
+    assert!(futures_util::poll!(&mut quorum).is_pending());
+    assert!(!target
+        .runtime
+        .secondary
+        .operation_events
+        .lock()
+        .unwrap()
+        .contains(&("replication", lsn, true)));
+    gate.complete(Ok(()));
+    tokio::time::timeout(Duration::from_secs(3), quorum)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(commit.apply.wait().await.is_ok());
+    assert_eq!(reader.await.unwrap(), lsn);
+    manager.versions.unregister(lsn).unwrap();
+    assert_eq!(manager.stable(), stable);
+    assert_eq!(manager.tail(), lsn);
+    assert_eq!(target.spy.point.versions(1)[0].commit, lsn);
+    drop(source.host);
+    drop(target.host);
+    target
+        .runtime
+        .terminal
+        .wait()
+        .await
+        .as_ref()
+        .clone()
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn commit_apply_failure_settles_copy_but_never_acknowledges_live_replication() {
+    for copy in [false, true] {
+        let gate = Completion::new();
+        let (source, target) = if copy {
+            let partition = uuid::Uuid::new_v4();
+            let target = Fixture::with_commit_ack(
+                partition,
+                2,
+                ReplicaRole::IdleSecondary,
+                true,
+                Spy::new(),
+                true,
+            )
+            .await;
+            (Source::start(partition, vec![], None).await, target)
+        } else {
+            promotion_pair_with_commit_ack(true, true).await
+        };
+        *target.spy.apply_gate.lock().unwrap() = Some(gate.clone());
+        let mut record = single(302, 2);
+        let cancel = Cancellation::default();
+        let build = if copy {
+            record.lsn = source.replicate(record.clone()).await;
+            let packet =
+                super::copy_codec::CopyMessage::Log(record.encode().unwrap().to_segments());
+            *source.provider.records.lock().unwrap() = vec![header(7), packet.encode().unwrap()];
+            let host = source.host.clone();
+            let member = descriptor(&target);
+            let token = cancel.clone();
+            Some(tokio::spawn(async move { host.build(member, token).await }))
+        } else {
+            let admitted = source
+                .state
+                .replicate(record.encode().unwrap(), Cancellation::default())
+                .await
+                .unwrap();
+            source
+                .provider
+                .tail
+                .store(admitted.sequence_number, Ordering::Release);
+            None
+        };
+        until(|| target.spy.has("apply-start")).await;
+        let event = if copy {
+            ("copy", 2, true)
+        } else {
+            ("replication", 2, true)
+        };
+        let acked = || {
+            target
+                .runtime
+                .secondary
+                .operation_events
+                .lock()
+                .unwrap()
+                .contains(&event)
+        };
+        assert!(!acked());
+        gate.complete(Err(Error::InvalidInput("secondary Apply failed")));
+        let generation = target.runtime.secondary.generation().unwrap();
+        until(|| generation.done.is_completed()).await;
+        assert!(generation.done.wait().await.is_err());
+        assert_eq!(acked(), copy);
+        if let Some(build) = build {
+            cancel.cancel();
+            let _ = build.await.unwrap();
+            source.host.remove(descriptor(&target)).await.unwrap();
+        }
+        drop(source.host);
+        drop(target.host);
+        assert!(target.runtime.terminal.wait().await.is_err());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2057,6 +2216,7 @@ async fn recovery_failure_closes_only_opened_providers_and_aborts_on_close_failu
                         created: Arc::new(Mutex::new(Some(send))),
                         provider: input,
                         extra: None,
+                        commit_apply_ack: false,
                         root,
                         settings: Default::default(),
                     })

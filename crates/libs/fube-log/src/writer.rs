@@ -17,8 +17,8 @@ use super::{
     directory::{checkpoint_size, CHECKPOINT_TYPE, INVALID_ID},
     record::{DEFAULT_STREAM, HEADER, LOGICAL_STREAM, PREFIX, RESERVED, VERIFICATION_SIGNATURE},
     stream::{ASN_SIZE, LSN_SIZE},
-    ErrorKind, FileExt, Geometry, Path, Result, RvdContainer, Uuid, BLOCK, CHECKPOINT_STREAM_ID,
-    VERSION,
+    ErrorKind, FileExt, Geometry, LogCreationFlags, Path, Result, RvdContainer, Uuid, BLOCK,
+    CHECKPOINT_STREAM_ID, VERSION,
 };
 use std::{collections::BTreeMap, io, ops::Bound, os::fd::AsRawFd};
 
@@ -167,9 +167,28 @@ impl RvdWriter {
         size: u64,
         geometry: Geometry,
     ) -> Result<Self> {
+        Self::create(
+            path,
+            id,
+            log_type,
+            size,
+            geometry,
+            LogCreationFlags::UseSparseFile,
+        )
+    }
+
+    /// Create a new container with the requested file allocation policy.
+    pub fn create(
+        path: &Path,
+        id: Uuid,
+        log_type: &str,
+        size: u64,
+        geometry: Geometry,
+        flags: LogCreationFlags,
+    ) -> Result<Self> {
         Self::check_geometry(geometry)?;
         Ok(Self::empty(RvdContainer::create(
-            path, id, log_type, size, geometry, true,
+            path, id, log_type, size, geometry, flags, true,
         )?))
     }
 
@@ -545,6 +564,11 @@ impl RvdWriter {
         self.faulted = true;
         let space = self.log.ring_size();
         let mut cursor = self.reclaimed;
+        let mode = if self.log.master.creation_flags & crate::master::SPARSE != 0 {
+            libc::FALLOC_FL_PUNCH_HOLE
+        } else {
+            libc::FALLOC_FL_ZERO_RANGE
+        };
         while cursor < target {
             let offset = cursor % space;
             let length = (target - cursor).min(space - offset);
@@ -553,13 +577,27 @@ impl RvdWriter {
             let status = unsafe {
                 libc::fallocate(
                     self.log.file.as_raw_fd(),
-                    libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                    mode | libc::FALLOC_FL_KEEP_SIZE,
                     (BLOCK as u64 + offset) as i64,
                     length as i64,
                 )
             };
             if status != 0 {
-                return Err(io::Error::last_os_error());
+                let error = io::Error::last_os_error();
+                if mode != libc::FALLOC_FL_ZERO_RANGE || error.kind() != ErrorKind::Unsupported {
+                    return Err(error);
+                }
+                // Some filesystems support preallocation but not ZERO_RANGE.
+                // Do not punch a hole in a non-sparse log.
+                const ZEROS: &[u8] = &[0; 64 * 1024];
+                let mut written = 0;
+                while written < length {
+                    let count = (length - written).min(ZEROS.len() as u64);
+                    self.log
+                        .file
+                        .write_all_at(&ZEROS[..count as usize], BLOCK as u64 + offset + written)?;
+                    written += count;
+                }
             }
             cursor += length;
         }
@@ -677,8 +715,12 @@ impl RvdWriter {
         let multipart = (prefix + remaining_asns * ASN_SIZE + remaining_lsns * LSN_SIZE)
             .next_multiple_of(BLOCK)
             > max;
-        let limit = if multipart { max / 2 } else { max };
-        if multipart && !limit.is_multiple_of(BLOCK) {
+        let limit = if multipart {
+            self.geometry().checkpoint_stride()
+        } else {
+            max
+        };
+        if limit < BLOCK {
             return Err(io::Error::new(
                 ErrorKind::Unsupported,
                 "unaligned RVD checkpoint geometry",
