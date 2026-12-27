@@ -1,0 +1,638 @@
+# Fube RA dispatch contract and configured transport
+
+**Status: proposed.** The contract follows the [Fube RA port design](RustRaPort.md#native-reliability-message-preservation)
+and [native message catalog](NativeRaProtocol.md). The Rust API is
+illustrative, not available today.
+
+## Decision
+
+**Fube defines the reliability contract.** The Reconfiguration Agent (RA)
+decides which actions to issue. The dispatch core preserves their logical
+destinations, ordering, retry rules and completion conditions. A transport
+profile delivers those actions. An embedding host supplies authority and
+routes within that profile; it cannot redefine what an action means or
+what counts as success.
+
+```text
+       local::Node: fube-ra, Hosting, lease, application / RAP IPC
+                | committed effects       ^ admitted commands
+                v                         |
+       fube-node::control: native dispatch core
+                | logical actions         ^ delivery observations, replies
+                v                         |
+       one transport profile per Node
+          +-- configured links: Adapter or ControlledNode
+          |      +-- host: discovery, authority, routing, supervision
+          +-- future logical routing adapter (not implemented)
+```
+
+The Failover Manager (FM) owns membership and intent. `local::Node` remains
+the sole consumer of RA effects and executes Hosting and RA proxy (RAP)
+work. Application copy and replication stay on their own connections.
+The first implementation preserves the [standalone runner's fixed-source
+profile](ExternalFmContainerNode.md#connections-and-addresses) and existing
+recovery refusals. It adds no new crate, wire fields, persistent outbox,
+Federation implementation or restart support.
+
+## Native dispatch contract
+
+This is the common boundary inside `fube-node::control`, not a second
+public queue. A future transport must be able to implement it without
+creating a `Link`, acquiring a `RebindPermit` or emulating a host's
+handover procedure.
+
+### Destinations and scope
+
+```rust
+enum ManagerId { Fm, Fmm }
+enum Destination { Manager(ManagerId), Peer(NodeInstance) }
+enum ActionScope {
+    Node,
+    Entity { partition: PartitionId, epoch: Option<Epoch> },
+    Batch,
+}
+
+struct Offer {
+    id: ActionId,
+    destination: Destination,
+    kind: ActionKind,
+    scope: ActionScope,
+}
+```
+
+- A [manager action][sf-actions] selects the ordinary FM or Failover
+  Manager Master (FMM), not a socket or the sender of an earlier command.
+  Keep readiness, proposed/receive/send generations, inventory and report
+  obligations independent per manager. Never fall back from FMM to FM.
+  A peer action targets the exact RA-selected `NodeInstance`. Use the
+  [appropriate domain's send generation][sf-generation] for peer headers;
+  do not add a generation to ordinary FM one-way messages.
+- Scope describes the native work, not the number of transport attempts.
+  For a [batched `ReplicaUp`][sf-batch], Fube owns the normal and dropped
+  lists, final-upload flag, manager and [per-entity sequence numbers][sf-sequence].
+  A write cannot clear the batch. Apply native reply rules to each
+  reported lifetime; a stale completion cannot clear a newer report.
+  The host cannot split, merge or acknowledge a batch.
+- The initial profile supports the ordinary FM and existing single-entity
+  reporting. Reject unsupported manager or batch operations explicitly
+  before dispatch. Representing these variants does not enable FMM,
+  multi-partition reporting or FM-service replica execution.
+
+### Ordering and ownership
+
+Release effects only after the authorizing transition commits. Preserve
+[enqueue order within a committed action sequence][sf-order], including
+across local, peer and FM work. Record the sequence and position before
+splitting work into queues. A later action becomes eligible only after
+earlier actions have been handed off in order and any required native
+barriers have completed. A handoff is not a socket write or semantic ACK.
+Do not serialize unrelated entities or require network completions in
+enqueue order unless the protocol requires it.
+
+The core owns the immutable action and applies native validity checks
+before handoff. A profile reports what happened to an attempt; only the
+core and RA can decide whether to retire, retry, regenerate or supersede
+the underlying work. Keep these lifetimes distinct:
+
+| Lifetime | Identity and completion |
+|---|---|
+| Native obligation | Entity or node state, manager domain and protocol stage. Ends on the action-specific transition, ACK or supersession. Some one-way results require no ACK. |
+| Logical action or request | One owner-local `ActionId` and typed payload. A regenerated action gets a fresh ID. A retry of a frozen request retains its body and operation identity. |
+| Delivery attempt | One route selection, attempt ID and deadline. Settle at most once. A local write is not proof of remote processing. |
+| Correlated exchange | One request attempt and its original response context. A late response cannot complete another attempt. |
+
+For example, a [local failover-unit map (LFUM) upload][sf-upload] freezes one inventory. A
+[native request retry][sf-request] can resolve the logical manager again
+and start a **new** correlated attempt. It never moves an in-flight
+request onto a different connection. Only the matching current receive
+generation can advance send generation. A stricter profile may refuse
+to retry across a binding change.
+
+### Transport profiles
+
+| Event | Configured links (initial) | Native SF behavior to accommodate in a future profile |
+|---|---|---|
+| FM location unknown | Defer the offer and retain bounded work. | [Federation can drop a one-way send and start resolution][sf-routing]. Regeneration depends on the action. |
+| Possible submission, no proof of delivery | Block FM rebinding on uncertainty. | Report routing loss without treating it as a semantic ACK or a universal Node failure. |
+| Manager location changes | Fence and drain the original binding. | Resolve the current logical manager. A location change alone does not imply a new generation or rebuild. |
+| Peer unavailable | Retain eligible work for the exact incarnation. | [Send or route to the exact incarnation][sf-peer]; native state determines later resends. |
+
+Profile selection is a construction-time capability, not a per-message
+host override. No profile may invent completion, bypass admission or
+retarget an attempt. The right column is a portability requirement, not
+permission to discard work in the configured profile.
+
+## Why split the adapter?
+
+The [current adapter](../../crates/libs/fube-node/src/control/mod.rs) combines
+receipt collection, validity checks, timers and semantic acknowledgements
+with selecting queue heads and awaiting writes. It is already shared by the
+[local cluster](../../crates/tools/fube-cluster/src/node.rs) and the
+[standalone runner](../../crates/tools/fube-node-runner/src/lib.rs).
+Extract that machinery once. Keep `Adapter` as its first routing policy,
+not as a parallel consumer on an externally driven Node.
+
+Consider a Primary building a replacement Idle:
+
+1. The host admits the authorized FM's `AddReplica` through native ingress.
+   The RA commits its transition and selects an exact `PeerCreateReplica`
+   destination. The transport resolves that incarnation.
+2. The peer's `CreateReplicaReply` lets the RA request `BuildIdle` locally.
+   RAP and the application perform the build. The external dispatcher
+   neither receives that local action nor manufactures its completion.
+3. The committed result produces `AddReplicaReply`. If the FM route is
+   absent, the Idle can be ready while delivery is still pending. A later
+   write does not prove FM acceptance. Only the FM can decide to admit the
+   Idle through a separate `DoReconfiguration`.
+
+Exposing `Executor::take_effects` would bypass local execution. Exposing only
+`Node::take_external_up_to` would miss the build reply. Replacing a live
+adapter would lose timers, ACK tracking and retired peer identities.
+
+## Configured transport profile
+
+`ControlledNode` is Fube's caller-driven API for configured links.
+The remaining binding, queue, closure and handover rules in this profile
+are not prerequisites for every implementation of native dispatch.
+
+Create a `ControlledNode` by moving a freshly configured `local::Node`,
+its `Ingress`, local `NodeDescription` and initial FM binding into it
+before ordinary control starts. It owns dispatch, generation exchanges and
+`LfumUploadState` for that Node's lifetime. Expose neither `&Node` nor
+`&mut Node`: even a shared reference permits peer replacement and taking
+inventory. Forward only scoped lifecycle and authority operations and
+read-only observations. No raw drains, reset or detach from live work.
+Existing callers using `Adapter` need not migrate to this API to use the
+shared implementation.
+
+```rust
+// Configured profile only; Offer and Destination are defined above.
+enum Admission { Accepted, Retained(Incoming) }
+
+impl ControlledNode {
+    fn drive(&mut self) -> Result<()>;
+    fn collect(&mut self, now: Instant) -> Result<()>;
+    fn pending(&self) -> PendingWork;
+    fn advance(&mut self, now: Instant) -> Result<()>;
+    fn offers(&self) -> impl Iterator<Item = Offer>;
+    fn start_send(&mut self, id: ActionId, binding: BindingId, until: Instant)
+        -> Result<StartOutcome>;
+    async fn next_event(&mut self) -> ControlEvent;
+    fn admit_peer(&mut self, binding: BindingId, frame: Incoming) -> Result<Admission>;
+    fn admit_fm(&mut self, binding: BindingId, frame: Incoming) -> Result<Admission>;
+    fn begin_fm_drain(&mut self, expected: BindingId, until: Instant) -> Result<()>;
+    fn revoke_fm(&mut self, expected: BindingId, until: Instant) -> Result<()>;
+    fn prepare_fm_rebind(&mut self, expected: BindingId, target: FmSession)
+        -> Result<RebindPermit>;
+    fn rebind_fm(&mut self, permit: RebindPermit, candidate: FmBinding)
+        -> Result<BindingId>;
+    fn activate_fm(&mut self, expected: BindingId) -> Result<()>;
+    fn register_peer(&mut self, peer: &NodeInstance, link: Link) -> Result<BindingId>;
+    fn retire_peer_link(&mut self, expected: BindingId, until: Instant) -> Result<()>;
+    fn replace_peer_after_fencing(&mut self, old: &NodeInstance, new: Placement)
+        -> Result<()>;
+    fn begin_shutdown(&mut self, until: Instant);
+}
+```
+
+Prefer pull-based offers over calling a host transport trait from RA code.
+The host can wait for discovery, interleave local work and serialize route
+changes without holding an RA lock. It need not implement a wire codec.
+Fube keeps the [FM](../../crates/libs/fube-node/src/control/wire/fm_client.rs)
+and [peer](../../crates/libs/fube-node/src/control/wire/peer_client.rs)
+clients private. The offer is read-only metadata; only the owner has the
+payload. An `ActionId` identifies one action within one owner lifetime,
+not an RA operation, wire correlation ID or durable replay key.
+
+The host establishes links and selects routes. The owner retains each
+registered `Link` and issues an opaque, owner-local `BindingId` for its
+role, exact remote incarnation and physical Channel lifetime. Construction
+returns the initial FM ID. IDs are never reused, even for a reconnect to
+the same address and incarnation. Admission and sends resolve the ID
+inside the owner; callers cannot substitute a link at dispatch time.
+
+One turn of the host loop:
+
+1. Drive local work and collect receipts. Poll `next_event` for completed
+   sends, generation exchanges, uploads and link closures, including
+   during a drain.
+   `collect` accounts for existing work without issuing commands, firing
+   timers or starting sends. Preserve original due times across deferral.
+2. Process pending authority and peer changes before scheduling new work.
+   Inspect `pending()` together with host-held input and session tasks.
+3. Advance eligible native timers and uploads. The owner derives route
+   availability from the current grant, binding, mode and link liveness.
+   Admit bounded incoming work. A connected candidate is not an active FM.
+4. Select an offer with an authorized route, recheck the binding and call
+   `start_send`. With no route, leave it untouched and wait for a relevant
+   event or deadline. Race `next_event` against ingress and the next drive
+   or timer deadline; release the waiter before calling another `&mut self`
+   method. Never await network progress exclusively in the drive loop.
+
+### Ingress and receipt accounting
+
+Use [shared ingress](../../crates/libs/fube-node/src/control/ingress.rs).
+First resolve the active binding, then check FM and peer one-way frames
+with `Incoming::prepared_on` against **that registered link**. This check
+alone only proves where a frame arrived, not that the route is current.
+Derive the sender from the registered link. Today's
+`peer_incoming` takes a separate caller-supplied identity; do not carry
+that split into the new API. Repeat both checks for retained frames.
+Preserve deprecated `ChangeConfigurationReply`
+rejection. Both admission paths read the owner's mode: `begin_shutdown`
+sets the existing `stopping` policy, disables handover and stops new
+generation exchanges. FM drain is a distinct mode, not shutdown.
+
+Reserve observation capacity **before** submitting a peer command or
+semantic ACK. On acceptance, associate the returned command ID with its
+expected receipt in the same call. On capacity refusal, release the
+reservation and return `Retained` with the intact frame bound to the same
+link. `Accepted` transfers responsibility, not proof of application.
+Do not resubmit an accepted command because its receipt is delayed.
+Report peer command failures separately from transport failures.
+
+Collect all three sources from [local execution](../../crates/libs/fube-node/src/local.rs):
+
+| Source | Handling |
+|---|---|
+| Command receipts | Settle tracked commands, timer submissions and applied ACKs. A submitted command is not yet applied. |
+| Effect receipts | Classify supported `LocalResponse` FM and peer messages. Local writes and callbacks are not external offers. |
+| External work | Retain `ExternalPending` reports, timers and cleanup obligations exactly once. Their effect receipts are observations, not additional sends. |
+
+Once a command batch is removed from the Node, account for **every** ID
+in order before returning the first error. Today's `Adapter::commands`
+can return early on a failed non-peer command and lose later receipts.
+Release a failed command's tracking slot, record its failure and preserve
+the underlying obligation; never treat failure as an applied ACK. A later
+successful ACK in the batch must still reach its own owner.
+
+### Generation and inventory progress
+
+**Serialize native decisions, not network waits.** `admit_fm` transfers
+input synchronously. Preserve arrival order on each binding through the
+[RA generation decision](../../crates/libs/fube-ra/src/generation.rs):
+
+1. Reserve bounded exchange capacity before consuming input. For a
+   `GenerationProposal`, retain the original link and [consuming request
+   context](../../crates/libs/fube-node/src/control/wire/bootstrap/server.rs).
+   While decoding or applying the proposal, hold subsequent FM input.
+   Recording the proposal as `Accepted` is not the native decision.
+2. Once the RA has updated `proposed` and produced its reply, the next
+   `GenerationUpdate` can run even if the reply write is pending. Never
+   let an update observe the pre-proposal value or a later proposal
+   overtake an earlier update. A failed decision does not open the gate
+   as if it succeeded.
+3. On capacity refusal return `Retained` with the original frame. The host
+   must retry that head before reading another FM frame on the binding.
+   After a decision, keep its response, `GenerationUpdateReject` one-way
+   write or upload separately owned. Delayed or cancelled I/O never
+   repeats a native decision.
+
+`ControlledNode` takes each LFUM inventory,
+freezes the request and owns retry and completion through `LfumUploadState`.
+Poll these exchanges with their original deadlines independently of offers,
+receipt capacity and one another. In particular, a retained update must
+not prevent an earlier upload reply from freeing capacity. Waiting for an
+event must not consume the exchange or its result on cancellation. Count
+every outstanding exchange in `pending()`, including older uploads even
+when the current generation's `upload_pending` is false.
+
+### Ordering and capacity
+
+After the core's ordered handoff, initially preserve the two reply FIFOs
+(one FM, one shared across peers),
+separate external work and one active **offered** send. Generation traffic
+and LFUM use separate bounded capacity. Offer only eligible heads. Do not
+bypass an unavailable peer within its FIFO. Give already collected eligible
+queues turns; do not impose a global order across destinations.
+Preserve native dependencies such as a report retry waiting for its command
+receipt and a service notification write preceding work completion.
+
+`Adapter::capture` takes up to 32 effect receipts only when **both** reply
+FIFOs are empty. A missing peer can strand an `Activate` at the head,
+prevent collection of later FM replies and eventually stall local effects.
+Rebinding is not an escape if the RA still needs configuration completion.
+The same limit applies to a stalled FM. Report the blocked target, age and
+buffer occupancy. At the host's drain or shutdown deadline, report failure
+and outstanding work rather than claiming progress or discarding a head.
+
+Keep the whole-batch reservation initially. A later bounded prefix drain
+must reserve destination slots before removal and leave the suffix intact.
+Independent local capacity or per-peer queues require separate ordering
+and shutdown tests. Neither route loss nor a down flag alone authorizes
+discarding a native action.
+
+### Send lifecycle
+
+`start_send` rechecks owner, queue position, committed native state, target,
+link role and physical lifetime. `Manager(Fm)` is a logical destination, not
+permission to use any FM link. Only `rebind_fm` can change the FM binding;
+an RA generation update does not replace a physical Channel. Invalidate
+offers for a changed binding; never reassign their payloads.
+
+A stale action may be retired only by its native validity rule. A busy
+owner, invalid claim or wrong link does not consume work. Keep ordinary
+FM one-way headers unchanged. Peer headers should use the RA's **send**
+generation, not its receive floor. Today's `Link::advance_generation`
+only advances, so `Adapter` sends the higher of link and RA send generation.
+Preserve this during extraction; qualify exact send-generation selection
+separately, including a link bootstrapped ahead of the RA.
+
+Record a unique attempt and retain its link, deadline and send future in
+the owner **before** polling I/O. Authorization is checked at claim time,
+after any discovery wait. Neither claiming nor a first poll returning
+`Pending` proves submission or non-submission. Serialize revocation with
+claims, disable the route and retire the physical link immediately. Treat
+an active attempt as possibly submitted until settlement; never continue
+it on a different link. The receiver must still check authority and intent.
+
+Dropping the `next_event` waiter leaves the attempt owned and
+pollable. The host must keep polling it even when no new route is available.
+Settle it once against the original action, attempt and link lifetime
+before returning an observation. The host cannot supply a
+fabricated completion. Reject late or duplicate completions without
+advancing another action.
+
+| Observation | Controlled Node disposition |
+|---|---|
+| No route or no room | No attempt. Keep the offer bounded and pending. |
+| Definite pre-submission refusal or proven retraction | Release the attempt, not the action. Revalidate before any retry; surface permanent encoding or profile errors. |
+| Complete local write | Finish only the transport step. Retain required protocol obligations. |
+| FM failure or timeout after possible submission | Keep the original item in `Uncertain`. Never offer it again or bypass it. Block ordinary FM sends and rebinding; surface a terminal delivery error. The host owns process shutdown. |
+| Peer write failure | Retire the link, report uncertainty and retain the original peer obligation pending native revalidation or fencing. Do not infer peer death. |
+
+**ACK state is not attempt state.** Today's adapter sets `report_pending`
+and `notification_pending` before awaiting a write. Reserve provisional
+tracking before I/O so a matching applied ACK can arrive before local
+write observation. On write or ambiguity retain only the unacknowledged
+portion; do not recreate a cleared obligation. On proven non-submission
+remove only this attempt's reservation, preserving any earlier pending
+report or retry. ACK processing never resolves an uncertain transport
+attempt for handover in this profile.
+
+[furpc commitment rules](../transport/design/Furpc/Operations.md#observation-and-cancellation)
+apply. A typed `OneWayClient` future does not expose a native commitment
+observer. A cancelled wait, `Closed` or elapsed deadline cannot certify
+retraction. Treat unknown submission as ambiguous unless a preflight
+failure or native operation proves otherwise. Bound shutdown by one
+absolute deadline; report unresolved deliveries separately from physical
+application cleanup.
+
+### Delivery and recovery
+
+The configured profile retains unsent work. There is no public
+`drop_reply`, retarget or synthetic ACK operation.
+
+| Class | Who makes progress after loss? |
+|---|---|
+| `AddReplicaReply` | The FM can [regenerate eligible pending work][sf-pending]. A ready Primary can answer an exact `AddReplica` retry from committed state. The receiving FM still checks current intent, epoch, target lifetime and build state. |
+| `DoReconfigurationReply`, `ChangeConfiguration` | The FM may retry the request. The RA distinguishes continuation, completion and a recommendation to change the candidate. An epoch match alone is not success. |
+| `ReplicaUp`, service notifications and type status | Fube retains the native reporting stage, timers and retry rules. A matching applied ACK or native supersession clears the corresponding obligation, not a write. Route-dependent captures and report retries wait for an authorized FM; local cleanup timers do not. |
+| Other one-way actions, including load reports | Preserve existing handling. Do not infer a loss or retry policy from the word "report". |
+| Generation exchange and LFUM upload | Keep generation handling in ingress and `LfumUploadState` outside the offer queues. Preserve each upload's frozen body, original source, correlation and retry deadline. Only a matching current reply can advance send generation. |
+| Peer requests and replies | Native RA transitions and retries determine eligibility. A host can resolve only the exact RA-selected incarnation. |
+
+### FM owner change
+
+Keep [host authority](MinimalFmCluster.md#fm-authority-extension) distinct
+from native generation. `FmAuthority` checks must be bounded, nonblocking
+and safe to repeat under the admission lock. Publish policy changes through
+`with_generation_state`; never wait for discovery under that lock. An
+authorized candidate may negotiate, not issue ordinary commands. A host
+can require a new generation and [LFUM reconciliation](MinimalFmCluster.md#live-session-lfum-upload)
+on takeover. These are not gates on every live generation update or on
+the standalone runner.
+
+For a host requiring a drained predecessor, **draining is not revocation**.
+Use the following owner transitions. The host revalidates the exact grant,
+assignment and identities after each wait. A handover request alone does
+not extend the predecessor's authority.
+
+1. **Draining.** `begin_fm_drain` checks the expected binding and sets an
+   absolute deadline. Stop new FM intent and fresh route-dependent captures.
+   While still granted, send existing obligations and results of already
+   accepted work only to the predecessor. Allow their matching replies
+   and ACKs, needed retries, local callbacks and cleanup to progress. Do
+   not reuse the shutdown allow-list wholesale: it also permits deletion
+   and removal. Account for held input; never silently discard a frame
+   to pass the barrier. No traffic to the successor yet.
+2. **Fenced.** On revocation or link loss, or once the predecessor drains,
+   `revoke_fm` disables old ingress and sends and starts [link closure](#link-closure).
+   Settle attempts and collect again. Before connecting, `prepare_fm_rebind`
+   requires confirmed closure and the full initial drain below. It issues
+   a single-use permit bound to this owner, fenced ID and exact target
+   session. Loss alone does not forbid takeover if already drained.
+   If a required send or ACK cannot finish, refuse takeover.
+3. **Rebind.** `rebind_fm` checks the permit against the current transition,
+   recorded closure, installation predicate below and exact authorized
+   candidate. The permit is not a retained grant. The host must separately
+   establish its own drain and operation evidence. Recheck at installation,
+   not just before waiting for a connection. Reject stale grants or new
+   predecessor work without
+   consuming it. Reconnecting to the same FM also requires this barrier,
+   not a new RA generation.
+4. **Negotiating.** Allow only the approved generation and inventory
+   exchanges and any explicitly supported recovery replay. Keep ordinary
+   offers disabled. The host checks replay against committed intent;
+   the owner checks native admission.
+5. **Active.** `activate_fm` rechecks the current binding, native source
+   and host grant. The host requests activation only after its profile's
+   prerequisites succeed, including submission of any required exact
+   replay, not on `Retained`. A new socket alone never enables control.
+
+#### Initial drain and installation predicates
+
+**Initial drain and ordinary installation** require all of
+[`fm_quiescent`](../../crates/libs/fube-node/src/control/mod.rs), including
+empty FM and peer FIFOs. Also require no undrained command or effect
+receipts, active or uncertain attempts, generation exchanges, uploads or
+pending closure. Preserve the existing idle timer exemptions. The host
+accounts for held input and session tasks. Neither `execution_quiescent()`
+nor an empty offer list suffices. A delayed RAP callback or peer reply
+can still produce a result: require a committed outcome or explicitly
+supported continuation. Unknown evidence blocks the switch.
+
+**Activation continuation installation** is a separate predicate, not a
+relaxation of `fm_quiescent`. A [native activation retry](../../crates/libs/fube-ra/src/reconfiguration.rs)
+can refill the peer FIFO while the host connects. At a successful full
+initial drain, the owner may record the retained activation request,
+partition, epoch, exact replica and peer bindings, predecessor and
+authorized successor. Only for this transition:
+
+1. Freeze subsequent matching `PeerActivate` retries in FIFO order.
+   `admit_peer` may accept matching `ActivateReply` frames into a bounded
+   owner-held buffer with their original binding IDs, without submitting
+   them to the RA. Show both in `pending()`. Capacity refusal returns
+   `Retained`; host-held input still blocks installation.
+2. At installation require the recorded activation to remain current.
+   Check every ordinary drain condition **except** that the peer FIFO
+   may contain only these unattempted retries and the owner may hold only
+   these verified replies. Compare the full retry request and match replies
+   to expected peer, replica lifetime and unit. Any unrelated item, hidden
+   receipt, changed binding or predecessor FM result blocks installation.
+   Do not pop items to make the predicate pass.
+3. Keep the hold through negotiation and any `Retained` replay. After
+   successful submission of the exact `DoReconfiguration` replay and
+   `activate_fm`, revalidate each item against current native state and
+   its original peer binding before release. Never exempt an FM result.
+
+#### Link closure
+
+`revoke_fm` and `retire_peer_link` immediately fence the specified binding.
+The owner retains its exact `Link` and polls
+[`Link::closed(until)`](../../crates/libs/fube-node/src/control/wire.rs)
+through `next_event`, within the original deadline. Only success after
+[session shutdown](../../crates/libs/fube-node/src/control/wire/session.rs)
+records `Closed(binding_id)` in the owner. `retire()`, `!is_live()` and a
+host notification are not closure evidence. Dropping a waiter does not
+cancel the owned join. An error or timeout blocks reuse; a late completion
+for another ID cannot release the fence. Closure settles neither ambiguous
+sends nor semantic obligations.
+
+#### Recovery evidence
+
+Expose read-only native evidence where needed: the retained request,
+completion or recommendation, replica identities, roles, endpoints and
+available progress. For a completed promotion, the current epoch can
+belong to the swap rather than the earlier admission. Do not require the
+host to reconstruct this distinction from private stages. Missing history
+is not evidence of success.
+
+Provide bounded diagnostic snapshots of outstanding replies, including
+operation, scope, action kind, delivery state and matching native result.
+Include deferred and uncertain items, not just eligible offers.
+Observations are not authority to retire a reply.
+
+A drain is not proof of origin. `Dispatched` does not identify an FM
+session, and `fm_session()` at collection time cannot identify who caused
+a delayed result. If a later design requires retiring an unsent result by
+origin, capture source, generation and link lifetime at **command admission**
+and prove the association through peer and RAP completion. Until then
+refuse that operation. Do not tag every RA effect for this host policy.
+
+### Peer link registration and replacement
+
+`register_peer` accepts a live peer-role link for the configured local
+Node and exact remote `NodeInstance`, only in a vacant slot. Reject a
+second live link even if both endpoints match. `retire_peer_link` checks
+the expected ID and disables claims and ingress before starting closure.
+For a host that permits same-incarnation reconnect, require confirmed
+closure, settled attempts and a fresh grant before issuing a new ID.
+Recheck native eligibility for unsent work; never replay an ambiguous
+attempt or relabel a retained frame. Retiring a link does not retire the
+peer incarnation.
+
+Changing the incarnation requires additional steps:
+
+1. **Host:** prove predecessor termination, authorize an exact replacement
+   and verify the removal epoch. Freeze traffic for the slot, request
+   retirement of any old link and account for retained frames, commands
+   and attempts. Neither socket closure nor address reuse proves termination.
+2. **Owner:** in one non-awaiting `replace_peer_after_fencing` call, reject
+   an unclosed predecessor link or active attempt, validate the replacement
+   placement and prepare the new ingress mapping. Reserve the retired
+   identity slot before calling the [RA replacement operation](../../crates/libs/fube-ra/src/peer.rs).
+   The RA checks outstanding work and requires completed configuration
+   with the old peer down or removed. On refusal leave the queues and
+   binding unchanged. On success install the fence, retire unsent work
+   for exactly that incarnation and publish the prepared ingress mapping
+   without another fallible step. Ignore late effects for the fenced peer
+   while still accounting for original command receipts.
+3. **Host:** keep the slot disabled while awaiting
+   [target replacement](../../crates/libs/fube-node/src/control/wire/targets.rs).
+   Recheck the assignment and call `register_peer` for the new incarnation.
+   Failure or cancellation after the RA changes is terminal; never resume
+   with mixed bindings or redirect old work.
+
+Retry transient RA capacity refusal only within the original deadline.
+The current 64-entry retired-peer limit is not transient. Report exhaustion
+before mutation; pruning requires proof that no old work can reappear.
+
+## Implementation and acceptance
+
+1. **Extract the native core.** Move ordered action accounting, native
+   eligibility, timer and ACK state behind `Adapter`. Keep links, physical
+   attempts and handover policy in the configured profile. Run existing
+   cluster and runner scenarios unchanged. If an `Adapter::advance` waiter
+   is dropped, the next call must settle the existing attempt before
+   starting another. Separately implement and test behavior changes:
+   command-batch error handling, exact peer generation selection and the
+   unreachable `ChangeConfiguration` check nested under
+   `DoReconfigurationReply`. A recommendation is not a completion.
+2. **Expose the configured profile.** Use real local execution with a
+   deterministic transport fixture, then real links. Exercise the
+   replacement build sequence and the failure cases below.
+3. **Qualify lost build replies separately.** Interrupt copy across FM
+   replacement, lose or duplicate the result, and prove one completed copy,
+   no second allocation and no admission from stale evidence. Prefer
+   regeneration over explicit queue retirement if the receiver and retry
+   path can demonstrate convergence. Test configuration and promotion
+   independently: retiring a late reply cannot reverse a handover already
+   refused during final RAP completion.
+
+### Native core acceptance cases
+
+Exercise the core without Kubernetes or physical `Link` objects. These
+are Fube's acceptance criteria, independent of downstream adoption.
+
+| Case | Required result |
+|---|---|
+| One committed sequence contains local, peer and manager work | Observe ordered handoff, even across queues. Delay one write and allow unrelated entities to progress. An abandoned transition releases no actions. |
+| FM and FMM messages share a generation number | Preserve the domain. Reject unsupported FMM traffic without changing ordinary FM state or issuing a send. |
+| Unsupported multi-entity report | Refuse before transfer; never silently process only the first entity. Before enabling batches, qualify mixed normal/dropped entries, final upload, partial ACK and superseded sequence numbers. |
+| Frozen logical request, two simulated attempts | Preserve the body and operation ID, use distinct correlation contexts and reject a late first response as completion of the second. |
+| One-way routing loss versus configured deferral | A simulated routing loss does not clear a native obligation. The configured profile retains an unsent action and admits no host-directed discard. |
+
+### Controlled Node acceptance cases
+
+| Interruption | Required result |
+|---|---|
+| Full mixed batch with a failed command before a tracked ACK | Report the error and process every receipt once. Only the matching applied ACK clears work. |
+| Missing FM or peer at a FIFO head | Preserve order and bounds. Other collected queues and cleanup timers get turns; drain succeeds or reports the blocker by its deadline. |
+| Revoke after a pending poll, cancel the waiter, inject late completion | No second send. Uncertain FM work blocks even a same-incarnation reconnect. Reject wrong-link and duplicate completions. |
+| ACK before write observation; proven refusal of a retry | Do not resurrect cleared work or erase an older obligation. No new ACK debt for an unsent report. |
+| Delay a proposal decision, then its reply write | An update cannot overtake the decision. Once `proposed` is recorded, the pending write does not block the update or cause a second decision. |
+| Retained generation update while LFUM capacity is full | Prior uploads can complete independently. Retry the intact input before a later proposal; preserve proposal correlation and reject routing. |
+| Handover with queued reply and outstanding report | A still-authorized predecessor can receive the reply and return the ACK. Loss before clearance blocks; a drained loss permits negotiation. A predecessor FM result during connection setup fails the final check. |
+| Activation retry during successor connection | Ordinary quiescence stays false. Only the recorded continuation passes installation. A mixed FIFO or changed peer fails without consuming work. Hold through `Retained` until exact replay submission and activation. |
+| Retire FM link and cancel the closure waiter | Rebinding fails until the original join succeeds. Timeout, another binding's completion and `!is_live()` are insufficient. |
+| Two peer links for the same incarnation | Reject a second registration and frames from the unregistered link. After reconnect reject the old ID for sends and old frames even under the new ID. |
+| Same-address peer replacement | Reject old frames and receipts as successor evidence. Exercise outstanding RA work, fence exhaustion and cancellation mid-rebind. |
+| Receive or link generation ahead of send | Distinguish the current monotonic link behavior from the separately qualified RA send header. |
+
+For the initial profile, [Fube's exact `AddReplica` replay](../../crates/libs/fube-ra/src/peer.rs)
+is sufficient. [Native SF][sf-build] can answer from the current ready
+replica for the same instance after admission and service-description
+processing, without comparing the entire original request. Widening the
+accepted differences requires a separate `fube-ra` change with positive
+and stale-request cases, not a dispatcher rewrite of the request.
+
+## Downstream integration: Kuberic
+
+[youyuanwu/kuberic#238](https://github.com/youyuanwu/kuberic/pull/238)
+is a use case for `ControlledNode`, not the specification for the core.
+Kuberic adapts its drive loop to Fube's offers, admission results, binding
+IDs and completion evidence. It owns Kubernetes observation, validated
+assignments, FM discovery, its successor grant and recovery probe, and
+supervision of the disposable process pair. A watch event is not an RA
+command. No Kubernetes dependency or per-action API call belongs in Fube.
+
+Kuberic derives `offline_reply` and queue counts from bounded observations;
+these are not Fube API fields or proof of origin. If Fube cannot establish
+the evidence required for a recovery case, Kuberic must refuse it. New
+native behavior needs separate Fube qualification, not a host override.
+Downstream process and KinD scenarios should preserve exact completed-build
+replay, activation replay ordering and refusal of active-copy and late-reply
+takeover. Revoking a grant during a wait must prevent successor dispatch.
+
+[sf-actions]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/ra/Infrastructure.SendMessageActions.h#L14-L88
+[sf-generation]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/ra/GenerationStateManager.cpp#L23-L41
+[sf-batch]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/ra/Communication.FMMessageBuilder.cpp#L48-L86
+[sf-sequence]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/ra/MessageRetry.FMMessagePendingEntityList.cpp#L137-L183
+[sf-order]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/ra/Infrastructure.StateMachineActionQueue.cpp#L21-L53
+[sf-upload]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/common/RALFUMUploadOperation.cpp#L14-L40
+[sf-request]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/common/SendReceiveToFMOperation.cpp#L34-L141
+[sf-peer]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/FederationWrapper.cpp#L199-L229
+[sf-routing]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/FederationWrapper.cpp#L31-L105
+[sf-pending]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/fm/PendingTask.cpp#L131-L171
+[sf-build]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/ra/ReconfigurationAgent.cpp#L1848-L1936
