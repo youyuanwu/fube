@@ -222,19 +222,100 @@ dedicated completion. A full shared log retries while the dedicated write
 is outstanding. A shared I/O failure disables
 staging; a dedicated failure fences the stream even after a shared success.
 
-`drain()` waits for submitted work and reports late dedicated failures.
-Reads queue behind dedicated writes. Drop joins the workers but does not
-flush buffered bytes. `configure_writes_to_only_dedicated_log()` and
+`drain()` flushes submitted work and reports late dedicated failures.
+Reads can use pending dedicated blocks up to the published marker. Drop
+flushes submitted blocks and joins the workers but does not seal buffered
+bytes. `configure_writes_to_only_dedicated_log()` and
 `configure_writes_to_shared_and_dedicated_log()` drain before switching
 subsequent writes. Dedicated-only routing does not delete the shared stream.
 
 Shared records retire only after their dedicated writes complete. If
 staging has advanced, the latest version's completion retires the batch.
 The shared writer reserves checkpoint space for every nonempty stream.
-Unlike native coalescing, each sealed logical block has its own dedicated
-write. [Worker tests](../../crates/libs/fube-log/src/writer/overlay/write/tests.rs)
+[Worker tests](../../crates/libs/fube-log/src/writer/overlay/write/tests.rs)
 exercise both completion orders, process exit with dedicated writes pending,
 write failures, routing changes, tail cuts and shared-log exhaustion.
+
+### Dedicated write coalescing
+
+The live [dedicated worker](../../crates/libs/fube-log/src/writer/overlay/write/coalesce.rs)
+combines contiguous blocks with consecutive operation IDs. The shared log
+still receives each sealed block. As in OpenSF `da1d4462`
+`ktlshim/coalescerecords.cpp`, the dedicated record starts at the first ASN,
+carries the last completed operation ID and published head, and rebases the
+latest marker relative to the combined data. Unmarked bytes after the
+marker do not advance the recovered tail. Padding is added only after
+combining payloads. A crash after dedicated sync can leave multiple shared
+blocks covered by one dedicated version; reconciliation skips those blocks
+and copies any newer shared suffix.
+
+The first write and dedicated-only writes go directly to disk. A tail cut
+drains earlier blocks **before** staging the cut. A full or failed shared
+path requests a dedicated flush; Fube also requests one after three seconds
+without a completion. The idle timer uses the `inc/ktllogger.h` defaults
+(60 seconds idle, 10-second pressure checks). Each write retains its
+outstanding-byte charge through dedicated completion. Failed batches fence
+the stream without retiring their shared data.
+
+`disable_coalescing_writes()` and `enable_coalescing_writes()` mirror the
+KTL stream controls. Disabling forces every subsequent append to flush,
+including any pending prefix on the first such append. Neither call drains
+the batch itself or changes routing. Use `drain()` for a completion barrier.
+
+Dedicated batches grow from inline metadata in 64 KiB I/O extents, with
+space reserved for both RVD checkpoints. If a write crosses the maximum
+record size, the prefix fills the current record. Its version, head and
+marker still describe the last **complete** operation. The next record
+starts at the first uncopied byte. Live reads can use the original staged
+block, but only syncing the suffix releases that operation's byte charge.
+
+On restart, a prefix alone does not prove completion: recovery replays the
+whole staged operation at its original ASN. If the continuation also synced,
+recovery checks its bytes and marker against the shared write rather than
+inserting an overlapping record. A head change can already have removed
+the prefix; in that case recovery checks the retained suffix.
+[Process-exit tests](../../crates/libs/fube-log/src/writer/overlay/write/tests.rs)
+cover these cases and a continuation combined with a later operation.
+
+Fube limits each batch to 1,024 writes to bound completion state. These
+Rust file tests do not establish identical physical packing or native KTL
+mounting.
+
+### Coalescing memory pressure
+
+Live streams share `WriteBufferPool::process_default()` across containers.
+The Linux KTL defaults are an **8 GiB budget**, no maximum, 1 MiB growth
+per open stream and a five-minute allocation timeout. This does not
+preallocate memory. A stream adds its full increment only if it fits the
+maximum and removes only that increment on close. Shrinking the limit
+does not revoke existing reservations.
+
+For a separate manager budget, create an `Arc<WriteBufferPool>` with
+`WriteBufferPool::new(MemoryThrottleLimits { .. })` and pass clones to
+`SharedLog::set_write_buffer_pool` or `OverlayLog::set_write_buffer_pool`
+before opening live streams. Replacing a pool with active streams returns
+`WouldBlock`. Limits are in bytes; `None` represents no limit. The minimum
+is 16 MiB or unlimited. Per-stream growth can be zero or at least 1 MiB.
+Allocation timeout is in milliseconds (zero waits indefinitely, maximum
+one hour). The periodic flush time and timer interval are in seconds,
+respectively 15-300 and 1-60. The pool is not persisted in the catalog.
+
+As in `OverlayStream::OnStartAllocateBuffer`, each nonempty write reserves
+its payload rounded up to 64 KiB **before either path receives it**, even
+in dedicated-only mode. Direct writes and writes fitting existing space
+return the speculative reservation immediately. An extent used to grow
+a batch stays charged until completion, including across a split. Requests
+larger than the effective budget fail with `InvalidInput`. Otherwise the
+[allocator](../../crates/libs/fube-log/src/writer/overlay/memory.rs)
+waits in strict FIFO order without holding the container lock. A timeout
+returns `TimedOut` without staging the write.
+
+`pool.query_memory_throttle_usage()` reports the limits, effective budget,
+outstanding reservations and whether allocations are waiting. This counts
+coalescing I/O reservations, not Rust heap usage or kernel-pinned memory.
+While requests wait, the periodic pressure check flushes pending batches
+across the pool. A batch with less than 32 bytes left can flush early.
+This is separate from shared-ring usage and per-stream outstanding bytes.
 
 ### Shared pressure and reclamation
 
@@ -257,9 +338,9 @@ one write can proceed rather than waiting indefinitely. A stream at its own
 byte cap does not stall other streams. On `StorageFull`, the shared worker
 retries at three-second intervals until the dedicated operation finishes.
 
-Native accelerated flushing targets the stream holding the oldest physical
-record. Fube already submits dedicated blocks immediately, without a
-coalescing timer. Above the native 70% active threshold, a retirement
+Shared admission pressure requests a flush from the stream holding the
+oldest staged record. A per-stream byte limit targets that stream instead.
+Above the native 70% active threshold, a retirement
 checkpoint also releases the last empty checkpoints of fully drained
 siblings. It publishes their native `LowestLsn == HighestLsn == NextLsn`
 extents before removing those pins from memory. A stream with staged

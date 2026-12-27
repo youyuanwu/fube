@@ -3,18 +3,24 @@
 
 //! OverlayStream::ShouldSendToSharedStream and ProcessWriteCompletion.
 
-use super::{Arc, Result, RvdWriter, SharedLog, Uuid, WriteMode, LOGICAL_STREAM};
-use crate::{ErrorKind, UserRecord, BLOCK};
+use super::{
+    memory::StreamBudget, Arc, Result, RvdWriter, SharedLog, Uuid, WriteMode, LOGICAL_STREAM,
+};
+use crate::{logical::BlockHeader, ErrorKind, UserRecord, BLOCK};
 use std::{
     sync::{mpsc, OnceLock},
     thread,
     time::Duration,
 };
 
+mod coalesce;
+use coalesce::{Dedicated, Write};
+
 #[cfg(test)]
 mod tests;
 
 type Job<T> = Box<dyn FnOnce(&mut T) + Send>;
+type Jobs<T> = mpsc::Receiver<Option<Job<T>>>;
 
 struct Worker<T> {
     queue: mpsc::SyncSender<Option<Job<T>>>,
@@ -22,12 +28,10 @@ struct Worker<T> {
 }
 
 impl<T: Send + 'static> Worker<T> {
-    fn start(name: &str, mut state: T) -> Result<Self> {
+    fn start(name: &str, mut state: T, run: fn(&mut T, Jobs<T>)) -> Result<Self> {
         let (queue, jobs) = mpsc::sync_channel::<Option<Job<T>>>(2);
         let thread = thread::Builder::new().name(name.into()).spawn(move || {
-            while let Ok(Some(job)) = jobs.recv() {
-                job(&mut state);
-            }
+            run(&mut state, jobs);
             state
         })?;
         Ok(Self {
@@ -60,8 +64,8 @@ impl<T: Send + 'static> Worker<T> {
 }
 
 struct Block {
-    asn: u64,
-    version: u64,
+    header: BlockHeader,
+    size: usize,
     metadata: Vec<u8>,
     io: Vec<u8>,
 }
@@ -71,13 +75,28 @@ impl Block {
         writer
             .append_record(
                 (id, LOGICAL_STREAM),
-                self.asn,
-                self.version,
+                self.header.asn,
+                self.header.version,
                 &self.metadata,
                 &self.io,
                 mode,
             )
             .map(|_| ())
+    }
+}
+
+enum Notice {
+    Flush,
+    Done(Result<()>),
+}
+
+pub(super) struct Flusher(mpsc::SyncSender<Option<Job<Dedicated>>>);
+
+impl Flusher {
+    pub(super) fn request(&self) {
+        // Admission holds the container lock. A full queue already has work
+        // that will observe the waiting writers; never block the worker here.
+        let _ = self.0.try_send(Some(Box::new(Dedicated::flush)));
     }
 }
 
@@ -87,7 +106,13 @@ struct Staging {
 }
 
 impl Staging {
-    fn stage(&mut self, id: Uuid, block: &Block, dedicated: mpsc::Receiver<()>) -> Result<bool> {
+    fn stage(
+        &mut self,
+        id: Uuid,
+        block: &Block,
+        dedicated: mpsc::Receiver<()>,
+        complete: &mpsc::Sender<Notice>,
+    ) -> Result<bool> {
         if self.disabled {
             return Ok(false);
         }
@@ -102,7 +127,7 @@ impl Staging {
             if block.io.len() + BLOCK > shared.writer.geometry().max_record_size as usize
                 || stream
                     .trim
-                    .is_some_and(|trim| block.asn <= trim.through_asn)
+                    .is_some_and(|trim| block.header.asn <= trim.through_asn)
             {
                 return Ok(false);
             }
@@ -111,6 +136,7 @@ impl Staging {
                 Ok(()) => return Ok(true),
                 Err(error) if error.kind() == ErrorKind::StorageFull => {
                     drop(shared);
+                    let _ = complete.send(Notice::Flush);
                     // SharedLogFullTimerWaitCompletion: retry only while the
                     // dedicated write is outstanding. Never sleep under the lock.
                     if !matches!(
@@ -133,16 +159,21 @@ pub(crate) struct OverlayWriter {
     id: Uuid,
     log: SharedLog,
     shared: Worker<Staging>,
-    dedicated: Worker<RvdWriter>,
+    dedicated: Worker<Dedicated>,
+    budget: StreamBudget,
     failure: Arc<OnceLock<ErrorKind>>,
     pub(crate) throttle: Option<u64>,
     first: bool,
     pub(crate) dedicated_only: bool,
+    pub(crate) coalescing: bool,
 }
 
 impl OverlayWriter {
     pub(crate) fn start(log: &SharedLog, id: Uuid, dedicated: RvdWriter) -> Result<Self> {
         let mut container = log.lock()?;
+        if container.active.contains_key(&id) {
+            return Err(ErrorKind::WouldBlock.into());
+        }
         let handle = || SharedLog {
             inner: log.inner.clone(),
         };
@@ -152,20 +183,39 @@ impl OverlayWriter {
                 log: handle(),
                 disabled: false,
             },
+            |state, jobs| {
+                while let Ok(Some(job)) = jobs.recv() {
+                    job(state);
+                }
+            },
         )?;
-        let dedicated = Worker::start("ktl-dedicated", dedicated)?;
-        if !container.active.insert(id) {
-            return Err(ErrorKind::WouldBlock.into());
-        }
+        let failure = Arc::default();
+        let budget = container.pool.open();
+        let dedicated = Worker::start(
+            "ktl-dedicated",
+            Dedicated::new(
+                dedicated,
+                id,
+                handle(),
+                Arc::clone(&failure),
+                budget.pool.clone(),
+            ),
+            Dedicated::run,
+        )?;
+        container
+            .active
+            .insert(id, Flusher(dedicated.queue.clone()));
         Ok(Self {
             id,
             log: handle(),
             shared,
             dedicated,
-            failure: Arc::default(),
+            budget,
+            failure,
             throttle: None,
             first: true,
             dedicated_only: false,
+            coalescing: true,
         })
     }
 
@@ -175,14 +225,16 @@ impl OverlayWriter {
 
     pub(crate) fn write(
         &mut self,
-        asn: u64,
-        version: u64,
+        header: BlockHeader,
         metadata: &[u8],
         io: &[u8],
         new_head: Option<u64>,
         size: usize,
     ) -> Result<()> {
         self.check_failure()?;
+        if size == 0 {
+            self.drain()?;
+        }
         let permit = if self.dedicated_only {
             None
         } else {
@@ -190,9 +242,12 @@ impl OverlayWriter {
             self.check_failure()?;
             Some(permit)
         };
+        // Throttle before either path can acknowledge this operation.
+        let allocation = self.budget.pool.reserve(size)?;
+        self.check_failure()?;
         let block = Arc::new(Block {
-            asn,
-            version,
+            header,
+            size,
             metadata: metadata.to_vec(),
             io: io.to_vec(),
         });
@@ -209,51 +264,53 @@ impl OverlayWriter {
             let block = block.clone();
             let complete = complete.clone();
             self.shared.submit(move |worker| {
-                let written = worker.stage(id, &block, completed).unwrap_or(false);
-                if written && !wait_both {
-                    let _ = complete.send(Ok(()));
+                let written = worker
+                    .stage(id, &block, completed, &complete)
+                    .unwrap_or(false);
+                if !wait_both {
+                    let _ = complete.send(if written {
+                        Notice::Done(Ok(()))
+                    } else {
+                        Notice::Flush
+                    });
                 }
                 let _ = done.send(written);
             })?;
             (Some(result), Some(dedicated_done))
         };
-        let failure = self.failure.clone();
-        let log = self.log.inner.clone();
-        self.dedicated.submit(move |writer| {
-            let _permit = permit;
-            let result = match failure.get() {
-                Some(&kind) => Err(kind.into()),
-                None => block.append(writer, id, WriteMode::Logical { new_head }),
-            };
-            drop(dedicated_done);
-            if let Err(error) = result {
-                let _ = failure.set(error.kind());
-                let _ = complete.send(Err(error));
-                return;
-            }
-            if !wait_both {
-                let _ = complete.send(Ok(()));
-            }
-            let written = staged.is_some_and(|rx| rx.recv().unwrap_or(false));
-            if wait_both {
-                let _ = complete.send(Ok(()));
-            }
-            // Both queues are ordered. If staging has run ahead, leave the
-            // whole batch for the dedicated completion of its newest write.
-            if !written {
-                return;
-            }
-            let Ok(mut shared) = log.lock() else { return };
-            // Shared cleanup cannot revoke dedicated durability. On an
-            // uncertain I/O outcome persist/reclaim fences the shared writer.
-            let _ = shared.retire_completed(id, version);
-        })?;
+        let write = Write {
+            block,
+            new_head,
+            wait_both,
+            force_flush: !self.coalescing,
+            staged,
+            dedicated_done,
+            complete,
+            allocation,
+            _permit: permit,
+        };
+        self.dedicated.submit(move |worker| worker.push(write))?;
         self.first = false;
-        receipt.recv().map_err(|_| ErrorKind::BrokenPipe)?
+        // A delayed or failed shared path must not make the caller wait for
+        // the idle timer. Request one flush, then wait for either durable path.
+        match receipt.recv_timeout(Duration::from_secs(3)) {
+            Ok(Notice::Done(result)) => return result,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(ErrorKind::BrokenPipe.into()),
+            _ => self.dedicated.submit(Dedicated::flush)?,
+        }
+        for notice in receipt {
+            if let Notice::Done(result) = notice {
+                return result;
+            }
+        }
+        Err(ErrorKind::BrokenPipe.into())
     }
 
     pub(crate) fn drain(&self) -> Result<()> {
-        self.dedicated.call(|_| Ok(()))?;
+        self.dedicated.call(|worker| {
+            worker.flush();
+            Ok(())
+        })?;
         self.check_failure()
     }
 
@@ -261,25 +318,19 @@ impl OverlayWriter {
         self.drain()?;
         self.dedicated
             .stop()
+            .map(|worker| worker.writer)
             .ok_or_else(|| ErrorKind::BrokenPipe.into())
     }
 
     pub(crate) fn logical_block(&self, asn: u64) -> Result<(UserRecord, Option<u64>)> {
-        let id = self.id;
-        let failure = self.failure.clone();
-        self.dedicated.call(move |writer| {
-            if let Some(&kind) = failure.get() {
-                return Err(kind.into());
-            }
-            writer.logical_block(id, asn)
-        })
+        self.dedicated.call(move |worker| worker.read(asn))
     }
 }
 
 impl Drop for OverlayWriter {
     fn drop(&mut self) {
-        self.shared.stop();
         self.dedicated.stop();
+        self.shared.stop();
         if let Ok(mut shared) = self.log.lock() {
             shared.active.remove(&self.id);
         }

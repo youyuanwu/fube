@@ -8,7 +8,9 @@ mod overlay;
 mod resume;
 
 pub(super) use overlay::OverlayWriter;
-pub use overlay::{OverlayLog, SharedLog};
+pub use overlay::{
+    MemoryThrottleLimits, MemoryThrottleUsage, OverlayLog, SharedLog, WriteBufferPool,
+};
 
 use super::{
     crc64,

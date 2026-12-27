@@ -8,16 +8,18 @@ use crate::{
     invalid, logical::LogicalBlock, ErrorKind, Geometry, LogicalLogWriter, Path, Result, Uuid,
 };
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     ops::Bound::{Excluded, Unbounded},
     sync::{Arc, Mutex, MutexGuard},
 };
 
 mod lifecycle;
 mod mbinfo;
+mod memory;
 mod pressure;
 mod write;
 pub use lifecycle::OverlayLog;
+pub use memory::{MemoryThrottleLimits, MemoryThrottleUsage, WriteBufferPool};
 pub(crate) use write::OverlayWriter;
 
 const SHARED_TYPE: &str = "Winfab Logical Log";
@@ -30,11 +32,65 @@ pub struct SharedLog {
 
 struct SharedContainer {
     writer: RvdWriter,
-    active: HashSet<Uuid>,
+    active: HashMap<Uuid, write::Flusher>,
+    pool: Arc<WriteBufferPool>,
     pressure: pressure::Pressure,
 }
 
 impl RvdWriter {
+    // A full dedicated block can contain bytes from the next operation
+    // without advancing its version. Only a matching continuation proves
+    // the whole staged operation made it to disk.
+    fn covers_split(
+        &self,
+        previous: Option<&LogicalBlock>,
+        staged: &LogicalBlock,
+        version: u64,
+    ) -> Result<bool> {
+        let stream = &self.streams[0];
+        let boundary = if let Some(previous) = previous {
+            previous.start + previous.data.len() as u64
+        } else if stream.trim.is_some_and(|trim| trim.through_asn != 0) {
+            // Publishing the new head can remove the entire prefix record
+            // before shared retirement. Its ASN alone is not its byte end.
+            let Some((&first, _)) = stream.asns.first_key_value() else {
+                return Ok(false);
+            };
+            first - 1
+        } else {
+            return Ok(false);
+        };
+        if boundary <= staged.start {
+            return Ok(false);
+        }
+        let Some(&(completed, _)) = stream.asns.get(&(boundary + 1)) else {
+            return Ok(false);
+        };
+        if boundary >= staged.start + staged.data.len() as u64 {
+            return Ok(previous.is_none() && completed > version);
+        }
+        if completed < version {
+            return Ok(false);
+        }
+        let next = LogicalBlock::decode(self.logical_block(stream.id, boundary + 1)?.0, stream.id)?;
+        let split = (boundary - staged.start) as usize;
+        let (prefix, suffix) = staged.data.split_at(split);
+        let marker = staged.marker.map(|m| u64::from(m) + staged.start);
+        let persisted = next.marker.map(|m| u64::from(m) + next.start);
+        let metadata_matches = if completed == version {
+            marker == persisted && staged.head == next.head
+        } else {
+            marker <= persisted && staged.head <= next.head
+        };
+        if previous.is_some_and(|p| !p.data.ends_with(prefix))
+            || !next.data.starts_with(suffix)
+            || !metadata_matches
+        {
+            return Err(invalid("conflicting split KTL overlay record"));
+        }
+        Ok(true)
+    }
+
     /// Bind a dedicated container whose filenames are managed by the caller.
     /// For an existing stream reconcile before exposing its logical history.
     /// A fresh container registers its matching stream on creation.
@@ -132,7 +188,8 @@ impl SharedLog {
         Self {
             inner: Arc::new(Mutex::new(SharedContainer {
                 writer,
-                active: HashSet::new(),
+                active: HashMap::new(),
+                pool: WriteBufferPool::process_default(),
                 pressure: pressure::Pressure::default(),
             })),
         }
@@ -140,6 +197,16 @@ impl SharedLog {
 
     fn lock(&self) -> Result<MutexGuard<'_, SharedContainer>> {
         self.inner.lock().map_err(|_| ErrorKind::BrokenPipe.into())
+    }
+
+    /// Assign a manager's coalescing pool before opening live streams.
+    pub fn set_write_buffer_pool(&self, pool: Arc<WriteBufferPool>) -> Result<()> {
+        let mut shared = self.lock()?;
+        if !shared.active.is_empty() {
+            return Err(ErrorKind::WouldBlock.into());
+        }
+        shared.pool = pool;
+        Ok(())
     }
 
     /// Create a sparse shared container; never replace an existing file.
@@ -213,7 +280,7 @@ impl SharedLog {
 
     fn delete_shared_stream(&self, id: Uuid) -> Result<()> {
         let mut shared = self.lock()?;
-        if shared.active.contains(&id) {
+        if shared.active.contains_key(&id) {
             return Err(ErrorKind::WouldBlock.into());
         }
         let writer = &mut shared.writer;
@@ -284,7 +351,7 @@ impl SharedContainer {
 
     fn recover_stream(&mut self, id: Uuid, mut dedicated: RvdWriter) -> Result<RvdWriter> {
         self.writer.check_writer()?;
-        if self.active.contains(&id) {
+        if self.active.contains_key(&id) {
             return Err(ErrorKind::WouldBlock.into());
         }
         let slot = self
@@ -330,6 +397,7 @@ impl SharedContainer {
         let mut dest = target.asns.iter().peekable();
         let mut copy = Vec::new();
         let mut highest = 0;
+        let mut covering: Option<LogicalBlock> = None;
         let mut first = None;
         let mut end = None;
         let mut head = 0;
@@ -352,16 +420,27 @@ impl SharedContainer {
             if version == 0 {
                 return Err(invalid("invalid KTL overlay operation ID"));
             }
-            // A newer operation at a lower ASN has overwritten this suffix.
-            if version <= highest {
-                continue;
-            }
-            highest = version;
             let read =
                 |writer: &RvdWriter| LogicalBlock::decode(writer.logical_block(id, asn)?.0, id);
+            // A coalesced dedicated record starts at an earlier ASN but
+            // shares its version with the final completed source operation.
+            if version <= highest {
+                if let Some(batch) = covering.as_ref().filter(|_| staged == Some(highest)) {
+                    if !batch.covers_final_write(&read(&self.writer)?) {
+                        return Err(invalid("conflicting coalesced KTL overlay record"));
+                    }
+                }
+                continue;
+            }
             let block = if staged > persisted {
+                let block = read(&self.writer)?;
+                if (highest == 0 || version == highest + 1)
+                    && dedicated.covers_split(covering.as_ref(), &block, version)?
+                {
+                    continue;
+                }
                 copy.push(asn);
-                read(&self.writer)?
+                block
             } else {
                 let block = read(dedicated)?;
                 if staged == persisted && read(&self.writer)? != block {
@@ -369,6 +448,7 @@ impl SharedContainer {
                 }
                 block
             };
+            highest = version;
             first.get_or_insert(block.start);
             if end.is_some_and(|end| block.start > end) {
                 return Err(invalid("gap in KTL overlay stream"));
@@ -381,6 +461,7 @@ impl SharedContainer {
             } else {
                 unmarked.get_or_insert(block.start);
             }
+            covering = (persisted == Some(version) && source.peek().is_some()).then_some(block);
         }
         if first.unwrap_or(0) > head || head > tail || unmarked.is_some_and(|start| start < tail) {
             return Err(invalid("invalid KTL overlay recovery boundary"));
