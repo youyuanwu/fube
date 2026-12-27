@@ -111,8 +111,11 @@ impl Core {
     }
 
     pub fn fm_quiescent(&self, node: &Node) -> bool {
+        self.peer_replies.is_empty() && self.drained_except_peer_replies(node)
+    }
+
+    pub fn drained_except_peer_replies(&self, node: &Node) -> bool {
         self.replies.is_empty()
-            && self.peer_replies.is_empty()
             && self.peer_commands.is_empty()
             && self.acknowledgements.is_empty()
             && self.status_capture.is_none()
@@ -494,11 +497,110 @@ impl Core {
         now: Instant,
         fm_available: bool,
     ) -> Result<Option<(ActionId, &ra::Effect)>> {
-        let index = self.select_work(node, now, fm_available)?;
-        Ok(index.map(|index| {
-            let item = &self.escrow[index];
-            (item.id, &item.original.effect)
-        }))
+        let index = self.select_work(node, now, fm_available, true)?;
+        index.map(|i| self.reserve_work(i)).transpose()
+    }
+
+    fn reserve_work(&mut self, index: usize) -> Result<(ActionId, &ra::Effect)> {
+        let item = &self.escrow[index];
+        match &item.original.effect {
+            ra::Effect::ServiceTypeWorkCaptured {
+                body: Some(body), ..
+            } => {
+                if self
+                    .notification_pending
+                    .as_ref()
+                    .is_some_and(|prior| prior != body.as_ref())
+                {
+                    return Err(
+                        "unsupported replaced notification remains semantically pending".into(),
+                    );
+                }
+                self.notification_pending = Some((**body).clone());
+            }
+            ra::Effect::ReplicaUp(body) => self.report_pending = Some((**body).clone()),
+            _ => {}
+        }
+        Ok((item.id, &item.original.effect))
+    }
+
+    pub fn advance_local(
+        &mut self,
+        node: &mut Node,
+        now: Instant,
+        fm_available: bool,
+        capture_status: bool,
+    ) -> Result<()> {
+        self.advance_timers(node, now, capture_status)?;
+        self.select_work(node, now, fm_available, false)?;
+        Ok(())
+    }
+
+    fn report_blocked(&self, entity: ra::EntityId) -> bool {
+        self.escrow.iter().any(|item| {
+            item.original.entity == entity
+                && matches!(item.original.effect, ra::Effect::RequestReportRetry)
+                && item.submitted.is_some()
+                && !item.sent
+        })
+    }
+
+    pub fn offers(&self, node: &Node, now: Instant) -> Vec<PendingAction> {
+        let mut offers = Vec::with_capacity(3);
+        for (queue, obsolete) in [
+            (
+                &self.replies,
+                eligibility::fm_obsolete as fn(&Node, &ra::Dispatched) -> bool,
+            ),
+            (&self.peer_replies, eligibility::peer_obsolete),
+        ] {
+            if queue.front().is_some_and(|head| !obsolete(node, head)) {
+                offers.extend(queue.pending().take(1));
+            }
+        }
+        if let Some(action) = self.escrow.iter().find_map(|item| {
+            if item.submitted.is_some() || item.sent || item.due > now {
+                return None;
+            }
+            if let ra::Effect::ReplicaUp(body) = &item.original.effect {
+                let entity = item.original.entity;
+                if node.pending_commands() != 0
+                    || self.report_blocked(entity)
+                    || !current_report(node, entity, body)
+                {
+                    return None;
+                }
+            }
+            PendingAction::describe(item.id, &item.original)
+        }) {
+            offers.push(action);
+        }
+        offers.sort_unstable_by_key(|action| action.id);
+        offers
+    }
+
+    pub fn claim(&self, node: &Node, id: ActionId, now: Instant) -> Result<&ra::Effect> {
+        if !self.offers(node, now).iter().any(|offer| offer.id == id) {
+            return Err("action is not eligible".into());
+        }
+        if self.replies.front_id() == Some(id) {
+            return Ok(&self.replies[0].effect);
+        }
+        if self.peer_replies.front_id() == Some(id) {
+            return Ok(&self.peer_replies[0].effect);
+        }
+        self.escrow
+            .iter()
+            .find(|item| item.id == id)
+            .map(|item| &item.original.effect)
+            .ok_or_else(|| "unknown action".into())
+    }
+
+    pub fn reserve_delivery(&mut self, id: ActionId) -> Result<()> {
+        if let Some(index) = self.escrow.iter().position(|item| item.id == id) {
+            self.reserve_work(index)?;
+        }
+        Ok(())
     }
 
     fn select_work(
@@ -506,6 +608,7 @@ impl Core {
         node: &mut Node,
         now: Instant,
         fm_available: bool,
+        allow_send: bool,
     ) -> Result<Option<usize>> {
         self.cancel_service_retry();
         for index in 0..self.escrow.len() {
@@ -521,7 +624,7 @@ impl Core {
                     return Ok(None);
                 }
                 ra::Effect::ServiceTypeStatus { .. } | ra::Effect::ReportLoad(_) => {
-                    if !fm_available {
+                    if !fm_available || !allow_send {
                         continue;
                     }
                     return Ok(Some(index));
@@ -546,22 +649,10 @@ impl Core {
                         guid: fubst::serde::Guid(entity),
                     })
                 }
-                ra::Effect::ServiceTypeWorkCaptured {
-                    body: Some(body), ..
-                } if !item.sent => {
-                    if !fm_available {
+                ra::Effect::ServiceTypeWorkCaptured { body: Some(_), .. } if !item.sent => {
+                    if !fm_available || !allow_send {
                         continue;
                     }
-                    if self
-                        .notification_pending
-                        .as_ref()
-                        .is_some_and(|prior| prior != body.as_ref())
-                    {
-                        return Err(
-                            "unsupported replaced notification remains semantically pending".into(),
-                        );
-                    }
-                    self.notification_pending = Some((**body).clone());
                     return Ok(Some(index));
                 }
                 ra::Effect::ServiceTypeWorkCaptured { work, .. } => {
@@ -580,17 +671,9 @@ impl Core {
                         self.finish_report_pass(entity, now, Duration::ZERO);
                         return Ok(None);
                     }
-                    if !fm_available
-                        || self.escrow.iter().any(|item| {
-                            item.original.entity == entity
-                                && matches!(item.original.effect, ra::Effect::RequestReportRetry)
-                                && item.submitted.is_some()
-                                && !item.sent
-                        })
-                    {
+                    if !allow_send || !fm_available || self.report_blocked(entity) {
                         continue;
                     }
-                    self.report_pending = Some((**body).clone());
                     return Ok(Some(index));
                 }
                 ra::Effect::StatefulClosePending { body, .. }

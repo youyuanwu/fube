@@ -91,16 +91,42 @@ pub enum Admission {
     Submitted(Option<(u64, SemanticAck)>),
 }
 
+pub(super) enum Update {
+    Retained,
+    Reject(GenerationNumber),
+    Accepted,
+}
+
 pub struct Ingress {
     profile: Profile,
     coordinating: bool,
-    partition: PartitionId,
-    fm: NodeInstance,
-    local: Placement,
-    peers: Vec<Placement>,
+    pub(super) partition: PartitionId,
+    pub(super) fm: NodeInstance,
+    pub(super) local: Placement,
+    pub(super) peers: Vec<Placement>,
 }
 
 impl Ingress {
+    pub(super) fn replacement(&self, previous: &NodeInstance, next: Placement) -> Result<Self> {
+        let mut peers = self.peers.clone();
+        let slot = peers
+            .iter_mut()
+            .find(|p| &p.node == previous)
+            .ok_or("unknown predecessor")?;
+        if next.replica <= slot.replica || next.incarnation <= slot.incarnation {
+            return Err("replacement must advance the replica lifetime".into());
+        }
+        *slot = next;
+        Self::new(
+            self.profile,
+            self.coordinating,
+            self.partition.clone(),
+            self.fm.clone(),
+            self.local.clone(),
+            peers,
+        )
+    }
+
     pub fn new(
         profile: Profile,
         coordinating: bool,
@@ -533,6 +559,27 @@ impl Ingress {
         }
     }
 
+    pub(super) fn generation_update(
+        node: &Node,
+        link: &wire::Link,
+        incoming: &wire::Incoming,
+    ) -> Result<Update> {
+        let wire::OneWayCall::GenerationUpdate(payload) = &incoming.prepared_on(link)?.call else {
+            return Err("original typed invocation is not GenerationUpdate".into());
+        };
+        let (body, header) = wire::generation_parts(payload.clone())?;
+        match node.process_generation_update(link.remote(), &body, &header) {
+            Err(Error::Ra(ra::Failure::Capacity)) => return Ok(Update::Retained),
+            Err(error) => return Err(err(error)),
+            Ok(ra::GenerationUpdateOutcome::Rejected(proposed)) => {
+                return Ok(Update::Reject(proposed))
+            }
+            Ok(ra::GenerationUpdateOutcome::UploadRequired) => link.advance_generation(&header),
+            Ok(_) => {}
+        }
+        Ok(Update::Accepted)
+    }
+
     pub async fn generation(
         &self,
         node: &Node,
@@ -551,30 +598,14 @@ impl Ingress {
                     })
                     .await?;
             }
-            "GenerationUpdate" => {
-                let wire::OneWayCall::GenerationUpdate(payload) = &incoming.prepared_on(link)?.call
-                else {
-                    return Err("original typed invocation is not GenerationUpdate".into());
-                };
-                let (body, header) = wire::generation_parts(payload.clone())?;
-                let outcome = match node.process_generation_update(link.remote(), &body, &header) {
-                    Ok(outcome) => outcome,
-                    Err(Error::Ra(ra::Failure::Capacity)) => {
-                        // Retain the frame locally; correlated LFUM replies
-                        // must keep progressing to free admission capacity.
-                        return Ok(Some(Admission::Retained));
-                    }
-                    Err(error) => return Err(err(error)),
-                };
-                match outcome {
-                    ra::GenerationUpdateOutcome::Rejected(proposed) => {
-                        let mut client = wire::FmClient::new(link)?;
-                        client.generation_update_reject(&proposed).await?;
-                    }
-                    ra::GenerationUpdateOutcome::UploadRequired => link.advance_generation(&header),
-                    _ => {}
+            "GenerationUpdate" => match Self::generation_update(node, link, incoming)? {
+                Update::Retained => return Ok(Some(Admission::Retained)),
+                Update::Reject(proposed) => {
+                    let mut client = wire::FmClient::new(link)?;
+                    client.generation_update_reject(&proposed).await?;
                 }
-            }
+                Update::Accepted => {}
+            },
             _ => return Ok(None),
         }
         Ok(Some(Admission::Submitted(None)))

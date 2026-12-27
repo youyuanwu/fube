@@ -184,14 +184,44 @@ pub struct DeferredReply<T> {
 
 impl<T: Send + 'static> DeferredReply<T> {
     pub async fn send(self, body: T, generation: GenerationHeader) -> Result<ReplyOutcome> {
-        let prepared = reply(&self.link, self.method, body, Some(&generation));
+        self.finish(body, Some(generation)).await
+    }
+
+    async fn finish(self, body: T, generation: Option<GenerationHeader>) -> Result<ReplyOutcome> {
+        let prepared = reply(&self.link, self.method, body, generation.as_ref());
         // The owned runner reports why it retired, including a failed preparation.
         let _ = self.reply.send(prepared);
         self.work.await
     }
 }
 
+impl DeferredReply<GenerationProposalReply> {
+    pub(in crate::control) async fn proposal(self, body: GenerationProposalReply) -> Result<()> {
+        match self.finish(body, None).await? {
+            ReplyOutcome::HandedOff => Ok(()),
+            ReplyOutcome::Retired => Err(err(Error::Closed)),
+        }
+    }
+}
+
 impl ResponseSlot {
+    pub(in crate::control) async fn prepare_proposal(
+        self,
+        link: &Link,
+    ) -> Result<(GenerationHeader, DeferredReply<GenerationProposalReply>)> {
+        let (call, reply) = self
+            .prepare(
+                link,
+                Method::GenerationProposal,
+                FubstEncoder::<GenerationProposalReply>::default(),
+            )
+            .await?;
+        match call {
+            Call::GenerationProposal(header) => Ok((header, reply)),
+            _ => Err("mismatched GenerationProposal invocation".into()),
+        }
+    }
+
     pub async fn prepare_node_up(self, link: &Link) -> Result<(NodeUp, DeferredReply<NodeUpAck>)> {
         let (call, reply) = self
             .prepare(link, Method::NodeUp, FubstEncoder::<NodeUpAck>::default())

@@ -1,6 +1,7 @@
 # Fube RA dispatch contract and configured transport
 
-**Status: native dispatch core implemented behind `Adapter`; `ControlledNode` proposed.**
+**Status: native core and caller-driven `ControlledNode` implemented;
+end-to-end recovery qualification pending.**
 The contract follows the [Fube RA port design](RustRaPort.md#native-reliability-message-preservation)
 and [native message catalog](NativeRaProtocol.md). The Rust sketches
 describe the target API, not a complete available implementation.
@@ -151,13 +152,18 @@ adapter would lose timers, ACK tracking and retired peer identities.
 
 ## Configured transport profile
 
-`ControlledNode` is Fube's caller-driven API for configured links.
+[`control::ControlledNode`](../../crates/libs/fube-node/src/control/controlled.rs)
+is Fube's caller-driven API for configured links.
 The remaining binding, queue, closure and handover rules in this profile
 are not prerequisites for every implementation of native dispatch.
 
-Create a `ControlledNode` by moving a freshly configured `local::Node`,
-its `Ingress`, local `NodeDescription` and initial FM binding into it
-before ordinary control starts. It owns dispatch, generation exchanges and
+Call `ControlledNode::new(node, ingress, description, &fm_link)` after
+fresh bootstrap and RA peer binding, before submitting ordinary commands.
+The local identity, peer set, FM identity and generation must match.
+On refusal `AttachError` returns the original Node for cleanup. On success
+the caller gets the owner and initial `BindingId`. The host keeps link
+handles for receiving frames; the owner retains the registered physical
+sessions. It owns dispatch, generation exchanges and
 `LfumUploadState` for that Node's lifetime. Expose neither `&Node` nor
 `&mut Node`: even a shared reference permits peer replacement and taking
 inventory. Forward only scoped lifecycle and authority operations and
@@ -166,25 +172,25 @@ Existing callers using `Adapter` need not migrate to this API to use the
 shared implementation.
 
 ```rust
-// Configured profile only; Offer and Destination are defined above.
-enum Admission { Accepted, Retained(Incoming) }
+// Selected methods. The configured profile uses PendingAction as offer metadata.
+enum Admission { Accepted, Retained(Box<Incoming>) }
 
 impl ControlledNode {
     fn drive(&mut self) -> Result<()>;
     fn collect(&mut self, now: Instant) -> Result<()>;
     fn pending(&self) -> PendingWork;
     fn advance(&mut self, now: Instant) -> Result<()>;
-    fn offers(&self) -> impl Iterator<Item = Offer>;
+    fn offers(&self) -> Vec<PendingAction>;
     fn start_send(&mut self, id: ActionId, binding: BindingId, until: Instant)
-        -> Result<StartOutcome>;
-    async fn next_event(&mut self) -> ControlEvent;
+        -> Result<()>;
+    async fn next_event(&mut self) -> Result<ControlEvent>;
     fn admit_peer(&mut self, binding: BindingId, frame: Incoming) -> Result<Admission>;
     fn admit_fm(&mut self, binding: BindingId, frame: Incoming) -> Result<Admission>;
     fn begin_fm_drain(&mut self, expected: BindingId, until: Instant) -> Result<()>;
     fn revoke_fm(&mut self, expected: BindingId, until: Instant) -> Result<()>;
     fn prepare_fm_rebind(&mut self, expected: BindingId, target: FmSession)
         -> Result<RebindPermit>;
-    fn rebind_fm(&mut self, permit: RebindPermit, candidate: FmBinding)
+    fn rebind_fm(&mut self, permit: RebindPermit, candidate: Link)
         -> Result<BindingId>;
     fn activate_fm(&mut self, expected: BindingId) -> Result<()>;
     fn register_peer(&mut self, peer: &NodeInstance, link: Link) -> Result<BindingId>;
@@ -228,6 +234,15 @@ One turn of the host loop:
    event or deadline. Race `next_event` against ingress and the next drive
    or timer deadline; release the waiter before calling another `&mut self`
    method. Never await network progress exclusively in the drive loop.
+
+`start_send` reserves one attempt. Before its first poll, `next_event`
+rechecks the deadline, binding and native eligibility. `NotSubmitted`
+releases that reservation without recording ACK debt. `Written` settles
+the local write only. After polling starts, a `WriteFailed` event records
+uncertainty against the specific binding and retires its link. The typed
+client cannot prove retraction after submission. Poll through the owner's
+`Closed` event before attempting replacement; link loss alone is not a
+successful join.
 
 ### Ingress and receipt accounting
 
@@ -559,7 +574,7 @@ order. Each receipt occupies one position, including local-only work;
 an external obligation and its receipt share that position. IDs remain
 stable when queue collection is deferred or another peer is retired.
 The snapshot excludes local work, timers and uncollected Node receipts.
-It is neither the proposed `offers()` interface nor a quiescence check.
+It is neither the `offers()` interface nor a quiescence check.
 Existing transport scheduling is unchanged.
 
 **D3 implemented: [native dispatch core](../../crates/libs/fube-node/src/control/dispatch/core.rs).**
@@ -572,9 +587,17 @@ before scheduling more work, even if the caller supplies no route.
 Peer retirement refuses an in-flight send to that incarnation. These
 changes do not enable FM takeover or expose public claims and completions.
 
-1. **Expose the configured profile.** Use real local execution with a
-   deterministic transport fixture, then real links. Exercise the
-   replacement build sequence and the failure cases below.
+**D4 implemented: controlled transport.** [Bindings and handover](../../crates/libs/fube-node/src/control/controlled/bindings.rs)
+and [ingress](../../crates/libs/fube-node/src/control/controlled/incoming.rs)
+share the same owner. [Loopback cases](../../crates/libs/fube-node/src/control/controlled/tests.rs)
+exercise the RA, wire sessions, ordered generation decisions, LFUM,
+backpressure, failed writes, peer fencing, same-FM reconnect and grant
+revocation. They do not establish application-level takeover or native
+Federation interoperability. Neither launcher switches profiles.
+
+1. **D5: qualify the configured profile.** Exercise real Hosting/RAP,
+   replacement build, activation continuation, shutdown and the failure
+   cases below through the controlled API.
 2. **Qualify lost build replies separately.** Interrupt copy across FM
    replacement, lose or duplicate the result, and prove one completed copy,
    no second allocation and no admission from stale evidence. Prefer

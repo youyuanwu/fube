@@ -7,12 +7,8 @@ use crate::{ipc, wire, *};
 use fube_core::protocol::NativeApplicationHostType;
 use fube_core::protocol::NativeServicePackageActivationMode;
 pub use fube_local_host::manifest::Profile;
-pub use fube_local_host::process::NativeRuntime;
-use fube_local_host::{
-    deployment::Deployment,
-    manifest::Package,
-    process::{OwnedApp, ProcessStatus},
-};
+pub use fube_local_host::process::{NativeRuntime, ProcessStatus};
+use fube_local_host::{deployment::Deployment, manifest::Package, process::OwnedApp};
 use fubst::serde::{Guid, ObjectArray, Pointer};
 use std::{
     net::{IpAddr, Ipv4Addr},

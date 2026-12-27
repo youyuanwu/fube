@@ -5,11 +5,13 @@
 //! compositions retain original furpc sessions and process ownership. The adapter
 //! owns physical attempts; the dispatch core owns native work and ACKs.
 
+pub mod controlled;
 pub mod dispatch;
 pub mod ingress;
 pub mod wire;
 
 use crate::local::Node;
+pub use controlled::ControlledNode;
 pub use dispatch::peer_target;
 use dispatch::{ActionId, Core, Head, PendingAction};
 pub use dispatch::{Escrow, SemanticAck};
@@ -250,23 +252,37 @@ impl Adapter {
     }
 
     pub fn reject_deprecated(&mut self, node: &Node, incoming: &wire::Incoming) -> Result<bool> {
-        if incoming.action()? != "ChangeConfigurationReply" {
-            return Ok(false);
-        }
-        let wire::OneWayCall::Deprecated(payload) = &incoming.prepared()?.call else {
-            return Err("original typed invocation is not deprecated reply".into());
-        };
-        let (body, generation) = payload.clone().into_parts()?;
-        if generation.for_fm_replica || generation.number != node.generation_state().receive {
-            return Err("deprecated reply has a foreign FM generation".into());
-        }
-        if self.rejected_change_configuration_reply.as_ref() != Some(&body) {
-            eprintln!("rejected deprecated native action ChangeConfigurationReply");
-            self.rejected_change_configuration_reply = Some(body);
-        }
-        Ok(true)
+        reject_deprecated(
+            node,
+            incoming,
+            &mut self.rejected_change_configuration_reply,
+        )
     }
+}
 
+fn reject_deprecated(
+    node: &Node,
+    incoming: &wire::Incoming,
+    rejected: &mut Option<FailoverUnitReply>,
+) -> Result<bool> {
+    if incoming.action()? != "ChangeConfigurationReply" {
+        return Ok(false);
+    }
+    let wire::OneWayCall::Deprecated(payload) = &incoming.prepared()?.call else {
+        return Err("original typed invocation is not deprecated reply".into());
+    };
+    let (body, generation) = payload.clone().into_parts()?;
+    if generation.for_fm_replica || generation.number != node.generation_state().receive {
+        return Err("deprecated reply has a foreign FM generation".into());
+    }
+    if rejected.as_ref() != Some(&body) {
+        eprintln!("rejected deprecated native action ChangeConfigurationReply");
+        *rejected = Some(body);
+    }
+    Ok(true)
+}
+
+impl Adapter {
     pub fn fm_quiescent(&self, node: &Node) -> bool {
         self.in_flight.is_none() && self.core.fm_quiescent(node)
     }

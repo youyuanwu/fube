@@ -461,6 +461,7 @@ struct OpenFailureWitness {
 pub struct Node {
     activation: Activation,
     ra: Arc<ra::Executor>,
+    authority: Arc<dyn ra::FmAuthority>,
     admission: ra::Admission,
     live: Arc<AtomicBool>,
     pending: VecDeque<Pending>,
@@ -553,7 +554,7 @@ impl Node {
             store,
             admission.clone(),
             settings,
-            authority,
+            authority.clone(),
         )?);
         let live = Arc::new(AtomicBool::new(true));
         activation.bind_consumer(Arc::new(Gate {
@@ -563,6 +564,7 @@ impl Node {
         Ok(Self {
             activation,
             ra,
+            authority,
             admission,
             live,
             pending: VecDeque::new(),
@@ -1237,6 +1239,31 @@ impl Node {
     }
     pub fn fm_session(&self) -> ra::FmSession {
         self.ra.fm_session()
+    }
+    pub(crate) fn control_topology(
+        &self,
+        local: &NodeInstance,
+        peers: &[crate::control::ingress::Placement],
+    ) -> bool {
+        &self.admission.local_node == local
+            && self.ra.peer_count() == peers.len()
+            && peers.iter().all(|p| self.ra.is_peer(&p.node))
+    }
+    pub(crate) fn control_receipts(&self) -> (usize, usize) {
+        (self.commands.len(), self.receipts.len())
+    }
+    pub(crate) fn check_candidate(&self, target: &ra::FmSession) -> Result<()> {
+        self.with_generation_state(|state| {
+            self.authority.admit(
+                &target.source,
+                &GenerationHeader {
+                    number: target.generation.clone(),
+                    for_fm_replica: false,
+                },
+                ra::FmMessage::GenerationProposal,
+                state,
+            )
+        })
     }
     /// Coordinate bounded host-authority state with native generation admission.
     /// The callback must not block or call back into this Node.
@@ -2722,7 +2749,8 @@ impl Node {
         if self.room() {
             self.reply()?;
         }
-        if self.room() {
+        // A configured Node can negotiate control before starting its application.
+        if self.room() && self.activation.identity().is_some() {
             self.delivery()?;
         }
         if self.live.load(Ordering::SeqCst)

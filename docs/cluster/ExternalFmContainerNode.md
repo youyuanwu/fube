@@ -96,7 +96,7 @@ of native generation semantics. This runner uses its fixed-source profile:
 there is no candidate-session listener, successor policy or recovery opt-in.
 Its model/native-wire tests do not qualify original-process restart or takeover.
 The [Fube RA dispatch design](ExternalRaDispatch.md) separates native
-reliability semantics from configured links. Its proposed `ControlledNode`
+reliability semantics from configured links. Its `ControlledNode`
 embedding API does not change this runner's policy.
 
 Use distinct, static IPv4 addresses for all original Nodes. The runner binds and
