@@ -1,26 +1,23 @@
 //! Native FM effect profiles; eligibility, retries and semantic ACKs stay in dispatch.
-use super::{err, one_way, Link, Result, LIMIT};
+#[cfg(test)]
+use super::{err, LIMIT};
+use super::{one_way, Link, Result};
 #[cfg(test)]
 use fube_ra::protocol::NativeReplicaRole;
 use fube_ra::{
     entity::Effect,
     protocol::{GenerationNumber, ReplicaUp, FM_ACTOR},
 };
-use furpc::{OneWayClient, PeerSendService};
 use serde::Serialize;
 
 pub(in crate::control) struct FmClient {
-    link: Link,
-    client: OneWayClient<PeerSendService>,
+    pub(in crate::control) sender: one_way::Sender,
 }
 
 impl FmClient {
     pub(in crate::control) fn new(link: &Link) -> Result<Self> {
         Ok(Self {
-            link: link.clone(),
-            client: OneWayClient::new(PeerSendService::new(link.session.peer.clone()))
-                .max_encoded_body_bytes(LIMIT)
-                .map_err(err)?,
+            sender: one_way::Sender::new(link)?,
         })
     }
 
@@ -86,7 +83,7 @@ impl FmClient {
         high_priority: bool,
     ) -> Result<()> {
         let request = one_way::request(body, action, FM_ACTOR, high_priority, None)?;
-        one_way::send(&self.link, &mut self.client, request).await
+        self.sender.send(request).await
     }
 }
 

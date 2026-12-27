@@ -63,6 +63,7 @@ pub(crate) enum Interruption {
     Copy,
     BuildReply,
     Activation,
+    ActivationPeerLoss,
     End,
 }
 
@@ -478,13 +479,17 @@ async fn refuse_late_reply(
     Ok(())
 }
 
-async fn handover(primary: &mut Host, secondary: &mut Host, hold_activation: bool) -> Result<()> {
+async fn handover(
+    primary: &mut Host,
+    secondary: &mut Host,
+    interruption: Interruption,
+) -> Result<()> {
     let old = primary.fm_id;
     primary.fence_fm().await?;
-    let permit = primary
+    let mut permit = primary
         .owner
         .prepare_fm_rebind(old, successor(&primary.launch))?;
-    if hold_activation {
+    if interruption != Interruption::BuildReply {
         // Deliver the old-generation peer reply only after the initial drain.
         let ack = secondary
             .owner
@@ -493,6 +498,48 @@ async fn handover(primary: &mut Host, secondary: &mut Host, hold_activation: boo
             .find(|a| a.kind == ActionKind::ActivateReply)
             .ok_or("lost deferred activation reply")?;
         secondary.send(ack, primary).await?;
+        if interruption == Interruption::ActivationPeerLoss {
+            primary
+                .owner
+                .retire_peer_link(primary.peer_id, wire::deadline())?;
+            secondary
+                .owner
+                .retire_peer_link(secondary.peer_id, wire::deadline())?;
+            if primary.owner.pending().held_replies != 1
+                || primary.event().await? != ControlEvent::Closed(primary.peer_id)
+                || secondary.event().await? != ControlEvent::Closed(secondary.peer_id)
+                || primary.owner.pending().held_replies != 0
+                || !primary.owner.snapshot().committed.is_some_and(|s| {
+                    s.reconfiguration.as_ref().is_some_and(|c| {
+                        c.stage == ra::ConfigurationStage::Activate && c.activated.is_empty()
+                    })
+                })
+            {
+                return Err("peer join lost the fence or manufactured activation".into());
+            }
+            let (source, target) = peer_links(&primary.launch, &secondary.launch).await?;
+            primary.peer_id = primary
+                .owner
+                .register_peer(source.remote(), source.clone())?;
+            secondary.peer_id = secondary
+                .owner
+                .register_peer(target.remote(), target.clone())?;
+            primary.peer = source;
+            secondary.peer = target;
+        } else {
+            // Reject a failed connection without consuming the held peer result.
+            if primary
+                .owner
+                .rebind_fm(permit, primary.local.clone())
+                .is_ok()
+                || primary.owner.pending().held_replies != 1
+            {
+                return Err("failed FM installation lost its activation hold".into());
+            }
+            permit = primary
+                .owner
+                .prepare_fm_rebind(old, successor(&primary.launch))?;
+        }
     }
     secondary.fence_fm().await?;
     let secondary_permit = secondary
@@ -573,7 +620,7 @@ async fn exercise(
                 p.owner.pending().drained && s.owner.pending().drained
             })
             .await?;
-            handover(primary, secondary, false).await?;
+            handover(primary, secondary, interruption).await?;
             generation = primary.launch.generation.clone();
             let mut changed = build.clone();
             changed.replica.instance += 1;
@@ -625,7 +672,10 @@ async fn exercise(
         )
         .await;
     }
-    if interruption == Interruption::Activation {
+    if matches!(
+        interruption,
+        Interruption::Activation | Interruption::ActivationPeerLoss
+    ) {
         until(primary, secondary, |_, s| {
             s.owner
                 .offers()
@@ -634,7 +684,7 @@ async fn exercise(
         })
         .await?;
 
-        handover(primary, secondary, true).await?;
+        handover(primary, secondary, interruption).await?;
         generation = primary.launch.generation.clone();
         let mut changed = request.clone();
         changed.configuration.replicas.0[1].instance += 1;
@@ -643,7 +693,8 @@ async fn exercise(
             .await
             .is_ok()
             || primary.owner.activate_fm(primary.fm_id).is_ok()
-            || primary.owner.pending().held_replies != 1
+            || primary.owner.pending().held_replies
+                != usize::from(interruption == Interruption::Activation)
         {
             return Err("nonmatching replay released activation".into());
         }
@@ -672,14 +723,18 @@ async fn exercise(
     Ok(())
 }
 
-pub(crate) async fn run(launches: &[Launch; 2], interruption: Interruption) -> Result<()> {
+async fn peer_links(primary: &Launch, secondary: &Launch) -> Result<(Link, Link)> {
     let listener = TcpListener::bind("127.0.0.1:0").await.map_err(err)?;
     let address = listener.local_addr().map_err(err)?;
-    let (source, target) = tokio::join!(dial_peer(&launches[0], address), async {
+    let (source, target) = tokio::join!(dial_peer(primary, address), async {
         let (stream, _) = listener.accept().await.map_err(err)?;
-        accept_peer(&launches[1], stream).await
+        accept_peer(secondary, stream).await
     });
-    let (source, target) = (source?, target?);
+    Ok((source?, target?))
+}
+
+pub(crate) async fn run(launches: &[Launch; 2], interruption: Interruption) -> Result<()> {
+    let (source, target) = peer_links(&launches[0], &launches[1]).await?;
     let mut primary = Host::new(&launches[0], source).await?;
     let mut secondary = match Host::new(&launches[1], target).await {
         Ok(host) => host,

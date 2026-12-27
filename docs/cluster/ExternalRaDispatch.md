@@ -190,6 +190,7 @@ impl ControlledNode {
     fn revoke_fm(&mut self, expected: BindingId, until: Instant) -> Result<()>;
     fn prepare_fm_rebind(&mut self, expected: BindingId, target: FmSession)
         -> Result<RebindPermit>;
+    fn cancel_fm_rebind(&mut self, expected: BindingId) -> Result<()>;
     fn rebind_fm(&mut self, permit: RebindPermit, candidate: Link)
         -> Result<BindingId>;
     fn activate_fm(&mut self, expected: BindingId) -> Result<()>;
@@ -237,10 +238,14 @@ One turn of the host loop:
 
 `start_send` reserves one attempt. Before its first poll, `next_event`
 rechecks the deadline, binding and native eligibility. `NotSubmitted`
-releases that reservation without recording ACK debt. `Written` settles
-the local write only. After polling starts, a `WriteFailed` event records
-uncertainty against the specific binding and retires its link. The typed
-client cannot prove retraction after submission. Poll through the owner's
+releases that reservation without recording ACK debt. The same absolute
+deadline reaches furpc encoding, readiness, submission and write settlement.
+An error before the byte service is called returns `Err`, releases the
+provisional ACK reservation and leaves the action and link intact.
+`Written` settles the local write only. After possible submission,
+`WriteFailed` records uncertainty against the specific binding and retires
+its link. The typed client cannot prove retraction after submission.
+Poll through the owner's
 `Closed` event before attempting replacement; link loss alone is not a
 successful join.
 
@@ -379,8 +384,11 @@ tracking before I/O so a matching applied ACK can arrive before local
 write observation. On write or ambiguity retain only the unacknowledged
 portion; do not recreate a cleared obligation. On proven non-submission
 remove only this attempt's reservation, preserving any earlier pending
-report or retry. ACK processing never resolves an uncertain transport
-attempt for handover in this profile.
+report or retry. For service notifications the RA and dispatch core use
+the same native service-type comparison and package version instance.
+Different spelling under native comparison, rollout version or code
+package does not invalidate a matching ACK. ACK processing never resolves
+an uncertain transport attempt for handover in this profile.
 
 [furpc commitment rules](../transport/design/Furpc/Operations.md#observation-and-cancellation)
 apply. A typed `OneWayClient` future does not expose a native commitment
@@ -439,10 +447,13 @@ not extend the predecessor's authority.
    recorded closure, installation predicate below and exact authorized
    candidate. The permit is not a retained grant. The host must separately
    establish its own drain and operation evidence. Recheck at installation,
-   not just before waiting for a connection. Reject stale grants or new
-   predecessor work without
-   consuming it. Reconnecting to the same FM also requires this barrier,
-   not a new RA generation.
+   not just before waiting for a connection. On failure the matching
+   permit is consumed and the predecessor stays fenced. If connection
+   setup is abandoned, call `cancel_fm_rebind` with the fenced binding ID.
+   Both paths preserve outstanding work and the activation hold. Retry
+   with a fresh `prepare_fm_rebind`; a stale permit cannot consume a
+   newer preparation. Reconnecting to the same FM also requires this
+   barrier, not a new RA generation.
 4. **Negotiating.** Allow only the approved generation and inventory
    exchanges and any explicitly supported recovery replay. Keep ordinary
    offers disabled. The host checks replay against committed intent;
@@ -500,6 +511,13 @@ host notification are not closure evidence. Dropping a waiter does not
 cancel the owned join. An error or timeout blocks reuse; a late completion
 for another ID cannot release the fence. Closure settles neither ambiguous
 sends nor semantic obligations.
+
+On confirmed peer closure the owner removes only unsubmitted held
+`ActivateReply` frames from that physical binding. It does not advance the
+RA, release unrelated frames or forward the old input. During a continuation
+the host may register a fresh link for that same peer incarnation after
+the join. Exact replay and native activation retries still have to obtain
+the peer's completion. Changing incarnation requires the separate fence.
 
 #### Recovery evidence
 
@@ -607,15 +625,21 @@ and acknowledge their own LFUM before the successor uses ordinary control.
 |---|---|
 | `AddReplicaReply` written but withheld from the ledger | The successor rejects a changed lifetime and recovers success by exact `AddReplica` replay. One peer create and one application build callback occur. |
 | `ActivateReply` delayed across the initial drain | The owner holds it through negotiation. A changed configuration and early activation fail. Exact replay permits continuation, with one Secondary role callback and no reopen. |
+| Peer link lost while `ActivateReply` is held | The original join retires that frame without counting a vote. Reconnecting the same incarnation and replaying the configuration completes activation. |
 | Primary's public copy-state enumeration held | Even a drained transport cannot authorize handover during copy. After release, the ready Idle and unsent build reply coexist; the reply remains queued and blocks takeover. |
 | Final `UpdateCurrentReplicaSetConfiguration` held at `End` | Handover fails during the callback and remains blocked by the successful but undelivered configuration reply after release. |
 
-Both successful paths commit a second write and observe it on the active
+All successful paths commit a second write and observe it on the active
 Secondary. The distinction is whether the predecessor's delivery was
 settled, not just whether RAP finished. This does not qualify arbitrary
 FM rebuild, promotion, Node restart, replacement Pod orchestration or
 discarding an unsent reply. The fixture does not run Kubernetes, a native
 FM or separate Node processes.
+
+**D6 hardening.** The fixture also rejects a failed candidate link with
+the peer completion still held, then repeats preparation and negotiation.
+Loopback and adapter cases cover cancelled permits, grant revocation,
+absolute send deadlines, rejected encoding and native notification ACKs.
 
 ### Native core acceptance cases
 

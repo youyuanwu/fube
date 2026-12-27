@@ -3,7 +3,7 @@
 mod core;
 mod eligibility;
 
-pub(super) use core::{Core, Head};
+pub(super) use core::{Core, Head, Reservation};
 pub use core::{Escrow, SemanticAck};
 use fube_ra::{entity as ra, protocol::*};
 use std::collections::VecDeque;

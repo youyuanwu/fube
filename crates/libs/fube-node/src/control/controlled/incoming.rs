@@ -106,7 +106,7 @@ impl ControlledNode {
             {
                 return Err("only completion traffic allowed during FM drain".into());
             }
-            Handover::Fenced | Handover::Prepared { .. } => return Err("fenced FM".into()),
+            Handover::Fenced { .. } | Handover::Prepared { .. } => return Err("fenced FM".into()),
             _ => {}
         }
         if reject_deprecated(&self.node, &frame, &mut self.rejected)? {
@@ -290,11 +290,10 @@ impl ControlledNode {
             if self.core.peer_commands().len() == SLOTS {
                 return Ok(());
             }
-            let route = self
-                .peers
-                .iter()
-                .find(|p| p.id == *id && p.live())
-                .ok_or("held activation link lost")?;
+            let Some(route) = self.peers.iter().find(|p| p.id == *id && p.live()) else {
+                // Only a successful join can retire this original input.
+                return Ok(());
+            };
             frame.prepared_on(&route.link)?;
             if let Some(command) = self.ingress.peer_incoming(
                 &mut self.node,

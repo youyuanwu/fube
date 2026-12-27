@@ -5,11 +5,11 @@ mod incoming;
 mod tests;
 
 use super::{
-    dispatch::{ActionId, Core, Destination, ManagerId, PendingAction},
+    dispatch::{ActionId, Core, Destination, ManagerId, PendingAction, Reservation},
     err,
     ingress::Ingress,
     wire::{self, Incoming, Link, Role},
-    Attempt, LfumUploadState, Result, Write,
+    Attempt, AttemptWrite, LfumUploadState, Result, Write,
 };
 use crate::local::Node;
 use bindings::{Binding, Handover};
@@ -21,7 +21,7 @@ use std::{
     pin::Pin,
     time::Duration,
 };
-use tokio::time::{timeout_at, Instant};
+use tokio::time::Instant;
 
 /// On refusal the caller retains the original Node for cleanup.
 pub struct AttachError {
@@ -78,8 +78,8 @@ struct Delivery {
     action: ActionId,
     binding: BindingId,
     until: Instant,
-    started: bool,
-    write: Write,
+    reservation: Option<Reservation>,
+    write: AttemptWrite,
 }
 
 type PreparedProposal = (
@@ -261,9 +261,12 @@ impl ControlledNode {
             .find(|offer| offer.id == id)
             .ok_or("action is not available")?;
         let attempt = match action.destination {
-            Destination::Manager(ManagerId::Fm) if self.fm.id == binding => {
-                Attempt::fm(id, self.core.claim(&self.node, id, now)?, &self.fm.link)?
-            }
+            Destination::Manager(ManagerId::Fm) if self.fm.id == binding => Attempt::fm(
+                id,
+                self.core.claim(&self.node, id, now)?,
+                &self.fm.link,
+                until,
+            )?,
             Destination::Peer(target) => {
                 let route = self
                     .peers
@@ -283,7 +286,8 @@ impl ControlledNode {
                     &route.link,
                     &target,
                     generation,
-                )
+                    until,
+                )?
             }
             _ => return Err("wrong FM binding".into()),
         };
@@ -291,12 +295,8 @@ impl ControlledNode {
             action: id,
             binding,
             until,
-            started: false,
-            write: Box::pin(async move {
-                timeout_at(until, attempt.write.into_inner())
-                    .await
-                    .map_err(err)?
-            }),
+            reservation: None,
+            write: attempt.write.into_inner(),
         });
         Ok(())
     }
@@ -305,7 +305,11 @@ impl ControlledNode {
     pub async fn next_event(&mut self) -> Result<ControlEvent> {
         // Before the first poll we can prove non-submission. Afterwards even
         // a timeout may leave the driver completing a committed write.
-        if let Some(send) = self.delivery.as_ref().filter(|send| !send.started) {
+        if let Some(send) = self
+            .delivery
+            .as_ref()
+            .filter(|send| send.reservation.is_none())
+        {
             let id = send.action;
             let now = Instant::now();
             if now >= send.until
@@ -318,17 +322,23 @@ impl ControlledNode {
                 self.delivery = None;
                 return Ok(ControlEvent::NotSubmitted(id));
             }
-            if let Err(error) = self.core.reserve_delivery(id) {
-                self.delivery = None;
-                return Err(error);
+            match self.core.reserve_delivery(id) {
+                Ok(reservation) => self.delivery.as_mut().unwrap().reservation = Some(reservation),
+                Err(error) => {
+                    self.delivery = None;
+                    return Err(error);
+                }
             }
-            self.delivery.as_mut().unwrap().started = true;
         }
         tokio::select! {
             biased;
             result = async { self.delivery.as_mut().unwrap().write.as_mut().await }, if self.delivery.is_some() => {
-                let Delivery { action, binding, .. } = self.delivery.take().unwrap();
-                if let Err(error) = result {
+                let Delivery { action, binding, reservation, .. } = self.delivery.take().unwrap();
+                if let Err(super::WriteFailure { error, submitted }) = result {
+                    if !submitted {
+                        self.core.not_submitted(reservation.expect("reserved delivery"));
+                        return Err(error);
+                    }
                     let route = std::iter::once(&mut self.fm).chain(&mut self.peers)
                         .find(|route| route.id == binding).expect("active binding");
                     route.uncertain = Some(action);
@@ -359,7 +369,12 @@ impl ControlledNode {
                 self.uploads.complete(&self.node, result, Instant::now())?;
                 Ok(ControlEvent::Upload(id))
             }
-            result = bindings::closed(&mut self.fm, &mut self.peers) => result.map(ControlEvent::Closed),
+            result = bindings::closed(&mut self.fm, &mut self.peers) => {
+                let id = result?;
+                // Fenced input cannot follow a replacement link or acknowledge activation.
+                self.held.retain(|(binding, _)| *binding != id);
+                Ok(ControlEvent::Closed(id))
+            }
         }
     }
 

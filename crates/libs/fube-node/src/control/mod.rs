@@ -13,7 +13,7 @@ pub mod wire;
 use crate::local::Node;
 pub use controlled::ControlledNode;
 pub use dispatch::peer_target;
-use dispatch::{ActionId, Core, Head, PendingAction};
+use dispatch::{ActionId, Core, Head, PendingAction, Reservation};
 pub use dispatch::{Escrow, SemanticAck};
 use fube_ra::{entity as ra, protocol::*};
 use std::{collections::VecDeque, future::Future, pin::Pin, task::Poll, time::Duration};
@@ -40,20 +40,34 @@ pub struct Adapter {
 struct Attempt {
     id: ActionId,
     peer: Option<Link>,
+    reservation: Option<Reservation>,
     // Keep Adapter Sync for observers. Only the exclusive driver polls the future.
-    write: tokio::sync::Mutex<Write>,
+    write: tokio::sync::Mutex<AttemptWrite>,
 }
 
 type Write = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
+type AttemptWrite = Pin<Box<dyn Future<Output = std::result::Result<(), WriteFailure>> + Send>>;
+
+struct WriteFailure {
+    error: String,
+    submitted: bool,
+}
 
 impl Attempt {
-    fn fm(id: ActionId, effect: &ra::Effect, link: &Link) -> Result<Self> {
+    fn fm(id: ActionId, effect: &ra::Effect, link: &Link, until: Instant) -> Result<Self> {
         let mut client = FmClient::new(link)?;
+        client.sender.until = Some(until);
         let effect = effect.clone();
         Ok(Self {
             id,
             peer: None,
-            write: tokio::sync::Mutex::new(Box::pin(async move { client.send(&effect).await })),
+            reservation: None,
+            write: tokio::sync::Mutex::new(Box::pin(async move {
+                client.send(&effect).await.map_err(|error| WriteFailure {
+                    error,
+                    submitted: client.sender.submitted(),
+                })
+            })),
         })
     }
 
@@ -63,20 +77,28 @@ impl Attempt {
         link: &Link,
         peer: &NodeInstance,
         generation: GenerationHeader,
-    ) -> Self {
+        until: Instant,
+    ) -> Result<Self> {
+        if peer_target(effect) != Some(peer) || link.remote() != peer {
+            return Err("peer receipt does not match the original bound peer".into());
+        }
+        let mut client = PeerClient::new(link)?;
+        client.sender.until = Some(until);
         let effect = effect.clone();
-        let peer = peer.clone();
-        let link = link.clone();
-        Self {
+        Ok(Self {
             id,
             peer: Some(link.clone()),
+            reservation: None,
             write: tokio::sync::Mutex::new(Box::pin(async move {
-                if peer_target(&effect) != Some(&peer) || link.remote() != &peer {
-                    return Err("peer receipt does not match the original bound peer".into());
-                }
-                PeerClient::new(&link)?.send(&effect, &generation).await
+                client
+                    .send(&effect, &generation)
+                    .await
+                    .map_err(|error| WriteFailure {
+                        error,
+                        submitted: client.sender.submitted(),
+                    })
             })),
-        }
+        })
     }
 }
 
@@ -362,16 +384,29 @@ impl Adapter {
     async fn settle(&mut self, node: &mut Node) -> Result<()> {
         // A cancelled waiter leaves the same future and its original link here.
         let attempt = self.in_flight.as_mut().expect("started write");
+        if attempt.reservation.is_none() {
+            match self.core.reserve_delivery(attempt.id) {
+                Ok(reservation) => attempt.reservation = Some(reservation),
+                Err(error) => {
+                    self.in_flight = None;
+                    return Err(error);
+                }
+            }
+        }
         let result = attempt.write.get_mut().as_mut().await;
         let attempt = self.in_flight.take().unwrap();
+        if matches!(&result, Err(failure) if !failure.submitted) {
+            self.core
+                .not_submitted(attempt.reservation.expect("reserved delivery"));
+        }
         match (result, attempt.peer) {
             (Ok(()), _) => self.core.written(node, attempt.id, Instant::now()),
-            (Err(error), Some(link)) => {
+            (Err(WriteFailure { error, .. }), Some(link)) => {
                 self.peer_error = Some(error);
                 link.retire();
                 Ok(())
             }
-            (Err(error), None) => Err(error),
+            (Err(failure), None) => Err(failure.error),
         }
     }
 
@@ -401,9 +436,23 @@ impl Adapter {
                     Head::Empty => {}
                     Head::Retired => return Ok(()),
                     Head::Ready(id, effect) => {
-                        self.in_flight =
-                            Some(Attempt::peer(id, effect, peer_link, peer, generation));
-                        self.settle(node).await?;
+                        match Attempt::peer(
+                            id,
+                            effect,
+                            peer_link,
+                            peer,
+                            generation,
+                            wire::deadline(),
+                        ) {
+                            Ok(attempt) => {
+                                self.in_flight = Some(attempt);
+                                self.settle(node).await?;
+                            }
+                            Err(error) => {
+                                self.peer_error = Some(error);
+                                peer_link.retire();
+                            }
+                        }
                     }
                 }
             }
@@ -415,7 +464,7 @@ impl Adapter {
                 Head::Empty => {}
                 Head::Retired => return Ok(()),
                 Head::Ready(id, effect) => {
-                    self.in_flight = Some(Attempt::fm(id, effect, link)?);
+                    self.in_flight = Some(Attempt::fm(id, effect, link, wire::deadline())?);
                     self.settle(node).await?;
                 }
             }
@@ -424,7 +473,12 @@ impl Adapter {
             .core
             .advance_work(node, Instant::now(), link.is_some())?
         {
-            self.in_flight = Some(Attempt::fm(id, effect, link.expect("available FM route"))?);
+            self.in_flight = Some(Attempt::fm(
+                id,
+                effect,
+                link.expect("available FM route"),
+                wire::deadline(),
+            )?);
             self.settle(node).await?;
         }
         Ok(())

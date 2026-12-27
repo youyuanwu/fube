@@ -37,6 +37,12 @@ pub enum SemanticAck {
     Report(ReplicaUp),
 }
 
+pub(in crate::control) enum Reservation {
+    None,
+    Notification,
+    Report(Option<Box<ReplicaUp>>),
+}
+
 const REPORT_RETRY: Duration = Duration::from_secs(15);
 const STATEFUL_REPORT_RETRY: Duration = Duration::from_secs(30);
 
@@ -340,7 +346,9 @@ impl Core {
                     match acknowledgement {
                         SemanticAck::Notification(body) => {
                             if let Some(pending) = &mut self.notification_pending {
-                                pending.infos.0.retain(|info| !body.infos.0.contains(info));
+                                pending.infos.0.retain(|info| {
+                                    !body.infos.0.iter().any(|ack| info.matches_notification_ack(ack))
+                                });
                                 if pending.infos.0.is_empty() {
                                     self.notification_pending = None;
                                 }
@@ -498,30 +506,7 @@ impl Core {
         fm_available: bool,
     ) -> Result<Option<(ActionId, &ra::Effect)>> {
         let index = self.select_work(node, now, fm_available, true)?;
-        index.map(|i| self.reserve_work(i)).transpose()
-    }
-
-    fn reserve_work(&mut self, index: usize) -> Result<(ActionId, &ra::Effect)> {
-        let item = &self.escrow[index];
-        match &item.original.effect {
-            ra::Effect::ServiceTypeWorkCaptured {
-                body: Some(body), ..
-            } => {
-                if self
-                    .notification_pending
-                    .as_ref()
-                    .is_some_and(|prior| prior != body.as_ref())
-                {
-                    return Err(
-                        "unsupported replaced notification remains semantically pending".into(),
-                    );
-                }
-                self.notification_pending = Some((**body).clone());
-            }
-            ra::Effect::ReplicaUp(body) => self.report_pending = Some((**body).clone()),
-            _ => {}
-        }
-        Ok((item.id, &item.original.effect))
+        Ok(index.map(|i| (self.escrow[i].id, &self.escrow[i].original.effect)))
     }
 
     pub fn advance_local(
@@ -596,11 +581,36 @@ impl Core {
             .ok_or_else(|| "unknown action".into())
     }
 
-    pub fn reserve_delivery(&mut self, id: ActionId) -> Result<()> {
-        if let Some(index) = self.escrow.iter().position(|item| item.id == id) {
-            self.reserve_work(index)?;
+    pub fn reserve_delivery(&mut self, id: ActionId) -> Result<Reservation> {
+        let Some(item) = self.escrow.iter().find(|item| item.id == id) else {
+            return Ok(Reservation::None);
+        };
+        match &item.original.effect {
+            ra::Effect::ServiceTypeWorkCaptured {
+                body: Some(body), ..
+            } => match &self.notification_pending {
+                Some(prior) if prior != body.as_ref() => {
+                    Err("unsupported replaced notification remains semantically pending".into())
+                }
+                Some(_) => Ok(Reservation::None),
+                None => {
+                    self.notification_pending = Some((**body).clone());
+                    Ok(Reservation::Notification)
+                }
+            },
+            ra::Effect::ReplicaUp(body) => Ok(Reservation::Report(
+                self.report_pending.replace((**body).clone()).map(Box::new),
+            )),
+            _ => Ok(Reservation::None),
         }
-        Ok(())
+    }
+
+    pub fn not_submitted(&mut self, reservation: Reservation) {
+        match reservation {
+            Reservation::Notification => self.notification_pending = None,
+            Reservation::Report(prior) => self.report_pending = prior.map(|body| *body),
+            Reservation::None => {}
+        }
     }
 
     fn select_work(

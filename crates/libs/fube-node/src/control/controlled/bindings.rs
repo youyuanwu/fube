@@ -80,7 +80,9 @@ pub struct RebindPermit {
 pub(super) enum Handover {
     Active,
     Draining(Instant),
-    Fenced,
+    Fenced {
+        activation: Option<Box<Configuration>>,
+    },
     Prepared {
         nonce: Uuid,
         activation: Option<Box<Configuration>>,
@@ -100,9 +102,9 @@ impl Handover {
 
     pub fn activation(&self) -> Option<&Configuration> {
         match self {
-            Self::Prepared { activation, .. } | Self::Negotiating { activation, .. } => {
-                activation.as_deref()
-            }
+            Self::Fenced { activation }
+            | Self::Prepared { activation, .. }
+            | Self::Negotiating { activation, .. } => activation.as_deref(),
             _ => None,
         }
     }
@@ -134,8 +136,15 @@ impl ControlledNode {
     }
 
     pub fn register_peer(&mut self, peer: &NodeInstance, link: Link) -> Result<BindingId> {
+        // During a continuation a lost link can be reacquired for the same
+        // incarnation. Never install a new placement or transfer held frames.
+        let reconnect = self.handover.activation().is_some()
+            && self
+                .peers
+                .iter()
+                .any(|p| p.link.remote() == peer && matches!(p.state, State::Closed));
         if self.shutdown.is_some()
-            || !matches!(self.handover, Handover::Active)
+            || !(matches!(self.handover, Handover::Active) || reconnect)
             || !self.ingress.peers.iter().any(|p| &p.node == peer)
         {
             return Err("peer is outside the active topology".into());
@@ -224,7 +233,9 @@ impl ControlledNode {
             _ => until,
         };
         self.fm.retire(until)?;
-        self.handover = Handover::Fenced;
+        self.handover = Handover::Fenced {
+            activation: self.handover.activation().cloned().map(Box::new),
+        };
         Ok(())
     }
 
@@ -290,11 +301,13 @@ impl ControlledNode {
         expected: BindingId,
         target: ra::FmSession,
     ) -> Result<RebindPermit> {
+        let Handover::Fenced { activation: prior } = &self.handover else {
+            return Err("FM predecessor is not fenced".into());
+        };
         if self.shutdown.is_some()
-            || !matches!(self.handover, Handover::Fenced)
             || self.fm.id != expected
             || !matches!(self.fm.state, State::Closed)
-            || !self.drained(false)
+            || !self.drained(prior.is_some())
             || target.source.instance == 0
             || self.ingress.local.node.id == target.source.id
             || self
@@ -307,6 +320,9 @@ impl ControlledNode {
         }
         self.node.check_candidate(&target).map_err(err)?;
         let activation = self.continuation()?;
+        if prior.is_some() && *prior != activation {
+            return Err("activation continuation changed while fenced".into());
+        }
         let nonce = Uuid::new_v4();
         self.handover = Handover::Prepared { nonce, activation };
         Ok(RebindPermit {
@@ -316,27 +332,43 @@ impl ControlledNode {
         })
     }
 
-    pub fn rebind_fm(&mut self, permit: RebindPermit, link: Link) -> Result<BindingId> {
-        let Handover::Prepared { nonce, activation } = &self.handover else {
+    /// Invalidate an abandoned connection attempt without reopening the old FM.
+    pub fn cancel_fm_rebind(&mut self, expected: BindingId) -> Result<()> {
+        let Handover::Prepared { activation, .. } = &mut self.handover else {
             return Err("no prepared FM rebind".into());
         };
+        if expected != self.fm.id {
+            return Err("wrong FM binding".into());
+        }
+        self.handover = Handover::Fenced {
+            activation: activation.take(),
+        };
+        Ok(())
+    }
+
+    pub fn rebind_fm(&mut self, permit: RebindPermit, link: Link) -> Result<BindingId> {
+        if !matches!(self.handover, Handover::Prepared { nonce, .. } if nonce == permit.nonce) {
+            return Err("stale FM rebind permit".into());
+        }
+        // Consume only the matching permit. Any later refusal needs a fresh drain and grant.
+        self.cancel_fm_rebind(permit.previous)?;
+        let activation = self.handover.activation();
         if self.shutdown.is_some()
-            || permit.previous != self.fm.id
-            || permit.nonce != *nonce
             || !matches!(self.fm.state, State::Closed)
             || !self.drained(activation.is_some())
-            || self.continuation()? != *activation
+            || self.continuation()?.as_deref() != activation
             || link.generation().number != permit.target.generation
         {
             return Err("stale FM permit or pending predecessor work".into());
         }
         link.check_binding(&self.ingress.local.node, &permit.target.source, Role::Node)?;
         self.node.check_candidate(&permit.target).map_err(err)?;
+        let activation = activation.cloned().map(Box::new);
         self.ingress.fm = permit.target.source.clone();
         self.fm = Binding::new(link);
         self.handover = Handover::Negotiating {
             target: permit.target,
-            activation: activation.clone(),
+            activation,
             replayed: false,
         };
         Ok(self.fm.id)

@@ -7013,6 +7013,11 @@ async fn controlled_node_activation_continues_after_fm_handover() {
 }
 
 #[tokio::test]
+async fn controlled_node_retries_activation_after_held_reply_loses_its_peer_link() {
+    controlled_node_case(node::report_tests::controlled::Interruption::ActivationPeerLoss).await;
+}
+
+#[tokio::test]
 async fn controlled_node_completed_build_replays_to_successor_without_another_copy() {
     controlled_node_case(node::report_tests::controlled::Interruption::BuildReply).await;
 }

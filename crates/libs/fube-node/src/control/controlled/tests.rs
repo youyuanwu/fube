@@ -10,6 +10,7 @@ use crate::control::{
 use fube_hosting::local::{Activation, Options};
 use fube_ra_store::{Settings, Store};
 use std::sync::Arc;
+use tokio::time::timeout_at;
 
 struct Fixture {
     owner: ControlledNode,
@@ -191,7 +192,12 @@ async fn failed_fm_write_cannot_be_reoffered_or_rebound() {
     let id = f.queue_reply().await;
     f.owner.start_send(id, f.id, deadline()).unwrap();
     // Stand in for a driver reporting transport loss after possible submission.
-    f.owner.delivery.as_mut().unwrap().write = Box::pin(async { Err("lost write".into()) });
+    f.owner.delivery.as_mut().unwrap().write = Box::pin(async {
+        Err(crate::control::WriteFailure {
+            error: "lost write".into(),
+            submitted: true,
+        })
+    });
     assert!(
         matches!(event(&mut f.owner).await, ControlEvent::WriteFailed { action, .. } if action == id)
     );
@@ -254,9 +260,9 @@ async fn revocation_during_connection_invalidates_the_drain_permit() {
     f.owner.revoke_fm(f.id, deadline()).unwrap();
     assert_eq!(event(&mut f.owner).await, ControlEvent::Closed(f.id));
     let permit = f.owner.prepare_fm_rebind(f.id, target.clone()).unwrap();
-    let (candidate, remote) = links_to(false, target.source).await;
+    let (candidate, remote) = links_to(false, target.source.clone()).await;
     candidate.advance_generation(&GenerationHeader {
-        number: target.generation,
+        number: target.generation.clone(),
         for_fm_replica: false,
     });
     grant.0.store(false, Ordering::SeqCst);
@@ -266,7 +272,88 @@ async fn revocation_during_connection_invalidates_the_drain_permit() {
         .unwrap_err()
         .contains("revoked"));
     assert_eq!(f.owner.fm_session().source, *f.local.remote());
+    assert!(f.owner.prepare_fm_rebind(f.id, target.clone()).is_err());
+    grant.0.store(true, Ordering::SeqCst);
+    let fresh = f.owner.prepare_fm_rebind(f.id, target).unwrap();
+    let rebound = f.owner.rebind_fm(fresh, candidate.clone()).unwrap();
+    assert_ne!(rebound, f.id);
+    assert!(f.owner.activate_fm(rebound).is_err());
     candidate.close().await.unwrap();
+    remote.close().await.unwrap();
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn cancelled_permit_cannot_consume_a_later_preparation() {
+    let mut f = Fixture::new().await;
+    let target = f.owner.fm_session();
+    f.owner.revoke_fm(f.id, deadline()).unwrap();
+    assert_eq!(event(&mut f.owner).await, ControlEvent::Closed(f.id));
+    let abandoned = f.owner.prepare_fm_rebind(f.id, target.clone()).unwrap();
+    f.owner.cancel_fm_rebind(f.id).unwrap();
+    let current = f.owner.prepare_fm_rebind(f.id, target).unwrap();
+    let (link, remote) = links(false).await;
+    assert!(f.owner.rebind_fm(abandoned, link.clone()).is_err());
+    let id = f.owner.rebind_fm(current, link.clone()).unwrap();
+    f.owner.activate_fm(id).unwrap();
+    link.close().await.unwrap();
+    remote.close().await.unwrap();
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn wire_deadlines_and_encode_failures_precede_possible_submission() {
+    let mut f = Fixture::new().await;
+    let id = f.queue_reply().await;
+    let (link, remote) = links_to(true, peer()).await;
+    let effect = ra::Effect::PeerCreateReplica {
+        target: peer(),
+        body: Box::default(),
+    };
+    let peer_send = Attempt::peer(
+        id,
+        &effect,
+        &link,
+        &peer(),
+        link.generation(),
+        Instant::now(),
+    )
+    .unwrap();
+    let fm_send = Attempt::fm(
+        id,
+        f.owner
+            .core
+            .claim(&f.owner.node, id, Instant::now())
+            .unwrap(),
+        &f.local,
+        Instant::now(),
+    )
+    .unwrap();
+    for send in [fm_send, peer_send] {
+        let failure = send.write.into_inner().await.unwrap_err();
+        assert!(failure.error.contains("Timeout"), "{}", failure.error);
+        assert!(!failure.submitted);
+    }
+    f.owner.start_send(id, f.id, deadline()).unwrap();
+    let oversized = ra::Effect::NodeUpdateServiceReply(NodeUpdateServiceReply {
+        service: "x".repeat(crate::control::MAX_BODY_BYTES),
+        ..Default::default()
+    });
+    f.owner.delivery.as_mut().unwrap().write = Attempt::fm(id, &oversized, &f.local, deadline())
+        .unwrap()
+        .write
+        .into_inner();
+    assert!(f
+        .owner
+        .next_event()
+        .await
+        .unwrap_err()
+        .contains("ResourceLimit"));
+    assert!(f.owner.pending().uncertain.is_empty());
+    assert_eq!(f.owner.offers()[0].id, id);
+    f.owner.start_send(id, f.id, deadline()).unwrap();
+    assert_eq!(event(&mut f.owner).await, ControlEvent::Written(id));
+    link.close().await.unwrap();
     remote.close().await.unwrap();
     f.finish().await;
 }

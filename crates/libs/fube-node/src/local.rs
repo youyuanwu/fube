@@ -4041,12 +4041,50 @@ mod ingress_tests {
     }
 
     #[tokio::test]
+    async fn failed_notification_encoding_preserves_work_without_adding_ack_debt() {
+        let (sender, fm) = links(false).await;
+        let (mut node, store) = control_node(sender.generation().number).await;
+        let mut adapter = Adapter::default();
+        let mut body = ServiceTypeNotification::default();
+        body.infos.0.push(ServiceTypeInfo {
+            code_package: "x".repeat(crate::control::MAX_BODY_BYTES),
+            ..Default::default()
+        });
+        node.effects.push_back(ra::Dispatched {
+            operation: 1,
+            entity: [0; 16],
+            effect: ra::Effect::ServiceTypeWorkCaptured {
+                work: 3,
+                body: Some(Box::new(body)),
+            },
+        });
+        node.effect().unwrap();
+        adapter.capture(&mut node);
+        let before = adapter.pending_actions();
+        assert_eq!(before.len(), 1);
+        assert!(adapter
+            .advance(&mut node, Some(&sender))
+            .await
+            .unwrap_err()
+            .contains("ResourceLimit"));
+        assert!(adapter.notification_pending().is_none());
+        assert_eq!(adapter.pending_actions(), before);
+        assert_eq!(node.pending_commands(), 0);
+        assert!(sender.is_live());
+        sender.close().await.unwrap();
+        fm.close().await.unwrap();
+        close_control_node(node, store).await;
+    }
+
+    #[tokio::test]
     async fn notification_ack_before_write_observation_is_not_recreated_by_settlement() {
         let (sender, fm) = links(false).await;
         let (mut node, store) = control_node(sender.generation().number).await;
         let mut adapter = Adapter::default();
         let mut body = ServiceTypeNotification::default();
-        body.infos.0.push(ServiceTypeInfo::default());
+        let mut info = ServiceTypeInfo::default();
+        info.versioned.id.name = "ExampleType".into();
+        body.infos.0.push(info);
         node.effects.push_back(ra::Dispatched {
             operation: 1,
             entity: [0; 16],
@@ -4066,6 +4104,20 @@ mod ingress_tests {
             _ = std::future::ready(()) => {}
         }
         assert_eq!(adapter.notification_pending(), Some(&body));
+        let mut stale = body.clone();
+        stale.infos.0[0].versioned.version.instance += 1;
+        adapter
+            .track_acknowledgement((19, SemanticAck::Notification(stale)))
+            .unwrap();
+        node.commands.push_back(CommandReceipt {
+            id: 19,
+            result: Ok(ra::Disposition::Applied),
+        });
+        adapter.commands(&mut node).unwrap();
+        assert_eq!(adapter.notification_pending(), Some(&body));
+        body.infos.0[0].versioned.id.name = "exampletype".into();
+        body.infos.0[0].versioned.version.version.value.major += 1;
+        body.infos.0[0].code_package = "different".into();
         adapter
             .track_acknowledgement((20, SemanticAck::Notification(body)))
             .unwrap();
