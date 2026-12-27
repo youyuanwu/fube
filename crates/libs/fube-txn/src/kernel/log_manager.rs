@@ -248,6 +248,7 @@ impl Writer {
                 frame.after -= removed;
             }
             disk.pending_head = None;
+            disk.checkpoints.head_reclaimed();
         }
     }
 

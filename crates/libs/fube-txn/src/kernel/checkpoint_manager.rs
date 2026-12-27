@@ -4,6 +4,8 @@
 //! SF CheckpointManager.cpp:140-191,368-520,727-799,882-955,1071-1098,1642-1706.
 //! Own checkpoint and head-truncation lifetimes across role changes. The
 //! coordinator runs provider callbacks; LogTruncationManager owns size policy.
+mod periodic;
+
 use super::{
     checkpoint::{
         CheckpointActivity, CheckpointCoordinator, CheckpointIo, FlushReason, PhysicalRecord,
@@ -69,6 +71,7 @@ impl Truncation {
 #[derive(Default)]
 struct Pending {
     cancel: Cancellation,
+    periodic: periodic::Periodic,
     checkpoint: Option<(Arc<CheckpointCoordinator>, Arc<CheckpointActivity>)>,
     truncate: Option<Arc<Truncation>>,
 }
@@ -232,9 +235,6 @@ impl CheckpointManager {
         self.live.count.fetch_add(1, Ordering::AcqRel);
         Work(self.live.clone())
     }
-    pub(crate) fn resume(&self) {
-        self.pending.lock().unwrap().cancel = Cancellation::default();
-    }
     #[cfg(test)]
     pub(crate) fn pending_truncation(&self) -> Option<Arc<Truncation>> {
         self.pending.lock().unwrap().truncate.clone()
@@ -341,7 +341,7 @@ impl CheckpointManager {
             return Err(Status::InvalidOperation.error());
         }
         if let Some((_, previous)) = &pending.checkpoint {
-            if !previous.finished.is_completed() {
+            if !previous.finished.is_completed() || pending.periodic.checkpoint_started() {
                 return Err(Status::InvalidOperation.error());
             }
             // The previous owner's retirement task may not have run yet.
@@ -354,11 +354,10 @@ impl CheckpointManager {
         let Some(history) = manager.operations.backups.checkpoint(lsn) else {
             return Ok(None);
         };
-        let started = self.begin_checkpoint_at(lsn, first_copy, pending, |earliest| {
-            let cp = memory
-                .lock()
-                .unwrap()
-                .begin_checkpoint_with_history(lsn, earliest, history)?;
+        let started = self.begin_checkpoint_at(lsn, first_copy, pending, |earliest, times| {
+            let mut log = memory.lock().unwrap();
+            log.periodic_times = times;
+            let cp = log.begin_checkpoint_with_history(lsn, earliest, history)?;
             Ok((cp.begin_position, ()))
         })?;
         Ok(started.map(|cp| (cp.begin, cp.activity)))
@@ -369,7 +368,7 @@ impl CheckpointManager {
         lsn: i64,
         first_copy: bool,
         mut pending: MutexGuard<'_, Pending>,
-        prepare: impl FnOnce(Option<&Arc<RecordNode>>) -> Result<(u64, T)>,
+        prepare: impl FnOnce(Option<&Arc<RecordNode>>, (i64, i64)) -> Result<(u64, T)>,
     ) -> Result<Option<Started<T>>> {
         let manager = self.manager();
         let earliest = manager.map.earliest_pending(lsn);
@@ -381,7 +380,8 @@ impl CheckpointManager {
             }
             return Err(Status::InvalidOperation.error());
         }
-        let (position, frame) = prepare(earliest.record.as_ref())?;
+        let times = pending.periodic.begin(first_copy)?;
+        let (position, frame) = prepare(earliest.record.as_ref(), times)?;
         let node = RecordNode::new(
             Record {
                 lsn,
@@ -411,6 +411,9 @@ impl CheckpointManager {
             self.state_manager_api.clone(),
         );
         let activity = coordinator.start(lsn, first_copy)?;
+        if !first_copy && pending.periodic.ready() {
+            pending.periodic.started(times.0);
+        }
         let guard = (!first_copy).then(|| self.work());
         pending.checkpoint = Some((coordinator, activity.clone()));
         drop(pending);
@@ -442,6 +445,7 @@ impl CheckpointManager {
                     memory.lock().unwrap().abort_checkpoint();
                 }
             }
+            pending.periodic.checkpoint_finished(failed);
             pending.checkpoint = None;
         }
     }
@@ -532,7 +536,9 @@ impl CheckpointManager {
             return Ok(false);
         }
         if manager.role() == ProcessingRole::Primary {
-            if matches!(record.kind, RecordKind::Barrier { .. }) {
+            if matches!(record.kind, RecordKind::Barrier { .. })
+                && !self.pending.lock().unwrap().periodic.truncate_due()
+            {
                 return Ok(false);
             }
         } else {
@@ -556,8 +562,14 @@ impl CheckpointManager {
                 .checkpoint
                 .as_ref()
                 .is_some_and(|(_, cp)| !cp.finished.is_completed())
-            || !self.policy.checkpoint_due(tail, last_begin)
+            || pending.periodic.checkpoint_started()
         {
+            return false;
+        }
+        if pending.periodic.ready() {
+            return true;
+        }
+        if !self.policy.checkpoint_due(tail, last_begin) {
             return false;
         }
         let old = self.policy.old_transactions(tail, &manager.map);
@@ -611,24 +623,30 @@ impl CheckpointManager {
         {
             return Err(Status::InvalidOperation.error());
         }
-        let started = self.begin_checkpoint_at(lsn, last_begin.is_none(), pending, |earliest| {
-            let earliest_pending = earliest
-                .map(|node| {
-                    position(node).ok_or(Error::InvalidInput("missing durable pending Begin"))
-                })
-                .transpose()?;
-            let checkpoint = Checkpoint {
-                lsn,
-                begin_position: tail,
-                reader_position: earliest_pending.unwrap_or(tail),
-                starting_lsn: earliest.map_or(lsn, |node| node.lsn() - 1),
-                starting_epoch: earliest
-                    .map_or_else(|| vector.last().unwrap().epoch, |node| node.epoch()),
-                vector: vector.to_vec(),
-                stable: lsn,
-            };
-            Ok((tail, checkpoint))
-        })?;
+        let started = self.begin_checkpoint_at(
+            lsn,
+            last_begin.is_none(),
+            pending,
+            |earliest, periodic_times| {
+                let earliest_pending = earliest
+                    .map(|node| {
+                        position(node).ok_or(Error::InvalidInput("missing durable pending Begin"))
+                    })
+                    .transpose()?;
+                let checkpoint = Checkpoint {
+                    lsn,
+                    periodic_times,
+                    begin_position: tail,
+                    reader_position: earliest_pending.unwrap_or(tail),
+                    starting_lsn: earliest.map_or(lsn, |node| node.lsn() - 1),
+                    starting_epoch: earliest
+                        .map_or_else(|| vector.last().unwrap().epoch, |node| node.epoch()),
+                    vector: vector.to_vec(),
+                    stable: lsn,
+                };
+                Ok((tail, checkpoint))
+            },
+        )?;
         Ok(started.map(|cp| (cp.begin, cp.frame)))
     }
     pub(super) async fn get_log_records_to_copy(
@@ -655,9 +673,13 @@ impl CheckpointManager {
         let memory = manager.memory().unwrap();
         let (position, lsn) = {
             let mut log = memory.lock().unwrap();
-            let Some(position) = self.policy.truncation_candidate(&log) else {
+            let candidate = self
+                .policy
+                .truncation_candidate(&log, pending.periodic.truncate_due());
+            let Some((position, ticks)) = pending.periodic.select(candidate)? else {
                 return Ok(false);
             };
+            log.periodic_times.1 = ticks;
             (position, log.select_runtime_head(position)?)
         };
         let trunc = Arc::new(Truncation {
@@ -749,7 +771,11 @@ impl CheckpointManager {
                     *state = TruncationState::Faulted;
                 }
             }
-            owner.pending.lock().unwrap().truncate = None;
+            {
+                let mut pending = owner.pending.lock().unwrap();
+                pending.periodic.truncated();
+                pending.truncate = None;
+            }
             trunc.done.complete(result.clone());
             if let Err(error) = result {
                 if !cancel.is_cancelled() && manager.faults.log_error().is_none() {

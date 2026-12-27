@@ -9,10 +9,14 @@ use super::{
     status::Status,
 };
 use crate::{LogSettings, Result};
-use std::sync::{atomic::Ordering, Arc};
+use std::{
+    sync::{atomic::Ordering, Arc},
+    time::Duration,
+};
 
 pub(super) struct LogTruncationManager {
     pub(super) max_record_bytes: u64,
+    pub(super) truncation_interval: Duration,
     checkpoint: u64,
     minimum: u64,
     truncate: u64,
@@ -55,7 +59,10 @@ impl LogTruncationManager {
             mb => mb,
         };
         let stream_mb = settings.effective_stream_mb();
+        let timer_range = Duration::from_millis(1)..=Duration::from_millis(u32::MAX.into());
         if settings.checkpoint_mb == 0
+            || (!settings.truncation_interval.is_zero()
+                && !timer_range.contains(&settings.truncation_interval))
             || stream_mb > u64::from(u32::MAX)
             || settings.truncate_factor < 2
             || settings.throttle_factor <= settings.truncate_factor
@@ -71,6 +78,7 @@ impl LogTruncationManager {
             .ok_or_else(|| Status::InvalidParameter.error())?;
         Ok(Self {
             max_record_bytes: u64::from(settings.max_record_size_kb) << 10,
+            truncation_interval: settings.truncation_interval,
             checkpoint: settings.checkpoint_mb << 20,
             minimum: minimum_mb << 20,
             truncate: (minimum_mb * settings.truncate_factor) << 20,
@@ -101,8 +109,9 @@ impl LogTruncationManager {
         tail.saturating_sub(head) > self.throttle
     }
 
-    pub(super) fn truncation_candidate(&self, log: &MemoryLog) -> Option<u64> {
+    pub(super) fn truncation_candidate(&self, log: &MemoryLog, periodic: bool) -> Option<u64> {
         self.select_head(
+            periodic,
             log.head_identity().0,
             log.tail_position,
             log.completed.as_ref()?.reader_position,
@@ -114,20 +123,22 @@ impl LogTruncationManager {
 
     pub(super) fn select_head(
         &self,
+        periodic: bool,
         head: u64,
         tail: u64,
         anchor: u64,
         mut newest_first: impl Iterator<Item = u64>,
     ) -> Option<u64> {
-        if tail - head < self.truncate {
+        if !periodic && tail - head < self.truncate {
             return None;
         }
         // Preserve the completed checkpoint's earliest pending Begin. Live
         // readers delay physical reclamation, not this logical selection.
         newest_first.find(|&position| {
-            position < anchor
-                && position.saturating_sub(head) >= self.checkpoint / 2
-                && tail - position >= self.minimum
+            head < position
+                && position < anchor
+                && (periodic
+                    || (position - head >= self.checkpoint / 2 && tail - position >= self.minimum))
         })
     }
 }

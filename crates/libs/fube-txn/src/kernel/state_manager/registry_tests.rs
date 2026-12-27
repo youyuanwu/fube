@@ -619,6 +619,41 @@ async fn until(condition: impl Fn() -> bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn periodic_memory_checkpoints_repeat_without_writes_and_stop_on_demotion() {
+    let mut settings = TransactionalReplicatorSettings {
+        work_folder: PathBuf::from("target/txn-registry"),
+        ..Default::default()
+    };
+    let interval = Duration::from_millis(100);
+    settings.log.truncation_interval = interval;
+    let f = Fixture::with_settings(
+        uuid::Uuid::new_v4(),
+        1,
+        ReplicaRole::Primary,
+        epoch(1),
+        settings,
+    )
+    .await;
+    let memory = f.runtime.logging.memory().unwrap();
+    let completed = || memory.lock().unwrap().completed.clone().unwrap();
+    until(|| completed().lsn > 1).await;
+    let first = completed();
+    until(|| completed().lsn > first.lsn).await;
+    assert!(completed().periodic_times.0 > first.periodic_times.0);
+    f.host
+        .change_role(ReplicaRole::ActiveSecondary)
+        .await
+        .unwrap();
+    let tail = f.runtime.logging.tail();
+    let lower = f.runtime.runtime_lower();
+    let attempts = lower.group_attempts.lock().unwrap().len();
+    tokio::time::sleep(interval * 2).await;
+    assert_eq!(f.runtime.logging.tail(), tail);
+    assert_eq!(lower.group_attempts.lock().unwrap().len(), attempts);
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn change_handlers_use_the_decoded_single_operation_transaction() {
     use crate::kernel::{
         logging_replicator::Activity,

@@ -98,6 +98,9 @@ pub struct LogSettings {
     pub max_metadata_size_kb: u32,
     /// Checkpoint interval in MiB.
     pub checkpoint_mb: u64,
+    /// SF TruncationInterval. Zero disables periodic checkpoints and head
+    /// truncation. Nonzero intervals must fit the native millisecond timer.
+    pub truncation_interval: Duration,
     /// Minimum retained log size in MiB. Zero derives half the checkpoint, at least 1.
     pub min_log_mb: u64,
     /// Native truncation multiplier; at least 2.
@@ -126,6 +129,7 @@ impl Default for LogSettings {
             max_write_queue_depth_kb: 0,
             max_metadata_size_kb: 4,
             checkpoint_mb: 50,
+            truncation_interval: Duration::ZERO,
             min_log_mb: 0,
             truncate_factor: 2,
             throttle_factor: 4,

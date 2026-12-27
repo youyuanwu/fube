@@ -277,6 +277,7 @@ impl LogManager {
         disk.backup_start = None;
         disk.preparing = None;
         disk.pending_head = None;
+        disk.checkpoints.head_reclaimed();
         disk.vector = metadata.vector.clone();
         *state = Writer {
             flushed_lsn: metadata.starting,

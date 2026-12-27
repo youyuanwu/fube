@@ -21,8 +21,14 @@ impl Checkpoint {
         let end = reader
             .read_at(info.end_checkpoint)?
             .ok_or(Error::InvalidInput("missing copy EndCheckpoint"))?;
-        let (RecordData::BeginCheckpoint { vector, .. }, RecordData::EndCheckpoint { stable, .. }) =
-            (begin.data, end.data)
+        let (
+            RecordData::BeginCheckpoint {
+                vector,
+                periodic_times,
+                ..
+            },
+            RecordData::EndCheckpoint { stable, .. },
+        ) = (begin.data, end.data)
         else {
             return Err(Error::InvalidInput("invalid copy checkpoint anchors"));
         };
@@ -40,6 +46,7 @@ impl Checkpoint {
         };
         Ok(Self {
             lsn: info.checkpoint_lsn,
+            periodic_times,
             starting_lsn,
             starting_epoch: info.replay_epoch,
             vector,
@@ -123,14 +130,24 @@ impl LoggingReplicator {
     ) -> Result<Option<(i64, u64)>> {
         let info = plan.info();
         let mut pending_head = None;
+        let mut periodic_times = (0, 0);
         let mut epoch = info.replay_epoch;
         let mut decisions = Chains::default();
         for physical in plan.records() {
             let physical = physical?;
             match physical.data {
-                RecordData::TruncateHead { head, .. } if plan.pending_head(head) => {
-                    pending_head = Some((physical.lsn, head.position));
+                RecordData::TruncateHead { head, ticks, .. } => {
+                    periodic_times.1 = periodic_times.1.max(ticks);
+                    if plan.pending_head(head) {
+                        pending_head = Some((physical.lsn, head.position));
+                    }
                     continue;
+                }
+                RecordData::BeginCheckpoint {
+                    periodic_times: times,
+                    ..
+                } if physical.position == info.begin_checkpoint => {
+                    periodic_times = (times.0, periodic_times.1.max(times.1));
                 }
                 _ if physical.position < info.replay_start => continue,
                 RecordData::Begin { transaction_id, .. }
@@ -172,6 +189,9 @@ impl LoggingReplicator {
             self.dispatcher
                 .dispatch_recovered(&self.operations, &mut decisions)
                 .await?;
+        }
+        if let Some(checkpoints) = self.checkpoints() {
+            checkpoints.recover_periodic(periodic_times);
         }
         self.map.remove_stable(info.stable_lsn);
         let pending = self.map.pending();

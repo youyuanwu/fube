@@ -85,7 +85,17 @@ impl Disk {
         partition: Uuid,
         point: impl Fn(i64) -> Operation,
         covered: bool,
+        rows: Vec<Metadata>,
+    ) -> Self {
+        Self::interrupted_checkpoint(partition, point, covered, rows, (0, 0))
+    }
+
+    fn interrupted_checkpoint(
+        partition: Uuid,
+        point: impl Fn(i64) -> Operation,
+        covered: bool,
         mut rows: Vec<Metadata>,
+        periodic_times: (i64, i64),
     ) -> Self {
         let disk = Self::empty(partition);
         let folder = disk.state();
@@ -123,6 +133,11 @@ impl Disk {
                 operation: Operation::insert_provider(&row).unwrap(),
             })
             .unwrap();
+        if periodic_times.0 > periodic_times.1 {
+            writer
+                .append(RecordData::Indexing(writer.head().epoch))
+                .unwrap();
+        }
         let pending = writer
             .append(RecordData::Begin {
                 transaction_id: 12,
@@ -130,6 +145,12 @@ impl Disk {
                 operation: point(3),
             })
             .unwrap();
+        if periodic_times.0 > periodic_times.1 {
+            // The newer index cannot displace the checkpoint's pending Begin.
+            writer
+                .append(RecordData::Indexing(writer.head().epoch))
+                .unwrap();
+        }
         writer
             .append(RecordData::UpdateEpoch {
                 epoch: EPOCH,
@@ -160,7 +181,7 @@ impl Disk {
                 earliest_pending: Some(pending.position),
                 epoch: writer.head().epoch,
                 history: crate::storage::backup::History::EMPTY,
-                periodic_times: (0, 0),
+                periodic_times,
             })
             .unwrap();
         rows.push(row);
@@ -2421,6 +2442,68 @@ async fn wait_for_checkpoint(owner: &TransactionalReplicator, after: i64) {
     })
     .await;
     assert_eq!(owner.fault_reports.load(Ordering::Acquire), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn periodic_checkpoint_on_idle_primary_trims_below_size_thresholds() {
+    let disk = Disk::interrupted(Uuid::new_v4());
+    disk.append([
+        RecordData::End {
+            transaction_id: 12,
+            committed: false,
+        },
+        RecordData::Indexing(EPOCH),
+    ]);
+    // The recovered checkpoint has zero timestamps, so the first request
+    // is already overdue. No client writes or size triggers are needed.
+    let mut settings = TransactionalReplicatorSettings {
+        storage: RuntimeStorage::Ktl(OpenMode::Existing),
+        work_folder: disk.folder.clone(),
+        ..Default::default()
+    };
+    settings.log.truncation_interval = Duration::from_millis(150);
+    let f =
+        Fixture::with_settings(disk.partition, 1, ReplicaRole::Primary, epoch(2), settings).await;
+    let log = &f.runtime.logging;
+    until(|| log.log.inner.pressure(log.stable()).unwrap().head > 0).await;
+    f.close().await;
+    let log = disk.log();
+    let reader = disk.reader(&log);
+    let Recovery::Replay(plan) = reader.recover().unwrap() else {
+        panic!()
+    };
+    let begin = reader
+        .read_at(plan.info().begin_checkpoint)
+        .unwrap()
+        .unwrap();
+    let RecordData::BeginCheckpoint { periodic_times, .. } = begin.data else {
+        panic!()
+    };
+    assert!(periodic_times.0 > 0);
+    assert!(reader.records().map(Result::unwrap).any(|record| {
+        matches!(record.data, RecordData::TruncateHead { head, ticks, .. }
+            if head == plan.info().head && ticks > 0)
+    }));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_resumes_periodic_trim_even_with_timer_disabled() {
+    let disk = Disk::interrupted_checkpoint(Uuid::new_v4(), point, false, vec![], (100, 50));
+    let f = disk.primary(OpenMode::Existing, 2).await;
+    let log = &f.runtime.logging;
+    until(|| log.log.inner.pressure(log.stable()).unwrap().head > 0).await;
+    f.close().await;
+    let log = disk.log();
+    let reader = disk.reader(&log);
+    let Recovery::Replay(plan) = reader.recover().unwrap() else {
+        panic!()
+    };
+    assert_eq!(plan.info().checkpoint_lsn, 4);
+    assert!(plan.info().head.position < plan.info().replay_start);
+    assert!(reader.records().map(Result::unwrap).any(|record| {
+        matches!(record.data, RecordData::TruncateHead { head, ticks: trim, .. }
+            if head == plan.info().head && trim >= 100)
+    }));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

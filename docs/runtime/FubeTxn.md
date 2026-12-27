@@ -470,6 +470,33 @@ failure leaves the logical head unchanged. Reclaiming physical history
 requires successful TruncateHead flush, stability covering that record and
 release of all earlier readers.
 
+### Periodic checkpoint and truncation
+
+Set `TransactionalReplicatorSettings.log.truncation_interval` before creating
+the replica. Like SF `TruncationInterval`, it defaults to `Duration::ZERO`
+(disabled). Both volatile and KTL replicas accept intervals from 1 ms through
+`u32::MAX` milliseconds. Size-based maintenance remains active.
+
+The [timer](../../crates/libs/fube-txn/src/kernel/checkpoint_manager/periodic.rs)
+requests a checkpoint at the next barrier. Only a primary requests group
+commit, so an idle primary can make progress without a client write.
+A secondary waits for replication. A tick cannot replace an active checkpoint
+or advance stability. Stopping checkpoint work cancels and drains the timer.
+
+A periodic checkpoint bypasses the byte threshold and retains any spanning
+transaction. After Complete, the next head selection ignores the minimum trim
+and retained size, but still requires a newer flushed index before the replay
+anchor. If none exists the head stays put and another interval can run.
+Stability, reader pins and the KTL marker still govern physical reclamation.
+
+BeginCheckpoint records carry both periodic timestamps in native 100 ns ticks.
+TruncateHead updates the truncation timestamp only for a periodic trim.
+Recovery uses the selected BeginCheckpoint and the newest retained truncation
+time. If the checkpoint time is newer, head selection resumes even if the
+timer is now disabled. Otherwise the timer waits only the remaining interval.
+
+### Copy stages
+
 Volatile V2 opts into copy through the latest assigned LSN. KTL-backed V2
 uses V1's committed horizon and persisted [copy context](FubeData.md#copy-horizon-and-build-completion).
 One `CopyStream`

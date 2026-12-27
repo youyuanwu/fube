@@ -64,6 +64,7 @@ pub(crate) fn vector_bytes(vector: &[ProgressEntry]) -> Vec<u8> {
 #[derive(Clone)]
 pub(crate) struct Checkpoint {
     pub(crate) lsn: i64,
+    pub(crate) periodic_times: (i64, i64),
     pub(crate) starting_lsn: i64,
     pub(crate) starting_epoch: Epoch,
     pub(crate) vector: Vec<ProgressEntry>,
@@ -406,6 +407,7 @@ impl MemoryLog {
         )?;
         let cp = Checkpoint {
             lsn,
+            periodic_times: self.periodic_times,
             starting_lsn: earliest.map_or(lsn, |n| n.lsn() - 1),
             starting_epoch: epoch,
             vector: self.vector.clone(),
