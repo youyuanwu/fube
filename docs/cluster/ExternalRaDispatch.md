@@ -259,9 +259,8 @@ Collect all three sources from [local execution](../../crates/libs/fube-node/src
 | Effect receipts | Classify supported `LocalResponse` FM and peer messages. Local writes and callbacks are not external offers. |
 | External work | Retain `ExternalPending` reports, timers and cleanup obligations exactly once. Their effect receipts are observations, not additional sends. |
 
-Once a command batch is removed from the Node, account for **every** ID
-in order before returning the first error. Today's `Adapter::commands`
-can return early on a failed non-peer command and lose later receipts.
+Once a command batch is removed from the Node, `Adapter::commands` accounts
+for **every** ID in order before returning the first non-peer error.
 Release a failed command's tracking slot, record its failure and preserve
 the underlying obligation; never treat failure as an applied ACK. A later
 successful ACK in the batch must still reach its own owner.
@@ -332,11 +331,9 @@ offers for a changed binding; never reassign their payloads.
 
 A stale action may be retired only by its native validity rule. A busy
 owner, invalid claim or wrong link does not consume work. Keep ordinary
-FM one-way headers unchanged. Peer headers should use the RA's **send**
-generation, not its receive floor. Today's `Link::advance_generation`
-only advances, so `Adapter` sends the higher of link and RA send generation.
-Preserve this during extraction; qualify exact send-generation selection
-separately, including a link bootstrapped ahead of the RA.
+FM one-way headers unchanged. `Adapter` uses the RA's **send** generation
+for peer headers. `Link::advance_generation` preserves a monotonic receive
+floor, but a higher link generation must not change the outgoing header.
 
 Record a unique attempt and retain its link, deadline and send future in
 the owner **before** polling I/O. Authorization is checked at claim time,
@@ -550,15 +547,18 @@ before mutation; pruning requires proof that no old work can reappear.
 
 ## Implementation and acceptance
 
+**D1 implemented in the existing adapter.** [Regression tests](../../crates/libs/fube-node/src/local.rs)
+cover command-batch error handling, peer send generation with a newer link,
+and rejection of stale `ChangeConfiguration` recommendations independently
+of `DoReconfigurationReply`. The dispatch core and `ControlledNode` remain
+proposed.
+
 1. **Extract the native core.** Move ordered action accounting, native
    eligibility, timer and ACK state behind `Adapter`. Keep links, physical
    attempts and handover policy in the configured profile. Run existing
    cluster and runner scenarios unchanged. If an `Adapter::advance` waiter
    is dropped, the next call must settle the existing attempt before
-   starting another. Separately implement and test behavior changes:
-   command-batch error handling, exact peer generation selection and the
-   unreachable `ChangeConfiguration` check nested under
-   `DoReconfigurationReply`. A recommendation is not a completion.
+   starting another. Preserve the D1 behaviors during extraction.
 2. **Expose the configured profile.** Use real local execution with a
    deterministic transport fixture, then real links. Exercise the
    replacement build sequence and the failure cases below.
@@ -598,7 +598,7 @@ are Fube's acceptance criteria, independent of downstream adoption.
 | Retire FM link and cancel the closure waiter | Rebinding fails until the original join succeeds. Timeout, another binding's completion and `!is_live()` are insufficient. |
 | Two peer links for the same incarnation | Reject a second registration and frames from the unregistered link. After reconnect reject the old ID for sends and old frames even under the new ID. |
 | Same-address peer replacement | Reject old frames and receipts as successor evidence. Exercise outstanding RA work, fence exhaustion and cancellation mid-rebind. |
-| Receive or link generation ahead of send | Distinguish the current monotonic link behavior from the separately qualified RA send header. |
+| Receive or link generation ahead of send | Emit the RA send generation without lowering the link's receive floor. |
 
 For the initial profile, [Fube's exact `AddReplica` replay](../../crates/libs/fube-ra/src/peer.rs)
 is sufficient. [Native SF][sf-build] can answer from the current ready

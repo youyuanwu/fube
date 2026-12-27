@@ -574,11 +574,11 @@ fn validate_source(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use fube_ra::protocol::*;
 
-    pub(super) async fn links(peer: bool) -> (Link, Link) {
+    pub(crate) async fn links(peer: bool) -> (Link, Link) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let sender = connect(
             listener.local_addr().unwrap(),

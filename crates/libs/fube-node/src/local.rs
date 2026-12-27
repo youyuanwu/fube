@@ -3507,7 +3507,8 @@ mod ingress_tests {
     use super::*;
     use crate::control::{
         ingress::{Admission, Ingress, Placement, Profile},
-        SemanticAck,
+        wire::tests::links,
+        Adapter, SemanticAck,
     };
     use fube_hosting::local::Options;
     use fube_ra_store::{Settings as StoreSettings, Store};
@@ -3776,16 +3777,15 @@ mod ingress_tests {
         assert!(store.close().await.unwrap().is_clean());
     }
 
-    #[tokio::test]
-    async fn encoding_failure_retains_the_original_rap_effect_without_a_failed_write_receipt() {
+    async fn control_node(generation: GenerationNumber) -> (Node, Arc<Store>) {
         let store = Arc::new(Store::memory(StoreSettings::default()).await.unwrap());
-        let mut node = Node::new(
+        let node = Node::new(
             Activation::new(Options::new(std::env::temp_dir())).unwrap(),
             store.clone(),
             ra::Admission {
                 local_node: NodeInstance::default(),
                 fm_source: NodeInstance::default(),
-                generation: GenerationNumber::default(),
+                generation,
                 owner_ready: true,
                 node_open: true,
                 node_activated: true,
@@ -3794,6 +3794,126 @@ mod ingress_tests {
             ra::Settings::default(),
         )
         .unwrap();
+        (node, store)
+    }
+
+    async fn close_control_node(mut node: Node, store: Arc<Store>) {
+        assert!(node.terminate().unwrap());
+        node.close_executor(Duration::from_secs(3)).await.unwrap();
+        assert!(store.close().await.unwrap().is_clean());
+    }
+
+    fn local_response(operation: u64, effect: ra::Effect) -> EffectReceipt {
+        EffectReceipt {
+            dispatch: ra::Dispatched {
+                operation,
+                entity: [1; 16],
+                effect,
+            },
+            disposition: LocalDisposition::LocalResponse,
+        }
+    }
+
+    #[tokio::test]
+    async fn adapter_accounts_for_the_entire_command_batch_after_failure() {
+        let (mut node, store) = control_node(GenerationNumber::default()).await;
+        let mut adapter = Adapter::default();
+        for id in [1, 2] {
+            adapter
+                .track_acknowledgement((id, SemanticAck::Notification(Default::default())))
+                .unwrap();
+        }
+        adapter.track_peer_command(3).unwrap();
+        node.commands.extend([
+            CommandReceipt {
+                id: 1,
+                result: Err(ra::Failure::Closed),
+            },
+            CommandReceipt {
+                id: 2,
+                result: Ok(ra::Disposition::Applied),
+            },
+            CommandReceipt {
+                id: 3,
+                result: Err(ra::Failure::Capacity),
+            },
+            CommandReceipt {
+                id: 4,
+                result: Err(ra::Failure::Unknown),
+            },
+        ]);
+        assert_eq!(adapter.commands(&mut node).unwrap_err(), "Closed");
+        assert!(adapter.acknowledgements().is_empty());
+        assert!(adapter.peer_commands().is_empty());
+        assert_eq!(adapter.peer_command_error(), Some("Capacity"));
+        close_control_node(node, store).await;
+    }
+
+    #[tokio::test]
+    async fn adapter_suppresses_obsolete_change_configuration_without_losing_next_reply() {
+        let (sender, fm) = links(false).await;
+        let (mut node, store) = control_node(sender.generation().number).await;
+        let mut adapter = Adapter::default();
+        node.receipts.extend([
+            local_response(1, ra::Effect::ChangeConfiguration(Box::default())),
+            local_response(
+                2,
+                ra::Effect::NodeActivateReply(NodeActivationReply { sequence: 4 }),
+            ),
+        ]);
+        for _ in 0..2 {
+            adapter.advance(&mut node, Some(&sender)).await.unwrap();
+        }
+        let incoming = fm
+            .receive(crate::control::wire::deadline())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(incoming.action().unwrap(), "NodeActivateReply");
+        assert!(adapter.replies().is_empty());
+        sender.close().await.unwrap();
+        fm.close().await.unwrap();
+        close_control_node(node, store).await;
+    }
+
+    #[tokio::test]
+    async fn adapter_uses_ra_send_generation_even_when_peer_link_is_ahead() {
+        let (sender, peer) = links(true).await;
+        let expected = sender.generation();
+        let (mut node, store) = control_node(expected.number.clone()).await;
+        let mut newer = expected.clone();
+        newer.number.generation += 1;
+        sender.advance_generation(&newer);
+        let mut adapter = Adapter::default();
+        node.receipts.push_back(local_response(
+            1,
+            ra::Effect::PeerCreateReplica {
+                target: sender.remote().clone(),
+                body: Box::default(),
+            },
+        ));
+        adapter
+            .advance_with_peer(&mut node, None, Some(&sender), Some(sender.remote()))
+            .await
+            .unwrap();
+        let incoming = peer
+            .receive(crate::control::wire::deadline())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            decode_create_replica(&incoming.message).unwrap().1,
+            expected
+        );
+        assert_eq!(sender.generation(), newer);
+        sender.close().await.unwrap();
+        peer.close().await.unwrap();
+        close_control_node(node, store).await;
+    }
+
+    #[tokio::test]
+    async fn encoding_failure_retains_the_original_rap_effect_without_a_failed_write_receipt() {
+        let (mut node, store) = control_node(GenerationNumber::default()).await;
         let dispatch = |operation| ra::Dispatched {
             operation,
             entity: [1; 16],
@@ -3852,9 +3972,7 @@ mod ingress_tests {
             ));
             assert!(node.effects.is_empty());
         }
-        assert!(node.terminate().unwrap());
-        node.close_executor(Duration::from_secs(3)).await.unwrap();
-        assert!(store.close().await.unwrap().is_clean());
+        close_control_node(node, store).await;
     }
 
     #[tokio::test]

@@ -488,6 +488,8 @@ impl Adapter {
         }
     }
     pub fn commands(&mut self, node: &mut Node) -> Result<()> {
+        // The Node transfers the entire batch. Settle later receipts even on error.
+        let mut first_error = None;
         for receipt in node.take_command_receipts() {
             if let Some(index) = self.peer_commands.iter().position(|id| *id == receipt.id) {
                 self.peer_commands.remove(index);
@@ -496,10 +498,18 @@ impl Adapter {
                 }
                 continue;
             }
-            let disposition = receipt.result.map_err(err)?;
+            let applied = matches!(receipt.result, Ok(ra::Disposition::Applied));
+            let failed = receipt.result.is_err();
+            if let Err(error) = receipt.result {
+                first_error.get_or_insert(error);
+            }
             if self.status_capture == Some(receipt.id) {
                 self.status_capture = None;
-                self.status_last_start = Some(Instant::now());
+                if failed {
+                    self.status_requested = true;
+                } else {
+                    self.status_last_start = Some(Instant::now());
+                }
             }
             if self.status_cleanup_command == Some(receipt.id) {
                 self.status_cleanup_command = None;
@@ -510,7 +520,7 @@ impl Adapter {
                 .position(|(id, _)| *id == receipt.id)
             {
                 let (_, acknowledgement) = self.acknowledgements.remove(index);
-                if disposition == ra::Disposition::Applied {
+                if applied {
                     match acknowledgement {
                         SemanticAck::Notification(body) => {
                             if let Some(pending) = &mut self.notification_pending {
@@ -545,7 +555,7 @@ impl Adapter {
             {
                 let item = &mut self.escrow[index];
                 if matches!(item.original.effect, ra::Effect::RequestReportRetry) {
-                    if disposition == ra::Disposition::Applied {
+                    if applied {
                         // Keep this pass in flight until its report dispatch is
                         // sent or superseded; the receipt is not a semantic ACK.
                         item.sent = true;
@@ -553,12 +563,14 @@ impl Adapter {
                         item.submitted = None;
                         item.due = Instant::now() + report_retry(node, item.original.entity);
                     }
+                } else if failed {
+                    item.submitted = None;
                 } else {
                     self.escrow.remove(index);
                 }
             }
         }
-        Ok(())
+        first_error.map_or(Ok(()), |error| Err(err(error)))
     }
     fn finish_report_pass(&mut self, entity: ra::EntityId, delay: Duration) {
         if let Some(item) = self.escrow.iter_mut().find(|item| {
@@ -598,14 +610,17 @@ impl Adapter {
     ) -> Result<()> {
         self.capture(node);
         self.commands(node)?;
-        if let Some(link) = peer_link {
-            // Peer control follows the Node's FM send generation, not socket bootstrap.
-            link.advance_generation(&GenerationHeader {
+        let peer_link = peer_link.map(|link| {
+            let generation = GenerationHeader {
                 number: node.generation_state().send,
                 for_fm_replica: false,
-            });
-        }
-        if let (Some(link), Some(peer), Some(reply)) = (peer_link, peer, self.peer_replies.front())
+            };
+            // The Link's receive floor can be ahead of the RA's send generation.
+            link.advance_generation(&generation);
+            (link, generation)
+        });
+        if let (Some((link, generation)), Some(peer), Some(reply)) =
+            (peer_link, peer, self.peer_replies.front())
         {
             let swap_unit = match &reply.effect {
                 ra::Effect::PeerContinueSwap { body, .. } => Some(&body.configuration.unit),
@@ -692,7 +707,7 @@ impl Adapter {
                     return Err("peer receipt does not match the original bound peer".into());
                 }
                 let mut client = PeerClient::new(link)?;
-                client.send(&reply.effect, &link.generation()).await
+                client.send(&reply.effect, &generation).await
             }
             .await;
             match sent {
@@ -783,20 +798,20 @@ impl Adapter {
                         self.replies.pop_front();
                         return Ok(());
                     }
-                    if let ra::Effect::ChangeConfiguration(body) = &reply.effect {
-                        let snapshot = node.snapshot(reply.entity);
-                        if snapshot.fenced
-                            || snapshot.committed.is_none_or(|s| {
-                                s.phase != ra::Phase::Ready
-                                    || s.swap.as_ref().is_none_or(|swap| {
-                                        swap.stage != ra::SwapStage::ChangeConfiguration
-                                            || swap.change.as_ref() != Some(body.as_ref())
-                                    })
-                            })
-                        {
-                            self.replies.pop_front();
-                            return Ok(());
-                        }
+                }
+                if let ra::Effect::ChangeConfiguration(body) = &reply.effect {
+                    let snapshot = node.snapshot(reply.entity);
+                    if snapshot.fenced
+                        || snapshot.committed.is_none_or(|s| {
+                            s.phase != ra::Phase::Ready
+                                || s.swap.as_ref().is_none_or(|swap| {
+                                    swap.stage != ra::SwapStage::ChangeConfiguration
+                                        || swap.change.as_ref() != Some(body.as_ref())
+                                })
+                        })
+                    {
+                        self.replies.pop_front();
+                        return Ok(());
                     }
                 }
                 if let ra::Effect::AddReplicaReply(body) | ra::Effect::RemoveReplicaReply(body) =
