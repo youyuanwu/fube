@@ -291,11 +291,8 @@ impl Executor {
                 view.generations.proposed.clone(),
             ));
         }
-        // Constants::FMServiceGuid: 00000000-0000-0000-0000-000000000001.
-        // Its epoch/ForceAbort branch requires the stage-7 FM-service owner.
-        let mut fm_service = [0; 16];
-        fm_service[15] = 1;
-        if view.entities.contains_key(&fm_service) {
+        // The FM-service epoch/ForceAbort branch requires the FMM owner.
+        if view.entities.contains_key(&FM_SERVICE_ID) {
             return Err(Failure::Unsupported(
                 "local FM-service generation update requires FMM support",
             ));

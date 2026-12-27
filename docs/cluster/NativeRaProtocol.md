@@ -26,14 +26,15 @@ The inventory alone does not establish protocol implementation.
 selected action codecs. The [minimal FM profile](MinimalFmCluster.md) adds full
 `NodeUp`/`NodeUpAck` schema closure and fixed fresh-empty bootstrap.
 Distinct `AddPrimary`/`AddPrimaryReply` and `DeleteReplica`/`DeleteReplicaReply`
-factories reuse the native schemas for the bounded volatile singleton profile:
-Stage-two node control/load and codec-only endpoint contracts add thirteen more;
-the generation-handshake-only increment adds four, for
-31 selected FM-boundary codecs before AddReplica/Reply and RemoveReplica/Reply add four more.
-Including the first peer-creation codec pair, there are now
-**47 selected action codecs; 19 required boundary actions remain unselected**.
-The FM accounting is 40 selected/18 remaining of 58; peer accounting is
-8 selected/0 remaining of 8. The catalog still has 67 directional contracts.
+factories reuse the native schemas for the bounded volatile singleton profile.
+
+The [registry](NativeRaRegistry.csv) marks **48 of 66 boundary actions selected**:
+40 of 58 FM/common actions and all eight peer actions. Of the 18 unselected
+actions, deprecated `ChangeConfigurationReply` has a codec but is not an RA
+progress gate. This accounts for **49 public Rust message factories** and
+17 actions without factories. See [RA ownership and remaining work](RustRaPort.md#action-inventory-and-ownership):
+the catalog includes legacy and common-layer actions, not a requirement to
+port the FM. The catalog still has 67 directional contracts.
 DoReconfiguration's peer-swap direction now has bounded healthy-transfer
 execution; broader failover, abort, closed/unknown and interoperability branches
 remain gated.
@@ -50,6 +51,10 @@ exchanges to real local RA/Hosting/RAP and independent application contact.
 Its bootstrap completes the final empty ReplicaUp/Reply before Node admission;
 other rebuild/FMM and unsupported families remain staged. The historical entity
 seam mapping below does not itself describe that separate runnable profile.
+The [R1a executor profile](RustRaPort.md#r1-startup-and-replica-reporting)
+separately exercises ordinary-FM `NodeUpAck` over closed volatile FTs,
+bounded `ReplicaUp` batches and the final `ReplicaUpReply` commit barrier.
+It does not enable deployed nonempty startup or persisted reopen.
 The [same-Primary configuration increment](MinimalFmCluster.md#same-primary-active-configuration-stage-5-increment)
 adds DoReconfiguration/Reply and peer Activate/Reply, including inherited
 configuration bodies, exact actors/generation/priority and action dispatch.
@@ -1417,8 +1422,8 @@ platform adapters. No full SF tree build, running FM/RA or publication is claime
 ## Explicit remaining evidence limits
 
 1. Source inventory/classification is complete; **protocol implementation is
-   not**. C1/C2 have the bounded mappings above; all other boundary codecs/handlers/
-   traces and the rest of C1/C2 lifecycle/runtime behavior remain staged obligations.
+   not**. The bounded mappings above do not establish complete RA handler,
+   lifecycle or runtime coverage. Non-RA endpoints are cataloged for context.
 2. PartitionNotification has an actual RA sender and RA reply handler, but no
    evidenced FM receiver/reply producer at the pinned revision. Native RA
    synthetic tests do not establish this missing endpoint.

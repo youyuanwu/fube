@@ -201,7 +201,7 @@ pub(super) fn dropped_description(state: &EntityState) -> Replica {
         ..Replica::default()
     }
 }
-fn report(state: &EntityState) -> ReplicaUp {
+pub(super) fn report(state: &EntityState) -> ReplicaUp {
     ReplicaUp {
         dropped: ObjectArray(vec![FailoverUnitInfo {
             service: state.body.service.clone(),
@@ -1080,7 +1080,9 @@ pub(super) fn transition(
             let effects = vec![Effect::ReplicaUp(Box::new(report(&state)))];
             Ok(changed(state, effects, false))
         }
-        Kind::ReplicaUpReply { source, generation } => {
+        Kind::ReplicaUpReply {
+            source, generation, ..
+        } => {
             admit(source, generation, admission)?;
             if generation.number.older_than(&admission.generation) {
                 return Ok(Transition::ignored(Disposition::IgnoredStale));

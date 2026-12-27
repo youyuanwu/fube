@@ -46,6 +46,9 @@ pub use hosting_events::*;
 #[path = "generation.rs"]
 mod generation;
 pub use generation::{FmSession, GenerationState, GenerationUpdateOutcome, LfumInventory};
+#[path = "replica_upload.rs"]
+mod replica_upload;
+pub use replica_upload::ReplicaUploadStatus;
 #[path = "admission.rs"]
 mod admission;
 pub use admission::{FmAdmission, FmAuthority, FmMessage};
@@ -66,6 +69,8 @@ pub use reconfiguration::{
 pub use swap::{ForcedDeactivation, PrimarySwap, ProgressQuery, SwapStage};
 
 pub type EntityId = [u8; 16];
+const FM_SERVICE_ID: EntityId = 1u128.to_be_bytes();
+const SUBMISSION_OVERHEAD: usize = 256;
 pub type Result<T> = std::result::Result<T, Failure>;
 pub const RA_NOT_READY: i64 = -2_147_017_447;
 pub const SERVICE_TYPE_NOT_REGISTERED: i64 = -2_147_017_448;
@@ -601,6 +606,7 @@ enum Kind {
     ReplicaUpReply {
         source: NodeInstance,
         generation: GenerationHeader,
+        initial: bool,
     },
     Registered,
     CompleteClose,
@@ -916,12 +922,14 @@ struct View {
     reserved_effects: usize,
     accepting: bool,
     activation_seeded: bool,
+    initial_upload: Option<replica_upload::PendingUpload>,
     notification: notification::Coordinator,
     node: node_coordination::Coordinator,
 }
 struct Shared {
     local_node: NodeInstance,
     node_open: bool,
+    fabric_upgrading: bool,
     fm_authority: Arc<dyn FmAuthority>,
     consumer_lifetime: ConsumerLifetime,
     view: Mutex<View>,
@@ -1004,6 +1012,7 @@ impl Executor {
         let shared = Arc::new(Shared {
             local_node: admission.local_node.clone(),
             node_open: admission.node_open,
+            fabric_upgrading: admission.fabric_upgrading,
             fm_authority,
             consumer_lifetime: ConsumerLifetime {
                 accepting: Arc::new(AtomicBool::new(true)),
@@ -1323,6 +1332,14 @@ impl Executor {
                 source,
                 generation,
             } => {
+                let mut view = lock(&self.shared.view);
+                if view
+                    .initial_upload
+                    .as_ref()
+                    .is_some_and(|upload| upload.handles(&body))
+                {
+                    return self.submit_upload_reply(&mut view, *body, source, generation);
+                }
                 if body.last || body.from_fmm || body.replicas.0.len() + body.dropped.0.len() != 1 {
                     return Err(Failure::Unsupported(
                         "only one-FT non-last FM ReplicaUpReply is enabled",
@@ -1334,11 +1351,16 @@ impl Executor {
                     .first()
                     .or_else(|| body.dropped.0.first())
                     .unwrap();
-                (
+                return self.enqueue_locked(
                     info.unit.id.guid.0,
-                    Kind::ReplicaUpReply { source, generation },
+                    Kind::ReplicaUpReply {
+                        source,
+                        generation,
+                        initial: false,
+                    },
                     to_vec(&body),
-                )
+                    &mut view,
+                );
             }
             Command::Registered(body) => (body.unit.guid.0, Kind::Registered, to_vec(&body)),
             Command::CompleteClose(body) => {
@@ -1438,9 +1460,20 @@ impl Executor {
         if bytes.len() > settings.max_command_bytes {
             return Err(Failure::Capacity);
         }
-        let charge = bytes.len() + 256;
+        let charge = bytes.len() + SUBMISSION_OVERHEAD;
         if !view.accepting {
             return Err(Failure::Closed);
+        }
+        // Keep the reported closed lifetime stable until its metadata ACK
+        // commits. Unrelated FTs and read-only generation snapshots can run.
+        if !node_work
+            && !matches!(kind, Kind::GetLfum { .. })
+            && view
+                .initial_upload
+                .as_ref()
+                .is_some_and(|upload| upload.pending(&entity))
+        {
+            return Err(Failure::Capacity);
         }
         let new_entity = !node_work && !view.entities.contains_key(&entity);
         if new_entity
@@ -1635,6 +1668,7 @@ fn finish_node(shared: &Shared, work: Submission, admission: &Admission) {
     let mut admission = admission.clone();
     admission.fm_source = shared.fm_authority.source();
     admission.generation = view.generations.receive.clone();
+    admission.owner_ready |= view.initial_upload.is_some();
     let admission = &admission;
     // Work/byte/effect admission is already reserved. A fallible clock/counter/
     // codec preparation never publishes a partially advanced coordinator.
@@ -2624,6 +2658,7 @@ async fn entity_worker(
             let mut effective_admission = admission.clone();
             effective_admission.fm_source = shared.fm_authority.source();
             effective_admission.node_activated = view.node.activation.activated;
+            effective_admission.owner_ready |= view.initial_upload.is_some();
             effective_admission.generation = view.generations.receive.clone();
             match shared.admit_fm_work(&work.kind, &view) {
                 Err(error) => Err(error),
@@ -2793,6 +2828,14 @@ async fn entity_worker(
         view.stats.queued_bytes -= work.charge;
         view.reserved_effects -= work.reserved_effects;
         view.stats.effects = view.effects.len();
+        if let Kind::ReplicaUpReply { initial: true, .. } = work.kind {
+            let open = view.accepting;
+            let upload = view.initial_upload.as_mut().expect("accepted upload reply");
+            if let Some(joined) = upload.finish(work.entity, result, open) {
+                work.result.send_replace(Status::Complete(joined));
+            }
+            continue;
+        }
         drop(view);
         work.result.send_replace(Status::Complete(result));
     }

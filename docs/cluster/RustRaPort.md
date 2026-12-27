@@ -3,6 +3,11 @@
 **Status: implemented store/executor and bounded live reliability profiles;
 full RA, restart recovery and native interoperability are not qualified.**
 
+**Decision: port the Service Fabric Reconfiguration Agent (RA), not the
+Failover Manager (FM).** The [RA port roadmap](#ra-port-roadmap) starts with
+nonempty `NodeUpAck` processing and initial replica reporting. Live-session
+inventory upload is a different protocol.
+
 | Area | Current implementation and evidence |
 |---|---|
 | Store and execution | [P1 store seam](RaStore.md), [bounded entity/protocol foundation](RaProtocolFoundation.md), commit-before-effects and per-entity serialization. Memory/SQLite contract tests do not enable durable RA restart. |
@@ -10,7 +15,7 @@ full RA, restart recovery and native interoperability are not qualified.**
 | Replication and reconfiguration | Real public runtime/data-replicator Open, Idle copy/build, active admission, configured Primary failover, explicit repair and supported removal supersession. [Process profiles](MinimalFmCluster.md) retain separate PC/CC quorum/history obligations and exact incarnation/retry fences. Both launchers use configurable immutable sizes and qualify [explicit spare restoration at minimum and after above-minimum Primary failover](#configurable-replica-set-sizes-plan). Repeated/reverse healthy planned transfers are qualified at 2/1 and 3/2, including every Secondary's committed activation and 3/2 transfer after completed repair. |
 | Hosting restoration | Shared Node/Hosting activates an installed-package fresh volatile host for a committed Open's registration lookup after predecessor cleanup. Successful forced cleanup is allowed; diagnostic history is bounded independently of lifetime replacements. Surviving Node/RA/store/Channels are retained; lost runtime/data is not adopted. |
 | Ordinary-FM LFUM | Generic committed inventory, separate PC/IC/CC views and independently owned uploads/retries. Real-process coverage includes stable/build/admission, repeated 3/2 failover/repair, cancelled original-Node repair copy/build, repair-Secondary deactivation, healthy fixed-3/2 handoff and 5/3 removal supersession with 3/2 refusal. Model/store coverage remains broader. See [current LFUM status](MinimalFmCluster.md#live-session-lfum-upload) and the [alignment plan](#lfum-alignment-plan). |
-| Unsupported recovery/ownership | Nonempty startup reconciliation, full initial ReplicaUp batching/final ACK, durable RA restart, FM/FMM rebuild and FM-service execution remain gated. Broader deployment/upgrade and original C++ handler/interoperability qualification are separate work. |
+| Control and recovery | [ControlledNode](ExternalRaDispatch.md) supports configured bindings and bounded live FM handover. [Initial reporting](#r1-startup-and-replica-reporting) covers closed volatile replicas in the shared executor. Deployed nonempty startup, durable RA restart and independent FMM execution remain gated. Handover is not FM rebuild or RA restart. |
 
 This is the persistence and porting companion to the
 [basic pure-Rust cluster design](PureRustCluster.md). Keep the native RA's
@@ -19,9 +24,9 @@ entity execution and reliability state machines into Rust above that boundary.
 Replacing the database is a useful first seam, not a way to make the entire
 native RA independent of Service Fabric.
 
-The target remains separate FM and RA+Hosting processes, existing application
-Hosting/RAP IPC, finite runtime-to-local-RA leases and volatile `fube-data`.
-All native RA–FM and RA–RA message contracts must be preserved and ported.
+The initial deployment uses separate FM and RA+Hosting processes, existing
+application Hosting/RAP IPC, finite runtime-to-local-RA leases and volatile
+`fube-data`. Preserve the RA side of native RA–FM and RA–RA contracts.
 Federation routing/membership and native node-to-node distributed leases remain
 excluded; native peer-reliability messages are not excluded with them.
 The [node-side Hosting design](RustHosting.md#implemented-h1-model) now includes
@@ -41,9 +46,20 @@ Port the native RA's **supported state-machine semantics**, not C++ ownership,
 Begin/End scaffolding or the full native node dependency graph. Native RA
 handles more features than the initial cluster will support. Preserve explicit
 capability boundaries; features not yet enabled must not receive successful
-no-op responses or be mistaken for qualified behavior. Every RA–FM and RA–RA
-exchange remains required porting scope even when its execution feature is
-temporarily disabled.
+no-op responses or be mistaken for qualified behavior.
+
+| Owner | Responsibility |
+|---|---|
+| Shared RA (`fube-ra`) | Decide admission, per-failover-unit (FT) transitions, node-wide barriers, progress/history selection, retry and semantic completion. Commit state before releasing dependent actions. |
+| Node, Hosting and RAP | Bind sessions, dispatch authorized work, execute real replica operations and return correlated results. Transport success is not a replica transition. |
+| External FM or scenario driver | Supply explicit placement, membership and rebuild intent; receive reports and send protocol replies. A scripted driver can withhold, duplicate or reorder messages. It must not choose RA transitions or manufacture RAP completion. |
+
+Use native FM code to understand what the RA receives and what its replies
+mean. Do not port FM placement, elections, global state reconstruction or
+FM/FMM recovery. The RA must still distinguish ordinary FM and Failover
+Manager Master (FMM) traffic, even where a deployment supports only one.
+No inventory report, lost connection or observed process exit requests a
+replacement replica.
 
 Compatibility goals are distinct:
 
@@ -108,7 +124,7 @@ Port or adapt responsibilities as follows:
 | Entity scheduler and action queue | Implement Rust ownership/concurrency around the same ordering invariants. Serialize conflicting entity work; preserve required multi-entity barriers. |
 | Hosting and process ownership | Integrate the long-running cluster host, package admission, app exits and independently verified cleanup. |
 | Runtime IPC and local lease | Reuse existing codecs and runtime authority semantics. Keep lease service and callback/destructor supervision independent from database progress. |
-| FM communication | Port every native RA–FM exchange and its acknowledgment/retry/generation semantics. Single-FM deployment is a profile boundary, not permission to redesign the messages or synthesize FM/FMM acknowledgments. |
+| FM communication | Port the RA sender/receiver, acknowledgment, retry and generation rules. Single-FM deployment is a profile boundary, not permission to redesign the messages or synthesize FM/FMM acknowledgments. |
 | Peer RA communication | Port every native RA–RA exchange, including replica creation, progress discovery, activation/deactivation and replies. Preserve phase ordering, source checks and stale-message behavior. |
 | Federation types/transport | Replace routing/transport with explicit configured FM–RA and RA–RA sessions. Retain native identity/incarnation/generation fields and checks; do not implement Federation membership or distributed node leases. |
 | Clock, retry and diagnostics | Supply bounded timers, supervised execution and typed observations without exposing user callbacks to storage locks. |
@@ -120,8 +136,8 @@ gate; see [the data profile](../runtime/FubeData.md).
 
 ### Native reliability-message preservation
 
-The required scope is **all RA–FM and RA–RA exchanges**, not just the messages
-used by the first stateless/stateful scenarios. Build a catalog pinned to the
+Account for **all RA–FM and RA–RA exchanges**, not just the messages
+used by the first stateless/stateful scenarios. Keep the catalog pinned to the
 native baseline from [RSMessage actions and actors][native-rs-messages],
 [RA dispatch metadata][native-message-metadata], both FM/RA handlers and actual
 send paths. Include common node-registration exchanges used by RA, separate
@@ -157,7 +173,7 @@ For every exchange, record:
 | Dispatch | Target entity, entity-creation permission, processing during close, source validation and stale-message rules. |
 | Completion | Native request/reply or notification/ack meaning, retransmission, batching and terminal conditions. A transport ACK or generic status cannot substitute for them. |
 | State and effects | Preconditions, committed transition, post-commit actions, duplicate/late handling and permitted follow-up messages, including RA–RA dependencies. |
-| Delivery status | Rust type/codec/handler/test mapping, implementation stage and qualified capability profile. No unclassified exchange or permanently omitted message. |
+| Delivery status | Rust type/codec/handler/test mapping and qualified capability profile, or source evidence for rejection, no-op, legacy or non-RA ownership. |
 
 For example, [ReplicaUp][native-replica-up] carries both replica and dropped
 lists, a final-upload flag and FM/FMM identity. A generic inventory
@@ -192,7 +208,7 @@ Required conformance gates are:
    admission rather than receive success-shaped stub replies. It remains an
    explicit porting obligation.
 
-Protocol preservation is complete only when every required exchange has its
+Protocol preservation is complete only when every required RA behavior has
 implementation and evidence. Completing the initial cluster milestones is not
 that claim. Real native interoperability and broader native feature behavior
 also require their independent qualification; neither follows from fixtures
@@ -427,7 +443,7 @@ They refine the [cluster milestones](PureRustCluster.md#12-delivery-milestones-a
 | P3: stateless RA | Complete protocol catalog and first-pair source-stream codec oracle now exist. Broader codecs/native traces and all stateless handlers with Hosting, registration, Open/Close/Abort, fault/report and endpoints remain required. Drive the real Rust runtime through M1, including finite leases and independently observed process cleanup. |
 | P4: stateful control | Port the native FM–RA and RA–RA message choreography alongside action-specific configuration, build/remove, progress/epoch, catch-up/cancel and endpoint/revocation rules for M2/M3. Require codec/trace conformance, real nonzero data/copy ACKs, separate previous/current quorum evidence and safe primary-transfer barriers. |
 | P5: durable RA restart | Integrate the recovery protocol with M4: process exit, commit/effect crash windows, replayed commands, fresh incarnation, FM reconciliation and actual volatile rebuild. No saved Primary resurrection or warm adoption. |
-| Protocol completion: cross-cutting | Port and qualify every remaining cataloged RA–FM/RA–RA exchange, including those gated out of initial profiles. Track additional delivery stages explicitly; P3–P5 are not permission to drop the remaining messages or claim complete protocol parity. |
+| Protocol completion: cross-cutting | Qualify every RA-owned path, including those gated out of initial profiles. Account for legacy and non-RA entries without implementing the other endpoint. P3–P5 alone do not establish protocol parity. |
 
 Durable storage can be exercised early without enabling restart recovery.
 Until P5 is qualified, keep the cluster's existing fresh-RA/fenced-cleanup
@@ -455,52 +471,113 @@ runtime dependency must be declared in producer artifacts and the consumer
 profile. Power-loss/filesystem guarantees require separate qualification beyond
 ordinary process termination.
 
-### FM-call completion roadmap
+### RA port roadmap
 
-This is the recommended dependency order, not a claim of complete FM support
-or a replacement for P1–P5 and M1–M4. Split each stage into small,
-independently qualified increments; completing one bounded profile does not
-complete every native branch of its handlers.
+Prioritize missing RA decisions over additional launcher scenarios. The
+following order is independent of the historical cluster stages below.
+P1–P5 still govern qualification. The source comparison used OpenSF
+`da1d4462b71355cb8efc2df2f2f02e80dc24c020` under
+`src/prod/src/Reliability/Failover/ra/`; it does not change the
+[pinned conformance baseline](#2-native-implementation-baseline).
 
-The [source-pinned catalog](NativeRaProtocol.md) contains **58 FM-boundary action
-definitions**, including common registration, plus **eight peer RA actions**.
-There are 67 directional contracts because DoReconfiguration also has a peer
-send path. The current 39 selected FM-boundary and eight selected peer action
-codecs have bounded handler/helper coverage, not complete native contracts;
-19 FM-boundary actions remain unselected, alongside broader branches of the
-selected handlers.
+| Order | RA work and current gap | Required behavior and evidence |
+|---|---|---|
+| R1. [Startup and reporting](#r1-startup-and-replica-reporting) | Shared model/store supports empty and closed volatile startup, pending uploads and batched replies. Launchers still bootstrap fresh-empty. | Extend to deferred uploads and the Node/dispatch boundary. Separate node readiness, upload completion and serving authority. |
+| R2. RAP faults | [Hosting intake](../../crates/libs/fube-hosting/src/ipc/server.rs) does not admit RAP `ReportFault`. Host loss is not a substitute. | Follow `ReconfigurationAgent.cpp:3742–3773`: ignore a fault during pending close; permanent selects Abort, transient selects Drop for volatile or Restart for persisted. Exercise real callbacks, retry and reporting. Gate persisted execution until reopen is supported; never substitute volatile Drop. |
+| R3. Replica lifecycle | [Peer handling](../../crates/libs/fube-ra/src/peer.rs) and [progress queries](../../crates/libs/fube-ra/src/swap.rs) cover bounded live identities. | Port missing/closed FT handling, replacement and close races. For closed `GetLSN`, distinguish the same replica (Dropped with the requested instance) from a different replica (NotFound), per `ReconfigurationAgent.cpp:2419–2491`. Verify the base-only reply wire variant. Preserve tombstones and fence late completions. |
+| R4. Reconfiguration | Live swaps and failover exist, but not general supersession, phase-0 abort or `DatalossReport`. | Port demotion abort and cancel-catch-up retry (`FailoverUnit.cpp:2552–2564`), RAP cancellation and access-revocation handling. Preserve previous/current quorum, epoch and writer fences. Retry `DatalossReport` until the data-loss version advances (`FailoverUnit.cpp:3470–3484,3774`); do not invent an ACK. |
+| R5. [Durable restart](#8-restart-protocol-and-safety-boundary) | Store durability does not load or reconcile a running RA. | Port `LocalStorageInitializer` and load fixups: closed/volatile replicas become Dropped; open persisted replicas become Down under the fresh node incarnation. Qualify persisted RAP reopen separately from explicit volatile rebuild. Never restore saved access or adopt an old host. |
+| R6. Remaining RA dependencies | [Generation admission](../../crates/libs/fube-ra/src/generation.rs) excludes FMM. Upgrade, notification and operational handlers remain incomplete. | Qualify independent owner readiness, generations and uploads; application/fabric upgrade and cancellation with Hosting; partition notifications; client queries/faults, health and resource reporting. Test each RA endpoint against its own contract, not an FM implementation. |
 
-Stage 1 is implemented for the bounded volatile 1/1 FM profile; see
-[its supported paths and evidence limits](MinimalFmCluster.md#singleton-lifecycle-completion-and-fresh-recreation).
-This does not qualify every native handler branch or complete P4/M2.
+For each increment, port native state-machine cases with the same starting
+state, inputs, timers, committed state and outgoing actions. Use a scripted
+counterpart to drive loss, replay and stale incarnations. Test failed and
+unknown commits before enabling the corresponding Node/Hosting/RAP path.
+Neither fixture serialization nor a passing end-to-end scenario replaces
+normalized native/Rust handler traces.
 
-| Stage | Status and remaining scope | Completion gate |
+#### R1. Startup and replica reporting
+
+**R1a implemented: [ordinary-FM model/store](../../crates/libs/fube-ra/src/replica_upload.rs).**
+`Executor::process_node_up_ack` accepts a quiescent set of committed closed
+volatile FTs. It rejects unsupported versions, upgrades and live replicas
+before publishing activation, generations and pending membership together.
+Drain outstanding work and effects before retrying `Capacity`. Local deletion
+excludes an FT. Pending lifetimes cannot be replaced before acknowledgment.
+
+`take_initial_replica_up` returns one due batch of canonical dropped entries
+or an empty final report. Defaults are 32 entries, 20 ms between batches,
+30 s for report retry and 15 s for empty-final retry. The caller polls and
+delivers; taking a batch does not clear it. `Command::ReplicaUpReply` reserves
+the whole reply group before dispatch. Its ticket joins both lists, but each
+successful FT commit stands independently. Retry only unresolved entries.
+`replica_upload_status` distinguishes zero pending FTs from final completion.
+The [executor cases](../../crates/libs/fube-ra/tests/entity.rs) cover private
+creation, stale instances, partial replies, mixed lists, commit veto, late
+resolution and closing during a commit.
+
+**Remaining scope.** This is not a restart loader. The launchers still
+complete their fresh-empty exchange before constructing the Node; do not
+send it again. [Lifecycle reporting](../../crates/libs/fube-ra/src/lifecycle.rs)
+tracks Down and Dropped, not post-reopen Up. Preserve these native rules as
+the profile expands:
+
+1. **Process `NodeUpAck` per owner.** Validate generation, version, upgrade
+   and activation inputs. Schedule jobs over the owner's FTs and complete
+   the group before marking that owner's NodeUpAck processed and starting
+   pending upload tracking (`NodeUpAckProcessor.cpp:37–154`). Do not wait
+   for final report ACK to finish this group.
+2. **Track pending replicas and build reports.** Keep the pending FT set,
+   deferred-upload timer and completion state per owner. Mark a batch final
+   only after NodeUpAck processing, before completion and when it covers
+   every pending FT. Send an empty final report when none remain. Retry
+   until acknowledged; request deferred uploads only once after the reopen
+   wait (`Node.PendingReplicaUploadState.cpp:30–107`).
+3. **Join both reply lists.** Process normal and dropped entries through
+   serialized FT jobs. Keep upload accounting distinct from clearing an
+   Up, Down or Dropped stage (`FailoverUnit.cpp:5734–5788`). Consume
+   `IsLast` only after successful group completion while the RA is open,
+   with no pending replicas (`ReconfigurationAgent.cpp:3287–3346`).
+   A stale reply must not clear a newer obligation.
+4. **Qualify the boundary.** Port `Test.Unit.Node.PendingReplicaUploadState.cpp`
+   and `Test.StateMachine.Node.PendingReplicaUploadStateProcessor.cpp` cases.
+   Cover empty and mixed batches, partial ACKs, changed instances, delayed
+   commits, failed/unknown commits, duplicate or lost final replies and
+   closing during processing. Then extend [Node admission](../../crates/libs/fube-node/src/local.rs)
+   and [dispatch](ExternalRaDispatch.md) together. Until then reject unsupported
+   batches before transfer. R1 alone enables neither deployed restart nor
+   persisted reopen.
+
+#### Action inventory and ownership
+
+The [catalog](NativeRaProtocol.md) counts 66 distinct boundary actions and
+67 directions (`DoReconfiguration` also travels peer-to-peer). The
+[registry](NativeRaRegistry.csv) marks 48 selected: 40 of 58 FM/common and
+all eight peer actions. Rust has **49 public message factories** because
+`ChangeConfigurationReply` also has a codec but is deprecated and rejected
+by native RA. These counts measure neither handler coverage nor parity.
+
+| Without a Rust factory | RA obligation |
+|---|---|
+| `DatalossReport` (1), upgrade/cancel requests and replies (8), `PartitionNotification` pair (2) | Implement the RA paths in R4/R6. Test partition notification send/reply independently; the pinned catalog has no evidenced FM counterpart. |
+| `ServiceBusy` (1) | Preserve the native no-op (`MessageHandler.cpp:316–319`), not a successful command reply. |
+| Legacy `ReplicaDown` and `ReplicaDropped` pairs (4) | Preserve the absence of current RA senders and reply dispatch. Use `ReplicaUp` for current reporting. |
+| `GFUMTransfer` (1) | Former FMM/common saved state to the new FMM. Retain the catalog entry; no RA handler or FM rebuild implementation. |
+
+### Bounded cluster evidence
+
+The original stage numbers identify existing scenarios, not the RA backlog.
+See [singleton lifecycle](MinimalFmCluster.md#singleton-lifecycle-completion-and-fresh-recreation)
+for the initial volatile 1/1 profile. These results do not qualify every
+native handler branch.
+
+| Historical stage | Status and remaining scope | Completion gate |
 |---|---|---|
 | 1. Finish singleton lifecycle | Implemented for the bounded volatile 1/1 profile: Abort/ForceAbort reporting, closed-AddPrimary handling, supported DeleteReplica branches and explicitly authorized fresh-lifetime recreation. Broader lifecycle profiles remain separate. | Preserve native close/report/ACK semantics and exact original accounting. Reporting and metadata completion cannot substitute for disposal proof or relabel lost volatile data as recovered empty state. |
 | 2. Complete node-wide coordination | Bounded implementation: broader P2 multi-entity execution; NodeActivateRequest/Reply, NodeDeactivateRequest/Reply, NodeUpdateServiceRequest/Reply, ServiceTypeEnabled/Disabled and their replies, existing registration notifications and complete ReportLoad codecs/forwarding. ReplicaEndpointUpdated/Reply codecs and helper integrate with bounded planned-swap publication in stage 5. | Preserve sequence/version checks and action-specific completion barriers. Deactivation replies follow required replica closure, not admission; ReportLoad remains best-effort without an invented per-report ACK. Keep one FT per deployed Node; qualify multiple FTs in RA model/store tests. |
-| 3. Complete ordinary-FM generation and upload | Core live-session handshake/inventory/upload is implemented. Remaining overlap qualification and distinct startup/reporting work follow the [LFUM alignment plan](#lfum-alignment-plan); [current evidence](MinimalFmCluster.md#live-session-lfum-upload) distinguishes shared RA coverage from test-FM/process admission. FM/FMM rebuild belongs to stage 7, not this live-session completion claim. | Preserve proposed/receive/send generations, per-entity commit barriers and independent upload ownership. Only a reply matching current receive advances send generation; neither upload ACK nor startup/report ACK grants runtime authority. Keep restart serving disabled until stage 6. |
+| 3. Ordinary-FM generation and upload | Core live-session handshake/inventory/upload is implemented. The [LFUM alignment plan](#lfum-alignment-plan) and [current evidence](MinimalFmCluster.md#live-session-lfum-upload) distinguish shared RA coverage from test-FM/process admission. | Preserve proposed/receive/send generations, per-entity commit barriers and independent upload ownership. Only a reply matching current receive advances send generation; neither upload ACK nor startup/report ACK grants runtime authority. |
 | 4. Build and remove remote replicas | Bounded original two-node volatile Idle creation, nonempty copy/continuing replication, FM Add/build, pending/failed/opened Primary removal and same-lifetime retry/replay are implemented. The [original-session destination Delete contract](MinimalFmCluster.md#complete-original-session-destination-delete-contract) covers normal/force and opening/closing/closed/failed/absent/lost targets and separate original cleanup proofs. Close/Drop/Abort and host-loss reporting retain native stage/ACK distinctions. [Explicit fresh replacement](MinimalFmCluster.md#explicit-fresh-idle-replacement) now rebuilds one successor after original successful build, Primary removal and normal Delete/disposal. Remaining: broader replacement/lifecycle/report profiles, active configuration/reconfiguration/removal and native interoperability qualification. | Copy completion grants no active membership or serving; AddReplicaReply completes FM build and Ready/Idle is not ActiveSecondary. Only RemoveReplicaReply clears Primary pending-remove. Destination Delete independently joins its semantic reply with original cleanup evidence. Neither metadata/report ACK nor cleanup proof authorizes a successor: the bounded replacement requires a separate explicit FM request and destination-local disposal/drain admission. Original history and stale-incarnation fences survive replacement. |
 | 5. Implement reconfiguration | Immutable configured initial admission and [Primary app-host failover](MinimalFmCluster.md#immutable-configured-primary-failover) now use per-member GetLSN/history, separate PC/CC read quorums, history-first selection, ChangeConfiguration and per-survivor Deactivate/Activate commits before final RAP/FM completion. [Explicit configured repair](MinimalFmCluster.md#immutable-configured-primary-repair) restores one missing member at unchanged sizes and enables repeated live-session failover/repair. [Standalone Secondary-loss repair](MinimalFmCluster.md#standalone-secondary-app-host-loss-repair) preserves the healthy Primary and native minimum/history rules through committed removal and fresh readmission. [Pre-replacement Primary-loss supersession](MinimalFmCluster.md#primary-loss-during-secondary-removal) retains original PC/CC during pending Secondary removal; [sequential restoration](MinimalFmCluster.md#sequential-restoration-after-supersession) repairs its two known losses through partial/full admission, including Ready-Idle-first combined removal/admission at minimum. Named profiles retain healthy two-member retirement/replacement/planned transfer and [explicit 3/2 repair](MinimalFmCluster.md#post-failover-third-replica-repair) with [repeated cycles](MinimalFmCluster.md#repeated-live-session-primary-failover-and-repair). Repeated/reverse healthy planned transfer uses the latest completed membership, including after qualified repair. Remaining: general multi-loss repair, spare-node placement, broader interrupted recovery/supersession, swap abort, broader planned-transfer profiles and DatalossReport. | Preserve native phase ordering, separate previous/current quorum obligations, catch-up/cancellation, old-primary fencing and endpoint publication. The deprecated ChangeConfigurationReply is rejected, never an RA progress gate. Repair retains original Node/RA/store/Channels and physically retires predecessor owners; it neither adopts lost runtimes nor recovers persisted state. Current source-stream and native-free evidence is not complete original-handler/interoperability qualification. |
-| 6. Enable durable RA restart | P5 loading/fixups, crash-window reconciliation, fresh incarnation and recovery with the original FM surviving. | Historical records cannot restore Primary authority. Prove predecessor fencing; rebuild volatile replicas from eligible survivors with valid history/quorum evidence or report data loss. |
-| 7. Add FM/FMM ownership and rebuild | Ordinary FM rebuild over accepted reports, independent FM/FMM readiness and generation domains, owner-specific uploads, GFUMTransfer and FM-service replica handling. | Supply matching FM/FMM/common-layer counterparts and required FM-service functionality. Ordinary FM acknowledgments cannot stand in for FMM; this does not authorize transparent FM restart. |
-| 8. Finish upgrades and catalog closure | Application/fabric upgrade and cancellation pairs, real Hosting/version adapters, remaining supported profiles and legacy/deprecated behavior. Resolve the PartitionNotification endpoint gap. | Every catalog entry needs its exact implementation or source-defined rejection/no-op behavior and evidence. Do not invent a successful handler to conceal a missing counterpart. |
-
-Every enabled exchange requires bidirectional native codec evidence,
-source-derived behavioral scenarios, normalized native/Rust handler traces and
-real RA/Hosting/RAP acceptance where applicable. Cover stale, duplicate,
-reordered and lost traffic, definite/unknown commits and independent physical
-cleanup. Missing required evidence must fail capability admission. Existing
-codec/helper and bounded native-free results do not establish full native
-handler or interoperability qualification.
-
-Message coverage is not full SF feature parity. Every native execution branch
-also needs its backing functionality, including persisted-service storage and
-genuine upgrade infrastructure where required; SQLite RA metadata supplies
-neither. Until qualified, active unsupported branches remain explicit gates,
-not completed contracts. Preserve source-defined legacy rejection/deprecation
-and the native ServiceBusy no-op distinctly from unsupported success-shaped
-stubs. Federation membership remains excluded, but peer reliability traffic
-remains required.
 
 Stage 2 is implemented within those explicit bounds; see
 [node-wide coordination](MinimalFmCluster.md#node-wide-coordination-stage-2).
@@ -588,10 +665,12 @@ multi-loss recovery or native FM/Federation interoperability.
 
 #### LFUM alignment plan
 
-The local CLI now runs the extracted FM manager in `fube-fm`, with bounded
-controller management IPC and unchanged native Node exchanges. This separates
-process ownership, not protocol completeness: initial discovery/reporting and
-FM rebuild below remain distinct unfinished work.
+The local CLI runs the scenario FM in `fube-fm`, with bounded controller
+management IPC and unchanged native Node exchanges. Live-session
+`LFUMUpload` reports inventory for a generation update. It neither replaces
+[startup reporting](#r1-startup-and-replica-reporting) nor requires the
+scenario FM to implement SF rebuild. The overlap cases below are additional
+qualification, not prerequisites for R1.
 
 Source baseline: Service Fabric
 `3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d`. The
@@ -612,8 +691,6 @@ move RA policy, reconstruction or writer selection into either launcher.
 | Contract closure (alongside A/B) | Preserve generic reads and independent uploads; close remaining common-layer scheduling/closing gaps against SF before claiming complete LFUM parity. Fube uses the configured retry base interval; SF additionally applies configurable additive jitter. | Port/qualify the native retry-delay bounds without resampling the body or weakening request ownership. Test accepted snapshot/upload work during closing and failed/unknown commit barriers. Retain explicit unsupported transport/restart profiles rather than implying native Federation recovery. |
 | A. Broader interrupted live-session repair | Both launchers qualify repeated cycles, native deactivation during fresh Secondary activation and fixed-3/2 original-Node repair copy/build cancellation. Pre-replacement Secondary-removal supersession additionally qualifies LFUM at 5/3 and no-quorum refusal at 3/2, from undelivered removal, committed deactivation and local completion awaiting its final FM reply. Shared RA's existing history/quorum/phase policy remains unchanged; the FM validates only known committed views and retained explicit intent. Remaining: broader interruption sizes/lineages and LFUM during subsequent sequential restoration, Secondary-loss repair/cancellation or spare replacement. | Retain original PC/CC and independent IC, including query-only survivor views, across older uploads/retries and stale/duplicate/lost replies. Missing actual progress or quorum cannot be supplied by inventory ACK. Every native activation and final RAP/FM completion remains required. Preserve original owners, survivor data and independent physical cleanup; no successor, automatic repair or old-runtime adoption. A completed generation must not permanently veto separately requested existing restoration after native completion and processed predecessor deletion. |
 | B. Transfer and candidate-redirection overlaps | S4d qualifies healthy fixed-3/2 transfer-generation/LFUM overlap in both launchers, with either original Secondary as first candidate. Shared model/store coverage includes reverse/latest-membership phase views. Broader sizes, repeated/repaired/spare-pool process overlaps, restart-required handoff and candidate redirection remain separate qualifications; inventory support alone does not enable them. | Preserve demotion/continuation, timed GetLSN quorum/history selection, catch-up, every Secondary's metadata activation and final RAP barriers. Completed demotion reports the previous Primary correctly; redirection reverts CC roles to PC. Frozen uploads and stale ACKs remain independently owned; stale peer generations cannot destroy the bound session. ACK cannot finish transfer or make FM's final configuration ready; preserve separate native early-endpoint publication and old-writer fencing. |
-| C. Ordinary-FM initial discovery/reporting | Distinct from live-session LFUM. Implement the shared pending-replica-upload owner and full processed/dropped ReplicaUp batching/final-ACK join together with nonempty NodeUpAck entity processing. Use model/store entities first; do not enable deployed restart/reopen by exposing these handlers. | Apply node activation/version/upgrade checks and all owner-entity jobs before node readiness. Process both reply lists successfully before consuming IsLast; stale incarnation or failed/private commit cannot clear the wrong obligation. Retry pending/final reports independently; report ACK is neither physical disposal nor serving authority. |
-| D. Recovery and FM ownership (separate tracks) | Stage 6 supplies RA load/fixups, fresh incarnation and predecessor fencing. Stage 7 supplies ordinary FM rebuild and independent FMM/FM-service domains with real counterparts. An FM rebuild over surviving live RAs does not inherently require RA restart; enabling either restart path requires its own recovery qualification. | FM processes accepted reports before ACK and suppresses ACK on processing failure; echoed stale/already-ready replies do not replace current inventory. Preserve owner-specific generations/readiness, valid history/quorum and data-loss handling. Neither LFUM nor GFUM permits saved-Primary resurrection or transparent runtime adoption. |
 
 For each increment, update the source-derived scenario mapping and run the
 shared model/store tests plus real-process acceptance for each admitted
@@ -774,14 +851,13 @@ cleanup, force supersession, no-runtime force, proof conflicts, commit uncertain
 and reply replay. HostDown during Abort and failed/ForceAbort reporting outside
 explicit Delete, broader unknown/foreign identities, broader replacement and recovery
 remain separate gates. No wire schema, timer or native handler qualification changes.
-This detour does not complete stage 3 or the full stage-4 FM build/removal
-choreography.
+These cases do not establish startup reporting or complete remote replica
+lifecycle coverage.
 
 Stage-two codec evidence contains 101 bidirectional cases, 73 types/233 fields,
 105 bundle files and 26 native truncation rejections. Native-derived model/store
 and actual native-free process/IPC tests do not supply complete normalized C++
-handler traces or native FM/Federation interoperability. Stages 3–8 and those
-broader evidence gates remain incomplete.
+handler traces or native FM/Federation interoperability.
 
 ## 10. Limits and remaining implementation choices
 
@@ -794,12 +870,12 @@ supervised writer-failure policy in the [store profile](RaStore.md). The selecte
 entity envelope is implemented in [the minimal P2 seam](RaProtocolFoundation.md);
 broader entity codecs, restart loading and explicit migration remain unimplemented.
 Add atomic batch semantics only where real cross-record invariants require
-them. All RA–FM and RA–RA message contracts are required porting scope, not an
-optional later protocol redesign. Broader native RA feature parity, persisted
+them. Preserve all RA-owned message contracts without porting the FM.
+Broader native RA feature parity, persisted
 service storage, warm app adoption, transparent FM restart and native database
 migration require separate qualification beyond message preservation.
 
-Follow the [FM-call completion roadmap](#fm-call-completion-roadmap) for the
+Follow the [RA port roadmap](#ra-port-roadmap) for the
 remaining dependency order and the P1–P5/M1–M4 gates for qualification.
 This design document itself supplies no runnable cluster commands or evidence
 of the unimplemented stages.

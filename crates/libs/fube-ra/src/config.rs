@@ -40,13 +40,17 @@ pub enum NodeProperty {
     EndpointPublishTimeoutTicks,
     LfumUploadRetryIntervalTicks,
     RemoteReplicaProgressQueryWaitTicks,
+    LastReplicaUpTimerIntervalTicks,
+    FmMessageRetryIntervalTicks,
+    PerNodeMinimumIntervalBetweenMessageToFmTicks,
+    MaxNumberOfReplicasInMessageToFm,
 }
 
 pub struct NativeConfig {
     pub(super) allow_active_replica_delete: bool,
     thresholds: [[AtomicI32; 4]; 5],
     notification: [AtomicI64; 4],
-    node: [AtomicI64; 9],
+    node: [AtomicI64; 13],
 }
 impl NativeConfig {
     pub(super) fn new(settings: &Settings) -> Self {
@@ -98,6 +102,10 @@ impl NativeConfig {
                 300_000_000,
                 300_000_000,
                 i64::from(settings.remote_replica_progress_query_wait_ms) * 10_000,
+                ticks(15_000),
+                ticks(30_000),
+                ticks(20),
+                32,
             ]
             .map(AtomicI64::new),
         }

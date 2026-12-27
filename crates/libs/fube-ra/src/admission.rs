@@ -79,7 +79,7 @@ impl Executor {
 }
 
 impl Shared {
-    fn admit_fm(
+    pub(super) fn admit_fm(
         &self,
         source: &NodeInstance,
         header: &GenerationHeader,
@@ -113,7 +113,9 @@ impl Shared {
             | Kind::RemoveReplica { source, generation }
             | Kind::Remove { source, generation }
             | Kind::DeleteReplica { source, generation }
-            | Kind::ReplicaUpReply { source, generation }
+            | Kind::ReplicaUpReply {
+                source, generation, ..
+            }
             | Kind::EndpointReply { source, generation }
             | Kind::ServiceTypeStatusReply {
                 source, generation, ..

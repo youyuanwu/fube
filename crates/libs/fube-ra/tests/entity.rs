@@ -15159,6 +15159,321 @@ fn ack(mut report: ReplicaUp, in_dropped: bool) -> Command {
     }
 }
 
+fn startup(executor: &Executor) -> Result<Disposition> {
+    executor.process_node_up_ack(
+        &admission().fm_source,
+        &generation_header(7),
+        &NodeUpAck::default(),
+        &FabricVersionInstance::default(),
+    )
+}
+
+async fn closed_for_upload(executor: &Executor, id: u8) {
+    let request = body(id);
+    make_ready(executor, &request).await;
+    run(
+        executor,
+        Command::HostDown(Box::new(HostDown {
+            unit: request.unit.id,
+            host: registration().host,
+        })),
+    )
+    .await;
+    effects(executor);
+    assert_eq!(
+        executor.snapshot([id; 16]).committed.unwrap().phase,
+        Phase::Closed
+    );
+}
+
+#[tokio::test]
+async fn initial_upload_cannot_skip_private_creation_or_report_a_live_replica() {
+    let (store, executor, hooks) = setup(WAIT).await;
+    let (entered, release) = hooks.pause(false);
+    let opening = executor.submit(add(body(1))).unwrap();
+    entered.await.unwrap();
+    assert_eq!(startup(&executor), Err(Failure::Capacity));
+    release.send(()).unwrap();
+    opening.wait(WAIT).await.unwrap();
+    effects(&executor);
+    assert!(matches!(startup(&executor), Err(Failure::Unsupported(_))));
+    assert_eq!(executor.node_activation().sequence, -1);
+    assert_eq!(
+        executor.replica_upload_status(),
+        ReplicaUploadStatus::AwaitingNodeUpAck
+    );
+    assert!(executor.take_initial_replica_up().unwrap().is_none());
+    finish(&store, &executor).await;
+}
+
+#[tokio::test]
+async fn initial_upload_empty_final_retries_independently_of_node_readiness() {
+    // Test.Unit.Node.PendingReplicaUploadState: zero FTs, retry, duplicate and completion.
+    let store = Store::new(MemoryBackend::new(), StoreSettings::default())
+        .await
+        .unwrap();
+    let clock = TestClock::new();
+    let executor = Executor::new_with_clock(
+        Arc::new(store.clone()),
+        Admission {
+            owner_ready: false,
+            ..admission()
+        },
+        Settings::default(),
+        clock.clone(),
+    )
+    .unwrap();
+    let source = admission().fm_source;
+    executor
+        .process_generation_proposal(&source, &generation_header(10))
+        .unwrap();
+    let mut body = NodeUpAck::default();
+    body.upgrades.0.push(UpgradeDescription::default());
+    let process = |body: &NodeUpAck| {
+        executor.process_node_up_ack(
+            &source,
+            &generation_header(8),
+            body,
+            &FabricVersionInstance::default(),
+        )
+    };
+    assert!(matches!(process(&body), Err(Failure::Unsupported(_))));
+    assert_eq!(
+        executor.replica_upload_status(),
+        ReplicaUploadStatus::AwaitingNodeUpAck
+    );
+    body.upgrades.0.clear();
+    body.activated = false;
+    assert_eq!(process(&body), Ok(Disposition::Applied));
+    assert_eq!(process(&body), Ok(Disposition::IgnoredStale));
+    assert!(!executor.node_activation().activated);
+    assert_eq!(
+        executor.generation_state().proposed,
+        generation_header(10).number
+    );
+    assert_eq!(
+        executor.generation_state().send,
+        generation_header(8).number
+    );
+    let report = executor.take_initial_replica_up().unwrap().unwrap();
+    assert_eq!(
+        report,
+        ReplicaUp {
+            last: true,
+            ..ReplicaUp::default()
+        }
+    );
+    assert_eq!(
+        run(&executor, ack(report.clone(), true)).await,
+        Disposition::IgnoredStale
+    );
+    clock.set(CLOCK_ORIGIN + 150_000_000 - 1);
+    assert!(executor.take_initial_replica_up().unwrap().is_none());
+    clock.set(CLOCK_ORIGIN + 150_000_000);
+    assert_eq!(
+        executor.take_initial_replica_up().unwrap(),
+        Some(report.clone())
+    );
+    let reply = || Command::ReplicaUpReply {
+        body: Box::new(report.clone()),
+        source: source.clone(),
+        generation: generation_header(8),
+    };
+    assert_eq!(run(&executor, reply()).await, Disposition::Applied);
+    assert_eq!(run(&executor, reply()).await, Disposition::IgnoredStale);
+    assert_eq!(
+        executor.replica_upload_status(),
+        ReplicaUploadStatus::Complete
+    );
+    clock.set(CLOCK_ORIGIN + 300_000_000);
+    assert!(executor.take_initial_replica_up().unwrap().is_none());
+    finish(&store, &executor).await;
+}
+
+#[tokio::test]
+async fn initial_upload_batches_cover_pending_set_and_fence_stale_instances() {
+    let store = Store::new(MemoryBackend::new(), StoreSettings::default())
+        .await
+        .unwrap();
+    let clock = TestClock::new();
+    let executor = Executor::new_with_clock(
+        Arc::new(store.clone()),
+        admission(),
+        Settings::default(),
+        clock.clone(),
+    )
+    .unwrap();
+    closed_for_upload(&executor, 1).await;
+    closed_for_upload(&executor, 2).await;
+    run(&executor, remove(body(3), false)).await;
+    effects(&executor);
+    assert!(executor.snapshot([3; 16]).committed.unwrap().local_deleted);
+    executor
+        .config()
+        .set_node(NodeProperty::MaxNumberOfReplicasInMessageToFm, 1);
+    assert_eq!(startup(&executor), Ok(Disposition::Applied));
+    let first = executor.take_initial_replica_up().unwrap().unwrap();
+    assert!(!first.last);
+    assert!(executor.take_initial_replica_up().unwrap().is_none());
+    clock.set(CLOCK_ORIGIN + 200_000);
+    let second = executor.take_initial_replica_up().unwrap().unwrap();
+    assert_ne!(first, second);
+    assert!(!second.last);
+    run(&executor, ack(second, true)).await;
+    let mut stale = first.clone();
+    stale.dropped.0[0].replicas.0[0].description.instance += 1;
+    stale.last = true;
+    assert_eq!(
+        run(&executor, ack(stale, true)).await,
+        Disposition::IgnoredStale
+    );
+    assert_eq!(
+        executor.replica_upload_status(),
+        ReplicaUploadStatus::Pending { replicas: 1 }
+    );
+    assert!(!state(&executor).local_deleted);
+    clock.set(CLOCK_ORIGIN + 300_000_000);
+    let retry = executor.take_initial_replica_up().unwrap().unwrap();
+    assert!(retry.last);
+    assert_eq!(retry.dropped, first.dropped);
+    run(&executor, ack(retry, false)).await;
+    assert_eq!(
+        executor.replica_upload_status(),
+        ReplicaUploadStatus::Complete
+    );
+    assert!(matches!(
+        effects(&executor).as_slice(),
+        [Effect::RemoveReply(_)]
+    ));
+    finish(&store, &executor).await;
+}
+
+#[tokio::test]
+async fn initial_upload_nonfinal_ack_requires_a_separate_empty_final() {
+    let (store, executor, _) = setup(WAIT).await;
+    closed_for_upload(&executor, 1).await;
+    startup(&executor).unwrap();
+    let mut report = executor.take_initial_replica_up().unwrap().unwrap();
+    report.last = false;
+    run(&executor, ack(report, true)).await;
+    assert_eq!(
+        executor.replica_upload_status(),
+        ReplicaUploadStatus::Pending { replicas: 0 }
+    );
+    executor
+        .config()
+        .set_node(NodeProperty::LastReplicaUpTimerIntervalTicks, 1);
+    let final_report = executor.take_initial_replica_up().unwrap().unwrap();
+    assert_eq!(
+        final_report,
+        ReplicaUp {
+            last: true,
+            ..ReplicaUp::default()
+        }
+    );
+    run(&executor, ack(final_report, true)).await;
+    assert_eq!(
+        executor.replica_upload_status(),
+        ReplicaUploadStatus::Complete
+    );
+    finish(&store, &executor).await;
+}
+
+#[tokio::test]
+async fn initial_upload_joins_both_lists_and_retries_only_failed_commits() {
+    for fail in [false, true] {
+        let (store, executor, hooks) = setup(WAIT).await;
+        closed_for_upload(&executor, 1).await;
+        closed_for_upload(&executor, 2).await;
+        startup(&executor).unwrap();
+        let mut report = executor.take_initial_replica_up().unwrap().unwrap();
+        assert!(report.last);
+        report.replicas.0.push(report.dropped.0.pop().unwrap());
+        let mut invalid = report.clone();
+        invalid.dropped.0.push(invalid.replicas.0[0].clone());
+        assert!(matches!(
+            executor.submit(ack(invalid, true)),
+            Err(Failure::Admission(_))
+        ));
+        assert_eq!(executor.statistics().outstanding, 0);
+        let (entered, release) = hooks.pause(fail);
+        let ticket = executor.submit(ack(report.clone(), true)).unwrap();
+        entered.await.unwrap();
+        assert_eq!(ticket.status(), Status::Pending);
+        assert!(matches!(
+            executor.submit(ack(report.clone(), true)),
+            Err(Failure::Capacity)
+        ));
+        assert!(executor.take_initial_replica_up().unwrap().is_none());
+        assert_ne!(
+            executor.replica_upload_status(),
+            ReplicaUploadStatus::Complete
+        );
+        release.send(()).unwrap();
+        if fail {
+            assert!(matches!(ticket.resolve(WAIT).await, Err(Failure::Store(_))));
+            assert_eq!(
+                executor.replica_upload_status(),
+                ReplicaUploadStatus::Pending { replicas: 1 }
+            );
+            run(&executor, ack(report, true)).await;
+        } else {
+            assert_eq!(ticket.resolve(WAIT).await, Ok(Disposition::Applied));
+        }
+        assert_eq!(
+            executor.replica_upload_status(),
+            ReplicaUploadStatus::Complete
+        );
+        assert!(matches!(
+            effects(&executor).as_slice(),
+            [Effect::RemoveReply(_)]
+        ));
+        for id in [1, 2] {
+            let state = executor.snapshot([id; 16]).committed.unwrap();
+            assert!(state.local_deleted);
+            assert_eq!(state.fm_stage, FmStage::None);
+        }
+        finish(&store, &executor).await;
+    }
+}
+
+#[tokio::test]
+async fn initial_upload_unknown_commit_keeps_original_ticket_and_close_suppresses_final() {
+    for closing in [false, true] {
+        let (store, executor, hooks) = setup(Duration::from_millis(50)).await;
+        closed_for_upload(&executor, 1).await;
+        startup(&executor).unwrap();
+        let report = executor.take_initial_replica_up().unwrap().unwrap();
+        let (entered, release) = hooks.pause(false);
+        let ticket = executor.submit(ack(report, true)).unwrap();
+        entered.await.unwrap();
+        assert_eq!(ticket.wait(WAIT).await, Err(Failure::Unknown));
+        assert!(executor.snapshot([1; 16]).fenced);
+        assert_eq!(
+            executor.replica_upload_status(),
+            ReplicaUploadStatus::Pending { replicas: 1 }
+        );
+        if closing {
+            assert!(matches!(
+                executor.close(Duration::ZERO).await,
+                Err(Failure::Unknown)
+            ));
+        }
+        release.send(()).unwrap();
+        assert_eq!(ticket.resolve(WAIT).await, Ok(Disposition::Applied));
+        assert!(state(&executor).local_deleted);
+        assert_eq!(
+            executor.replica_upload_status(),
+            if closing {
+                ReplicaUploadStatus::Pending { replicas: 0 }
+            } else {
+                ReplicaUploadStatus::Complete
+            }
+        );
+        finish(&store, &executor).await;
+    }
+}
+
 #[tokio::test]
 async fn fm_stateful_terminal_reports_use_native_stages_and_ack_lists() {
     for mode in [
