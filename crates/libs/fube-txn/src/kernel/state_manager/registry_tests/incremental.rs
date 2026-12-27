@@ -53,7 +53,14 @@ fn completed(owner: &TransactionalReplicator) -> History {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn incremental_links_only_accepted_uploads_and_accumulates_rounded_sizes() {
     let disk = Disk::interrupted(Uuid::new_v4());
-    let f = disk.primary(OpenMode::Existing, 2).await;
+    let mut settings = TransactionalReplicatorSettings {
+        storage: RuntimeStorage::Ktl(OpenMode::Existing),
+        work_folder: disk.folder.clone(),
+        ..Default::default()
+    };
+    settings.log.read_ahead_cache_size_kb = 1;
+    let f =
+        Fixture::with_settings(disk.partition, 1, ReplicaRole::Primary, epoch(2), settings).await;
     let owner = &f.runtime;
     owner.runtime_lower().group_idle().await;
     require_full(owner).await;

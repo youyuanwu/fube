@@ -1443,9 +1443,14 @@ async fn process_exit_during_copy_log_replacement() {
             Geometry::default(),
         )
         .unwrap();
-        let mut writer = AsyncPhysicalLogWriter::create_copy(copy, epoch(3), 1)
-            .await
-            .unwrap();
+        let mut writer = AsyncPhysicalLogWriter::create_copy(
+            copy,
+            epoch(3),
+            1,
+            crate::storage::DEFAULT_READ_AHEAD,
+        )
+        .await
+        .unwrap();
         if window == "index" {
             std::process::exit(73);
         }
@@ -1819,6 +1824,60 @@ async fn restart_rejects_retained_primary_with_progress_after_the_last_epoch() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_ahead_respects_the_marked_range_and_finishes_oversized_records() {
+    for kb in [0, 1, u32::MAX] {
+        let disk = Disk::interrupted(Uuid::new_v4());
+        let mut settings = TransactionalReplicatorSettings {
+            storage: RuntimeStorage::Ktl(OpenMode::Existing),
+            work_folder: disk.folder.clone(),
+            ..Default::default()
+        };
+        settings.log.read_ahead_cache_size_kb = kb;
+        let f = Fixture::with_settings(disk.partition, 1, ReplicaRole::Primary, epoch(2), settings)
+            .await;
+        let owner = &f.runtime;
+        until(|| owner.logging.stable() >= 7).await;
+        let point = f.providers.state.lock().unwrap().objects[NAME]
+            .point
+            .clone();
+        let commit = write_padded_point(owner, &point, 42, 4096).await;
+        owner.runtime_lower().group_idle().await;
+        let pin = owner.logging.log.inner.pin_full_backup().unwrap();
+        assert!(write_padded_point(owner, &point, 43, 4096).await > commit);
+
+        let mut position = pin.start;
+        let mut windows = 0;
+        let mut saw_large = false;
+        while position < pin.end {
+            let window = pin.read(position).await.unwrap();
+            let start = position;
+            let mut count = 0;
+            while let Some(record) = window.record(position).unwrap() {
+                count += 1;
+                position = record.next_position;
+                if matches!(record.data, RecordData::Begin { .. }) && record.lsn == commit {
+                    saw_large = true;
+                    assert!(position - record.position > 4096);
+                }
+                assert!(position <= pin.end);
+            }
+            assert!(count > 0);
+            if kb > 0 && start == pin.start {
+                assert!(count > 1);
+            }
+            if kb == 0 || position - start > u64::from(kb) * 1024 {
+                assert_eq!(count, 1);
+            }
+            windows += 1;
+        }
+        assert!(saw_large);
+        assert_eq!(windows == 1, kb == u32::MAX);
+        drop(pin);
+        f.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn durable_full_copy_after_restart_includes_checkpoint_providers_and_spanning_log() {
     use crate::kernel::{
         copy_codec::{CopyContext, CopyHeader, CopyMessage, CopyMetadata, Stage},
@@ -1833,6 +1892,7 @@ async fn durable_full_copy_after_restart_includes_checkpoint_providers_and_spann
         ..Default::default()
     };
     settings.log.copy_batch_size_kb = 0;
+    settings.log.read_ahead_cache_size_kb = 1;
     let f =
         Fixture::with_settings(disk.partition, 1, ReplicaRole::Primary, epoch(2), settings).await;
     let owner = &f.runtime;

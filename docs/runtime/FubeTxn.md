@@ -541,6 +541,22 @@ are hard caps and include the four-byte stage trailer. A record that fits
 only in a fresh packet starts the next one. KTL packets can span several
 physical reads without passing the selected copy horizon.
 
+### Sequential log read-ahead
+
+Set `TransactionalReplicatorSettings.log.read_ahead_cache_size_kb` before
+replica creation. SF `ReadAheadCacheSizeInKb` defaults to 1024 KiB. Zero
+disables read-ahead, and the byte count saturates at `i32::MAX`
+(`LogManager.cpp:922-937`). The setting does not change volatile logs,
+copy packet sizes, secondary operation queues or flush thresholds.
+
+Forward recovery scans use the configured buffer. Point reads and reverse
+scans, including false-progress undo, read individual frames. Each KTL copy
+or backup cursor keeps its own [byte window](../../crates/libs/fube-txn/src/storage/reader.rs)
+across packets and decodes records on demand. Reads stop at the pinned
+marked end, even if later writes have flushed. A frame larger than the
+window is read in full; a partial trailing frame starts the next read.
+With read-ahead disabled, each live read returns exactly one frame.
+
 ### Secondary commit Apply acknowledgment
 
 `TransactionalReplicatorSettings.log.enable_secondary_commit_apply_acknowledgement`

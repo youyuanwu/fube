@@ -51,15 +51,17 @@ impl LoggingReplicator {
 
     async fn rollback(&self, writer: AsyncPhysicalLogWriter, target: i64) -> Result<()> {
         let id = writer.id;
+        let read_ahead = writer.read_ahead;
         let mut container = writer.close().await?;
-        let plan = PhysicalLogWriter::prepare_tail_cut(&mut container, id, target)?;
+        let plan = PhysicalLogWriter::prepare_tail_cut(&mut container, id, target, read_ahead)?;
         let removed_backup = {
             let (reader, cut) = plan.suffix()?;
             self.undo_suffix(&reader, cut).await?
         };
         plan.apply()?;
 
-        let reader = PhysicalLogReader::new(container.recovered_logical_stream(id)?);
+        let reader =
+            PhysicalLogReader::with_read_ahead(container.recovered_logical_stream(id)?, read_ahead);
         let Recovery::Replay(plan) = reader.recover()? else {
             return Err(Error::Closed.uncertain());
         };
@@ -74,7 +76,8 @@ impl LoggingReplicator {
         let pending_head = self.restore_chains(&plan, false).await?;
         let info = plan.into_info();
         self.operations.advance_stable(target);
-        let writer = AsyncPhysicalLogWriter::resume(container, id).await?;
+        let writer =
+            AsyncPhysicalLogWriter::resume_with_read_ahead(container, id, read_ahead).await?;
         self.log
             .inner
             .install_truncated(writer, &info, pending_head)

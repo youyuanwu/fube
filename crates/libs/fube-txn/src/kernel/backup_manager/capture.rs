@@ -15,7 +15,7 @@ use crate::{
     },
     storage::{
         backup::{write_log, History, LogProperties, LogRange, LogRecord, Metadata},
-        PhysicalRecord, ProgressEntry, RecordData,
+        PhysicalRecord, ProgressEntry, ReadWindow, RecordData,
     },
     BackupInfo, BackupOption, Cancellation, Error, IBackupCallbackHandler, ReplicaRole, Result,
     TransactionalReplicator,
@@ -163,7 +163,7 @@ fn export(
     cancel: Cancellation,
 ) -> Result<(BackupInfo, History)> {
     let mut position = reader.start;
-    let mut batch = Vec::new().into_iter();
+    let mut window = ReadWindow::default();
     let runtime = tokio::runtime::Handle::current();
     let records = std::iter::from_fn(|| {
         if position == reader.end {
@@ -171,12 +171,12 @@ fn export(
         }
         Some((|| {
             check_cancel(&cancel)?;
-            if batch.len() == 0 {
-                batch = runtime.block_on(reader.read(position))?.into_iter();
-            }
-            let record = batch
-                .next()
-                .ok_or(Error::InvalidInput("short backup log range"))?;
+            let record = loop {
+                if let Some(record) = reader.cached_record(&window, position)? {
+                    break record;
+                }
+                window = runtime.block_on(reader.read(position))?;
+            };
             position = record.next_position;
             Ok(record)
         })())
@@ -189,6 +189,7 @@ fn export(
             records.map(|r| LogRecord::try_from(r?)),
         )?,
     };
+    drop(window);
     drop(reader);
     check_cancel(&cancel)?;
     let size = fs::metadata(directory.join("lr/backup.log"))?.len();

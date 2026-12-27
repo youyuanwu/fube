@@ -29,6 +29,16 @@ impl RestoreChain {
         id: Uuid,
         cancel: &Cancellation,
     ) -> Result<RecoveryInfo> {
+        self.rebuild_log_with_read_ahead(container, id, cancel, super::DEFAULT_READ_AHEAD)
+    }
+
+    pub(crate) fn rebuild_log_with_read_ahead(
+        &self,
+        container: &mut RvdWriter,
+        id: Uuid,
+        cancel: &Cancellation,
+        read_ahead: usize,
+    ) -> Result<RecoveryInfo> {
         check_cancel(cancel)?;
         let first = self.links()[0].metadata.start_version;
         let mut epoch = first.epoch;
@@ -68,7 +78,8 @@ impl RestoreChain {
         }
         drop(writer);
         check_cancel(cancel)?;
-        let reader = PhysicalLogReader::new(container.recovered_logical_stream(id)?);
+        let reader =
+            PhysicalLogReader::with_read_ahead(container.recovered_logical_stream(id)?, read_ahead);
         let Recovery::Replay(plan) = reader.recover()? else {
             return Err(Error::InvalidInput("cannot restore a removed replica"));
         };

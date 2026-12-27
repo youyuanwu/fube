@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     kernel::record::{Record, RecordKind},
-    storage::codec::logical_kind,
+    storage::{codec::logical_kind, ReadWindow},
     Error, ErrorKind, Result,
 };
 use std::sync::{Arc, Mutex};
@@ -20,7 +20,7 @@ enum Source {
         pin: u64,
         checkpoint: Option<Checkpoint>,
     },
-    Durable(Arc<DurableReader>),
+    Durable(Arc<DurableReader>, ReadWindow),
 }
 
 pub(in crate::kernel) struct LogRecords {
@@ -71,7 +71,7 @@ impl LogManager {
                 .map(|reader| LogRecords {
                     starting: reader.starting_lsn,
                     position: reader.start,
-                    source: Source::Durable(reader),
+                    source: Source::Durable(reader, ReadWindow::default()),
                 }));
         };
         let mut memory = log.lock().unwrap();
@@ -118,7 +118,7 @@ impl LogManager {
 impl LogRecords {
     pub(in crate::kernel) fn false_progress(&self) -> Option<i64> {
         match &self.source {
-            Source::Durable(reader) if reader.false_progress => Some(reader.starting_lsn),
+            Source::Durable(reader, _) if reader.false_progress => Some(reader.starting_lsn),
             _ => None,
         }
     }
@@ -126,7 +126,7 @@ impl LogRecords {
     pub(in crate::kernel) fn checkpoint(&self) -> Option<&Checkpoint> {
         match &self.source {
             Source::Memory { checkpoint, .. } => checkpoint.as_ref(),
-            Source::Durable(reader) => reader.checkpoint.as_ref(),
+            Source::Durable(reader, _) => reader.checkpoint.as_ref(),
         }
     }
 
@@ -171,7 +171,7 @@ impl LogRecords {
             segments.extend(data.to_segments());
             Ok(true)
         };
-        match &self.source {
+        match &mut self.source {
             Source::Memory { log, .. } => {
                 let memory = log.lock().unwrap();
                 for entry in &memory.entries {
@@ -189,24 +189,22 @@ impl LogRecords {
                     }
                 }
             }
-            Source::Durable(reader) => {
-                'read: while self.position < reader.end {
-                    let records = reader.read(self.position).await?;
-                    for frame in records {
-                        if frame.data.is_logical() {
-                            let record = Record {
-                                lsn: frame.lsn,
-                                kind: logical_kind(&frame.data)?,
-                            };
-                            if !append(&record, &mut bytes)? {
-                                break 'read;
-                            }
-                        }
-                        self.position = frame.next_position;
-                        if bytes > batch_bytes {
-                            break 'read;
+            Source::Durable(reader, window) => {
+                while self.position < reader.end && bytes <= batch_bytes {
+                    let Some(frame) = reader.cached_record(window, self.position)? else {
+                        *window = reader.read(self.position).await?;
+                        continue;
+                    };
+                    if frame.data.is_logical() {
+                        let record = Record {
+                            lsn: frame.lsn,
+                            kind: logical_kind(&frame.data)?,
+                        };
+                        if !append(&record, &mut bytes)? {
+                            break;
                         }
                     }
+                    self.position = frame.next_position;
                 }
             }
         }

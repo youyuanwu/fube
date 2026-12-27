@@ -402,7 +402,11 @@ impl TransactionalReplicator {
             }
             log
         };
-        let reader = PhysicalLogReader::new(container.recovered_logical_stream(stream)?);
+        let read_ahead = self.log_settings.read_ahead_bytes();
+        let reader = PhysicalLogReader::with_read_ahead(
+            container.recovered_logical_stream(stream)?,
+            read_ahead,
+        );
         let Recovery::Replay(plan) = reader.recover()? else {
             // Incomplete Role None still opens providers, but never resumes writes.
             self.open_for_callbacks();
@@ -440,7 +444,8 @@ impl TransactionalReplicator {
         let last_atomic_redo_lsn = info.last_atomic_redo_lsn;
         let complete_checkpoint = info.complete_checkpoint.is_none();
         let storage = DurableLog {
-            writer: AsyncPhysicalLogWriter::resume(container, stream).await?,
+            writer: AsyncPhysicalLogWriter::resume_with_read_ahead(container, stream, read_ahead)
+                .await?,
             completed,
             state_manager: state.clone(),
             files,

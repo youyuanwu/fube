@@ -11,6 +11,7 @@ pub(crate) use asynchronous::LogReader;
 use super::{
     codec::{self, Layout},
     InformationEvent, LogHead, PhysicalLogReader, PhysicalRecord, RecordData, RecoveryInfo,
+    DEFAULT_READ_AHEAD,
 };
 use crate::{
     kernel::{copy_codec::valid_vector, identity, memory_log::zero_vector, native_bytes::invalid},
@@ -590,7 +591,16 @@ impl<'a> PhysicalLogWriter<'a> {
     /// Continue an intact, marked V2 history under the existing exclusive lock.
     /// This reconstructs frame links, not provider or replica state.
     pub fn resume(container: &'a mut RvdWriter, id: Uuid) -> Result<Self> {
-        let reader = PhysicalLogReader::new(container.recovered_logical_stream(id)?);
+        Self::resume_with_read_ahead(container, id, DEFAULT_READ_AHEAD)
+    }
+
+    fn resume_with_read_ahead(
+        container: &'a mut RvdWriter,
+        id: Uuid,
+        read_ahead: usize,
+    ) -> Result<Self> {
+        let reader =
+            PhysicalLogReader::with_read_ahead(container.recovered_logical_stream(id)?, read_ahead);
         let state = State::recover(&reader)?;
         if state.removing {
             return Err(Error::Closed);
@@ -607,15 +617,17 @@ impl<'a> PhysicalLogWriter<'a> {
     /// operation does not roll back providers or coordinate a live replica.
     /// An uncertain error requires recovery, not retry on the old cursor.
     pub fn truncate_tail(container: &'a mut RvdWriter, id: Uuid, target_lsn: i64) -> Result<Self> {
-        Self::prepare_tail_cut(container, id, target_lsn)?.apply()
+        Self::prepare_tail_cut(container, id, target_lsn, DEFAULT_READ_AHEAD)?.apply()
     }
 
     pub(crate) fn prepare_tail_cut(
         container: &'a mut RvdWriter,
         id: Uuid,
         target_lsn: i64,
+        read_ahead: usize,
     ) -> Result<TailCut<'a>> {
-        let reader = PhysicalLogReader::new(container.recovered_logical_stream(id)?);
+        let reader =
+            PhysicalLogReader::with_read_ahead(container.recovered_logical_stream(id)?, read_ahead);
         let (state, cut, bytes) = State::plan_tail_cut(&reader, target_lsn)?;
         Ok(TailCut {
             container,

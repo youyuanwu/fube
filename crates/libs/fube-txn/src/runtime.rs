@@ -105,6 +105,9 @@ pub struct LogSettings {
     /// exceed this threshold. Zero or a value above the replication message
     /// limit sends one record per packet.
     pub copy_batch_size_kb: u32,
+    /// SF ReadAheadCacheSizeInKb for sequential KTL recovery, copy and backup
+    /// reads. Zero disables read-ahead. Volatile logs ignore this setting.
+    pub read_ahead_cache_size_kb: u32,
     /// Minimum retained log size in MiB. Zero derives half the checkpoint, at least 1.
     pub min_log_mb: u64,
     /// Native truncation multiplier; at least 2.
@@ -135,6 +138,7 @@ impl Default for LogSettings {
             checkpoint_mb: 50,
             truncation_interval: Duration::ZERO,
             copy_batch_size_kb: 64,
+            read_ahead_cache_size_kb: (crate::storage::DEFAULT_READ_AHEAD / 1024) as u32,
             min_log_mb: 0,
             truncate_factor: 2,
             throttle_factor: 4,
@@ -146,6 +150,11 @@ impl Default for LogSettings {
 }
 
 impl LogSettings {
+    pub(crate) fn read_ahead_bytes(&self) -> usize {
+        // LogManager::SetSequentialAccessReadSize clamps the byte count to LONG.
+        (u64::from(self.read_ahead_cache_size_kb) << 10).min(i32::MAX as u64) as usize
+    }
+
     pub(crate) fn effective_stream_mb(&self) -> u64 {
         if self.optimize_log_for_lower_disk_usage {
             200 * 1024

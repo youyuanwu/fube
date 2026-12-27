@@ -271,10 +271,12 @@ impl TransactionalReplicator {
         let id = rebuilt
             .catalog()
             .map_or_else(Uuid::new_v4, |_| rebuilt.master().id);
-        chain.rebuild_log(&mut rebuilt, id, &cancel)?;
+        let read_ahead = self.log_settings.read_ahead_bytes();
+        chain.rebuild_log_with_read_ahead(&mut rebuilt, id, &cancel, read_ahead)?;
         #[cfg(test)]
         self.logging.operations.backups.stage("rebuilt");
-        let reader = PhysicalLogReader::new(rebuilt.recovered_logical_stream(id)?);
+        let reader =
+            PhysicalLogReader::with_read_ahead(rebuilt.recovered_logical_stream(id)?, read_ahead);
         let Recovery::Replay(plan) = reader.recover()? else {
             return Err(Status::InvalidOperation.error());
         };
@@ -286,7 +288,8 @@ impl TransactionalReplicator {
         files.publish_restore(&current, &rebuilt, id)?;
         #[cfg(test)]
         self.logging.operations.backups.stage("published");
-        let mut writer = AsyncPhysicalLogWriter::resume(rebuilt, id).await?;
+        let mut writer =
+            AsyncPhysicalLogWriter::resume_with_read_ahead(rebuilt, id, read_ahead).await?;
         LoggingReplicator::complete_recovery_checkpoint(
             &mut writer,
             info.complete_checkpoint.is_none(),

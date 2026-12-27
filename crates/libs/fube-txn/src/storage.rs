@@ -26,11 +26,14 @@ pub use crate::kernel::{
 pub use checkpoint::StateManagerCheckpoint;
 pub use checkpoint_files::CheckpointFiles;
 pub use reader::PhysicalLogReader;
+pub(crate) use reader::ReadWindow;
 pub use recovery::{Recovery, RecoveryInfo, RecoveryOperation, RecoveryPlan};
 pub(crate) use writer::LogReader;
 pub use writer::{AsyncPhysicalLogWriter, PhysicalLogWriter};
 
 use crate::{Epoch, OperationData, TransactionId};
+
+pub(crate) const DEFAULT_READ_AHEAD: usize = 1024 * 1024;
 
 /// Serialized operation buffers. Null, empty and empty-segment data are distinct.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

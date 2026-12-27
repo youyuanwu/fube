@@ -43,14 +43,14 @@ async fn durable_with_staging(
     size: u64,
     staging: Option<Arc<SharedLog>>,
 ) -> (Arc<LoggingReplicator>, Arc<PointProvider>, File) {
-    durable_with_commit_ack(role, size, staging, false).await
+    durable_with_options(role, size, staging, LogSettings::default()).await
 }
 
-async fn durable_with_commit_ack(
+async fn durable_with_options(
     role: ProcessingRole,
     size: u64,
     staging: Option<Arc<SharedLog>>,
-    enabled: bool,
+    settings: LogSettings,
 ) -> (Arc<LoggingReplicator>, Arc<PointProvider>, File) {
     let id = Uuid::new_v4();
     let file = File(
@@ -75,14 +75,18 @@ async fn durable_with_commit_ack(
         container = container.with_staging(shared, false).unwrap();
     }
     PhysicalLogWriter::create(&mut container, file.2).unwrap();
-    let reader = PhysicalLogReader::new(container.recovered_logical_stream(file.2).unwrap());
+    let read_ahead = settings.read_ahead_bytes();
+    let reader = PhysicalLogReader::with_read_ahead(
+        container.recovered_logical_stream(file.2).unwrap(),
+        read_ahead,
+    );
     let Recovery::Replay(plan) = reader.recover().unwrap() else {
         panic!()
     };
     let files = StateManagerCheckpoint::recover(&file.0, id, 1, &plan).unwrap();
     let vector = plan.info().vector.clone();
     let completed = crate::kernel::memory_log::Checkpoint::recovered(&reader, plan.info()).unwrap();
-    let writer = AsyncPhysicalLogWriter::resume(container, file.2)
+    let writer = AsyncPhysicalLogWriter::resume_with_read_ahead(container, file.2, read_ahead)
         .await
         .unwrap();
     let point = PointProvider::preinitialized("fabric:/point");
@@ -99,7 +103,7 @@ async fn durable_with_commit_ack(
     let policy = LogTruncationManager::new(&LogSettings {
         checkpoint_mb: 1,
         min_log_mb: 1,
-        ..Default::default()
+        ..settings
     })
     .unwrap();
     let manager = LoggingReplicator::established(
@@ -109,7 +113,10 @@ async fn durable_with_commit_ack(
         0,
         Arc::new(RetryRuntime::default()),
     );
-    manager.configure_live_log(policy, enabled);
+    manager.configure_live_log(
+        policy,
+        settings.enable_secondary_commit_apply_acknowledgement,
+    );
     manager.log.install_durable(DurableLog {
         writer,
         completed,
@@ -719,7 +726,16 @@ async fn head_stays_before_the_completed_checkpoints_pending_begin_even_after_co
 
 #[tokio::test]
 async fn durable_partial_copy_preserves_epoch_and_only_sends_the_missing_suffix() {
-    let (manager, point, _file) = durable(ProcessingRole::Primary).await;
+    let (manager, point, _file) = durable_with_options(
+        ProcessingRole::Primary,
+        1 << 20,
+        None,
+        LogSettings {
+            read_ahead_cache_size_kb: 1,
+            ..Default::default()
+        },
+    )
+    .await;
     let log = &manager.log.inner;
     let fresh = log.copy_context(2, manager.tail()).unwrap();
     let epoch = crate::Epoch {
@@ -1095,7 +1111,8 @@ async fn durable_rollback_rejects_unsettled_pinned_and_stable_history_before_app
         .unwrap();
     assert!(manager.truncate_tail(4).await.is_err());
     assert_eq!(point.events(), before);
-    assert!(!pin.read(pin.start).await.unwrap().is_empty());
+    let window = pin.read(pin.start).await.unwrap();
+    assert!(window.record(pin.start).unwrap().is_some());
     drop(pin);
     assert!(!manager.faults.is_closing());
     manager
@@ -1178,10 +1195,14 @@ async fn reader_pin_scenario(staging: Option<Arc<SharedLog>>) {
         }
     }
     assert!(log.copy_context(1, manager.tail()).unwrap().head > 0);
-    let records = pin.read(position).await.unwrap();
-    assert_eq!(records[0].position, position);
-    assert_eq!(records.last().unwrap().next_position, pin.end);
-    assert!(records.iter().all(|r| r.lsn <= 1));
+    let window = pin.read(position).await.unwrap();
+    let mut next = position;
+    while let Some(record) = window.record(next).unwrap() {
+        assert_eq!(record.position, next);
+        assert!(record.lsn <= 1);
+        next = record.next_position;
+    }
+    assert_eq!(next, pin.end);
     let latest = log.select_durable_copy(1, &target).unwrap().unwrap();
     assert_eq!(latest.checkpoint.as_ref().unwrap().lsn, manager.tail() - 2);
     assert!(latest.start > position);
@@ -1194,7 +1215,11 @@ async fn reader_pin_scenario(staging: Option<Arc<SharedLog>>) {
     pressure(&manager, &point, 10, true).await;
     checkpoint(&manager).await.processing.wait().await;
     assert!(latest.read(position).await.is_err());
-    assert!(latest.read(latest.start).await.is_ok());
+    let cached = latest.read(latest.start).await.unwrap();
+    assert!(latest
+        .cached_record(&cached, latest.start)
+        .unwrap()
+        .is_some());
     assert!(manager
         .information(InformationEvent::Closed)
         .unwrap()
@@ -1203,6 +1228,7 @@ async fn reader_pin_scenario(staging: Option<Arc<SharedLog>>) {
         .await
         .is_ok());
     assert!(latest.read(latest.start).await.is_err());
+    assert!(latest.cached_record(&cached, latest.start).is_err());
     let container = RvdWriter::resume(&file.0.join("log"), file.1).unwrap();
     let reader = PhysicalLogReader::new(container.recovered_logical_stream(file.2).unwrap());
     assert!(reader.start() > position && reader.start() <= latest.start);
@@ -1644,8 +1670,16 @@ async fn secondary_reads_a_ready_prefix_and_flushes_before_waiting_for_more() {
 
 #[tokio::test]
 async fn secondary_commit_acks_allow_read_ahead_but_hold_eos_until_apply() {
-    let (manager, point, _file) =
-        durable_with_commit_ack(ProcessingRole::Secondary, 1 << 20, None, true).await;
+    let (manager, point, _file) = durable_with_options(
+        ProcessingRole::Secondary,
+        1 << 20,
+        None,
+        LogSettings {
+            enable_secondary_commit_apply_acknowledgement: true,
+            ..Default::default()
+        },
+    )
+    .await;
     let gate = Completion::new();
     point.inject_apply(ApplyPlan {
         gate: Some(gate.clone()),
