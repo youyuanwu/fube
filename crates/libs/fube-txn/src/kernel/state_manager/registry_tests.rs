@@ -1024,6 +1024,8 @@ async fn remove_parent_first_and_root_failure_has_no_child_effects() {
         .unwrap();
     create.commit().await.unwrap();
     create.dispose().unwrap();
+    // The create commit can still publish a follow-up stability barrier.
+    owner.runtime_lower().group_idle().await;
     fixture.providers.state.lock().unwrap().fail_prepare = Some("fabric:/tree".into());
     let remove = owner.logging.new_transaction().unwrap();
     let before = owner.logging.tail();
