@@ -1,6 +1,6 @@
 # Fube RA dispatch contract and configured transport
 
-**Status: dispatch metadata implemented; controlled transport proposed.**
+**Status: native dispatch core implemented behind `Adapter`; `ControlledNode` proposed.**
 The contract follows the [Fube RA port design](RustRaPort.md#native-reliability-message-preservation)
 and [native message catalog](NativeRaProtocol.md). The Rust sketches
 describe the target API, not a complete available implementation.
@@ -125,13 +125,12 @@ permission to discard work in the configured profile.
 
 ## Why split the adapter?
 
-The [current adapter](../../crates/libs/fube-node/src/control/mod.rs) combines
-receipt collection, validity checks, timers and semantic acknowledgements
-with selecting queue heads and awaiting writes. It is already shared by the
+The [configured adapter](../../crates/libs/fube-node/src/control/mod.rs)
+is the first routing policy over the native core. It is shared by the
 [local cluster](../../crates/tools/fube-cluster/src/node.rs) and the
 [standalone runner](../../crates/tools/fube-node-runner/src/lib.rs).
-Extract that machinery once. Keep `Adapter` as its first routing policy,
-not as a parallel consumer on an externally driven Node.
+An embedding API can reuse the same native checks without running
+`Adapter` as a parallel consumer on the same Node.
 
 Consider a Primary building a replacement Idle:
 
@@ -359,7 +358,7 @@ advancing another action.
 | FM failure or timeout after possible submission | Keep the original item in `Uncertain`. Never offer it again or bypass it. Block ordinary FM sends and rebinding; surface a terminal delivery error. The host owns process shutdown. |
 | Peer write failure | Retire the link, report uncertainty and retain the original peer obligation pending native revalidation or fencing. Do not infer peer death. |
 
-**ACK state is not attempt state.** Today's adapter sets `report_pending`
+**ACK state is not attempt state.** The core sets `report_pending`
 and `notification_pending` before awaiting a write. Reserve provisional
 tracking before I/O so a matching applied ACK can arrive before local
 write observation. On write or ambiguity retain only the unacknowledged
@@ -563,16 +562,20 @@ The snapshot excludes local work, timers and uncollected Node receipts.
 It is neither the proposed `offers()` interface nor a quiescence check.
 Existing transport scheduling is unchanged.
 
-1. **Extract the native core.** Move ordered action accounting, native
-   eligibility, timer and ACK state behind `Adapter`. Keep links, physical
-   attempts and handover policy in the configured profile. Run existing
-   cluster and runner scenarios unchanged. If an `Adapter::advance` waiter
-   is dropped, the next call must settle the existing attempt before
-   starting another. Preserve the D1 behaviors during extraction.
-2. **Expose the configured profile.** Use real local execution with a
+**D3 implemented: [native dispatch core](../../crates/libs/fube-node/src/control/dispatch/core.rs).**
+The core collects Node receipts, [revalidates replies](../../crates/libs/fube-node/src/control/dispatch/eligibility.rs),
+advances native timers and tracks semantic ACKs without owning any links.
+`Adapter` supplies time and route availability, retains one physical
+write and reports its action ID on success. Dropping an `advance` waiter
+does not drop that write. The next call settles it on the original link
+before scheduling more work, even if the caller supplies no route.
+Peer retirement refuses an in-flight send to that incarnation. These
+changes do not enable FM takeover or expose public claims and completions.
+
+1. **Expose the configured profile.** Use real local execution with a
    deterministic transport fixture, then real links. Exercise the
    replacement build sequence and the failure cases below.
-3. **Qualify lost build replies separately.** Interrupt copy across FM
+2. **Qualify lost build replies separately.** Interrupt copy across FM
    replacement, lose or duplicate the result, and prove one completed copy,
    no second allocation and no admission from stale evidence. Prefer
    regeneration over explicit queue retirement if the receiver and retry

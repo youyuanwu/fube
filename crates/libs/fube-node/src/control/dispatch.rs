@@ -1,5 +1,10 @@
 //! Logical RA actions, independent of transport links and delivery attempts.
 
+mod core;
+mod eligibility;
+
+pub(super) use core::{Core, Head};
+pub use core::{Escrow, SemanticAck};
 use fube_ra::{entity as ra, protocol::*};
 use std::collections::VecDeque;
 
@@ -184,6 +189,10 @@ pub(crate) struct Queue {
 }
 
 impl Queue {
+    fn front_id(&self) -> Option<ActionId> {
+        self.ids.front().copied()
+    }
+
     pub(crate) fn push(&mut self, id: ActionId, dispatch: ra::Dispatched) {
         self.payloads.push_back(dispatch);
         self.ids.push_back(id);

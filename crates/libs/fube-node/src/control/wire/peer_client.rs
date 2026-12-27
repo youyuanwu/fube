@@ -1,4 +1,4 @@
-//! Native peer effect profiles; target, phase and retry policy stay in Adapter.
+//! Native peer effect profiles; target and phase checks stay in dispatch.
 use super::{err, one_way, Link, Result, LIMIT};
 use fube_ra::{
     entity::Effect,

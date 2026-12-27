@@ -3972,6 +3972,107 @@ mod ingress_tests {
     }
 
     #[tokio::test]
+    async fn cancelled_peer_waiter_resumes_the_original_action_before_another_send() {
+        let (sender, peer) = links(true).await;
+        let (mut node, store) = control_node(sender.generation().number).await;
+        let mut adapter = Adapter::default();
+        for operation in [1, 2] {
+            node.receipts.push_back(local_response(
+                operation,
+                ra::Effect::PeerCreateReplica {
+                    target: sender.remote().clone(),
+                    body: Box::default(),
+                },
+            ));
+        }
+        // The single-threaded transport driver cannot finish the write in this poll.
+        tokio::select! {
+            biased;
+            result = adapter.advance_with_peer(&mut node, None, Some(&sender), Some(sender.remote())) => {
+                panic!("peer write unexpectedly settled: {result:?}");
+            }
+            _ = std::future::ready(()) => {}
+        }
+        let pending = adapter.pending_actions();
+        assert_eq!(pending.len(), 2);
+        assert!(adapter.retire_peer(sender.remote()).is_err());
+        assert!(!adapter.fm_quiescent(&node));
+        adapter.advance(&mut node, None).await.unwrap();
+        assert_eq!(adapter.pending_actions(), pending[1..]);
+        let incoming = peer
+            .receive(crate::control::wire::deadline())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(incoming.action().unwrap(), "CreateReplica");
+        adapter.retire_peer(sender.remote()).unwrap();
+        assert!(adapter.fm_quiescent(&node));
+        sender.close().await.unwrap();
+        peer.close().await.unwrap();
+        close_control_node(node, store).await;
+    }
+
+    #[tokio::test]
+    async fn notification_ack_before_write_observation_is_not_recreated_by_settlement() {
+        let (sender, fm) = links(false).await;
+        let (mut node, store) = control_node(sender.generation().number).await;
+        let mut adapter = Adapter::default();
+        let mut body = ServiceTypeNotification::default();
+        body.infos.0.push(ServiceTypeInfo::default());
+        node.effects.push_back(ra::Dispatched {
+            operation: 1,
+            entity: [0; 16],
+            effect: ra::Effect::ServiceTypeWorkCaptured {
+                work: 3,
+                body: Some(Box::new(body.clone())),
+            },
+        });
+        node.effect().unwrap();
+        adapter.advance(&mut node, None).await.unwrap();
+        assert!(adapter.notification_pending().is_none());
+        tokio::select! {
+            biased;
+            result = adapter.advance(&mut node, Some(&sender)) => {
+                panic!("notification unexpectedly settled: {result:?}");
+            }
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(adapter.notification_pending(), Some(&body));
+        adapter
+            .track_acknowledgement((20, SemanticAck::Notification(body)))
+            .unwrap();
+        node.commands.push_back(CommandReceipt {
+            id: 20,
+            result: Ok(ra::Disposition::Applied),
+        });
+        adapter.commands(&mut node).unwrap();
+        assert!(adapter.notification_pending().is_none());
+        adapter.advance(&mut node, None).await.unwrap();
+        assert!(adapter.notification_pending().is_none());
+        assert!(adapter.pending_actions().is_empty());
+        let incoming = fm
+            .receive(crate::control::wire::deadline())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(incoming.action().unwrap(), "ServiceTypeNotification");
+        let work = node.pending.pop_front().unwrap();
+        assert!(matches!(
+            work.work,
+            Work::Fm(FmWork::CompleteServiceTypeWork(3))
+        ));
+        node.commands.push_back(CommandReceipt {
+            id: work.id,
+            result: Ok(ra::Disposition::Applied),
+        });
+        adapter.commands(&mut node).unwrap();
+        assert!(adapter.fm_quiescent(&node));
+        sender.close().await.unwrap();
+        fm.close().await.unwrap();
+        close_control_node(node, store).await;
+    }
+
+    #[tokio::test]
     async fn adapter_accounts_for_the_entire_command_batch_after_failure() {
         let (mut node, store) = control_node(GenerationNumber::default()).await;
         let mut adapter = Adapter::default();

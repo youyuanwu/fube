@@ -1,4 +1,4 @@
-//! Native FM effect profiles; fences, retries and semantic ACKs stay in Adapter.
+//! Native FM effect profiles; eligibility, retries and semantic ACKs stay in dispatch.
 use super::{err, one_way, Link, Result, LIMIT};
 #[cfg(test)]
 use fube_ra::protocol::NativeReplicaRole;
