@@ -1,10 +1,7 @@
 # Replication, storage and Reliable Collections roadmap
 
-**KTL milestones K1-K6 are implemented for Rust replicas.** K7 supports
-[dedicated write coalescing](FubeLog.md#dedicated-write-coalescing) and
-recovery across split records. Allocator pressure and performance
-qualification remain open. Native KTL mounting and backup and restore
-interoperability remain unverified.
+**KTL milestones K1-K7 are implemented for Rust replicas.** Native KTL
+mounting and backup and restore interoperability remain unverified.
 
 Keep this backlog in priority order. When a milestone passes its acceptance
 checks, move it to the implemented list and link the component documentation
@@ -23,6 +20,7 @@ and tests. Record native interoperability separately from Rust-only results.
 | [K4: hosted V2 staging](FubeTxn.md#hosted-ktl-staging) | Default Linux in-process staging, `SharedLogId`/`SharedLogPath` and `OptimizeForLocalSSD`. [Hosted tests](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/durable.rs) cover missing staging files, custom sharing, routing changes and stream removal. |
 | [K5: stream aliases](FubeLog.md#persistent-stream-aliases) | Catalog-backed GUID files for [hosted full copy and restore](FubeTxn.md#durable-full-copy-log-replacement), retaining legacy filename recovery. [Crash cases](../../crates/libs/fube-log/src/writer/overlay/lifecycle/tests.rs) and [TStore scenarios](../../crates/libs/fube-store/tests/support/persistence.rs) cover publication, backup recovery and removal. |
 | [K6: pressure and reclamation](FubeLog.md#shared-pressure-and-reclamation) | Shared usage and dedicated byte throttles, full-log retry and idle-stream reclamation. [Multi-stream tests](../../crates/libs/fube-log/src/writer/overlay/write/tests.rs) cover delayed dedicated sync, FIFO release and ring wrap. [V2 tests](../../crates/libs/fube-txn/src/kernel/trace_tests/durable.rs) verify reader pins across shared reuse. |
+| [K7: dedicated write coalescing](FubeLog.md#dedicated-write-coalescing) | [Worker tests](../../crates/libs/fube-log/src/writer/overlay/write/tests.rs) cover pending reads, split-record recovery, flush controls and cross-container pressure. [Allocator tests](../../crates/libs/fube-log/src/writer/overlay/memory/tests.rs) cover FIFO admission and [pool growth](FubeLog.md#coalescing-memory-pressure). |
 | [TStore](FubeStore.md) | Transactions, locking, snapshots, notifications, checkpoint files, lazy recovery, copy, sweeping, consolidation and compaction. |
 | [Reliable Collections](FubeStore.md#reliable-state-manager) | Typed dictionary registration, lookup, removal, enumeration, conditional operations and [Clear](FubeStore.md#clear). |
 | [Dictionary snapshots and serializers](FubeStore.md#reliable-dictionary) | Key-only and filtered cursors, enumeration modes, exact URI and type-wide serializers. [Public tests](../../crates/libs/fube-rc/tests/dictionary/enumeration.rs) verify custom `Ord` across checkpoint, copy and reopen. |
@@ -52,7 +50,8 @@ and tests. Record native interoperability separately from Rust-only results.
   model replicas and process-exit tests for durable transitions. Run affected
   Rust suites, formatting, Clippy and Rustdoc before marking work complete.
 
-**Deferred:** blocking concurrent queue mode, mixed-native V2 peers,
+**Deferred:** coalescing performance qualification, blocking concurrent
+queue mode, mixed-native V2 peers,
 managed-format interoperability (including multi-item queue frames), mounting
 Rust-written logs in a native KTL logger, and additional live onebox
 qualification. Running Rust replicas under native SF is not a substitute for

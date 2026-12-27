@@ -277,9 +277,45 @@ the prefix; in that case recovery checks the retained suffix.
 [Process-exit tests](../../crates/libs/fube-log/src/writer/overlay/write/tests.rs)
 cover these cases and a continuation combined with a later operation.
 
-Fube limits each batch to 1,024 writes to bound completion state. Native
-allocator pressure and identical physical packing are not guaranteed.
-These Rust file tests do not qualify native KTL mounting.
+Fube limits each batch to 1,024 writes to bound completion state. These
+Rust file tests do not establish identical physical packing or native KTL
+mounting.
+
+### Coalescing memory pressure
+
+Live streams share `WriteBufferPool::process_default()` across containers.
+The Linux KTL defaults are an **8 GiB budget**, no maximum, 1 MiB growth
+per open stream and a five-minute allocation timeout. This does not
+preallocate memory. A stream adds its full increment only if it fits the
+maximum and removes only that increment on close. Shrinking the limit
+does not revoke existing reservations.
+
+For a separate manager budget, create an `Arc<WriteBufferPool>` with
+`WriteBufferPool::new(MemoryThrottleLimits { .. })` and pass clones to
+`SharedLog::set_write_buffer_pool` or `OverlayLog::set_write_buffer_pool`
+before opening live streams. Replacing a pool with active streams returns
+`WouldBlock`. Limits are in bytes; `None` represents no limit. The minimum
+is 16 MiB or unlimited. Per-stream growth can be zero or at least 1 MiB.
+Allocation timeout is in milliseconds (zero waits indefinitely, maximum
+one hour). The periodic flush time and timer interval are in seconds,
+respectively 15-300 and 1-60. The pool is not persisted in the catalog.
+
+As in `OverlayStream::OnStartAllocateBuffer`, each nonempty write reserves
+its payload rounded up to 64 KiB **before either path receives it**, even
+in dedicated-only mode. Direct writes and writes fitting existing space
+return the speculative reservation immediately. An extent used to grow
+a batch stays charged until completion, including across a split. Requests
+larger than the effective budget fail with `InvalidInput`. Otherwise the
+[allocator](../../crates/libs/fube-log/src/writer/overlay/memory.rs)
+waits in strict FIFO order without holding the container lock. A timeout
+returns `TimedOut` without staging the write.
+
+`pool.query_memory_throttle_usage()` reports the limits, effective budget,
+outstanding reservations and whether allocations are waiting. This counts
+coalescing I/O reservations, not Rust heap usage or kernel-pinned memory.
+While requests wait, the periodic pressure check flushes pending batches
+across the pool. A batch with less than 32 bytes left can flush early.
+This is separate from shared-ring usage and per-stream outstanding bytes.
 
 ### Shared pressure and reclamation
 

@@ -3,7 +3,9 @@
 
 //! OverlayStream::ShouldSendToSharedStream and ProcessWriteCompletion.
 
-use super::{Arc, Result, RvdWriter, SharedLog, Uuid, WriteMode, LOGICAL_STREAM};
+use super::{
+    memory::StreamBudget, Arc, Result, RvdWriter, SharedLog, Uuid, WriteMode, LOGICAL_STREAM,
+};
 use crate::{logical::BlockHeader, ErrorKind, UserRecord, BLOCK};
 use std::{
     sync::{mpsc, OnceLock},
@@ -158,6 +160,7 @@ pub(crate) struct OverlayWriter {
     log: SharedLog,
     shared: Worker<Staging>,
     dedicated: Worker<Dedicated>,
+    budget: StreamBudget,
     failure: Arc<OnceLock<ErrorKind>>,
     pub(crate) throttle: Option<u64>,
     first: bool,
@@ -187,9 +190,16 @@ impl OverlayWriter {
             },
         )?;
         let failure = Arc::default();
+        let budget = container.pool.open();
         let dedicated = Worker::start(
             "ktl-dedicated",
-            Dedicated::new(dedicated, id, handle(), Arc::clone(&failure)),
+            Dedicated::new(
+                dedicated,
+                id,
+                handle(),
+                Arc::clone(&failure),
+                budget.pool.clone(),
+            ),
             Dedicated::run,
         )?;
         container
@@ -200,6 +210,7 @@ impl OverlayWriter {
             log: handle(),
             shared,
             dedicated,
+            budget,
             failure,
             throttle: None,
             first: true,
@@ -231,6 +242,9 @@ impl OverlayWriter {
             self.check_failure()?;
             Some(permit)
         };
+        // Throttle before either path can acknowledge this operation.
+        let allocation = self.budget.pool.reserve(size)?;
+        self.check_failure()?;
         let block = Arc::new(Block {
             header,
             size,
@@ -272,6 +286,7 @@ impl OverlayWriter {
             staged,
             dedicated_done,
             complete,
+            allocation,
             _permit: permit,
         };
         self.dedicated.submit(move |worker| worker.push(write))?;

@@ -22,7 +22,9 @@ pub use read::{ReadType, RvdStream, UserRecord};
 pub use record::RecordHeader;
 pub use recovery::RecoveredLog;
 pub use stream::{AsnEntry, LsnEntry, StreamIndex};
-pub use writer::{OverlayLog, RvdWriter, SharedLog};
+pub use writer::{
+    MemoryThrottleLimits, MemoryThrottleUsage, OverlayLog, RvdWriter, SharedLog, WriteBufferPool,
+};
 
 use std::{
     fs::{self, File, OpenOptions},

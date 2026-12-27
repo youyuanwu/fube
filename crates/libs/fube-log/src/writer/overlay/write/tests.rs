@@ -1,5 +1,8 @@
 use super::*;
-use crate::{tests::TempFile, Geometry, LogicalLogWriter, RvdContainer};
+use crate::{
+    tests::TempFile, Geometry, LogicalLogWriter, MemoryThrottleLimits, RvdContainer,
+    WriteBufferPool,
+};
 use std::{path::Path, process::Command, time::Duration};
 
 const SHARED: Uuid = Uuid::from_u128(1);
@@ -13,7 +16,18 @@ const GEOMETRY: Geometry = Geometry {
 };
 
 fn create(source: &Path, target: &Path) -> (SharedLog, LogicalLogWriter<'static>) {
+    create_with_pool(source, target, None)
+}
+
+fn create_with_pool(
+    source: &Path,
+    target: &Path,
+    pool: Option<&Arc<WriteBufferPool>>,
+) -> (SharedLog, LogicalLogWriter<'static>) {
     let mut log = SharedLog::create_sparse(source, SHARED, SIZE, GEOMETRY).unwrap();
+    if let Some(pool) = pool {
+        log.set_write_buffer_pool(pool.clone()).unwrap();
+    }
     let dedicated = RvdWriter::create_sparse(target, TARGET, "KTL", SIZE, GEOMETRY).unwrap();
     let stream = log.create_logical_stream(STREAM, dedicated).unwrap();
     (log, stream)
@@ -43,6 +57,90 @@ fn wait_for_queue(log: &SharedLog, count: usize) {
         );
         thread::sleep(Duration::from_millis(1));
     }
+}
+
+#[test]
+fn allocator_pressure_flushes_a_different_container_before_staging_the_waiter() {
+    let pool = Arc::new(
+        WriteBufferPool::new(MemoryThrottleLimits {
+            write_buffer_memory_pool_min: Some(16 << 20),
+            write_buffer_memory_pool_per_stream: 0,
+            periodic_timer_interval_in_sec: 1,
+            allocation_timeout_in_ms: 5000,
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let a = TempFile::new();
+    let b = TempFile::new();
+    let c = TempFile::new();
+    let d = TempFile::new();
+    let (log, mut first) = create_with_pool(&a.0, &b.0, Some(&pool));
+    let (other, mut second) = create_with_pool(&c.0, &d.0, Some(&pool));
+    mark(&mut first, b"first");
+    mark(&mut second, b"second");
+    second.drain().unwrap();
+    mark(&mut first, &[1; 5000]);
+    mark(&mut first, &[2; 5000]);
+    let mut bytes = [0; 2];
+    assert_eq!(first.read_at(5004, &mut bytes).unwrap(), 2);
+    assert_eq!(bytes, [1, 2]);
+    // Both payloads fit the same 64 KiB extent. Charge the rest of the
+    // pool without allocating a large buffer for this test.
+    assert_eq!(
+        pool.query_memory_throttle_usage().current_allocations,
+        65536
+    );
+    let held = pool.reserve((16 << 20) - 65536).unwrap();
+    let waiter = thread::spawn(move || {
+        mark(&mut second, b"after pressure");
+        second.drain().unwrap();
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while !pool.query_memory_throttle_usage().is_under_memory_pressure {
+        assert!(std::time::Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(other.lock().unwrap().writer.streams[0].asns.is_empty());
+    waiter.join().unwrap();
+    assert!(log.lock().unwrap().writer.streams[0].asns.is_empty());
+    drop(held);
+    assert_eq!(pool.query_memory_throttle_usage().current_allocations, 0);
+}
+
+#[test]
+fn allocation_timeout_precedes_both_logs_and_removes_the_waiter() {
+    let pool = Arc::new(
+        WriteBufferPool::new(MemoryThrottleLimits {
+            write_buffer_memory_pool_min: Some(16 << 20),
+            write_buffer_memory_pool_max: Some(16 << 20),
+            allocation_timeout_in_ms: 20,
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let source = TempFile::new();
+    let target = TempFile::new();
+    let (mut log, mut stream) = create_with_pool(&source.0, &target.0, Some(&pool));
+    assert_eq!(
+        log.set_write_buffer_pool(WriteBufferPool::process_default())
+            .unwrap_err()
+            .kind(),
+        ErrorKind::WouldBlock
+    );
+    let held = pool.reserve(16 << 20).unwrap();
+    stream.append(b"not submitted").unwrap();
+    assert_eq!(
+        stream.flush_with_marker().unwrap_err().kind(),
+        ErrorKind::TimedOut
+    );
+    drop(stream);
+    assert!(!pool.query_memory_throttle_usage().is_under_memory_pressure);
+    assert!(log.lock().unwrap().writer.streams[0].asns.is_empty());
+    drop(held);
+    let mut reopened = log.open_logical_stream(STREAM, &target.0, TARGET).unwrap();
+    assert_eq!(reopened.write_position(), 0);
+    mark(&mut reopened, b"retry");
 }
 
 #[test]

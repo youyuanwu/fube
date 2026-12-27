@@ -5,7 +5,7 @@
 
 use super::{
     mbinfo::{self, u32_at, u64_at, Metadata, Section},
-    Geometry, LogicalLogWriter, Recovery, RvdWriter, SharedLog, LOGICAL_STREAM,
+    Geometry, LogicalLogWriter, Recovery, RvdWriter, SharedLog, WriteBufferPool, LOGICAL_STREAM,
 };
 use crate::{directory::INVALID_ID, invalid, ErrorKind, Result, Uuid, BLOCK, CHECKPOINT_STREAM_ID};
 use std::{
@@ -363,6 +363,11 @@ impl OverlayLog {
     /// Configure shared write admission for all streams in this container.
     pub fn set_shared_log_throttle_limit(&self, percent: u32) -> Result<u32> {
         self.shared.set_shared_log_throttle_limit(percent)
+    }
+
+    /// Assign a manager's coalescing pool before opening live streams.
+    pub fn set_write_buffer_pool(&self, pool: Arc<WriteBufferPool>) -> Result<()> {
+        self.shared.set_write_buffer_pool(pool)
     }
 
     /// Enumerate the durable stream registrations.

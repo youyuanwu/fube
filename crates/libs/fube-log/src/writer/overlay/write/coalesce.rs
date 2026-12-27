@@ -3,6 +3,7 @@
 
 //! OverlayStream::CoalesceRecords. Only the dedicated worker owns the batch.
 
+use super::super::memory::{Allocation, WriteBufferPool, EXTENT};
 use super::{
     super::pressure::Permit, mpsc, Arc, Block, Duration, ErrorKind, Jobs, Notice, OnceLock, Result,
     RvdWriter, SharedLog, UserRecord, Uuid, WriteMode, BLOCK, LOGICAL_STREAM,
@@ -13,10 +14,8 @@ use crate::{
 };
 use std::time::Instant;
 
-const IDLE: Duration = Duration::from_secs(60);
-const INTERVAL: Duration = Duration::from_secs(10);
-const ALLOCATION_EXTENT: usize = 64 * 1024;
 const INLINE_DATA: usize = INLINE - PREFIX;
+const MAX_PRESSURE_PADDING: usize = 32;
 // Limit the number of retained completion channels even for one-byte writes.
 const MAX_WRITES: usize = 1024;
 
@@ -42,6 +41,7 @@ pub(super) struct Write {
     pub staged: Option<mpsc::Receiver<bool>>,
     pub dedicated_done: Option<mpsc::Sender<()>>,
     pub complete: mpsc::Sender<Notice>,
+    pub allocation: Option<Allocation>,
     pub _permit: Option<Permit>,
 }
 
@@ -50,6 +50,7 @@ pub(super) struct Dedicated {
     id: Uuid,
     log: SharedLog,
     failure: Arc<OnceLock<ErrorKind>>,
+    pool: Arc<WriteBufferPool>,
     limit: usize,
     pending: Vec<Write>,
     size: usize,
@@ -57,6 +58,7 @@ pub(super) struct Dedicated {
     // original block for live reads and its permit until the suffix syncs.
     consumed: usize,
     capacity: usize,
+    next_check: Instant,
     pub(super) deadline: Instant,
 }
 
@@ -66,6 +68,7 @@ impl Dedicated {
         id: Uuid,
         log: SharedLog,
         failure: Arc<OnceLock<ErrorKind>>,
+        pool: Arc<WriteBufferPool>,
     ) -> Self {
         let geometry = writer.geometry();
         // Native MaxCoreLoggerRecordSize reserves a quarter for the stream
@@ -77,11 +80,13 @@ impl Dedicated {
             id,
             log,
             failure,
+            pool,
             limit: io + INLINE_DATA,
             pending: Vec::new(),
             size: 0,
             consumed: 0,
             capacity: INLINE_DATA,
+            next_check: Instant::now(),
             deadline: Instant::now(),
         }
     }
@@ -91,20 +96,24 @@ impl Dedicated {
             let next = if self.pending.is_empty() {
                 jobs.recv().ok()
             } else {
-                let remaining = self.deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
+                let now = Instant::now();
+                if now >= self.deadline {
                     self.flush();
                     continue;
                 }
-                match jobs.recv_timeout(remaining.min(INTERVAL)) {
-                    Ok(job) => Some(job),
-                    Err(mpsc::RecvTimeoutError::Disconnected) => None,
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        if self.log.lock().is_ok_and(|shared| shared.has_waiters()) {
-                            self.flush();
-                        }
+                if now >= self.next_check {
+                    self.next_check = now + self.interval();
+                    if self.pool.under_pressure()
+                        || self.log.lock().is_ok_and(|shared| shared.has_waiters())
+                    {
+                        self.flush();
                         continue;
                     }
+                }
+                match jobs.recv_timeout(self.next_check.min(self.deadline) - now) {
+                    Ok(job) => Some(job),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => None,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 }
             };
             let Some(Some(job)) = next else {
@@ -115,7 +124,11 @@ impl Dedicated {
         }
     }
 
-    pub(super) fn push(&mut self, write: Write) {
+    fn interval(&self) -> Duration {
+        Duration::from_secs(self.pool.limits.periodic_timer_interval_in_sec.into())
+    }
+
+    pub(super) fn push(&mut self, mut write: Write) {
         let direct = write.wait_both || write.staged.is_none();
         let force = direct || write.force_flush;
         let block = &write.block;
@@ -136,6 +149,11 @@ impl Dedicated {
                 return;
             }
         }
+        // Direct writes and writes fitting already allocated space return
+        // their speculative extent immediately, not at dedicated sync.
+        if (force && self.pending.is_empty()) || self.size + block.size <= self.capacity {
+            write.allocation.take();
+        }
         let mut incoming = block.size;
         if self.size + incoming > self.limit {
             let prefix = self.limit - self.size;
@@ -149,14 +167,20 @@ impl Dedicated {
         }
         self.size += incoming;
         if self.size > self.capacity {
-            self.capacity =
-                (self.capacity + incoming.next_multiple_of(ALLOCATION_EXTENT)).min(self.limit);
+            self.capacity = (self.capacity + incoming.next_multiple_of(EXTENT)).min(self.limit);
         }
         self.pending.push(write);
-        self.deadline = Instant::now() + IDLE;
+        let now = Instant::now();
+        let limits = self.pool.limits;
+        let idle = limits
+            .periodic_flush_time_in_sec
+            .next_multiple_of(limits.periodic_timer_interval_in_sec);
+        self.deadline = now + Duration::from_secs(idle.into());
+        self.next_check = now + self.interval();
         if force
             || self.size == self.capacity
             || self.pending.len() == MAX_WRITES
+            || (self.capacity - self.size < MAX_PRESSURE_PADDING && self.pool.under_pressure())
             || self
                 .log
                 .inner

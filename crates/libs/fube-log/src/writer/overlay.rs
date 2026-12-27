@@ -15,9 +15,11 @@ use std::{
 
 mod lifecycle;
 mod mbinfo;
+mod memory;
 mod pressure;
 mod write;
 pub use lifecycle::OverlayLog;
+pub use memory::{MemoryThrottleLimits, MemoryThrottleUsage, WriteBufferPool};
 pub(crate) use write::OverlayWriter;
 
 const SHARED_TYPE: &str = "Winfab Logical Log";
@@ -31,6 +33,7 @@ pub struct SharedLog {
 struct SharedContainer {
     writer: RvdWriter,
     active: HashMap<Uuid, write::Flusher>,
+    pool: Arc<WriteBufferPool>,
     pressure: pressure::Pressure,
 }
 
@@ -186,6 +189,7 @@ impl SharedLog {
             inner: Arc::new(Mutex::new(SharedContainer {
                 writer,
                 active: HashMap::new(),
+                pool: WriteBufferPool::process_default(),
                 pressure: pressure::Pressure::default(),
             })),
         }
@@ -193,6 +197,16 @@ impl SharedLog {
 
     fn lock(&self) -> Result<MutexGuard<'_, SharedContainer>> {
         self.inner.lock().map_err(|_| ErrorKind::BrokenPipe.into())
+    }
+
+    /// Assign a manager's coalescing pool before opening live streams.
+    pub fn set_write_buffer_pool(&self, pool: Arc<WriteBufferPool>) -> Result<()> {
+        let mut shared = self.lock()?;
+        if !shared.active.is_empty() {
+            return Err(ErrorKind::WouldBlock.into());
+        }
+        shared.pool = pool;
+        Ok(())
     }
 
     /// Create a sparse shared container; never replace an existing file.
