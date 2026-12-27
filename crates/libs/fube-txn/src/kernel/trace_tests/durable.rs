@@ -3,8 +3,9 @@ use crate::{
     kernel::{
         log_manager::DurableLog,
         log_truncation_manager::LogTruncationManager,
+        secondary_drain_manager::SecondaryDrainManager,
         state_manager::MetadataManager,
-        test_support::{CallbackKind, CallbackPlan},
+        test_support::{raw_operation, CallbackKind, CallbackPlan, Journal},
     },
     storage::{
         AsyncPhysicalLogWriter, InformationEvent, PhysicalLogReader, PhysicalLogWriter, Recovery,
@@ -12,6 +13,7 @@ use crate::{
     },
     LogSettings,
 };
+use fube_data::{IOperation, IOperationStream};
 use fube_log::{Geometry, RvdContainer, RvdWriter, SharedLog};
 use futures_util::FutureExt;
 use std::{fs, path::PathBuf};
@@ -210,6 +212,27 @@ async fn a_flush_covers_only_the_buffered_prefix_on_both_logs() {
             .await
             .is_ok());
     }
+}
+
+#[tokio::test]
+async fn a_failed_marker_settles_the_buffer_waiting_for_the_next_group() {
+    let (manager, _, _file) = durable(ProcessingRole::Primary).await;
+    let first = manager.barrier(0).unwrap();
+    manager.flush(Err(Error::InvalidInput("failed current marker")));
+    // The current-thread drain has not yet run. This later record is not
+    // covered by the request and cannot rely on another group after failure.
+    let later = manager.barrier(0).unwrap();
+    assert!(first.flush.wait().await.is_err());
+    let result = tokio::time::timeout(Duration::from_secs(2), later.flush.wait())
+        .await
+        .unwrap();
+    assert!(matches!(
+        result.as_ref(),
+        Err(Error::InvalidInput("failed current marker"))
+    ));
+    manager.replication(first.node.lsn(), Ok(()));
+    manager.replication(later.node.lsn(), Ok(()));
+    assert!(later.result.wait().await.is_err());
 }
 
 #[tokio::test]
@@ -1535,6 +1558,144 @@ async fn disk_failure_after_admission_skips_apply_and_waits_for_quorum_before_un
     assert_eq!(manager.version(), 1);
     assert_eq!(manager.stable(), 0);
     tx.dispose().unwrap();
+}
+
+struct ReplayStream {
+    journal: Journal,
+    items: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Arc<dyn IOperation>>>,
+}
+
+impl IOperationStream for ReplayStream {
+    fn get_operation(&self, _: Cancellation) -> ApiFuture<'_, Option<Arc<dyn IOperation>>> {
+        Box::pin(async {
+            self.journal.lock().unwrap().push("read".into());
+            Ok(self.items.lock().await.recv().await)
+        })
+    }
+}
+
+#[tokio::test]
+async fn secondary_reads_a_ready_prefix_and_flushes_before_waiting_for_more() {
+    let (manager, point, _file) = durable(ProcessingRole::Secondary).await;
+    let journal = Journal::default();
+    let (sender, items) = tokio::sync::mpsc::channel(2);
+    for lsn in 2..=3 {
+        let wire = replay_wire(begin_kind(lsn, true, lsn, 10), -1);
+        sender
+            .try_send(raw_operation(&journal, lsn as usize, wire.to_segments()))
+            .unwrap();
+    }
+    let stream = Arc::new(ReplayStream {
+        journal: journal.clone(),
+        items: tokio::sync::Mutex::new(items),
+    });
+    let drain = SecondaryDrainManager::new(manager.clone());
+    let work = drain.drain_replication(stream, manager.checkpoints().unwrap());
+    tokio::pin!(work);
+    tokio::select! {
+        result = &mut work => panic!("unexpected replication EOS: {result:?}"),
+        _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("idle stream did not flush"),
+        _ = async {
+            while journal.lock().unwrap().len() < 5 {
+                tokio::task::yield_now().await;
+            }
+        } => {}
+    }
+    assert_eq!(
+        *journal.lock().unwrap(),
+        ["read", "read", "read", "ACK:2", "ACK:3"]
+    );
+    assert!(manager.activity(3).flush.is_completed());
+    assert!(point.events().is_empty());
+    drop(sender);
+    work.await.unwrap();
+    assert_eq!(point.versions(3)[0].commit, 3);
+    assert!(manager
+        .information(InformationEvent::Closed)
+        .unwrap()
+        .result
+        .wait()
+        .await
+        .is_ok());
+}
+
+#[tokio::test]
+async fn secondary_settles_the_prefix_but_never_acks_bad_input_or_failed_io() {
+    for malformed in [true, false] {
+        let (manager, _, _file) = durable(ProcessingRole::Secondary).await;
+        let journal = Journal::default();
+        let (sender, items) = tokio::sync::mpsc::channel(2);
+        let first = replay_wire(begin_kind(2, true, 2, 10), -1);
+        sender
+            .try_send(raw_operation(&journal, 2, first.to_segments()))
+            .unwrap();
+        let second = if malformed {
+            vec![vec![0]]
+        } else {
+            let mut kind = begin_kind(3, true, 3, 10);
+            let RecordKind::Begin { undo, .. } = &mut kind else {
+                unreachable!()
+            };
+            *undo = Some(OperationData::new(vec![vec![0; 960_000]]).unwrap());
+            replay_wire(kind, -1).to_segments()
+        };
+        sender.try_send(raw_operation(&journal, 3, second)).unwrap();
+        drop(sender);
+        let stream = Arc::new(ReplayStream {
+            journal: journal.clone(),
+            items: tokio::sync::Mutex::new(items),
+        });
+        let drain = SecondaryDrainManager::new(manager.clone());
+        assert!(drain
+            .drain_replication(stream, manager.checkpoints().unwrap())
+            .await
+            .is_err());
+        let first = manager.activity(2);
+        assert!(first.flush.is_completed());
+        let success = first.flush.wait().await.is_ok();
+        assert_eq!(journal.lock().unwrap().contains(&"ACK:2".into()), success);
+        assert!(!journal.lock().unwrap().contains(&"ACK:3".into()));
+        if malformed {
+            assert!(success);
+            assert!(manager
+                .information(InformationEvent::Closed)
+                .unwrap()
+                .result
+                .wait()
+                .await
+                .is_ok());
+        } else {
+            assert!(manager.activity(3).flush.wait().await.is_err());
+        }
+    }
+}
+
+#[tokio::test]
+async fn copy_wait_flushes_a_late_ordered_prefix_without_a_group_barrier() {
+    let (manager, _, _file) = durable(ProcessingRole::Secondary).await;
+    let wait = manager.wait_flushed(3);
+    tokio::pin!(wait);
+    assert!(futures_util::poll!(&mut wait).is_pending());
+    let later = manager
+        .replay_record(replay_wire(begin_kind(3, true, 3, 30), -1), Some(3))
+        .unwrap();
+    assert!(futures_util::poll!(&mut wait).is_pending());
+    let first = manager
+        .replay_record(replay_wire(begin_kind(2, true, 2, 20), -1), Some(2))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), wait)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(first.flush.is_completed() && later.flush.is_completed());
+    assert!(!later.apply.is_completed());
+    assert!(manager
+        .information(InformationEvent::Closed)
+        .unwrap()
+        .result
+        .wait()
+        .await
+        .is_ok());
 }
 
 #[tokio::test]

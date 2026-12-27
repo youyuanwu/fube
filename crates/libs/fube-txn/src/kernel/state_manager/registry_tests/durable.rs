@@ -2117,6 +2117,135 @@ async fn durable_false_progress_stream_sends_the_source_cut_then_the_bounded_suf
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn durable_primary_buffers_through_the_record_limit_and_waits_for_group_commit() {
+    let disk = Disk::interrupted(Uuid::new_v4());
+    disk.append([RecordData::End {
+        transaction_id: 12,
+        committed: true,
+    }]);
+    let mut settings = TransactionalReplicatorSettings {
+        storage: RuntimeStorage::Ktl(OpenMode::Existing),
+        work_folder: disk.folder.clone(),
+        ..Default::default()
+    };
+    settings.log.max_record_size_kb = 128;
+    let f =
+        Fixture::with_settings(disk.partition, 1, ReplicaRole::Primary, epoch(2), settings).await;
+    let manager = &f.runtime.logging;
+    let runtime = f.runtime.runtime_lower();
+    runtime.group_idle().await;
+    let pause = Completion::new();
+    *runtime.group_pause.lock().unwrap() = Some(pause.clone());
+    let admit = |kind| runtime.admit_async(manager.clone(), Record { lsn: -1, kind }, None, None);
+    let op = point(20);
+    let mut begin = RecordKind::Begin {
+        transaction_id: 33,
+        single: false,
+        metadata: op.metadata,
+        redo: op.redo,
+        undo: None,
+    };
+    let padding = (128 << 10) - crate::storage::codec::buffered_size(&begin) as usize - 4;
+    let RecordKind::Begin { undo, .. } = &mut begin else {
+        unreachable!()
+    };
+    *undo = Some(OperationData::new(vec![vec![1; padding]]).unwrap());
+    let first = admit(begin).await.unwrap();
+    runtime.wait_publications().await;
+    assert!(first.replication.wait().await.is_ok());
+    assert!(!first.flush.is_completed());
+    assert!(manager.log.inner.current_flush().is_none());
+
+    let op = point(21);
+    let second = admit(RecordKind::Operation {
+        transaction_id: 33,
+        redo_only: false,
+        metadata: op.metadata,
+        redo: op.redo,
+        undo: None,
+    })
+    .await
+    .unwrap();
+    until(|| second.flush.is_completed()).await;
+    assert!(first.flush.wait().await.is_ok());
+    assert!(second.flush.wait().await.is_ok());
+
+    let end = admit(RecordKind::End {
+        transaction_id: 33,
+        committed: false,
+    })
+    .await
+    .unwrap();
+    runtime.wait_publications().await;
+    assert!(!end.flush.is_completed());
+    assert!(manager.log.inner.current_flush().is_none());
+    pause.complete(Ok(()));
+    until(|| end.result.is_completed()).await;
+    assert!(end.result.wait().await.is_ok());
+    assert!(end.flush.wait().await.is_ok());
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn process_exit_keeps_the_requested_prefix_not_a_later_buffered_begin() {
+    const CHILD: &str = "FUBE_TXN_BUFFERED_PREFIX";
+    if let Ok(id) = std::env::var(CHILD) {
+        let disk = std::mem::ManuallyDrop::new(Disk::paths(Uuid::parse_str(&id).unwrap()));
+        let f = disk.primary(OpenMode::Existing, 2).await;
+        let manager = &f.runtime.logging;
+        let runtime = f.runtime.runtime_lower();
+        runtime.group_idle().await;
+        for transaction_id in [88, 89] {
+            let op = point(transaction_id);
+            let record = Record {
+                lsn: -1,
+                kind: RecordKind::Begin {
+                    transaction_id,
+                    single: false,
+                    metadata: op.metadata,
+                    undo: op.undo,
+                    redo: op.redo,
+                },
+            };
+            let activity = runtime
+                .admit_async(manager.clone(), record, None, None)
+                .await
+                .unwrap();
+            runtime.wait_publications().await;
+            assert!(activity.replication.wait().await.is_ok());
+            if transaction_id == 88 {
+                manager.wait_flushed(activity.node.lsn()).await.unwrap();
+            } else {
+                assert!(!activity.flush.is_completed());
+                assert!(manager.log.inner.current_flush().is_none());
+            }
+        }
+        std::process::exit(73);
+    }
+    let disk = Disk::interrupted(Uuid::new_v4());
+    disk.append([RecordData::End {
+        transaction_id: 12,
+        committed: true,
+    }]);
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "kernel::state_manager::registry::tests::durable::process_exit_keeps_the_requested_prefix_not_a_later_buffered_begin"])
+        .env(CHILD, disk.partition.to_string())
+        .output().unwrap();
+    assert_eq!(result.status.code(), Some(73), "{result:?}");
+    let log = disk.log();
+    let reader = disk.reader(&log);
+    reader.validate().unwrap();
+    let last = reader.read_previous(reader.end()).unwrap().unwrap();
+    assert!(matches!(
+        last.data,
+        RecordData::Begin {
+            transaction_id: 88,
+            ..
+        }
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn durable_group_commit_waits_only_for_the_flush_captured_at_arm() {
     use crate::kernel::{log_manager::Flush, version::Completion};
 

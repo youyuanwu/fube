@@ -166,6 +166,26 @@ under the same writer lock. Apply runs outside it. Memory completes inline;
 KTL waits for a marker without holding either the ordering or writer lock.
 An accepted writer failure remains owned work, not a rejected submission.
 
+### Buffered flush policy
+
+For KTL primaries, ordinary transaction records request a flush when
+unrequested physical bytes are **strictly greater** than
+`max_record_size_kb * 1024` (`TransactionManager.cpp:438-453`). Bytes
+already in flight do not count again. Single-operation Begins, atomic
+operations and Ends request group commit instead. An ordered barrier
+flushes the contiguous prefix, even when an earlier publication closes
+an LSN gap and releases the barrier from the ordering queue. The volatile
+writer still flushes inline.
+
+A copy request drives a flush once its required LSN is ordered, even
+when the request arrived before publication. It does not need a new group
+barrier or a later transaction. Epoch changes, checkpoint frames, backup
+capture and lifecycle Information records still request explicit flushes.
+Their own physical completions matter even when they share an LSN.
+The [hosted cases](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/durable.rs)
+exercise the exact threshold, a paused group commit and process exit
+between a marked prefix and a later buffered Begin.
+
 Role retirement fences new submissions and waits for outstanding publication
 before appending the final Information record. It then drains accepted work
 through processing and disposal. Waiting for quorum before that boundary
@@ -472,11 +492,12 @@ has three stages:
    checkpoint at the required copy horizon, which may exceed the original
    request. Build completion alone does not establish upper readiness.
 
-A copied log batch is acknowledged once all flush results settle, even on
-failure. A failed live flush is **not** acknowledged. Live ACK does not
+KTL copy batches flush at the byte threshold, barriers, epochs, the first
+checkpoint's start and completion positions and the end of each packet.
+A copied packet is acknowledged once all its flush results settle, even
+on failure. A failed live flush is **not** acknowledged. Live ACK does not
 require transaction commit or Apply. The volatile writer settles contiguous
-flushes inline and releases each V1 capture before polling again. Native
-asynchronous storage can overlap outstanding acknowledgments.
+flushes inline and releases each V1 capture before polling again.
 
 ## Standalone physical log
 
@@ -635,8 +656,10 @@ Each Begin retains its physical position once assigned, including during
 recovery. An unpositioned Begin cannot qualify for an old-transaction abort.
 
 As in `LoggingReplicatorImpl.cpp:1279-1339`, a failed group reports the
-log error before settling flush waiters and dispatching failures. Earlier
-marked groups keep their success. Primary transactions still require Apply
+log error before settling flush waiters and dispatching failures. The
+drain also fails accepted records waiting for a later group, since the
+failed marker cancels that group's barrier. Earlier marked groups keep
+their success. Primary transactions still require Apply
 and quorum before Unlock and caller completion. Secondary flush progress
 can precede Apply. Closed releases the writer. RemovingState drains the
 writer and retains its exclusive container lock until deletion or Close.
@@ -727,6 +750,15 @@ blocks the pump: the next barrier may be needed for stability. A stable
 checkpoint waits for processing; a stable KTL truncation waits for its
 marker and earlier readers, not the next write that reclaims space
 (`LogTruncationManager.cpp:106-165`, `SecondaryDrainManager.cpp:1100-1145`).
+
+The [secondary drain](../../crates/libs/fube-txn/src/kernel/secondary_drain_manager.rs)
+buffers ready operations up to one physical writer batch (eight records)
+or the [byte threshold](#buffered-flush-policy). If the next read is
+pending, it flushes and acknowledges the accepted prefix in order before
+awaiting that same read (`SecondaryDrainManager.cpp:803-863`). Barriers,
+duplicates and EOS also drain the prefix. A malformed next operation
+cannot strand earlier accepted writes. Unlike SF's independent ACK tasks,
+Fube bounds outstanding operations and settles each group before continuing.
 
 The KTL source reports the marked progress vector, logical head epoch and
 LSN, and flushed tail. It requires a real target context; only volatile
@@ -997,9 +1029,9 @@ The SF settings validation rules apply before creation:
   stream size. The accumulated backup limit must be positive and below the
   configured stream size before the sparse override.
 
-`max_record_size_kb` controls physical geometry, not the maximum transaction
-size. Fube still requests a flush after each accepted primary or secondary
-record; OpenSF also uses this setting as a buffered-write flush threshold.
+`max_record_size_kb` controls physical geometry and the KTL
+[buffered flush threshold](#buffered-flush-policy), not the maximum
+transaction size.
 
 For Rust struct literals, use `..LogSettings::default()` to inherit the new
 fields. [Hosted tests](../../crates/libs/fube-txn/src/kernel/state_manager/registry_tests/durable.rs)

@@ -12,6 +12,7 @@ use crate::{LogSettings, Result};
 use std::sync::{atomic::Ordering, Arc};
 
 pub(super) struct LogTruncationManager {
+    pub(super) max_record_bytes: u64,
     checkpoint: u64,
     minimum: u64,
     truncate: u64,
@@ -69,6 +70,7 @@ impl LogTruncationManager {
             .filter(|&mb| mb < stream_mb)
             .ok_or_else(|| Status::InvalidParameter.error())?;
         Ok(Self {
+            max_record_bytes: u64::from(settings.max_record_size_kb) << 10,
             checkpoint: settings.checkpoint_mb << 20,
             minimum: minimum_mb << 20,
             truncate: (minimum_mb * settings.truncate_factor) << 20,

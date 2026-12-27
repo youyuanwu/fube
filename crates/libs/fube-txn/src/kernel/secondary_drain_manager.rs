@@ -1,27 +1,27 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-//! SF SecondaryDrainManager.cpp:159-234,320-1218. The volatile writer settles
-//! contiguous flushes inline. Release each V1 capture before the next read
-//! rather than retaining native asynchronous flush workers.
+//! SF SecondaryDrainManager.cpp:159-234,320-1218. Bound KTL read-ahead by
+//! the physical writer queue. The volatile writer still settles inline.
 
 use super::{
     checkpoint_manager::CheckpointManager,
     copy::drain_state,
     copy_codec::{CopyHeader, CopyMessage, CopyMetadata, Stage},
-    logging_replicator::LoggingReplicator,
+    logging_replicator::{Activity, LoggingReplicator},
     record::{InformationEvent, Record, RecordKind},
     status::Status,
     transaction::own,
     transactional_replicator::TransactionalReplicator,
     version::Completion,
 };
-use crate::{Cancellation, Error, Result};
+use crate::{storage::AsyncPhysicalLogWriter, Cancellation, Error, Result};
 use fube_data::{IOperation, IOperationStream};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
 };
+use std::task::Poll;
 
 pub(super) struct Generation {
     pub(super) copy_done: Completion<()>,
@@ -45,6 +45,11 @@ struct FirstCheckpoint {
     upto: i64,
     started: bool,
     completed: bool,
+}
+
+struct Replicated {
+    operation: Arc<dyn IOperation>,
+    activity: Arc<Activity>,
 }
 
 impl FirstCheckpoint {
@@ -314,6 +319,25 @@ impl SecondaryDrainManager {
             || (record.lsn == tail && !matches!(record.kind, RecordKind::UpdateEpoch { .. }))
     }
 
+    async fn flush_copy(
+        &self,
+        checkpoints: &CheckpointManager,
+        pending: &mut Vec<Arc<Activity>>,
+        failure: &mut Option<Error>,
+    ) -> Result<()> {
+        if !pending.is_empty() {
+            self.logging.flush(Ok(()));
+        }
+        for activity in pending.drain(..) {
+            if let Err(error) = activity.flush.wait().await.as_ref() {
+                failure.get_or_insert(error.clone());
+            } else {
+                checkpoints.after_record(activity.node.record())?;
+            }
+        }
+        Ok(())
+    }
+
     async fn drain_log(
         &self,
         stream: &dyn IOperationStream,
@@ -321,6 +345,7 @@ impl SecondaryDrainManager {
         mut first: Option<&mut FirstCheckpoint>,
     ) -> Result<()> {
         let manager = &self.logging;
+        let mut pending = Vec::new();
         loop {
             #[cfg(test)]
             if first.is_some() {
@@ -346,24 +371,39 @@ impl SecondaryDrainManager {
                     self.before_copy_write(record.lsn);
                 }
                 let epoch = matches!(record.kind, RecordKind::UpdateEpoch { .. });
-                let activity = if epoch {
-                    manager.replay_copied_epoch(record)?
+                let appended = if epoch {
+                    manager.replay_copied_epoch(record)
                 } else {
-                    Some(manager.replay_decoded(record)?)
+                    manager.replay_decoded(record).map(Some)
                 };
-                manager.flush(Ok(()));
-                if let Some(activity) = activity {
-                    if let Err(error) = activity.flush.wait().await.as_ref() {
-                        failure.get_or_insert(error.clone());
-                    } else {
-                        checkpoints.after_record(activity.node.record())?;
+                match appended {
+                    Ok(Some(activity)) => pending.push(activity),
+                    Ok(None) => {}
+                    Err(error) => {
+                        self.flush_copy(checkpoints, &mut pending, &mut failure)
+                            .await?;
+                        return Err(error);
                     }
                 }
-                if let Some(copy) = first.as_deref_mut() {
-                    copy.advance(checkpoints, manager.tail(), &mut failure)
+                let tail = manager.tail();
+                let checkpoint_boundary = first.as_ref().is_some_and(|copy| {
+                    (!copy.started && tail == copy.checkpoint)
+                        || (!copy.completed && tail == copy.upto)
+                });
+                if epoch
+                    || checkpoint_boundary
+                    || pending.len() == AsyncPhysicalLogWriter::MAX_BATCH
+                    || manager.log.inner.needs_flush(false)
+                {
+                    self.flush_copy(checkpoints, &mut pending, &mut failure)
                         .await?;
                 }
+                if let Some(copy) = first.as_deref_mut() {
+                    copy.advance(checkpoints, tail, &mut failure).await?;
+                }
             }
+            self.flush_copy(checkpoints, &mut pending, &mut failure)
+                .await?;
             // A copied batch acknowledges settlement, even on failed flush.
             self.acknowledge(operation, "copy")?;
             if let Some(error) = failure {
@@ -383,30 +423,81 @@ impl SecondaryDrainManager {
         self.boundary(InformationEvent::CopyFinished).await
     }
 
-    async fn drain_replication(
+    async fn flush_replication(
+        &self,
+        checkpoints: &CheckpointManager,
+        pending: &mut Vec<Replicated>,
+    ) -> Result<()> {
+        if !pending.is_empty() {
+            self.logging.flush(Ok(()));
+        }
+        for Replicated {
+            operation,
+            activity,
+        } in pending.drain(..)
+        {
+            activity.flush.wait().await.as_ref().clone()?;
+            checkpoints.after_record(activity.node.record())?;
+            if matches!(activity.node.record().kind, RecordKind::Barrier { .. }) {
+                checkpoints.block_secondary().await;
+            }
+            self.acknowledge(operation, "replication")?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn drain_replication(
         &self,
         stream: Arc<dyn IOperationStream>,
         checkpoints: &CheckpointManager,
     ) -> Result<()> {
         let manager = &self.logging;
-        while let Some(operation) = stream.get_operation(Cancellation::default()).await? {
-            let mut record = Record::decode(&operation.get_data()?)?;
-            record.lsn = operation.get_metadata()?.sequence_number;
-            let tail = manager.tail();
-            self.preflight(&record, tail)?;
-            if Self::duplicate(&record, tail) {
-                manager.wait_flushed(record.lsn).await?;
-            } else {
+        let mut pending = Vec::new();
+        let result = async {
+            loop {
+                let mut next = stream.get_operation(Cancellation::default());
+                // Like IsComplete() in DrainReplicationStreamAsync, keep the
+                // same read alive while flushing before an idle stream wait.
+                let received = if pending.is_empty() {
+                    next.await
+                } else {
+                    match futures_util::poll!(&mut next) {
+                        Poll::Ready(result) => result,
+                        Poll::Pending => {
+                            self.flush_replication(checkpoints, &mut pending).await?;
+                            next.await
+                        }
+                    }
+                };
+                let Some(operation) = received? else {
+                    return Ok::<_, Error>(());
+                };
+                let mut record = Record::decode(&operation.get_data()?)?;
+                record.lsn = operation.get_metadata()?.sequence_number;
+                let tail = manager.tail();
+                self.preflight(&record, tail)?;
+                if Self::duplicate(&record, tail) {
+                    self.flush_replication(checkpoints, &mut pending).await?;
+                    manager.wait_flushed(record.lsn).await?;
+                    self.acknowledge(operation, "replication")?;
+                    continue;
+                }
                 let activity = manager.replay_decoded(record)?;
-                manager.flush(Ok(()));
-                activity.flush.wait().await.as_ref().clone()?;
-                checkpoints.after_record(activity.node.record())?;
-                if matches!(activity.node.record().kind, RecordKind::Barrier { .. }) {
-                    checkpoints.block_secondary().await;
+                pending.push(Replicated {
+                    operation,
+                    activity,
+                });
+                if pending.len() == AsyncPhysicalLogWriter::MAX_BATCH
+                    || manager.log.inner.needs_flush(false)
+                {
+                    self.flush_replication(checkpoints, &mut pending).await?;
                 }
             }
-            self.acknowledge(operation, "replication")?;
         }
+        .await;
+        // A malformed later operation cannot strand an accepted prefix.
+        self.flush_replication(checkpoints, &mut pending).await?;
+        result?;
         self.boundary(InformationEvent::ReplicationFinished).await
     }
 

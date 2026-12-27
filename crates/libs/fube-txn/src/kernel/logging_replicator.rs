@@ -461,7 +461,7 @@ impl LoggingReplicator {
         self.log.epoch()
     }
     pub(crate) async fn wait_flushed(&self, upto: i64) -> Result<()> {
-        self.log.inner.wait_flushed(upto, &self.faults).await
+        self.log.inner.wait_flushed(upto, self).await
     }
     pub(super) fn replica_role(&self) -> ReplicaRole {
         *self.replica_role.lock().unwrap()
