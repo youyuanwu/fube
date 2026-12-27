@@ -48,7 +48,7 @@ mod generation;
 pub use generation::{FmSession, GenerationState, GenerationUpdateOutcome, LfumInventory};
 #[path = "replica_upload.rs"]
 mod replica_upload;
-pub use replica_upload::{InitialDiscovery, ReplicaUploadStatus};
+pub use replica_upload::{InitialDiscovery, ReplicaUploadStatus, StandbyDiscovery};
 #[path = "admission.rs"]
 mod admission;
 pub use admission::{FmAdmission, FmAuthority, FmMessage};

@@ -482,7 +482,7 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 
 | Order | RA work and current gap | Required behavior and evidence |
 |---|---|---|
-| R1. [Startup and reporting](#r1-startup-and-replica-reporting) | Shared RA and configured startup transport support empty and closed volatile inventory, pending uploads and batched replies. Launchers still bootstrap fresh-empty. | Extend to deferred uploads, persisted reopen and live Node admission. Separate node readiness, upload completion and serving authority. |
+| R1. [Startup and reporting](#r1-startup-and-replica-reporting) | Shared RA and configured startup transport support empty and closed volatile inventory. The persisted singleton model adds deferred uploads and commit-gated StandBy reopen. Launchers still bootstrap fresh-empty. | Extend to mixed inventory, persisted Hosting/RAP execution and live Node admission. Separate node readiness, upload completion and serving authority. |
 | R2. RAP faults | [Hosting intake](../../crates/libs/fube-hosting/src/ipc/server.rs) does not admit RAP `ReportFault`. Host loss is not a substitute. | Follow `ReconfigurationAgent.cpp:3742–3773`: ignore a fault during pending close; permanent selects Abort, transient selects Drop for volatile or Restart for persisted. Exercise real callbacks, retry and reporting. Gate persisted execution until reopen is supported; never substitute volatile Drop. |
 | R3. Replica lifecycle | [Peer handling](../../crates/libs/fube-ra/src/peer.rs) and [progress queries](../../crates/libs/fube-ra/src/swap.rs) cover bounded live identities. | Port missing/closed FT handling, replacement and close races. For closed `GetLSN`, distinguish the same replica (Dropped with the requested instance) from a different replica (NotFound), per `ReconfigurationAgent.cpp:2419–2491`. Verify the base-only reply wire variant. Preserve tombstones and fence late completions. |
 | R4. Reconfiguration | Live swaps and failover exist, but not general supersession, phase-0 abort or `DatalossReport`. | Port demotion abort and cancel-catch-up retry (`FailoverUnit.cpp:2552–2564`), RAP cancellation and access-revocation handling. Preserve previous/current quorum, epoch and writer fences. Retry `DatalossReport` until the data-loss version advances (`FailoverUnit.cpp:3470–3484,3774`); do not invent an ACK. |
@@ -534,11 +534,36 @@ exercise both TCP directions, partial ACK and retry, deleted-only inventory,
 loss of the empty final ACK, wrong generation, exclusive ownership and
 cancellation. These are scripted FM exchanges, not an FM implementation.
 
+**R1c implemented: [persisted StandBy model](../../crates/libs/fube-ra/src/standby.rs).**
+`StandbyDiscovery` takes post-fixup Down records for ordinary-FM persisted
+1/1 services and their original store keys. It shares the R1a report
+scheduler, not the deployed bootstrap path. `NodeUp` advertises the lowest
+version instance per package (`common/NodeUpOperationFactory.cpp:151–182`).
+Saved endpoints and LSNs are not carried into reopen.
+
+| Event | RA decision |
+|---|---|
+| Deactivated `NodeUpAck` | Leave the instance Down, report immediately and issue no reopen. |
+| Activated `NodeUpAck` | Propose the next instance per FT. The storage adapter encodes the update; the model owns the original store operation. Only a confirmed write releases that FT's reopen intent. A definite veto permits retry; uncertainty retains the same operation. Start initial upload tracking only after all instance commits. |
+| Successful matching reopen | Report the new instance as StandBy Up, never Ready. A prior Primary role is not writer authority. |
+| Slow reopen | On the first 15-second timer tick **strictly after** the five-minute reopen wait, request outstanding uploads once. While reopen is pending, report StandBy Down with the pre-reopen instance. Normal report retries remain independent. |
+| Old Down ACK after reopen | Retire the initial upload for that FT, not the newer Up stage. A final ACK can finish discovery while a non-final Up retry is still owed. |
+
+The [model/store cases](../../crates/libs/fube-ra/tests/standby/mod.rs)
+translate `Test.StateMachine.LastReplicaUp.cpp:296–362,416–433` and
+`Test.StateMachine.Node.PendingReplicaUploadStateProcessor.cpp:195–220`.
+They exercise the original store ticket through a veto or late resolution,
+the multi-FT commit barrier, both ACK orders and independent final retries.
+The supplied record encoder and trusted RAP completion inputs are model
+boundaries, not a production recovery format or actual app-host reopen.
+
 **Remaining scope.** This is not a restart loader. The launchers still
 complete their fresh-empty exchange before constructing the Node; do not
 send it again. [Lifecycle reporting](../../crates/libs/fube-ra/src/lifecycle.rs)
-tracks Down and Dropped, not post-reopen Up. Preserve these native rules as
-the profile expands:
+in the live executor still tracks Down and Dropped only. Persisted
+dropped-list instructions, upgrades, `InDrop`, activation after deactivated
+startup, failed RAP reopen and mixed persisted/volatile startup remain gated.
+Preserve these native rules as the profile expands:
 
 1. **Process `NodeUpAck` per owner.** Validate generation, version, upgrade
    and activation inputs. Schedule jobs over the owner's FTs and complete

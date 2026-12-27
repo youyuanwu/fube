@@ -1,7 +1,11 @@
-//! Ordinary-FM initial discovery for committed, closed volatile FTs.
+//! Ordinary-FM initial discovery and per-replica report scheduling.
 //! This is independent of live generation/LFUM uploads and terminal FM stages.
 use super::*;
 use std::collections::BTreeSet;
+
+#[path = "standby.rs"]
+mod standby;
+pub use standby::StandbyDiscovery;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplicaUploadStatus {
@@ -119,6 +123,9 @@ struct ReplyGroup {
 
 pub(super) struct PendingUpload {
     source: NodeInstance,
+    // A deferred reopen is pending without a report. Conversely, an Up
+    // report can remain outstanding after the initial Down was acknowledged.
+    pending: BTreeSet<EntityId>,
     sent: BTreeMap<EntityId, Option<i64>>,
     last_batch: Option<i64>,
     last_timer: i64,
@@ -128,6 +135,19 @@ pub(super) struct PendingUpload {
 }
 
 impl PendingUpload {
+    fn new(source: NodeInstance, pending: BTreeSet<EntityId>, now: i64) -> Self {
+        Self {
+            source,
+            pending,
+            sent: BTreeMap::new(),
+            last_batch: None,
+            last_timer: now,
+            final_sent: false,
+            complete: false,
+            reply: None,
+        }
+    }
+
     fn delay(&self, now: i64, config: &NativeConfig) -> u64 {
         let remaining = |then: i64, property| {
             then.saturating_add(config.node(property).max(1))
@@ -164,13 +184,13 @@ impl PendingUpload {
             ReplicaUploadStatus::Complete
         } else {
             ReplicaUploadStatus::Pending {
-                replicas: self.sent.len(),
+                replicas: self.pending.len(),
             }
         }
     }
 
     pub(super) fn pending(&self, entity: &EntityId) -> bool {
-        self.sent.contains_key(entity)
+        self.pending.contains(entity)
     }
 
     pub(super) fn handles(&self, body: &ReplicaUp) -> bool {
@@ -192,6 +212,7 @@ impl PendingUpload {
         let group = self.reply.as_mut().expect("owned ReplicaUpReply group");
         if result == Ok(Disposition::Applied) {
             self.sent.remove(&entity);
+            self.pending.remove(&entity);
         } else if group.outcome.is_ok() {
             group.outcome = result;
         }
@@ -203,7 +224,7 @@ impl PendingUpload {
         // ReconfigurationAgent.cpp:3287-3323: consume IsLast only after BOTH
         // lists have finished, not when the last item happens to be enqueued.
         if group.last && group.outcome == Ok(Disposition::Applied) && open {
-            self.complete = self.final_sent && self.sent.is_empty();
+            self.complete = self.final_sent && self.pending.is_empty();
         }
         Some(group.outcome)
     }
@@ -289,7 +310,7 @@ impl Executor {
                 "NodeUpAck version, upgrade or sequence",
             ));
         }
-        let sent = self.startup_entities(&view)?;
+        let pending = self.startup_entities(&view)?;
         view.generations.receive = header.number.clone();
         view.generations.send = header.number.clone();
         if view.generations.proposed.older_than(&header.number) {
@@ -300,19 +321,19 @@ impl Executor {
             sequence: body.activation_sequence,
         };
         view.activation_seeded = true;
-        view.initial_upload = Some(PendingUpload {
-            source: source.clone(),
-            sent,
-            last_batch: None,
-            last_timer: self.shared.notification_clock.now_ticks(),
-            final_sent: false,
-            complete: false,
-            reply: None,
-        });
+        let mut upload = PendingUpload::new(
+            source.clone(),
+            pending,
+            self.shared.notification_clock.now_ticks(),
+        );
+        upload
+            .sent
+            .extend(upload.pending.iter().map(|&id| (id, None)));
+        view.initial_upload = Some(upload);
         Ok(Disposition::Applied)
     }
 
-    fn startup_entities(&self, view: &View) -> Result<BTreeMap<EntityId, Option<i64>>> {
+    fn startup_entities(&self, view: &View) -> Result<BTreeSet<EntityId>> {
         if self.shared.fabric_upgrading {
             return Err(Failure::Unsupported("startup during fabric upgrade"));
         }
@@ -323,7 +344,7 @@ impl Executor {
         {
             return Err(Failure::Capacity);
         }
-        let mut sent = BTreeMap::new();
+        let mut pending = BTreeSet::new();
         for (&id, snapshot) in &view.entities {
             let Some(state) = &snapshot.committed else {
                 continue;
@@ -343,10 +364,10 @@ impl Executor {
                 {
                     return Err(Failure::Unsupported("unowned stateful startup report"));
                 }
-                sent.insert(id, None);
+                pending.insert(id);
             }
         }
-        Ok(sent)
+        Ok(pending)
     }
 
     /// Take one due initial report. The caller owns delivery, not completion:
@@ -374,28 +395,57 @@ impl Executor {
         if self.shared.fm_authority.source() != upload.source {
             return Err(Failure::Admission("initial upload owner changed"));
         }
-        let now = self.shared.notification_clock.now_ticks();
-        let config = &self.shared.config;
-        if upload.delay(now, config) != 0 {
+        upload.take_report(
+            self.shared.notification_clock.now_ticks(),
+            &self.shared.config,
+            &self.shared.settings,
+            max_bytes,
+            |id| lifecycle::report(entities[&id].committed.as_ref().unwrap()),
+        )
+    }
+}
+
+impl PendingUpload {
+    fn take_report(
+        &mut self,
+        now: i64,
+        config: &NativeConfig,
+        settings: &Settings,
+        max_bytes: usize,
+        compose: impl Fn(EntityId) -> ReplicaUp,
+    ) -> Result<Option<ReplicaUp>> {
+        if self.sent.is_empty() && (self.complete || !self.pending.is_empty()) {
             return Ok(None);
         }
         let due = |then, property| now.saturating_sub(then) >= config.node(property).max(1);
         let mut body = ReplicaUp::default();
-        if upload.sent.is_empty() {
+        let waiting = self.delay(now, config) != 0;
+        // The last-upload timer is independent of per-replica retry. A late
+        // Down ACK can empty the initial set while a newer Up is waiting.
+        if waiting
+            && (self.complete
+                || !self.pending.is_empty()
+                || !due(
+                    self.last_timer,
+                    NodeProperty::LastReplicaUpTimerIntervalTicks,
+                ))
+        {
+            return Ok(None);
+        }
+        if self.sent.is_empty() || waiting {
             body.last = true;
             if encoded(&body)?.len() > max_bytes {
                 return Err(Failure::Capacity);
             }
-            upload.last_timer = now;
+            self.last_timer = now;
         } else {
-            let settings = &self.shared.settings;
             let limit = (config
                 .node(NodeProperty::MaxNumberOfReplicasInMessageToFm)
                 .max(1) as usize)
                 .min(settings.max_outstanding)
                 .min(settings.max_effects);
             // Unsent entries precede retries even if the caller polls slowly.
-            let mut ready: Vec<_> = upload
+            let mut ready: Vec<_> = self
                 .sent
                 .iter()
                 .filter(|(_, sent)| {
@@ -405,37 +455,43 @@ impl Executor {
             ready.sort_by_key(|(_, sent)| **sent);
             let mut wire_bound = 0;
             for (&id, _) in ready.into_iter().take(limit) {
-                let state = entities[&id].committed.as_ref().unwrap();
-                let mut single = lifecycle::report(state);
+                let mut single = compose(id);
                 // Budget a full echoed reply as individual serialized FT jobs.
                 // The sum of single-entry messages bounds the combined body.
                 wire_bound += encoded(&single)?.len();
-                let queued = wire_bound + (body.dropped.0.len() + 1) * SUBMISSION_OVERHEAD;
+                let count = body.replicas.0.len() + body.dropped.0.len();
+                let queued = wire_bound + (count + 1) * SUBMISSION_OVERHEAD;
                 if wire_bound > settings.max_command_bytes.min(max_bytes)
                     || queued > settings.max_queued_bytes
                 {
-                    if body.dropped.0.is_empty() {
+                    if count == 0 {
                         return Err(Failure::Capacity);
                     }
                     break;
                 }
+                body.replicas.0.append(&mut single.replicas.0);
                 body.dropped.0.append(&mut single.dropped.0);
             }
-            if body.dropped.0.is_empty() {
+            if body.replicas.0.is_empty() && body.dropped.0.is_empty() {
                 return Ok(None);
             }
         }
         // PendingReplicaUploadState::IsLastReplicaUpMessage tests whether the
         // batch covers the entire pending set, not whether the scan ended.
-        body.last = body.dropped.0.len() == upload.sent.len();
-        for info in &body.dropped.0 {
-            upload.sent.insert(info.unit.id.guid.0, Some(now));
+        let mut covered = 0;
+        for info in body.replicas.0.iter().chain(&body.dropped.0) {
+            let id = info.unit.id.guid.0;
+            covered += usize::from(self.pending.contains(&id));
+            self.sent.insert(id, Some(now));
         }
-        upload.last_batch = Some(now);
-        upload.final_sent |= body.last;
+        body.last = !self.complete && covered == self.pending.len();
+        self.last_batch = Some(now);
+        self.final_sent |= body.last;
         Ok(Some(body))
     }
+}
 
+impl Executor {
     pub(super) fn submit_upload_reply(
         &self,
         view: &mut View,
@@ -507,7 +563,7 @@ impl Executor {
             }
         }
         if jobs.is_empty() {
-            if body.last && upload.final_sent && upload.sent.is_empty() && seen.is_empty() {
+            if body.last && upload.final_sent && upload.pending.is_empty() && seen.is_empty() {
                 let ticket = completed(view, Disposition::Applied)?;
                 view.initial_upload.as_mut().unwrap().complete = true;
                 return Ok(ticket);

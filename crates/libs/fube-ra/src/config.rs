@@ -44,13 +44,14 @@ pub enum NodeProperty {
     FmMessageRetryIntervalTicks,
     PerNodeMinimumIntervalBetweenMessageToFmTicks,
     MaxNumberOfReplicasInMessageToFm,
+    ReopenSuccessWaitIntervalTicks,
 }
 
 pub struct NativeConfig {
     pub(super) allow_active_replica_delete: bool,
     thresholds: [[AtomicI32; 4]; 5],
     notification: [AtomicI64; 4],
-    node: [AtomicI64; 13],
+    node: [AtomicI64; 14],
 }
 impl NativeConfig {
     pub(super) fn new(settings: &Settings) -> Self {
@@ -106,6 +107,7 @@ impl NativeConfig {
                 ticks(30_000),
                 ticks(20),
                 32,
+                ticks(300_000),
             ]
             .map(AtomicI64::new),
         }
