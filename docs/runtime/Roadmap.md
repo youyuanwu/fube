@@ -61,6 +61,10 @@ is available.** Qualification requires opening logs in both directions,
 then verifying append, truncation, restart and shared/dedicated recovery.
 Running Rust replicas under native SF is not a substitute for these checks.
 
+**K15: progress-vector retention is deferred.** Fube retains the 128-entry
+limit. Revisit SF's `ProgressVectorMaxEntries` and checkpoint-time trimming
+when longer reconfiguration histories are needed.
+
 **Also deferred:** coalescing performance qualification, blocking concurrent
 queue mode, mixed-native V2 peers, managed-format interoperability (including
 multi-item queue frames) and additional live onebox qualification. A full
