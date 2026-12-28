@@ -5,7 +5,9 @@ use std::collections::BTreeSet;
 
 #[path = "standby.rs"]
 mod standby;
-pub use standby::{ActivationWork, MixedDiscovery, StandbyDiscovery};
+pub use standby::{
+    ActivationWork, MixedDiscovery, StandbyDelete, StandbyDeleteStage, StandbyDiscovery,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplicaUploadStatus {

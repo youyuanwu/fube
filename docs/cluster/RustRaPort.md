@@ -584,12 +584,36 @@ even if discovery already completed. See `Node.NodeDeactivationMessageProcessor.
 `Node.NodeDeactivationState.cpp:23–76`, `Node.NodeDeactivationStateProcessor.cpp:56–74`
 and `Test.StateMachine.NodeActivationDeactivation.cpp:186–210,343–353`.
 
+**R1e implemented: [persisted dropped-list instructions](../../crates/libs/fube-ra/src/standby_delete.rs).**
+For the same replica ID, a normal-list ACK of the pre-reopen instance
+cannot clear the newer Up stage. A `ReplicaUpReply` **dropped-list**
+entry for that old instance instead requests deletion of the current one
+(`ReconfigurationAgent.cpp:3325–3410`). The model admits the recorded
+pre-reopen or current instance, not a foreign identity or epoch.
+
+| Local state | Committed deletion and next action |
+|---|---|
+| Deactivated and Down | `QueuedDelete`: persist deleted, Down and `InDrop`, without a RAP request. On activation, persist the next instance in `ForceDelete`, obtain registration and send Abort instead of reopening. |
+| Reopening without registration | Force deletion closes metadata immediately on commit. This does not prove service disposal. |
+| Registered during reopen or already open | Persist `ForceDelete` before issuing `ReplicaClose` with Abort. A matching successful completion requires a separate `Closed` commit. Late reopen callbacks cannot restore the replica. |
+
+Feed trusted registration through `registered` before a drop can race an
+in-flight RAP reopen. Drive `delete_updates` through `submit_delete` and
+`poll_delete` on the original key. The adapter encodes the explicit local
+stage, not a new wire state. Only the first successful deletion commit
+retires that FT's report. `IsLast` waits for all original reply jobs, not
+subsequent physical cleanup. Neither mode emits `DeleteReplicaReply`.
+The [model/store cases](../../crates/libs/fube-ra/tests/standby/delete.rs)
+cover mixed-list failure, retry, unknown outcomes and both registration
+branches, following `Test.StateMachine.ReplicaUpReply.cpp:336–470` and
+`FailoverUnit.cpp:3830–3860,4916–5023,5472–5542,6001–6021`.
+
 **Remaining scope.** This is not a restart loader. The launchers still
 complete their fresh-empty exchange before constructing the Node; do not
 send it again. [Lifecycle reporting](../../crates/libs/fube-ra/src/lifecycle.rs)
-in the live executor still tracks Down and Dropped only. Persisted
-dropped-list instructions, upgrades, `InDrop`, failed RAP reopen and
-deployed mixed startup remain gated.
+in the live executor still tracks Down and Dropped only. Loading an
+existing `InDrop` record, upgrades, failed RAP reopen, registration-loss
+recovery and deployed mixed startup remain gated.
 Preserve these native rules as the profile expands:
 
 1. **Process `NodeUpAck` per owner.** Validate generation, version, upgrade

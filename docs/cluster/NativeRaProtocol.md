@@ -55,11 +55,12 @@ The [R1a executor and R1b configured startup profiles](RustRaPort.md#r1-startup-
 separately exercise ordinary-FM `NodeUpAck` over closed volatile FTs,
 bounded `ReplicaUp` batches and the final `ReplicaUpReply` commit barrier.
 Neither enables deployed nonempty startup or persisted reopen.
-The [R1c/R1d models](RustRaPort.md#r1-startup-and-replica-reporting)
+The [R1c–R1e models](RustRaPort.md#r1-startup-and-replica-reporting)
 combine normal-list StandBy Down/Up reports and dropped volatile entries
 using that same schema. They model committed instance increments, deferred
-reporting and `NodeActivateRequest` after deactivated startup, not persisted
-replica execution through Hosting/RAP.
+reporting, activation after deactivated startup and `ReplicaUpReply`
+dropped-list `QueuedDelete`/`ForceDelete`, not persisted replica execution
+through Hosting/RAP.
 The [same-Primary configuration increment](MinimalFmCluster.md#same-primary-active-configuration-stage-5-increment)
 adds DoReconfiguration/Reply and peer Activate/Reply, including inherited
 configuration bodies, exact actors/generation/priority and action dispatch.

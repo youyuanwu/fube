@@ -2,6 +2,8 @@
 use super::*;
 use fube_ra_store::{Record, RecordId};
 
+mod delete;
+
 const TIMER: i64 = 150_000_000;
 const WAIT_FOR_REOPEN: i64 = 3_000_000_000;
 

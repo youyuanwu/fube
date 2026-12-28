@@ -6,6 +6,9 @@ use super::*;
 #[path = "mixed.rs"]
 mod mixed;
 pub use mixed::MixedDiscovery;
+#[path = "standby_delete.rs"]
+mod delete;
+pub use delete::{StandbyDelete, StandbyDeleteStage};
 
 enum Reopen {
     Down,
@@ -29,6 +32,7 @@ struct Standby {
     down_instance: i64,
     reopen: Reopen,
     down_sent: bool,
+    delete: delete::State,
 }
 
 impl Standby {
@@ -77,6 +81,7 @@ pub struct StandbyDiscovery {
     upload: Option<PendingUpload>,
     deferred_since: Option<i64>,
     activation: Option<NodeActivationInfo>,
+    drop_group: Option<delete::DropGroup>,
 }
 
 impl StandbyDiscovery {
@@ -165,6 +170,7 @@ impl StandbyDiscovery {
                     body,
                     reopen: Reopen::Down,
                     down_sent: false,
+                    delete: delete::State::default(),
                 },
             );
         }
@@ -179,6 +185,7 @@ impl StandbyDiscovery {
             upload: None,
             deferred_since: None,
             activation: None,
+            drop_group: None,
         })
     }
 
@@ -253,6 +260,9 @@ impl StandbyDiscovery {
         if self.upload.is_none() {
             return Ok(None);
         }
+        if self.drop_group.is_some() {
+            return Err(Failure::Capacity);
+        }
         let accepted = self.activation.as_mut().unwrap().activate(request.sequence);
         Ok(Some(ActivationWork {
             reply: NodeActivationReply {
@@ -266,6 +276,9 @@ impl StandbyDiscovery {
         let mut updates = Vec::new();
         if activated {
             for (&id, unit) in &mut self.units {
+                if unit.delete.activate() {
+                    continue;
+                }
                 if matches!(unit.reopen, Reopen::Down) {
                     unit.reopen = Reopen::Proposed;
                     updates.push(id);
@@ -286,7 +299,7 @@ impl StandbyDiscovery {
             .units
             .get_mut(&id)
             .ok_or(Failure::Admission("unknown reopen FT"))?;
-        if !matches!(unit.reopen, Reopen::Proposed) {
+        if unit.delete.started() || !matches!(unit.reopen, Reopen::Proposed) {
             return Err(Failure::Admission("no unsubmitted reopen update"));
         }
         let record = Record {
@@ -365,7 +378,7 @@ impl StandbyDiscovery {
     pub fn reopening(&self) -> impl Iterator<Item = &AddInstance> {
         self.units
             .values()
-            .filter(|u| matches!(u.reopen, Reopen::Opening))
+            .filter(|u| !u.delete.started() && matches!(u.reopen, Reopen::Opening))
             .map(|u| &u.body)
     }
 
@@ -375,6 +388,12 @@ impl StandbyDiscovery {
         let Some(unit) = self.units.get_mut(&id) else {
             return Ok(Disposition::IgnoredStale);
         };
+        if unit.delete.committed.is_some() {
+            return Ok(Disposition::IgnoredStale);
+        }
+        if unit.delete.started() {
+            return Err(Failure::Capacity);
+        }
         let replica = &reply.replica;
         let local = &mut unit.body.replica;
         if !matches!(unit.reopen, Reopen::Opening)
@@ -426,6 +445,9 @@ impl StandbyDiscovery {
         now: i64,
         closed: &BTreeMap<EntityId, Snapshot>,
     ) -> Result<Option<ReplicaUp>> {
+        if self.drop_group.is_some() {
+            return Ok(None);
+        }
         let Some(upload) = &mut self.upload else {
             return Ok(None);
         };
@@ -468,8 +490,8 @@ impl StandbyDiscovery {
         Ok(body)
     }
 
-    /// Process the normal list only. Dropped-list instructions require the
-    /// persisted close/delete path and cannot be acknowledged as regular Up.
+    /// Applied means admission, not durable completion. Drive `delete_updates`
+    /// through `submit_delete` and `poll_delete` for dropped-list instructions.
     pub fn replica_up_reply(
         &mut self,
         source: &NodeInstance,
@@ -480,23 +502,30 @@ impl StandbyDiscovery {
         let Some(upload) = &self.upload else {
             return Ok(Disposition::IgnoredNotReady);
         };
-        if reply.from_fmm
-            || !reply.dropped.0.is_empty()
-            || reply.replicas.0.len() > self.settings.max_entities
-        {
-            return Err(Failure::Unsupported("unsupported StandBy reply list"));
-        }
-        if encoded(reply)?.len() > self.settings.max_command_bytes {
+        if self.drop_group.is_some() {
             return Err(Failure::Capacity);
         }
+        if reply.from_fmm {
+            return Err(Failure::Unsupported("unsupported StandBy reply list"));
+        }
+        if reply.replicas.0.len() + reply.dropped.0.len() > self.settings.max_entities
+            || encoded(reply)?.len() > self.settings.max_command_bytes
+        {
+            return Err(Failure::Capacity);
+        }
+        let drops = self.plan_drops(reply)?;
         let matched = self.match_standbys(reply.replicas.0.iter(), upload)?;
         let upload = self.upload.as_mut().unwrap();
         let mut applied = Self::apply_standbys(upload, matched);
+        if !drops.is_empty() {
+            self.begin_drops(drops, reply.last);
+            return Ok(Disposition::Applied);
+        }
         if reply.last
             && upload.final_sent
             && upload.pending.is_empty()
             && !upload.complete
-            && (applied || reply.replicas.0.is_empty())
+            && (applied || (reply.replicas.0.is_empty() && reply.dropped.0.is_empty()))
         {
             upload.complete = true;
             applied = true;

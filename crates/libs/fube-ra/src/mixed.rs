@@ -16,6 +16,7 @@ struct CommitGroup {
     last: bool,
     applied: bool,
     empty: bool,
+    drop_error: Option<Failure>,
 }
 
 impl Drop for MixedDiscovery<'_> {
@@ -199,14 +200,7 @@ impl MixedDiscovery<'_> {
         {
             return Err(Failure::Capacity);
         }
-        if reply
-            .dropped
-            .0
-            .iter()
-            .any(|info| self.standby.units.contains_key(&info.unit.id.guid.0))
-        {
-            return Err(Failure::Unsupported("persisted dropped-list instruction"));
-        }
+        let drops = self.standby.plan_drops(&reply)?;
         let matched = self.standby.match_standbys(
             reply
                 .replicas
@@ -220,6 +214,10 @@ impl MixedDiscovery<'_> {
             .replicas
             .0
             .retain(|info| !self.standby.units.contains_key(&info.unit.id.guid.0));
+        reply
+            .dropped
+            .0
+            .retain(|info| !self.standby.units.contains_key(&info.unit.id.guid.0));
         // Only the union may consume IsLast. Never let a volatile subset
         // certify completion while a persisted reopen is still pending.
         let last = std::mem::take(&mut reply.last);
@@ -227,11 +225,15 @@ impl MixedDiscovery<'_> {
         let ticket = self.closed.submit_reply(reply, header)?;
         let applied =
             StandbyDiscovery::apply_standbys(self.standby.upload.as_mut().unwrap(), matched);
+        if !drops.is_empty() {
+            self.standby.begin_drops(drops, false);
+        }
         self.group = Some(CommitGroup {
             ticket,
             last,
             applied,
             empty,
+            drop_error: None,
         });
         Ok(())
     }
@@ -242,6 +244,9 @@ impl MixedDiscovery<'_> {
         let Some(group) = &self.group else {
             return Ok(Disposition::IgnoredStale);
         };
+        if self.standby.drop_group.is_some() {
+            return Ok(Disposition::IgnoredPending);
+        }
         let result = group.ticket.resolve(budget).await;
         if result == Err(Failure::Unknown) {
             return result;
@@ -259,6 +264,9 @@ impl MixedDiscovery<'_> {
                 false
             }
         });
+        if let Some(error) = group.drop_error {
+            return Err(error);
+        }
         let mut applied = result? == Disposition::Applied || group.applied;
         if (applied || group.empty)
             && group.last
@@ -283,5 +291,50 @@ impl MixedDiscovery<'_> {
 
     pub fn effect_written(&self, operation: u64) -> Result<()> {
         self.closed.effect_written(operation)
+    }
+
+    pub fn registered(&mut self, unit: &FailoverUnit, replica: &Replica) -> Result<Disposition> {
+        self.standby.registered(unit, replica)
+    }
+
+    pub fn delete_updates(&self) -> impl Iterator<Item = EntityId> + '_ {
+        self.standby.delete_updates()
+    }
+
+    pub fn submit_delete(
+        &mut self,
+        id: EntityId,
+        encode: impl FnOnce(&StandbyDelete) -> Result<Vec<u8>>,
+    ) -> Result<store::Operation> {
+        self.standby.submit_delete(id, encode)
+    }
+
+    pub fn poll_delete(&mut self, id: EntityId) -> Result<Disposition> {
+        let initial = self.standby.delete_stage(id).is_none();
+        let result = self.standby.poll_delete(id);
+        if let Some(group) = self.group.as_mut().filter(|_| initial) {
+            match &result {
+                Ok(Disposition::Applied) => group.applied = true,
+                Err(error @ Failure::Store(_)) => group.drop_error = Some(error.clone()),
+                _ => {}
+            }
+        }
+        result
+    }
+
+    pub fn delete_stage(&self, id: EntityId) -> Option<StandbyDeleteStage> {
+        self.standby.delete_stage(id)
+    }
+
+    pub fn delete_registrations(&self) -> impl Iterator<Item = &AddInstance> {
+        self.standby.delete_registrations()
+    }
+
+    pub fn delete_closes(&self) -> impl Iterator<Item = (AddInstance, NativeProxyFlags)> + '_ {
+        self.standby.delete_closes()
+    }
+
+    pub fn delete_close_reply(&mut self, reply: &CloseCompletion) -> Result<Disposition> {
+        self.standby.delete_close_reply(reply)
     }
 }
