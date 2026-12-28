@@ -299,6 +299,12 @@ the rebuilt Secondary can be promoted or remain the other voter. Use
 the failed Primary's predecessor for all three steps. Both survivors
 must match the latest completed membership and stay available.
 
+For [another Primary loss after restoration](../../../docs/cluster/RustRaPort.md#r5r-repeated-primary-loss),
+wait for the first rebuild to complete, then start a new cycle with
+the current writer's `node_down` and fresh operation IDs. The former
+writer is eligible for promotion as a rebuilt Secondary, not by virtue
+of having been Primary.
+
 If a wait is interrupted, repeat the **same** command or drive the original
 operation using `wait_operation` or `drive`. For the direct API, repeat
 the same infrastructure call. The supervisor retains one transfer and

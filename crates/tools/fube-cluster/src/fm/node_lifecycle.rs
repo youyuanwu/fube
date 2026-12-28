@@ -620,7 +620,7 @@ impl Ledger {
         }) {
             return Ok(None);
         }
-        match self.node_down_configuration(index) {
+        match self.node_down_configuration(&self.node_failures[failure]) {
             Ok(body) => {
                 self.install_primary_failover(body.clone(), Instant::now())?;
                 self.node_reconfiguration = Some(body.configuration.unit.current);
@@ -635,8 +635,8 @@ impl Ledger {
         }
     }
 
-    fn node_down_configuration(&self, index: usize) -> Result<DoReconfiguration> {
-        if !self.placements[index].launch.profile.mesh_peers()
+    fn node_down_configuration(&self, failure: &NodeFailure) -> Result<DoReconfiguration> {
+        if !self.placements[failure.index].launch.profile.mesh_peers()
             || self.generation_pending()
             || self
                 .repair
@@ -653,16 +653,23 @@ impl Ledger {
             .latest_completed_configuration()
             .ok_or("missing completed membership")?;
         let previous = self.current_membership()?;
-        let lost = &self
-            .node_failures
+        let lost = &failure.receipt.node;
+        let member = previous
+            .replicas
+            .0
             .iter()
-            .rev()
-            .find(|f| f.index == index)
-            .ok_or("missing NodeDown lineage")?
-            .receipt
-            .node;
-        if !previous.replicas.0.iter().any(|r| &r.node == lost) {
-            return Err("failed Node is not in the latest completed membership".into());
+            .find(|r| &r.node == lost)
+            .ok_or("failed Node is not in the latest completed membership")?;
+        // A rebuilt Secondary can be promoted without changing its lifetime.
+        // Its earlier role and epoch cannot authorize a later failover.
+        if failure.body.as_ref().is_none_or(|body| {
+            body.unit != previous.unit
+                || body.replica.node != member.node
+                || body.replica.id != member.id
+                || body.replica.instance != member.instance
+                || body.replica.current_role != member.current_role
+        }) {
+            return Err("NodeDown replica does not match the latest completed membership".into());
         }
         let available = |r: &&Replica| {
             r.up && r.state == NativeReplicaState::Ready
@@ -695,11 +702,7 @@ impl Ledger {
                     .find(|r| r.current_role == NativeReplicaRole::Secondary)
             })
             .ok_or("no surviving Primary candidate")?;
-        let primary_changed = previous
-            .replicas
-            .0
-            .iter()
-            .any(|r| &r.node == lost && r.current_role == NativeReplicaRole::Primary);
+        let primary_changed = member.current_role == NativeReplicaRole::Primary;
         let mut body = active.body.clone();
         body.configuration.service = previous.service.clone();
         body.configuration.unit = previous.unit.clone();

@@ -2186,6 +2186,26 @@ fn cold_recovery_derives_loss_count_and_sizes_from_current_membership() {
 }
 
 #[test]
+fn node_down_rejects_stale_failed_primary_before_starting_promotion() {
+    let mut ledger = configured_ledger(3, 2);
+    let admitted = ledger.current_membership().unwrap();
+    ledger.record_node_down(0, proof(&ledger, 0)).unwrap();
+    for case in 0..4 {
+        let mut stale = ledger.clone();
+        let failed = stale.node_failures[0].body.as_mut().unwrap();
+        match case {
+            0 => failed.replica.id += 1,
+            1 => failed.replica.instance += 1,
+            2 => failed.replica.current_role = NativeReplicaRole::Secondary,
+            _ => failed.unit.current.configuration -= 1,
+        }
+        assert!(stale.reconfigure_node_down(0).is_err());
+        assert_eq!(stale.current_membership().unwrap(), admitted);
+        assert!(stale.swap.is_none());
+    }
+}
+
+#[test]
 fn node_down_intent_uses_canonical_membership_not_archived_reply() {
     let mut ledger = configured_ledger(3, 2);
     ledger
