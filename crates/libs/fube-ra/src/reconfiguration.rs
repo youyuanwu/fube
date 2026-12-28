@@ -24,6 +24,15 @@ pub struct Reconfiguration {
     pub deactivated: Vec<NodeInstance>,
     pub activated: Vec<NodeInstance>,
 }
+impl Reconfiguration {
+    pub(super) fn redirected_activation(&self) -> bool {
+        self.request.unit.previous.primary() != self.request.unit.current.primary()
+            && matches!(
+                self.stage,
+                ConfigurationStage::Secondary | ConfigurationStage::Complete
+            )
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConfigurationCompletion {
     pub unit: FailoverUnit,
@@ -491,16 +500,91 @@ fn apply_body(state: &mut EntityState, body: &Configuration, node: &NodeInstance
     state.intermediate_configuration = None;
     Ok(())
 }
+pub(super) fn pending_idle_activation(state: &EntityState) -> Option<&Configuration> {
+    let config = state.reconfiguration.as_ref()?;
+    let local = &state.body.replica;
+    (config.stage == ConfigurationStage::Secondary
+        && !config.secondary_loss
+        && state.swap.is_none()
+        && state.peer_creation.is_some()
+        && local.previous_role == NativeReplicaRole::Idle
+        && local.current_role == NativeReplicaRole::Secondary
+        && config.request.unit.previous.primary() == config.request.unit.current.primary()
+        && config
+            .request
+            .replicas
+            .0
+            .iter()
+            .all(|r| r.up && r.state == NativeReplicaState::Ready))
+    .then_some(&config.request)
+}
+
+pub(super) fn redirect_activation(
+    current: &EntityState,
+    pending: &Configuration,
+    query: &ProgressQuery,
+    source: &NodeInstance,
+    body: Activate,
+) -> Result<Transition> {
+    let next = &body.configuration;
+    let history = &body.deactivation;
+    if source != &query.source
+        || next.unit != query.request.unit
+        || next.service != pending.service
+        || next.replicas.0.len() != pending.replicas.0.len()
+        || history.epoch.primary() != next.unit.current.primary()
+        || next.unit.current.older_than(history.epoch)
+        || history.catchup_lsn < 0
+    {
+        return Err(Failure::Admission(
+            "Activate changed the queried owner or history",
+        ));
+    }
+    for old in &pending.replicas.0 {
+        let member = local(next, &old.node)?;
+        let mut expected = old.clone();
+        if member.node == *source {
+            expected.current_role = NativeReplicaRole::Primary;
+            expected.service_endpoint = member.service_endpoint.clone();
+        } else if old.current_role == NativeReplicaRole::Primary {
+            expected.current_role = NativeReplicaRole::Secondary;
+            if !member.up {
+                expected.up = false;
+                expected.state = NativeReplicaState::Dropped;
+            }
+        }
+        expected.first_lsn = member.first_lsn;
+        expected.last_lsn = member.last_lsn;
+        if member != &expected {
+            return Err(Failure::Admission(
+                "Activate changed pending I/S membership",
+            ));
+        }
+    }
+    let mut state = current.clone();
+    state.progress_query = None;
+    state.primary_deactivation = Some((history.epoch, history.catchup_lsn));
+    let config = state.reconfiguration.as_mut().expect("pending activation");
+    config.request = body.configuration;
+    config.error = 0;
+    let effects = pending_effects(&state);
+    Ok(lifecycle::changed(state, effects, true))
+}
+
+fn rap_configuration(state: &EntityState) -> &Configuration {
+    let config = state.reconfiguration.as_ref().expect("owned configuration");
+    if config.stage == ConfigurationStage::Secondary {
+        // A redirected I/S retries the original role update at GetLSN's CC.
+        // Install the new coordinator's roles only after RAP succeeds.
+        state.configuration.as_ref().expect("pending activation")
+    } else {
+        &config.request
+    }
+}
+
 fn configuration_effect(state: &EntityState, flags: NativeProxyFlags) -> Effect {
     Effect::UpdateConfiguration {
-        body: Box::new(
-            state
-                .reconfiguration
-                .as_ref()
-                .expect("owned configuration")
-                .request
-                .clone(),
-        ),
+        body: Box::new(rap_configuration(state).clone()),
         local: Box::new(state.body.replica.clone()),
         flags,
         registration: state.runtime.clone().expect("open runtime"),
@@ -976,6 +1060,23 @@ pub(super) fn transition(
             }
             let body: Activate =
                 from_slice(&work.bytes).map_err(|_| Failure::Admission("invalid Activate"))?;
+            if current
+                .reconfiguration
+                .as_ref()
+                .is_some_and(|c| c.redirected_activation() && c.request == body.configuration)
+            {
+                if local_primary(current) != *source
+                    || current.primary_deactivation
+                        != Some((body.deactivation.epoch, body.deactivation.catchup_lsn))
+                {
+                    return Ok(Transition::ignored(Disposition::IgnoredStale));
+                }
+                return Ok(Transition {
+                    update: Update::None,
+                    effects: pending_effects(current),
+                    disposition: Disposition::Applied,
+                });
+            }
             let secondary_loss = secondary_transition(&body.configuration, current);
             let repair = body.configuration.unit.target >= 2
                 && valid_stateful_sizes(&body.configuration.service)
@@ -1435,10 +1536,11 @@ pub(super) fn transition(
             let mut local = body.local.clone();
             local.first_lsn = current.body.replica.first_lsn;
             local.last_lsn = current.body.replica.last_lsn;
-            if body.unit != config.request.unit
+            let rap = rap_configuration(current);
+            if body.unit != rap.unit
                 || body.flags != flags
                 || local != current.body.replica
-                || body.replicas != config.request.replicas
+                || body.replicas != rap.replicas
             {
                 return Ok(Transition::ignored(Disposition::IgnoredStale));
             }

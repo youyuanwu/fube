@@ -126,6 +126,13 @@ impl Epoch {
     pub fn older_than(self, other: Self) -> bool {
         (self.data_loss, self.configuration) < (other.data_loss, other.configuration)
     }
+
+    pub(crate) fn primary(self) -> Self {
+        Self {
+            configuration: self.configuration & !0xffff_ffff,
+            ..self
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

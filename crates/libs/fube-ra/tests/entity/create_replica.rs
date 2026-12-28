@@ -1,6 +1,86 @@
 //! OpenSF Test.StateMachine.cpp:3500-3515,3928-3947.
 use super::*;
 
+// OpenSF Test.StateMachine.cpp:6755-6795.
+#[tokio::test]
+async fn available_idle_replays_within_a_primary_epoch_but_drops_on_primary_or_data_loss_change() {
+    for data_loss in [false, true] {
+        let (store, executor, hooks) = setup(WAIT).await;
+        let other = survivor_peer();
+        let original =
+            make_peer_idle_ready_with_peers(&executor, vec![peer_source(), other.clone()]).await;
+        let before = state(&executor);
+        let mut next = original.clone();
+        next.replica.0.unit.current.configuration += 1;
+        next.deactivation.epoch = next.replica.0.unit.current;
+        run(&executor, peer_create(next.clone())).await;
+        assert!(matches!(effects(&executor).as_slice(),
+            [Effect::PeerCreateReplicaReply { target, body }] if *target == peer_source()
+            && body.unit == before.body.unit && body.replica == before.body.replica));
+        let incoming = |request| Command::CreateReplica {
+            body: Box::new(request),
+            source: other.clone(),
+            generation: generation_header(7),
+        };
+        assert!(executor
+            .submit(incoming(next.clone()))
+            .unwrap()
+            .wait(WAIT)
+            .await
+            .is_err());
+        if data_loss {
+            next.replica.0.unit.current.data_loss += 1;
+            next.replica.0.unit.previous = before.body.unit.current;
+            next.replica.0.replica.previous_role = NativeReplicaRole::Secondary;
+            next.replica.0.replica.current_role = NativeReplicaRole::Secondary;
+        } else {
+            next.replica.0.unit.current.configuration += 1 << 32;
+            next.replica.0.replica.current_role = NativeReplicaRole::Secondary;
+        }
+        next.deactivation.epoch = next.replica.0.unit.current;
+        next.deactivation.catchup_lsn = 8;
+        let mut other_lifetime = next.clone();
+        other_lifetime.replica.0.replica.instance += 1;
+        assert!(executor
+            .submit(incoming(other_lifetime))
+            .unwrap()
+            .wait(WAIT)
+            .await
+            .is_err());
+        let (entered, release) = hooks.pause(true);
+        let ticket = executor.submit(incoming(next.clone())).unwrap();
+        entered.await.unwrap();
+        assert_eq!(state(&executor), before);
+        assert!(effects(&executor).is_empty());
+        release.send(()).unwrap();
+        assert!(matches!(ticket.wait(WAIT).await, Err(Failure::Store(_))));
+        assert_eq!(state(&executor), before);
+        assert!(effects(&executor).is_empty());
+        run(&executor, incoming(next.clone())).await;
+        let closing = state(&executor);
+        assert_eq!(closing.body.unit, before.body.unit);
+        assert_eq!(
+            closing.peer_creation.as_ref().unwrap().source,
+            peer_source()
+        );
+        assert_eq!(closing.usage, before.usage);
+        assert!(matches!(effects(&executor).as_slice(),
+            [Effect::Close { body, flags: NativeProxyFlags::DROP, .. }]
+            if body.unit == before.body.unit && body.replica.id == before.body.replica.id));
+        assert_eq!(
+            run(&executor, incoming(next)).await,
+            Disposition::IgnoredPending
+        );
+        close_done(&executor, 0).await;
+        assert_eq!(state(&executor).fm_stage, FmStage::ReplicaDropped);
+        assert!(!effects(&executor).iter().any(|e| matches!(
+            e,
+            Effect::Open { .. } | Effect::PeerCreateReplicaReply { .. }
+        )));
+        finish(&store, &executor).await;
+    }
+}
+
 #[tokio::test]
 async fn closed_create_reports_stored_replica_but_replies_to_current_sender_with_request() {
     let (store, executor, hooks) = setup(WAIT).await;

@@ -4257,6 +4257,185 @@ mod ingress_tests {
     }
 
     #[tokio::test]
+    async fn redirected_activation_only_sends_the_committed_coordinators_reply() {
+        let (sender, peer) = links(true).await;
+        let header = sender.generation();
+        let (mut node, store) = control_node(header.number.clone()).await;
+        let old = NodeInstance {
+            id: [3; 16],
+            instance: 30,
+        };
+        let new = sender.remote().clone();
+        node.bind_peers(vec![old.clone(), new.clone()]).unwrap();
+        let submit = async |command| {
+            node.ra
+                .submit(command)
+                .unwrap()
+                .wait(Duration::from_secs(3))
+                .await
+                .unwrap();
+            node.ra.take_effects()
+        };
+        let mut idle = AddInstance::default();
+        idle.unit.id.guid.0 = [1; 16];
+        idle.unit.consistency.id = idle.unit.id.clone();
+        idle.unit.target = 3;
+        idle.unit.minimum = 2;
+        idle.unit.current.configuration = 0x1_0000_0001;
+        idle.service.stateful = true;
+        idle.service.partitions = 1;
+        idle.service.target = 3;
+        idle.service.minimum = 2;
+        idle.replica.id = 10;
+        idle.replica.instance = 20;
+        idle.replica.version = idle.service.version.clone();
+        idle.replica.current_role = NativeReplicaRole::Idle;
+        idle.replica.state = NativeReplicaState::InBuild;
+        let history = ReplicaDeactivationInfo {
+            epoch: idle.unit.current,
+            catchup_lsn: 0,
+        };
+        let opened = submit(ra::Command::CreateReplica {
+            source: old.clone(),
+            generation: header.clone(),
+            body: Box::new(CreateReplica::new(idle.clone(), history.clone())),
+        })
+        .await;
+        let ra::Effect::Open { token, lookup, .. } = opened[0].effect else {
+            panic!()
+        };
+        submit(ra::Command::Registered(Box::new(
+            ra::RegistrationCompletion {
+                unit: idle.unit.id.clone(),
+                token,
+                lookup,
+                registration: ra::RuntimeRegistration {
+                    acquisition: lookup,
+                    host: "host".into(),
+                    runtime: "runtime".into(),
+                    code_package: "Code".into(),
+                    service_type: idle.service.service_type.clone(),
+                },
+                usage_acquired: true,
+                ..Default::default()
+            },
+        )))
+        .await;
+        idle.replica.replication_endpoint = "localhost:5010".into();
+        submit(ra::Command::CompleteOpen(Box::new(ra::OpenCompletion {
+            unit: idle.unit.clone(),
+            replica: idle.replica.clone(),
+            error: 0,
+            flags: NativeProxyFlags::NONE,
+            detail: Default::default(),
+        })))
+        .await;
+        let member = |node, id, previous_role, current_role| Replica {
+            node,
+            id,
+            instance: id + 10,
+            previous_role,
+            current_role,
+            version: VersionInstance::default(),
+            replication_endpoint: format!("localhost:50{id}"),
+            ..Default::default()
+        };
+        use NativeReplicaRole::{Idle, Primary, Secondary};
+        let mut config = Configuration {
+            unit: idle.unit,
+            service: idle.service,
+            replicas: ObjectArray(vec![
+                member(old.clone(), 11, Primary, Primary),
+                member(idle.replica.node, 10, Idle, Secondary),
+                member(new.clone(), 12, Secondary, Secondary),
+            ]),
+        };
+        config.unit.previous = config.unit.current;
+        config.unit.current.configuration += 1;
+        let activate = |source, configuration, deactivation| ra::Command::Activate {
+            source,
+            generation: header.clone(),
+            body: Box::new(Activate {
+                configuration,
+                deactivation,
+            }),
+        };
+        submit(activate(old.clone(), config.clone(), history)).await;
+        config.unit.current.configuration += 0x1_0000_0001;
+        submit(ra::Command::GetLsn {
+            source: new.clone(),
+            generation: header.clone(),
+            body: Box::new(GetLsn {
+                unit: config.unit.clone(),
+                service: config.service.clone(),
+                replica: config.replicas.0[1].clone(),
+            }),
+        })
+        .await;
+        config.replicas.0[0].current_role = Secondary;
+        config.replicas.0[2].current_role = Primary;
+        let epoch = config.unit.current;
+        let update = submit(activate(
+            new.clone(),
+            config,
+            ReplicaDeactivationInfo {
+                epoch,
+                catchup_lsn: 8,
+            },
+        ))
+        .await;
+        let ra::Effect::UpdateConfiguration {
+            body, local, flags, ..
+        } = &update[0].effect
+        else {
+            panic!("missing RAP retry")
+        };
+        let reply = submit(ra::Command::CompleteConfiguration(Box::new(
+            ra::ConfigurationCompletion {
+                unit: body.unit.clone(),
+                local: *local.clone(),
+                replicas: body.replicas.clone(),
+                flags: *flags,
+                error: 0,
+            },
+        )))
+        .await;
+        let ra::Effect::PeerActivateReply { target, body } = &reply[0].effect else {
+            panic!("missing activation reply")
+        };
+        assert_eq!(target, &new);
+        node.receipts.push_back(local_response(
+            1,
+            ra::Effect::PeerActivateReply {
+                target: old,
+                body: body.clone(),
+            },
+        ));
+        node.receipts
+            .push_back(local_response(2, reply[0].effect.clone()));
+        let mut adapter = Adapter::default();
+        for _ in 0..2 {
+            adapter
+                .advance_with_peer(&mut node, None, Some(&sender), Some(&new))
+                .await
+                .unwrap();
+        }
+        assert!(adapter.peer_replies().is_empty());
+        let frame = peer
+            .receive(crate::control::wire::deadline())
+            .await
+            .unwrap()
+            .unwrap();
+        let (ack, generation) = decode_activate_reply(&frame.message).unwrap();
+        assert_eq!(generation, header);
+        assert_eq!(ack.unit.current, epoch);
+        assert_eq!(ack.replica.current_role, Secondary);
+        sender.close().await.unwrap();
+        peer.close().await.unwrap();
+        close_control_node(node, store).await;
+    }
+
+    #[tokio::test]
     async fn closed_peer_configuration_replies_revalidate_epoch_but_echo_the_requested_instance() {
         let (sender, peer) = links(true).await;
         let header = sender.generation();

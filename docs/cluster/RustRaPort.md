@@ -484,7 +484,7 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 |---|---|---|
 | R1. [Startup and reporting](#r1-startup-and-replica-reporting) | Shared RA and configured startup transport support empty and closed volatile inventory. The model adds persisted StandBy and InDrop singletons, activation, registration, reopen and close retries. Launchers still bootstrap fresh-empty. | Extend to persisted Hosting/RAP execution and live Node admission. Separate node readiness, upload completion and serving authority. |
 | R2. [RAP faults](#r2-rap-faults) | One-way `RAReportFault` reaches the live RA from the owned application session. Stateless and volatile Primary callbacks exercise Drop and Abort. | Persisted transient faults require Restart, not Drop. Keep persisted execution gated until Hosting/RAP reopen is qualified. |
-| R3. Replica lifecycle | [R3a](#r3a-missing-and-closed-getlsn) handles missing and closed `GetLSN` targets. [R3b](#r3b-closed-deactivate-and-replacement) and [R3c](#r3c-closed-activate-and-createreplica-retries) cover closed peer configuration and volatile Idle replacement races. | Extend pending activation across coordinator changes and qualify Primary-epoch changes during creation. Preserve tombstones and fence late completions. |
+| R3. Replica lifecycle | [R3a](#r3a-missing-and-closed-getlsn) handles missing and closed `GetLSN` targets. [R3b](#r3b-closed-deactivate-and-replacement) and [R3c](#r3c-closed-activate-and-createreplica-retries) cover closed peer configuration and volatile Idle replacement races. [R3d](#r3d-primary-changes-during-creation-and-activation) covers volatile Idle Drop and pending I/S redirection. | Qualify persisted rebuild and broader in-flight membership changes separately. |
 | R4. Reconfiguration | Live swaps and failover exist, but not general supersession, phase-0 abort or `DatalossReport`. | Port demotion abort and cancel-catch-up retry (`FailoverUnit.cpp:2552–2564`), RAP cancellation and access-revocation handling. Preserve previous/current quorum, epoch and writer fences. Retry `DatalossReport` until the data-loss version advances (`FailoverUnit.cpp:3470–3484,3774`); do not invent an ACK. |
 | R5. [Durable restart](#8-restart-protocol-and-safety-boundary) | Store durability does not load or reconcile a running RA. | Port `LocalStorageInitializer` and load fixups: closed/volatile replicas become Dropped; open persisted replicas become Down under the fresh node incarnation. Qualify persisted RAP reopen separately from explicit volatile rebuild. Never restore saved access or adopt an old host. |
 | R6. Remaining RA dependencies | [Generation admission](../../crates/libs/fube-ra/src/generation.rs) excludes FMM. Upgrade, notification and operational handlers remain incomplete. | Qualify independent owner readiness, generations and uploads; application/fabric upgrade and cancellation with Hosting; partition notifications; client queries/faults, health and resource reporting. Test each RA endpoint against its own contract, not an FM implementation. |
@@ -849,6 +849,41 @@ FM reporting capability. See `ReconfigurationAgent.cpp:2244–2323,4313–4343`,
 [creation](../../crates/libs/fube-ra/tests/entity/create_replica.rs),
 [activation](../../crates/libs/fube-ra/tests/entity/activate.rs) and
 [hosted Idle](../../crates/samples/hosting-local-app/tests/lifecycle.rs) cases.
+
+#### R3d. Primary changes during creation and activation
+
+For an open volatile Idle, `CreateReplica` compares the data-loss number
+and high 32 configuration bits (the Primary epoch), not the full CC.
+A configuration-only increment from the original peer with matching
+history replays the committed Open result without changing CC. A newer
+Primary epoch or data-loss number for the **same** local lifetime instead
+commits Drop, including a request to rebuild as Secondary. The close,
+disposal proof and dropped report belong to the original runtime and epoch.
+The request neither transfers creation ownership nor queues another Open.
+See `ReconfigurationAgent.cpp:2335–2416` and
+`Test.StateMachine.cpp:6750–6795`.
+
+For a pending Idle-to-Secondary (`I/S`) role update the native sequence is
+different (`Test.StateMachine.Reconfiguration.cpp:148–164`):
+
+1. `GetLSN` from a bound, retained `S/S` advances CC and preserves the
+   existing PC and roles. A completion for the old CC cannot finish I/S.
+2. `Activate` must match that query's sender and FT, promote that same
+   Secondary and retain all replica lifetimes. Deactivation history must
+   belong to the new Primary epoch and may precede CC. The commit retires
+   the status query and retries the original RAP role update at the new CC.
+3. Only the matching RAP success commit installs the new roles, clears PC
+   and sends `ActivateReply` to the new Primary. Node rechecks the target
+   against committed membership before dispatch. No new Open, registration
+   or access grant follows from the redirect.
+
+See `FailoverUnit.cpp:624–645,878–901,3427–3441` and
+`ReconfigurationAgent.cpp:2757–2788,3960–3986`. The
+[RA cases](../../crates/libs/fube-ra/tests/entity/activate.rs) exercise
+store veto, uncertain completion and late callbacks; the
+[Node loopback](../../crates/libs/fube-node/src/local.rs) checks reply
+ownership. This does not enable arbitrary sender changes, unqueried
+promotion, persisted Restart, or supersession of Primary catch-up.
 
 #### Action inventory and ownership
 

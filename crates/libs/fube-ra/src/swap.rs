@@ -197,17 +197,17 @@ fn retains_removal_pc(unit: &FailoverUnit, active: &Reconfiguration) -> bool {
 fn failover_epoch(
     unit: &FailoverUnit,
     active: &Configuration,
-    removal: bool,
+    retain_pc: bool,
     interrupted: bool,
 ) -> bool {
     let old = &active.unit;
-    unit.previous == if removal { old.previous } else { old.current }
+    unit.previous == if retain_pc { old.previous } else { old.current }
         && unit.current.data_loss == old.current.data_loss
         && unit
             .current
             .configuration
             .checked_sub(old.current.configuration)
-            .and_then(|d| d.checked_sub(i64::from(interrupted && !removal)))
+            .and_then(|d| d.checked_sub(i64::from(interrupted && !retain_pc)))
             .is_some_and(|d| d > 0 && d % 0x1_0000_0001 == 0)
 }
 
@@ -521,6 +521,11 @@ fn progress_query(
             }
             let request: GetLsn = from_slice(&work.bytes)
                 .map_err(|_| Failure::Admission("invalid failover progress query"))?;
+            if current.reconfiguration.as_ref().is_some_and(|c| {
+                c.redirected_activation() && c.request.unit.current == request.unit.current
+            }) {
+                return Ok(Some(Transition::ignored(Disposition::IgnoredStale)));
+            }
             if current
                 .swap
                 .as_ref()
@@ -528,11 +533,18 @@ fn progress_query(
             {
                 return Ok(None);
             }
-            let (membership, removal) = failover_membership(current, &request.unit)?;
+            // CopyCCToPC preserves an existing PC, including an unfinished I/S.
+            let activating = reconfiguration::pending_idle_activation(current);
+            let (membership, retain_pc) = match activating {
+                Some(pending) => (pending, true),
+                None => failover_membership(current, &request.unit)?,
+            };
             if request.unit.current.older_than(current.body.unit.current) {
                 return Ok(Some(Transition::ignored(Disposition::IgnoredStale)));
             }
-            if replica(membership, source)?.current_role != NativeReplicaRole::Secondary
+            let candidate = replica(membership, source)?;
+            if candidate.current_role != NativeReplicaRole::Secondary
+                || (activating.is_some() && candidate.previous_role != NativeReplicaRole::Secondary)
                 || current.body.replica.current_role != NativeReplicaRole::Secondary
                 || request.replica.node != admission.local_node
                 || request.replica.id != current.body.replica.id
@@ -542,10 +554,10 @@ fn progress_query(
                 || request.unit.consistency != membership.unit.consistency
                 || request.unit.target != membership.unit.target
                 || request.unit.minimum != membership.unit.minimum
-                || !(failover_epoch(&request.unit, membership, removal, false)
+                || !(failover_epoch(&request.unit, membership, retain_pc, false)
                     || (membership.replicas.0.len() == membership.service.target as usize
                         && membership.service.minimum < membership.service.target
-                        && failover_epoch(&request.unit, membership, removal, true)))
+                        && failover_epoch(&request.unit, membership, retain_pc, true)))
             {
                 return Err(Failure::Unsupported(
                     "not the exact original survivor progress query",
@@ -584,7 +596,7 @@ fn progress_query(
             }
             let mut body = (*state.body).clone();
             body.unit = request.unit.clone();
-            body.unit.previous = if removal {
+            body.unit.previous = if retain_pc {
                 membership.unit.previous
             } else {
                 membership.unit.current
@@ -592,14 +604,14 @@ fn progress_query(
             if let Some(configuration) = &mut state.configuration {
                 configuration.unit = body.unit.clone();
                 for r in &mut configuration.replicas.0 {
-                    r.previous_role = if removal {
+                    r.previous_role = if retain_pc {
                         replica(membership, &r.node)?.previous_role
                     } else {
                         r.current_role
                     };
                 }
             }
-            body.replica.previous_role = if removal {
+            body.replica.previous_role = if retain_pc {
                 replica(membership, &body.replica.node)?.previous_role
             } else {
                 body.replica.current_role
@@ -664,6 +676,13 @@ fn progress_query(
         {
             let body: Activate = from_slice(&work.bytes)
                 .map_err(|_| Failure::Admission("invalid planned activation"))?;
+            if let (Some(pending), Some(query)) = (
+                reconfiguration::pending_idle_activation(current),
+                &current.progress_query,
+            ) {
+                return reconfiguration::redirect_activation(current, pending, query, source, body)
+                    .map(Some);
+            }
             let Some(active) = reconfiguration::completed_configuration(current).filter(|c| {
                 current.body.replica.current_role == NativeReplicaRole::Secondary
                     && body.configuration.unit.current.configuration & !0xffff_ffff

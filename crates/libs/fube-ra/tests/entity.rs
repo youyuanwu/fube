@@ -7554,6 +7554,25 @@ async fn activating_configured_survivor_in_pool(
     minimum: i32,
     nodes: i32,
 ) -> ConfigurationCompletion {
+    let body = configured_survivor_activation(executor, target, minimum, nodes).await;
+    run(
+        executor,
+        Command::Activate {
+            source: peer_source(),
+            generation: generation_header(admission().generation.generation),
+            body: Box::new(body),
+        },
+    )
+    .await;
+    configured(&effects(executor))
+}
+
+async fn configured_survivor_activation(
+    executor: &Executor,
+    target: i32,
+    minimum: i32,
+    nodes: i32,
+) -> Activate {
     let peers: Vec<_> = std::iter::once(peer_source())
         .chain((0..nodes - 2).map(|i| NodeInstance {
             id: [20 + i as u8; 16],
@@ -7595,28 +7614,19 @@ async fn activating_configured_survivor_in_pool(
     let mut unit = original.body.unit.clone();
     unit.previous = unit.current;
     unit.current.configuration += 1;
-    run(
-        executor,
-        Command::Activate {
-            source: peer_source(),
-            generation: generation_header(admission().generation.generation),
-            body: Box::new(Activate {
-                configuration: Configuration {
-                    unit,
-                    service: original.body.service.clone(),
-                    replicas: fubst::serde::ObjectArray(replicas),
-                },
-                deactivation: original
-                    .peer_creation
-                    .as_ref()
-                    .unwrap()
-                    .deactivation
-                    .clone(),
-            }),
+    Activate {
+        configuration: Configuration {
+            unit,
+            service: original.body.service.clone(),
+            replicas: fubst::serde::ObjectArray(replicas),
         },
-    )
-    .await;
-    configured(&effects(executor))
+        deactivation: original
+            .peer_creation
+            .as_ref()
+            .unwrap()
+            .deactivation
+            .clone(),
+    }
 }
 
 fn failover_progress(

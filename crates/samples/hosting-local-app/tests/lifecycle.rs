@@ -1183,6 +1183,71 @@ async fn stateful_real_data_lease_loss_fences_opening_and_idle_without_disposal_
 }
 
 #[tokio::test]
+async fn newer_primary_drops_the_open_idle_without_reopening_or_transferring_ownership() {
+    let fixture = Fixture::stateful();
+    let (mut node, store) = fixture.node("").await;
+    let old = NodeInstance {
+        id: [6; 16],
+        instance: 40,
+    };
+    let new = NodeInstance {
+        id: [7; 16],
+        instance: 41,
+    };
+    node.bind_peers(vec![old.clone(), new.clone()]).unwrap();
+    until(&mut node, |n| n.package_registration().registered).await;
+    let generation = GenerationHeader {
+        number: admission().generation,
+        for_fm_replica: false,
+    };
+    let mut request = body(&node);
+    request.unit.target = 1;
+    request.unit.minimum = 1;
+    let id = request.unit.id.guid.0;
+    let create = |request: AddInstance| {
+        let epoch = request.unit.current;
+        CreateReplica::new(
+            request,
+            ReplicaDeactivationInfo {
+                epoch,
+                catchup_lsn: 0,
+            },
+        )
+    };
+    node.create_replica_from_peer(create(request.clone()), &old, &generation)
+        .unwrap();
+    until(&mut node, |n| {
+        n.snapshot(id)
+            .committed
+            .is_some_and(|s| s.phase == ra::Phase::Ready)
+    })
+    .await;
+    let opened = node.snapshot(id).committed.unwrap();
+    request.unit.current.configuration += 0x1_0000_0001;
+    request.replica.current_role = NativeReplicaRole::Secondary;
+    node.create_replica_from_peer(create(request), &new, &generation)
+        .unwrap();
+    let receipts = until(&mut node, |n| n.instance_disposal().is_some()).await;
+    assert!(receipts.iter().any(|r| matches!(&r.dispatch.effect,
+        ra::Effect::Close { body, flags: NativeProxyFlags::DROP, .. } if body.unit == opened.body.unit)));
+    assert!(!receipts.iter().any(|r| matches!(
+        &r.dispatch.effect,
+        ra::Effect::Open { .. } | ra::Effect::PeerCreateReplicaReply { .. }
+    )));
+    let closed = node.snapshot(id).committed.unwrap();
+    assert_eq!(closed.fm_stage, ra::FmStage::ReplicaDropped);
+    assert_eq!(closed.peer_creation.as_ref().unwrap().source, old);
+    assert_eq!(
+        node.instance_disposal().unwrap().body.unit,
+        opened.body.unit
+    );
+    assert_eq!(node.retained_usage(), 0);
+    assert_eq!(count(&node, "LOCAL_CALLBACK create_replica"), 1);
+    assert_eq!(count(&node, "LOCAL_DISPOSE complete"), 1);
+    cleanup(&mut node, &store).await;
+}
+
+#[tokio::test]
 async fn closed_peer_deactivate_preserves_original_disposal_across_epoch_and_replacement() {
     let fixture = Fixture::stateful();
     let (mut node, store) = fixture.node("").await;

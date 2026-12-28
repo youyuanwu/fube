@@ -2121,6 +2121,7 @@ fn transition(
         | Kind::OpenLocalStateful
         | Kind::OpenLocalPrimary => {
             let body: AddInstance = from_slice(&work.bytes).map_err(decode_error)?;
+            let mut idle_retry = None;
             let peer_creation = match &work.kind {
                 Kind::CreateReplica {
                     source,
@@ -2137,6 +2138,8 @@ fn transition(
                     if state.is_some_and(|s| matches!(s.phase, Phase::Opening | Phase::Closing)) {
                         return Ok(Transition::ignored(Disposition::IgnoredPending));
                     }
+                    idle_retry =
+                        state.and_then(|s| peer::idle_epoch_retry(s, &body, source, deactivation));
                     let retired_peer = state.is_some_and(|s| {
                         s.phase == Phase::Closed
                             && s.local_deleted
@@ -2176,7 +2179,8 @@ fn transition(
                         && !body.unit.current.older_than(deactivation.epoch)
                         && deactivation.epoch.configuration & !0xffff_ffff
                             == body.unit.current.configuration & !0xffff_ffff;
-                    if !retired_peer
+                    if idle_retry.is_none()
+                        && !retired_peer
                         && !lost_primary
                         && !retained_peer
                         && !fresh_idle
@@ -2237,7 +2241,7 @@ fn transition(
             if body.service.stateful != local_stateful
                 || body.service.persisted
                 || body.service.group
-                || body.replica.current_role != role
+                || (body.replica.current_role != role && idle_retry != Some(peer::IdleRetry::Drop))
                 || body.replica.state != NativeReplicaState::InBuild
                 || !body.replica.up
                 || body.replica.id < 0
@@ -2250,8 +2254,13 @@ fn transition(
                     "not the admitted stateless InBuild package profile"
                 }));
             }
+            let rebuilding_secondary = idle_retry == Some(peer::IdleRetry::Drop)
+                && body.replica.current_role == NativeReplicaRole::Secondary
+                && body.replica.previous_role == NativeReplicaRole::Secondary
+                && body.unit.previous != Epoch::default();
             if local_stateful
-                && (body.replica.previous_role != NativeReplicaRole::None
+                && ((body.replica.previous_role != NativeReplicaRole::None
+                    && !rebuilding_secondary)
                     || body.service.partitions != 1
                     || !valid_stateful_sizes(&body.service)
                     || body.service.activation_mode
@@ -2302,6 +2311,18 @@ fn transition(
             // description updates and identity decisions. No receipt-time latch.
             let mut replacing_peer = false;
             if let Some(current) = state {
+                if let Some(retry) = idle_retry {
+                    return Ok(match retry {
+                        peer::IdleRetry::Drop => {
+                            lifecycle::close_transition(current, CloseMode::Drop, work.id)
+                        }
+                        peer::IdleRetry::Reply => Transition {
+                            update: Update::None,
+                            effects: vec![peer::creation_reply(current, &current.body, 0)],
+                            disposition: Disposition::Applied,
+                        },
+                    });
+                }
                 if let Some(origin) = peer_creation
                     .as_ref()
                     .filter(|_| current.phase == Phase::Closed)
@@ -2388,6 +2409,13 @@ fn transition(
                         return Ok(Transition::ignored(Disposition::IgnoredStale));
                     }
                     if let Some(origin) = &peer_creation {
+                        if current
+                            .reconfiguration
+                            .as_ref()
+                            .is_some_and(Reconfiguration::redirected_activation)
+                        {
+                            return Ok(Transition::ignored(Disposition::IgnoredStale));
+                        }
                         let mut requested_service = body.service.clone();
                         if requested_service.version == current.requested_version {
                             requested_service.version = current.body.service.version.clone();

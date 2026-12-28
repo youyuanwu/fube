@@ -12,6 +12,142 @@ fn activate(configuration: Configuration) -> Command {
     }
 }
 
+// OpenSF Test.StateMachine.Reconfiguration.cpp:148-164.
+#[tokio::test]
+async fn pending_idle_activation_redirects_only_after_the_new_coordinator_commits() {
+    let (store, executor, hooks) = setup(Duration::from_millis(100)).await;
+    let mut first = configured_survivor_activation(&executor, 3, 2, 3).await;
+    first.configuration.replicas.0[2].previous_role = NativeReplicaRole::Secondary;
+    run(
+        &executor,
+        Command::Activate {
+            body: Box::new(first),
+            source: peer_source(),
+            generation: generation_header(7),
+        },
+    )
+    .await;
+    let old = configured(&effects(&executor));
+    let original = state(&executor);
+    let mut next = original.configuration.clone().unwrap();
+    next.unit.current.configuration += 0x1_0000_0001;
+    let candidate = next.replicas.0[2].node.clone();
+    next.replicas.0[0].current_role = NativeReplicaRole::Secondary;
+    next.replicas.0[0].up = false;
+    next.replicas.0[0].state = NativeReplicaState::Dropped;
+    next.replicas.0[2].current_role = NativeReplicaRole::Primary;
+    next.replicas.0[2].service_endpoint = "tcp://promoted".into();
+    let query = || Command::GetLsn {
+        source: candidate.clone(),
+        generation: generation_header(7),
+        body: Box::new(AddInstance {
+            unit: next.unit.clone(),
+            replica: next.replicas.0[1].clone(),
+            service: next.service.clone(),
+        }),
+    };
+    let mut history = ReplicaDeactivationInfo {
+        epoch: next.unit.current,
+        catchup_lsn: 8,
+    };
+    history.epoch.configuration -= 1;
+    let retry = |source, configuration| Command::Activate {
+        source,
+        generation: generation_header(7),
+        body: Box::new(Activate {
+            configuration,
+            deactivation: history.clone(),
+        }),
+    };
+    let redirect = || retry(candidate.clone(), next.clone());
+    run(&executor, query()).await;
+    let status = status_completion(&effects(&executor));
+    assert_eq!(status.unit, next.unit);
+    assert_eq!(status.local.previous_role, NativeReplicaRole::Idle);
+    assert_eq!(
+        run(
+            &executor,
+            Command::CompleteConfiguration(Box::new(old.clone()))
+        )
+        .await,
+        Disposition::IgnoredStale
+    );
+    assert!(effects(&executor).is_empty());
+    run(&executor, Command::CompleteStatus(Box::new(status.clone()))).await;
+    assert!(matches!(effects(&executor).as_slice(),
+        [Effect::PeerGetLsnReply { target, body }] if *target == candidate
+        && body.deactivation == original.peer_creation.as_ref().unwrap().deactivation));
+    let queried = state(&executor);
+    let mut forged = next.clone();
+    forged.replicas.0[2].instance += 1;
+    for invalid in [
+        retry(peer_source(), next.clone()),
+        retry(candidate.clone(), forged),
+    ] {
+        assert!(executor.submit(invalid).unwrap().wait(WAIT).await.is_err());
+    }
+    let (entered, release) = hooks.pause(true);
+    let ticket = executor.submit(redirect()).unwrap();
+    entered.await.unwrap();
+    release.send(()).unwrap();
+    assert!(matches!(ticket.wait(WAIT).await, Err(Failure::Store(_))));
+    assert_eq!(state(&executor), queried);
+    assert!(effects(&executor).is_empty());
+    let (entered, release) = hooks.pause(false);
+    let ticket = executor.submit(redirect()).unwrap();
+    entered.await.unwrap();
+    assert_eq!(state(&executor), queried);
+    assert!(effects(&executor).is_empty());
+    release.send(()).unwrap();
+    ticket.resolve(WAIT).await.unwrap();
+    let completion = configured(&effects(&executor));
+    assert_eq!(completion.unit, next.unit);
+    assert_eq!(completion.replicas, old.replicas);
+    assert_eq!(completion.local, old.local);
+    let pending = state(&executor);
+    assert_eq!(pending.primary_deactivation, Some((history.epoch, 8)));
+    assert_eq!(pending.peer_creation, original.peer_creation);
+    assert!(pending.progress_query.is_none());
+    for late in [
+        Command::CompleteConfiguration(Box::new(old)),
+        Command::CompleteStatus(Box::new(status)),
+        query(),
+        activate(original.configuration.clone().unwrap()),
+        retry(peer_source(), next.clone()),
+    ] {
+        assert_eq!(run(&executor, late).await, Disposition::IgnoredStale);
+    }
+    assert!(effects(&executor).is_empty());
+    run(&executor, redirect()).await;
+    assert_eq!(configured(&effects(&executor)).unit, next.unit);
+    let (entered, release) = hooks.pause(false);
+    let ticket = executor
+        .submit(Command::CompleteConfiguration(Box::new(completion)))
+        .unwrap();
+    entered.await.unwrap();
+    assert_eq!(ticket.wait(WAIT).await, Err(Failure::Unknown));
+    assert_eq!(state(&executor), pending);
+    assert!(effects(&executor).is_empty());
+    release.send(()).unwrap();
+    ticket.resolve(WAIT).await.unwrap();
+    let reply = effects(&executor);
+    assert!(
+        matches!(reply.as_slice(), [Effect::PeerActivateReply { target, body }]
+        if *target == candidate && body.unit.current == next.unit.current
+        && body.unit.previous == Epoch::default() && body.replica.id == original.body.replica.id)
+    );
+    let complete = state(&executor);
+    assert_eq!(complete.runtime, original.runtime);
+    assert_eq!(complete.usage, original.usage);
+    assert_eq!(
+        complete.configuration.as_ref().unwrap().replicas.0[2].current_role,
+        NativeReplicaRole::Primary
+    );
+    run(&executor, redirect()).await;
+    assert_eq!(effects(&executor), reply);
+    finish(&store, &executor).await;
+}
+
 #[tokio::test]
 async fn activate_does_not_create_or_reopen_and_waits_for_the_closed_epoch_commit() {
     let (store, executor, hooks) = setup(WAIT).await;

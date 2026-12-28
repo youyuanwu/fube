@@ -106,7 +106,7 @@ pub(super) fn peer_obsolete(node: &Node, reply: &ra::Dispatched) -> bool {
             return true;
         }
     }
-    if let ra::Effect::PeerActivateReply { body, .. } = &reply.effect {
+    if let ra::Effect::PeerActivateReply { body, target } = &reply.effect {
         let snapshot = node.snapshot(reply.entity);
         if snapshot.fenced
             || snapshot.committed.is_none_or(|state| {
@@ -118,10 +118,13 @@ pub(super) fn peer_obsolete(node: &Node, reply: &ra::Dispatched) -> bool {
                         .as_ref()
                         .is_some_and(|c| c.request.unit.current == body.unit.current)
                     {
-                        state
-                            .reconfiguration
-                            .as_ref()
-                            .is_none_or(|config| config.stage != ra::ConfigurationStage::Complete)
+                        state.reconfiguration.as_ref().is_none_or(|config| {
+                            config.stage != ra::ConfigurationStage::Complete
+                                || !config.request.replicas.0.iter().any(|r| {
+                                    r.node == *target
+                                        && r.current_role == NativeReplicaRole::Primary
+                                })
+                        })
                     } else {
                         state
                             .swap

@@ -506,6 +506,73 @@ pub(super) fn same_create_unit(request: &FailoverUnit, stored: &FailoverUnit) ->
             && request.previous == stored.previous)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum IdleRetry {
+    Reply,
+    Drop,
+}
+
+/// A newer Primary can retire the current volatile lifetime, not adopt it.
+pub(super) fn idle_epoch_retry(
+    current: &EntityState,
+    request: &AddInstance,
+    source: &NodeInstance,
+    history: &ReplicaDeactivationInfo,
+) -> Option<IdleRetry> {
+    let stored = &current.body;
+    let origin = current.peer_creation.as_ref()?;
+    if current.phase != Phase::Ready
+        || !current.peer_opened_lifetime()
+        || current.reconfiguration.is_some()
+        || current.swap.is_some()
+        || stored.replica.current_role != NativeReplicaRole::Idle
+        || request.replica.node != stored.replica.node
+        || request.replica.id != stored.replica.id
+        || request.replica.instance != stored.replica.instance
+        || !matches!(
+            request.replica.current_role,
+            NativeReplicaRole::Idle | NativeReplicaRole::Secondary
+        )
+    {
+        return None;
+    }
+    let mut unit = request.unit.clone();
+    unit.current = stored.unit.current;
+    if request.replica.current_role == NativeReplicaRole::Secondary
+        && unit.previous == stored.unit.current
+    {
+        unit.previous = stored.unit.previous;
+    }
+    let mut service = request.service.clone();
+    if service.version == current.requested_version {
+        service.version = stored.service.version.clone();
+    }
+    if !same_create_unit(&unit, &stored.unit) || service != stored.service {
+        return None;
+    }
+    let epoch = request.unit.current;
+    let baseline = if stored.unit.previous == Epoch::default() {
+        stored.unit.current
+    } else {
+        stored.unit.previous
+    };
+    if baseline.primary().older_than(epoch.primary())
+        && (history == &origin.deactivation
+            || (history.catchup_lsn >= 0
+                && history.epoch.primary() == epoch.primary()
+                && !epoch.older_than(history.epoch)))
+    {
+        return Some(IdleRetry::Drop);
+    }
+    (epoch.primary() == baseline.primary()
+        && request.replica.current_role == NativeReplicaRole::Idle
+        && source == &origin.source
+        && history.epoch.primary() == origin.deactivation.epoch.primary()
+        && !epoch.older_than(history.epoch)
+        && history.catchup_lsn == origin.deactivation.catchup_lsn)
+        .then_some(IdleRetry::Reply)
+}
+
 /// SendReplicaDroppedMessage describes the tombstone. StaleRequest instead
 /// echoes the incoming replica and goes to this request's sender.
 pub(super) fn closed_create_retry(
