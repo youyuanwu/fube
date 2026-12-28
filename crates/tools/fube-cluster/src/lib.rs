@@ -709,31 +709,28 @@ impl Cluster {
                     manager.validate_metadata(index, &attached, true)?;
                     manager.children[index].metadata = Some(attached);
                 } else {
+                    use manager::RecoveryStep;
                     #[cfg(test)]
                     let crash_at = manager.crash_ra_at.take();
                     manager
-                        .attach_with_progress(index, metadata, |phase, host| {
+                        .attach_with_progress(index, metadata, |step| {
                             #[cfg(test)]
-                            if crash_at.as_ref() == Some(phase)
-                                && (*phase != Bootstrap::Metadata || host.is_some())
-                            {
+                            if let Some(point) = crash_at.as_ref().filter(|p| p.matches(&step)) {
                                 process.cleanup().map_err(err)?;
-                                return Err(format!("owned RA child killed at {phase:?}"));
+                                return Err(format!("owned RA child killed at {point:?}"));
                             }
-                            if let Some(host) = host {
-                                process_control::send(
-                                    process,
-                                    &launch,
-                                    host.confirmation(&launch)?,
-                                )?;
-                            } else if *phase == Bootstrap::Metadata {
-                                process_control::send(
-                                    process,
-                                    &launch,
-                                    NodeControl::StartRecoveredHosting {},
-                                )?;
-                            }
-                            Ok(())
+                            let command = match step {
+                                RecoveryStep::Phase(Bootstrap::Metadata) => {
+                                    NodeControl::PrepareRecoveredHosting {}
+                                }
+                                RecoveryStep::Phase(_) => return Ok(()),
+                                RecoveryStep::AppRequested | RecoveryStep::HostReported => {
+                                    return process.check_alive().map_err(err)
+                                }
+                                RecoveryStep::Launch => NodeControl::LaunchRecoveredApp {},
+                                RecoveryStep::Registered(host) => host.confirmation(&launch)?,
+                            };
+                            process_control::send(process, &launch, command)
                         })
                         .await?;
                 }

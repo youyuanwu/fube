@@ -271,10 +271,14 @@ For a replacement child that exited **before FM profile admission**, retain the
 This [explicit fence](../../../docs/cluster/RustRaPort.md#r5f-re-fencing-a-failed-replacement-child)
 does not kill the child or restart it. Only after it succeeds can you
 prepare a higher incarnation, submit a new restart operation, then explicitly
-rebuild using the original replica predecessor. [After Hosting release](../../../docs/cluster/RustRaPort.md#r5g-loss-after-hosting-release),
-the supervisor must have observed the registered app while it was alive
-and must verify that both process groups have stopped. A crash before
-that observation blocks replacement, even if the app left metadata on disk.
+rebuild using the original replica predecessor.
+
+[Hosting preparation and app launch](../../../docs/cluster/RustRaPort.md#r5h-loss-before-live-app-observation)
+are separate. The supervisor can re-fence a child that was still waiting
+for app launch permission. Once it attempts to send permission, it must
+have observed the registered app live and must verify that both process
+groups have stopped. A crash in between blocks replacement, even if the
+app left metadata on disk.
 
 The [transient quorum regression](src/tests/quorum.rs) pauses both Secondary
 application processes in a 3/2 replica set, verifies that an admitted write cannot

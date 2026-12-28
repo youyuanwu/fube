@@ -17,7 +17,7 @@ pub(crate) use ra::{RaStores, Transfer};
 pub(crate) const RA_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Read-only observation. Numeric PIDs are never reconstructed into signal authority.
-fn group_stopped(group: u32) -> Result<bool> {
+pub(super) fn group_stopped(group: u32) -> Result<bool> {
     for entry in fs::read_dir("/proc").map_err(err)? {
         let entry = entry.map_err(err)?;
         if entry.file_name().to_string_lossy().parse::<u32>().is_err() {

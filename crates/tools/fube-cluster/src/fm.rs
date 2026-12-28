@@ -19,7 +19,7 @@ use tokio::time::Instant;
 
 mod node_lifecycle;
 mod reopen;
-pub(crate) use node_lifecycle::{NodeFailure, RestartInventory};
+pub(crate) use node_lifecycle::{AppLaunch, NodeFailure, RestartInventory};
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

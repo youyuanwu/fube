@@ -1,5 +1,5 @@
 use crate::{
-    fm::{self, Accepted, Bootstrap, Command, Ledger},
+    fm::{self, Accepted, AppLaunch, Bootstrap, Command, Ledger},
     profile::*,
     wire,
 };
@@ -13,6 +13,36 @@ use wire::{FmReport, Link, NodeClient, NodeRequest, Target, Targets};
 mod commit;
 mod reopen;
 use commit::{Action, CommitQueue};
+
+pub(crate) enum RecoveryStep<'a> {
+    Phase(&'a Bootstrap),
+    AppRequested,
+    Launch,
+    HostReported,
+    Registered(&'a RecoveredHost),
+}
+
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RaCrash {
+    Phase(Bootstrap),
+    BeforeLaunch,
+    BeforeObservation,
+    Registered,
+}
+
+#[cfg(test)]
+impl RaCrash {
+    pub(crate) fn matches(&self, step: &RecoveryStep<'_>) -> bool {
+        match (self, step) {
+            (Self::Phase(expected), RecoveryStep::Phase(actual)) => expected == *actual,
+            (Self::BeforeLaunch, RecoveryStep::AppRequested)
+            | (Self::BeforeObservation, RecoveryStep::HostReported)
+            | (Self::Registered, RecoveryStep::Registered(_)) => true,
+            _ => false,
+        }
+    }
+}
 
 pub(crate) struct Connection {
     pub(crate) launch: Launch,
@@ -53,7 +83,7 @@ pub struct Manager {
     pub(crate) targets: Targets,
     pub(crate) progressing_io: bool,
     #[cfg(test)]
-    pub(crate) crash_ra_at: Option<Bootstrap>,
+    pub(crate) crash_ra_at: Option<RaCrash>,
     commits: CommitQueue,
 }
 impl Manager {
@@ -222,7 +252,7 @@ impl Manager {
     }
 
     pub(crate) async fn attach(&mut self, index: usize, metadata: Metadata) -> Result<Metadata> {
-        self.attach_with_progress(index, metadata, |_, _| {
+        self.attach_with_progress(index, metadata, |_| {
             Err("missing recovered Hosting owner".into())
         })
         .await
@@ -232,7 +262,7 @@ impl Manager {
         &mut self,
         index: usize,
         metadata: Metadata,
-        mut recovered: impl FnMut(&Bootstrap, Option<&RecoveredHost>) -> Result<()> + Send,
+        mut recovered: impl FnMut(RecoveryStep<'_>) -> Result<()> + Send,
     ) -> Result<Metadata> {
         if self.commits.busy() {
             return Err("FM update owner is awaiting its original commit/actions".into());
@@ -284,7 +314,7 @@ impl Manager {
         let resuming = self.ledger.placements[index].restart_inventory.is_some();
         let mut phase = Bootstrap::NodeUp;
         if resuming {
-            recovered(&phase, None)?;
+            recovered(RecoveryStep::Phase(&phase))?;
         }
         self.targets.set_address(&launch.node, metadata.address)?;
         self.children[index].link = Some(self.targets.connect(&launch.node, end).await?);
@@ -299,12 +329,20 @@ impl Manager {
             }
             if resuming && phase != self.ledger.placements[index].bootstrap {
                 phase = self.ledger.placements[index].bootstrap.clone();
-                recovered(&phase, None)?;
+                if phase == Bootstrap::Metadata {
+                    let inventory = self.ledger.placements[index]
+                        .restart_inventory
+                        .as_mut()
+                        .ok_or("missing recovered inventory")?;
+                    if !matches!(inventory.app_launch, AppLaunch::NotPrepared) {
+                        return Err("duplicate recovered Hosting preparation".into());
+                    }
+                    inventory.app_launch = AppLaunch::Withheld(Box::new(metadata.clone()));
+                }
+                recovered(RecoveryStep::Phase(&phase))?;
             }
             if resuming && phase == Bootstrap::Metadata {
-                if let Some(host) = self.observe_recovered_host(index)? {
-                    recovered(&phase, Some(host))?;
-                }
+                self.advance_recovered_app(index, &mut recovered)?;
             }
             if self.ledger.placements[index].bootstrap == Bootstrap::Metadata
                 && launch
@@ -337,20 +375,46 @@ impl Manager {
         }
     }
 
-    fn observe_recovered_host(&mut self, index: usize) -> Result<Option<&RecoveredHost>> {
+    fn advance_recovered_app(
+        &mut self,
+        index: usize,
+        recovered: &mut impl FnMut(RecoveryStep<'_>) -> Result<()>,
+    ) -> Result<()> {
         let owner = &self.children[index];
         let inventory = self.ledger.placements[index]
             .restart_inventory
             .as_mut()
             .ok_or("missing recovered inventory")?;
+        match &inventory.app_launch {
+            AppLaunch::NotPrepared => return Err("recovered Hosting was not prepared".into()),
+            AppLaunch::Withheld(listener) => {
+                let path = owner.launch.directory.join("app-request.json");
+                if !path.try_exists().map_err(err)? {
+                    return Ok(());
+                }
+                let request: Metadata = read_json(&path)?;
+                Self::check_metadata(owner, &request, false)?;
+                if &request != listener.as_ref() {
+                    return Err("recovered app request changed listener".into());
+                }
+                recovered(RecoveryStep::AppRequested)?;
+                // Even an uncertain pipe write burns the permission.
+                inventory.app_launch = AppLaunch::Issued;
+                return recovered(RecoveryStep::Launch);
+            }
+            AppLaunch::Issued => {}
+        }
         let path = owner.launch.directory.join("recovered-host.json");
         if inventory.host.is_some() || !path.try_exists().map_err(err)? {
-            return Ok(None);
+            return Ok(());
         }
+        recovered(RecoveryStep::HostReported)?;
         let host: RecoveredHost = read_json(&path)?;
         Self::check_metadata(owner, &host.metadata, true)?;
         host.observe_live(&owner.launch)?;
-        Ok(Some(inventory.host.insert(Box::new(host))))
+        recovered(RecoveryStep::Registered(
+            inventory.host.insert(Box::new(host)),
+        ))
     }
 
     pub(crate) fn validate_metadata(

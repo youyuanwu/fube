@@ -1,6 +1,13 @@
 use super::*;
-use crate::profile::{NodeDownReceipt, Peer, RecoveredHost};
+use crate::profile::{Metadata, NodeDownReceipt, Peer, RecoveredHost};
 use fube_ra::protocol::{NativeReplicaRole, NativeReplicaState};
+
+#[derive(Clone)]
+pub(crate) enum AppLaunch {
+    NotPrepared,
+    Withheld(Box<Metadata>),
+    Issued,
+}
 
 /// One closed stateless slot on an explicitly fenced successor. A deleted
 /// tombstone still contributes to NodeUp but has no ReplicaUp entry.
@@ -8,6 +15,7 @@ use fube_ra::protocol::{NativeReplicaRole, NativeReplicaState};
 pub(crate) struct RestartInventory {
     pub(crate) tombstone: Option<Box<AddInstance>>,
     pub(crate) origin: NodeInstance,
+    pub(crate) app_launch: AppLaunch,
     pub(crate) host: Option<Box<RecoveredHost>>,
     predecessor: NodeInstance,
     deleted: bool,
@@ -55,6 +63,7 @@ impl RestartInventory {
         };
         Ok(Self {
             tombstone,
+            app_launch: AppLaunch::NotPrepared,
             host: None,
             origin: interrupted
                 .map_or(&failure.receipt.node, |prior| &prior.origin)

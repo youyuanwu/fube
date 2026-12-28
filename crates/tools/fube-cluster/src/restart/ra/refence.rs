@@ -1,5 +1,5 @@
 use super::*;
-use crate::fm::Bootstrap;
+use crate::fm::{AppLaunch, Bootstrap};
 use fube_ra::entity::RestartProgress;
 
 impl RecoveredHost {
@@ -155,17 +155,24 @@ impl Cluster {
             .restart_inventory
             .as_ref()
             .ok_or("missing restart inventory")?;
-        let profile = match (&inventory.host, progress) {
-            (Some(host), RestartProgress::AwaitingProfile) if child.metadata.is_some() => {
+        let profile = match (&inventory.app_launch, &inventory.host, progress) {
+            (AppLaunch::Withheld(listener), None, RestartProgress::AwaitingProfile)
+                if child.metadata.as_ref() == Some(listener.as_ref()) =>
+            {
+                None
+            }
+            (AppLaunch::Issued, Some(host), RestartProgress::AwaitingProfile)
+                if child.metadata.is_some() =>
+            {
                 self.manager
                     .validate_metadata(index, &host.metadata, true)?;
                 Some(host.profile(launch)?)
             }
-            (_, RestartProgress::AwaitingProfile) => {
+            (_, _, RestartProgress::AwaitingProfile) => {
                 return Err("Hosting release lacks a live-observed app owner".into())
             }
-            (Some(_), _) => return Err("app owner predates Hosting release".into()),
-            (None, _) => None,
+            (AppLaunch::NotPrepared, None, _) => None,
+            _ => return Err("app owner predates Hosting release".into()),
         };
         let process = self.processes[index]
             .as_mut()

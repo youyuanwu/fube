@@ -163,17 +163,36 @@ async fn sqlite_ra_child_exit_needs_exact_refencing_and_never_reuses_a_reservati
         cluster.node_down(1).await?;
         let predecessor = serde_json::from_value(cluster.status()["node_failures"][0]["predecessor"].clone()).map_err(err)?;
         let mut prior = original.node;
-        for phase in [Bootstrap::NodeUp, Bootstrap::FinalUpload, Bootstrap::RestartRemoval] {
+        for phase in [Bootstrap::NodeUp, Bootstrap::FinalUpload, Bootstrap::RestartRemoval, Bootstrap::Metadata] {
             let reserved = cluster.prepare_ra_restart(1).await?.local_node().clone();
             assert!(reserved.instance > prior.instance);
             let op = format!("exit-{phase:?}");
-            cluster.manager.crash_ra_at = Some(phase.clone());
+            cluster.manager.crash_ra_at = Some(if phase == Bootstrap::Metadata {
+                manager::RaCrash::BeforeLaunch
+            } else {
+                manager::RaCrash::Phase(phase.clone())
+            });
             let attempt = cluster.execute(command(&op, "restart-node", Some(1))).await?;
             assert_eq!(attempt["state"], "unknown", "{attempt}");
             assert!(attempt["error"].as_str().unwrap().contains("owned RA child killed"), "{attempt}");
             let child = &cluster.manager.children[0];
             assert_eq!(child.launch.node, reserved);
-            assert!(!child.launch.directory.join("activation-acquired.json").exists());
+            if phase == Bootstrap::Metadata {
+                assert!(child.launch.directory.join("activation-acquired.json").exists());
+                assert!(child.launch.directory.join("app-request.json").exists());
+                assert!(!child.launch.directory.join("recovered-host.json").exists());
+                let permit = &mut cluster.manager.ledger.placements[0].restart_inventory.as_mut().unwrap().app_launch;
+                let withheld = std::mem::replace(permit, fm::AppLaunch::Issued);
+                assert!(cluster.refence_ra_restart(1, &reserved).await.is_err());
+                let mut stale = cluster.manager.children[0].metadata.clone().unwrap();
+                stale.session = original.session.clone();
+                cluster.manager.ledger.placements[0].restart_inventory.as_mut().unwrap().app_launch =
+                    fm::AppLaunch::Withheld(Box::new(stale));
+                assert!(cluster.refence_ra_restart(1, &reserved).await.is_err());
+                cluster.manager.ledger.placements[0].restart_inventory.as_mut().unwrap().app_launch = withheld;
+            } else {
+                assert!(!child.launch.directory.join("activation-acquired.json").exists());
+            }
             assert_eq!(cluster.manager.ledger.placements[0].bootstrap, phase);
             assert!(cluster.prepare_ra_restart(1).await.is_err());
             assert!(cluster.node_down(1).await.is_err());
@@ -193,6 +212,7 @@ async fn sqlite_ra_child_exit_needs_exact_refencing_and_never_reuses_a_reservati
             }
             assert!(cluster.restart_node_infrastructure(1).await.is_err());
             cluster.refence_ra_restart(1, &reserved).await?;
+            assert!(cluster.fenced_nodes.last().unwrap().profile.is_none());
             let count = cluster.fenced_nodes.len();
             cluster.refence_ra_restart(1, &reserved).await?;
             assert_eq!(cluster.fenced_nodes.len(), count);
@@ -218,6 +238,63 @@ async fn sqlite_ra_child_exit_needs_exact_refencing_and_never_reuses_a_reservati
 }
 
 #[tokio::test]
+async fn sqlite_ra_unobserved_app_after_launch_permission_stays_blocked() {
+    let fixture = Fixture::new("sqlite-ra-unobserved-app");
+    let mut cluster = Cluster::new(fixture.config()).unwrap();
+    cluster.start_with_ra_store().await.unwrap();
+    let result = peer_idle_catch(async {
+        cluster.stop_node("stop", 1).await?;
+        cluster.node_down(1).await?;
+        let failed = cluster.prepare_ra_restart(1).await?.local_node().clone();
+        cluster.manager.crash_ra_at = Some(manager::RaCrash::BeforeObservation);
+        let restart = || command("unobserved", "restart-node", Some(1));
+        let attempt = cluster.execute(restart()).await?;
+        assert_eq!(attempt["state"], "unknown", "{attempt}");
+        assert!(
+            attempt["error"]
+                .as_str()
+                .unwrap()
+                .contains("BeforeObservation"),
+            "{attempt}"
+        );
+        let child = &cluster.manager.children[0];
+        let report: RecoveredHost = read_json(&child.launch.directory.join("recovered-host.json"))?;
+        assert_eq!(report.metadata.node, failed);
+        assert_eq!(report.metadata.pid, child.node_pid);
+        assert!(!child.launch.directory.join("profile.json").exists());
+        let inventory = cluster.manager.ledger.placements[0]
+            .restart_inventory
+            .as_ref()
+            .unwrap();
+        assert!(matches!(inventory.app_launch, fm::AppLaunch::Issued));
+        assert!(inventory.host.is_none());
+        assert!(cluster
+            .refence_ra_restart(1, &failed)
+            .await
+            .unwrap_err()
+            .contains("live-observed"));
+        assert!(cluster.node_down(1).await.is_err());
+        assert!(cluster.prepare_ra_restart(1).await.is_err());
+        assert!(cluster.restart_node_infrastructure(1).await.is_err());
+        assert_eq!(cluster.execute(restart()).await?, attempt);
+        assert!(cluster.manager.ledger.placements[0].node_down.is_none());
+        Ok::<_, String>(report.metadata.profile.unwrap().app_pid)
+    })
+    .await;
+    let cleanup = cluster.shutdown().await;
+    assert_eq!(cleanup["clean"], false, "{cleanup}");
+    let app = result.unwrap().unwrap();
+    assert!(cluster
+        .processes
+        .iter()
+        .flatten()
+        .all(|p| p.status().reaped));
+    assert!(crate::restart::group_stopped(app).unwrap());
+    // Only the failed test deployment remains. The supervisor never published a clean handoff.
+    fs::remove_dir_all(&fixture.root).unwrap();
+}
+
+#[tokio::test]
 async fn sqlite_ra_registered_app_exit_requires_live_ownership_before_profile_admission() {
     let fixture = Fixture::new("sqlite-ra-host-fence");
     let mut cluster = Cluster::new(fixture.config()).unwrap();
@@ -240,7 +317,7 @@ async fn sqlite_ra_registered_app_exit_requires_live_ownership_before_profile_ad
         let (ft, deleted) = model.stateless_tombstone().map_err(err)?.unwrap();
         assert!(!deleted);
         let unit = ft.unit.id.clone();
-        cluster.manager.crash_ra_at = Some(Bootstrap::Metadata);
+        cluster.manager.crash_ra_at = Some(manager::RaCrash::Registered);
         let restart = || command("registered", "restart-node", Some(1));
         let attempt = cluster.execute(restart()).await?;
         assert_eq!(attempt["state"], "unknown", "{attempt}");

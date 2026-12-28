@@ -8,7 +8,8 @@ fn typed_node_controls_round_trip_and_cannot_change_launch_authority() {
         NodeControl::Admit {},
         NodeControl::AdmitSqliteRa {},
         NodeControl::ResumeSqliteRa {},
-        NodeControl::StartRecoveredHosting {},
+        NodeControl::PrepareRecoveredHosting {},
+        NodeControl::LaunchRecoveredApp {},
         NodeControl::PublishRecoveredProfile {
             app_pid: u32::MAX,
             runtime_id: uuid::Uuid::new_v4().to_string(),

@@ -156,13 +156,12 @@ async fn run_owned(launch: &mut Launch) -> Result<()> {
             Instant::now() + crate::restart::RA_BOOTSTRAP_TIMEOUT,
         )
         .await?;
-        // An unacknowledged profile is not proof of app absence. The original
-        // supervisor must release Hosting separately after FM reconciliation.
+        // Preparation may construct Hosting, but cannot start the app.
         let release = tokio::time::timeout(Duration::from_secs(10), control.next(launch))
             .await
             .map_err(err)??;
-        if !matches!(release, Some(NodeControl::StartRecoveredHosting {})) {
-            return Err("missing recovered Hosting admission".into());
+        if !matches!(release, Some(NodeControl::PrepareRecoveredHosting {})) {
+            return Err("missing recovered Hosting preparation".into());
         }
         durable = Some(store);
         Startup::Recovered(startup)
@@ -244,6 +243,15 @@ async fn run_owned(launch: &mut Launch) -> Result<()> {
         arguments.push(("MinReplicaSetSize".into(), minimum.to_string()));
     }
     let startup = async {
+        if matches!(admission, NodeControl::ResumeSqliteRa {}) {
+            write_json(&launch.directory.join("app-request.json"), &metadata)?;
+            let permit = tokio::time::timeout(Duration::from_secs(10), control.next(launch))
+                .await
+                .map_err(err)??;
+            if !matches!(permit, Some(NodeControl::LaunchRecoveredApp {})) {
+                return Err("missing recovered app launch permission".to_string());
+            }
+        }
         node.start(&launch.package, APPLICATION, &arguments)
             .map_err(err)?;
         let profile = actual_profile(&node)?;
