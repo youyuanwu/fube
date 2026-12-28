@@ -9,6 +9,10 @@ pub use mixed::MixedDiscovery;
 #[path = "standby_delete.rs"]
 mod delete;
 pub use delete::{StandbyDelete, StandbyDeleteStage};
+#[path = "standby_registration.rs"]
+mod registration;
+use registration::Registration;
+pub use registration::StandbyRegistration;
 
 /// Local state after load fixup. InDrop uses a Dropped description, but is
 /// still an open FT and must retain its package and replica identity.
@@ -39,7 +43,7 @@ struct Standby {
     body: AddInstance,
     down_instance: i64,
     reopen: Reopen,
-    registered: bool,
+    registration: Registration,
     failures: u64,
     health: Option<OpeningHealthReport>,
     down_sent: bool,
@@ -208,7 +212,7 @@ impl StandbyDiscovery {
                     down_instance: body.replica.instance,
                     body,
                     reopen: Reopen::Down,
-                    registered: false,
+                    registration: Registration::default(),
                     failures: 0,
                     health: None,
                     down_sent: false,
@@ -414,7 +418,7 @@ impl StandbyDiscovery {
             if unit.delete.deleted() {
                 continue;
             }
-            if matches!(unit.delete.committed, Some(StandbyDeleteStage::Drop))
+            if unit.delete.closing()
                 || (unit.delete.committed.is_none() && matches!(unit.reopen, Reopen::Opening))
             {
                 self.deferred_since = Some(now);
@@ -438,7 +442,9 @@ impl StandbyDiscovery {
     pub fn reopen_requests(&self) -> impl Iterator<Item = (&AddInstance, NativeProxyFlags)> {
         self.units
             .values()
-            .filter(|u| u.registered && !u.delete.started() && matches!(u.reopen, Reopen::Opening))
+            .filter(|u| {
+                u.registration.held() && !u.delete.started() && matches!(u.reopen, Reopen::Opening)
+            })
             .map(|u| {
                 (
                     &u.body,
@@ -476,9 +482,9 @@ impl StandbyDiscovery {
             return Ok(Disposition::IgnoredStale);
         }
         let policy = self.config.policy(RetryState::Reopening);
-        // The first trusted completion can itself attest registration. After
-        // a host crash a fresh registration must precede another completion.
-        if reply.flags != policy.flags(unit.failures) || (unit.failures != 0 && !unit.registered) {
+        // The first trusted completion can itself attest registration. A failed
+        // lookup or host crash requires an explicit registration first.
+        if reply.flags != policy.flags(unit.failures) || unit.registration.waiting() {
             return Ok(Disposition::IgnoredStale);
         }
         if !replica.up
@@ -499,7 +505,11 @@ impl StandbyDiscovery {
             let mut failures = unit.failures;
             let action = policy.failure(&mut failures)?;
             unit.failures = failures;
-            unit.registered = reply.error != APPLICATION_HOST_CRASH;
+            if reply.error == APPLICATION_HOST_CRASH {
+                unit.registration.lost();
+            } else {
+                unit.registration.confirm();
+            }
             match action {
                 Action::Warning => {
                     unit.health = Some(OpeningHealthReport {
@@ -527,7 +537,7 @@ impl StandbyDiscovery {
             });
         }
         unit.failures = 0;
-        unit.registered = true;
+        unit.registration.confirm();
         unit.reopen = Reopen::Open;
         if let Some(upload) = &mut self.upload {
             upload.sent.insert(id, None);

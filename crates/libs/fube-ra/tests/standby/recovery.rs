@@ -4,6 +4,9 @@ use super::*;
 use delete::encode_delete;
 use StandbyDeleteStage::{Closed, Dropped, ForceDelete, InDrop, QueuedDelete};
 
+#[path = "retry.rs"]
+mod retry;
+
 const ID: EntityId = [1; 16];
 
 fn in_drop(local_deleted: bool) -> (AddInstance, StandbyLoad) {

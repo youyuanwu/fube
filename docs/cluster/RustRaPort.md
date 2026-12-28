@@ -482,7 +482,7 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 
 | Order | RA work and current gap | Required behavior and evidence |
 |---|---|---|
-| R1. [Startup and reporting](#r1-startup-and-replica-reporting) | Shared RA and configured startup transport support empty and closed volatile inventory. The model adds persisted StandBy and InDrop singletons, activation and reopen retries. Launchers still bootstrap fresh-empty. | Extend to persisted Hosting/RAP execution and live Node admission. Separate node readiness, upload completion and serving authority. |
+| R1. [Startup and reporting](#r1-startup-and-replica-reporting) | Shared RA and configured startup transport support empty and closed volatile inventory. The model adds persisted StandBy and InDrop singletons, activation, registration, reopen and close retries. Launchers still bootstrap fresh-empty. | Extend to persisted Hosting/RAP execution and live Node admission. Separate node readiness, upload completion and serving authority. |
 | R2. RAP faults | [Hosting intake](../../crates/libs/fube-hosting/src/ipc/server.rs) does not admit RAP `ReportFault`. Host loss is not a substitute. | Follow `ReconfigurationAgent.cpp:3742–3773`: ignore a fault during pending close; permanent selects Abort, transient selects Drop for volatile or Restart for persisted. Exercise real callbacks, retry and reporting. Gate persisted execution until reopen is supported; never substitute volatile Drop. |
 | R3. Replica lifecycle | [Peer handling](../../crates/libs/fube-ra/src/peer.rs) and [progress queries](../../crates/libs/fube-ra/src/swap.rs) cover bounded live identities. | Port missing/closed FT handling, replacement and close races. For closed `GetLSN`, distinguish the same replica (Dropped with the requested instance) from a different replica (NotFound), per `ReconfigurationAgent.cpp:2419–2491`. Verify the base-only reply wire variant. Preserve tombstones and fence late completions. |
 | R4. Reconfiguration | Live swaps and failover exist, but not general supersession, phase-0 abort or `DatalossReport`. | Port demotion abort and cancel-catch-up retry (`FailoverUnit.cpp:2552–2564`), RAP cancellation and access-revocation handling. Preserve previous/current quorum, epoch and writer fences. Retry `DatalossReport` until the data-loss version advances (`FailoverUnit.cpp:3470–3484,3774`); do not invent an ACK. |
@@ -639,12 +639,44 @@ result retains its original ticket, not permission to start another write.
 See `RetryableErrorStateThresholdCollection.cpp:49–54`,
 `ReconfigurationAgent.cpp:3819–3828` and `FailoverUnit.cpp:5144–5370`.
 
+**R1g implemented: [existing-replica registration](../../crates/libs/fube-ra/src/standby_registration.rs)
+and [persisted close retries](../../crates/libs/fube-ra/src/standby_delete.rs).**
+Supply one `registration_result` per serialized lookup after Hosting version
+selection. `registered` also accepts a trusted registration notification.
+Unlike new Open, a disabled service type or unknown error is retryable;
+only `ApplicationInstanceDeleted` is immediately fatal. A failed usage
+increment leaves registration pending without counting a lookup failure.
+After a failed lookup or host crash, a RAP reply cannot itself establish
+registration. Lookup and RAP failure counts are independent.
+
+| Operation | Native warning / drop defaults | At drop threshold |
+|---|---|---|
+| Registration for StandBy | `INT_MAX` / `INT_MAX` | Same as fatal lookup: commit `Dropped` without RAP. Warning wins a tie. |
+| Registration for InDrop | 240 / 1,920 | Finish close without RAP. Commit `Closed` if locally deleted, otherwise `Dropped`. |
+| RAP close, not deleted | 10 / 40,320 | Escalate to `ForceAbort`, preserving the obligation to report Dropped on closure. |
+| RAP close, locally deleted | 10 / 40 | Escalate to `ForceAbort`, preserving local deletion and suppressing FM reports. |
+
+With registration, commit the escalation before retrying Abort on the
+same instance. A host crash releases registration before the threshold
+decision: retry lookup below the limit, or commit closure directly at
+the limit. Neither path creates a `DeleteReplicaReply` or proves physical
+cleanup. `registration_health` and `close_health` expose the latest modeled
+warning or clear for each operation. A successful RAP close clears a
+warning under the current thresholds only after its terminal write commits.
+
+The [retry cases](../../crates/libs/fube-ra/tests/standby/retry.rs) follow
+`Hosting.FindServiceTypeRegistrationErrorList.cpp:66–93`,
+`ServiceTypeRegistrationWrapper.cpp:245–332`,
+`RetryableErrorStateThresholdCollection.cpp:21–40,63–75`,
+`FailoverUnit.cpp:5072–5140,5198–5209,5372–5418`,
+`Test.StateMachine.cpp:2874–2963` and `Test.StateMachine.Close.cpp:759–854`.
+
 **Remaining scope.** This is not a restart loader. The launchers still
 complete their fresh-empty exchange before constructing the Node; do not
 send it again. [Lifecycle reporting](../../crates/libs/fube-ra/src/lifecycle.rs)
-in the live executor still tracks Down and Dropped only. Upgrades, Hosting
-registration lookup failures, persisted RAP close failures, deployed health
-delivery and deployed mixed startup remain gated.
+in the live executor still tracks Down and Dropped only. Upgrades, real
+Hosting registration and usage leases for this profile, deployed persisted
+RAP requests, health delivery and mixed startup remain gated.
 Preserve these native rules as the profile expands:
 
 1. **Process `NodeUpAck` per owner.** Validate generation, version, upgrade

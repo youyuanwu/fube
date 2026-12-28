@@ -300,6 +300,23 @@ impl MixedDiscovery<'_> {
         self.standby.registered(unit, replica)
     }
 
+    pub fn registration_result(
+        &mut self,
+        unit: &FailoverUnit,
+        replica: &Replica,
+        result: StandbyRegistration,
+    ) -> Result<Disposition> {
+        self.standby.registration_result(unit, replica, result)
+    }
+
+    pub fn registration_health(&self, id: EntityId) -> Option<(HealthEvent, i64)> {
+        self.standby.registration_health(id)
+    }
+
+    pub fn close_health(&self, id: EntityId) -> Option<(HealthEvent, i64)> {
+        self.standby.close_health(id)
+    }
+
     pub fn delete_updates(&self) -> impl Iterator<Item = EntityId> + '_ {
         self.standby.delete_updates()
     }

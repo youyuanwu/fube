@@ -18,6 +18,7 @@ pub(super) fn encode_delete(update: &StandbyDelete) -> Result<Vec<u8>> {
         StandbyDeleteStage::InDrop => 4,
         StandbyDeleteStage::Drop => 5,
         StandbyDeleteStage::Dropped => 6,
+        StandbyDeleteStage::ForceAbort { local_deleted } => 7 + u8::from(local_deleted),
     });
     Ok(bytes)
 }
@@ -53,7 +54,7 @@ async fn finish_abort(model: &mut StandbyDiscovery) {
     );
     result.replica.instance += 1;
     result.error = 1;
-    assert!(model.delete_close_reply(&result).is_err());
+    assert_eq!(model.delete_close_reply(&result), Ok(Disposition::Applied));
     assert!(model.delete_closes().next().is_some());
     result.error = 0;
     assert_eq!(model.delete_close_reply(&result), Ok(Disposition::Applied));

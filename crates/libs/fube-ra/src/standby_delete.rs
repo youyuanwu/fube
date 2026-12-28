@@ -2,7 +2,7 @@
 //! InDrop is local state, not a new NativeReplicaState wire value.
 use super::*;
 
-/// Only QueuedDelete, ForceDelete and Closed imply LocalReplicaDeleted.
+/// Local close stage. ForceAbort preserves the prior LocalReplicaDeleted bit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StandbyDeleteStage {
     /// Restored Down, InDrop. Activation resumes Drop, not reopen.
@@ -15,8 +15,19 @@ pub enum StandbyDeleteStage {
     QueuedDelete,
     /// Up, InDrop. Obtain registration if needed and request RAP Abort.
     ForceDelete,
+    /// Retry exhaustion with a live registration. Retry Abort after commit.
+    ForceAbort { local_deleted: bool },
     /// Closed metadata. This alone is not evidence of physical disposal.
     Closed,
+}
+
+impl StandbyDeleteStage {
+    fn closing(self) -> bool {
+        matches!(
+            self,
+            Self::Drop | Self::ForceDelete | Self::ForceAbort { .. }
+        )
+    }
 }
 
 /// Proposed durable after-image for the original FT key. The storage adapter
@@ -34,6 +45,9 @@ pub(super) struct State {
     operation: Option<store::Operation>,
     fenced: bool,
     reply_pending: bool,
+    failures: u64,
+    health: Option<(HealthEvent, i64)>,
+    clear_on_commit: bool,
 }
 
 pub(super) struct DropGroup {
@@ -61,7 +75,17 @@ impl State {
 
     pub(super) fn deleted(&self) -> bool {
         use StandbyDeleteStage::*;
-        matches!(self.committed, Some(QueuedDelete | ForceDelete | Closed))
+        matches!(
+            self.committed,
+            Some(
+                QueuedDelete
+                    | ForceDelete
+                    | Closed
+                    | ForceAbort {
+                        local_deleted: true
+                    }
+            )
+        )
     }
 
     pub(super) fn activating(&self) -> bool {
@@ -72,11 +96,16 @@ impl State {
         )
     }
 
-    fn closing(&self) -> bool {
-        matches!(
-            self.committed,
-            Some(StandbyDeleteStage::Drop | StandbyDeleteStage::ForceDelete)
-        )
+    pub(super) fn closing(&self) -> bool {
+        self.committed.is_some_and(StandbyDeleteStage::closing)
+    }
+
+    pub(super) fn finish(&mut self) {
+        self.proposed = Some(if self.deleted() {
+            StandbyDeleteStage::Closed
+        } else {
+            StandbyDeleteStage::Dropped
+        });
     }
 
     pub(super) fn started(&self) -> bool {
@@ -104,10 +133,7 @@ impl Standby {
             self.body.clone()
         };
         body.replica.state = NativeReplicaState::Dropped;
-        body.replica.up = matches!(
-            stage,
-            StandbyDeleteStage::ForceDelete | StandbyDeleteStage::Drop
-        );
+        body.replica.up = stage.closing();
         body.replica.service_endpoint.clear();
         body.replica.replication_endpoint.clear();
         Some(StandbyDelete { body, stage })
@@ -164,7 +190,7 @@ impl StandbyDiscovery {
             let stage = match unit.delete.committed {
                 Some(Dropped) if dropped || current_dropped => Closed,
                 Some(InDrop) if dropped => QueuedDelete,
-                Some(Drop) if dropped && !unit.registered => Closed,
+                Some(Drop | ForceAbort { .. }) if dropped && !unit.registration.held() => Closed,
                 // A registered Drop is already closing. The FM cannot
                 // override it; completion will issue a fresh Dropped report.
                 Some(_) => {
@@ -185,7 +211,7 @@ impl StandbyDiscovery {
                     Reopen::Writing(_) | Reopen::Proposed => return Err(Failure::Capacity),
                     Reopen::Fenced => return Err(Failure::Unknown),
                     Reopen::Down => QueuedDelete,
-                    Reopen::Opening if !unit.registered => Closed,
+                    Reopen::Opening if !unit.registration.held() => Closed,
                     Reopen::Opening | Reopen::Open => ForceDelete,
                 },
             };
@@ -215,29 +241,6 @@ impl StandbyDiscovery {
         self.drop_group
             .as_ref()
             .is_some_and(|g| g.remaining.contains_key(&id))
-    }
-
-    /// Record a trusted registration for an outstanding reopen or close.
-    pub fn registered(&mut self, unit: &FailoverUnit, replica: &Replica) -> Result<Disposition> {
-        let Some(ft) = self.units.get_mut(&unit.id.guid.0) else {
-            return Ok(Disposition::IgnoredStale);
-        };
-        let local = &ft.body.replica;
-        if unit != &ft.body.unit
-            || replica.node != local.node
-            || replica.id != local.id
-            || replica.instance != local.instance
-            || ft.registered
-            || !(ft.delete.closing()
-                || (ft.delete.committed.is_none() && matches!(ft.reopen, Reopen::Opening)))
-        {
-            return Ok(Disposition::IgnoredStale);
-        }
-        if ft.delete.proposed.is_some() {
-            return Err(Failure::Capacity);
-        }
-        ft.registered = true;
-        Ok(Disposition::Applied)
     }
 
     pub fn delete_stage(&self, id: EntityId) -> Option<StandbyDeleteStage> {
@@ -317,8 +320,12 @@ impl StandbyDiscovery {
             unit.body = update.body;
             unit.delete.committed = Some(update.stage);
             unit.delete.proposed = None;
-            if !unit.delete.closing() {
-                unit.registered = false;
+            unit.delete.failures = 0;
+            if std::mem::take(&mut unit.delete.clear_on_commit) {
+                unit.delete.health = Some((HealthEvent::ClearCloseWarning, 0));
+            }
+            if !update.stage.closing() {
+                unit.registration.lost();
             }
             if update.stage == StandbyDeleteStage::Dropped {
                 if matches!(unit.reopen, Reopen::Opening) {
@@ -369,12 +376,12 @@ impl StandbyDiscovery {
         })
     }
 
-    /// Committed Drop or ForceDelete intents needing registration before RAP close.
+    /// Committed close intents needing registration before RAP close.
     pub fn delete_registrations(&self) -> impl Iterator<Item = &AddInstance> {
         self.units
             .values()
             .filter(|unit| {
-                unit.delete.closing() && unit.delete.proposed.is_none() && !unit.registered
+                unit.delete.closing() && unit.delete.proposed.is_none() && !unit.registration.held()
             })
             .map(|unit| &unit.body)
     }
@@ -384,7 +391,7 @@ impl StandbyDiscovery {
         self.units
             .values()
             .filter(|unit| {
-                unit.delete.closing() && unit.registered && unit.delete.proposed.is_none()
+                unit.delete.closing() && unit.registration.held() && unit.delete.proposed.is_none()
             })
             .map(|unit| {
                 let mut body = unit.body.clone();
@@ -394,13 +401,17 @@ impl StandbyDiscovery {
                     instance: body.replica.instance,
                     ..Replica::default()
                 };
-                let flags = if unit.delete.deleted() {
-                    NativeProxyFlags::ABORT
-                } else {
+                let flags = if unit.delete.committed == Some(StandbyDeleteStage::Drop) {
                     NativeProxyFlags::DROP
+                } else {
+                    NativeProxyFlags::ABORT
                 };
                 (body, flags)
             })
+    }
+
+    pub fn close_health(&self, id: EntityId) -> Option<(HealthEvent, i64)> {
+        self.units.get(&id)?.delete.health
     }
 
     pub fn delete_close_reply(&mut self, reply: &CloseCompletion) -> Result<Disposition> {
@@ -409,7 +420,7 @@ impl StandbyDiscovery {
         };
         let local = &unit.body.replica;
         if !unit.delete.closing()
-            || !unit.registered
+            || !unit.registration.held()
             || unit.delete.proposed.is_some()
             || reply.unit != unit.body.unit
             || reply.replica.node != local.node
@@ -418,14 +429,34 @@ impl StandbyDiscovery {
         {
             return Ok(Disposition::IgnoredStale);
         }
-        if reply.error != 0 {
-            return Err(Failure::Unsupported("unsuccessful persisted RAP close"));
-        }
-        unit.delete.proposed = Some(if unit.delete.deleted() {
-            StandbyDeleteStage::Closed
+        let close = &mut unit.delete;
+        let policy = self.config.policy(if close.deleted() {
+            RetryState::Deleting
         } else {
-            StandbyDeleteStage::Dropped
+            RetryState::Closing
         });
+        if reply.error == 0 {
+            close.clear_on_commit = policy.clear(close.failures);
+            close.finish();
+            return Ok(Disposition::Applied);
+        }
+        let mut failures = close.failures;
+        let action = policy.failure(&mut failures)?;
+        close.failures = failures;
+        if reply.error == APPLICATION_HOST_CRASH {
+            unit.registration.lost();
+        }
+        match action {
+            Action::Warning => close.health = Some((HealthEvent::CloseWarning, reply.error)),
+            // StartClose(ForceAbort) completes synchronously without a runtime.
+            Action::Drop if !unit.registration.held() => close.finish(),
+            Action::Drop => {
+                close.proposed = Some(StandbyDeleteStage::ForceAbort {
+                    local_deleted: close.deleted(),
+                });
+            }
+            Action::None => {}
+        }
         Ok(Disposition::Applied)
     }
 }
