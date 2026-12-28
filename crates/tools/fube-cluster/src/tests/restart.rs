@@ -3,6 +3,107 @@ use fube_ra::protocol::NativeReplicaRole;
 use fube_ra::protocol::NativeReplicaState;
 
 #[tokio::test]
+async fn sqlite_ra_restart_requires_owned_exit_and_confirmed_down_before_loading() {
+    let fixture = Fixture::new("sqlite-ra-fencing");
+    let mut cluster = Cluster::new(fixture.config()).unwrap();
+    cluster.start_with_ra_store().await.unwrap();
+    let result = peer_idle_catch(async {
+        let original = cluster.manager.children[0].launch.clone();
+        let survivor = cluster.manager.children[1].node_pid;
+        cluster
+            .create_partition("create", &original.partition, 1)
+            .await?;
+        cluster
+            .wait_operation("create", Duration::from_secs(15))
+            .await?;
+        assert!(original.ra_path().is_file());
+        assert!(cluster.prepare_ra_restart(1).await.is_err());
+        assert!(cluster.restart_node(1).await.is_err());
+        cluster.processes[0]
+            .as_mut()
+            .unwrap()
+            .check_alive()
+            .map_err(err)?;
+
+        cluster.kill_node("kill", 1).await?;
+        assert!(cluster.prepare_ra_restart(1).await.is_err());
+        cluster.node_down(1).await?;
+        assert!(cluster.restart_node_infrastructure(1).await.is_err());
+        cluster.manager.progressing_io = true;
+        let during_io = cluster.prepare_ra_restart(1).await.is_err();
+        cluster.manager.progressing_io = false;
+        assert!(during_io);
+        let proof = cluster.fenced_nodes[0].clone();
+        cluster.fenced_nodes[0].session = uuid::Uuid::new_v4().to_string();
+        assert!(cluster.prepare_ra_restart(1).await.is_err());
+        cluster.fenced_nodes[0] = proof.clone();
+
+        // Even matching receipts cannot stand in for a stopped app group.
+        let mut live = proof.clone();
+        live.profile.as_mut().unwrap().app_pid = cluster.manager.children[1]
+            .metadata
+            .as_ref()
+            .unwrap()
+            .profile
+            .as_ref()
+            .unwrap()
+            .app_pid;
+        let install = |cluster: &mut Cluster, receipt: NodeDownReceipt| {
+            cluster.manager.children[0]
+                .metadata
+                .as_mut()
+                .unwrap()
+                .profile = receipt.profile.clone();
+            let placement = &mut cluster.manager.ledger.placements[0];
+            placement.profile = receipt.profile.clone();
+            placement.node_down = Some(receipt.clone());
+            cluster.fenced_nodes[0] = receipt;
+        };
+        install(&mut cluster, live);
+        let error = cluster.prepare_ra_restart(1).await.err().unwrap();
+        install(&mut cluster, proof);
+        assert!(error.contains("process group is not fenced"), "{error}");
+
+        // Cancel the first observer after admission, not the owned load.
+        tokio::select! {
+            biased;
+            _ = cluster.prepare_ra_restart(1) => panic!("load must await the store"),
+            _ = std::future::ready(()) => {}
+        }
+        let model = cluster.prepare_ra_restart(1).await?;
+        let fresh = model.local_node().clone();
+        assert_eq!(fresh.id, original.node.id);
+        assert!(fresh.instance > original.node.instance);
+        assert!(model.registration().any_replica_found);
+        assert!(model.registration().node.address.is_empty());
+        assert_eq!(model.registration().node.cluster_connection_port, 0);
+        assert_eq!(
+            model.status(),
+            fube_ra::entity::ReplicaUploadStatus::AwaitingNodeUpAck
+        );
+        assert_eq!(cluster.prepare_ra_restart(1).await?.local_node(), &fresh);
+        cluster.manager.children[0].launch.fm.instance ^= 1;
+        let stale = cluster.prepare_ra_restart(1).await.is_err();
+        cluster.manager.children[0].launch.fm = original.fm.clone();
+        assert!(stale);
+        assert_eq!(cluster.manager.children[0].launch.node, original.node);
+        assert_eq!(cluster.manager.children[1].node_pid, survivor);
+        assert_eq!(cluster.status_typed().nodes[0].observed, Observed::Down);
+        assert!(cluster.status_typed().nodes[0].endpoint.is_none());
+
+        cluster.stop_node("stop-empty", 2).await?;
+        cluster.node_down(2).await?;
+        let empty = cluster.prepare_ra_restart(2).await?;
+        assert!(!empty.registration().any_replica_found);
+        Ok::<(), String>(())
+    })
+    .await;
+    let cleanup = cluster.shutdown().await;
+    assert_eq!(cleanup["clean"], true, "{cleanup}");
+    result.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn manual_spare_replacement_uses_public_controls_and_semantic_waits() {
     let fixture = Fixture::new("manual-spare-replacement");
     let mut config = fixture.config();
@@ -107,6 +208,7 @@ async fn owned_stop_and_kill_controls_never_retarget_a_restarted_node() {
         .unwrap();
     cluster.start().await.unwrap();
     let result = peer_idle_catch(async {
+        assert!(cluster.start_with_ra_store().await.is_err());
         let original = cluster.status()["nodes"][0].clone();
         let partition = original["partition"].as_str().unwrap();
         let pid = cluster.manager.children[0].node_pid;
@@ -129,6 +231,8 @@ async fn owned_stop_and_kill_controls_never_retarget_a_restarted_node() {
         cluster
             .execute(command("down", "node-down", Some(1)))
             .await?;
+        assert!(cluster.prepare_ra_restart(1).await.is_err());
+        assert!(!cluster.manager.children[0].launch.ra_path().exists());
         assert_eq!(
             cluster.wait_operation("down", Duration::ZERO).await?["state"],
             "down"

@@ -109,9 +109,17 @@ async fn run_owned(launch: &mut Launch) -> Result<()> {
         .await
         .map_err(err)??
         .ok_or("owner vanished before admission")?;
-    if !matches!(admission, NodeControl::Admit {}) {
-        return Err("Node startup requires one-use launch admission".into());
-    }
+    let durable = match admission {
+        NodeControl::Admit {} => None,
+        NodeControl::AdmitSqliteRa {} if launch.profile == ServiceProfile::Stateless => Some(
+            launch
+                .ra_binding()
+                .create_new(launch.ra_path(), Settings::default())
+                .await
+                .map_err(err)?,
+        ),
+        _ => return Err("Node startup requires one-use launch admission".into()),
+    };
     let (stream, _) = tokio::time::timeout(Duration::from_secs(20), listener.accept())
         .await
         .map_err(err)?
@@ -146,11 +154,12 @@ async fn run_owned(launch: &mut Launch) -> Result<()> {
         name: launch.name(),
         ip: std::net::Ipv4Addr::LOCALHOST.into(),
     });
-    let store = Arc::new(
-        Store::new(Box::new(MemoryBackend::new()), Settings::default())
+    let store = Arc::new(match durable {
+        Some(store) => store,
+        None => Store::new(Box::new(MemoryBackend::new()), Settings::default())
             .await
             .map_err(err)?,
-    );
+    });
     let admission = ra::Admission {
         local_node: launch.node.clone(),
         fm_source: launch.fm.clone(),

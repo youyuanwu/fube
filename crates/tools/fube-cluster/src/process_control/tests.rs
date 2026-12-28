@@ -6,6 +6,7 @@ fn typed_node_controls_round_trip_and_cannot_change_launch_authority() {
     let launch = crate::tests::launches()[0].clone();
     for control in [
         NodeControl::Admit {},
+        NodeControl::AdmitSqliteRa {},
         NodeControl::Stop {},
         NodeControl::DialPeer {
             slot: 0,

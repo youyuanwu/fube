@@ -12,6 +12,9 @@ use serde_json::{json, Value};
 use std::{fs, time::Duration};
 use tokio::time::Instant;
 
+mod ra;
+pub(crate) use ra::RaStores;
+
 /// Read-only observation. Numeric PIDs are never reconstructed into signal authority.
 fn group_stopped(group: u32) -> Result<bool> {
     for entry in fs::read_dir("/proc").map_err(err)? {
@@ -484,6 +487,9 @@ impl Cluster {
     }
 
     pub(crate) async fn restart_node_owned(&mut self, node: u8, restore: bool) -> Result<Value> {
+        if self.ra_stores.is_some() {
+            return Err("durable RA reporting cannot use fresh-empty Node restart".into());
+        }
         let index = self.node_index(node)?;
         if !restore
             && !self

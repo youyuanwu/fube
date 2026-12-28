@@ -16,7 +16,9 @@ this does not form a multi-replica set. Stateless remains default.
 The [launcher guide](../../crates/tools/fube-cluster/README.md) defines invocation,
 bounded JSON commands, independent application contact and cleanup receipts.
 It uses the production local Node/RA/Hosting/runtime, RA memory store and common
-transport engine, not simulated application activation.
+transport engine, not simulated application activation. The separate
+[embedded SQLite RA profile](RustRaPort.md#r5c-supervisor-fenced-startup-preparation)
+qualifies fenced startup preparation only, not a CLI restart mode.
 
 The CLI now separates FM from process supervision. `fube-cluster` owns the FM
 and Node process capabilities; `fube-fm` owns the extracted ledger, local FM store and

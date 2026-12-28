@@ -60,6 +60,7 @@ pub struct Cluster {
     fm_restart: Option<fm_restart::Restart>,
     fm_restart_sequence: u64,
     fenced_nodes: Vec<NodeDownReceipt>,
+    ra_stores: Option<restart::RaStores>,
     driver_commands: Vec<(CommandRequest, Option<Result<OperationOutcome>>)>,
 }
 macro_rules! fm_action {
@@ -434,6 +435,7 @@ impl Cluster {
             fm_restart: None,
             fm_restart_sequence: 0,
             fenced_nodes: Vec::new(),
+            ra_stores: None,
             driver_commands: Vec::new(),
         })
     }
@@ -640,7 +642,11 @@ impl Cluster {
                 process_control::send(
                     self.processes[index].as_mut().unwrap(),
                     &launch,
-                    NodeControl::Admit {},
+                    if self.ra_stores.is_some() {
+                        NodeControl::AdmitSqliteRa {}
+                    } else {
+                        NodeControl::Admit {}
+                    },
                 )?;
                 if let Some(remote) = &mut self.remote {
                     let attached = remote
@@ -822,6 +828,12 @@ impl Cluster {
         let mut receipts = vec![];
         let mut verified = vec![];
         let mut complete = true;
+        if let Some(stores) = &mut self.ra_stores {
+            if let Err(error) = stores.close().await {
+                complete = false;
+                receipts.push(json!({"ra_store_close_error":error}));
+            }
+        }
         let mut host_cleanup = self.manager.host_cleanup_owners();
         if let Some(remote) = &mut self.remote {
             match remote.stop().await {
