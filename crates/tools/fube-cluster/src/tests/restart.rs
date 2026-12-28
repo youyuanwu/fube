@@ -388,7 +388,7 @@ async fn configured_ra_rejoin(lost: usize) {
         let mut stale = predecessor.clone();
         stale.incarnation += 1;
         assert!(cluster.rebuild_replica("stale", &partition, stale, node).await.is_err());
-        cluster.rebuild_replica("restore", &partition, predecessor, node).await?;
+        cluster.rebuild_replica("restore", &partition, predecessor.clone(), node).await?;
         cluster.wait_operation("restore", Duration::from_secs(30)).await?;
         let restored = cluster.manager.ledger.current_membership()?;
         assert_eq!(restored.replicas.0.len(), 3);
@@ -414,12 +414,163 @@ async fn configured_ra_rejoin(lost: usize) {
         until(&mut cluster, |c| {
             c.status()["nodes"][lost]["retained_work"]["app_observation"]["idle_data"]["provider"]["last"] == 4
         }).await;
+        Box::pin(lose_rebuilt_secondary(&mut cluster, lost, predecessor, writer)).await?;
         Ok::<(), String>(())
     })
     .await;
     let cleanup = cluster.shutdown().await;
     result.unwrap().unwrap();
     assert_eq!(cleanup["clean"], true, "{cleanup}");
+}
+
+async fn lose_rebuilt_secondary(
+    cluster: &mut Cluster,
+    lost: usize,
+    original: crate::ReplicaRef,
+    writer: &str,
+) -> Result<()> {
+    let node = (lost + 1) as u8;
+    let partition = cluster.manager.children[lost].launch.partition.clone();
+    let rebuilt = cluster.manager.ledger.placements[lost].observed_body()?;
+    let predecessor = replica_ref(&cluster.manager.ledger, lost);
+    let prior_reply = cluster
+        .manager
+        .ledger
+        .repair
+        .as_ref()
+        .unwrap()
+        .configuration
+        .as_ref()
+        .unwrap()
+        .reply
+        .clone()
+        .unwrap();
+    let before = cluster.status();
+    let primary = cluster.manager.ledger.primary_index();
+    cluster.kill_node("kill-rebuilt", node).await?;
+    cluster.node_down(node).await?;
+    assert!(cluster.prepare_ra_restart(node).await.is_err());
+    assert!(cluster
+        .reconfigure_partition("old-removal", &partition, original.clone())
+        .await
+        .is_err());
+    cluster
+        .reconfigure_partition("remove-rebuilt", &partition, predecessor.clone())
+        .await?;
+    cluster
+        .wait_operation("remove-rebuilt", Duration::from_secs(30))
+        .await?;
+    let survivors = cluster.manager.ledger.current_membership()?;
+    assert_eq!(survivors.replicas.0.len(), 2);
+    assert_eq!(
+        survivors.unit.current.configuration,
+        rebuilt.unit.current.configuration + 1
+    );
+    assert_eq!(
+        survivors.unit.current.data_loss,
+        rebuilt.unit.current.data_loss
+    );
+    let model = cluster.prepare_ra_restart(node).await?;
+    let successor = model.local_node().clone();
+    let mut expected = rebuilt.clone();
+    expected.replica = dropped_replica(&rebuilt.replica);
+    expected.replica.node = successor.clone();
+    assert_eq!(
+        model.inspect_volatile_tombstone().map_err(err)?,
+        Some((&expected, false))
+    );
+    assert!(data_contact(writer, b"write 5\n").contains("committed=5"));
+    cluster.restart_node_infrastructure(node).await?;
+    assert_eq!(cluster.manager.ledger.current_membership()?, survivors);
+    assert_eq!(
+        cluster.status_typed().nodes[lost].observed,
+        Observed::Absent
+    );
+    let retired = cluster
+        .manager
+        .ledger
+        .catalog
+        .replica(&rebuilt.unit.id, &successor)
+        .unwrap();
+    assert!(retired.flags.deleted);
+    assert_eq!(retired.description, expected.replica);
+    assert!(cluster
+        .rebuild_replica("old-rebuild", &partition, original, node)
+        .await
+        .is_err());
+    cluster
+        .rebuild_replica("restore-again", &partition, predecessor, node)
+        .await?;
+    let held = hold_peer_loss_frame(
+        cluster,
+        primary,
+        "DoReconfigurationReply",
+        Duration::from_secs(30),
+    )
+    .await?;
+    let (completed, _) = decode_do_reconfiguration_reply(&held).map_err(err)?;
+    let mut stale = cluster.manager.ledger.clone();
+    stale.configuration_reply(primary, prior_reply)?;
+    let mut wrong = completed.clone();
+    let target = wrong
+        .replicas
+        .0
+        .iter_mut()
+        .find(|r| r.node == successor)
+        .unwrap();
+    target.id = rebuilt.replica.id;
+    target.instance = rebuilt.replica.instance;
+    stale.configuration_reply(primary, wrong)?;
+    assert!(stale.placements[lost].restart_inventory.is_some());
+    assert_eq!(stale.repair_status()["ready"], false);
+    let retry = cluster
+        .manager
+        .ledger
+        .configuration_retry(Instant::now() + Duration::from_secs(11))
+        .ok_or("missing retry for rebuilt Secondary admission")?;
+    cluster.send_configuration(&retry).await?;
+    cluster
+        .wait_operation("restore-again", Duration::from_secs(30))
+        .await?;
+    let restored = cluster.manager.ledger.current_membership()?;
+    assert_eq!(restored.unit, completed.unit);
+    assert!(cluster.manager.ledger.placements[lost]
+        .restart_inventory
+        .is_none());
+    assert_eq!(restored.replicas.0.len(), 3);
+    assert_eq!(cluster.manager.ledger.primary_index(), primary);
+    assert!(restored.replicas.0.iter().any(|r| {
+        r.node == successor
+            && r.id > rebuilt.replica.id
+            && r.instance > rebuilt.replica.instance
+            && r.current_role == NativeReplicaRole::Secondary
+            && r.up
+            && r.state == NativeReplicaState::Ready
+    }));
+    let after = cluster.status();
+    for i in 0..3 {
+        if i != lost {
+            assert_eq!(
+                after["nodes"][i]["node_pid"],
+                before["nodes"][i]["node_pid"]
+            );
+            assert_eq!(after["nodes"][i]["app_pid"], before["nodes"][i]["app_pid"]);
+        }
+    }
+    until(cluster, |c| {
+        c.status()["nodes"][lost]["retained_work"]["app_observation"]["idle_data"]["provider"]
+            ["last"]
+            == 5
+    })
+    .await;
+    assert!(data_contact(writer, b"write 6\n").contains("committed=6"));
+    until(cluster, |c| {
+        c.status()["nodes"][lost]["retained_work"]["app_observation"]["idle_data"]["provider"]
+            ["last"]
+            == 6
+    })
+    .await;
+    Ok(())
 }
 
 #[tokio::test]

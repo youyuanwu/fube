@@ -4917,6 +4917,9 @@ impl Ledger {
             if p.launch.node == repair.build.body.replica.node {
                 p.replica = repair.build.body.replica.id;
                 p.incarnation = repair.build.body.replica.instance;
+                // Only final membership admission supersedes the restart
+                // tombstone. A later NodeDown owns this new Secondary.
+                p.restart_inventory = None;
             }
         }
         self.catalog.apply_configuration(&Configuration {

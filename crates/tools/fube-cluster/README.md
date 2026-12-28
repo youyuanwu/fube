@@ -289,6 +289,11 @@ operation ID. Do not repeat `reconfigure_partition` or use
 `refence_ra_restart` for a completed rejoin. Step 3 still needs the
 original failed replica, not a replica ID reserved by an absent Node.
 
+If the [rebuilt Secondary fails after step 3 completes](../../../docs/cluster/RustRaPort.md#r5p-loss-of-a-rebuilt-secondary),
+call `node_down` and repeat all three steps with new operation IDs. Save
+the **new** predecessor for this failure. The previous replica no longer
+identifies the member to remove or rebuild.
+
 If a wait is interrupted, repeat the **same** command or drive the original
 operation using `wait_operation` or `drive`. For the direct API, repeat
 the same infrastructure call. The supervisor retains one transfer and
