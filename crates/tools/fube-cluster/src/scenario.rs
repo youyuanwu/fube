@@ -295,6 +295,12 @@ impl Ledger {
             placement.replica,
             placement.incarnation,
         ) {
+            if placement.launch.profile.configured_inventory()
+                && placement.restart_inventory.is_some()
+                && !placement.created
+            {
+                return Err("an unused restart reservation is not a failed replica".into());
+            }
             if placement.loss_reported {
                 return Ok(index);
             }

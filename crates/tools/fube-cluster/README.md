@@ -283,6 +283,12 @@ The promoted Primary stays in charge. Rebuilding the former Primary does
 not transfer the writer back. The combined `restart_node` shortcut and
 spare destinations are not supported by this SQLite path.
 
+If the [rejoined Node exits before rebuild](../../../docs/cluster/RustRaPort.md#r5o-loss-after-rejoin-before-rebuild),
+call `node_down` for that incarnation, then repeat step 2 with a new
+operation ID. Do not repeat `reconfigure_partition` or use
+`refence_ra_restart` for a completed rejoin. Step 3 still needs the
+original failed replica, not a replica ID reserved by an absent Node.
+
 If a wait is interrupted, repeat the **same** command or drive the original
 operation using `wait_operation` or `drive`. For the direct API, repeat
 the same infrastructure call. The supervisor retains one transfer and

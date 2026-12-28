@@ -62,7 +62,7 @@ impl Manager {
             .restart_inventory
             .as_ref()
             .ok_or("missing Secondary restart inventory")?;
-        inventory.check_interrupted_binding(&self.ledger.catalog)?;
+        inventory.check_pending_binding(&self.ledger.catalog)?;
         let mut pending = inventory.pending_peer;
         let mut retire = Vec::new();
         for (i, survivor) in self.children.iter().enumerate() {

@@ -423,6 +423,209 @@ async fn configured_ra_rejoin(lost: usize) {
 }
 
 #[tokio::test]
+async fn sqlite_ra_rejoined_node_can_fail_again_before_explicit_rebuild() {
+    for lost in [0, 2] {
+        let node = (lost + 1) as u8;
+        let fixture = Fixture::new("sqlite-ra-absent");
+        let mut config = fixture.config();
+        config.profile = ServiceProfile::Stateful {
+            target: 3,
+            minimum: 2,
+        };
+        config.app = support::binary("hosting-local-app", "FUBE_CLUSTER_STATEFUL_APP");
+        let mut cluster = Cluster::new(config).unwrap();
+        cluster.start_with_ra_store().await.unwrap();
+        let result = peer_idle_catch(async {
+            let partition = cluster.manager.children[lost].launch.partition.clone();
+            cluster.create_partition("create", &partition, 1).await?;
+            cluster
+                .wait_operation("create", Duration::from_secs(30))
+                .await?;
+            let predecessor = replica_ref(&cluster.manager.ledger, lost);
+            let id = cluster.manager.ledger.current_membership()?.unit.id;
+            let original = cluster.status();
+            cluster.kill_node("kill", node).await?;
+            cluster.node_down(node).await?;
+            cluster
+                .reconfigure_partition("remove", &partition, predecessor.clone())
+                .await?;
+            cluster
+                .wait_operation("remove", Duration::from_secs(30))
+                .await?;
+            let survivors = cluster.manager.ledger.current_membership()?;
+            let primary = cluster.manager.ledger.primary_index();
+            let writer = cluster.manager.ledger.placements[primary]
+                .endpoint
+                .clone()
+                .unwrap();
+            let (slot, old_route) = cluster.manager.children[primary]
+                .launch
+                .peers
+                .iter()
+                .enumerate()
+                .find(|(_, peer)| peer.node == cluster.manager.children[lost].launch.node)
+                .unwrap();
+            let old_route = old_route.clone();
+            until(&mut cluster, |_| {
+                data_contact(&writer, b"read\n").starts_with("OK ")
+            })
+            .await;
+            let reported = cluster.prepare_ra_restart(node).await?.local_node().clone();
+            let first = cluster
+                .execute(command("first", "restart-node", Some(node)))
+                .await?;
+            assert_eq!(first["node_instance"], reported.instance);
+            let mut unused = vec![];
+            for (op, write) in [("second", 1), ("third", 2)] {
+                let prior = cluster.manager.children[lost].launch.clone();
+                unused.push(replica_ref(&cluster.manager.ledger, lost));
+                if op == "second" {
+                    cluster.kill_node("kill-absent", node).await?;
+                } else {
+                    cluster.stop_node("stop-absent", node).await?;
+                }
+                assert!(cluster.refence_ra_restart(node, &prior.node).await.is_err());
+                assert!(cluster.prepare_ra_restart(node).await.is_err());
+                let down = cluster.node_down_typed(node).await?;
+                assert_eq!(
+                    down.replica_reconfiguration,
+                    crate::status::ReplicaReconfiguration::NotRequired
+                );
+                assert_eq!(cluster.node_down_typed(node).await?.duplicate, Some(true));
+                assert!(cluster
+                    .manager
+                    .ledger
+                    .predecessor_index(&partition, unused.last().unwrap())
+                    .is_err());
+                assert_eq!(cluster.manager.ledger.current_membership()?, survivors);
+                assert_eq!(
+                    cluster
+                        .execute(command("first", "restart-node", Some(node)))
+                        .await?,
+                    first
+                );
+                assert_eq!(cluster.manager.children[lost].launch.node, prior.node);
+                if op == "second" {
+                    // A valid receipt for the original failure cannot retire the rebound route.
+                    let current = std::mem::replace(
+                        &mut cluster.manager.children[primary].launch.peers[slot],
+                        old_route.clone(),
+                    );
+                    assert!(cluster.prepare_ra_restart(node).await.is_err());
+                    cluster.manager.children[primary].launch.peers[slot] = current;
+                }
+                let key = crate::model::node_key(&prior.node);
+                cluster
+                    .manager
+                    .ledger
+                    .catalog
+                    .nodes
+                    .get_mut(&key)
+                    .unwrap()
+                    .replica_uploaded = false;
+                assert!(cluster.prepare_ra_restart(node).await.is_err());
+                cluster
+                    .manager
+                    .ledger
+                    .catalog
+                    .nodes
+                    .get_mut(&key)
+                    .unwrap()
+                    .replica_uploaded = true;
+                let model = cluster.prepare_ra_restart(node).await?;
+                let successor = model.local_node().clone();
+                assert!(successor.instance > prior.node.instance);
+                let (slot, deleted) = model.inspect_volatile_tombstone().map_err(err)?.unwrap();
+                assert!(deleted && model.registration().any_replica_found);
+                assert_eq!(slot.replica.id, predecessor.replica);
+                assert_eq!(slot.replica.instance, predecessor.incarnation);
+                let outcome = cluster
+                    .execute(command(op, "restart-node", Some(node)))
+                    .await?;
+                assert_eq!(outcome["node_instance"], successor.instance, "{outcome}");
+                assert_eq!(outcome["replica_recovery"], "not_requested");
+                let current = &cluster.manager.children[lost].launch;
+                assert!(current.replica > prior.replica && current.incarnation > prior.incarnation);
+                assert_eq!(
+                    cluster.status_typed().nodes[lost].observed,
+                    Observed::Absent
+                );
+                assert_eq!(cluster.manager.ledger.current_membership()?, survivors);
+                let catalog = &cluster.manager.ledger.catalog;
+                assert!(catalog.replica(&id, &reported).unwrap().flags.deleted);
+                assert!(catalog.replica(&id, &successor).is_none());
+                for (i, child) in cluster.manager.children.iter().enumerate() {
+                    if i != lost {
+                        assert!(child.launch.peers.iter().any(|peer| peer.node == successor));
+                    }
+                }
+                assert!(data_contact(&writer, format!("write {write}\n").as_bytes())
+                    .contains(&format!("committed={write}")));
+            }
+            for (i, reservation) in unused.into_iter().enumerate() {
+                assert!(cluster
+                    .rebuild_replica(&format!("unused-{i}"), &partition, reservation, node)
+                    .await
+                    .is_err());
+            }
+            cluster
+                .rebuild_replica("restore", &partition, predecessor, node)
+                .await?;
+            cluster
+                .wait_operation("restore", Duration::from_secs(30))
+                .await?;
+            assert_eq!(cluster.manager.ledger.primary_index(), primary);
+            let latest = &cluster.manager.children[lost].launch;
+            assert!(cluster
+                .manager
+                .ledger
+                .current_membership()?
+                .replicas
+                .0
+                .iter()
+                .any(|r| {
+                    r.node == latest.node
+                        && r.id == latest.replica
+                        && r.instance == latest.incarnation
+                        && r.current_role == NativeReplicaRole::Secondary
+                        && r.up
+                }));
+            until(&mut cluster, |c| {
+                c.status()["nodes"][lost]["retained_work"]["app_observation"]["idle_data"]
+                    ["provider"]["last"]
+                    == 2
+            })
+            .await;
+            let after = cluster.status();
+            for i in 0..3 {
+                if i != lost {
+                    assert_eq!(
+                        after["nodes"][i]["node_pid"],
+                        original["nodes"][i]["node_pid"]
+                    );
+                    assert_eq!(
+                        after["nodes"][i]["app_pid"],
+                        original["nodes"][i]["app_pid"]
+                    );
+                }
+            }
+            assert!(data_contact(&writer, b"write 3\n").contains("committed=3"));
+            until(&mut cluster, |c| {
+                c.status()["nodes"][lost]["retained_work"]["app_observation"]["idle_data"]
+                    ["provider"]["last"]
+                    == 3
+            })
+            .await;
+            Ok::<(), String>(())
+        })
+        .await;
+        let cleanup = cluster.shutdown().await;
+        result.unwrap().unwrap();
+        assert_eq!(cleanup["clean"], true, "{cleanup}");
+    }
+}
+
+#[tokio::test]
 async fn sqlite_ra_former_primary_keeps_promotion_across_interrupted_uploads_and_routes() {
     use manager::RaCrash;
 

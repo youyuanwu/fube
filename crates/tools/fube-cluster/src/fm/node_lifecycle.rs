@@ -45,9 +45,11 @@ impl RestartInventory {
         }
         // A second restart before a rebuild has no new creation in the FM
         // ledger. The last admitted tombstone still owns that deleted slot.
-        let interrupted = prior.filter(|inventory| inventory.interrupted);
+        let retained = prior.filter(|inventory| {
+            inventory.interrupted || (inventory.peers_bound && failure.body.is_none())
+        });
         let expected_deleted =
-            interrupted.map_or(failure.desired == Desired::Absent, |prior| prior.deleted);
+            retained.map_or(failure.desired == Desired::Absent, |prior| prior.deleted);
         let previous = failure
             .body
             .as_ref()
@@ -78,17 +80,17 @@ impl RestartInventory {
             survivors: None,
             peers_bound: false,
             pending_peer: None,
-            origin: interrupted
+            origin: retained
                 .map_or(&failure.receipt.node, |prior| &prior.origin)
                 .clone(),
-            catalog_node: interrupted
+            catalog_node: retained
                 .map_or(&failure.receipt.node, |prior| &prior.catalog_node)
                 .clone(),
-            predecessor: interrupted
+            predecessor: retained
                 .map_or(&failure.receipt.node, |prior| &prior.predecessor)
                 .clone(),
             deleted: expected_deleted,
-            pending_delete: interrupted.is_some_and(|prior| prior.pending_delete),
+            pending_delete: retained.is_some_and(|prior| prior.pending_delete),
             interrupted: false,
         })
     }
@@ -117,8 +119,8 @@ impl RestartInventory {
         self.interrupted
     }
 
-    pub(crate) fn interrupted_delete(&self) -> bool {
-        self.interrupted && self.deleted
+    pub(crate) fn locally_deleted(&self) -> bool {
+        self.deleted
     }
 
     fn dropped(&self) -> Option<&AddInstance> {
@@ -206,12 +208,18 @@ impl RestartInventory {
         Ok(())
     }
 
-    pub(crate) fn finish_peer_binding(&mut self, current: &Configuration) -> Result<()> {
-        if self.survivors.as_deref() != Some(current)
-            || self.peers_bound
-            || self.pending_peer.is_some()
-        {
-            return Err("surviving membership changed during peer binding".into());
+    pub(crate) fn finish_peer_binding(&mut self, catalog: &crate::model::Catalog) -> Result<()> {
+        self.check_pending_binding(catalog)?;
+        if self.pending_peer.is_some() {
+            return Err("unfinished survivor peer update".into());
+        }
+        // A later NodeDown can retire this Node before any Idle was created.
+        // Empty uploads advance NodeUp, but not the last reported drop.
+        let slot = self.tombstone.as_ref().ok_or("missing configured drop")?;
+        self.catalog_node = slot.replica.node.clone();
+        if !self.deleted {
+            self.predecessor = self.catalog_node.clone();
+            self.deleted = true;
         }
         self.peers_bound = true;
         Ok(())
@@ -244,7 +252,7 @@ impl RestartInventory {
         Ok(())
     }
 
-    pub(crate) fn check_interrupted_binding(&self, catalog: &crate::model::Catalog) -> Result<()> {
+    pub(crate) fn check_pending_binding(&self, catalog: &crate::model::Catalog) -> Result<()> {
         if self.peers_bound || self.interrupted || self.pending_delete {
             return Err("Secondary peer binding is not pending".into());
         }
@@ -730,11 +738,23 @@ impl Ledger {
             .iter()
             .find(|f| f.index == index && &f.receipt == proof)
             .ok_or("missing fenced replica lineage")?;
-        let interrupted = placement
-            .restart_inventory
-            .as_ref()
-            .filter(|i| i.interrupted());
-        let origin = match interrupted {
+        let retained = placement.restart_inventory.as_ref();
+        if let Some(inventory) = retained {
+            if placement.created || failure.body.is_some() || failure.desired != Desired::Absent {
+                return Err("configured rejoin requires an absent replica".into());
+            }
+            if !inventory.interrupted()
+                && (placement.bootstrap != Bootstrap::Admitted
+                    || inventory.catalog_node != proof.node
+                    || !inventory.deleted
+                    || !inventory.peers_bound
+                    || inventory.pending_peer.is_some()
+                    || inventory.pending_delete)
+            {
+                return Err("previous configured rejoin did not complete".into());
+            }
+        }
+        let origin = match retained {
             Some(inventory) => self
                 .node_failures
                 .iter()
@@ -799,13 +819,13 @@ impl Ledger {
         }
         unit.previous = Epoch::default();
         let current = self.current_membership()?;
-        let retired_node = interrupted.map_or(&proof.node, |i| &i.predecessor);
+        let retired_node = retained.map_or(&proof.node, |i| &i.predecessor);
         let retired = self
             .catalog
             .replica(&unit.id, retired_node)
             .ok_or("missing retired configured replica")?;
         lost.previous_role = NativeReplicaRole::None;
-        if let Some(inventory) = interrupted {
+        if let Some(inventory) = retained {
             if inventory.deleted {
                 inventory.check_configured_drop(&self.catalog)?;
             }

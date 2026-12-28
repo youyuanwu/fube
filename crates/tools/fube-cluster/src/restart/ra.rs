@@ -161,18 +161,21 @@ impl Manager {
             .node_down
             .as_ref()
             .ok_or("missing configured NodeDown")?;
-        let registered = placement
-            .restart_inventory
-            .as_ref()
-            .filter(|inventory| inventory.interrupted())
-            .map_or(&proof.node, |inventory| &inventory.catalog_node);
+        let inventory = placement.restart_inventory.as_ref();
+        let interrupted = inventory.is_some_and(|i| i.interrupted());
+        let registered = inventory.map_or(&proof.node, |inventory| &inventory.catalog_node);
         if self.children.len() != self.ledger.placements.len()
             || self
                 .ledger
                 .catalog
                 .nodes
                 .get(&crate::model::node_key(&proof.node))
-                .is_none_or(|node| &node.instance != registered || node.is_up || node.state_removed)
+                .is_none_or(|node| {
+                    &node.instance != registered
+                        || node.is_up
+                        || node.state_removed
+                        || (!node.replica_uploaded && !interrupted)
+                })
         {
             return Err("failed Node is not the current fenced FM owner".into());
         }
@@ -188,6 +191,9 @@ impl Manager {
                 .position(|peer| peer.node.id == proof.node.id)
                 .ok_or("survivor does not own the fenced Node route")?;
             let previous = self.route_fence(index, &child.launch.peers[slot], fenced)?;
+            if !interrupted && previous != proof {
+                return Err("survivor route does not match the latest NodeDown".into());
+            }
             child.verify_peer_down(slot, previous)?;
         }
         Ok(())
@@ -396,7 +402,7 @@ impl Cluster {
             let deleted = self.manager.ledger.placements[index]
                 .restart_inventory
                 .as_ref()
-                .is_some_and(|inventory| inventory.interrupted_delete());
+                .is_some_and(|inventory| inventory.locally_deleted());
             if model.inspect_volatile_tombstone().map_err(err)? != Some((&expected, deleted)) {
                 return Err("recovered FT does not match the fenced replica".into());
             }
@@ -588,12 +594,11 @@ impl Cluster {
                             return Err("Node session lost during Secondary peer binding".into());
                         }
                     }
-                    let current = manager.ledger.current_membership()?;
                     let slot = &mut manager.ledger.placements[index];
                     slot.restart_inventory
                         .as_mut()
                         .ok_or("missing Secondary inventory")?
-                        .finish_peer_binding(&current)?;
+                        .finish_peer_binding(&manager.ledger.catalog)?;
                 }
                 manager.finish_node_infrastructure(index)
             }
