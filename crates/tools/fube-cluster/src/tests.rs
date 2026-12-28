@@ -3644,14 +3644,26 @@ async fn hold_peer_loss_frame(
     action: &str,
     budget: Duration,
 ) -> Result<furpc::Message> {
+    Ok(hold_peer_loss_incoming(cluster, node, action, budget).await?.message)
+}
+
+async fn hold_peer_loss_incoming(
+    cluster: &mut Cluster,
+    node: usize,
+    action: &str,
+    budget: Duration,
+) -> Result<wire::Incoming> {
     let end = Instant::now() + budget;
     loop {
         for index in 0..cluster.children.len() {
+            if cluster.ledger.placements[index].node_down.is_some() {
+                continue;
+            }
             if let Some(incoming) = cluster.children[index].link.as_ref().unwrap()
                 .receive(Instant::now() + Duration::from_millis(2)).await?
             {
                 if index == node && wire::action(&incoming.message)? == action {
-                    return Ok(incoming.message);
+                    return Ok(incoming);
                 }
                 cluster.receive_message(index, incoming).await?;
             }

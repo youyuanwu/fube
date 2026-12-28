@@ -140,6 +140,25 @@ pub(crate) struct ReplicaRepair {
     pub(crate) unknown: bool,
 }
 impl ReplicaRepair {
+    // The Primary may finish copy before FM learns that the Idle went down.
+    // A matching original request alone cannot make that replica Ready.
+    fn has_current_idle(&self, catalog: &crate::model::Catalog) -> bool {
+        let expected = &self.build.body.replica;
+        catalog
+            .replica(&self.build.body.unit.id, &expected.node)
+            .is_some_and(|record| {
+                let replica = &record.description;
+                replica.id == expected.id
+                    && replica.instance == expected.instance
+                    && replica.up
+                    && replica.current_role == NativeReplicaRole::Idle
+                    && replica.state == NativeReplicaState::InBuild
+                    && !record.flags.pending_remove
+                    && !record.flags.deleted
+                    && !record.flags.to_be_dropped_by_fm
+            })
+    }
+
     pub(crate) fn uses_spare(&self) -> bool {
         self.predecessor.replica.node != self.build.body.replica.node
     }
@@ -4773,6 +4792,7 @@ impl Ledger {
             || repair.build.cancelled
             || repair.profile.is_none()
             || repair.build.reply.is_some()
+            || !repair.has_current_idle(&self.catalog)
             || body.unit != expected.unit
             || body.replica.node != expected.replica.node
             || body.replica.id != expected.replica.id
@@ -6283,6 +6303,7 @@ impl Ledger {
                 || repair.profile.is_none()
                 || repair.build.reply.is_some()
                 || !action_retry_due(repair.build.started, repair.build.last, now)
+                || !repair.has_current_idle(&self.catalog)
             {
                 return None;
             }

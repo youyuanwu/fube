@@ -575,6 +575,15 @@ async fn lose_rebuilt_secondary(
 
 #[tokio::test]
 async fn sqlite_ra_lost_idle_requires_primary_removal_before_another_copy() {
+    lost_rebuild_idle(false).await;
+}
+
+#[tokio::test]
+async fn sqlite_ra_lost_ready_idle_rejects_the_delayed_build_reply() {
+    lost_rebuild_idle(true).await;
+}
+
+async fn lost_rebuild_idle(copy_complete: bool) {
     let fixture = Fixture::new("sqlite-ra-lost-copy");
     let mut config = fixture.config();
     config.profile = ServiceProfile::Stateful {
@@ -612,20 +621,82 @@ async fn sqlite_ra_lost_idle_requires_primary_removal_before_another_copy() {
             .unwrap()
             .runtime_root
             .join("deployment/HostingLocalStatefulApp_App1/work");
-        fs::write(work.join("local-copy-state.block"), b"hold copy").map_err(err)?;
-        release = Some(work.join("local-copy-state.release"));
+        if !copy_complete {
+            fs::write(work.join("local-copy-state.block"), b"hold copy").map_err(err)?;
+            release = Some(work.join("local-copy-state.release"));
+        }
         cluster
             .rebuild_replica("build", &partition, original.clone(), 3)
             .await?;
-        until(&mut cluster, |_| {
-            work.join("local-copy-state.held").exists()
-        })
-        .await;
         let idle = replica_ref(&cluster.ledger, 2);
         let build = cluster.ledger.repair.as_ref().unwrap().build.body.clone();
+        let held = if copy_complete {
+            let incoming =
+                hold_peer_loss_incoming(&mut cluster, 0, "AddReplicaReply", budget).await?;
+            let (ready, _) = decode_add_replica_reply(&incoming.message).map_err(err)?;
+            assert_eq!(ready.error, 0);
+            assert_eq!(ready.unit, survivors.unit);
+            assert_eq!(ready.replica.state, NativeReplicaState::Ready);
+            assert_eq!(ready.replica.node, build.replica.node);
+            assert_eq!(ready.replica.instance, idle.incarnation);
+            observe_without_fm_scan(&cluster, |c| {
+                let status = c.status();
+                let copy = &status["nodes"][2]["retained_work"]["app_observation"]["idle_data"]
+                    ["provider"];
+                copy["last"] == 1 && copy["copy_in_progress"] == false
+            })
+            .await?;
+            // A live session alone cannot authorize a reply for a retired Idle.
+            for case in 0..4 {
+                let mut stale = cluster.ledger.clone();
+                stale.catalog.edit_replica(
+                    &build.unit.id,
+                    &build.replica.node,
+                    |r| match case {
+                        0 => r.description.up = false,
+                        1 => r.description.state = NativeReplicaState::Dropped,
+                        2 => r.description.instance += 1,
+                        _ => r.flags.pending_remove = true,
+                    },
+                )?;
+                assert!(stale
+                    .idle_retry(0, Instant::now() + Duration::from_secs(11))
+                    .is_none());
+                stale.idle_reply(0, ready.clone())?;
+                assert_eq!(stale.repair_status()["built"], false, "case {case}");
+            }
+            Some((incoming, ready))
+        } else {
+            until(&mut cluster, |_| {
+                work.join("local-copy-state.held").exists()
+            })
+            .await;
+            None
+        };
         assert!(cluster.cancel_rebuild("live", "build").await.is_err());
         cluster.kill_node("kill-idle", 3).await?;
         cluster.node_down(3).await?;
+        let late = if let Some((incoming, ready)) = held {
+            cluster.receive_message(0, incoming).await?;
+            assert_eq!(cluster.ledger.repair_status()["built"], false);
+            let record = cluster
+                .ledger
+                .catalog
+                .replica(&build.unit.id, &build.replica.node)
+                .unwrap();
+            assert_eq!(record.description, dropped_replica(&build.replica));
+            assert!(record.flags.pending_remove);
+            ready
+        } else {
+            let mut replica = build.replica.clone();
+            replica.state = NativeReplicaState::Ready;
+            replica.replication_endpoint = "127.0.0.1:23460".into();
+            AddReplicaReply {
+                unit: build.unit.clone(),
+                replica,
+                error: 0,
+            }
+        };
         assert_eq!(cluster.ledger.current_membership()?, survivors);
         assert!(cluster.prepare_ra_restart(3).await.is_err());
         assert!(cluster
@@ -642,36 +713,32 @@ async fn sqlite_ra_lost_idle_requires_primary_removal_before_another_copy() {
         let cancelling = cluster.cancel_rebuild("cancel", "build").await?;
         assert_eq!(cancelling["state"], "pending");
         assert!(cluster.prepare_ra_restart(3).await.is_err());
-        // The first RAP remove can only cancel the running provider stream.
-        observe_without_fm_scan(&cluster, |_| work.join("local-copy-state.retired").exists())
-            .await?;
-        let retry_at = Instant::now() + Duration::from_secs(11);
-        let retry = cluster
-            .ledger
-            .idle_removal_retry(0, retry_at)
-            .ok_or("missing remove after copy cancellation")?;
-        assert_eq!(retry, build);
-        cluster.send_idle_removal(&retry).await?;
-        let deadline = Instant::now() + budget;
-        let removed = loop {
-            let incoming = cluster.children[0]
-                .link
-                .as_ref()
-                .unwrap()
-                .receive(deadline)
-                .await?
-                .ok_or("missing Primary removal reply")?;
-            if incoming.action()? == "RemoveReplicaReply" {
-                break decode_remove_replica_reply(&incoming.message)
-                    .map_err(err)?
-                    .0;
-            }
-            cluster.receive_message(0, incoming).await?;
-        };
-        assert_eq!(
-            fs::read_to_string(work.join("local-copy-state.retired")).map_err(err)?,
-            "cancelled"
-        );
+        let mut retry_at = Instant::now();
+        if !copy_complete {
+            // The first RAP remove can only cancel the running provider stream.
+            observe_without_fm_scan(&cluster, |_| work.join("local-copy-state.retired").exists())
+                .await?;
+            retry_at += Duration::from_secs(11);
+            let retry = cluster
+                .ledger
+                .idle_removal_retry(0, retry_at)
+                .ok_or("missing remove after copy cancellation")?;
+            assert_eq!(retry, build);
+            cluster.send_idle_removal(&retry).await?;
+            assert_eq!(
+                fs::read_to_string(work.join("local-copy-state.retired")).map_err(err)?,
+                "cancelled"
+            );
+        }
+        let incoming =
+            hold_peer_loss_incoming(&mut cluster, 0, "RemoveReplicaReply", budget).await?;
+        let (removed, _) = decode_remove_replica_reply(&incoming.message).map_err(err)?;
+        if copy_complete {
+            assert_eq!(
+                removed.replica.replication_endpoint,
+                late.replica.replication_endpoint
+            );
+        }
         let mut stale = removed.clone();
         stale.replica.instance -= 1;
         cluster.ledger.idle_removal_reply(0, stale)?;
@@ -679,17 +746,7 @@ async fn sqlite_ra_lost_idle_requires_primary_removal_before_another_copy() {
         let mut unopened = removed;
         unopened.replica = build.replica.clone();
         cluster.ledger.idle_removal_reply(0, unopened)?;
-        let mut late = build.replica.clone();
-        late.state = NativeReplicaState::Ready;
-        late.replication_endpoint = "127.0.0.1:23460".into();
-        cluster.ledger.idle_reply(
-            0,
-            AddReplicaReply {
-                unit: build.unit.clone(),
-                replica: late,
-                error: 0,
-            },
-        )?;
+        cluster.ledger.idle_reply(0, late.clone())?;
         assert_eq!(cluster.ledger.repair_status()["built"], false);
         assert_eq!(cluster.ledger.repair_status()["pending_remove"], true);
         assert_eq!(cluster.cancel_rebuild("cancel", "build").await?, cancelling);
@@ -706,7 +763,9 @@ async fn sqlite_ra_lost_idle_requires_primary_removal_before_another_copy() {
         let mut unproved = cluster.ledger.clone();
         unproved.repair_history.pop();
         assert!(unproved.configured_restart_predecessor(2).is_err());
-        fs::remove_file(work.join("local-copy-state.block")).map_err(err)?;
+        if !copy_complete {
+            fs::remove_file(work.join("local-copy-state.block")).map_err(err)?;
+        }
         assert_eq!(cluster.ledger.current_membership()?, survivors);
         assert!(data_contact(&writer, b"write 2\n").contains("committed=2"));
         let model = cluster.prepare_ra_restart(3).await?;
@@ -723,6 +782,8 @@ async fn sqlite_ra_lost_idle_requires_primary_removal_before_another_copy() {
         cluster
             .rebuild_replica("again", &partition, idle, 3)
             .await?;
+        cluster.ledger.idle_reply(0, late)?;
+        assert_eq!(cluster.ledger.repair_status()["built"], false);
         cluster.wait_operation("again", budget).await?;
         assert_eq!(cluster.cancel_rebuild("cancel", "build").await?, cancelled);
         assert_eq!(cluster.ledger.current_membership()?.replicas.0.len(), 3);
