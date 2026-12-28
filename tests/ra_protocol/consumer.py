@@ -99,6 +99,7 @@ CONFIGURATION_CASES = {
     for root in ["do-reconfiguration", "do-reconfiguration-reply", "activate", "activate-reply", "deactivate", "deactivate-reply", "get-lsn", "get-lsn-reply", "change-configuration", "change-configuration-reply"]
 } | {f"action-{action}" for action in CONFIGURATION_FACTORIES} | {
     "three-do-reconfiguration", "three-do-reconfiguration-reply", "three-activate", "three-deactivate",
+    "closed-get-lsn-reply", "missing-get-lsn-reply",
 }
 CASES |= CONFIGURATION_CASES
 SCHEMA_TYPES = 85

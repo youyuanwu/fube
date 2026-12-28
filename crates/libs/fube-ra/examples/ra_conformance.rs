@@ -860,6 +860,36 @@ fn configuration_contracts(input: &Path, output: &Path) {
     for (name, body) in [
         ("default-get-lsn-reply", GetLsnReply::default()),
         (
+            "closed-get-lsn-reply",
+            GetLsnReply {
+                replica: AddInstanceReply {
+                    replica: Replica {
+                        id: 41,
+                        instance: 7,
+                        state: NativeReplicaState::Dropped,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ),
+        (
+            "missing-get-lsn-reply",
+            GetLsnReply {
+                replica: AddInstanceReply {
+                    replica: Replica {
+                        id: 42,
+                        instance: 8,
+                        ..Default::default()
+                    },
+                    error: 0x8007_1cf0_u32 as i32 as i64,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ),
+        (
             "rich-get-lsn-reply",
             GetLsnReply {
                 replica,

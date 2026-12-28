@@ -281,6 +281,11 @@ pub struct Pointer<T>(pub Option<T>);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Trailing<T>(pub Option<T>);
 
+/// Optional final inheritance scope. `None` ends the object after the base;
+/// `Some` has the same layout as `Derived<T>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OptionalDerived<T>(pub Option<T>);
+
 macro_rules! optional_adapter {
     ($name:ident, $marker:ident) => {
         impl<T: Serialize> Serialize for $name<T> {
@@ -315,6 +320,7 @@ macro_rules! optional_adapter {
 }
 optional_adapter!(Pointer, POINTER_ADAPTER);
 optional_adapter!(Trailing, TRAILING_ADAPTER);
+optional_adapter!(OptionalDerived, OPTIONAL_DERIVED_ADAPTER);
 
 /// Native tagged-object dispatch, independent of Serde enum variant ordinals.
 ///

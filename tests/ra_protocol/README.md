@@ -26,9 +26,8 @@ methods/dependencies and expose fields for fixture construction/comparison.
 `scaling.inc` supplies fixture polymorphic activation with pinned kind tags.
 The actual stream and field macros retain native encoding/decoding behavior.
 Clang MS extensions/delayed templates and a two-byte WCHAR profile are explicit.
-The fixture avoids system-width wchar string functions under `-fshort-wchar`.
-Native map helpers necessarily copy strings through `char_traits`. The platform
-adapter provides two-byte `wmemcpy`/`wmemmove`/`wmemset` raw-memory operations
+Native helpers and literal action names use `char_traits` under `-fshort-wchar`.
+The platform adapter provides two-byte `wcslen`/`wmemcpy`/`wmemmove`/`wmemset` operations
 instead of the host libc's four-byte wchar ABI. These are storage adapters,
 not serialization algorithms; native field macros and streams are unmodified.
 
@@ -37,7 +36,12 @@ not the complete production C++ RA classes, KTL/PAL qualification, a native
 handler trace test, or interoperability with the SF 11.8.121.4 qualification
 binaries. Neither runtime nor Federation compatibility follows from it.
 
-The C++ producer independently constructs expected values and emits 179 inputs.
+The C++ producer independently constructs expected values and emits 181 inputs.
+`closed-get-lsn-reply` sends a base `ReplicaReplyMessageBody` with Dropped
+state and no derived scope. The native reader also decodes both producers'
+base-only bodies as `GetLSNReplyMessageBody` and checks default deactivation
+information and the base extent. `missing-get-lsn-reply` carries NotFound
+and the actual derived scope. Both cases include truncation rejection.
 Configured failover adds default/rich ChangeConfiguration and legacy
 ChangeConfigurationReply bodies plus both literal action headers.
 The request reuses ConfigurationMessageBody; the reply adds the two-field
@@ -50,8 +54,8 @@ Healthy three-member admission adds three-element-vector cases for
 DoReconfiguration, Activate and DoReconfigurationReply. A separately initialized
 third descriptor is appended to the rich native/Rust bodies; these are synthetic
 codec fixtures, not a native handler trace or live membership proof.
-The maintained gate covers 85 types/257 fields, 183 bundle files and 55 actual
-native truncation rejections, retaining the prior 173-case failover gate,
+The maintained gate covers 85 types/257 fields, 185 bundle files and 57 actual
+native truncation rejections, retaining the prior 179-case and 173-case failover gates,
 172-case three-member gate
 and all prior 169 LFUM cases.
 Live-session LFUM adds empty/rich/deleted-only metadata bodies, a bodyless

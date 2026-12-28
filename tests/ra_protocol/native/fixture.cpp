@@ -371,6 +371,27 @@ int main(int argc,char** argv) {
         c=0; rich(lsn_reply,c);
         run(mode,dir,"rich-get-lsn-reply",lsn_reply);
         reject_truncated(lsn_reply);
+        ReplicaReplyMessageBody closed_lsn;
+        closed_lsn.replica_.replicaId_=41;
+        closed_lsn.replica_.instanceId_=7;
+        closed_lsn.replica_.state_=Enum(3);
+        run(mode,dir,"closed-get-lsn-reply",closed_lsn);
+        reject_truncated(closed_lsn);
+        // The closed sender uses the base type, but the receiving RA always
+        // reads GetLSNReplyMessageBody. Verify the missing scope's defaults.
+        auto closed_bytes=read_file(dir/"closed-get-lsn-reply.bin");
+        GetLSNReplyMessageBody received_lsn;
+        // Object header padding is not canonical; check extent and decoded fields.
+        if(closed_bytes.size()!=encode(closed_lsn).size() || !decode(closed_bytes,received_lsn) ||
+           !(static_cast<const ReplicaReplyMessageBody&>(received_lsn)==closed_lsn) ||
+           !(received_lsn.deactivationInfo_==ReplicaDeactivationInfo{}))
+            throw std::runtime_error("closed GetLSNReply base/derived mismatch");
+        GetLSNReplyMessageBody missing_lsn;
+        missing_lsn.replica_.replicaId_=42;
+        missing_lsn.replica_.instanceId_=8;
+        missing_lsn.errorCode_.value_=Enum(static_cast<LONG>(0x80071cf0U));
+        run(mode,dir,"missing-get-lsn-reply",missing_lsn);
+        reject_truncated(missing_lsn);
         ConfigurationMessageBody change;
         run(mode,dir,"default-change-configuration",change);
         c=0; rich(change,c);
@@ -632,7 +653,7 @@ int main(int argc,char** argv) {
         PToPHeader rejected_ptop;
         if(decode(bad,rejected_ptop)) throw std::runtime_error("native accepted truncated PToP");
         ++native_truncation_rejections;
-        if(native_truncation_rejections!=55)
+        if(native_truncation_rejections!=57)
             throw std::runtime_error("native truncation coverage mismatch");
         std::cout << "native rejects " << native_truncation_rejections << " truncations OK\n";
         return 0;

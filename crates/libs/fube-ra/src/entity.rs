@@ -501,6 +501,10 @@ enum Kind {
     GetLfum {
         upload: u64,
     },
+    MissingGetLsn {
+        source: NodeInstance,
+        generation: GenerationHeader,
+    },
     GetLsn {
         source: NodeInstance,
         generation: GenerationHeader,
@@ -640,6 +644,7 @@ impl Kind {
         matches!(
             self,
             Self::HostingServiceTypeStatus
+                | Self::MissingGetLsn { .. }
                 | Self::CaptureServiceTypeStatus
                 | Self::CleanupServiceTypeStatus
                 | Self::ServiceTypeStatusReply { .. }
@@ -1445,6 +1450,14 @@ impl Executor {
         bytes: fubst::Result<Vec<u8>>,
         view: &mut View,
     ) -> Result<Ticket> {
+        // The lock orders absence against the first Create. Never consume an
+        // entity/worker slot for a query on a cleaned-up FT.
+        let kind = match kind {
+            Kind::GetLsn { source, generation } if !view.entities.contains_key(&entity) => {
+                Kind::MissingGetLsn { source, generation }
+            }
+            other => other,
+        };
         // Add may report a closed replica then return StaleRequest. Lifecycle
         // commands may release, clear warnings, report health, schedule FM work
         // and reply. Bounds are checked again before any persistence/effects.
@@ -1496,14 +1509,13 @@ impl Executor {
             return Err(Failure::Capacity);
         }
         let new_entity = !node_work && !view.entities.contains_key(&entity);
-        if new_entity && matches!(kind, Kind::ReportFault) {
+        if new_entity && matches!(kind, Kind::ReportFault | Kind::GetLsnReply { .. }) {
             return completed(view, Disposition::IgnoredStale);
         }
         if new_entity
             && matches!(
                 kind,
                 Kind::AddReplica { .. }
-                    | Kind::GetLsn { .. }
                     | Kind::RemoveReplica { .. }
                     | Kind::DoReconfiguration { .. }
                     | Kind::Deactivate { .. }
@@ -1718,6 +1730,18 @@ fn finish_node(shared: &Shared, work: Submission, admission: &Admission) {
         Ok(vec![])
     } else {
         match &work.kind {
+            Kind::MissingGetLsn { source, generation } => swap::inactive_get_lsn(
+                &work.bytes,
+                source,
+                generation,
+                None,
+                admission,
+                &view.peers,
+            )
+            .map(|reply| {
+                disposition = reply.disposition;
+                reply.effects
+            }),
             Kind::HostingServiceTypeStatus => from_slice::<(ServiceType, u64, bool)>(&work.bytes)
                 .map_err(|_| Failure::Admission("invalid Hosting type status"))
                 .and_then(|(id, sequence, enabled)| {
@@ -1913,7 +1937,7 @@ fn finish_node(shared: &Shared, work: Submission, admission: &Admission) {
             for effect in effects {
                 view.effects.push_back(Dispatched {
                     operation: work.id,
-                    entity: [0; 16],
+                    entity: work.entity,
                     effect,
                 });
             }

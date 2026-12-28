@@ -406,7 +406,7 @@ repairs after redirection and fails over to the rebuilt replica; it remains
 routing/repair evidence, not live differing-history selection qualification.
 
 This reuses existing wire contracts and adds no schema/action. The maintained
-native-stream gate remains 179 cases/55 native truncation rejections, not full
+native-stream gate covers 181 cases/57 native truncation rejections, not full
 native C++ handler/Federation interoperability. Sixty-four is a model/resource
 bound, not 64-process qualification. Multi-loss or interrupted transition recovery,
 node/FM restart, data-loss exchange and persisted
@@ -480,8 +480,8 @@ and verifies continuing acknowledged writes and independently joined cleanup.
 Separate 4/4 minimum, 4/2 and 5/3 quorum-loss, and further-loss-during-removal
 cases reject unsafe progress without weakening write quorum.
 
-No new native schema/action is introduced: the source-stream gate remains
-179 cases/55 native truncation rejections. This is source-derived model/process
+No new native schema/action is introduced: the source-stream gate covers
+181 cases/57 native truncation rejections. This is source-derived model/process
 and native-stream/schema-adapter evidence, not full original C++ handler or
 Federation interoperability. Multi-loss repair, automatic
 restart, broader interrupted-transition recovery, resize and FM restart are
@@ -696,7 +696,7 @@ continued writes, then fail over to a rebuilt replica and repair that later
 Primary loss. The 4/3 cases also acknowledge a write while the fresh Idle's
 build reply is held, then recopy that continued data into the old Primary's
 fresh replacement. Shutdown independently joins cleanup.
-Native-stream qualification remains 179 cases; this is not
+Native-stream qualification covers 181 cases; this is not
 native C++ handler/Federation interoperability, generic interrupted-copy recovery,
 automatic restart, resize or durable/node/FM recovery.
 

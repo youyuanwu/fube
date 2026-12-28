@@ -4,8 +4,6 @@ use fube_core::protocol::NativeProxyFlags;
 use fube_core::protocol::STATE_CHANGED_ON_DATA_LOSS;
 use std::time::Instant;
 
-const GET_LSN_NOT_FOUND: i64 = 0x8007_1cf0_u32 as i32 as i64;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SwapStage {
     Demote,
@@ -440,6 +438,91 @@ fn validate_failover(body: &Configuration, state: &EntityState) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// A closed FT remembers its own identity and PC. Only CC advances; the
+/// reply uses the requester's instance even if our tombstone is newer.
+pub(super) fn inactive_get_lsn(
+    bytes: &[u8],
+    source: &NodeInstance,
+    generation: &GenerationHeader,
+    current: Option<&EntityState>,
+    admission: &Admission,
+    peers: &[NodeInstance],
+) -> Result<Transition> {
+    peer::admit(
+        source,
+        generation,
+        admission,
+        peers.iter().find(|p| *p == source),
+    )?;
+    if !admission.owner_ready || !admission.node_open {
+        return Ok(Transition::ignored(Disposition::IgnoredNotReady));
+    }
+    if generation.number.older_than(&admission.generation) {
+        return Ok(Transition::ignored(Disposition::IgnoredStale));
+    }
+    let request: GetLsn = from_slice(bytes).map_err(|_| Failure::Admission("invalid GetLSN"))?;
+    if request.unit.id.guid.0 == FM_SERVICE_ID
+        || request.unit.id != request.unit.consistency.id
+        || request.replica.node != admission.local_node
+        || request.replica.id < 0
+        || request.replica.instance < 0
+        || !request.service.stateful
+        || request.service.persisted
+        || request.service.group
+        || request.service.partitions != 1
+        || !valid_stateful_sizes(&request.service)
+        || request.unit.target != request.service.target
+        || request.unit.minimum != request.service.minimum
+    {
+        return Err(Failure::Unsupported(
+            "expected local volatile GetLSN target",
+        ));
+    }
+    let mut reply = GetLsnReply {
+        replica: AddInstanceReply {
+            unit: request.unit,
+            replica: request.replica,
+            error: GET_LSN_NOT_FOUND,
+        },
+        deactivation: ReplicaDeactivationInfo::default(),
+    };
+    let update = if let Some(current) = current {
+        if current.body.service != request.service
+            || current.body.unit.consistency != reply.replica.unit.consistency
+        {
+            return Err(Failure::Unsupported(
+                "closed GetLSN service update is gated",
+            ));
+        }
+        let mut state = current.clone();
+        Arc::make_mut(&mut state.body).unit.current = reply.replica.unit.current;
+        if state.body.replica.id == reply.replica.replica.id {
+            reply.replica = AddInstanceReply {
+                unit: state.body.unit.clone(),
+                replica: Replica {
+                    node: admission.local_node.clone(),
+                    id: state.body.replica.id,
+                    instance: reply.replica.replica.instance,
+                    state: NativeReplicaState::Dropped,
+                    ..Replica::default()
+                },
+                error: 0,
+            };
+        }
+        Update::Durable(state)
+    } else {
+        Update::None
+    };
+    Ok(Transition {
+        update,
+        effects: vec![Effect::PeerGetLsnReply {
+            target: source.clone(),
+            body: Box::new(reply),
+        }],
+        disposition: Disposition::Applied,
+    })
 }
 
 fn progress_query(
@@ -1234,7 +1317,7 @@ fn advance_get_lsn(state: &mut EntityState, config: &NativeConfig) -> Result<()>
         .chain(
             swap.remote_progress
                 .iter()
-                .filter(|p| p.replica.error == 0)
+                .filter(|p| p.replica.error == 0 && !p.is_closed())
                 .map(|p| (p.replica.replica.clone(), p.deactivation.clone())),
         )
         .collect();
@@ -1418,6 +1501,11 @@ pub(super) fn transition(
     config: &NativeConfig,
     peers: &[NodeInstance],
 ) -> Result<Transition> {
+    if let Kind::GetLsn { source, generation } = &work.kind {
+        if current.is_none_or(|s| s.phase == Phase::Closed) {
+            return inactive_get_lsn(&work.bytes, source, generation, current, admission, peers);
+        }
+    }
     let Some(current) = current else {
         return Ok(Transition::ignored(Disposition::IgnoredNotReady));
     };
@@ -1705,7 +1793,7 @@ pub(super) fn transition(
             if !generation(source, peer, header, admission)? {
                 return stale();
             }
-            let body: GetLsnReply =
+            let mut body: GetLsnReply =
                 from_slice(&work.bytes).map_err(|_| Failure::Admission("invalid GetLSNReply"))?;
             let Some(swap) = current
                 .swap
@@ -1715,34 +1803,62 @@ pub(super) fn transition(
                 return stale();
             };
             let expected = replica(&swap.body, peer)?;
-            let unknown = !swap.failover
-                && body.replica.error == GET_LSN_NOT_FOUND
-                && body.deactivation
-                    == (ReplicaDeactivationInfo {
-                        epoch: Epoch::default(),
-                        catchup_lsn: -2,
-                    });
             // A survivor reports its own PC, not the candidate's requested PC.
             let mut reported_unit = body.replica.unit.clone();
             reported_unit.previous = swap.body.unit.previous;
             if reported_unit != swap.body.unit
-                || (body.replica.error != 0 && !unknown)
                 || !expected.up
                 || expected.current_role != NativeReplicaRole::Secondary
-                || !same_replica(&body.replica.replica, expected)
-                || (!unknown
-                    && (body.replica.replica.first_lsn < 0
-                        || body.replica.replica.last_lsn < 0
-                        || body.deactivation.epoch.data_loss != swap.body.unit.previous.data_loss
-                        || swap.body.unit.previous.older_than(body.deactivation.epoch)
-                        || body.deactivation.catchup_lsn < 0))
+                || swap
+                    .remote_progress
+                    .iter()
+                    .any(|r| r.replica.replica.node == *peer)
             {
                 return stale();
             }
-            if swap
-                .remote_progress
-                .iter()
-                .any(|r| r.replica.replica.node == *peer)
+            let remote = &body.replica.replica;
+            let identity = Replica {
+                node: expected.node.clone(),
+                id: expected.id,
+                instance: expected.instance,
+                ..Replica::default()
+            };
+            if body.is_closed() {
+                if *remote
+                    != (Replica {
+                        state: NativeReplicaState::Dropped,
+                        ..identity
+                    })
+                    || body.deactivation != ReplicaDeactivationInfo::default()
+                {
+                    return stale();
+                }
+                // MarkAsDropped retains the member's roles for quorum counts.
+                let mut dropped = expected.clone();
+                dropped.up = false;
+                dropped.state = NativeReplicaState::Dropped;
+                replace(&mut state.swap.as_mut().expect("swap").body, dropped)?;
+            } else if body.replica.error == GET_LSN_NOT_FOUND && !swap.failover {
+                // The wire carries the request echo and invalid (-1) history.
+                // SetLSNToUnknown uses the dropped (-2) sentinel locally.
+                if (*remote != identity && !same_replica(remote, expected))
+                    || body.deactivation.epoch != Epoch::default()
+                    || !matches!(body.deactivation.catchup_lsn, -1 | -2)
+                {
+                    return stale();
+                }
+                body.deactivation.catchup_lsn = -2;
+                if remote.last_lsn == -1 {
+                    body.replica.replica.first_lsn = -2;
+                    body.replica.replica.last_lsn = -2;
+                }
+            } else if body.replica.error != 0
+                || !same_replica(remote, expected)
+                || remote.first_lsn < 0
+                || remote.last_lsn < 0
+                || body.deactivation.epoch.data_loss != swap.body.unit.previous.data_loss
+                || swap.body.unit.previous.older_than(body.deactivation.epoch)
+                || body.deactivation.catchup_lsn < 0
             {
                 return stale();
             }

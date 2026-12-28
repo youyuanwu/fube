@@ -17,6 +17,28 @@ fn generation_owner(high: u64, low: u64) -> [u8; 16] {
 }
 
 #[test]
+fn only_closed_get_lsn_success_may_omit_the_deactivation_scope() {
+    let mut reply = GetLsnReply::default();
+    for (error, state) in [
+        (0, NativeReplicaState::Ready),
+        (GET_LSN_NOT_FOUND, NativeReplicaState::Dropped),
+        (0, NativeReplicaState::Dropped),
+    ] {
+        reply.replica.error = error;
+        reply.replica.replica.state = state;
+        let base = to_vec(&reply.replica).unwrap();
+        let wire = to_vec(&reply).unwrap();
+        if error == 0 && state == NativeReplicaState::Dropped {
+            assert_eq!(wire, base);
+        } else {
+            assert_ne!(wire, base);
+            assert!(from_slice::<GetLsnReply>(&base).is_err());
+        }
+        assert_eq!(from_slice::<GetLsnReply>(&wire).unwrap(), reply);
+    }
+}
+
+#[test]
 fn change_configuration_preserves_native_configuration_and_unit_reply_schemas() {
     use fubst::serde::ObjectArray;
     let request = support::rich_request();

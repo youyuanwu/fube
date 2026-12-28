@@ -1089,6 +1089,51 @@ fn typed_dispatch_rejects_unknown_tags_mismatched_kinds_and_missing_derived_scop
 }
 
 #[test]
+fn optional_derived_only_defaults_when_the_entire_scope_is_absent() {
+    #[derive(Debug, Serialize, Deserialize, PartialEq)]
+    struct Base {
+        n: i64,
+    }
+    #[derive(Debug, Serialize, Deserialize, PartialEq)]
+    struct Versioned {
+        base: Inline<Base>,
+        extra: OptionalDerived<Base>,
+    }
+    #[derive(Serialize)]
+    struct Extended<T> {
+        base: Inline<Base>,
+        extra: Derived<T>,
+    }
+
+    let base = || Base { n: 4 };
+    for extra in [None, Some(base())] {
+        let expected = if extra.is_some() {
+            to_vec(&Extended {
+                base: Inline(base()),
+                extra: Derived(base()),
+            })
+            .unwrap()
+        } else {
+            to_vec(&base()).unwrap()
+        };
+        let value = Versioned {
+            base: Inline(base()),
+            extra: OptionalDerived(extra),
+        };
+        assert_eq!(to_vec(&value).unwrap(), expected);
+        assert_eq!(from_slice::<Versioned>(&expected).unwrap(), value);
+        for end in 0..expected.len() {
+            assert!(from_slice::<Versioned>(&expected[..end]).is_err());
+        }
+    }
+    let empty = Extended {
+        base: Inline(base()),
+        extra: Derived(Empty {}),
+    };
+    assert!(from_slice::<Versioned>(&to_vec(&empty).unwrap()).is_err());
+}
+
+#[test]
 fn trailing_fields_distinguish_absence_null_and_invalid_present_data() {
     #[derive(Debug, Serialize, Deserialize, PartialEq)]
     struct Versioned {

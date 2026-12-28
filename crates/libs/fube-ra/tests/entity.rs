@@ -20,6 +20,8 @@ use tokio::sync::oneshot;
 const WAIT: Duration = Duration::from_secs(3);
 #[path = "entity/fault.rs"]
 mod fault;
+#[path = "entity/get_lsn.rs"]
+mod get_lsn;
 mod standby;
 
 struct Gate {
@@ -12983,6 +12985,9 @@ async fn planned_swap_uses_timed_read_quorums_and_history_without_failover_redir
         "catchup-capability",
         "unknown",
         "unknown-no-quorum",
+        "missing",
+        "closed",
+        "closed-no-quorum",
     ] {
         let (store, executor, hooks) = setup(WAIT).await;
         active_configured_survivor(&executor, 3, 2).await;
@@ -13026,7 +13031,7 @@ async fn planned_swap_uses_timed_read_quorums_and_history_without_failover_redir
             .unwrap()
             .deactivation
             .clone();
-        if !matches!(case, "no-quorum" | "unknown-no-quorum") {
+        if !case.ends_with("no-quorum") {
             run(
                 &executor,
                 failover_progress(&intent, &intent.replicas.0[0], history.clone(), last),
@@ -13040,7 +13045,39 @@ async fn planned_swap_uses_timed_read_quorums_and_history_without_failover_redir
                 .iter()
                 .any(|e| matches!(e, Effect::UpdateConfiguration { .. })));
         }
-        if matches!(case, "unknown" | "unknown-no-quorum") {
+        if matches!(case, "missing" | "closed" | "closed-no-quorum") {
+            let member = &intent.replicas.0[2];
+            let mut reply = GetLsnReply {
+                replica: AddInstanceReply {
+                    unit: intent.unit.clone(),
+                    replica: Replica {
+                        node: member.node.clone(),
+                        id: member.id,
+                        instance: member.instance,
+                        ..Default::default()
+                    },
+                    error: GET_LSN_NOT_FOUND,
+                },
+                ..Default::default()
+            };
+            if case != "missing" {
+                reply.replica.error = 0;
+                reply.replica.unit.previous = Epoch::default();
+                reply.replica.replica.state = NativeReplicaState::Dropped;
+            }
+            let command = |body| Command::GetLsnReply {
+                source: member.node.clone(),
+                generation: generation_header(7),
+                body: Box::new(body),
+            };
+            let mut stale = reply.clone();
+            stale.replica.replica.instance -= 1;
+            assert_eq!(
+                run(&executor, command(stale)).await,
+                Disposition::IgnoredStale
+            );
+            assert_eq!(run(&executor, command(reply)).await, Disposition::Applied);
+        } else if matches!(case, "unknown" | "unknown-no-quorum") {
             run(
                 &executor,
                 Command::GetLsnReply {
@@ -13084,7 +13121,7 @@ async fn planned_swap_uses_timed_read_quorums_and_history_without_failover_redir
             .await;
         }
         let actions = effects(&executor);
-        if matches!(case, "no-quorum" | "unknown-no-quorum") {
+        if case.ends_with("no-quorum") {
             assert_eq!(
                 state(&executor).swap.as_ref().unwrap().stage,
                 SwapStage::GetLsn
@@ -13098,7 +13135,17 @@ async fn planned_swap_uses_timed_read_quorums_and_history_without_failover_redir
             assert_eq!(catchup.local.node, admission().local_node);
             assert_eq!(catchup.local.last_lsn, last);
             assert!(state(&executor).swap.as_ref().unwrap().change.is_none());
-            if matches!(case, "delayed" | "catchup-capability" | "unknown") {
+            if case == "closed" {
+                let dropped = catchup_replica(&actions, &intent.replicas.0[2].node);
+                assert!(!dropped.up && dropped.state == NativeReplicaState::Dropped);
+                assert!(!actions
+                    .iter()
+                    .any(|e| matches!(e, Effect::PeerDeactivate { .. })));
+            }
+            if matches!(
+                case,
+                "delayed" | "catchup-capability" | "unknown" | "missing"
+            ) {
                 assert!(actions.iter().any(|e| matches!(e,
                     Effect::PeerDeactivate { body, .. } if body.force
                         && body.deactivation == ReplicaDeactivationInfo::default())));

@@ -484,7 +484,7 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 |---|---|---|
 | R1. [Startup and reporting](#r1-startup-and-replica-reporting) | Shared RA and configured startup transport support empty and closed volatile inventory. The model adds persisted StandBy and InDrop singletons, activation, registration, reopen and close retries. Launchers still bootstrap fresh-empty. | Extend to persisted Hosting/RAP execution and live Node admission. Separate node readiness, upload completion and serving authority. |
 | R2. [RAP faults](#r2-rap-faults) | One-way `RAReportFault` reaches the live RA from the owned application session. Stateless and volatile Primary callbacks exercise Drop and Abort. | Persisted transient faults require Restart, not Drop. Keep persisted execution gated until Hosting/RAP reopen is qualified. |
-| R3. Replica lifecycle | [Peer handling](../../crates/libs/fube-ra/src/peer.rs) and [progress queries](../../crates/libs/fube-ra/src/swap.rs) cover bounded live identities. | Port missing/closed FT handling, replacement and close races. For closed `GetLSN`, distinguish the same replica (Dropped with the requested instance) from a different replica (NotFound), per `ReconfigurationAgent.cpp:2419–2491`. Verify the base-only reply wire variant. Preserve tombstones and fence late completions. |
+| R3. Replica lifecycle | [R3a](#r3a-missing-and-closed-getlsn) handles missing and closed `GetLSN` targets, including the base-only reply. | Extend closed FT handling to other peer actions, replacement and close races. Preserve tombstones and fence late completions. |
 | R4. Reconfiguration | Live swaps and failover exist, but not general supersession, phase-0 abort or `DatalossReport`. | Port demotion abort and cancel-catch-up retry (`FailoverUnit.cpp:2552–2564`), RAP cancellation and access-revocation handling. Preserve previous/current quorum, epoch and writer fences. Retry `DatalossReport` until the data-loss version advances (`FailoverUnit.cpp:3470–3484,3774`); do not invent an ACK. |
 | R5. [Durable restart](#8-restart-protocol-and-safety-boundary) | Store durability does not load or reconcile a running RA. | Port `LocalStorageInitializer` and load fixups: closed/volatile replicas become Dropped; open persisted replicas become Down under the fresh node incarnation. Qualify persisted RAP reopen separately from explicit volatile rebuild. Never restore saved access or adopt an old host. |
 | R6. Remaining RA dependencies | [Generation admission](../../crates/libs/fube-ra/src/generation.rs) excludes FMM. Upgrade, notification and operational handlers remain incomplete. | Qualify independent owner readiness, generations and uploads; application/fabric upgrade and cancellation with Hosting; partition notifications; client queries/faults, health and resource reporting. Test each RA endpoint against its own contract, not an FM implementation. |
@@ -740,6 +740,38 @@ The stateless case holds the original IPC messages to deliver the fault
 before the Open reply; the Primary uses the normal inbox. See
 `Test.StateMachine.Close.cpp:315–349,386–395,466–480`. This is not
 `ClientReportFaultRequest` or a native interoperability qualification.
+
+#### R3a. Missing and closed GetLSN
+
+The [RA responder](../../crates/libs/fube-ra/src/swap.rs) follows
+`ReconfigurationAgent.cpp:2419–2491,3547–3576` for the ordinary-FM
+volatile singleton-partition profile. The configured peer, target node
+incarnation, partition, service sizes and generation must still match.
+An older current epoch cannot rewrite a tombstone.
+
+| Local record | Work before replying | Peer response |
+|---|---|---|
+| Absent | Reserve bounded node work without creating a worker or writing a record. | Echo the requested FT and replica with `NotFound` and default deactivation information (`000:-1`). |
+| Closed, different replica ID | Commit the requested current epoch only. | Same `NotFound` echo, not a deletion of the never-created replica. |
+| Closed, same replica ID | Same epoch commit; retain local replica instance, previous epoch, deletion and report state. | Success with local node, requested instance, None/None roles, Dropped **Up** and no LSNs. The native constructor defaults to Up; this is not a `ReplicaUp` report. |
+
+The last case sends the base `ReplicaReplyMessageBody` without a derived
+scope. The [codec](../../crates/libs/fube-ra/src/protocol/configuration.rs)
+defaults an absent scope only for Dropped success. A present but malformed
+scope is not absence. The [native oracle](../../tests/ra_protocol/README.md)
+checks that the native derived reader accepts this base-only body in both
+directions. This is stream/schema evidence, not a native RA process trace.
+
+The candidate preserves the configuration roles of a confirmed Dropped
+member, marks it Down and excludes it from progress. Planned handoff
+normalizes a `NotFound` echo to unknown progress, not confirmed deletion.
+Neither result contributes a read vote or shrinks the quorum denominator.
+The existing planned restart path handles unknown progress; general
+failover restart on `NotFound` remains gated. See `FailoverUnit.cpp:519–621,2970–3008`,
+`Replica.cpp:308–314,406–419` and
+`Test.StateMachine.GetLsn.cpp:155–175`. The [store cases](../../crates/libs/fube-ra/tests/entity/get_lsn.rs)
+and [peer loopback](../../crates/libs/fube-node/src/control/controlled/tests.rs)
+cover veto, retry, stale epochs, identity and missing-FT routing.
 
 #### Action inventory and ownership
 

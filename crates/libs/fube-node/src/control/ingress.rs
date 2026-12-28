@@ -494,8 +494,12 @@ impl Ingress {
                 self.description(&body.configuration.unit, &body.configuration.service)?;
                 node.continue_swap_from_peer(body, source, &generation)
             }
-            wire::PeerIncoming::GetLsn(payload) => {
+            wire::PeerIncoming::GetLsn(payload) if self.profile.peer_replicas() => {
                 let (body, generation) = payload.into_parts()?;
+                self.description(&body.unit, &body.service)?;
+                if body.replica.node != self.local.node {
+                    return Err("GetLSN target is not this node incarnation".into());
+                }
                 node.get_lsn_from_peer(body, source, &generation)
             }
             wire::PeerIncoming::GetLsnReply(payload) => {

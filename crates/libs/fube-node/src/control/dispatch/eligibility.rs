@@ -3,6 +3,22 @@ use crate::local::Node;
 use fube_ra::{entity as ra, protocol::NativeReplicaRole};
 
 pub(super) fn peer_obsolete(node: &Node, reply: &ra::Dispatched) -> bool {
+    if let ra::Effect::PeerGetLsnReply { body, .. } = &reply.effect {
+        let missing = body.replica.error == fube_ra::protocol::GET_LSN_NOT_FOUND;
+        if missing || body.is_closed() {
+            let snapshot = node.snapshot(reply.entity);
+            return snapshot.fenced
+                || match snapshot.committed {
+                    None => !missing,
+                    Some(state) => {
+                        state.phase != ra::Phase::Closed
+                            || state.body.unit.current != body.replica.unit.current
+                            || (state.body.replica.id == body.replica.replica.id)
+                                != body.is_closed()
+                    }
+                };
+        }
+    }
     let swap_unit = match &reply.effect {
         ra::Effect::PeerContinueSwap { body, .. } => Some(&body.configuration.unit),
         ra::Effect::PeerGetLsn { body, .. } => Some(&body.unit),
@@ -11,17 +27,16 @@ pub(super) fn peer_obsolete(node: &Node, reply: &ra::Dispatched) -> bool {
     };
     if let Some(unit) = swap_unit {
         let snapshot = node.snapshot(reply.entity);
-        if snapshot.fenced
-            || snapshot.committed.is_none_or(|s| {
-                s.phase != ra::Phase::Ready
-                    || (s.swap.is_none() && s.progress_query.is_none())
-                    || s.body.unit.current != unit.current
-                    || (matches!(reply.effect, ra::Effect::PeerGetLsn { .. })
-                        && s.swap
-                            .as_ref()
-                            .is_none_or(|swap| swap.stage != ra::SwapStage::GetLsn))
-            })
-        {
+        if snapshot.fenced || snapshot.committed.is_none_or(|s| {
+            s.phase != ra::Phase::Ready
+                || (s.swap.is_none() && s.progress_query.is_none())
+                || s.body.unit.current != unit.current
+                || matches!(&reply.effect, ra::Effect::PeerGetLsn { target, .. }
+                if s.swap.as_ref().is_none_or(|swap| {
+                    swap.stage != ra::SwapStage::GetLsn
+                        || swap.remote_progress.iter().any(|p| p.replica.replica.node == *target)
+                }))
+        }) {
             return true;
         }
     }

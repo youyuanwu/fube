@@ -1717,13 +1717,20 @@ impl Node {
         source: &NodeInstance,
         generation: &GenerationHeader,
     ) -> Result<u64> {
-        if !self.ra.is_peer(source)
+        if !(self.peer_profile() || self.fm_primary_profile())
+            || !self.ra.is_peer(source)
             || generation.for_fm_replica
+            || self
+                .selected
+                .as_ref()
+                .is_some_and(|b| b.unit.id != body.unit.id)
             || self
                 .ra
                 .snapshot(body.unit.id.guid.0)
                 .committed
-                .is_none_or(|s| s.swap.is_none() && s.reconfiguration.is_none())
+                .is_some_and(|s| {
+                    s.phase == ra::Phase::Ready && s.swap.is_none() && s.reconfiguration.is_none()
+                })
         {
             return Err(Error::Unsupported);
         }
