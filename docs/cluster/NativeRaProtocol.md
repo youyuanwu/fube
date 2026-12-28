@@ -876,7 +876,10 @@ Transient=2; explicit conversion follows native `FaultType::FromPublicAPI`.
 Representing Invalid does not admit a report: runtime rejects it before fault
 stage creation or coalescing, including after a prior Permanent report.
 Fault retry payload ownership, duplicate coalescing, Permanent supersession and
-the original generation/lease fences remain unchanged.
+the original generation/lease fences remain unchanged. The owned Hosting
+session now delivers [one-way RAP faults](RustRaPort.md#r2-rap-faults)
+to the serialized RA lifecycle handler. This local action does not add an
+FM or peer factory. Persisted Restart remains gated.
 
 Runtime health-report state fields use shared
 [`NativeHealthState`](../../crates/libs/fube-core/src/protocol/health.rs):

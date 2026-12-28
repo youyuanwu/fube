@@ -618,18 +618,6 @@ impl Executor {
     }
 }
 
-fn completed(view: &mut View, disposition: Disposition) -> Result<Ticket> {
-    let id = view
-        .stats
-        .accepted
-        .checked_add(1)
-        .ok_or(Failure::Capacity)?;
-    view.stats.accepted = id;
-    view.stats.succeeded += 1;
-    let (_, receiver) = watch::channel(Status::Complete(Ok(disposition)));
-    Ok(Ticket { id, receiver })
-}
-
 fn encoded(body: &ReplicaUp) -> Result<Vec<u8>> {
     to_vec(body).map_err(|_| Failure::Admission("invalid ReplicaUp shape"))
 }

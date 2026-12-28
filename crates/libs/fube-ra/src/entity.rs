@@ -459,6 +459,8 @@ pub enum Command {
     },
     Registered(Box<RegistrationCompletion>),
     CompleteClose(Box<CloseCompletion>),
+    /// One-way RAP report, not the client ReportFault request.
+    ReportFault(Box<ProxyFault>),
     HostDown(Box<HostDown>),
     /// Trusted local lifecycle authorization, not an FM network request.
     CloseLocal {
@@ -613,6 +615,7 @@ enum Kind {
     },
     Registered,
     CompleteClose,
+    ReportFault,
     HostDown,
     LocalClose,
     HostingRegistered,
@@ -929,6 +932,19 @@ struct View {
     notification: notification::Coordinator,
     node: node_coordination::Coordinator,
 }
+
+fn completed(view: &mut View, disposition: Disposition) -> Result<Ticket> {
+    let id = view
+        .stats
+        .accepted
+        .checked_add(1)
+        .ok_or(Failure::Capacity)?;
+    view.stats.accepted = id;
+    view.stats.succeeded += 1;
+    let (_, receiver) = watch::channel(Status::Complete(Ok(disposition)));
+    Ok(Ticket { id, receiver })
+}
+
 struct Shared {
     local_node: NodeInstance,
     node_open: bool,
@@ -1369,6 +1385,7 @@ impl Executor {
             Command::CompleteClose(body) => {
                 (body.unit.id.guid.0, Kind::CompleteClose, to_vec(&body))
             }
+            Command::ReportFault(body) => (body.unit.guid.0, Kind::ReportFault, to_vec(&body)),
             Command::HostDown(body) => (body.unit.guid.0, Kind::HostDown, to_vec(&body)),
             Command::CloseLocal { unit, mode } => (
                 unit.guid.0,
@@ -1479,6 +1496,9 @@ impl Executor {
             return Err(Failure::Capacity);
         }
         let new_entity = !node_work && !view.entities.contains_key(&entity);
+        if new_entity && matches!(kind, Kind::ReportFault) {
+            return completed(view, Disposition::IgnoredStale);
+        }
         if new_entity
             && matches!(
                 kind,

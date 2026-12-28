@@ -187,6 +187,7 @@ enum Work {
     PeerReply(Arc<CreateReplicaReply>, NodeInstance, GenerationHeader),
     Status(ServiceType, u64, bool),
     Load(Box<ReportLoad>),
+    Fault(Box<ra::ProxyFault>),
     Description(Box<ra::ServiceDescriptionCompletion>),
     Add(Arc<AddInstance>, NodeInstance, GenerationHeader),
     StatefulOpen(Arc<AddInstance>),
@@ -2337,6 +2338,7 @@ impl Node {
                 enabled: *enabled,
             },
             Work::Load(body) => ra::Command::ReportLoad(body.clone()),
+            Work::Fault(body) => ra::Command::ReportFault(body.clone()),
             Work::Description(body) => ra::Command::CompleteServiceDescription(body.clone()),
             Work::StatefulOpen(body) => ra::Command::OpenLocalStateful(Box::new((**body).clone())),
             Work::PrimaryOpen(body) => ra::Command::OpenLocalPrimary(Box::new((**body).clone())),
@@ -2494,7 +2496,7 @@ impl Node {
         match front.ticket.as_ref().unwrap().observation() {
             ra::TicketObservation::OwnerLost => return Err(Error::OwnerLost),
             ra::TicketObservation::Status(ra::Status::Complete(result)) => {
-                // Rejected native control owns no acquired registration offer.
+                // Rejected native control and faults own no registration offer.
                 // Surface failure without stranding unrelated cleanup callbacks.
                 if let Err(error) = &result {
                     if (front.work.native_control()
@@ -2504,7 +2506,8 @@ impl Node {
                         ))
                         || matches!(
                             front.work,
-                            Work::PeerIdle(..)
+                            Work::Fault(..)
+                                | Work::PeerIdle(..)
                                 | Work::PeerCreate(..)
                                 | Work::PeerReply(..)
                                 | Work::BuildIdle(..)
@@ -3378,7 +3381,7 @@ impl Node {
         {
             return Err(Error::Protocol);
         }
-        let work = proxy.into_work()?;
+        let work = proxy.into_work(registration.acquisition)?;
         // The original runtime replies only after disposal/final release.
         // Failed Open and successful Close keep separate Applied lineage.
         let closed = matches!(&work, Work::Closed(event) if event.error == 0

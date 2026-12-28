@@ -50,6 +50,17 @@ pub struct CloseCompletion {
     pub replica: Replica,
     pub error: i64,
 }
+/// Normalized RAReportFault. The local adapter supplies the runtime acquisition,
+/// never the sender. Native IPC staleness deliberately ignores the FT epoch.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProxyFault {
+    pub unit: PartitionId,
+    pub node: NodeInstance,
+    pub replica: i64,
+    pub instance: i64,
+    pub fault: NativeFaultType,
+    pub acquisition: u64,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostDown {
     pub unit: PartitionId,
@@ -597,6 +608,15 @@ pub(super) fn primary_existing(
     add_existing(work, current, body)
 }
 
+fn close_transition(current: &EntityState, mode: CloseMode, token: u64) -> Transition {
+    let mut state = current.clone();
+    let mut effects = Vec::new();
+    if !start_close(&mut state, mode, token, &mut effects) {
+        return Transition::ignored(Disposition::IgnoredPending);
+    }
+    changed(state, effects, true)
+}
+
 pub(super) fn transition(
     work: &Submission,
     current: Option<&EntityState>,
@@ -605,6 +625,43 @@ pub(super) fn transition(
 ) -> Result<Transition> {
     let invalid = |_| Failure::Admission("invalid native lifecycle payload");
     match &work.kind {
+        Kind::ReportFault => {
+            let event: ProxyFault = from_slice(&work.bytes).map_err(invalid)?;
+            if !admission.owner_ready || !admission.node_open {
+                return Ok(Transition::ignored(Disposition::IgnoredNotReady));
+            }
+            let Some(current) = current else {
+                return Ok(Transition::ignored(Disposition::IgnoredStale));
+            };
+            let local = &current.body.replica;
+            if current.phase == Phase::Closed
+                || !local.up
+                || event.unit != current.body.unit.id
+                || event.node != local.node
+                || event.replica != local.id
+                || event.instance != local.instance
+                || current
+                    .runtime
+                    .as_ref()
+                    .is_none_or(|r| r.acquisition != event.acquisition)
+            {
+                return Ok(Transition::ignored(Disposition::IgnoredStale));
+            }
+            if current.phase == Phase::Closing {
+                return Ok(Transition::ignored(Disposition::IgnoredPending));
+            }
+            let mode = match event.fault {
+                NativeFaultType::Permanent => CloseMode::Abort,
+                NativeFaultType::Transient if current.body.service.persisted => {
+                    return Err(Failure::Unsupported(
+                        "persisted ReportFault requires Restart",
+                    ));
+                }
+                NativeFaultType::Transient => CloseMode::Drop,
+                _ => return Ok(Transition::ignored(Disposition::IgnoredStale)),
+            };
+            Ok(close_transition(current, mode, work.id))
+        }
         Kind::LocalClose => {
             let request = LocalCloseRequest::decode(&work.bytes)?;
             let mode = match request.mode {
@@ -625,12 +682,7 @@ pub(super) fn transition(
                     "local-only or unopened peer Abort is gated",
                 ));
             }
-            let mut state = current.clone();
-            let mut effects = Vec::new();
-            if !start_close(&mut state, mode, work.id, &mut effects) {
-                return Ok(Transition::ignored(Disposition::IgnoredPending));
-            }
-            Ok(changed(state, effects, true))
+            Ok(close_transition(current, mode, work.id))
         }
         Kind::Remove { source, generation } | Kind::DeleteReplica { source, generation } => {
             admit(source, generation, admission)?;

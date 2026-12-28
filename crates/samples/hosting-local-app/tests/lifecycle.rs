@@ -2322,6 +2322,140 @@ async fn production_reply_adapter_rejects_malformed_and_foreign_session_without_
 }
 
 #[tokio::test]
+async fn actual_primary_report_fault_retires_the_volatile_replica_without_host_loss() {
+    for (fault, flags, callback) in [
+        ("transient", NativeProxyFlags::DROP, "LOCAL_CALLBACK close"),
+        ("permanent", NativeProxyFlags::ABORT, "LOCAL_CALLBACK abort"),
+    ] {
+        let fixture = Fixture::fm_primary();
+        let (mut node, store) = fixture.node(&format!("--report-fault {fault}")).await;
+        until(&mut node, |n| n.package_registration().registered).await;
+        let mut request = body(&node);
+        request.unit.current.configuration = (1 << 32) + 5;
+        node.add_primary_from_fm(
+            request.clone(),
+            &admission().fm_source,
+            &GenerationHeader {
+                number: admission().generation,
+                for_fm_replica: false,
+            },
+        )
+        .unwrap();
+        let id = request.unit.id.guid.0;
+        until(&mut node, |n| {
+            n.snapshot(id)
+                .committed
+                .is_some_and(|s| s.phase == ra::Phase::Ready)
+        })
+        .await;
+        let address = primary_endpoint(&node);
+        primary_ready(&mut node, &address).await;
+        assert_eq!(
+            primary_request(&address, "fault\n").await,
+            "OK fault sent\n"
+        );
+        assert_eq!(node.snapshot(id).committed.unwrap().phase, ra::Phase::Ready);
+        let effects = until(&mut node, |n| {
+            n.instance_disposal().is_some() && count(n, "LOCAL_DISPOSE complete") == 1
+        })
+        .await;
+        assert!(effects.iter().any(|r| matches!(&r.dispatch.effect,
+            ra::Effect::Close { flags: sent, .. } if *sent == flags)));
+        assert_eq!(count(&node, callback), 1);
+        let closed = node.snapshot(id).committed.unwrap();
+        assert_eq!(closed.phase, ra::Phase::Closed);
+        assert_eq!(closed.fm_stage, ra::FmStage::ReplicaDropped);
+        assert!(!closed.local_deleted);
+        assert_eq!(node.retained_usage(), 0);
+        assert!(!resource(&node)
+            .with_file_name("local-provider.resource")
+            .exists());
+        assert!(
+            node.activation()
+                .session_status()
+                .unwrap()
+                .unwrap()
+                .connected
+        );
+        cleanup(&mut node, &store).await;
+    }
+}
+
+#[tokio::test]
+async fn actual_partition_report_fault_closes_only_the_instance_and_reports_dropped() {
+    for (fault, flags, callback) in [
+        ("transient", NativeProxyFlags::DROP, "LOCAL_CALLBACK close"),
+        ("permanent", NativeProxyFlags::ABORT, "LOCAL_CALLBACK abort"),
+    ] {
+        let fixture = Fixture::new();
+        let (mut node, store) = fixture.node(&format!("--report-fault {fault}")).await;
+        until(&mut node, |n| n.package_registration().registered).await;
+        let b = body(&node);
+        node.qualification_hold_replies(true);
+        node.add(b.clone()).unwrap();
+        until(&mut node, |n| count(n, "LOCAL_CALLBACK fault sent") == 1).await;
+        // Let the real runtime finish Open before sending Close. Deliver the
+        // original fault first while RA still has Open pending.
+        let lease = node.activation().host_lease().unwrap();
+        let mut inputs = vec![];
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while inputs.len() < 2 {
+                if let Some(input) = lease.take_lifecycle_reply() {
+                    inputs.push(input);
+                } else {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(inputs[0].action().unwrap(), "RAReportFault");
+        assert_eq!(inputs[1].action().unwrap(), "ReplicaOpenReply");
+        for input in inputs {
+            node.qualification_ingress(input).unwrap();
+            node.drive().unwrap();
+        }
+        node.qualification_hold_replies(false);
+        let effects = until(&mut node, |n| {
+            n.instance_disposal().is_some() && count(n, "LOCAL_DISPOSE complete") == 1
+        })
+        .await;
+        assert!(effects.iter().any(|r| matches!(&r.dispatch.effect,
+            ra::Effect::Close { flags: sent, .. } if *sent == flags)));
+        assert!(!effects
+            .iter()
+            .any(|r| matches!(r.dispatch.effect, ra::Effect::Reply(_))));
+        assert_eq!(count(&node, callback), 1);
+        assert_eq!(
+            count(&node, "LOCAL_CALLBACK abort") + count(&node, "LOCAL_CALLBACK close"),
+            1
+        );
+        assert_eq!(node.retained_usage(), 0);
+        assert!(!resource(&node).exists());
+        assert!(
+            node.activation()
+                .session_status()
+                .unwrap()
+                .unwrap()
+                .connected
+        );
+        let state = node.snapshot(b.unit.id.guid.0).committed.unwrap();
+        assert_eq!(state.phase, ra::Phase::Closed);
+        assert_eq!(state.fm_stage, ra::FmStage::ReplicaDropped);
+        node.fm_work(fube_node::local::FmWork::RetryReport(b.unit.id.clone()))
+            .unwrap();
+        until(&mut node, |n| {
+            n.external_pending().iter().any(|d| {
+                matches!(&d.effect, ra::Effect::ReplicaUp(report)
+                if report.dropped.0.len() == 1 && report.dropped.0[0].unit.id == b.unit.id)
+            })
+        })
+        .await;
+        cleanup(&mut node, &store).await;
+    }
+}
+
+#[tokio::test]
 async fn actual_ra_opens_empty_endpoint_and_close_releases_exact_use_not_host() {
     let fixture = Fixture::new();
     let (mut node, store) = fixture.node("").await;

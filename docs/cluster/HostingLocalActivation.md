@@ -12,7 +12,8 @@ that source. See [Hosting design](RustHosting.md) and
 The separate [stage-two FM composition](MinimalFmCluster.md#node-wide-coordination-stage-2)
 now carries native node intent, service-description updates and public load
 reports through the original local session. Actor-12 admission includes
-ProxyUpdateServiceDescriptionReply/RAPReportLoad; registration-only owners still
+`ProxyUpdateServiceDescriptionReply`, `RAPReportLoad` and
+[one-way `RAReportFault`](RustRaPort.md#r2-rap-faults); registration-only owners still
 reject lifecycle sends. This does not enable reconfiguration, FMM, multi-FT
 deployment, new data-engine hooks or recovered serving.
 

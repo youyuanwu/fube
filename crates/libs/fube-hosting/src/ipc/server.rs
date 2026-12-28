@@ -80,6 +80,7 @@ impl Incoming {
                     | "ReplicatorUpdateEpochAndGetStatusReply"
                     | "ProxyReplicaEndpointUpdated"
                     | "RAPReportLoad"
+                    | "RAReportFault"
             ) {
                 return Err(Error::Protocol("unsupported semantic RAP input"));
             }

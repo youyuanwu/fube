@@ -483,7 +483,7 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 | Order | RA work and current gap | Required behavior and evidence |
 |---|---|---|
 | R1. [Startup and reporting](#r1-startup-and-replica-reporting) | Shared RA and configured startup transport support empty and closed volatile inventory. The model adds persisted StandBy and InDrop singletons, activation, registration, reopen and close retries. Launchers still bootstrap fresh-empty. | Extend to persisted Hosting/RAP execution and live Node admission. Separate node readiness, upload completion and serving authority. |
-| R2. RAP faults | [Hosting intake](../../crates/libs/fube-hosting/src/ipc/server.rs) does not admit RAP `ReportFault`. Host loss is not a substitute. | Follow `ReconfigurationAgent.cpp:3742–3773`: ignore a fault during pending close; permanent selects Abort, transient selects Drop for volatile or Restart for persisted. Exercise real callbacks, retry and reporting. Gate persisted execution until reopen is supported; never substitute volatile Drop. |
+| R2. [RAP faults](#r2-rap-faults) | One-way `RAReportFault` reaches the live RA from the owned application session. Stateless and volatile Primary callbacks exercise Drop and Abort. | Persisted transient faults require Restart, not Drop. Keep persisted execution gated until Hosting/RAP reopen is qualified. |
 | R3. Replica lifecycle | [Peer handling](../../crates/libs/fube-ra/src/peer.rs) and [progress queries](../../crates/libs/fube-ra/src/swap.rs) cover bounded live identities. | Port missing/closed FT handling, replacement and close races. For closed `GetLSN`, distinguish the same replica (Dropped with the requested instance) from a different replica (NotFound), per `ReconfigurationAgent.cpp:2419–2491`. Verify the base-only reply wire variant. Preserve tombstones and fence late completions. |
 | R4. Reconfiguration | Live swaps and failover exist, but not general supersession, phase-0 abort or `DatalossReport`. | Port demotion abort and cancel-catch-up retry (`FailoverUnit.cpp:2552–2564`), RAP cancellation and access-revocation handling. Preserve previous/current quorum, epoch and writer fences. Retry `DatalossReport` until the data-loss version advances (`FailoverUnit.cpp:3470–3484,3774`); do not invent an ACK. |
 | R5. [Durable restart](#8-restart-protocol-and-safety-boundary) | Store durability does not load or reconcile a running RA. | Port `LocalStorageInitializer` and load fixups: closed/volatile replicas become Dropped; open persisted replicas become Down under the fresh node incarnation. Qualify persisted RAP reopen separately from explicit volatile rebuild. Never restore saved access or adopt an old host. |
@@ -704,6 +704,42 @@ Preserve these native rules as the profile expands:
    and [dispatch](ExternalRaDispatch.md) together. Until then reject unsupported
    batches before transfer. R1 alone enables neither deployed restart nor
    persisted reopen.
+
+#### R2. RAP faults
+
+**Implemented for the live volatile profile.** [Hosting](../../crates/libs/fube-hosting/src/ipc/server.rs)
+accepts actor 12 `RAReportFault` only as one-way traffic.
+[Node](../../crates/libs/fube-node/src/local/rap_intake.rs) decodes the
+FT, local replica, native fault and activity, checks the original session
+and host/runtime, and binds the command to the current registration
+acquisition. Activity is diagnostic, not authority or an ACK token.
+
+The [RA lifecycle handler](../../crates/libs/fube-ra/src/lifecycle.rs)
+rechecks the acquisition, node incarnation, FT and exact replica ID and
+instance inside the serialized FT job. This profile rejects mismatched
+identities rather than asserting on a newer instance. As in
+`infrastructure.FailoverUnitEntityTraits.cpp:281–391`, a fault can arrive
+while Open is pending or after the epoch advances. Missing, closed, Down
+or closing replicas and invalid or unknown fault codes cause no close.
+In particular, a retry cannot override an in-progress Delete.
+
+`ReconfigurationAgent.cpp:3742–3773` selects non-force Abort for permanent
+faults and Drop for transient volatile faults. The existing commit, RAP
+close retry, usage release and terminal reporting paths apply. No fault
+reply, host termination, FM placement or automatic rebuild is implied.
+Local-only stateful owners retain their existing reporting boundary.
+Persisted transient faults require Restart; the live executor does not
+admit persisted replicas and must not substitute Drop.
+
+The [executor cases](../../crates/libs/fube-ra/tests/entity/fault.rs)
+cover identity, store veto, duplicate and delete races, close retry and
+FM/peer reporting. The [owned-process cases](../../crates/samples/hosting-local-app/tests/lifecycle.rs)
+use actual partition callbacks during stateless Open and from a serving
+volatile FM Primary. They check disposal and continued host connectivity.
+The stateless case holds the original IPC messages to deliver the fault
+before the Open reply; the Primary uses the normal inbox. See
+`Test.StateMachine.Close.cpp:315–349,386–395,466–480`. This is not
+`ClientReportFaultRequest` or a native interoperability qualification.
 
 #### Action inventory and ownership
 

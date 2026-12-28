@@ -18,6 +18,8 @@ use std::{
 use tokio::sync::oneshot;
 
 const WAIT: Duration = Duration::from_secs(3);
+#[path = "entity/fault.rs"]
+mod fault;
 mod standby;
 
 struct Gate {

@@ -4,11 +4,11 @@
 //! Scalar enums and ErrorCode values are LONG64; unknown values are retained.
 //! ErrorCode diagnostic strings are not serialized. No Federation routing.
 pub use fube_core::protocol::{
-    NativeApi, NativeApiDescription, NativeApiName, NativeInterfaceName, NativeMoveCost,
-    NativePartitionKind, NativePlacementPolicyType, NativeProxyFlags, NativeReplicaRole,
-    NativeReplicaState, NativeReplicatorOperation, NativeServiceCorrelationScheme,
-    NativeServiceLoadMetricWeight, NativeServiceOperation, NativeServicePackageActivationMode,
-    NativeUpgradeType, NativeUriHostType, NativeUriType,
+    NativeApi, NativeApiDescription, NativeApiName, NativeFaultType, NativeInterfaceName,
+    NativeMoveCost, NativePartitionKind, NativePlacementPolicyType, NativeProxyFlags,
+    NativeReplicaRole, NativeReplicaState, NativeReplicatorOperation,
+    NativeServiceCorrelationScheme, NativeServiceLoadMetricWeight, NativeServiceOperation,
+    NativeServicePackageActivationMode, NativeUpgradeType, NativeUriHostType, NativeUriType,
 };
 use fubst::serde::{ByteArray, Derived, Guid, Inline, NativeEnum, ObjectArray, Pointer};
 use furpc::{

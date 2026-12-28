@@ -1526,6 +1526,7 @@ async fn malformed_actor15_and_unsupported_profiles_fail_closed() {
         (7, "ReportHealth", vec![], true),
         (7, "RegisterFabricRuntimeRequest", vec![], true),
         (12, "RAPReportLoad", vec![], true),
+        (12, "RAReportFault", vec![], true),
         (12, "UnknownRapMethod", vec![], false),
     ] {
         let server = server(LOCAL_LEASE_DURATION);
