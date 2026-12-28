@@ -221,6 +221,12 @@ The opt-in [R5b path](RustRaPort.md#r5b-bound-restart-and-node-incarnation)
 uses one additional P1 record (`ra/node/v1`, `incarnation`) for the local
 high-water mark and surviving FM binding. It counts against store limits,
 not the FT count. No SQLite schema change or automatic migration is involved.
+[R5d](RustRaPort.md#r5d-reserved-stateless-rejoin) temporarily adds a second
+record in that namespace, `handoff`, containing the session ID, expected
+node record and exact fixed FT bytes (if present). Both the value and the
+snapshot must fit P1 budgets. The successor checks the complete snapshot
+and deletes the grant under exclusive ownership before registration.
+An unconsumed grant blocks another reservation. It does not authorize adoption.
 
 [`sqlite.rs`](../../crates/libs/fube-ra-store/src/sqlite.rs) configures and queries
 effective **WAL + synchronous=FULL** on the sole writer before any successful

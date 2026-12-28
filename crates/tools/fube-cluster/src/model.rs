@@ -522,8 +522,11 @@ impl Catalog {
         }
     }
 
-    #[cfg(test)]
-    pub fn replica(&self, id: &wire::PartitionId, node: &wire::NodeInstance) -> Option<&Replica> {
+    pub(crate) fn replica(
+        &self,
+        id: &wire::PartitionId,
+        node: &wire::NodeInstance,
+    ) -> Option<&Replica> {
         self.units
             .get(&partition_key(id))?
             .replicas

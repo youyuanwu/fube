@@ -144,7 +144,9 @@ not native disk migration or a durable outbox. The separate
 for startup reporting without restoring the running executor. On a
 [bound SQLite restart](RustRaPort.md#r5b-bound-restart-and-node-incarnation)
 the node incarnation commits before FT fixups, not as part of an FT or
-native wire message.
+native wire message. The [stateless child handoff](RustRaPort.md#r5d-reserved-stateless-rejoin)
+is the only path that seeds a replacement executor from that snapshot. It
+retains the closed instance and deletion fence, not live runtime authority.
 Accepted RAP Open replies/opening host-down select persistent Update;
 registration retry/adoption (including terminal lookup failure) is memory-only
 as selected by native source. Requested version, usage and the node ledger are

@@ -14,7 +14,9 @@ use tokio::task::JoinHandle;
 
 impl Launch {
     pub(crate) fn ra_path(&self) -> PathBuf {
-        self.directory.join("ra.sqlite")
+        self.directory
+            .with_file_name(format!("node{}", self.placement))
+            .join("ra.sqlite")
     }
 
     pub(crate) fn ra_binding(&self) -> RestartBinding {
@@ -51,6 +53,7 @@ impl Load {
 #[derive(Default)]
 pub(crate) struct RaStores {
     loads: BTreeMap<usize, Load>,
+    transferring: std::collections::BTreeSet<usize>,
 }
 
 impl RaStores {
@@ -173,6 +176,9 @@ impl Cluster {
             .ra_stores
             .as_mut()
             .ok_or("SQLite RA was not provisioned")?;
+        if stores.transferring.contains(&index) {
+            return Err("restart reservation already handed off".into());
+        }
         let load = stores.loads.entry(index).or_insert_with(|| {
             Load::Pending(tokio::spawn(async move {
                 let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).map_err(err)?;
@@ -192,5 +198,82 @@ impl Cluster {
             }))
         });
         Ok(&load.resolve().await?.1)
+    }
+
+    pub(super) async fn restart_prepared_ra(&mut self, node: u8) -> Result<Value> {
+        let index = self.node_index(node)?;
+        let (original, _) = self.fenced_ra_owner(index)?;
+        let policy = self
+            .manager
+            .ledger
+            .catalog
+            .nodes
+            .get(&crate::model::node_key(&original.node))
+            .ok_or("missing canonical NodeDown")?;
+        if policy.instance != original.node
+            || policy.is_up
+            || policy.state_removed
+            || !policy.activated
+            || policy.activation_intent.is_some()
+        {
+            return Err("RA handoff requires a settled, activated predecessor policy".into());
+        }
+        let generation = original.generation.clone();
+        let stores = self
+            .ra_stores
+            .as_mut()
+            .ok_or("SQLite RA was not provisioned")?;
+        let Some(Load::Finished(loaded)) = stores.loads.get(&index) else {
+            return Err("complete prepare_ra_restart before infrastructure restart".into());
+        };
+        let (store, model) = loaded.as_ref().as_ref().map_err(Clone::clone)?;
+        let mut launch = self
+            .manager
+            .ledger
+            .prepare_restart_at(index, Some(model.local_node().instance))?;
+        launch.generation = generation;
+        let failure = self
+            .manager
+            .ledger
+            .node_failures
+            .iter()
+            .find(|failure| {
+                failure.index == index
+                    && Some(&failure.receipt)
+                        == self.manager.ledger.placements[index].node_down.as_ref()
+            })
+            .ok_or("missing confirmed RA predecessor")?;
+        let inventory = crate::fm::RestartInventory::new(
+            failure,
+            self.manager.ledger.placements[index]
+                .restart_inventory
+                .as_ref(),
+            &launch.node,
+            model.stateless_tombstone().map_err(err)?,
+        )?;
+        if !stores.transferring.insert(index) {
+            return Err("restart reservation already handed off".into());
+        }
+        // From here cancellation cannot grant a second process the same slot.
+        model
+            .stage_stateless_restart(
+                uuid::Uuid::parse_str(&launch.session)
+                    .map_err(err)?
+                    .as_u128(),
+            )
+            .await
+            .map_err(err)?;
+        if !store.close().await.map_err(err)?.is_clean() {
+            return Err("RA store handoff did not drain cleanly".into());
+        }
+        self.manager
+            .install_restart(index, launch, Some(inventory))
+            .await?;
+        self.processes[index].take();
+        self.spawn(index).await?;
+        let stores = self.ra_stores.as_mut().unwrap();
+        stores.loads.remove(&index);
+        stores.transferring.remove(&index);
+        self.finish_node_infrastructure(index).await
     }
 }

@@ -109,8 +109,9 @@ async fn run_owned(launch: &mut Launch) -> Result<()> {
         .await
         .map_err(err)??
         .ok_or("owner vanished before admission")?;
-    let durable = match admission {
+    let mut durable = match admission {
         NodeControl::Admit {} => None,
+        NodeControl::ResumeSqliteRa {} if launch.profile == ServiceProfile::Stateless => None,
         NodeControl::AdmitSqliteRa {} if launch.profile == ServiceProfile::Stateless => Some(
             launch
                 .ra_binding()
@@ -128,11 +129,40 @@ async fn run_owned(launch: &mut Launch) -> Result<()> {
     let fabric = FabricVersionInstance::native_default();
     let up = NodeUp::fresh_stateless(launch.name(), "fube-cluster-local".into(), address, fabric)
         .map_err(err)?;
-    let (ack, generation) = targets
-        .bootstrap_fresh(&launch.fm, &up, Instant::now() + Duration::from_secs(20))
+    let settings = ra::Settings {
+        max_outstanding: 32,
+        remote_replica_progress_query_wait_ms: launch.remote_replica_progress_query_wait_ms,
+        max_service_types: 1,
+        notification_batch_count: 1,
+        notification_batch_bytes: LIMIT,
+        max_queued_bytes: 2 * 1024 * 1024,
+        ..ra::Settings::default()
+    };
+    let until = Instant::now() + Duration::from_secs(20);
+    enum Startup {
+        Recovered(fube_node::local::StatelessStartup),
+        Fresh(NodeUpAck, GenerationHeader),
+    }
+    let startup = if matches!(admission, NodeControl::ResumeSqliteRa {}) {
+        let (startup, store) = fube_node::local::StatelessStartup::bootstrap(
+            &mut targets,
+            launch.ra_binding(),
+            &launch.ra_path(),
+            uuid::Uuid::parse_str(&launch.session)
+                .map_err(err)?
+                .as_u128(),
+            up.node.clone(),
+            settings.clone(),
+            until,
+        )
         .await?;
-    // No RA/Hosting/process authority exists until BOTH native semantic
-    // bootstrap exchanges completed for this original session.
+        durable = Some(store);
+        Startup::Recovered(startup)
+    } else {
+        let (ack, generation) = targets.bootstrap_fresh(&launch.fm, &up, until).await?;
+        Startup::Fresh(ack, generation)
+    };
+    // Hosting starts only after NodeUp and the final inventory reply.
     private_dir(&launch.directory.join("hosting"))?;
     let mut options = Options::new(launch.directory.join("hosting"));
     if launch.profile.peer_replicas() || launch.profile.configured_sizes().is_some() {
@@ -160,41 +190,31 @@ async fn run_owned(launch: &mut Launch) -> Result<()> {
             .await
             .map_err(err)?,
     });
-    let admission = ra::Admission {
-        local_node: launch.node.clone(),
-        fm_source: launch.fm.clone(),
-        generation: launch.generation.number.clone(),
-        owner_ready: true,
-        node_open: true,
-        node_activated: true,
-        fabric_upgrading: false,
-    };
     write_json(
         &launch.directory.join("activation-acquired.json"),
         &serde_json::json!({"deployment":launch.deployment,"session":launch.session,
             "node_pid":std::process::id()}),
     )?;
-    let mut node = Node::new(
-        Activation::new(options).map_err(err)?,
-        store.clone(),
-        admission,
-        ra::Settings {
-            max_outstanding: 32,
-            remote_replica_progress_query_wait_ms: launch.remote_replica_progress_query_wait_ms,
-            max_service_types: 1,
-            notification_batch_count: 1,
-            notification_batch_bytes: LIMIT,
-            max_queued_bytes: 2 * 1024 * 1024,
-            ..ra::Settings::default()
-        },
-    )
-    .map_err(err)?;
-    if !launch.peers.is_empty() {
-        node.bind_peers(launch.peers.iter().map(|p| p.node.clone()).collect())
+    let activation = Activation::new(options).map_err(err)?;
+    let mut node = match startup {
+        Startup::Recovered(recovered) => recovered.into_node(activation).map_err(err)?,
+        Startup::Fresh(ack, generation) => {
+            let node = Node::new(
+                activation,
+                store.clone(),
+                launch.ra_binding().initial_admission(),
+                settings,
+            )
             .map_err(err)?;
-    }
-    node.apply_fresh_node_up_ack(&ack, &generation)
-        .map_err(err)?;
+            if !launch.peers.is_empty() {
+                node.bind_peers(launch.peers.iter().map(|p| p.node.clone()).collect())
+                    .map_err(err)?;
+            }
+            node.apply_fresh_node_up_ack(&ack, &generation)
+                .map_err(err)?;
+            node
+        }
+    };
     let mut adapter = Adapter::default();
     let mut arguments = if (launch.profile.peer_replicas()
         || launch.profile.configured_sizes().is_some())

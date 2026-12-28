@@ -170,6 +170,15 @@ impl Manager {
             .update_only(|ledger| ledger.prepare_node_restart(index))
             .await?;
         launch.generation = self.children[index].generation();
+        self.install_restart(index, launch, None).await
+    }
+
+    async fn install_restart(
+        &mut self,
+        index: usize,
+        launch: Launch,
+        inventory: Option<crate::fm::RestartInventory>,
+    ) -> Result<Launch> {
         let previous = self.children[index].launch.node.clone();
         self.targets
             .replace_after_fencing(
@@ -183,8 +192,12 @@ impl Manager {
                 wire::deadline(),
             )
             .await?;
-        self.update_only(|ledger| ledger.install_node_restart(index, launch.clone()))
-            .await?;
+        self.update_only(|ledger| {
+            ledger.install_node_restart(index, launch.clone())?;
+            ledger.placements[index].restart_inventory = inventory;
+            Ok(())
+        })
+        .await?;
         self.children[index] = Connection {
             launch: launch.clone(),
             node_pid: 0,
@@ -488,7 +501,12 @@ impl Cluster {
 
     pub(crate) async fn restart_node_owned(&mut self, node: u8, restore: bool) -> Result<Value> {
         if self.ra_stores.is_some() {
-            return Err("durable RA reporting cannot use fresh-empty Node restart".into());
+            if restore {
+                return Err(
+                    "durable RA restart requires explicit infrastructure-only intent".into(),
+                );
+            }
+            return self.restart_prepared_ra(node).await;
         }
         let index = self.node_index(node)?;
         if !restore

@@ -2,6 +2,115 @@ use super::*;
 use crate::profile::{NodeDownReceipt, Peer};
 use fube_ra::protocol::{NativeReplicaRole, NativeReplicaState};
 
+/// One closed stateless slot on an explicitly fenced successor. A deleted
+/// tombstone still contributes to NodeUp but has no ReplicaUp entry.
+#[derive(Clone)]
+pub(crate) struct RestartInventory {
+    pub(crate) tombstone: Option<Box<AddInstance>>,
+    predecessor: NodeInstance,
+    deleted: bool,
+}
+
+impl RestartInventory {
+    pub(crate) fn new(
+        failure: &NodeFailure,
+        prior: Option<&Self>,
+        successor: &NodeInstance,
+        slot: Option<(&AddInstance, bool)>,
+    ) -> Result<Self> {
+        if failure.receipt.node.id != successor.id
+            || failure.receipt.node.instance >= successor.instance
+            || failure.replacement.is_some()
+        {
+            return Err("stale RA restart predecessor".into());
+        }
+        // A second restart before a rebuild has no new creation in the FM
+        // ledger. The last admitted tombstone still owns that deleted slot.
+        let previous = failure
+            .body
+            .as_ref()
+            .or_else(|| prior?.tombstone.as_deref());
+        let tombstone = match (previous, slot) {
+            (None, None) if failure.desired == Desired::Absent => None,
+            (Some(previous), Some((fixed, deleted))) => {
+                let mut expected = previous.clone();
+                expected.replica = dropped_replica(&previous.replica);
+                expected.replica.node = successor.clone();
+                if previous.service.stateful
+                    || previous.replica.node != failure.receipt.node
+                    || &expected != fixed
+                    || deleted != (failure.desired == Desired::Absent)
+                {
+                    return Err("recovered FT does not match the fenced stateless lifetime".into());
+                }
+                Some(Box::new(expected))
+            }
+            _ => return Err("recovered FT presence differs from the fenced placement".into()),
+        };
+        Ok(Self {
+            tombstone,
+            predecessor: failure.receipt.node.clone(),
+            deleted: failure.desired == Desired::Absent,
+        })
+    }
+
+    fn dropped(&self) -> Option<&AddInstance> {
+        self.tombstone.as_deref().filter(|_| !self.deleted)
+    }
+
+    // ReplicaUpdateTask::ProcessDroppedReplica: retire the old replica and
+    // advance its Node instance in the same FM update as the upload barrier.
+    pub(crate) fn reconcile(&self, catalog: &mut crate::model::Catalog) -> Result<()> {
+        let Some(info) = self.dropped() else {
+            return Ok(());
+        };
+        let reported = &info.replica;
+        let previous = catalog
+            .replica(&info.unit.id, &self.predecessor)
+            .ok_or("missing fenced stateless replica")?;
+        if previous.description.id != reported.id
+            || previous.description.instance != reported.instance
+        {
+            return Err("restart inventory cannot retire a different replica".into());
+        }
+        catalog.edit_replica(&info.unit.id, &self.predecessor, |replica| {
+            replica.description = reported.clone();
+        })?;
+        Ok(())
+    }
+
+    pub(crate) fn reply(&self, body: &ReplicaUp) -> Result<ReplicaUp> {
+        let matches = match (self.dropped(), body.dropped.0.as_slice()) {
+            (None, []) => true,
+            (Some(expected), [info]) => {
+                info.unit == expected.unit
+                    && info.service == expected.service
+                    && !info.local_deleted
+                    && !info.report_from_primary
+                    && info.intermediate == Epoch::default()
+                    && matches!(info.replicas.0.as_slice(), [local]
+                        if local.description == expected.replica && local.intermediate_role == NativeReplicaRole::None)
+            }
+            _ => false,
+        };
+        if !body.last || body.from_fmm || !body.replicas.0.is_empty() || !matches {
+            return Err("unexpected stateless restart inventory".into());
+        }
+        // ProcessDroppedReplica appends to processed_, not the force-drop list.
+        Ok(ReplicaUp {
+            replicas: body.dropped.clone(),
+            last: true,
+            ..Default::default()
+        })
+    }
+
+    pub(crate) fn removed(&self, body: &RemoveInstanceReply) -> bool {
+        self.dropped().is_some_and(|info| {
+            body.error == 0 && body.unit == info.unit && body.replica == info.replica
+        })
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct NodeFailure {
     pub index: usize,
@@ -380,6 +489,10 @@ impl Ledger {
     }
 
     pub(crate) fn prepare_node_restart(&mut self, index: usize) -> Result<Launch> {
+        self.prepare_restart_at(index, None)
+    }
+
+    pub(crate) fn prepare_restart_at(&self, index: usize, reserved: Option<u64>) -> Result<Launch> {
         let placement = self
             .placements
             .get(index)
@@ -436,11 +549,17 @@ impl Ledger {
             .checked_add(1)
             .ok_or("restart replica identity exhausted")?;
         let mut launch = placement.launch.clone();
-        launch.node.instance = launch
-            .node
-            .instance
-            .checked_add(1)
-            .ok_or("Node incarnation exhausted")?;
+        launch.node.instance = match reserved {
+            Some(instance) if instance > launch.node.instance && !launch.profile.stateful() => {
+                instance
+            }
+            Some(_) => return Err("invalid stateless restart reservation".into()),
+            None => launch
+                .node
+                .instance
+                .checked_add(1)
+                .ok_or("Node incarnation exhausted")?,
+        };
         launch.session = uuid::Uuid::new_v4().to_string();
         launch.capability = uuid::Uuid::new_v4().to_string();
         launch.directory = launch

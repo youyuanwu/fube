@@ -7,6 +7,7 @@ fn typed_node_controls_round_trip_and_cannot_change_launch_authority() {
     for control in [
         NodeControl::Admit {},
         NodeControl::AdmitSqliteRa {},
+        NodeControl::ResumeSqliteRa {},
         NodeControl::Stop {},
         NodeControl::DialPeer {
             slot: 0,

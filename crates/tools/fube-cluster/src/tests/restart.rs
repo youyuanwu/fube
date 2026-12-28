@@ -104,6 +104,131 @@ async fn sqlite_ra_restart_requires_owned_exit_and_confirmed_down_before_loading
 }
 
 #[tokio::test]
+async fn sqlite_ra_rejoins_reserved_session_before_explicit_rebuild() {
+    let fixture = Fixture::new("sqlite-ra-rejoin");
+    let mut cluster = Cluster::new(fixture.config()).unwrap();
+    cluster.start_with_ra_store().await.unwrap();
+    let result = peer_idle_catch(async {
+        let original = cluster.manager.children[0].launch.clone();
+        cluster
+            .create_partition("create", &original.partition, 1)
+            .await?;
+        cluster
+            .wait_operation("create", Duration::from_secs(15))
+            .await?;
+        let before = cluster.status();
+        cluster.kill_node("kill", 1).await?;
+        cluster.node_down(1).await?;
+        let predecessor =
+            serde_json::from_value(cluster.status()["node_failures"][0]["predecessor"].clone())
+                .map_err(err)?;
+        let model = cluster.prepare_ra_restart(1).await?;
+        let reserved = model.local_node().clone();
+        let (ft, deleted) = model.stateless_tombstone().map_err(err)?.unwrap();
+        assert!(!deleted);
+        assert_eq!(ft.replica.state, NativeReplicaState::Dropped);
+        let ft = ft.clone();
+        let key = crate::model::node_key(&original.node);
+        cluster
+            .manager
+            .ledger
+            .catalog
+            .nodes
+            .get_mut(&key)
+            .unwrap()
+            .activated = false;
+        let refused = cluster.restart_node_infrastructure(1).await.is_err();
+        cluster
+            .manager
+            .ledger
+            .catalog
+            .nodes
+            .get_mut(&key)
+            .unwrap()
+            .activated = true;
+        assert!(refused);
+        assert_eq!(cluster.prepare_ra_restart(1).await?.local_node(), &reserved);
+        let restart = cluster
+            .execute(command("restart", "restart-node", Some(1)))
+            .await?;
+        assert_eq!(restart["replica_recovery"], "not_requested");
+        let current = cluster.status();
+        let successor = &cluster.manager.children[0].launch;
+        assert_eq!(successor.node, reserved);
+        assert_ne!(successor.session, original.session);
+        assert_ne!(successor.directory, original.directory);
+        assert_eq!(successor.ra_path(), original.ra_path());
+        assert_ne!(
+            before["nodes"][0]["node_pid"],
+            current["nodes"][0]["node_pid"]
+        );
+        assert_ne!(
+            before["nodes"][0]["app_pid"],
+            current["nodes"][0]["app_pid"]
+        );
+        assert_eq!(current["nodes"][0]["observed"], "absent");
+        let node = &cluster.manager.ledger.catalog.nodes[&crate::model::node_key(&reserved)];
+        assert_eq!(node.instance, reserved);
+        assert!(node.is_up && node.replica_uploaded);
+        let catalog = &cluster.manager.ledger.catalog;
+        assert!(catalog.replica(&ft.unit.id, &original.node).is_none());
+        assert!(
+            catalog
+                .replica(&ft.unit.id, &reserved)
+                .unwrap()
+                .flags
+                .deleted
+        );
+        assert_eq!(
+            catalog.replica(&ft.unit.id, &reserved).unwrap().description,
+            ft.replica
+        );
+        assert_eq!(
+            cluster
+                .execute(command("restart", "restart-node", Some(1)))
+                .await?,
+            restart
+        );
+        cluster
+            .rebuild_replica("rebuild", &original.partition, predecessor, 1)
+            .await?;
+        cluster
+            .wait_operation("rebuild", Duration::from_secs(15))
+            .await?;
+        assert_eq!(cluster.status()["nodes"][0]["observed"], "running");
+        cluster
+            .execute(command("delete", "delete", Some(1)))
+            .await?;
+        cluster
+            .wait_operation("delete", Duration::from_secs(15))
+            .await?;
+        cluster.stop_node("stop-deleted", 1).await?;
+        cluster.node_down(1).await?;
+        let deleted = cluster.prepare_ra_restart(1).await?;
+        assert!(deleted.registration().any_replica_found);
+        assert!(deleted.stateless_tombstone().map_err(err)?.unwrap().1);
+        assert!(deleted.local_node().instance > reserved.instance);
+        cluster.restart_node_infrastructure(1).await?;
+        assert_eq!(cluster.status()["nodes"][0]["observed"], "absent");
+        cluster.kill_node("kill-before-next-add", 1).await?;
+        cluster.node_down(1).await?;
+        let retained = cluster.prepare_ra_restart(1).await?;
+        assert!(retained.stateless_tombstone().map_err(err)?.unwrap().1);
+        cluster.restart_node_infrastructure(1).await?;
+        cluster.stop_node("stop-empty", 2).await?;
+        cluster.node_down(2).await?;
+        let next = cluster.prepare_ra_restart(2).await?.local_node().clone();
+        cluster.restart_node_infrastructure(2).await?;
+        assert_eq!(cluster.manager.children[1].launch.node, next);
+        Ok::<(), String>(())
+    })
+    .await;
+    let cleanup = cluster.shutdown().await;
+    assert_eq!(cleanup["clean"], true, "{cleanup}");
+    result.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn manual_spare_replacement_uses_public_controls_and_semantic_waits() {
     let fixture = Fixture::new("manual-spare-replacement");
     let mut config = fixture.config();
@@ -345,6 +470,67 @@ fn proof(ledger: &Ledger, index: usize) -> NodeDownReceipt {
         node_group_drained: true,
         app_group_drained: true,
     }
+}
+
+#[test]
+fn reserved_stateless_inventory_rejects_foreign_reports_and_replays_only_exact_drops() {
+    let mut ledger = ledger();
+    ledger.begin_creation(0, "create").unwrap();
+    ledger.record_node_down(0, proof(&ledger, 0)).unwrap();
+    let launch = ledger.prepare_restart_at(0, Some(500)).unwrap();
+    let failure = &ledger.node_failures[0];
+    let mut fixed = failure.body.clone().unwrap();
+    assert!(fm::RestartInventory::new(failure, None, &launch.node, None).is_err());
+    assert!(fm::RestartInventory::new(failure, None, &launch.node, Some((&fixed, false))).is_err());
+    fixed.replica = dropped_replica(&fixed.replica);
+    fixed.replica.node = launch.node.clone();
+    assert!(fm::RestartInventory::new(failure, None, &launch.node, Some((&fixed, true))).is_err());
+    let inventory =
+        fm::RestartInventory::new(failure, None, &launch.node, Some((&fixed, false))).unwrap();
+    let mut report = ReplicaUp {
+        last: true,
+        ..Default::default()
+    };
+    assert!(inventory.reply(&report).is_err());
+    report.dropped.0.push(FailoverUnitInfo {
+        service: fixed.service.clone(),
+        unit: fixed.unit.clone(),
+        replicas: ObjectArray(vec![ReplicaInfo {
+            description: fixed.replica.clone(),
+            intermediate_role: NativeReplicaRole::None,
+        }]),
+        ..Default::default()
+    });
+    for case in 0..5 {
+        let mut foreign = report.clone();
+        let info = &mut foreign.dropped.0[0];
+        match case {
+            0 => info.replicas.0[0].description.node = failure.receipt.node.clone(),
+            1 => info.replicas.0[0].description.instance += 1,
+            2 => info.unit.current.configuration += 1,
+            3 => info.service.instance += 1,
+            _ => foreign.last = false,
+        }
+        assert!(inventory.reply(&foreign).is_err(), "case {case}");
+    }
+    let mut removal = RemoveInstanceReply {
+        unit: fixed.unit,
+        replica: fixed.replica,
+        error: 0,
+    };
+    assert!(inventory.removed(&removal));
+    removal.replica.node = failure.receipt.node.clone();
+    assert!(!inventory.removed(&removal));
+    ledger.install_node_restart(0, launch).unwrap();
+    let placement = &mut ledger.placements[0];
+    placement.restart_inventory = Some(inventory);
+    placement.link_alive = true;
+    placement.bootstrap = Bootstrap::FinalUpload;
+    let reply = ledger.report(0, &report).unwrap().unwrap();
+    assert!(reply.last && reply.dropped.0.is_empty());
+    assert_eq!(reply.replicas, report.dropped);
+    ledger.placements[0].bootstrap = Bootstrap::RestartRemoval;
+    assert_eq!(ledger.report(0, &report).unwrap(), Some(reply));
 }
 
 #[test]

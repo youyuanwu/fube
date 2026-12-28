@@ -389,14 +389,18 @@ impl Manager {
                 self.update(
                     |ledger| {
                         let placement = &mut ledger.placements[index];
-                        body.validate_fresh_stateless().map_err(err)?;
-                        let expected = NodeUp::fresh_stateless(
+                        let mut expected = NodeUp::fresh_stateless(
                             placement.launch.name(),
                             "fube-cluster-local".into(),
                             address,
                             FabricVersionInstance::native_default(),
                         )
                         .map_err(err)?;
+                        if let Some(inventory) = &placement.restart_inventory {
+                            expected.any_replica_found = inventory.tombstone.is_some();
+                        } else {
+                            body.validate_fresh_stateless().map_err(err)?;
+                        }
                         if body != expected {
                             return Err(
                                 "unexpected/stale native NodeUp identity or recovery contents"
@@ -619,7 +623,14 @@ impl Manager {
                 let request = NodeRequest::replica_up_reply(&response, &generation)?;
                 actions.push(Action::send(index, &link, request)?);
                 if next.placements[index].bootstrap == Bootstrap::FinalUpload {
-                    next.placements[index].bootstrap = Bootstrap::Metadata;
+                    next.placements[index].bootstrap =
+                        if next.placements[index].restart_inventory.is_some()
+                            && !response.replicas.0.is_empty()
+                        {
+                            Bootstrap::RestartRemoval
+                        } else {
+                            Bootstrap::Metadata
+                        };
                 }
             }
             FmReport::ServiceTypeNotification(payload) => {
@@ -659,7 +670,23 @@ impl Manager {
                 if owner != Owner::Fm {
                     return Err("FMM semantic reply unsupported".into());
                 }
-                next.reply(index, body, removing)?;
+                let placement = &mut next.placements[index];
+                if removing && placement.bootstrap == Bootstrap::RestartRemoval {
+                    if !placement
+                        .restart_inventory
+                        .as_ref()
+                        .is_some_and(|inventory| inventory.removed(&body))
+                    {
+                        return Err("restart needs the exact processed RemoveInstanceReply".into());
+                    }
+                    next.catalog
+                        .edit_replica(&body.unit.id, &body.replica.node, |replica| {
+                            replica.flags.deleted = true;
+                        })?;
+                    placement.bootstrap = Bootstrap::Metadata;
+                } else {
+                    next.reply(index, body, removing)?;
+                }
             }
         }
         next.complete_service_updates();

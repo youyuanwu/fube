@@ -642,7 +642,12 @@ impl Cluster {
                 process_control::send(
                     self.processes[index].as_mut().unwrap(),
                     &launch,
-                    if self.ra_stores.is_some() {
+                    if self.manager.ledger.placements[index]
+                        .restart_inventory
+                        .is_some()
+                    {
+                        NodeControl::ResumeSqliteRa {}
+                    } else if self.ra_stores.is_some() {
                         NodeControl::AdmitSqliteRa {}
                     } else {
                         NodeControl::Admit {}

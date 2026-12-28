@@ -238,7 +238,7 @@ owner loss still prevents a clean handoff. The
 external termination, stateless recreation, Primary/Secondary data rebuild,
 repeated explicit restart, unchanged survivors and stale evidence.
 
-**SQLite RA reporting (library only).** For the stateless embedded FM,
+**SQLite RA restart (library only).** For the stateless embedded FM,
 use `Cluster::start_with_ra_store()` instead of `start()` to give each
 original RA a private SQLite store. After explicit stop or kill and
 `node_down(node)`, `prepare_ra_restart(node)` rechecks both process groups
@@ -246,8 +246,16 @@ and the FM's committed receipt before reserving a fresh incarnation and
 loading the [startup model](../../../docs/cluster/RustRaPort.md#r5c-supervisor-fenced-startup-preparation).
 This is not a dry run: it writes the reservation and FT fixups. Repeating
 the call observes the same operation. The returned model is read-only;
-no NodeUp is sent, and the old Node stays Down. This profile rejects
-fresh-empty `restart-node`. Use `shutdown()` to drain the store owners.
+no NodeUp is sent, and the old Node stays Down.
+
+After preparation, call `restart_node_infrastructure(node)` or submit the
+library `restart-node` command with a new operation ID. A new child claims
+the reserved incarnation and the original database once. It must reconcile
+the [exact initial inventory](../../../docs/cluster/RustRaPort.md#r5d-reserved-stateless-rejoin)
+before starting Hosting. Use a separate `rebuild_replica` request to create
+a replacement service instance. This profile refuses both the fresh-empty
+shortcut and the combined `restart_node` operation. Do not retry an
+interrupted transfer as a fresh launch. Use `shutdown()` to drain owners.
 
 The [transient quorum regression](src/tests/quorum.rs) pauses both Secondary
 application processes in a 3/2 replica set, verifies that an admitted write cannot

@@ -19,7 +19,7 @@ use tokio::time::Instant;
 
 mod node_lifecycle;
 mod reopen;
-pub(crate) use node_lifecycle::NodeFailure;
+pub(crate) use node_lifecycle::{NodeFailure, RestartInventory};
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -42,6 +42,7 @@ pub enum Observed {
 pub enum Bootstrap {
     NodeUp,
     FinalUpload,
+    RestartRemoval,
     Metadata,
     Admitted,
 }
@@ -70,6 +71,7 @@ pub struct Placement {
     pub profile: Option<ActualProfile>,
     pub node_description: Option<NodeDescription>,
     pub bootstrap: Bootstrap,
+    pub(crate) restart_inventory: Option<RestartInventory>,
     pub desired: Desired,
     pub observed: Observed,
     pub created: bool,
@@ -388,6 +390,7 @@ impl Placement {
             profile: None,
             node_description: None,
             bootstrap: Bootstrap::NodeUp,
+            restart_inventory: None,
             desired: Desired::Absent,
             observed: Observed::Absent,
             created: false,
@@ -488,6 +491,14 @@ impl Placement {
     ) -> Result<Option<ReplicaUp>> {
         if body.from_fmm {
             return Err("FMM upload unsupported".into());
+        }
+        if let Some(inventory) = &self.restart_inventory {
+            if matches!(
+                self.bootstrap,
+                Bootstrap::FinalUpload | Bootstrap::RestartRemoval | Bootstrap::Metadata
+            ) {
+                return inventory.reply(body).map(Some);
+            }
         }
         if self.bootstrap == Bootstrap::FinalUpload {
             if !body.last || !body.replicas.0.is_empty() || !body.dropped.0.is_empty() {
@@ -2543,6 +2554,9 @@ impl Ledger {
             self.placements[index].report(body)?
         };
         if response.is_some() && self.placements[index].bootstrap == Bootstrap::FinalUpload {
+            if let Some(inventory) = &self.placements[index].restart_inventory {
+                inventory.reconcile(&mut self.catalog)?;
+            }
             if let Some(node) = self
                 .catalog
                 .nodes

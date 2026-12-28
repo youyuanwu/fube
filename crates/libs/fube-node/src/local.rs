@@ -33,8 +33,10 @@ const RETRY: Duration = Duration::from_secs(15);
 
 mod rap_client;
 mod rap_intake;
+mod restart;
 use rap_client::RapClient;
 use rap_intake::Incoming;
+pub use restart::StatelessStartup;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
@@ -530,7 +532,7 @@ impl Node {
     }
 
     pub fn new_with_fm_authority(
-        mut activation: Activation,
+        activation: Activation,
         store: Arc<dyn KeyValueStore>,
         admission: ra::Admission,
         mut settings: ra::Settings,
@@ -545,20 +547,34 @@ impl Node {
         {
             return Err(Error::Unsupported);
         }
+        Self::limit_settings(&mut settings, activation.profile());
+        let ra = ra::Executor::new_with_fm_authority(
+            store,
+            admission.clone(),
+            settings,
+            authority.clone(),
+        )?;
+        Self::from_executor(activation, ra, admission, authority)
+    }
+
+    fn limit_settings(settings: &mut ra::Settings, profile: h::local::Profile) {
         settings.max_entities = 1;
         settings.allow_active_replica_delete = matches!(
-            activation.profile(),
+            profile,
             h::local::Profile::VolatileStatefulExternalFm { .. }
         );
         settings.max_command_bytes = settings.max_command_bytes.min(BODY);
         settings.max_effects = settings.max_effects.min(SLOTS);
         settings.max_registration_lookups = settings.max_registration_lookups.min(SLOTS);
-        let ra = Arc::new(ra::Executor::new_with_fm_authority(
-            store,
-            admission.clone(),
-            settings,
-            authority.clone(),
-        )?);
+    }
+
+    fn from_executor(
+        mut activation: Activation,
+        ra: ra::Executor,
+        admission: ra::Admission,
+        authority: Arc<dyn ra::FmAuthority>,
+    ) -> Result<Self> {
+        let ra = Arc::new(ra);
         let live = Arc::new(AtomicBool::new(true));
         activation.bind_consumer(Arc::new(Gate {
             live: live.clone(),

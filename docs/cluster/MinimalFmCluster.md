@@ -17,8 +17,8 @@ The [launcher guide](../../crates/tools/fube-cluster/README.md) defines invocati
 bounded JSON commands, independent application contact and cleanup receipts.
 It uses the production local Node/RA/Hosting/runtime, RA memory store and common
 transport engine, not simulated application activation. The separate
-[embedded SQLite RA profile](RustRaPort.md#r5c-supervisor-fenced-startup-preparation)
-qualifies fenced startup preparation only, not a CLI restart mode.
+[embedded SQLite RA profile](RustRaPort.md#r5d-reserved-stateless-rejoin)
+supports explicit stateless rejoin through the library, not the CLI.
 
 The CLI now separates FM from process supervision. `fube-cluster` owns the FM
 and Node process capabilities; `fube-fm` owns the extracted ledger, local FM store and
@@ -145,8 +145,10 @@ Federation failure detector.
 an unavailable connection from a terminated Node/application process group.
 The [FM lifecycle](../../crates/tools/fube-cluster/src/fm/node_lifecycle.rs) records
 the exact incarnation Down, then uses ordinary survivor-driven reconfiguration.
-Returning Nodes have fresh Node/runtime/replica instances, empty inventory and
+By default returning Nodes have fresh Node/runtime/replica instances, empty inventory and
 explicitly admitted [peer replacements](../../crates/tools/fube-cluster/src/node/peers.rs).
+The opt-in stateless SQLite path instead requires a fenced reservation and
+reconciles its closed FT, if any, before allowing new Hosting registration.
 RA's [peer binding and replacement admission](../../crates/libs/fube-ra/src/peer.rs)
 does not reuse old reply authority or change committed membership behind the
 reconfiguration protocol.

@@ -1712,7 +1712,8 @@ async fn supervise(
                     // This internal channel is bounded by global outstanding count
                     // AND retained-byte admission, held through actual completion.
                     let (sender, receiver) = mpsc::unbounded_channel();
-                    workers.spawn(entity_worker(shared.clone(), receiver, store.clone(), admission.clone()));
+                    let initial = lock(&shared.view).entities[&work.entity].committed.clone();
+                    workers.spawn(entity_worker(shared.clone(), receiver, store.clone(), admission.clone(), initial));
                     sender
                 });
                 if worker.send(work).is_err() { return Err(Failure::Unknown); }
@@ -2783,8 +2784,8 @@ async fn entity_worker(
     mut receiver: mpsc::UnboundedReceiver<Submission>,
     store: Arc<dyn KeyValueStore>,
     admission: Admission,
+    mut committed: Option<Arc<EntityState>>,
 ) {
-    let mut committed: Option<Arc<EntityState>> = None;
     while let Some(work) = receiver.recv().await {
         let binding = match &work.kind {
             Kind::CloseForNodeDeactivation => from_slice::<i64>(&work.bytes)

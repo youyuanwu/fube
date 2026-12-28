@@ -39,6 +39,86 @@ async fn saved_node(store: &Store) -> Record {
 }
 
 #[tokio::test]
+async fn stateless_handoff_is_single_use_and_binds_the_exact_fixed_slot() {
+    let dir = private_directory();
+    let path = dir.0.join("ra.sqlite");
+    let mut current = binding();
+    let store = current
+        .create_new(&path, StoreSettings::default())
+        .await
+        .unwrap();
+    let executor =
+        Executor::new(Arc::new(store.clone()), admission(), Settings::default()).unwrap();
+    make_ready(&executor, &body(1)).await;
+    finish(&store, &executor).await;
+    let (store, model) = restart(&current, &path, 30).await.unwrap();
+    current.local = model.local_node().clone();
+    assert!(model.stage_stateless_restart(0).await.is_err());
+    model.stage_stateless_restart(15).await.unwrap();
+    assert!(model.stage_stateless_restart(16).await.is_err());
+    let (fixed, deleted) = model.stateless_tombstone().unwrap().unwrap();
+    assert!(!deleted);
+    let expected = fixed.clone();
+    let snapshot = store
+        .submit(Request::Enumerate("ra/entity/v1".into()))
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    let Output::Snapshot(records) = &*snapshot else {
+        unreachable!()
+    };
+    let row = records[0].clone();
+    store
+        .submit(Request::Delete(row.key.clone()))
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    store.close().await.unwrap();
+    assert!(current
+        .claim_stateless(&path, 15, Settings::default())
+        .await
+        .is_err());
+    let store = Store::open_existing(
+        &path,
+        Identity {
+            deployment: current.deployment.clone(),
+            node: "04".repeat(16),
+        },
+        StoreSettings::default(),
+    )
+    .await
+    .unwrap();
+    insert(&store, row).await;
+    store.close().await.unwrap();
+    assert!(restart(&current, &path, 31).await.is_err());
+    assert!(current
+        .claim_stateless(&path, 16, Settings::default())
+        .await
+        .is_err());
+    let mut wrong = current.clone();
+    wrong.fm.generation.generation += 1;
+    assert!(wrong
+        .claim_stateless(&path, 15, Settings::default())
+        .await
+        .is_err());
+    let (store, executor) = current
+        .claim_stateless(&path, 15, Settings::default())
+        .await
+        .unwrap();
+    let state = executor.snapshot([1; 16]).committed.unwrap();
+    assert_eq!(*state.body, expected);
+    assert_eq!(state.phase, Phase::Closed);
+    assert!(state.runtime.is_none() && state.usage.is_none());
+    finish(&store, &executor).await;
+    assert!(current
+        .claim_stateless(&path, 15, Settings::default())
+        .await
+        .is_err());
+}
+
+#[tokio::test]
 async fn empty_inventory_reserves_each_incarnation_and_fences_stale_sessions() {
     let dir = private_directory();
     let path = dir.0.join("ra.sqlite");

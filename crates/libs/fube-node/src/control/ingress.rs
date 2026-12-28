@@ -204,7 +204,18 @@ impl Ingress {
 
     fn initial_target(&self, node: &Node, body: &AddInstance, deleting: bool) -> Result<()> {
         self.description(&body.unit, &body.service)?;
-        if node.snapshot(body.unit.id.guid.0).committed.is_none()
+        // A restored predecessor tombstone is not the first Add of this launch.
+        let initial = node
+            .snapshot(body.unit.id.guid.0)
+            .committed
+            .is_none_or(|state| {
+                self.profile == Profile::Stateless
+                    && state.phase == ra::Phase::Closed
+                    && state.local_deleted
+                    && state.open_token == 0
+                    && state.body.replica.instance < self.local.incarnation
+            });
+        if initial
             && (body.replica.node != self.local.node
                 || body.replica.id != self.local.replica
                 || if deleting {

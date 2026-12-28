@@ -201,6 +201,41 @@ fn mark_deleted(state: &mut EntityState) {
         state.cleanup_pending = true;
     }
 }
+pub(super) fn closed_state(body: AddInstance, deleted: bool) -> EntityState {
+    EntityState {
+        requested_version: body.service.version.clone(),
+        fm_primary: body.service.stateful,
+        primary_deactivation: body.service.stateful.then_some((Epoch::default(), -2)),
+        body: Arc::new(body),
+        peer_creation: None,
+        remote_idles: vec![],
+        reconfiguration: None,
+        swap: None,
+        progress_query: None,
+        forced_deactivation: None,
+        configuration: None,
+        intermediate_configuration: None,
+        phase: Phase::Closed,
+        open_token: 0,
+        retry_attempts: 0,
+        open_failures: 0,
+        usage: None,
+        last_retry_error: 0,
+        runtime: None,
+        close_mode: None,
+        close_token: 0,
+        local_deleted: deleted,
+        cleanup_pending: deleted,
+        close_failures: 0,
+        registration_failures: 0,
+        close_warning: false,
+        registration_warning: false,
+        fm_stage: FmStage::None,
+        report_sequence: 0,
+        service_description_pending: false,
+        registration_lookups: BTreeMap::new(),
+    }
+}
 pub(super) fn dropped_description(state: &EntityState) -> Replica {
     dropped_replica(&state.body.replica)
 }
@@ -797,51 +832,24 @@ pub(super) fn transition(
                     ));
                 }
             }
-            let mut state = current.cloned().unwrap_or_else(|| EntityState {
-                requested_version: body.service.version.clone(),
-                fm_primary: stateful,
-                primary_deactivation: stateful.then_some((Epoch::default(), -2)),
-                peer_creation: None,
-                remote_idles: vec![],
-                reconfiguration: None,
-                swap: None,
-                progress_query: None,
-                forced_deactivation: None,
-                configuration: None,
-                intermediate_configuration: None,
+            let mut state = current.cloned().unwrap_or_else(|| {
                 // TryCreateFailoverUnit constructs from ID, consistency and
                 // service, NOT the incoming previous epoch/target/minimum.
-                body: Arc::new(AddInstance {
-                    unit: FailoverUnit {
-                        id: body.unit.id.clone(),
-                        consistency: body.unit.consistency.clone(),
-                        ..FailoverUnit::default()
+                closed_state(
+                    AddInstance {
+                        unit: FailoverUnit {
+                            id: body.unit.id.clone(),
+                            consistency: body.unit.consistency.clone(),
+                            ..FailoverUnit::default()
+                        },
+                        replica: Replica {
+                            node: admission.local_node.clone(),
+                            ..Replica::default()
+                        },
+                        service: body.service.clone(),
                     },
-                    replica: Replica {
-                        node: admission.local_node.clone(),
-                        ..Replica::default()
-                    },
-                    service: body.service.clone(),
-                }),
-                phase: Phase::Closed,
-                open_token: 0,
-                retry_attempts: 0,
-                open_failures: 0,
-                usage: None,
-                last_retry_error: 0,
-                runtime: None,
-                close_mode: None,
-                close_token: 0,
-                local_deleted: false,
-                cleanup_pending: false,
-                close_failures: 0,
-                registration_failures: 0,
-                close_warning: false,
-                registration_warning: false,
-                fm_stage: FmStage::None,
-                report_sequence: 0,
-                service_description_pending: false,
-                registration_lookups: BTreeMap::new(),
+                    false,
+                )
             });
             let mut durable = current.is_none();
             // UpdateInstanceForClosedReplica executes BEFORE epoch/ID guards.

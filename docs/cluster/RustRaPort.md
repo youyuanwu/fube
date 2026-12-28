@@ -15,7 +15,7 @@ inventory upload is a different protocol.
 | Replication and reconfiguration | Real public runtime/data-replicator Open, Idle copy/build, active admission, configured Primary failover, explicit repair and supported removal supersession. [Process profiles](MinimalFmCluster.md) retain separate PC/CC quorum/history obligations and exact incarnation/retry fences. Both launchers use configurable immutable sizes and qualify [explicit spare restoration at minimum and after above-minimum Primary failover](#configurable-replica-set-sizes-plan). Repeated/reverse healthy planned transfers are qualified at 2/1 and 3/2, including every Secondary's committed activation and 3/2 transfer after completed repair. |
 | Hosting restoration | Shared Node/Hosting activates an installed-package fresh volatile host for a committed Open's registration lookup after predecessor cleanup. Successful forced cleanup is allowed; diagnostic history is bounded independently of lifetime replacements. Surviving Node/RA/store/Channels are retained; lost runtime/data is not adopted. |
 | Ordinary-FM LFUM | Generic committed inventory, separate PC/IC/CC views and independently owned uploads/retries. Real-process coverage includes stable/build/admission, repeated 3/2 failover/repair, cancelled original-Node repair copy/build, repair-Secondary deactivation, healthy fixed-3/2 handoff and 5/3 removal supersession with 3/2 refusal. Model/store coverage remains broader. See [current LFUM status](MinimalFmCluster.md#live-session-lfum-upload) and the [alignment plan](#lfum-alignment-plan). |
-| Control and recovery | [ControlledNode](ExternalRaDispatch.md) supports configured bindings and bounded live FM handover. [R5c](#r5c-supervisor-fenced-startup-preparation) loads a stateless Node's actual SQLite records under the original supervisor after confirmed NodeDown. Deployed nonempty startup, durable RA restart and independent FMM execution remain gated. Handover is not FM rebuild or RA restart. |
+| Control and recovery | [ControlledNode](ExternalRaDispatch.md) supports configured bindings and bounded live FM handover. [R5d](#r5d-reserved-stateless-rejoin) reconciles an embedded stateless Node's SQLite inventory on a replacement process before Hosting. Stateful restart, independent FMM execution and general crash recovery remain gated. Handover is not FM rebuild or RA restart. |
 
 This is the persistence and porting companion to the
 [basic pure-Rust cluster design](PureRustCluster.md). Keep the native RA's
@@ -542,7 +542,52 @@ It rejects stale receipts and an independently live app group. The result
 is read-only `StandbyDiscovery`, still awaiting `NodeUpAck`. FM continues
 to see the old Node Down. The opt-in profile refuses the existing
 fresh-empty restart shortcut. No replacement process or recovered
-registration, report, runtime or rebuild is released.
+registration, report, runtime or rebuild is released by preparation.
+
+### R5d. Reserved stateless rejoin
+
+After R5c, `restart_node_infrastructure(node)` or the library's `restart-node`
+command explicitly transfers one prepared slot. This is not the convenience
+`restart_node` operation that can request a rebuild. The supervisor rechecks
+the fence and settled activated policy, matches the fixed inventory against
+the exact predecessor in FM, and prepares a new session, capability and
+runtime directory using **the reserved incarnation**, not another increment.
+
+1. [Store handoff](../../crates/libs/fube-ra/src/restart.rs): commit a
+   one-use grant for the fresh session, bound node record and exact zero-or-one
+   fixed FT. Close the supervisor's store before starting the new child.
+   The private admission selects resume, never create. The child opens the
+   same database, checks all three inputs and commits grant deletion before
+   using the reservation. Another allocation cannot pass an outstanding
+   grant. A failed or cancelled transfer cannot be retried as a second
+   launch; orphaned grants and interrupted launches require separate recovery.
+2. [Child startup](../../crates/libs/fube-node/src/local/restart.rs): seed
+   only a closed stateless tombstone, including the deletion fence, into the
+   executor and its first worker. No registration, runtime usage or pending
+   launch is restored. Run `Targets::bootstrap_ra` over the fresh listener
+   and generation-bound link. No prior listener, saved endpoint or second
+   fresh bootstrap is used.
+3. [Scenario FM](../../crates/tools/fube-cluster/src/fm/node_lifecycle.rs):
+   require exact `NodeUp` metadata and presence, no packages, and the expected
+   final `ReplicaUp`. Empty slots and already deleted records upload no FT;
+   only the latter sets presence. If the child exits before its first Add,
+   the next preparation must match the last admitted tombstone. A reported
+   drop retains its service, epoch
+   and replica lifetime under the new node instance. Commit the canonical
+   dropped description and `replica_uploaded` before replying on the
+   **processed** list. A lost ACK can replay the same report without moving
+   the replica twice. Fresh sessions without a reservation remain empty-only.
+4. RA commits local deletion before completing the last upload and sending
+   `RemoveInstanceReply`. FM waits for that exact reply before admitting the
+   replacement profile. Only the executor that finished discovery attaches
+   to new Hosting. Rejoin leaves the service absent; an explicit
+   `rebuild-replica` can create a new instance over the deleted tombstone.
+
+See `fm/ReplicaUpdateTask.cpp:302–338`, `ra/ReconfigurationAgent.cpp:3287–3323`,
+the [handoff checks](../../crates/libs/fube-ra/tests/entity/storage_load/restart.rs)
+and [process cases](../../crates/tools/fube-cluster/src/tests/restart.rs).
+The grant is Fube-local, not a native wire action or process authentication.
+This does not transfer app data, adopt a host, restart FM or reopen RAP.
 
 ## 9. Port sequence and evidence gates
 
@@ -602,7 +647,7 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 | R2. [RAP faults](#r2-rap-faults) | One-way `RAReportFault` reaches the live RA from the owned application session. Stateless and volatile Primary callbacks exercise Drop and Abort. | Persisted transient faults require Restart, not Drop. Keep persisted execution gated until Hosting/RAP reopen is qualified. |
 | R3. Replica lifecycle | [R3a](#r3a-missing-and-closed-getlsn) handles missing and closed `GetLSN` targets. [R3b](#r3b-closed-deactivate-and-replacement) and [R3c](#r3c-closed-activate-and-createreplica-retries) cover closed peer configuration and volatile Idle replacement races. [R3d](#r3d-primary-changes-during-creation-and-activation) covers volatile Idle Drop and pending I/S redirection. | Qualify persisted rebuild and broader in-flight membership changes separately. |
 | R4. Reconfiguration | Live swaps, failover, [R4a phase-0 abort](#r4a-phase-0-demotion-abort) and [R4b phase-1 data-loss reporting](#r4b-phase-1-data-loss-reporting). | General supersession, forced restart of unknown failover members and multi-survivor recovery after declared loss remain separate. |
-| R5. [Durable restart](#8-restart-protocol-and-safety-boundary) | [R5a](#r5a-local-store-load-and-fixups) loads committed entities. [R5b](#r5b-bound-restart-and-node-incarnation) reserves the incarnation. [R5c](#r5c-supervisor-fenced-startup-preparation) requires exact old-RA and app-host fencing for embedded stateless reporting preparation. | R5d: bind a fresh session and listener to the reserved incarnation, reconcile nonempty NodeUp/ReplicaUp before Hosting. Qualify persisted RAP reopen and explicit volatile rebuild separately. Never restore saved access or adopt an old host. |
+| R5. [Durable restart](#8-restart-protocol-and-safety-boundary) | [R5a](#r5a-local-store-load-and-fixups) loads committed entities. [R5b](#r5b-bound-restart-and-node-incarnation) reserves the incarnation. [R5c](#r5c-supervisor-fenced-startup-preparation) fences the old owners. [R5d](#r5d-reserved-stateless-rejoin) reconciles embedded stateless inventory before Hosting. | R5e: qualify interrupted handoff and registration, including lost acknowledgments and ownership of abandoned reservations. Separate FM, persisted RAP reopen and explicit volatile rebuild remain separate. Never restore saved access or adopt an old host. |
 | R6. Remaining RA dependencies | [Generation admission](../../crates/libs/fube-ra/src/generation.rs) excludes FMM. Upgrade, notification and operational handlers remain incomplete. | Qualify independent owner readiness, generations and uploads; application/fabric upgrade and cancellation with Hosting; partition notifications; client queries/faults, health and resource reporting. Test each RA endpoint against its own contract, not an FM implementation. |
 
 For each increment, port native state-machine cases with the same starting
@@ -788,9 +833,9 @@ The [retry cases](../../crates/libs/fube-ra/tests/standby/retry.rs) follow
 `Test.StateMachine.cpp:2874–2963` and `Test.StateMachine.Close.cpp:759–854`.
 
 **Remaining scope.** [R5a](#r5a-local-store-load-and-fixups) supplies the
-reporting model from committed records. The launchers still
-complete their fresh-empty exchange before constructing the Node; do not
-send it again. [Lifecycle reporting](../../crates/libs/fube-ra/src/lifecycle.rs)
+reporting model from committed records. Outside [R5d](#r5d-reserved-stateless-rejoin)
+the launchers still complete their fresh-empty exchange before constructing
+the Node; do not send it again. [Lifecycle reporting](../../crates/libs/fube-ra/src/lifecycle.rs)
 in the live executor still tracks Down and Dropped only. Upgrades, real
 Hosting registration and usage leases for this profile, deployed persisted
 RAP requests, health delivery and mixed startup remain gated.
@@ -1389,7 +1434,7 @@ its success to weaken runtime leases, quorum rules or native profile admission.
 P1 selects the binding/build policy, opaque record format, finite budgets and
 supervised writer-failure policy in the [store profile](RaStore.md). The selected
 entity envelope is implemented in [the minimal P2 seam](RaProtocolFoundation.md);
-broader entity codecs, live executor restart and explicit migration remain unimplemented.
+broader entity codecs, general live executor restart and explicit migration remain unimplemented.
 Add atomic batch semantics only where real cross-record invariants require
 them. Preserve all RA-owned message contracts without porting the FM.
 Broader native RA feature parity, persisted

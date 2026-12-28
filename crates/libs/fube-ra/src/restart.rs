@@ -13,6 +13,15 @@ struct SavedNode {
 }
 
 impl SavedNode {
+    fn new(local: &NodeInstance, fm: &FmSession) -> Self {
+        Self {
+            format: 1,
+            local: local.clone(),
+            fm: fm.source.clone(),
+            generation: fm.generation.generation,
+        }
+    }
+
     fn record(&self) -> Result<Record> {
         Ok(Record {
             key: RecordId::new(RECORD_TYPE, "incarnation"),
@@ -44,13 +53,7 @@ impl RestartBinding {
         path: impl AsRef<Path>,
         settings: store::Settings,
     ) -> Result<store::Store> {
-        let record = SavedNode {
-            format: 1,
-            local: self.local.clone(),
-            fm: self.fm.source.clone(),
-            generation: self.fm.generation.generation,
-        }
-        .record()?;
+        let record = SavedNode::new(&self.local, &self.fm).record()?;
         let store = store::Store::create_new(path, self.identity()?, settings)
             .await
             .map_err(store_error)?;
@@ -59,6 +62,149 @@ impl RestartBinding {
             return Err(error);
         }
         Ok(store)
+    }
+}
+
+// The singleton grant is in the node namespace so another reservation cannot
+// race a handoff. Its tail is the exact canonical zero-or-one FT snapshot.
+fn grant(session: u128, node: &Record, ft: &[u8]) -> Result<Record> {
+    if session == 0 {
+        return Err(Failure::Admission("missing restart session"));
+    }
+    Ok(Record {
+        key: RecordId::new(RECORD_TYPE, "handoff"),
+        value: [session.to_be_bytes().as_slice(), &node.value, ft].concat(),
+    })
+}
+
+impl StandbyDiscovery {
+    /// The single stateless slot and its local deletion fence, if present.
+    pub fn stateless_tombstone(&self) -> Result<Option<(&AddInstance, bool)>> {
+        if self.activation.is_some() || self.units.len() > 1 {
+            return Err(Failure::Admission(
+                "expected unregistered single-slot restart",
+            ));
+        }
+        match self.units.values().next() {
+            Some(unit) if unit.body.service.stateful => {
+                Err(Failure::Unsupported("stateful restart is gated"))
+            }
+            Some(unit) => Ok(Some((&unit.body, unit.delete.deleted()))),
+            None => Ok(None),
+        }
+    }
+
+    /// Transfer an unpublished reservation to one trusted child session.
+    /// The supervisor must close this store before the child can claim it.
+    pub async fn stage_stateless_restart(&self, session: u128) -> Result<()> {
+        let ft = match self.stateless_tombstone()? {
+            Some((body, deleted)) => encode(body, Phase::Closed, None, deleted)?,
+            None => vec![],
+        };
+        let node = SavedNode::new(&self.local, &self.owner).record()?;
+        let snapshot = execute(&*self.store, Request::Enumerate(RECORD_TYPE.into())).await?;
+        if !matches!(&*snapshot, Output::Snapshot(rows) if rows.as_slice() == std::slice::from_ref(&node))
+        {
+            return Err(Failure::Admission("missing or transferred reservation"));
+        }
+        write(&*self.store, Request::Insert(grant(session, &node, &ft)?)).await
+    }
+}
+
+impl RestartBinding {
+    /// Claim an already fixed stateless inventory exactly once. This does not
+    /// allocate another incarnation. Run initial discovery before live dispatch.
+    pub async fn claim_stateless(
+        &self,
+        path: impl AsRef<Path>,
+        session: u128,
+        settings: Settings,
+    ) -> Result<(store::Store, Executor)> {
+        settings.validate()?;
+        let store = store::Store::open_existing(path, self.identity()?, Default::default())
+            .await
+            .map_err(store_error)?;
+        match self.claim(&store, session, settings).await {
+            Ok(executor) => Ok((store, executor)),
+            Err(error) => {
+                store.close().await.map_err(store_error)?;
+                Err(error)
+            }
+        }
+    }
+
+    async fn claim(
+        &self,
+        store: &store::Store,
+        session: u128,
+        settings: Settings,
+    ) -> Result<Executor> {
+        let snapshot = execute(store, Request::Enumerate(ENTITY_RECORD_TYPE.into())).await?;
+        let Output::Snapshot(records) = &*snapshot else {
+            return Err(Failure::Admission("missing restart inventory"));
+        };
+        let state = match records.as_slice() {
+            [] => None,
+            [record] => {
+                if record.value.len() > settings.max_command_bytes
+                    || record.value.len()
+                        + SUBMISSION_OVERHEAD
+                        + record.key.id.len()
+                        + record.key.record_type.len()
+                        > settings.max_queued_bytes
+                {
+                    return Err(Failure::Capacity);
+                }
+                let mut budget = settings.max_queued_bytes;
+                let (body, fixed) = fixup(record, &self.local, self.local.instance, &mut budget)?;
+                let Fixed::Closed { deleted } = fixed else {
+                    return Err(Failure::Unsupported("expected closed restart inventory"));
+                };
+                if body.service.stateful
+                    || encode(&body, Phase::Closed, None, deleted)? != record.value
+                {
+                    return Err(Failure::Admission("expected fixed stateless tombstone"));
+                }
+                Some(lifecycle::closed_state(body, deleted))
+            }
+            _ => return Err(Failure::Unsupported("multiple restart FTs")),
+        };
+        let node = SavedNode::new(&self.local, &self.fm).record()?;
+        let transfer = grant(
+            session,
+            &node,
+            records.first().map_or(&[], |r| r.value.as_slice()),
+        )?;
+        let saved = execute(store, Request::Enumerate(RECORD_TYPE.into())).await?;
+        if !matches!(&*saved, Output::Snapshot(rows) if rows.len() == 2 && rows.contains(&node) && rows.contains(&transfer))
+        {
+            return Err(Failure::Admission("foreign or consumed restart grant"));
+        }
+        write(store, Request::Delete(transfer.key)).await?;
+        let executor = Executor::new(Arc::new(store.clone()), self.initial_admission(), settings)?;
+        if let Some(state) = state {
+            lock(&executor.shared.view).entities.insert(
+                state.body.unit.id.guid.0,
+                Snapshot {
+                    committed: Some(Arc::new(state)),
+                    fenced: false,
+                },
+            );
+        }
+        Ok(executor)
+    }
+
+    /// Fixed-owner executor inputs; not a substitute for the NodeUp exchange.
+    pub fn initial_admission(&self) -> Admission {
+        Admission {
+            local_node: self.local.clone(),
+            fm_source: self.fm.source.clone(),
+            generation: self.fm.generation.clone(),
+            owner_ready: true,
+            node_open: true,
+            node_activated: true,
+            fabric_upgrading: false,
+        }
     }
 
     /// Caller must first fence the old RA and hosts and obtain the surviving
