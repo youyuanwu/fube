@@ -125,6 +125,7 @@ fn configuration(state: Option<&EntityState>) -> Option<FailoverUnitInfo> {
         matches!(
             swap.stage,
             SwapStage::Demote
+                | SwapStage::AbortDemote
                 | SwapStage::GetLsn
                 | SwapStage::Catchup
                 | SwapStage::Deactivate

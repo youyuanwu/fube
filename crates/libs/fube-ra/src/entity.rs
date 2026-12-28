@@ -317,6 +317,7 @@ pub enum Command {
         generation: GenerationHeader,
     },
     CompleteStatus(Box<ConfigurationCompletion>),
+    CompleteCancelCatchup(Box<ConfigurationCompletion>),
     ProxyEndpoint(Box<AddInstance>),
     EndpointReply {
         body: Box<AddInstanceReply>,
@@ -514,6 +515,7 @@ enum Kind {
         generation: GenerationHeader,
     },
     CompleteStatus,
+    CompleteCancelCatchup,
     ProxyEndpoint,
     EndpointReply {
         source: NodeInstance,
@@ -741,6 +743,10 @@ pub enum Effect {
         body: Box<GetLsnReply>,
     },
     QueryReplicaStatus {
+        body: Arc<AddInstance>,
+        registration: RuntimeRegistration,
+    },
+    CancelCatchupReplicaSet {
         body: Arc<AddInstance>,
         registration: RuntimeRegistration,
     },
@@ -1204,6 +1210,11 @@ impl Executor {
             Command::CompleteStatus(body) => {
                 (body.unit.id.guid.0, Kind::CompleteStatus, to_vec(&body))
             }
+            Command::CompleteCancelCatchup(body) => (
+                body.unit.id.guid.0,
+                Kind::CompleteCancelCatchup,
+                to_vec(&body),
+            ),
             Command::ProxyEndpoint(body) => {
                 (body.unit.id.guid.0, Kind::ProxyEndpoint, to_vec(&body))
             }
@@ -1513,6 +1524,7 @@ impl Executor {
             && matches!(
                 kind,
                 Kind::ReportFault
+                    | Kind::CompleteCancelCatchup
                     | Kind::GetLsnReply { .. }
                     | Kind::Activate { .. }
                     | Kind::ActivateReply { .. }

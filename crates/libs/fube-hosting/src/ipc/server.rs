@@ -77,6 +77,7 @@ impl Incoming {
                     | "ReplicatorBuildIdleReplicaReply"
                     | "ReplicatorRemoveIdleReplicaReply"
                     | "UpdateConfigurationReply"
+                    | "CancelCatchupReplicaSetReply"
                     | "ReplicatorUpdateEpochAndGetStatusReply"
                     | "ProxyReplicaEndpointUpdated"
                     | "RAPReportLoad"

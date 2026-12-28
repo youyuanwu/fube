@@ -24,6 +24,7 @@ pub(super) struct Fault {
 
 pub(super) enum Kind {
     Status,
+    CancelCatchup,
     Configuration,
     Built,
     Removed,
@@ -73,6 +74,7 @@ impl Incoming {
             _ => {
                 let kind = match action {
                     "ReplicatorUpdateEpochAndGetStatusReply" => Kind::Status,
+                    "CancelCatchupReplicaSetReply" => Kind::CancelCatchup,
                     "UpdateConfigurationReply" => Kind::Configuration,
                     "ReplicatorBuildIdleReplicaReply" => Kind::Built,
                     "ReplicatorRemoveIdleReplicaReply" => Kind::Removed,
@@ -82,6 +84,7 @@ impl Incoming {
                 };
                 let body: rap::Reply = decode(bytes)?;
                 let valid = match kind {
+                    Kind::CancelCatchup => body.remote.0.is_empty() && body.flags.is_empty(),
                     Kind::Built | Kind::Removed => {
                         body.remote.0.len() == 1 && body.flags.is_empty()
                     }
@@ -136,20 +139,20 @@ impl ProxyInput {
             }
         };
         Ok(match kind {
-            Kind::Status => Work::ReplicaStatus(ra::ConfigurationCompletion {
-                unit: body.unit,
-                local: body.local,
-                replicas: body.remote,
-                flags: body.flags,
-                error: body.error.error,
-            }),
-            Kind::Configuration => Work::Configured(ra::ConfigurationCompletion {
-                unit: body.unit,
-                local: body.local,
-                replicas: body.remote,
-                flags: body.flags,
-                error: body.error.error,
-            }),
+            Kind::Status | Kind::CancelCatchup | Kind::Configuration => {
+                let event = ra::ConfigurationCompletion {
+                    unit: body.unit,
+                    local: body.local,
+                    replicas: body.remote,
+                    flags: body.flags,
+                    error: body.error.error,
+                };
+                match kind {
+                    Kind::Status => Work::ReplicaStatus(event),
+                    Kind::CancelCatchup => Work::CancelledCatchup(event),
+                    _ => Work::Configured(event),
+                }
+            }
             Kind::Built | Kind::Removed => {
                 let event = ra::BuildCompletion {
                     unit: body.unit,
@@ -217,6 +220,7 @@ mod tests {
             ("ReplicaOpenReply", 0, 12),
             ("ReplicaCloseReply", 0, 0),
             ("ReplicatorUpdateEpochAndGetStatusReply", 0, 4),
+            ("CancelCatchupReplicaSetReply", 0, 0),
             ("UpdateConfigurationReply", 2, 3),
             ("ReplicatorBuildIdleReplicaReply", 1, 0),
             ("ReplicatorRemoveIdleReplicaReply", 1, 0),
@@ -234,6 +238,7 @@ mod tests {
                 }
                 ("ReplicaCloseReply", Work::Closed(event)) => assert_eq!(event.error, -1),
                 ("ReplicatorUpdateEpochAndGetStatusReply", Work::ReplicaStatus(event))
+                | ("CancelCatchupReplicaSetReply", Work::CancelledCatchup(event))
                 | ("UpdateConfigurationReply", Work::Configured(event)) => {
                     assert_eq!(event.error, -1);
                     assert_eq!(event.flags.bits(), flags);
@@ -251,6 +256,8 @@ mod tests {
             ("ReplicaOpenReply", 1, 0),
             ("ReplicaCloseReply", 0, 1),
             ("ReplicatorUpdateEpochAndGetStatusReply", 0, 16),
+            ("CancelCatchupReplicaSetReply", 0, 2),
+            ("CancelCatchupReplicaSetReply", 1, 0),
             ("UpdateConfigurationReply", 1, 0),
             (
                 "UpdateConfigurationReply",

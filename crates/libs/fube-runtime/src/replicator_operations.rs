@@ -180,6 +180,12 @@ impl ReplicatorOperations {
 
     /// A cancellation before the wait starts also disallows its later installation.
     pub(super) fn cancel_catch_up(&mut self, epoch: Epoch) -> Result<Option<RevisionFence>> {
+        if self
+            .cancelled_epoch
+            .is_some_and(|cancelled| epoch < cancelled)
+        {
+            return Ok(None);
+        }
         if self.cancelled_epoch != Some(epoch) {
             self.revoke_configuration()?;
             self.cancelled_epoch = Some(epoch);

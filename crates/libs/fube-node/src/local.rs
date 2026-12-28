@@ -164,6 +164,7 @@ enum Work {
     GetLsn(Arc<GetLsn>, NodeInstance, GenerationHeader),
     GetLsnReply(Arc<GetLsnReply>, NodeInstance, GenerationHeader),
     ReplicaStatus(ra::ConfigurationCompletion),
+    CancelledCatchup(ra::ConfigurationCompletion),
     Endpoint(Arc<AddInstance>),
     EndpointAck(Arc<AddInstanceReply>, NodeInstance, GenerationHeader),
     Reconfigure(
@@ -2300,6 +2301,9 @@ impl Node {
                 generation: generation.clone(),
             },
             Work::ReplicaStatus(body) => ra::Command::CompleteStatus(Box::new(body.clone())),
+            Work::CancelledCatchup(body) => {
+                ra::Command::CompleteCancelCatchup(Box::new(body.clone()))
+            }
             Work::Endpoint(body) => ra::Command::ProxyEndpoint(Box::new((**body).clone())),
             Work::EndpointAck(body, source, generation) => ra::Command::EndpointReply {
                 body: Box::new((**body).clone()),
@@ -2805,10 +2809,7 @@ impl Node {
                     let unit = body.unit.id.clone();
                     if matches!(state.phase, ra::Phase::Opening | ra::Phase::Closing) {
                         self.retry(unit)?;
-                    } else if state
-                        .swap
-                        .as_ref()
-                        .is_some_and(|s| s.stage != ra::SwapStage::Complete)
+                    } else if state.swap.as_ref().is_some_and(|s| s.stage.retry_pending())
                         || state.reconfiguration.as_ref().is_some_and(|config| {
                             config.request.unit.current == state.body.unit.current
                                 && config.stage != ra::ConfigurationStage::Complete
@@ -3218,6 +3219,7 @@ impl Node {
             | ra::Effect::BuildIdle { registration, .. }
             | ra::Effect::RemoveIdle { registration, .. }
             | ra::Effect::QueryReplicaStatus { registration, .. }
+            | ra::Effect::CancelCatchupReplicaSet { registration, .. }
             | ra::Effect::AcknowledgeEndpoint { registration, .. } => {
                 let Some(lease) = self.activation.host_lease() else {
                     self.effects.pop_front();

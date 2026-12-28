@@ -485,7 +485,7 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 | R1. [Startup and reporting](#r1-startup-and-replica-reporting) | Shared RA and configured startup transport support empty and closed volatile inventory. The model adds persisted StandBy and InDrop singletons, activation, registration, reopen and close retries. Launchers still bootstrap fresh-empty. | Extend to persisted Hosting/RAP execution and live Node admission. Separate node readiness, upload completion and serving authority. |
 | R2. [RAP faults](#r2-rap-faults) | One-way `RAReportFault` reaches the live RA from the owned application session. Stateless and volatile Primary callbacks exercise Drop and Abort. | Persisted transient faults require Restart, not Drop. Keep persisted execution gated until Hosting/RAP reopen is qualified. |
 | R3. Replica lifecycle | [R3a](#r3a-missing-and-closed-getlsn) handles missing and closed `GetLSN` targets. [R3b](#r3b-closed-deactivate-and-replacement) and [R3c](#r3c-closed-activate-and-createreplica-retries) cover closed peer configuration and volatile Idle replacement races. [R3d](#r3d-primary-changes-during-creation-and-activation) covers volatile Idle Drop and pending I/S redirection. | Qualify persisted rebuild and broader in-flight membership changes separately. |
-| R4. Reconfiguration | Live swaps and failover exist, but not general supersession, phase-0 abort or `DatalossReport`. | Port demotion abort and cancel-catch-up retry (`FailoverUnit.cpp:2552–2564`), RAP cancellation and access-revocation handling. Preserve previous/current quorum, epoch and writer fences. Retry `DatalossReport` until the data-loss version advances (`FailoverUnit.cpp:3470–3484,3774`); do not invent an ACK. |
+| R4. Reconfiguration | Live swaps, failover and [R4a phase-0 abort](#r4a-phase-0-demotion-abort) for an unchanged-membership return to the old Primary. | R4b: retry `DatalossReport` until the data-loss version advances (`FailoverUnit.cpp:3470–3484,3774`); do not invent an ACK. General supersession remains separate. |
 | R5. [Durable restart](#8-restart-protocol-and-safety-boundary) | Store durability does not load or reconcile a running RA. | Port `LocalStorageInitializer` and load fixups: closed/volatile replicas become Dropped; open persisted replicas become Down under the fresh node incarnation. Qualify persisted RAP reopen separately from explicit volatile rebuild. Never restore saved access or adopt an old host. |
 | R6. Remaining RA dependencies | [Generation admission](../../crates/libs/fube-ra/src/generation.rs) excludes FMM. Upgrade, notification and operational handlers remain incomplete. | Qualify independent owner readiness, generations and uploads; application/fabric upgrade and cancellation with Hosting; partition notifications; client queries/faults, health and resource reporting. Test each RA endpoint against its own contract, not an FM implementation. |
 
@@ -884,6 +884,39 @@ store veto, uncertain completion and late callbacks; the
 [Node loopback](../../crates/libs/fube-node/src/local.rs) checks reply
 ownership. This does not enable arbitrary sender changes, unqueried
 promotion, persisted Restart, or supersession of Primary catch-up.
+
+#### R4a. Phase-0 demotion abort
+
+During a planned 2/1 or 3/2 handoff, the ordinary FM can send a newer
+`DoReconfiguration` returning the Primary to the original node. The
+[abort handler](../../crates/libs/fube-ra/src/abort_demote.rs) admits the
+next Primary epoch with the original PC, same service and replica
+lifetimes, and the proposed Primary down as `S/S`. It does **not** remove
+that member from either quorum or install the newer CC on receipt.
+
+The RA commits `AbortDemote`, then sends `CancelCatchupReplicaSet` for
+the original demotion epoch and runtime. Repeated FM messages wait;
+the configuration retry timer resends cancellation. A late
+`UpdateConfigurationReply` cannot resolve the abort. Hosting routes a
+separate `CancelCatchupReplicaSetReply` with an empty remote vector and
+no flags. RAP fences the requested epoch even when cancellation arrives
+first, drains outstanding configuration and catch-up work, and does not
+restore revoked access on cancellation.
+
+| Matching RAP result | Committed state | Subsequent FM request |
+|---|---|---|
+| Success | Revert all current roles to PC, clear progress and keep the old epoch fence. | Ignore an old swap replay. A fresh return starts phase 2 catch-up without `GetLSN`. |
+| `RAProxyDemoteCompleted` | The original node is Secondary. Do not forward on the cancellation reply. | An exact original FM replay can forward the swap. A fresh return requires phase 1 `GetLSN` and both read quorums. |
+| Other error or no reply | Remain in abort. | Retry cancellation, not the old demotion. |
+
+The same phase 1 rule applies if the demotion completed before the abort
+request arrived. A remaining up Secondary must acknowledge deactivation
+and activation before final RAP configuration completion. An FM reply
+is not a grant of write access. These are [entity and store cases](../../crates/libs/fube-ra/tests/entity/abort_demote.rs)
+and [runtime callback cases](../../crates/libs/fube-runtime/src/stateful_review_tests.rs),
+not a deployed multi-process abort scenario or new FM recovery policy.
+See `FailoverUnit.cpp:720–734,821–845,1355–1405,1507–1546,2552–2564,3543–3577,3748–3749`
+and `Test.StateMachine.DoReconfiguration.cpp:167–182,235–270`.
 
 #### Action inventory and ownership
 

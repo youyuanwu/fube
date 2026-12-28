@@ -2,6 +2,9 @@
 //! FabricTypes.idl at native revision 3988b451. All use signed LONG64 encoding.
 use serde::{Deserialize, Serialize};
 
+/// Native RAProxyDemoteCompleted: cancellation lost the race with demotion.
+pub const DEMOTE_COMPLETED: i64 = 0x8007_1d24_u32 as i32 as i64;
+
 /// Native RAProxyStateChangedOnDataLoss: successful callback with changed state.
 pub const STATE_CHANGED_ON_DATA_LOSS: i64 = 0x8007_1d28_u32 as i32 as i64;
 

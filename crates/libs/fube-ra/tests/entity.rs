@@ -18,6 +18,8 @@ use std::{
 use tokio::sync::oneshot;
 
 const WAIT: Duration = Duration::from_secs(3);
+#[path = "entity/abort_demote.rs"]
+mod abort_demote;
 #[path = "entity/activate.rs"]
 mod activate;
 #[path = "entity/create_replica.rs"]
