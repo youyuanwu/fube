@@ -1183,6 +1183,115 @@ async fn stateful_real_data_lease_loss_fences_opening_and_idle_without_disposal_
 }
 
 #[tokio::test]
+async fn closed_peer_deactivate_preserves_original_disposal_across_epoch_and_replacement() {
+    let fixture = Fixture::stateful();
+    let (mut node, store) = fixture.node("").await;
+    let primary = NodeInstance {
+        id: [6; 16],
+        instance: 40,
+    };
+    node.bind_peer(primary.clone()).unwrap();
+    until(&mut node, |n| n.package_registration().registered).await;
+    let generation = GenerationHeader {
+        number: admission().generation,
+        for_fm_replica: false,
+    };
+    let mut original = body(&node);
+    original.unit.target = 1;
+    original.unit.minimum = 1;
+    let id = original.unit.id.guid.0;
+    let create = |body: AddInstance| {
+        let epoch = body.unit.current;
+        CreateReplica::new(
+            body,
+            ReplicaDeactivationInfo {
+                epoch,
+                catchup_lsn: 0,
+            },
+        )
+    };
+    node.create_replica_from_peer(create(original.clone()), &primary, &generation)
+        .unwrap();
+    until(&mut node, |n| {
+        n.snapshot(id)
+            .committed
+            .is_some_and(|s| s.phase == ra::Phase::Ready)
+    })
+    .await;
+    node.fm_work(fube_node::local::FmWork::DeleteReplica(
+        Box::new(DeleteReplica::new(original.clone(), false)),
+        admission().fm_source,
+        generation.clone(),
+    ))
+    .unwrap();
+    until(&mut node, |n| n.instance_disposal().is_some()).await;
+    let proof = node.instance_disposal().unwrap();
+    let mut config = Configuration {
+        unit: original.unit.clone(),
+        service: original.service.clone(),
+        ..Default::default()
+    };
+    config.unit.previous = config.unit.current;
+    config.unit.current.configuration += 1;
+    config.replicas.0.push(Replica {
+        node: primary.clone(),
+        id: 90,
+        instance: 91,
+        current_role: NativeReplicaRole::Primary,
+        ..Default::default()
+    });
+    let mut requested = original.replica.clone();
+    requested.instance -= 1;
+    config.replicas.0.push(requested.clone());
+    let deactivate = Deactivate {
+        configuration: config,
+        force: false,
+        deactivation: Default::default(),
+    };
+    node.deactivate_replica_from_peer(deactivate.clone(), &primary, &generation)
+        .unwrap();
+    let replies = until(&mut node, |n| n.instance_disposal().is_some()).await;
+    assert!(replies.iter().any(|r| matches!(&r.dispatch.effect,
+        ra::Effect::PeerDeactivateReply { target, body } if target == &primary
+            && body.replica.instance == requested.instance && body.replica.up
+            && body.replica.state == NativeReplicaState::Ready)));
+    let retained = node.instance_disposal().unwrap();
+    assert_eq!(retained.body, proof.body);
+    assert_eq!(retained.ra_operation, proof.ra_operation);
+    assert_eq!(retained.acquisition, proof.acquisition);
+    assert_eq!(count(&node, "LOCAL_DISPOSE complete"), 1);
+    let mut next = original;
+    next.unit.current = deactivate.configuration.unit.current;
+    next.replica.id += 1;
+    next.replica.instance += 1;
+    node.create_replica_from_peer(create(next.clone()), &primary, &generation)
+        .unwrap();
+    until(&mut node, |n| {
+        n.snapshot(id)
+            .committed
+            .is_some_and(|s| s.phase == ra::Phase::Ready)
+    })
+    .await;
+    assert!(node.instance_disposal().is_none());
+    node.deactivate_replica_from_peer(deactivate, &primary, &generation)
+        .unwrap();
+    let late = until(&mut node, Node::execution_quiescent).await;
+    assert!(!late.iter().any(|r| matches!(
+        &r.dispatch.effect,
+        ra::Effect::Close { .. } | ra::Effect::PeerDeactivateReply { .. }
+    )));
+    assert_eq!(
+        node.snapshot(id).committed.unwrap().body.replica.id,
+        next.replica.id
+    );
+    assert_eq!(node.retained_usage(), 1);
+    node.close(next.unit.id, ra::CloseMode::Drop).unwrap();
+    until(&mut node, |n| n.instance_disposal().is_some()).await;
+    assert_eq!(count(&node, "LOCAL_DISPOSE complete"), 2);
+    cleanup(&mut node, &store).await;
+}
+
+#[tokio::test]
 async fn stateful_idle_open_close_replay_and_actual_disposal_preserve_nonprimary_authority() {
     for error in [false, true] {
         let fixture = Fixture::stateful();

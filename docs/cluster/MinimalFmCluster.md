@@ -2263,7 +2263,9 @@ epochs, replies, deletion and reports cannot complete or retire the successor.
 Model/store tests cover separate PC/CC descriptions, failed RAP catch-up/Close,
 exact identity/endpoints, duplicate/stale messages, commit veto/uncertainty and
 Close/final-reply commit barriers. HostDown during retirement retains native
-down reporting without a DeactivateReply or disposal claim.
+down reporting without a DeactivateReply or disposal claim. A subsequent
+[closed Deactivate](RustRaPort.md#r3b-closed-deactivate-and-replacement)
+can independently acknowledge metadata, never physical disposal.
 Original-process acceptance exercises lost
 retirement completion, explicit deletion/proof gating, singleton writes after
 safe retirement, successor nonempty copy, reactivation and new application ACKs

@@ -548,18 +548,106 @@ fn local_primary(state: &EntityState) -> NodeInstance {
         .expect("admitted configuration Primary")
 }
 
+fn identity(replica: &Replica) -> Replica {
+    Replica {
+        node: replica.node.clone(),
+        id: replica.id,
+        instance: replica.instance,
+        ..Replica::default()
+    }
+}
+
+/// A retry after closure is a metadata operation, not a second close.
+/// Native DeactivateMessageProcessor looks up the stored ID, not the instance.
+pub(super) fn closed_deactivate(
+    current: &EntityState,
+    source: &NodeInstance,
+    body: Configuration,
+    admission: &Admission,
+) -> Result<Transition> {
+    if !admission.owner_ready || !admission.node_open {
+        return Ok(Transition::ignored(Disposition::IgnoredNotReady));
+    }
+    let members = &body.replicas.0;
+    if body.unit.id.guid.0 == FM_SERVICE_ID
+        || body.unit.id != body.unit.consistency.id
+        || body.unit.consistency != current.body.unit.consistency
+        || !body.service.stateful
+        || body.service.persisted
+        || body.service.group
+        || body.service.partitions != 1
+        || !valid_stateful_sizes(&body.service)
+        || body.unit.target != body.service.target
+        || body.unit.minimum != body.service.minimum
+        || (body.service != current.body.service
+            && !secondary_service(&current.body.service, &body.service))
+        || members.len() > MAX_CONFIGURATION_REPLICAS
+        || local(&body, source)?.current_role != NativeReplicaRole::Primary
+        || members.iter().enumerate().any(|(i, r)| {
+            r.id < 0
+                || r.instance < 0
+                || (r.current_role == NativeReplicaRole::Primary && r.node != *source)
+                || (r.id == current.body.replica.id && r.node.id != admission.local_node.id)
+                || members[..i]
+                    .iter()
+                    .any(|other| other.id == r.id || other.node == r.node)
+        })
+    {
+        return Err(Failure::Unsupported(
+            "invalid closed Deactivate configuration",
+        ));
+    }
+    let mut state = current.clone();
+    let mut effects = vec![];
+    description::update(&mut state, &body.service, &mut effects);
+    Arc::make_mut(&mut state.body).unit.current = body.unit.current;
+    if let Some(requested) = members.iter().find(|r| r.id == state.body.replica.id) {
+        let mut replica = identity(&state.body.replica);
+        replica.instance = requested.instance;
+        effects.push(Effect::PeerDeactivateReply {
+            target: source.clone(),
+            body: Box::new(DeactivateReply {
+                unit: state.body.unit.clone(),
+                replica,
+                error: 0,
+            }),
+        });
+    }
+    Ok(lifecycle::changed(state, effects, true))
+}
+
+pub(super) fn matches_deactivate_reply(
+    reply: &DeactivateReply,
+    unit: &FailoverUnit,
+    target: &Replica,
+) -> bool {
+    if reply.error != 0 {
+        return false;
+    }
+    if reply.replica == identity(target) {
+        // A closed recipient retains its own PC. A tombstone created by
+        // DeleteReplica before CreateReplica has no replica-set sizes.
+        let mut reported = reply.unit.clone();
+        reported.previous = unit.previous;
+        if reported.target == 0 && reported.minimum == 0 {
+            reported.target = unit.target;
+            reported.minimum = unit.minimum;
+        }
+        reported == *unit
+    } else {
+        reply.unit == *unit && reply.replica == lifecycle::dropped_replica(target)
+    }
+}
+
 pub(super) fn deactivate_reply(state: &EntityState) -> Effect {
     Effect::PeerDeactivateReply {
         target: local_primary(state),
         body: Box::new(DeactivateReply {
             unit: state.body.unit.clone(),
-            replica: Replica {
-                node: state.body.replica.node.clone(),
-                id: state.body.replica.id,
-                instance: state.body.replica.instance,
-                up: false,
-                state: NativeReplicaState::Dropped,
-                ..Replica::default()
+            replica: if state.phase == Phase::Closed {
+                lifecycle::dropped_description(state)
+            } else {
+                identity(&state.body.replica)
             },
             error: 0,
         }),
@@ -652,9 +740,7 @@ pub(super) fn transition(
     let Some(current) = current else {
         return Ok(Transition::ignored(Disposition::IgnoredStale));
     };
-    if !matches!(work.kind, Kind::Deactivate { .. })
-        && (current.phase != Phase::Ready || current.runtime.is_none())
-    {
+    if current.phase != Phase::Ready || current.runtime.is_none() {
         return Ok(Transition::ignored(Disposition::IgnoredStale));
     }
     match &work.kind {
@@ -1154,31 +1240,6 @@ pub(super) fn transition(
             {
                 return Ok(Transition::ignored(Disposition::IgnoredStale));
             }
-            if current.reconfiguration.as_ref().is_some_and(|c| {
-                c.request == body.configuration && c.stage == ConfigurationStage::Retiring
-            }) && !body.force
-                && current
-                    .peer_creation
-                    .as_ref()
-                    .is_some_and(|p| p.source == *source && p.deactivation == body.deactivation)
-            {
-                let mut effects = vec![];
-                if current.phase == Phase::Closed
-                    && current
-                        .peer_creation
-                        .as_ref()
-                        .is_some_and(|p| p.close_completed && !p.host_down)
-                {
-                    effects.push(deactivate_reply(current));
-                } else {
-                    lifecycle::close_retry(current, &mut effects);
-                }
-                return Ok(Transition {
-                    update: Update::None,
-                    effects,
-                    disposition: Disposition::Applied,
-                });
-            }
             if !admission.owner_ready || !admission.node_open || !admission.node_activated {
                 return Ok(Transition::ignored(Disposition::IgnoredNotReady));
             }
@@ -1259,18 +1320,8 @@ pub(super) fn transition(
                 return Ok(Transition::ignored(Disposition::IgnoredStale));
             };
             let target = local(&config.request, source)?;
-            let expected = Replica {
-                node: target.node.clone(),
-                id: target.id,
-                instance: target.instance,
-                up: false,
-                state: NativeReplicaState::Dropped,
-                ..Replica::default()
-            };
             if !current.fm_primary
-                || body.unit != config.request.unit
-                || body.replica != expected
-                || body.error != 0
+                || !matches_deactivate_reply(&body, &config.request.unit, target)
                 || target.previous_role != NativeReplicaRole::Secondary
                 || !target.up
                 || config.deactivated.contains(source)

@@ -18,6 +18,8 @@ use std::{
 use tokio::sync::oneshot;
 
 const WAIT: Duration = Duration::from_secs(3);
+#[path = "entity/deactivate.rs"]
+mod deactivate;
 #[path = "entity/fault.rs"]
 mod fault;
 #[path = "entity/get_lsn.rs"]
@@ -9836,6 +9838,41 @@ async fn closed_secondary_replacement_from_promoted_primary_requires_exact_fresh
         assert!(effects(&executor).is_empty());
         assert_eq!(state(&executor).body, closed.body);
     }
+    // The promoted peer can deactivate the old ID before creating its
+    // replacement. Advancing the tombstone CC is not a membership change.
+    let mut configuration = original.reconfiguration.as_ref().unwrap().request.clone();
+    configuration.unit.previous = configuration.unit.current;
+    configuration.unit.current = body.unit.current;
+    for member in &mut configuration.replicas.0 {
+        member.previous_role = member.current_role;
+        member.current_role = if member.node == source {
+            NativeReplicaRole::Primary
+        } else {
+            NativeReplicaRole::Secondary
+        };
+    }
+    run(
+        &executor,
+        Command::Deactivate {
+            source: source.clone(),
+            generation: generation_header(7),
+            body: Box::new(Deactivate {
+                configuration,
+                force: false,
+                deactivation: history.clone(),
+            }),
+        },
+    )
+    .await;
+    let advanced = state(&executor);
+    assert_eq!(advanced.reconfiguration, closed.reconfiguration);
+    assert_eq!(advanced.body.unit.current, body.unit.current);
+    deactivate::assert_identity_reply(
+        &executor,
+        &source,
+        &advanced.body.unit,
+        &closed.body.replica,
+    );
     run(
         &executor,
         Command::CreateReplica {
@@ -13214,7 +13251,7 @@ async fn planned_swap_uses_timed_read_quorums_and_history_without_failover_redir
                 assert!(!effects(&executor)
                     .iter()
                     .any(|e| matches!(e, Effect::UpdateConfiguration { .. })));
-                let reply = DeactivateReply {
+                let mut reply = DeactivateReply {
                     unit: intent.unit.clone(),
                     replica: Replica {
                         node: restarted.node.clone(),
@@ -13226,6 +13263,11 @@ async fn planned_swap_uses_timed_read_quorums_and_history_without_failover_redir
                     },
                     error: 0,
                 };
+                if case == "missing" {
+                    reply.unit.previous = Epoch::default();
+                    reply.replica.state = NativeReplicaState::Ready;
+                    reply.replica.up = true;
+                }
                 let ack = |body| Command::DeactivateReply {
                     source: restarted.node.clone(),
                     generation: generation_header(admission().generation.generation),
@@ -13440,12 +13482,16 @@ async fn planned_forced_deactivation_closes_exact_lifetime_before_reply_without_
                 Effect::PeerDeactivateReply { target, body }
                 if *target == candidate && body.unit == request.configuration.unit
                     && body.replica.id == before.body.replica.id && body.replica.instance == before.body.replica.instance)));
-            run(&executor, command(request)).await;
-            assert!(matches!(
-                effects(&executor).as_slice(),
-                [Effect::PeerDeactivateReply { .. }]
-            ));
-            if !unknown {
+            if unknown {
+                deactivate::assert_fenced_replay(&executor, command(request)).await;
+            } else {
+                run(&executor, command(request)).await;
+                deactivate::assert_identity_reply(
+                    &executor,
+                    &candidate,
+                    &closed.body.unit,
+                    &closed.body.replica,
+                );
                 run(&executor, primary_delete((*closed.body).clone(), false)).await;
                 assert!(matches!(
                     effects(&executor).as_slice(),
@@ -13510,11 +13556,11 @@ async fn planned_forced_deactivation_of_closed_secondary_replies_without_reopeni
         },
     )
     .await;
-    assert!(
-        matches!(effects(&executor).as_slice(), [Effect::PeerDeactivateReply { target, body }]
-        if *target == candidate && body.unit == intent.unit && body.replica.id == original.body.replica.id)
-    );
+    let mut expected = original.body.unit.clone();
+    expected.current = intent.unit.current;
+    deactivate::assert_identity_reply(&executor, &candidate, &expected, &original.body.replica);
     assert_eq!(state(&executor).phase, Phase::Closed);
+    assert!(state(&executor).forced_deactivation.is_none());
     assert!(state(&executor).runtime.is_none() && state(&executor).usage.is_none());
     finish(&store, &executor).await;
 }
@@ -14101,7 +14147,20 @@ async fn configured_secondary_retirement_preserves_both_quorums_and_exact_phase_
         Disposition::IgnoredStale
     );
     assert!(effects(&executor).is_empty());
-    run(&executor, peer_deactivated(deactivation_reply(&retirement))).await;
+    let mut metadata = deactivation_reply(&retirement);
+    metadata.unit.previous = Epoch::default();
+    metadata.replica.state = NativeReplicaState::Ready;
+    metadata.replica.up = true;
+    let mut wrong = metadata.clone();
+    wrong.unit.current.configuration += 1;
+    assert_eq!(
+        run(&executor, peer_deactivated(wrong)).await,
+        Disposition::IgnoredStale
+    );
+    assert!(effects(&executor).is_empty());
+    metadata.unit.target = 0;
+    metadata.unit.minimum = 0;
+    run(&executor, peer_deactivated(metadata)).await;
     let end = configured(&effects(&executor));
     assert_eq!(end.flags, NativeProxyFlags::END_RECONFIGURATION);
     let (entered, release) = hooks.pause(false);
@@ -14225,7 +14284,20 @@ async fn configured_secondary_deactivate_ack_requires_successful_close_and_resol
                 .iter()
                 .any(|e| matches!(e, Effect::PeerDeactivateReply { .. })));
             run(&executor, command()).await;
-            assert!(effects(&executor).is_empty());
+            deactivate::assert_identity_reply(
+                &executor,
+                &peer_source(),
+                &closed.body.unit,
+                &closed.body.replica,
+            );
+            assert!(state(&executor).peer_host_loss());
+            assert!(
+                !state(&executor)
+                    .peer_creation
+                    .as_ref()
+                    .unwrap()
+                    .close_completed
+            );
             finish(&store, &executor).await;
             continue;
         }
@@ -14242,7 +14314,9 @@ async fn configured_secondary_deactivate_ack_requires_successful_close_and_resol
         assert!(!effects(&executor)
             .iter()
             .any(|e| matches!(e, Effect::PeerDeactivateReply { .. })));
-        run(&executor, command()).await;
+        assert_eq!(run(&executor, command()).await, Disposition::IgnoredPending);
+        assert!(effects(&executor).is_empty());
+        run(&executor, Command::RetryClose(closed.body.unit.id.clone())).await;
         assert!(matches!(
             effects(&executor).as_slice(),
             [Effect::Close { .. }]
@@ -14270,11 +14344,17 @@ async fn configured_secondary_deactivate_ack_requires_successful_close_and_resol
         assert!(actions.iter().any(|e| matches!(e, Effect::PeerDeactivateReply { body, .. } if body.replica.state == NativeReplicaState::Dropped && !body.replica.up)));
         assert_eq!(state(&executor).phase, Phase::Closed);
         assert!(state(&executor).runtime.is_none() && state(&executor).usage.is_none());
-        run(&executor, command()).await;
-        assert!(matches!(
-            effects(&executor).as_slice(),
-            [Effect::PeerDeactivateReply { .. }]
-        ));
+        if unknown {
+            deactivate::assert_fenced_replay(&executor, command()).await;
+        } else {
+            run(&executor, command()).await;
+            deactivate::assert_identity_reply(
+                &executor,
+                &peer_source(),
+                &closed.body.unit,
+                &closed.body.replica,
+            );
+        }
         finish(&store, &executor).await;
     }
 }

@@ -15,6 +15,15 @@ pub(super) fn lost_replica_replacement(
         .map(|c| &c.request)
         .filter(|c| completed.is_none_or(|latest| !c.unit.current.older_than(latest.unit.current)))
         .or(completed);
+    // Closed GetLSN/Deactivate can advance the tombstone's staleness floor
+    // without installing a new configuration or transferring ownership.
+    let Some(membership) = active else {
+        return false;
+    };
+    let previous = membership.unit.current;
+    if body.unit.current.older_than(old.body.unit.current) {
+        return false;
+    }
     let secondary = (old.peer_creation.as_ref().is_some_and(|p| {
         p.host_down
             && p.delete_operation != 0
@@ -23,31 +32,27 @@ pub(super) fn lost_replica_replacement(
     }) || (old.fm_primary
         && completed_primary_change(old)
         && old.primary_deactivation == Some((Epoch::default(), -2))
-        && active.is_some_and(|c| c.unit.current == history.epoch)))
-        && active.is_some_and(|c| {
-            c.replicas
-                .0
-                .iter()
-                .any(|r| r.node == *source && r.current_role == NativeReplicaRole::Primary)
-                && c.replicas.0.iter().any(|r| {
-                    r.node == old.body.replica.node
-                        && r.current_role == NativeReplicaRole::Secondary
-                })
+        && previous == history.epoch))
+        && membership
+            .replicas
+            .0
+            .iter()
+            .any(|r| r.node == *source && r.current_role == NativeReplicaRole::Primary)
+        && membership.replicas.0.iter().any(|r| {
+            r.node == old.body.replica.node && r.current_role == NativeReplicaRole::Secondary
         });
     let promoted = reconfiguration::replica_replacement_metadata(old)
-        && active.is_some_and(|c| {
-            c.replicas
-                .0
-                .iter()
-                .any(|r| r.node == *source && r.current_role == NativeReplicaRole::Secondary)
-        })
-        && old.body.unit.current.older_than(history.epoch)
-        && old.body.unit.current.data_loss == history.epoch.data_loss
+        && membership
+            .replicas
+            .0
+            .iter()
+            .any(|r| r.node == *source && r.current_role == NativeReplicaRole::Secondary)
+        && previous.older_than(history.epoch)
+        && previous.data_loss == history.epoch.data_loss
         && history.epoch.configuration & !0xffff_ffff
             == body.unit.current.configuration & !0xffff_ffff
         && !body.unit.current.older_than(history.epoch)
-        && old.body.unit.current.configuration & !0xffff_ffff
-            < history.epoch.configuration & !0xffff_ffff;
+        && previous.configuration & !0xffff_ffff < history.epoch.configuration & !0xffff_ffff;
     (old.fm_primary
         || secondary
         || (promoted
@@ -71,17 +76,15 @@ pub(super) fn lost_replica_replacement(
             .as_ref()
             .is_none_or(|s| s.stage == SwapStage::Complete)
         && reconfiguration::replica_replacement_metadata(old)
-        && active.is_some_and(|c| {
-            c.unit.target >= 2
-                && c.replicas.0.iter().any(|r| {
-                    r.node == *source
-                        && r.current_role
-                            == if secondary {
-                                NativeReplicaRole::Primary
-                            } else {
-                                NativeReplicaRole::Secondary
-                            }
-                })
+        && membership.unit.target >= 2
+        && membership.replicas.0.iter().any(|r| {
+            r.node == *source
+                && r.current_role
+                    == if secondary {
+                        NativeReplicaRole::Primary
+                    } else {
+                        NativeReplicaRole::Secondary
+                    }
         })
         && body.service == old.body.service
         && body.replica.node == old.body.replica.node
@@ -93,11 +96,12 @@ pub(super) fn lost_replica_replacement(
         && body.unit.minimum == old.body.unit.minimum
         && body.unit.previous == Epoch::default()
         && body.unit.current.data_loss == old.body.unit.current.data_loss
+        && body.unit.current.data_loss == previous.data_loss
         && body
             .unit
             .current
             .configuration
-            .checked_sub(old.body.unit.current.configuration)
+            .checked_sub(previous.configuration)
             .is_some_and(|delta| {
                 if promoted {
                     delta > 0

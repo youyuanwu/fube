@@ -1,6 +1,9 @@
 //! Revalidate committed state before handing off a retained reply.
 use crate::local::Node;
-use fube_ra::{entity as ra, protocol::NativeReplicaRole};
+use fube_ra::{
+    entity as ra,
+    protocol::{NativeReplicaRole, NativeReplicaState},
+};
 
 pub(super) fn peer_obsolete(node: &Node, reply: &ra::Dispatched) -> bool {
     if let ra::Effect::PeerGetLsnReply { body, .. } = &reply.effect {
@@ -44,6 +47,16 @@ pub(super) fn peer_obsolete(node: &Node, reply: &ra::Dispatched) -> bool {
         let snapshot = node.snapshot(reply.entity);
         if snapshot.fenced
             || snapshot.committed.is_none_or(|state| {
+                // The closed metadata reply echoes the requester's instance,
+                // not the tombstone's instance. A new lifetime invalidates it.
+                if state.phase == ra::Phase::Closed
+                    && body.replica.up
+                    && body.replica.state == NativeReplicaState::Ready
+                {
+                    return state.body.unit != body.unit
+                        || state.body.replica.node != body.replica.node
+                        || state.body.replica.id != body.replica.id;
+                }
                 let survivor_ack = state.phase == ra::Phase::Ready
                     && (state
                         .reconfiguration

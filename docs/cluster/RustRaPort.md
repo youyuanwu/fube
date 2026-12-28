@@ -484,7 +484,7 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 |---|---|---|
 | R1. [Startup and reporting](#r1-startup-and-replica-reporting) | Shared RA and configured startup transport support empty and closed volatile inventory. The model adds persisted StandBy and InDrop singletons, activation, registration, reopen and close retries. Launchers still bootstrap fresh-empty. | Extend to persisted Hosting/RAP execution and live Node admission. Separate node readiness, upload completion and serving authority. |
 | R2. [RAP faults](#r2-rap-faults) | One-way `RAReportFault` reaches the live RA from the owned application session. Stateless and volatile Primary callbacks exercise Drop and Abort. | Persisted transient faults require Restart, not Drop. Keep persisted execution gated until Hosting/RAP reopen is qualified. |
-| R3. Replica lifecycle | [R3a](#r3a-missing-and-closed-getlsn) handles missing and closed `GetLSN` targets, including the base-only reply. | Extend closed FT handling to other peer actions, replacement and close races. Preserve tombstones and fence late completions. |
+| R3. Replica lifecycle | [R3a](#r3a-missing-and-closed-getlsn) handles missing and closed `GetLSN` targets. [R3b](#r3b-closed-deactivate-and-replacement) handles closed `Deactivate` and replacement races. | Extend missing/closed handling to `Activate` and remaining `CreateReplica` races. Preserve tombstones and fence late completions. |
 | R4. Reconfiguration | Live swaps and failover exist, but not general supersession, phase-0 abort or `DatalossReport`. | Port demotion abort and cancel-catch-up retry (`FailoverUnit.cpp:2552–2564`), RAP cancellation and access-revocation handling. Preserve previous/current quorum, epoch and writer fences. Retry `DatalossReport` until the data-loss version advances (`FailoverUnit.cpp:3470–3484,3774`); do not invent an ACK. |
 | R5. [Durable restart](#8-restart-protocol-and-safety-boundary) | Store durability does not load or reconcile a running RA. | Port `LocalStorageInitializer` and load fixups: closed/volatile replicas become Dropped; open persisted replicas become Down under the fresh node incarnation. Qualify persisted RAP reopen separately from explicit volatile rebuild. Never restore saved access or adopt an old host. |
 | R6. Remaining RA dependencies | [Generation admission](../../crates/libs/fube-ra/src/generation.rs) excludes FMM. Upgrade, notification and operational handlers remain incomplete. | Qualify independent owner readiness, generations and uploads; application/fabric upgrade and cancellation with Hosting; partition notifications; client queries/faults, health and resource reporting. Test each RA endpoint against its own contract, not an FM implementation. |
@@ -772,6 +772,46 @@ failover restart on `NotFound` remains gated. See `FailoverUnit.cpp:519–621,29
 `Test.StateMachine.GetLsn.cpp:155–175`. The [store cases](../../crates/libs/fube-ra/tests/entity/get_lsn.rs)
 and [peer loopback](../../crates/libs/fube-node/src/control/controlled/tests.rs)
 cover veto, retry, stale epochs, identity and missing-FT routing.
+
+#### R3b. Closed Deactivate and replacement
+
+`Deactivate` does not create an FT. The [serialized worker](../../crates/libs/fube-ra/src/entity.rs)
+checks the bound peer, owner, generation, epoch and committed phase before
+choosing a path. A missing FT gets no reply. During Open or Close, a retry
+cannot take ownership of the operation; `RetryClose` still drives RAP.
+After closure, normal and forced requests use the same
+[metadata handler](../../crates/libs/fube-ra/src/reconfiguration.rs).
+
+| Event | Committed result and reply |
+|---|---|
+| Closed, stored replica ID in the configuration | Commit the requested current epoch, retaining local previous epoch, ID and instance. Reply with the local node and the **requested** instance. The native identity-only constructor defaults to None/None, Ready, Up. |
+| Closed, stored ID absent | Commit the current epoch without a reply. Neither a changed ID nor omission installs a replacement. |
+| Live S/N or forced volatile close completes | The original close completion sends Dropped/Down after the close commit. A subsequent request is a new metadata operation, not a replay of that RAP completion. |
+| Live survivor deactivated without close | Send the identity-only reply. It does not confer serving authority. |
+
+Only existing bounded service-description updates are admitted. The
+Primary checks the outstanding phase, source, replica ID, instance and
+current epoch for both reply forms. A Ready/Up descriptor acknowledges
+deactivation, not Open or physical disposal. A pending volatile restart
+still marks the member Dropped. [Dispatch](../../crates/libs/fube-node/src/control/dispatch/eligibility.rs)
+rechecks the committed identity and epoch before sending a retained reply.
+
+A closed `GetLSN` or `Deactivate` can advance the minimum acceptable epoch
+without changing the last installed membership. [Replacement](../../crates/libs/fube-ra/src/peer.rs)
+checks both: a stale Create cannot roll back the epoch, and a tombstone
+update cannot supply a promoted Primary's history. An unchanged lifetime
+retains its original applied close and usage-release proof across an
+epoch-only update. Host loss alone never supplies that proof.
+
+See `ReconfigurationAgent.cpp:671–699,2495–2548,2673–2681`,
+`FailoverUnit.cpp:1101–1234`, `common/ReplicaDescription.h:18–30` and
+`infrastructure.FailoverUnitEntityTraits.cpp:17–40,156–275`. The
+[store races](../../crates/libs/fube-ra/tests/entity/deactivate.rs),
+[peer loopback](../../crates/libs/fube-node/src/local.rs) and
+[owned Idle scenario](../../crates/samples/hosting-local-app/tests/lifecycle.rs)
+cover commit veto, missing IDs, queued recreation, obsolete replies and
+late predecessor traffic. Persisted restart and general reconfiguration
+supersession remain gated.
 
 #### Action inventory and ownership
 

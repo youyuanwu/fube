@@ -59,14 +59,7 @@ pub(super) fn forced_deactivation_reply(state: &EntityState) -> Option<Effect> {
         target: owner.source.clone(),
         body: Box::new(DeactivateReply {
             unit: owner.request.configuration.unit.clone(),
-            replica: Replica {
-                node: state.body.replica.node.clone(),
-                id: state.body.replica.id,
-                instance: state.body.replica.instance,
-                up: false,
-                state: NativeReplicaState::Dropped,
-                ..Replica::default()
-            },
+            replica: lifecycle::dropped_description(state),
             error: 0,
         }),
     })
@@ -104,31 +97,7 @@ fn forced_deactivation(
     {
         return Ok(Some(Transition::ignored(Disposition::IgnoredStale)));
     }
-    if let Some(owner) = &current.forced_deactivation {
-        if owner.source != *source || owner.request != request {
-            return Err(Failure::Unsupported(
-                "forced Deactivate supersession is gated",
-            ));
-        }
-        let mut out = vec![];
-        if let Some(reply) = forced_deactivation_reply(current) {
-            out.push(reply);
-        } else {
-            lifecycle::close_retry(current, &mut out);
-        }
-        return Ok(Some(Transition {
-            update: Update::None,
-            effects: out,
-            disposition: Disposition::Applied,
-        }));
-    }
-    let closed = current.phase == Phase::Closed
-        && current.runtime.is_none()
-        && current.usage.is_none()
-        && admission.node_open
-        && admission.owner_ready
-        && admission.node_activated;
-    if !ready(current, admission) && !closed {
+    if !ready(current, admission) {
         return Ok(Some(Transition::ignored(Disposition::IgnoredNotReady)));
     }
     let active = reconfiguration::completed_configuration(current).ok_or(Failure::Unsupported(
@@ -1247,8 +1216,6 @@ fn effects(state: &EntityState) -> Vec<Effect> {
                         node: state.body.replica.node.clone(),
                         id: state.body.replica.id,
                         instance: state.body.replica.instance,
-                        up: false,
-                        state: NativeReplicaState::Dropped,
                         ..Replica::default()
                     },
                     error: 0,
@@ -2081,15 +2048,7 @@ pub(super) fn transition(
                     && s.restarting.contains(source)
             }) {
                 let remote = replica(&swap.body, source)?;
-                let expected = Replica {
-                    node: remote.node.clone(),
-                    id: remote.id,
-                    instance: remote.instance,
-                    up: false,
-                    state: NativeReplicaState::Dropped,
-                    ..Replica::default()
-                };
-                if body.unit != swap.body.unit || body.replica != expected || body.error != 0 {
+                if !reconfiguration::matches_deactivate_reply(&body, &swap.body.unit, remote) {
                     return stale();
                 }
                 let s = state.swap.as_mut().expect("swap");
@@ -2113,20 +2072,10 @@ pub(super) fn transition(
                 return stale();
             };
             let remote = replica(&swap.body, peer)?;
-            let expected = Replica {
-                node: remote.node.clone(),
-                id: remote.id,
-                instance: remote.instance,
-                up: false,
-                state: NativeReplicaState::Dropped,
-                ..Replica::default()
-            };
             if !remote.up
                 || remote.current_role != NativeReplicaRole::Secondary
                 || swap.deactivated.contains(peer)
-                || body.unit != swap.body.unit
-                || body.replica != expected
-                || body.error != 0
+                || !reconfiguration::matches_deactivate_reply(&body, &swap.body.unit, remote)
             {
                 return stale();
             }

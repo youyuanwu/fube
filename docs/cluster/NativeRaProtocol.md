@@ -67,7 +67,10 @@ adds DoReconfiguration/Reply and peer Activate/Reply, including inherited
 configuration bodies, exact actors/generation/priority and action dispatch.
 The healthy configured-Secondary extension adds Deactivate/Reply and six
 independent cases for the inherited force/deactivation body, dropped reply and
-literal action headers. Healthy planned transfer adds GetLSN/Reply and six
+literal action headers. [Closed Deactivate](RustRaPort.md#r3b-closed-deactivate-and-replacement)
+uses the same reply schema with a fresh identity-only Ready/Up descriptor,
+distinct from the Dropped/Down descriptor on volatile close completion.
+Healthy planned transfer adds GetLSN/Reply and six
 independent cases, preserving the reply's inherited base and deactivation scope.
 Live-session LFUM adds its full metadata body and correlated bodyless reply.
 Healthy three-member admission adds three-element configuration vectors for

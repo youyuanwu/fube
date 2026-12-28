@@ -447,6 +447,7 @@ mod disposal_body {
 }
 struct DisposalWitness {
     proof: InstanceDisposal,
+    close_token: u64,
     applied: bool,
     released: bool,
 }
@@ -1412,12 +1413,21 @@ impl Node {
         let snapshot = self.ra.snapshot(witness.proof.body.unit.id.guid.0);
         let state = snapshot.committed?;
         let old = &witness.proof.body;
+        // A closed peer can commit a newer CC on GetLSN/Deactivate. Keep
+        // the original disposal receipt, never reissue it for the new epoch.
+        let mut expected = old.unit.clone();
+        if old.service.stateful
+            && state.close_token == witness.close_token
+            && !state.body.unit.current.older_than(old.unit.current)
+        {
+            expected.current = state.body.unit.current;
+        }
         if snapshot.fenced
             || state.phase != ra::Phase::Closed
             || (!state.local_deleted
                 && (!self.activation.session_status().ok().flatten()?.connected
                     || self.activation.process_status()?.exit_observed))
-            || state.body.unit != old.unit
+            || state.body.unit != expected
             || state.body.service != old.service
             || state.body.replica.node != old.replica.node
             || state.body.replica.id != old.replica.id
@@ -1855,18 +1865,33 @@ impl Node {
         source: &NodeInstance,
         generation: &GenerationHeader,
     ) -> Result<u64> {
+        let config = &body.configuration;
+        let current = self.ra.snapshot(config.unit.id.guid.0).committed;
+        let inactive = current
+            .as_ref()
+            .is_none_or(|s| s.phase == ra::Phase::Closed);
         if (!self.peer_profile()
-            && !self
-                .ra
-                .snapshot(body.configuration.unit.id.guid.0)
-                .committed
-                .is_some_and(|s| s.swap.is_some()))
+            && !(inactive && self.fm_primary_profile())
+            && !current.as_ref().is_some_and(|s| s.swap.is_some()))
             || !self.ra.is_peer(source)
             || generation.for_fm_replica
         {
             return Err(Error::Unsupported);
         }
-        self.admit_configuration(&body.configuration)?;
+        if inactive {
+            if !self.ra.consumer_lifetime().is_accepting()
+                || self
+                    .selected
+                    .as_ref()
+                    .is_some_and(|b| b.unit.id != config.unit.id)
+                || !(1..=ra::MAX_CONFIGURATION_REPLICAS).contains(&config.replicas.0.len())
+                || to_vec(&body).map_err(|_| Error::Protocol)?.len() > ADD_BODY
+            {
+                return Err(Error::Unsupported);
+            }
+        } else {
+            self.admit_configuration(config)?;
+        }
         self.enqueue(Work::Deactivate(
             Arc::new(body),
             source.clone(),
@@ -3424,6 +3449,7 @@ impl Node {
                     .find(|use_| use_.lookup == lookup && use_.paired)
                     .and_then(|use_| use_.owner.as_ref())
                     .map(|owner| DisposalWitness {
+                        close_token: state.close_token,
                         proof: InstanceDisposal {
                             body: (*state.body).clone(),
                             host: registration.host.clone(),
@@ -4229,6 +4255,101 @@ mod ingress_tests {
         assert!(adapter.replies().is_empty());
         sender.close().await.unwrap();
         fm.close().await.unwrap();
+        close_control_node(node, store).await;
+    }
+
+    #[tokio::test]
+    async fn closed_deactivate_replies_revalidate_epoch_but_echo_the_requested_instance() {
+        let (sender, peer) = links(true).await;
+        let header = sender.generation();
+        let (mut node, store) = control_node(header.number.clone()).await;
+        node.bind_peer(sender.remote().clone()).unwrap();
+        let mut old = AddInstance::default();
+        old.unit.id.guid.0 = [1; 16];
+        old.unit.consistency.id = old.unit.id.clone();
+        old.service.stateful = true;
+        old.service.partitions = 1;
+        old.service.target = 1;
+        old.service.minimum = 1;
+        old.replica.id = 10;
+        old.replica.instance = 20;
+        let wait = Duration::from_secs(3);
+        node.ra
+            .submit(ra::Command::DeleteReplica {
+                body: Box::new(DeleteReplica::new(old.clone(), false)),
+                source: NodeInstance::default(),
+                generation: header.clone(),
+            })
+            .unwrap()
+            .wait(wait)
+            .await
+            .unwrap();
+        node.ra.take_effects();
+        let mut adapter = Adapter::default();
+        old.unit.target = 1;
+        old.unit.minimum = 1;
+        old.replica.instance -= 1;
+        for epoch in [11, 12] {
+            old.unit.current.configuration = epoch;
+            let body = Deactivate {
+                configuration: Configuration {
+                    unit: old.unit.clone(),
+                    service: old.service.clone(),
+                    replicas: ObjectArray(vec![
+                        Replica {
+                            node: sender.remote().clone(),
+                            id: 30,
+                            instance: 40,
+                            current_role: NativeReplicaRole::Primary,
+                            ..Default::default()
+                        },
+                        old.replica.clone(),
+                    ]),
+                },
+                force: false,
+                deactivation: Default::default(),
+            };
+            node.ra
+                .submit(ra::Command::Deactivate {
+                    source: sender.remote().clone(),
+                    generation: header.clone(),
+                    body: Box::new(body),
+                })
+                .unwrap()
+                .wait(wait)
+                .await
+                .unwrap();
+            node.drive().unwrap();
+        }
+        adapter.capture(&mut node);
+        assert_eq!(adapter.peer_replies().len(), 2);
+        for _ in 0..2 {
+            adapter
+                .advance_with_peer(&mut node, None, Some(&sender), Some(sender.remote()))
+                .await
+                .unwrap();
+        }
+        assert!(adapter.peer_replies().is_empty());
+        let frame = peer
+            .receive(crate::control::wire::deadline())
+            .await
+            .unwrap()
+            .unwrap();
+        let (reply, generation) = decode_deactivate_reply(&frame.message).unwrap();
+        assert_eq!(generation, header);
+        assert_eq!(reply.unit.current.configuration, 12);
+        assert_eq!(reply.replica, old.replica);
+        assert_eq!(
+            node.snapshot([1; 16])
+                .committed
+                .unwrap()
+                .body
+                .replica
+                .instance,
+            20
+        );
+        sender.close().await.unwrap();
+        peer.close().await.unwrap();
         close_control_node(node, store).await;
     }
 

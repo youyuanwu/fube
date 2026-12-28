@@ -1509,7 +1509,15 @@ impl Executor {
             return Err(Failure::Capacity);
         }
         let new_entity = !node_work && !view.entities.contains_key(&entity);
-        if new_entity && matches!(kind, Kind::ReportFault | Kind::GetLsnReply { .. }) {
+        if new_entity
+            && matches!(
+                kind,
+                Kind::ReportFault
+                    | Kind::GetLsnReply { .. }
+                    | Kind::Deactivate { .. }
+                    | Kind::DeactivateReply { .. }
+            )
+        {
             return completed(view, Disposition::IgnoredStale);
         }
         if new_entity
@@ -1518,7 +1526,6 @@ impl Executor {
                 Kind::AddReplica { .. }
                     | Kind::RemoveReplica { .. }
                     | Kind::DoReconfiguration { .. }
-                    | Kind::Deactivate { .. }
                     | Kind::Activate { .. }
             )
         {
@@ -2017,13 +2024,37 @@ fn transition(
                 .unit
                 .current,
         ),
-        Kind::Deactivate { .. } if peer.is_some() => Some(
-            from_slice::<Deactivate>(&work.bytes)
+        Kind::Deactivate { source, generation } => {
+            peer::admit(source, generation, admission, peer)?;
+            if generation.number.older_than(&admission.generation) {
+                return Ok(Transition::ignored(Disposition::IgnoredStale));
+            }
+            let Some(current) = state else {
+                return Ok(Transition::ignored(Disposition::IgnoredStale));
+            };
+            let body = from_slice::<Deactivate>(&work.bytes)
                 .map_err(decode_error)?
-                .configuration
-                .unit
-                .current,
-        ),
+                .configuration;
+            if body.unit.current.older_than(current.body.unit.current) {
+                return Ok(Transition::ignored(Disposition::IgnoredStale));
+            }
+            match current.phase {
+                Phase::Opening | Phase::Closing => {
+                    return Ok(Transition::ignored(Disposition::IgnoredPending));
+                }
+                Phase::Closed => {
+                    return reconfiguration::closed_deactivate(current, source, body, admission);
+                }
+                Phase::Ready => {
+                    if body.replicas.0.iter().any(|r| {
+                        r.node == admission.local_node && r.instance < current.body.replica.instance
+                    }) {
+                        return Ok(Transition::ignored(Disposition::IgnoredStale));
+                    }
+                }
+            }
+            None
+        }
         Kind::GetLsn { .. } if peer.is_some() => Some(
             from_slice::<GetLsn>(&work.bytes)
                 .map_err(decode_error)?
