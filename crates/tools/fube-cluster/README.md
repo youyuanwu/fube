@@ -299,6 +299,12 @@ does not kill the child or restart it. Only after it succeeds can you
 prepare a higher incarnation, submit a new restart operation, then explicitly
 rebuild using the original replica predecessor.
 
+For an [interrupted former-Primary rejoin](../../../docs/cluster/RustRaPort.md#r5n-interrupted-former-primary-rejoin),
+keep the promoted writer and the original `node_failures[].predecessor`.
+Do not repeat promotion. If the child committed deletion but its reply
+was lost, the next Node completes an empty upload before peer rebinding.
+Neither an empty upload nor rejoining recreates the replica.
+
 During rebinding the two survivors may have accepted different Node
 incarnations. The supervisor checks each route separately. A missing
 acknowledgement for an issued peer update blocks re-fencing; if the

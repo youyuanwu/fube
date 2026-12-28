@@ -715,7 +715,9 @@ impl Cluster {
                     let crash_at = manager.crash_ra_at.take_if(|point| {
                         !matches!(
                             point,
-                            manager::RaCrash::PeerReady(_) | manager::RaCrash::PeerConnected(_)
+                            manager::RaCrash::PeerReady(_)
+                                | manager::RaCrash::PeerConnected(_)
+                                | manager::RaCrash::LostRemovalReply
                         )
                     });
                     manager
@@ -726,6 +728,13 @@ impl Cluster {
                                 return Err(format!("owned RA child killed at {point:?}"));
                             }
                             let command = match step {
+                                #[cfg(test)]
+                                RecoveryStep::LostRemovalReply => {
+                                    process.cleanup().map_err(err)?;
+                                    return Err(
+                                        "owned RA child killed after lost deletion reply".into()
+                                    );
+                                }
                                 RecoveryStep::Phase(Bootstrap::Metadata) => {
                                     NodeControl::PrepareRecoveredHosting {}
                                 }

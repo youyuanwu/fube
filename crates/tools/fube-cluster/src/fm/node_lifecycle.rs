@@ -20,8 +20,11 @@ pub(crate) struct RestartInventory {
     survivors: Option<Box<Configuration>>,
     peers_bound: bool,
     pub(crate) pending_peer: Option<usize>,
+    // NodeUp and ReplicaUp advance independent owners across failed attempts.
+    pub(crate) catalog_node: NodeInstance,
     predecessor: NodeInstance,
     deleted: bool,
+    pending_delete: bool,
     interrupted: bool,
 }
 
@@ -78,15 +81,22 @@ impl RestartInventory {
             origin: interrupted
                 .map_or(&failure.receipt.node, |prior| &prior.origin)
                 .clone(),
+            catalog_node: interrupted
+                .map_or(&failure.receipt.node, |prior| &prior.catalog_node)
+                .clone(),
             predecessor: interrupted
                 .map_or(&failure.receipt.node, |prior| &prior.predecessor)
                 .clone(),
             deleted: expected_deleted,
+            pending_delete: interrupted.is_some_and(|prior| prior.pending_delete),
             interrupted: false,
         })
     }
 
     pub(crate) fn interrupt(&mut self, child: &NodeInstance, phase: &Bootstrap, deleted: bool) {
+        if *phase != Bootstrap::NodeUp {
+            self.catalog_node = child.clone();
+        }
         // Before ReplicaUp commits the catalog still owns the older Node.
         // After it commits a retry must instead retire this child's description.
         if matches!(
@@ -95,6 +105,8 @@ impl RestartInventory {
         ) && self.dropped().is_some()
         {
             self.predecessor = child.clone();
+            self.pending_delete =
+                self.survivors.is_some() && *phase == Bootstrap::RestartRemoval && deleted;
         }
         self.deleted = deleted;
         self.pending_peer = None;
@@ -147,7 +159,7 @@ impl RestartInventory {
 
     pub(crate) fn validate_predecessor(&self, catalog: &crate::model::Catalog) -> Result<()> {
         if self.deleted && self.survivors.is_some() {
-            return self.check_secondary_delete(catalog);
+            return self.check_configured_drop(catalog);
         }
         let Some(info) = self.dropped() else {
             return Ok(());
@@ -205,11 +217,11 @@ impl RestartInventory {
         Ok(())
     }
 
-    fn check_secondary_delete(&self, catalog: &crate::model::Catalog) -> Result<()> {
+    fn check_configured_drop(&self, catalog: &crate::model::Catalog) -> Result<()> {
         let slot = self
             .tombstone
             .as_deref()
-            .ok_or("missing recovered Secondary drop")?;
+            .ok_or("missing recovered replica drop")?;
         // A deleted tombstone is omitted from later uploads. The catalog
         // still names the last child whose drop was actually processed.
         let mut expected = slot.replica.clone();
@@ -222,25 +234,26 @@ impl RestartInventory {
                 .replica(&slot.unit.id, &expected.node)
                 .is_none_or(|record| {
                     record.description != expected
-                        || !record.flags.deleted
+                        || !record.flags.to_be_dropped_by_fm
+                        || record.flags.deleted == self.pending_delete
                         || record.flags.endpoint_available
                 })
         {
-            return Err("missing exact Secondary deletion or surviving membership".into());
+            return Err("missing exact configured drop or surviving membership".into());
         }
         Ok(())
     }
 
     pub(crate) fn check_interrupted_binding(&self, catalog: &crate::model::Catalog) -> Result<()> {
-        if self.peers_bound || self.interrupted {
+        if self.peers_bound || self.interrupted || self.pending_delete {
             return Err("Secondary peer binding is not pending".into());
         }
-        self.check_secondary_delete(catalog)
+        self.check_configured_drop(catalog)
     }
 
     fn check_rebuild(&self, catalog: &crate::model::Catalog) -> Result<()> {
-        self.check_secondary_delete(catalog)?;
-        if !self.peers_bound {
+        self.check_configured_drop(catalog)?;
+        if !self.peers_bound || self.pending_delete {
             return Err(
                 "rebuild requires the reconciled membership and rebound peer routes".into(),
             );
@@ -250,8 +263,34 @@ impl RestartInventory {
 
     // ReplicaUpdateTask::ProcessDroppedReplica: retire the old replica and
     // advance its Node instance in the same FM update as the upload barrier.
-    pub(crate) fn reconcile(&self, catalog: &mut crate::model::Catalog) -> Result<()> {
+    pub(crate) fn reconcile(&mut self, catalog: &mut crate::model::Catalog) -> Result<()> {
         self.validate_predecessor(catalog)?;
+        // StateUpdateTask::CheckFailoverUnit: only a newer Node's completed
+        // upload proves an omitted, locally deleted replica is gone.
+        if self.pending_delete {
+            let slot = self.tombstone.as_ref().ok_or("missing deleted slot")?;
+            let successor = &slot.replica.node;
+            if !self.deleted
+                || self.predecessor.id != successor.id
+                || self.predecessor.instance >= successor.instance
+                || catalog
+                    .nodes
+                    .get(&crate::model::node_key(successor))
+                    .is_none_or(|node| {
+                        node.instance != *successor
+                            || !node.is_up
+                            || node.state_removed
+                            || node.replica_uploaded
+                    })
+            {
+                return Err("missing newer NodeUp for omitted replica".into());
+            }
+            catalog.edit_replica(&slot.unit.id, &self.predecessor, |replica| {
+                replica.flags.deleted = true;
+            })?;
+            self.pending_delete = false;
+            return Ok(());
+        }
         let Some(info) = self.dropped() else {
             return Ok(());
         };
@@ -768,7 +807,7 @@ impl Ledger {
         lost.previous_role = NativeReplicaRole::None;
         if let Some(inventory) = interrupted {
             if inventory.deleted {
-                inventory.check_secondary_delete(&self.catalog)?;
+                inventory.check_configured_drop(&self.catalog)?;
             }
             if inventory.predecessor != inventory.origin {
                 lost = dropped_replica(&lost);

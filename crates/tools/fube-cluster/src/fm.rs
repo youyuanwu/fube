@@ -760,9 +760,10 @@ impl Ledger {
     }
 
     pub(crate) fn current_membership(&self) -> Result<Configuration> {
-        let id = self.placements[0].observed_body()?.unit.id;
+        // The original Primary's app profile can be absent during rejoin.
+        // The partition and its survivor configuration still belong to FM.
         self.catalog
-            .configuration(&id)
+            .configuration_by_key(&self.placements[0].launch.partition)
             .ok_or_else(|| "missing canonical FM membership".into())
     }
 
@@ -2570,7 +2571,7 @@ impl Ledger {
             self.placements[index].report(body)?
         };
         if response.is_some() && self.placements[index].bootstrap == Bootstrap::FinalUpload {
-            if let Some(inventory) = &self.placements[index].restart_inventory {
+            if let Some(inventory) = &mut self.placements[index].restart_inventory {
                 inventory.reconcile(&mut self.catalog)?;
             }
             if let Some(node) = self

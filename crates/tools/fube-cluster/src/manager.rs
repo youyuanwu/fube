@@ -16,6 +16,8 @@ use commit::{Action, CommitQueue};
 
 pub(crate) enum RecoveryStep<'a> {
     Phase(&'a Bootstrap),
+    #[cfg(test)]
+    LostRemovalReply,
     AppRequested,
     Launch,
     HostReported,
@@ -26,6 +28,7 @@ pub(crate) enum RecoveryStep<'a> {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum RaCrash {
     Phase(Bootstrap),
+    LostRemovalReply,
     BeforeLaunch,
     BeforeObservation,
     Registered,
@@ -331,6 +334,16 @@ impl Manager {
             }
             if resuming && phase != self.ledger.placements[index].bootstrap {
                 phase = self.ledger.placements[index].bootstrap.clone();
+                #[cfg(test)]
+                if phase == Bootstrap::RestartRemoval
+                    && self.crash_ra_at == Some(RaCrash::LostRemovalReply)
+                {
+                    self.crash_ra_at = None;
+                    let link = self.children[index].link.as_ref().unwrap();
+                    let reply = link.receive(end).await?.ok_or("missing deletion reply")?;
+                    assert_eq!(reply.action()?, "DeleteReplicaReply");
+                    recovered(RecoveryStep::LostRemovalReply)?;
+                }
                 if phase == Bootstrap::Metadata {
                     let inventory = self.ledger.placements[index]
                         .restart_inventory

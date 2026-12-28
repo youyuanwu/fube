@@ -156,17 +156,23 @@ impl Manager {
         processes: &mut [Option<OwnedApp>],
         fenced: &[NodeDownReceipt],
     ) -> Result<()> {
-        let proof = self.ledger.placements[index]
+        let placement = &self.ledger.placements[index];
+        let proof = placement
             .node_down
             .as_ref()
             .ok_or("missing configured NodeDown")?;
+        let registered = placement
+            .restart_inventory
+            .as_ref()
+            .filter(|inventory| inventory.interrupted())
+            .map_or(&proof.node, |inventory| &inventory.catalog_node);
         if self.children.len() != self.ledger.placements.len()
             || self
                 .ledger
                 .catalog
                 .nodes
                 .get(&crate::model::node_key(&proof.node))
-                .is_none_or(|node| node.instance != proof.node || node.is_up || node.state_removed)
+                .is_none_or(|node| &node.instance != registered || node.is_up || node.state_removed)
         {
             return Err("failed Node is not the current fenced FM owner".into());
         }
@@ -467,9 +473,9 @@ impl Cluster {
             && placement
                 .restart_inventory
                 .as_ref()
-                .is_some_and(|inventory| inventory.interrupted())
-            && policy.instance.id == original.node.id
-            && policy.instance.instance < original.node.instance;
+                .is_some_and(|inventory| {
+                    inventory.interrupted() && inventory.catalog_node == policy.instance
+                });
         if (policy.instance != original.node && !before_node_up)
             || policy.is_up
             || policy.state_removed

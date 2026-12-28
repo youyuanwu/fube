@@ -307,7 +307,11 @@ pub(crate) struct Catalog {
 
 impl Catalog {
     pub fn configuration(&self, id: &wire::PartitionId) -> Option<wire::Configuration> {
-        let unit = self.units.get(&partition_key(id))?;
+        self.configuration_by_key(&partition_key(id))
+    }
+
+    pub(crate) fn configuration_by_key(&self, key: &str) -> Option<wire::Configuration> {
+        let unit = self.units.get(key)?;
         Some(unit.configuration(self.services.get(&unit.service_name)?))
     }
 

@@ -229,9 +229,9 @@ slot. A [configured replica](RustRaPort.md#r5m-configured-primary-loss)
 binds both surviving Node instances in role order, their completed epoch
 and the new replica ID and instance in the `volatile-secondary/v2` grant.
 The FT still carries its historical epoch. Its first transfer requires a
-nondeleted drop; [after a failed
-peer rebind](RustRaPort.md#r5l-interrupted-secondary-peer-rebinding) the exact
-committed deletion travels with the next grant. The stateless encoding is
+nondeleted drop. After a [lost deletion reply](RustRaPort.md#r5n-interrupted-former-primary-rejoin)
+or [failed peer rebind](RustRaPort.md#r5l-interrupted-secondary-peer-rebinding)
+the exact committed deletion travels with the next grant. The stateless encoding is
 unchanged. Both the value and the
 snapshot must fit P1 budgets. The successor checks the complete snapshot
 and deletes the grant under exclusive ownership before registration.

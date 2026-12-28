@@ -181,9 +181,14 @@ impl Cluster {
             .nodes
             .get(&crate::model::node_key(failed))
             .ok_or("missing canonical predecessor")?;
+        let inventory = placement
+            .restart_inventory
+            .as_ref()
+            .ok_or("missing restart inventory")?;
         let current = match progress {
             RestartProgress::BeforeNodeUp => {
                 !canonical.is_up
+                    && canonical.instance == inventory.catalog_node
                     && canonical.instance.id == failed.id
                     && canonical.instance.instance < failed.instance
             }
@@ -248,10 +253,6 @@ impl Cluster {
                 progress == RestartProgress::BindingPeers,
             )?;
         }
-        let inventory = placement
-            .restart_inventory
-            .as_ref()
-            .ok_or("missing restart inventory")?;
         let profile = match (&inventory.app_launch, &inventory.host, progress) {
             (AppLaunch::Issued, None, RestartProgress::BindingPeers)
                 if child.metadata.as_ref().and_then(|m| m.profile.as_ref())
