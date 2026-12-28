@@ -551,6 +551,12 @@ impl Executor {
                     || replica.up
                     || replica.state != NativeReplicaState::Dropped
                     || info.unit != current.body.unit
+                    || (current.body.service.stateful
+                        && (replica != &lifecycle::dropped_description(current)
+                            || local.intermediate_role != NativeReplicaRole::None
+                            || info.intermediate != Epoch::default()
+                            || info.report_from_primary
+                            || info.local_deleted))
                 {
                     continue;
                 }

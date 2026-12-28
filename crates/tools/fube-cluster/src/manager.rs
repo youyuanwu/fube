@@ -821,7 +821,7 @@ impl Manager {
                         .as_ref()
                         .is_some_and(|inventory| inventory.removed(&body))
                     {
-                        return Err("restart needs the exact processed RemoveInstanceReply".into());
+                        return Err("restart needs the exact processed removal reply".into());
                     }
                     next.catalog
                         .edit_replica(&body.unit.id, &body.replica.node, |replica| {

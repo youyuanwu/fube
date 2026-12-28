@@ -223,7 +223,9 @@ high-water mark and surviving FM binding. It counts against store limits,
 not the FT count. No SQLite schema change or automatic migration is involved.
 [R5d](RustRaPort.md#r5d-reserved-stateless-rejoin) temporarily adds a second
 record in that namespace, `handoff`, containing the session ID, expected
-node record and exact fixed FT bytes (if present). Both the value and the
+node record and exact fixed FT bytes (if present). The [volatile singleton](RustRaPort.md#r5i-volatile-singleton-inventory)
+adds a profile tag between the node record and FT bytes, even for an empty
+slot. The stateless encoding is unchanged. Both the value and the
 snapshot must fit P1 budgets. The successor checks the complete snapshot
 and deletes the grant under exclusive ownership before registration.
 An unconsumed grant blocks another reservation. It does not authorize adoption.

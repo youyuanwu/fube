@@ -104,6 +104,121 @@ async fn sqlite_ra_restart_requires_owned_exit_and_confirmed_down_before_loading
 }
 
 #[tokio::test]
+async fn sqlite_ra_volatile_singleton_rejoins_without_resurrecting_primary() {
+    use fube_ra::entity::RestartProfile;
+    let fixture = Fixture::new("sqlite-ra-singleton");
+    let mut config = fixture.config();
+    config.profile = ServiceProfile::StatefulSingleton;
+    config.app = support::binary("hosting-local-app", "FUBE_CLUSTER_STATEFUL_APP");
+    let mut cluster = Cluster::new(config).unwrap();
+    cluster.start_with_ra_store().await.unwrap();
+    let result = peer_idle_catch(async {
+        let original = cluster.manager.children[0].launch.clone();
+        let other = cluster.manager.children[1].node_pid;
+        cluster
+            .create_partition("primary", &original.partition, 1)
+            .await?;
+        cluster
+            .wait_operation("primary", Duration::from_secs(15))
+            .await?;
+        let primary = cluster.manager.ledger.placements[0].observed_body()?;
+        let endpoint = cluster.manager.ledger.placements[0]
+            .endpoint
+            .clone()
+            .unwrap();
+        until(&mut cluster, |_| {
+            data_contact(&endpoint, b"read\n").starts_with("OK ")
+        })
+        .await;
+        assert!(data_contact(&endpoint, b"write\n").contains("committed=1 value=acknowledged"));
+        cluster.kill_node("kill", 1).await?;
+        cluster.node_down(1).await?;
+        let predecessor =
+            serde_json::from_value(cluster.status()["node_failures"][0]["predecessor"].clone())
+                .map_err(err)?;
+        let model = cluster.prepare_ra_restart(1).await?;
+        assert!(model.registration().any_replica_found);
+        assert!(model.registration().packages.0.is_empty());
+        assert!(model.stateless_tombstone().is_err());
+        let reserved = model.local_node().clone();
+        let (fixed, deleted) = model
+            .volatile_tombstone(RestartProfile::VolatileSingleton)
+            .map_err(err)?
+            .unwrap();
+        assert!(!deleted);
+        let mut expected = primary.clone();
+        expected.replica = dropped_replica(&primary.replica);
+        expected.replica.node = reserved.clone();
+        assert_eq!(fixed, &expected);
+        assert!(cluster.restart_node(1).await.is_err());
+        let key = crate::model::partition_key(&primary.unit.id);
+        let units = &mut cluster.manager.ledger.catalog.units;
+        units
+            .get_mut(&key)
+            .unwrap()
+            .description
+            .current
+            .configuration += 1;
+        let stale = cluster.restart_node_infrastructure(1).await.unwrap_err();
+        assert!(stale.contains("singleton configuration"), "{stale}");
+        assert_eq!(cluster.manager.children[0].launch.node, original.node);
+        cluster
+            .manager
+            .ledger
+            .catalog
+            .units
+            .get_mut(&key)
+            .unwrap()
+            .description = primary.unit.clone();
+        let outcome = cluster.restart_node_infrastructure(1).await?;
+        assert_eq!(outcome["replica_recovery"], "not_requested");
+        let placement = &cluster.manager.ledger.placements[0];
+        assert_eq!(placement.bootstrap, Bootstrap::Admitted);
+        assert_eq!(placement.observed, Observed::Absent);
+        assert!(!placement.created && placement.endpoint.is_none());
+        assert_eq!(cluster.manager.children[1].node_pid, other);
+        let catalog = &cluster.manager.ledger.catalog;
+        let node = &catalog.nodes[&crate::model::node_key(&reserved)];
+        assert_eq!(node.instance, reserved);
+        assert!(node.is_up && node.replica_uploaded);
+        assert!(catalog.replica(&primary.unit.id, &original.node).is_none());
+        let dropped = catalog.replica(&primary.unit.id, &reserved).unwrap();
+        assert_eq!(dropped.description, expected.replica);
+        assert!(dropped.flags.deleted && !dropped.flags.endpoint_available);
+        assert!(cluster
+            .create_partition("empty-primary", &original.partition, 1)
+            .await
+            .is_err());
+        assert!(cluster
+            .rebuild_replica("no-survivor", &original.partition, predecessor, 1)
+            .await
+            .is_err());
+
+        cluster.kill_node("kill-again", 1).await?;
+        cluster.node_down(1).await?;
+        let model = cluster.prepare_ra_restart(1).await?;
+        assert!(
+            model
+                .volatile_tombstone(RestartProfile::VolatileSingleton)
+                .map_err(err)?
+                .unwrap()
+                .1
+        );
+        cluster.restart_node_infrastructure(1).await?;
+        assert_eq!(cluster.status_typed().nodes[0].observed, Observed::Absent);
+        assert!(cluster
+            .create_partition("still-lost", &original.partition, 1)
+            .await
+            .is_err());
+        Ok::<(), String>(())
+    })
+    .await;
+    let cleanup = cluster.shutdown().await;
+    result.unwrap().unwrap();
+    assert_eq!(cleanup["clean"], true, "{cleanup}");
+}
+
+#[tokio::test]
 async fn sqlite_ra_abandonment_burns_only_the_exact_unpublished_reservation() {
     let fixture = Fixture::new("sqlite-ra-abandon");
     let mut cluster = Cluster::new(fixture.config()).unwrap();
@@ -891,13 +1006,13 @@ fn reserved_stateless_inventory_rejects_foreign_reports_and_replays_only_exact_d
     let launch = ledger.prepare_restart_at(0, Some(500)).unwrap();
     let failure = &ledger.node_failures[0];
     let mut fixed = failure.body.clone().unwrap();
-    assert!(fm::RestartInventory::new(failure, None, &launch.node, None).is_err());
-    assert!(fm::RestartInventory::new(failure, None, &launch.node, Some((&fixed, false))).is_err());
+    assert!(fm::RestartInventory::new(failure, None, &launch, None).is_err());
+    assert!(fm::RestartInventory::new(failure, None, &launch, Some((&fixed, false))).is_err());
     fixed.replica = dropped_replica(&fixed.replica);
     fixed.replica.node = launch.node.clone();
-    assert!(fm::RestartInventory::new(failure, None, &launch.node, Some((&fixed, true))).is_err());
+    assert!(fm::RestartInventory::new(failure, None, &launch, Some((&fixed, true))).is_err());
     let inventory =
-        fm::RestartInventory::new(failure, None, &launch.node, Some((&fixed, false))).unwrap();
+        fm::RestartInventory::new(failure, None, &launch, Some((&fixed, false))).unwrap();
     let mut report = ReplicaUp {
         last: true,
         ..Default::default()

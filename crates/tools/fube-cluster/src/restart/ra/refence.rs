@@ -117,7 +117,8 @@ impl Cluster {
         };
         let (_, model) = loaded.as_ref().as_ref().map_err(Clone::clone)?;
         if !stores.transferred(index)
-            || !matches!(launch.profile, ServiceProfile::Stateless)
+            || launch.profile != self.manager.profile
+            || launch.profile != placement.launch.profile
             || self.remote.is_some()
             || ledger.reopening
             || ledger.generation_pending()
@@ -216,12 +217,10 @@ impl Cluster {
                 child.link = None;
                 let launch = &child.launch;
                 let (_, model) = loaded.as_mut().as_mut().map_err(|e| e.clone())?;
-                let session = uuid::Uuid::parse_str(&launch.session)
-                    .map_err(err)?
-                    .as_u128();
+                let session = launch.restart_session()?;
                 let deleted = launch
                     .ra_binding()
-                    .retire_stateless_handoff(launch.ra_path(), session, model, progress)
+                    .retire_volatile_handoff(launch.ra_path(), session, model, progress)
                     .await
                     .map_err(err)?;
                 manager

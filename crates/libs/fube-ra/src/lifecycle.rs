@@ -1147,7 +1147,9 @@ pub(super) fn transition(
             Ok(changed(state, effects, false))
         }
         Kind::ReplicaUpReply {
-            source, generation, ..
+            source,
+            generation,
+            initial,
         } => {
             admit(source, generation, admission)?;
             if generation.number.older_than(&admission.generation) {
@@ -1180,11 +1182,15 @@ pub(super) fn transition(
                         "local stateful terminal-report ACK is gated",
                     ));
                 }
+                // Initial discovery tracks the sent FT in PendingUpload, not
+                // in the live report sequence of a newly loaded tombstone.
                 if current.phase != Phase::Closed
-                    || (!matches!(
-                        current.fm_stage,
-                        FmStage::ReplicaDown | FmStage::ReplicaDropped
-                    ) && current.report_sequence == 0)
+                    || (!*initial
+                        && !matches!(
+                            current.fm_stage,
+                            FmStage::ReplicaDown | FmStage::ReplicaDropped
+                        )
+                        && current.report_sequence == 0)
                     || info.unit != current.body.unit
                     || replica.node != current.body.replica.node
                     || replica.instance != current.body.replica.instance

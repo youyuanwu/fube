@@ -1,8 +1,8 @@
-//! Fenced stateless restart under the original embedded supervisor.
+//! Fenced single-slot volatile restart under the original embedded supervisor.
 use super::*;
 use fube_local_host::process::OwnedApp;
 use fube_ra::{
-    entity::{FmSession, RestartBinding, StandbyDiscovery},
+    entity::{FmSession, RestartBinding, RestartProfile, RestartSession, StandbyDiscovery},
     protocol::{NodeDescription, NodeInstance},
 };
 use fube_ra_store::Store;
@@ -18,7 +18,24 @@ use tokio::task::JoinHandle;
 
 mod refence;
 
+impl ServiceProfile {
+    pub(crate) fn restart_profile(self) -> Result<RestartProfile> {
+        match self {
+            Self::Stateless => Ok(RestartProfile::Stateless),
+            Self::StatefulSingleton => Ok(RestartProfile::VolatileSingleton),
+            _ => Err("SQLite RA requires stateless or volatile singleton Nodes".into()),
+        }
+    }
+}
+
 impl Launch {
+    pub(crate) fn restart_session(&self) -> Result<RestartSession> {
+        Ok(RestartSession {
+            profile: self.profile.restart_profile()?,
+            id: uuid::Uuid::parse_str(&self.session).map_err(err)?.as_u128(),
+        })
+    }
+
     pub(crate) fn ra_path(&self) -> PathBuf {
         self.directory
             .with_file_name(format!("node{}", self.placement))
@@ -115,16 +132,16 @@ impl RaStores {
 }
 
 impl Cluster {
-    /// Opt in before launching the original stateless Nodes. The embedded FM
+    /// Opt in before launching the original Nodes. The embedded FM
     /// stays alive; this profile does not support fresh-empty replacement.
     pub async fn start_with_ra_store(&mut self) -> Result<()> {
-        if self.config.profile != ServiceProfile::Stateless
-            || self.manager.finished.is_some()
+        self.config.profile.restart_profile()?;
+        if self.manager.finished.is_some()
             || !self.manager.children.is_empty()
             || self.remote.is_some()
             || self.ra_stores.is_some()
         {
-            return Err("SQLite RA requires a fresh stateless embedded cluster".into());
+            return Err("SQLite RA requires a fresh embedded cluster".into());
         }
         self.ra_stores = Some(RaStores::default());
         self.start().await
@@ -178,6 +195,8 @@ impl Cluster {
             || launch.deployment != placement.launch.deployment
             || launch.parent_pid != std::process::id()
             || child.node_pid != process.pid()
+            || launch.profile != self.manager.profile
+            || launch.profile != placement.launch.profile
             || launch.placement as usize != index + 1
             || launch.node != placement.launch.node
             || launch.fm != placement.launch.fm
@@ -353,20 +372,19 @@ impl Cluster {
                         == self.manager.ledger.placements[index].node_down.as_ref()
             })
             .ok_or("missing confirmed RA predecessor")?;
+        let session = launch.restart_session()?;
         let inventory = crate::fm::RestartInventory::new(
             failure,
             self.manager.ledger.placements[index]
                 .restart_inventory
                 .as_ref(),
-            &launch.node,
-            model.stateless_tombstone().map_err(err)?,
+            &launch,
+            model.volatile_tombstone(session.profile).map_err(err)?,
         )?;
+        inventory.validate_predecessor(&self.manager.ledger.catalog)?;
         if stores.transferring.contains(&index) {
             return Err("restart reservation already handed off".into());
         }
-        let session = uuid::Uuid::parse_str(&launch.session)
-            .map_err(err)?
-            .as_u128();
         let executable = self.config.executable.clone();
         let mut status = self.manager.status_typed();
         status.details.insert(
@@ -384,7 +402,7 @@ impl Cluster {
         let work = Box::pin(async move {
             let outcome = async {
                 let (store, model) = loaded.as_mut().as_mut().map_err(|error| error.clone())?;
-                model.stage_stateless_restart(session).await.map_err(err)?;
+                model.stage_volatile_restart(session).await.map_err(err)?;
                 if !store.close().await.map_err(err)?.is_clean() {
                     return Err("RA store handoff did not drain cleanly".into());
                 }

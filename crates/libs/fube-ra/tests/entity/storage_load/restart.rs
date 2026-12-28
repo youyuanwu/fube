@@ -123,6 +123,137 @@ async fn stateless_handoff_is_single_use_and_binds_the_exact_fixed_slot() {
 }
 
 #[tokio::test]
+async fn empty_handoff_binds_the_profile_even_without_an_ft() {
+    let dir = private_directory();
+    let path = dir.0.join("ra.sqlite");
+    let mut current = binding();
+    let store = current
+        .create_new(&path, StoreSettings::default())
+        .await
+        .unwrap();
+    store.close().await.unwrap();
+    let (store, mut model) = restart(&current, &path, 30).await.unwrap();
+    current.local = model.local_node().clone();
+    let session = RestartSession {
+        profile: RestartProfile::VolatileSingleton,
+        id: 15,
+    };
+    model.stage_volatile_restart(session).await.unwrap();
+    store.close().await.unwrap();
+    assert!(current
+        .claim_stateless(&path, session.id, Settings::default())
+        .await
+        .is_err());
+    assert!(current
+        .retire_stateless_handoff(&path, session.id, &mut model, RestartProgress::BeforeNodeUp)
+        .await
+        .is_err());
+    let (store, executor) = current
+        .claim_volatile(&path, session, Settings::default())
+        .await
+        .unwrap();
+    finish(&store, &executor).await;
+}
+
+#[tokio::test]
+async fn loaded_singleton_only_deletes_on_its_sent_roleless_drop() {
+    let dir = private_directory();
+    let path = dir.0.join("ra.sqlite");
+    let mut current = binding();
+    let store = current
+        .create_new(&path, StoreSettings::default())
+        .await
+        .unwrap();
+    let mut saved = persisted(1);
+    saved.body.service.persisted = false;
+    insert(&store, record(saved)).await;
+    store.close().await.unwrap();
+    let (store, mut model) = restart(&current, &path, 30).await.unwrap();
+    let session = RestartSession {
+        profile: RestartProfile::VolatileSingleton,
+        id: 15,
+    };
+    current.local = model.local_node().clone();
+    model.stage_volatile_restart(session).await.unwrap();
+    store.close().await.unwrap();
+    let (store, mut executor) = current
+        .claim_volatile(&path, session, Settings::default())
+        .await
+        .unwrap();
+    let generation = generation_header(7);
+    {
+        let upload = executor
+            .initial_discovery(
+                &current.local,
+                &current.fm.source,
+                &generation,
+                NodeDescription::default(),
+            )
+            .unwrap();
+        upload
+            .accept_node_up_ack(&NodeUpAck::default(), &generation)
+            .unwrap();
+        let mut processed = upload.take_report(65536).unwrap().unwrap();
+        processed.replicas = std::mem::take(&mut processed.dropped);
+        let mut stale = processed.clone();
+        stale.replicas.0[0].replicas.0[0].description.current_role = NativeReplicaRole::Primary;
+        assert_eq!(
+            upload
+                .submit_reply(stale, generation.clone())
+                .unwrap()
+                .wait(WAIT)
+                .await
+                .unwrap(),
+            Disposition::IgnoredStale
+        );
+        assert!(upload.pending_effect().is_none());
+        assert_eq!(
+            upload
+                .submit_reply(processed, generation)
+                .unwrap()
+                .wait(WAIT)
+                .await
+                .unwrap(),
+            Disposition::Applied
+        );
+        assert!(rows(&store).await[0].deleted);
+        assert!(matches!(
+            upload.pending_effect().unwrap().effect,
+            Effect::DeleteReplicaReply(_)
+        ));
+    }
+    finish(&store, &executor).await;
+}
+
+#[tokio::test]
+async fn singleton_handoff_rejects_persisted_and_configured_volatile_records() {
+    for persisted_service in [true, false] {
+        let dir = private_directory();
+        let path = dir.0.join("ra.sqlite");
+        let current = binding();
+        let store = current
+            .create_new(&path, StoreSettings::default())
+            .await
+            .unwrap();
+        let mut saved = persisted(1);
+        if !persisted_service {
+            saved.body.service.persisted = false;
+            saved.body.service.target = 3;
+            saved.body.unit.target = 3;
+        }
+        insert(&store, record(saved)).await;
+        store.close().await.unwrap();
+        let (store, mut model) = restart(&current, &path, 30).await.unwrap();
+        let session = RestartSession {
+            profile: RestartProfile::VolatileSingleton,
+            id: 15,
+        };
+        assert!(model.stage_volatile_restart(session).await.is_err());
+        store.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn refence_checks_exact_grant_and_only_accepts_deletion_after_inventory() {
     use RestartProgress::*;
     let dir = private_directory();

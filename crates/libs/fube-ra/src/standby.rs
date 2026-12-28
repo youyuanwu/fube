@@ -105,7 +105,7 @@ impl Standby {
 /// monotonic 100 ns ticks. This model never starts a host or enables access.
 pub struct StandbyDiscovery {
     local: NodeInstance,
-    staged_session: Option<u128>,
+    staged_session: Option<RestartSession>,
     registration: NodeUp,
     owner: FmSession,
     units: BTreeMap<EntityId, Standby>,

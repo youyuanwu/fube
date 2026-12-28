@@ -238,7 +238,8 @@ owner loss still prevents a clean handoff. The
 external termination, stateless recreation, Primary/Secondary data rebuild,
 repeated explicit restart, unchanged survivors and stale evidence.
 
-**SQLite RA restart (library only).** For the stateless embedded FM,
+**SQLite RA restart (library only).** With an embedded FM and either
+`ServiceProfile::Stateless` or `ServiceProfile::StatefulSingleton`,
 use `Cluster::start_with_ra_store()` instead of `start()` to give each
 original RA a private SQLite store. After explicit stop or kill and
 `node_down(node)`, `prepare_ra_restart(node)` rechecks both process groups
@@ -254,9 +255,16 @@ After preparation, call `restart_node_infrastructure(node)` or submit the
 library `restart-node` command with a new operation ID. A new child claims
 the reserved incarnation and the original database once. It must reconcile
 the [exact initial inventory](../../../docs/cluster/RustRaPort.md#r5d-reserved-stateless-rejoin)
-before starting Hosting. Use a separate `rebuild_replica` request to create
-a replacement service instance. This profile refuses both the fresh-empty
-shortcut and the combined `restart_node` operation.
+before starting Hosting. Both profiles refuse the fresh-empty shortcut
+and the combined `restart_node` operation. For stateless services, use a
+separate `rebuild_replica` request to create a replacement instance.
+
+For a [volatile singleton](../../../docs/cluster/RustRaPort.md#r5i-volatile-singleton-inventory),
+the database contains replica metadata, **not application data**. After
+losing the sole Primary, the Node can rejoin but its replica stays absent.
+Neither `create_partition` nor `rebuild_replica` can restore that service
+without a surviving copy. Configured peer sets still use the existing
+in-memory launch path.
 
 If a wait is interrupted, repeat the **same** command or drive the original
 operation using `wait_operation` or `drive`. For the direct API, repeat

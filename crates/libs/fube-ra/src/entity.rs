@@ -216,6 +216,28 @@ pub struct RestartBinding {
     pub fm: FmSession,
 }
 
+/// Only closed, single-slot volatile inventories can resume live dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestartProfile {
+    Stateless,
+    VolatileSingleton,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestartSession {
+    pub profile: RestartProfile,
+    pub id: u128,
+}
+
+impl RestartSession {
+    pub fn stateless(id: u128) -> Self {
+        Self {
+            profile: RestartProfile::Stateless,
+            id,
+        }
+    }
+}
+
 /// Last confirmed FM progress when the supervisor fenced a pre-admission child.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RestartProgress {

@@ -67,29 +67,65 @@ impl RestartBinding {
 
 // The singleton grant is in the node namespace so another reservation cannot
 // race a handoff. Its tail is the exact canonical zero-or-one FT snapshot.
-fn grant(session: u128, node: &Record, ft: &[u8]) -> Result<Record> {
-    if session == 0 {
+fn grant(session: RestartSession, node: &Record, ft: &[u8]) -> Result<Record> {
+    if session.id == 0 {
         return Err(Failure::Admission("missing restart session"));
     }
+    // Preserve the original stateless grant. Bind even an empty singleton
+    // inventory to the requested profile.
+    let tag: &[u8] = match session.profile {
+        RestartProfile::Stateless => b"",
+        RestartProfile::VolatileSingleton => b"volatile-singleton/v1",
+    };
     Ok(Record {
         key: RecordId::new(RECORD_TYPE, "handoff"),
-        value: [session.to_be_bytes().as_slice(), &node.value, ft].concat(),
+        value: [session.id.to_be_bytes().as_slice(), &node.value, tag, ft].concat(),
     })
+}
+
+impl RestartProfile {
+    /// Apply the same service and partition limits to the FM predecessor
+    /// and the RA's fixed record. Neither one confers a live replica role.
+    pub fn validate_slot(self, body: &AddInstance) -> Result<()> {
+        let supported = match self {
+            Self::Stateless => !body.service.stateful,
+            Self::VolatileSingleton => {
+                body.service.stateful
+                    && body.service.partitions == 1
+                    && (body.service.target, body.service.minimum) == (1, 1)
+                    && (body.unit.target, body.unit.minimum) == (1, 1)
+                    && body.unit.consistency.kind == NativePartitionKind::Singleton
+            }
+        };
+        if !supported || body.service.persisted || body.service.group {
+            return Err(Failure::Unsupported(
+                "foreign or unsupported restart profile",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl StandbyDiscovery {
     /// The single stateless slot and its local deletion fence, if present.
     pub fn stateless_tombstone(&self) -> Result<Option<(&AddInstance, bool)>> {
+        self.volatile_tombstone(RestartProfile::Stateless)
+    }
+
+    pub fn volatile_tombstone(
+        &self,
+        profile: RestartProfile,
+    ) -> Result<Option<(&AddInstance, bool)>> {
         if self.activation.is_some() || self.units.len() > 1 {
             return Err(Failure::Admission(
                 "expected unregistered single-slot restart",
             ));
         }
         match self.units.values().next() {
-            Some(unit) if unit.body.service.stateful => {
-                Err(Failure::Unsupported("stateful restart is gated"))
+            Some(unit) => {
+                profile.validate_slot(&unit.body)?;
+                Ok(Some((&unit.body, unit.delete.deleted())))
             }
-            Some(unit) => Ok(Some((&unit.body, unit.delete.deleted()))),
             None => Ok(None),
         }
     }
@@ -97,7 +133,12 @@ impl StandbyDiscovery {
     /// Transfer an unpublished reservation to one trusted child session.
     /// The supervisor must close this store before the child can claim it.
     pub async fn stage_stateless_restart(&mut self, session: u128) -> Result<()> {
-        let ft = match self.stateless_tombstone()? {
+        self.stage_volatile_restart(RestartSession::stateless(session))
+            .await
+    }
+
+    pub async fn stage_volatile_restart(&mut self, session: RestartSession) -> Result<()> {
+        let ft = match self.volatile_tombstone(session.profile)? {
             Some((body, deleted)) => encode(body, Phase::Closed, None, deleted)?,
             None => vec![],
         };
@@ -120,6 +161,16 @@ impl RestartBinding {
         &self,
         path: impl AsRef<Path>,
         session: u128,
+        settings: Settings,
+    ) -> Result<(store::Store, Executor)> {
+        self.claim_volatile(path, RestartSession::stateless(session), settings)
+            .await
+    }
+
+    pub async fn claim_volatile(
+        &self,
+        path: impl AsRef<Path>,
+        session: RestartSession,
         settings: Settings,
     ) -> Result<(store::Store, Executor)> {
         settings.validate()?;
@@ -145,13 +196,24 @@ impl RestartBinding {
         prepared: &mut StandbyDiscovery,
         progress: RestartProgress,
     ) -> Result<bool> {
+        self.retire_volatile_handoff(path, RestartSession::stateless(session), prepared, progress)
+            .await
+    }
+
+    pub async fn retire_volatile_handoff(
+        &self,
+        path: impl AsRef<Path>,
+        session: RestartSession,
+        prepared: &mut StandbyDiscovery,
+        progress: RestartProgress,
+    ) -> Result<bool> {
         if self.local != prepared.local
             || self.fm != prepared.owner
             || prepared.staged_session != Some(session)
         {
             return Err(Failure::Admission("foreign failed RA reservation"));
         }
-        let slot = prepared.stateless_tombstone()?;
+        let slot = prepared.volatile_tombstone(session.profile)?;
         if progress == RestartProgress::AwaitingRemoval && !matches!(slot, Some((_, false))) {
             return Err(Failure::Admission("no reported tombstone to remove"));
         }
@@ -220,7 +282,7 @@ impl RestartBinding {
     async fn claim(
         &self,
         store: &store::Store,
-        session: u128,
+        session: RestartSession,
         settings: Settings,
     ) -> Result<Executor> {
         let snapshot = execute(store, Request::Enumerate(ENTITY_RECORD_TYPE.into())).await?;
@@ -244,10 +306,9 @@ impl RestartBinding {
                 let Fixed::Closed { deleted } = fixed else {
                     return Err(Failure::Unsupported("expected closed restart inventory"));
                 };
-                if body.service.stateful
-                    || encode(&body, Phase::Closed, None, deleted)? != record.value
-                {
-                    return Err(Failure::Admission("expected fixed stateless tombstone"));
+                session.profile.validate_slot(&body)?;
+                if encode(&body, Phase::Closed, None, deleted)? != record.value {
+                    return Err(Failure::Admission("expected fixed volatile tombstone"));
                 }
                 Some(lifecycle::closed_state(body, deleted))
             }

@@ -111,8 +111,8 @@ async fn run_owned(launch: &mut Launch) -> Result<()> {
         .ok_or("owner vanished before admission")?;
     let mut durable = match admission {
         NodeControl::Admit {} => None,
-        NodeControl::ResumeSqliteRa {} if launch.profile == ServiceProfile::Stateless => None,
-        NodeControl::AdmitSqliteRa {} if launch.profile == ServiceProfile::Stateless => Some(
+        NodeControl::ResumeSqliteRa {} if launch.profile.restart_profile().is_ok() => None,
+        NodeControl::AdmitSqliteRa {} if launch.profile.restart_profile().is_ok() => Some(
             launch
                 .ra_binding()
                 .create_new(launch.ra_path(), Settings::default())
@@ -139,17 +139,15 @@ async fn run_owned(launch: &mut Launch) -> Result<()> {
         ..ra::Settings::default()
     };
     enum Startup {
-        Recovered(fube_node::local::StatelessStartup),
+        Recovered(fube_node::local::VolatileStartup),
         Fresh(NodeUpAck, GenerationHeader),
     }
     let startup = if matches!(admission, NodeControl::ResumeSqliteRa {}) {
-        let (startup, store) = fube_node::local::StatelessStartup::bootstrap(
+        let (startup, store) = fube_node::local::VolatileStartup::bootstrap_volatile(
             &mut targets,
             launch.ra_binding(),
             &launch.ra_path(),
-            uuid::Uuid::parse_str(&launch.session)
-                .map_err(err)?
-                .as_u128(),
+            launch.restart_session()?,
             up.node.clone(),
             settings.clone(),
             // Allow the 30s FM report retry after a lost registration reply.

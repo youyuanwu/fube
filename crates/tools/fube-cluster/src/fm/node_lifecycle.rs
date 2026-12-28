@@ -9,7 +9,7 @@ pub(crate) enum AppLaunch {
     Issued,
 }
 
-/// One closed stateless slot on an explicitly fenced successor. A deleted
+/// One closed volatile slot on an explicitly fenced successor. A deleted
 /// tombstone still contributes to NodeUp but has no ReplicaUp entry.
 #[derive(Clone)]
 pub(crate) struct RestartInventory {
@@ -26,9 +26,11 @@ impl RestartInventory {
     pub(crate) fn new(
         failure: &NodeFailure,
         prior: Option<&Self>,
-        successor: &NodeInstance,
+        launch: &Launch,
         slot: Option<(&AddInstance, bool)>,
     ) -> Result<Self> {
+        let profile = launch.profile.restart_profile()?;
+        let successor = &launch.node;
         if failure.receipt.node.id != successor.id
             || failure.receipt.node.instance >= successor.instance
             || failure.replacement.is_some()
@@ -47,15 +49,17 @@ impl RestartInventory {
         let tombstone = match (previous, slot) {
             (None, None) if failure.desired == Desired::Absent => None,
             (Some(previous), Some((fixed, deleted))) => {
+                profile
+                    .validate_slot(previous)
+                    .map_err(crate::profile::err)?;
                 let mut expected = previous.clone();
                 expected.replica = dropped_replica(&previous.replica);
                 expected.replica.node = successor.clone();
-                if previous.service.stateful
-                    || previous.replica.node != failure.receipt.node
+                if previous.replica.node != failure.receipt.node
                     || &expected != fixed
                     || deleted != expected_deleted
                 {
-                    return Err("recovered FT does not match the fenced stateless lifetime".into());
+                    return Err("recovered FT does not match the fenced volatile lifetime".into());
                 }
                 Some(Box::new(expected))
             }
@@ -96,23 +100,49 @@ impl RestartInventory {
         self.tombstone.as_deref().filter(|_| !self.deleted)
     }
 
-    // ReplicaUpdateTask::ProcessDroppedReplica: retire the old replica and
-    // advance its Node instance in the same FM update as the upload barrier.
-    pub(crate) fn reconcile(&self, catalog: &mut crate::model::Catalog) -> Result<()> {
+    pub(crate) fn validate_predecessor(&self, catalog: &crate::model::Catalog) -> Result<()> {
         let Some(info) = self.dropped() else {
             return Ok(());
         };
         let reported = &info.replica;
+        if info.service.stateful {
+            let unit = catalog
+                .units
+                .get(&crate::model::partition_key(&info.unit.id))
+                .ok_or("missing fenced singleton partition")?;
+            if unit.description != info.unit
+                || unit.service_name != info.service.name
+                || !unit.flags.stateful
+                || unit.flags.persisted
+                || catalog
+                    .services
+                    .get(&unit.service_name)
+                    .is_none_or(|service| service.description != info.service)
+            {
+                return Err("restart cannot replace a different singleton configuration".into());
+            }
+        }
         let previous = catalog
             .replica(&info.unit.id, &self.predecessor)
-            .ok_or("missing fenced stateless replica")?;
+            .ok_or("missing fenced volatile replica")?;
         if previous.description.id != reported.id
             || previous.description.instance != reported.instance
         {
             return Err("restart inventory cannot retire a different replica".into());
         }
+        Ok(())
+    }
+
+    // ReplicaUpdateTask::ProcessDroppedReplica: retire the old replica and
+    // advance its Node instance in the same FM update as the upload barrier.
+    pub(crate) fn reconcile(&self, catalog: &mut crate::model::Catalog) -> Result<()> {
+        self.validate_predecessor(catalog)?;
+        let Some(info) = self.dropped() else {
+            return Ok(());
+        };
         catalog.edit_replica(&info.unit.id, &self.predecessor, |replica| {
-            replica.description = reported.clone();
+            replica.description = info.replica.clone();
+            replica.flags.endpoint_available = false;
         })?;
         Ok(())
     }
@@ -132,7 +162,7 @@ impl RestartInventory {
             _ => false,
         };
         if !body.last || body.from_fmm || !body.replicas.0.is_empty() || !matches {
-            return Err("unexpected stateless restart inventory".into());
+            return Err("unexpected volatile restart inventory".into());
         }
         // ProcessDroppedReplica appends to processed_, not the force-drop list.
         Ok(ReplicaUp {
@@ -588,10 +618,11 @@ impl Ledger {
             .ok_or("restart replica identity exhausted")?;
         let mut launch = placement.launch.clone();
         launch.node.instance = match reserved {
-            Some(instance) if instance > launch.node.instance && !launch.profile.stateful() => {
+            Some(instance) if instance > launch.node.instance => {
+                launch.profile.restart_profile()?;
                 instance
             }
-            Some(_) => return Err("invalid stateless restart reservation".into()),
+            Some(_) => return Err("invalid volatile restart reservation".into()),
             None => launch
                 .node
                 .instance
