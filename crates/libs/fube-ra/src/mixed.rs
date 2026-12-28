@@ -159,6 +159,14 @@ impl MixedDiscovery<'_> {
         self.standby.reopening()
     }
 
+    pub fn reopen_requests(&self) -> impl Iterator<Item = (&AddInstance, NativeProxyFlags)> {
+        self.standby.reopen_requests()
+    }
+
+    pub fn reopen_health(&self, id: EntityId) -> Option<&OpeningHealthReport> {
+        self.standby.reopen_health(id)
+    }
+
     pub fn reopen_reply(&mut self, reply: &OpenCompletion) -> Result<Disposition> {
         self.standby.reopen_reply(reply)
     }
@@ -177,7 +185,10 @@ impl MixedDiscovery<'_> {
         if let Some(report) = &body {
             let closed = view.initial_upload.as_mut().unwrap();
             for info in &report.dropped.0 {
-                closed.sent.insert(info.unit.id.guid.0, Some(now));
+                let id = info.unit.id.guid.0;
+                if self.volatile.contains(&id) {
+                    closed.sent.insert(id, Some(now));
+                }
             }
         }
         Ok(body)
@@ -200,15 +211,7 @@ impl MixedDiscovery<'_> {
         {
             return Err(Failure::Capacity);
         }
-        let drops = self.standby.plan_drops(&reply)?;
-        let matched = self.standby.match_standbys(
-            reply
-                .replicas
-                .0
-                .iter()
-                .filter(|info| self.standby.units.contains_key(&info.unit.id.guid.0)),
-            upload,
-        )?;
+        let delete::ReplyPlan { matched, drops } = self.standby.plan_reply(&reply, upload)?;
         let empty = reply.replicas.0.is_empty() && reply.dropped.0.is_empty();
         reply
             .replicas
@@ -309,9 +312,13 @@ impl MixedDiscovery<'_> {
         self.standby.submit_delete(id, encode)
     }
 
-    pub fn poll_delete(&mut self, id: EntityId) -> Result<Disposition> {
-        let initial = self.standby.delete_stage(id).is_none();
-        let result = self.standby.poll_delete(id);
+    pub fn poll_delete(&mut self, id: EntityId, now: i64) -> Result<Disposition> {
+        let initial = self.standby.reply_write(id);
+        let starting = self.standby.upload.is_none();
+        let result = self.standby.poll_delete(id, now);
+        if starting {
+            self.include_volatile();
+        }
         if let Some(group) = self.group.as_mut().filter(|_| initial) {
             match &result {
                 Ok(Disposition::Applied) => group.applied = true,
@@ -320,6 +327,10 @@ impl MixedDiscovery<'_> {
             }
         }
         result
+    }
+
+    pub fn take_delete_reply(&mut self) -> Option<DeleteReplicaReply> {
+        self.standby.take_delete_reply()
     }
 
     pub fn delete_stage(&self, id: EntityId) -> Option<StandbyDeleteStage> {

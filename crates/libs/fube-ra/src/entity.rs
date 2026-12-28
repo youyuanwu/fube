@@ -50,7 +50,7 @@ pub use generation::{FmSession, GenerationState, GenerationUpdateOutcome, LfumIn
 mod replica_upload;
 pub use replica_upload::{
     ActivationWork, InitialDiscovery, MixedDiscovery, ReplicaUploadStatus, StandbyDelete,
-    StandbyDeleteStage, StandbyDiscovery,
+    StandbyDeleteStage, StandbyDiscovery, StandbyLoad,
 };
 #[path = "admission.rs"]
 mod admission;

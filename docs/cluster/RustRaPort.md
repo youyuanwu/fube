@@ -482,7 +482,7 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 
 | Order | RA work and current gap | Required behavior and evidence |
 |---|---|---|
-| R1. [Startup and reporting](#r1-startup-and-replica-reporting) | Shared RA and configured startup transport support empty and closed volatile inventory. The model combines these records with persisted StandBy singletons and handles activation after deactivated startup. Launchers still bootstrap fresh-empty. | Extend to persisted Hosting/RAP execution and live Node admission. Separate node readiness, upload completion and serving authority. |
+| R1. [Startup and reporting](#r1-startup-and-replica-reporting) | Shared RA and configured startup transport support empty and closed volatile inventory. The model adds persisted StandBy and InDrop singletons, activation and reopen retries. Launchers still bootstrap fresh-empty. | Extend to persisted Hosting/RAP execution and live Node admission. Separate node readiness, upload completion and serving authority. |
 | R2. RAP faults | [Hosting intake](../../crates/libs/fube-hosting/src/ipc/server.rs) does not admit RAP `ReportFault`. Host loss is not a substitute. | Follow `ReconfigurationAgent.cpp:3742–3773`: ignore a fault during pending close; permanent selects Abort, transient selects Drop for volatile or Restart for persisted. Exercise real callbacks, retry and reporting. Gate persisted execution until reopen is supported; never substitute volatile Drop. |
 | R3. Replica lifecycle | [Peer handling](../../crates/libs/fube-ra/src/peer.rs) and [progress queries](../../crates/libs/fube-ra/src/swap.rs) cover bounded live identities. | Port missing/closed FT handling, replacement and close races. For closed `GetLSN`, distinguish the same replica (Dropped with the requested instance) from a different replica (NotFound), per `ReconfigurationAgent.cpp:2419–2491`. Verify the base-only reply wire variant. Preserve tombstones and fence late completions. |
 | R4. Reconfiguration | Live swaps and failover exist, but not general supersession, phase-0 abort or `DatalossReport`. | Port demotion abort and cancel-catch-up retry (`FailoverUnit.cpp:2552–2564`), RAP cancellation and access-revocation handling. Preserve previous/current quorum, epoch and writer fences. Retry `DatalossReport` until the data-loss version advances (`FailoverUnit.cpp:3470–3484,3774`); do not invent an ACK. |
@@ -608,12 +608,43 @@ cover mixed-list failure, retry, unknown outcomes and both registration
 branches, following `Test.StateMachine.ReplicaUpReply.cpp:336–470` and
 `FailoverUnit.cpp:3830–3860,4916–5023,5472–5542,6001–6021`.
 
+**R1f implemented: [restored InDrop and failed reopen](../../crates/libs/fube-ra/tests/standby/recovery.rs).**
+`StandbyDiscovery::from_post_fixup` takes the local `InDrop` marker and
+`LocalReplicaDeleted` bit separately from the replica description. Both
+variants are open FTs for `NodeUp` package selection. Activation increments
+the instance via `delete_updates`, not `submit_reopen`. The initial upload
+waits for these writes as well as StandBy increments. Pass the commit
+observation time to `poll_delete` as for `poll_reopen`.
+
+| Post-fixup state | Before activation | After activation and registration |
+|---|---|---|
+| InDrop, deleted | No upload for this FT | `ForceDelete` sends Abort; committed closure remains silent. |
+| InDrop, not deleted | Report Dropped with the old instance | `Drop` sends Drop. A slow close can report Dropped at the deferred deadline. Committed closure schedules a fresh Dropped report. |
+
+For an already closed FT, a processed-list Dropped ACK requires a metadata
+delete and produces `take_delete_reply` only after commit. A dropped-list
+instruction uses ForceDelete and never produces this reply. An old Down or
+InDrop ACK can retire discovery without retiring the newer Dropped stage.
+See `LocalStorageInitializer.cpp:119–145`, `FailoverUnit.cpp:3815–3956,4043–4046,5072–5101,5472–5542`
+and `ReconfigurationAgent.cpp:3344–3408`.
+
+`reopen_requests` exposes registered retries of the **same** committed
+instance. Reopen has independent warning and drop thresholds (10 and
+40,320 failures by default). The final attempt carries Abort; RAP must
+echo it. Host crash requires fresh registration. `reopen_health` exposes
+the latest modeled warning, clear or close transition. Terminal failure
+means RAP already closed the replica: persist `Dropped` before reporting
+it, without another RAP close. A veto retains this proposal; an unknown
+result retains its original ticket, not permission to start another write.
+See `RetryableErrorStateThresholdCollection.cpp:49–54`,
+`ReconfigurationAgent.cpp:3819–3828` and `FailoverUnit.cpp:5144–5370`.
+
 **Remaining scope.** This is not a restart loader. The launchers still
 complete their fresh-empty exchange before constructing the Node; do not
 send it again. [Lifecycle reporting](../../crates/libs/fube-ra/src/lifecycle.rs)
-in the live executor still tracks Down and Dropped only. Loading an
-existing `InDrop` record, upgrades, failed RAP reopen, registration-loss
-recovery and deployed mixed startup remain gated.
+in the live executor still tracks Down and Dropped only. Upgrades, Hosting
+registration lookup failures, persisted RAP close failures, deployed health
+delivery and deployed mixed startup remain gated.
 Preserve these native rules as the profile expands:
 
 1. **Process `NodeUpAck` per owner.** Validate generation, version, upgrade

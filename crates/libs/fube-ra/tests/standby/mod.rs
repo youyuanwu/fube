@@ -3,6 +3,7 @@ use super::*;
 use fube_ra_store::{Record, RecordId};
 
 mod delete;
+mod recovery;
 
 const TIMER: i64 = 150_000_000;
 const WAIT_FOR_REOPEN: i64 = 3_000_000_000;
@@ -274,6 +275,17 @@ async fn discovery(
     units: Vec<AddInstance>,
     timeout: Duration,
 ) -> (StandbyDiscovery, Store, Arc<Hooks>) {
+    post_fixup(
+        units.into_iter().map(|u| (u, StandbyLoad::StandBy)),
+        timeout,
+    )
+    .await
+}
+
+async fn post_fixup(
+    units: impl IntoIterator<Item = (AddInstance, StandbyLoad)>,
+    timeout: Duration,
+) -> (StandbyDiscovery, Store, Arc<Hooks>) {
     let hooks = Arc::new(Hooks::default());
     let store = Store::new(
         Controlled {
@@ -288,7 +300,7 @@ async fn discovery(
     .await
     .unwrap();
     let mut records = vec![];
-    for unit in units {
+    for (unit, load) in units {
         let key = RecordId::new("standby-test", unit.unit.id.guid.0[0].to_string());
         let record = Record {
             key: key.clone(),
@@ -300,9 +312,9 @@ async fn discovery(
             .wait()
             .await
             .unwrap();
-        records.push((key, unit));
+        records.push((key, unit, load));
     }
-    let model = StandbyDiscovery::new(
+    let model = StandbyDiscovery::from_post_fixup(
         &admission().local_node,
         FmSession {
             source: admission().fm_source,

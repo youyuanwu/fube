@@ -10,6 +10,14 @@ pub use mixed::MixedDiscovery;
 mod delete;
 pub use delete::{StandbyDelete, StandbyDeleteStage};
 
+/// Local state after load fixup. InDrop uses a Dropped description, but is
+/// still an open FT and must retain its package and replica identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StandbyLoad {
+    StandBy,
+    InDrop { local_deleted: bool },
+}
+
 enum Reopen {
     Down,
     Proposed,
@@ -31,6 +39,9 @@ struct Standby {
     body: AddInstance,
     down_instance: i64,
     reopen: Reopen,
+    registered: bool,
+    failures: u64,
+    health: Option<OpeningHealthReport>,
     down_sent: bool,
     delete: delete::State,
 }
@@ -44,6 +55,9 @@ impl Standby {
     }
 
     fn report(&self) -> ReplicaUp {
+        if self.delete.committed.is_some() {
+            return lifecycle::dropped_report(&self.body);
+        }
         let mut replica = self.body.replica.clone();
         // FailoverUnit::TryGetConfigurationInternal reports the pre-reopen
         // lifetime until the open actually succeeds, even after increment.
@@ -95,19 +109,44 @@ impl StandbyDiscovery {
         records: Vec<(RecordId, AddInstance)>,
         settings: Settings,
     ) -> Result<Self> {
+        Self::from_post_fixup(
+            local,
+            owner,
+            node,
+            store,
+            records
+                .into_iter()
+                .map(|(key, body)| (key, body, StandbyLoad::StandBy)),
+            settings,
+        )
+    }
+
+    /// Like `new`, but includes persisted InDrop records. Local deletion is
+    /// explicit: it cannot be inferred from the Dropped wire state.
+    pub fn from_post_fixup(
+        local: &NodeInstance,
+        owner: FmSession,
+        node: NodeDescription,
+        store: Arc<dyn KeyValueStore>,
+        records: impl IntoIterator<Item = (RecordId, AddInstance, StandbyLoad)>,
+        settings: Settings,
+    ) -> Result<Self> {
         settings.validate()?;
-        if records.len() > settings.max_entities {
-            return Err(Failure::Capacity);
-        }
         let mut registration = NodeUp {
             node,
-            any_replica_found: !records.is_empty(),
             ..Default::default()
         };
         let mut units = BTreeMap::new();
         let mut bytes = 0;
         let mut keys = BTreeSet::new();
-        for (key, mut body) in records {
+        for (key, mut body, load) in records {
+            if units.len() == settings.max_entities {
+                return Err(Failure::Capacity);
+            }
+            let expected = match load {
+                StandbyLoad::StandBy => NativeReplicaState::StandBy,
+                StandbyLoad::InDrop { .. } => NativeReplicaState::Dropped,
+            };
             let id = body.unit.id.guid.0;
             let replica = &mut body.replica;
             if id == FM_SERVICE_ID
@@ -120,7 +159,7 @@ impl StandbyDiscovery {
                 || replica.current_role != NativeReplicaRole::Primary
                 || replica.previous_role != NativeReplicaRole::None
                 || replica.up
-                || replica.state != NativeReplicaState::StandBy
+                || replica.state != expected
                 || &replica.node != local
                 || replica.id < 0
                 || replica.instance < 0
@@ -129,7 +168,7 @@ impl StandbyDiscovery {
                 || !keys.insert(key.clone())
             {
                 return Err(Failure::Unsupported(
-                    "expected unique local persisted Down StandBy",
+                    "expected unique local persisted Down StandBy or InDrop",
                 ));
             }
             replica.service_endpoint.clear();
@@ -169,11 +208,15 @@ impl StandbyDiscovery {
                     down_instance: body.replica.instance,
                     body,
                     reopen: Reopen::Down,
+                    registered: false,
+                    failures: 0,
+                    health: None,
                     down_sent: false,
-                    delete: delete::State::default(),
+                    delete: delete::State::restore(load),
                 },
             );
         }
+        registration.any_replica_found = !units.is_empty();
         Ok(Self {
             local: local.clone(),
             registration,
@@ -215,8 +258,8 @@ impl StandbyDiscovery {
         Ok(())
     }
 
-    /// Return the FTs requiring a durable increment, not permission to send
-    /// a StatefulServiceReopen request.
+    /// Return StandBy increments, not permission to send StatefulServiceReopen.
+    /// Restored InDrop increments are exposed separately via `delete_updates`.
     pub fn node_up_ack(
         &mut self,
         source: &NodeInstance,
@@ -355,17 +398,25 @@ impl StandbyDiscovery {
             matches!(
                 u.reopen,
                 Reopen::Proposed | Reopen::Writing(_) | Reopen::Fenced
-            )
+            ) || u.delete.activating()
         }) {
             return;
         }
         let mut upload = PendingUpload::new(
             self.owner.source.clone(),
-            self.units.keys().copied().collect(),
+            self.units
+                .iter()
+                .filter_map(|(&id, u)| (!u.delete.deleted()).then_some(id))
+                .collect(),
             now,
         );
         for (&id, unit) in &self.units {
-            if matches!(unit.reopen, Reopen::Opening) {
+            if unit.delete.deleted() {
+                continue;
+            }
+            if matches!(unit.delete.committed, Some(StandbyDeleteStage::Drop))
+                || (unit.delete.committed.is_none() && matches!(unit.reopen, Reopen::Opening))
+            {
                 self.deferred_since = Some(now);
             } else {
                 upload.sent.insert(id, None);
@@ -374,7 +425,7 @@ impl StandbyDiscovery {
         self.upload = Some(upload);
     }
 
-    /// Committed, still outstanding RAP reopen intents. Never ordinary Open.
+    /// Committed reopen intents, including those still needing registration.
     pub fn reopening(&self) -> impl Iterator<Item = &AddInstance> {
         self.units
             .values()
@@ -382,7 +433,27 @@ impl StandbyDiscovery {
             .map(|u| &u.body)
     }
 
+    /// StatefulServiceReopen retries after registration. The final attempt
+    /// carries Abort, which RAP must echo even if that attempt succeeds.
+    pub fn reopen_requests(&self) -> impl Iterator<Item = (&AddInstance, NativeProxyFlags)> {
+        self.units
+            .values()
+            .filter(|u| u.registered && !u.delete.started() && matches!(u.reopen, Reopen::Opening))
+            .map(|u| {
+                (
+                    &u.body,
+                    self.config.policy(RetryState::Reopening).flags(u.failures),
+                )
+            })
+    }
+
+    /// Latest modeled reopen health transition, not a deployed health outbox.
+    pub fn reopen_health(&self, id: EntityId) -> Option<&OpeningHealthReport> {
+        self.units.get(&id)?.health.as_ref()
+    }
+
     /// A successful reopen establishes StandBy, not Ready or Primary access.
+    /// A terminal failure requires a Dropped write via `submit_delete`.
     pub fn reopen_reply(&mut self, reply: &OpenCompletion) -> Result<Disposition> {
         let id = reply.unit.id.guid.0;
         let Some(unit) = self.units.get_mut(&id) else {
@@ -404,16 +475,43 @@ impl StandbyDiscovery {
         {
             return Ok(Disposition::IgnoredStale);
         }
-        if reply.error != 0
-            || !reply.flags.is_empty()
-            || !replica.up
+        let policy = self.config.policy(RetryState::Reopening);
+        // The first trusted completion can itself attest registration. After
+        // a host crash a fresh registration must precede another completion.
+        if reply.flags != policy.flags(unit.failures) || (unit.failures != 0 && !unit.registered) {
+            return Ok(Disposition::IgnoredStale);
+        }
+        if !replica.up
             || replica.state != NativeReplicaState::StandBy
             || replica.current_role != local.current_role
             || replica.previous_role != local.previous_role
         {
-            return Err(Failure::Unsupported(
-                "expected successful StandBy reopen reply",
-            ));
+            return Err(Failure::Unsupported("expected StandBy reopen reply"));
+        }
+        if reply.error != 0 && reply.error != PROXY_STATE_CHANGED_ON_DATA_LOSS {
+            if to_vec(reply)
+                .map_err(|_| Failure::Admission("invalid reopen failure"))?
+                .len()
+                > self.settings.max_command_bytes
+            {
+                return Err(Failure::Capacity);
+            }
+            let mut failures = unit.failures;
+            let action = policy.failure(&mut failures)?;
+            unit.failures = failures;
+            unit.registered = reply.error != APPLICATION_HOST_CRASH;
+            match action {
+                Action::Warning => {
+                    unit.health = Some(OpeningHealthReport {
+                        event: HealthEvent::OpenWarning,
+                        error: reply.error,
+                        detail: reply.detail.clone(),
+                    });
+                }
+                Action::Drop => unit.delete.proposed = Some(StandbyDeleteStage::Dropped),
+                Action::None => {}
+            }
+            return Ok(Disposition::Applied);
         }
         if replica.replication_endpoint.len() > self.settings.max_command_bytes {
             return Err(Failure::Capacity);
@@ -421,6 +519,15 @@ impl StandbyDiscovery {
         local
             .replication_endpoint
             .clone_from(&replica.replication_endpoint);
+        if policy.clear(unit.failures) {
+            unit.health = Some(OpeningHealthReport {
+                event: HealthEvent::ClearOpenWarning,
+                error: 0,
+                detail: ProxyErrorDetail::default(),
+            });
+        }
+        unit.failures = 0;
+        unit.registered = true;
         unit.reopen = Reopen::Open;
         if let Some(upload) = &mut self.upload {
             upload.sent.insert(id, None);
@@ -481,9 +588,10 @@ impl StandbyDiscovery {
             },
         )?;
         if let Some(report) = &body {
-            for info in &report.replicas.0 {
-                if !info.replicas.0[0].description.up {
-                    self.units.get_mut(&info.unit.id.guid.0).unwrap().down_sent = true;
+            for info in report.replicas.0.iter().chain(&report.dropped.0) {
+                if let Some(unit) = self.units.get_mut(&info.unit.id.guid.0) {
+                    let replica = &info.replicas.0[0].description;
+                    unit.down_sent |= !replica.up && replica.instance == unit.down_instance;
                 }
             }
         }
@@ -513,8 +621,7 @@ impl StandbyDiscovery {
         {
             return Err(Failure::Capacity);
         }
-        let drops = self.plan_drops(reply)?;
-        let matched = self.match_standbys(reply.replicas.0.iter(), upload)?;
+        let delete::ReplyPlan { matched, drops } = self.plan_reply(reply, upload)?;
         let upload = self.upload.as_mut().unwrap();
         let mut applied = Self::apply_standbys(upload, matched);
         if !drops.is_empty() {
@@ -535,41 +642,6 @@ impl StandbyDiscovery {
         } else {
             Disposition::IgnoredStale
         })
-    }
-
-    fn match_standbys<'a>(
-        &self,
-        entries: impl Iterator<Item = &'a FailoverUnitInfo>,
-        upload: &PendingUpload,
-    ) -> Result<Vec<(EntityId, bool)>> {
-        let mut seen = BTreeSet::new();
-        let mut matched = Vec::new();
-        for info in entries {
-            let id = info.unit.id.guid.0;
-            if !seen.insert(id) || info.replicas.0.len() != 1 {
-                return Err(Failure::Admission("invalid StandBy reply group"));
-            }
-            let Some(unit) = self.units.get(&id) else {
-                continue;
-            };
-            let desc = &info.replicas.0[0].description;
-            let local = &unit.body.replica;
-            if info.unit != unit.body.unit || desc.id != local.id || desc.node != local.node {
-                continue;
-            }
-            if info.service != unit.body.service {
-                return Err(Failure::Unsupported("StandBy service updates are gated"));
-            }
-            let up = matches!(unit.reopen, Reopen::Open);
-            let old_down = unit.down_sent && desc.instance == unit.down_instance && !desc.up;
-            let current_up = up
-                && desc.instance == local.instance
-                && matches!(upload.sent.get(&id), Some(Some(_)));
-            if old_down || current_up {
-                matched.push((id, !up || current_up));
-            }
-        }
-        Ok(matched)
     }
 
     fn apply_standbys(upload: &mut PendingUpload, matched: Vec<(EntityId, bool)>) -> bool {

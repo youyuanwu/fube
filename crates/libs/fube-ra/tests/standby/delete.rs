@@ -9,12 +9,15 @@ fn dropped(mut report: ReplicaUp) -> ReplicaUp {
     report
 }
 
-fn encode_delete(update: &StandbyDelete) -> Result<Vec<u8>> {
+pub(super) fn encode_delete(update: &StandbyDelete) -> Result<Vec<u8>> {
     let mut bytes = encode(&update.body)?;
     bytes.push(match update.stage {
         QueuedDelete => 1,
         ForceDelete => 2,
         Closed => 3,
+        StandbyDeleteStage::InDrop => 4,
+        StandbyDeleteStage::Drop => 5,
+        StandbyDeleteStage::Dropped => 6,
     });
     Ok(bytes)
 }
@@ -30,7 +33,7 @@ async fn write(model: &mut StandbyDiscovery, stage: StandbyDeleteStage, instance
         })
         .unwrap();
     op.wait().await.unwrap();
-    assert_eq!(model.poll_delete(ID), Ok(Disposition::Applied));
+    assert_eq!(model.poll_delete(ID, 0), Ok(Disposition::Applied));
     assert_eq!(model.delete_stage(ID), Some(stage));
 }
 
@@ -77,13 +80,13 @@ async fn down_delete_queues_until_activation_then_aborts_instead_of_reopening() 
     let (entered, release) = hooks.pause(false);
     let op = model.submit_delete(ID, encode_delete).unwrap();
     entered.await.unwrap();
-    assert_eq!(model.poll_delete(ID), Ok(Disposition::IgnoredPending));
+    assert_eq!(model.poll_delete(ID, 0), Ok(Disposition::IgnoredPending));
     assert_eq!(model.delete_stage(ID), None);
     assert_eq!(model.status(), ReplicaUploadStatus::Pending { replicas: 1 });
     assert_eq!(reply(&mut model, &report), Err(Failure::Capacity));
     release.send(()).unwrap();
     op.wait().await.unwrap();
-    model.poll_delete(ID).unwrap();
+    model.poll_delete(ID, 0).unwrap();
     assert_eq!(model.delete_stage(ID), Some(QueuedDelete));
     assert_eq!(model.status(), ReplicaUploadStatus::Complete);
     assert!(model.delete_registrations().next().is_none());
@@ -172,7 +175,7 @@ async fn unknown_force_delete_retains_original_write_and_matches_only_its_late_r
     let op = model.submit_delete(ID, encode_delete).unwrap();
     entered.await.unwrap();
     assert_eq!(op.wait().await.unwrap_err().kind, ErrorKind::Unknown);
-    assert_eq!(model.poll_delete(ID), Err(Failure::Unknown));
+    assert_eq!(model.poll_delete(ID, 0), Err(Failure::Unknown));
     assert!(matches!(
         model.submit_delete(ID, encode_delete),
         Err(Failure::Capacity)
@@ -182,7 +185,7 @@ async fn unknown_force_delete_retains_original_write_and_matches_only_its_late_r
     release.send(()).unwrap();
     op.resolve(WAIT).await.unwrap();
     drop(op);
-    model.poll_delete(ID).unwrap();
+    model.poll_delete(ID, 0).unwrap();
     assert_eq!(model.status(), ReplicaUploadStatus::Complete);
     assert!(model.delete_closes().next().is_some());
     assert_eq!(operations(&hooks), ["Insert", "Update", "Update"]);
@@ -206,7 +209,10 @@ async fn persisted_group_waits_for_all_deletes_and_does_not_reapply_committed_si
     entered.await.unwrap();
     release.send(()).unwrap();
     op.wait().await.unwrap_err();
-    assert!(matches!(model.poll_delete(second), Err(Failure::Store(_))));
+    assert!(matches!(
+        model.poll_delete(second, 0),
+        Err(Failure::Store(_))
+    ));
     let retry = model.take_report(2 * TIMER).unwrap().unwrap();
     assert!(retry.last);
     assert_eq!(retry.replicas.0.len(), 1);
@@ -227,7 +233,7 @@ async fn write_one(model: &mut StandbyDiscovery, id: EntityId) {
         .wait()
         .await
         .unwrap();
-    assert_eq!(model.poll_delete(id), Ok(Disposition::Applied));
+    assert_eq!(model.poll_delete(id, 0), Ok(Disposition::Applied));
 }
 
 #[tokio::test]
@@ -254,7 +260,7 @@ async fn mixed_drop_veto_retries_only_the_persisted_record() {
     entered.await.unwrap();
     release.send(()).unwrap();
     op.wait().await.unwrap_err();
-    assert!(matches!(mixed.poll_delete(ID), Err(Failure::Store(_))));
+    assert!(matches!(mixed.poll_delete(ID, 0), Err(Failure::Store(_))));
     assert!(matches!(
         mixed.finish_reply(WAIT).await,
         Err(Failure::Store(_))
@@ -270,7 +276,7 @@ async fn mixed_drop_veto_retries_only_the_persisted_record() {
         .wait()
         .await
         .unwrap();
-    mixed.poll_delete(ID).unwrap();
+    mixed.poll_delete(ID, 0).unwrap();
     assert_eq!(mixed.finish_reply(WAIT).await, Ok(Disposition::Applied));
     assert_eq!(mixed.status(), ReplicaUploadStatus::Complete);
     let effect = mixed.pending_effect().unwrap();

@@ -11,6 +11,7 @@ pub enum RetryState {
     Closing,
     Deleting,
     RegistrationAtDrop,
+    Reopening,
 }
 #[derive(Debug, Clone, Copy)]
 #[repr(usize)]
@@ -49,7 +50,7 @@ pub enum NodeProperty {
 
 pub struct NativeConfig {
     pub(super) allow_active_replica_delete: bool,
-    thresholds: [[AtomicI32; 4]; 5],
+    thresholds: [[AtomicI32; 4]; 6],
     notification: [AtomicI64; 4],
     node: [AtomicI64; 14],
 }
@@ -79,6 +80,11 @@ impl NativeConfig {
             close,
             delete,
             drop,
+            RetryPolicy {
+                warning: 10,
+                drop: 40320,
+                ..RetryPolicy::registration()
+            },
         ];
         Self {
             allow_active_replica_delete: settings.allow_active_replica_delete,
@@ -113,10 +119,12 @@ impl NativeConfig {
         }
     }
     fn slot(&self, state: RetryState, field: Threshold) -> &AtomicI32 {
-        let state = if matches!(state, RetryState::RegistrationAtDrop)
-            && matches!(field, Threshold::Restart | Threshold::Error)
-        {
-            RetryState::Registration
+        let state = if matches!(field, Threshold::Restart | Threshold::Error) {
+            match state {
+                RetryState::RegistrationAtDrop => RetryState::Registration,
+                RetryState::Reopening => RetryState::Opening,
+                _ => state,
+            }
         } else {
             state
         };

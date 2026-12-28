@@ -191,25 +191,31 @@ fn mark_deleted(state: &mut EntityState) {
     }
 }
 pub(super) fn dropped_description(state: &EntityState) -> Replica {
+    dropped_replica(&state.body.replica)
+}
+pub(super) fn dropped_replica(local: &Replica) -> Replica {
     // Native CreateDroppedReplicaDescription resets roles, package, LSNs and endpoints.
     Replica {
-        node: state.body.replica.node.clone(),
-        id: state.body.replica.id,
-        instance: state.body.replica.instance,
+        node: local.node.clone(),
+        id: local.id,
+        instance: local.instance,
         up: false,
         state: NativeReplicaState::Dropped,
         ..Replica::default()
     }
 }
 pub(super) fn report(state: &EntityState) -> ReplicaUp {
+    dropped_report(&state.body)
+}
+pub(super) fn dropped_report(body: &AddInstance) -> ReplicaUp {
     ReplicaUp {
         dropped: ObjectArray(vec![FailoverUnitInfo {
-            service: state.body.service.clone(),
-            unit: state.body.unit.clone(),
+            service: body.service.clone(),
+            unit: body.unit.clone(),
             intermediate: Epoch::default(), // native Epoch::InvalidEpoch() == (0,0)
             report_from_primary: false,
             replicas: ObjectArray(vec![ReplicaInfo {
-                description: dropped_description(state),
+                description: dropped_replica(&body.replica),
                 intermediate_role: NativeReplicaRole::None,
             }]),
             // Native TryGetConfigurationInternal deliberately uses false here.
