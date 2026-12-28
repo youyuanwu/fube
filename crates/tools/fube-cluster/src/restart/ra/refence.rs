@@ -2,9 +2,55 @@ use super::*;
 use crate::fm::Bootstrap;
 use fube_ra::entity::RestartProgress;
 
+impl RecoveredHost {
+    pub(crate) fn confirmation(&self, launch: &Launch) -> Result<NodeControl> {
+        Ok(NodeControl::PublishRecoveredProfile {
+            app_pid: self.profile(launch)?.app_pid,
+            runtime_id: self.runtime_id.clone(),
+        })
+    }
+
+    fn profile(&self, launch: &Launch) -> Result<&ActualProfile> {
+        let profile = self
+            .metadata
+            .profile
+            .as_ref()
+            .ok_or("missing recovered app")?;
+        profile.validate(launch)?;
+        uuid::Uuid::parse_str(&self.host_id).map_err(err)?;
+        uuid::Uuid::parse_str(&self.runtime_id).map_err(err)?;
+        if profile.app_pid == self.metadata.pid
+            || profile.runtime_root.parent() != Some(launch.directory.join("hosting").as_path())
+        {
+            return Err("invalid recovered app owner".into());
+        }
+        Ok(profile)
+    }
+
+    // A file alone is not a process capability. Observe the registered app
+    // while it is still the original Node's child and its own group leader.
+    pub(crate) fn observe_live(&self, launch: &Launch) -> Result<()> {
+        let profile = self.profile(launch)?;
+        let path = PathBuf::from(format!("/proc/{}", profile.app_pid));
+        let stat = fs::read_to_string(path.join("stat")).map_err(err)?;
+        let (_, fields) = stat.rsplit_once(')').ok_or("invalid app observation")?;
+        let mut fields = fields.split_whitespace();
+        if matches!(fields.next(), None | Some("Z" | "X"))
+            || fields.next().and_then(|s| s.parse().ok()) != Some(self.metadata.pid)
+            || fields.next().and_then(|s| s.parse().ok()) != Some(profile.app_pid)
+            || !fs::read_link(path.join("exe"))
+                .map_err(err)?
+                .starts_with(&profile.runtime_root)
+        {
+            return Err("recovered app does not belong to the live Node".into());
+        }
+        Ok(())
+    }
+}
+
 impl Cluster {
-    /// Confirm the exit of an exact failed replacement before Hosting was
-    /// released. This operation neither kills a child nor starts a new one.
+    /// Confirm the exit of an exact failed replacement before profile
+    /// admission. This operation neither kills a child nor starts a new one.
     pub async fn refence_ra_restart(&mut self, node: u8, failed: &NodeInstance) -> Result<()> {
         if let Some(transfer) = &self.ra_restart {
             if transfer.index + 1 == usize::from(node)
@@ -36,11 +82,8 @@ impl Cluster {
             Bootstrap::NodeUp => RestartProgress::BeforeNodeUp,
             Bootstrap::FinalUpload => RestartProgress::AwaitingInventory,
             Bootstrap::RestartRemoval => RestartProgress::AwaitingRemoval,
-            // Metadata may have sent StartRecoveredHosting even if the child
-            // died before writing its profile. Never infer absence from a file.
-            Bootstrap::Metadata | Bootstrap::Admitted => {
-                return Err("Hosting may already own this launch".into())
-            }
+            Bootstrap::Metadata => RestartProgress::AwaitingProfile,
+            Bootstrap::Admitted => return Err("profile already admitted".into()),
         };
         let canonical = ledger
             .catalog
@@ -53,10 +96,13 @@ impl Cluster {
                     && canonical.instance.id == failed.id
                     && canonical.instance.instance < failed.instance
             }
-            RestartProgress::AwaitingInventory | RestartProgress::AwaitingRemoval => {
+            RestartProgress::AwaitingInventory
+            | RestartProgress::AwaitingRemoval
+            | RestartProgress::AwaitingProfile => {
                 canonical.is_up
                     && &canonical.instance == failed
-                    && canonical.replica_uploaded == (progress == RestartProgress::AwaitingRemoval)
+                    && canonical.replica_uploaded
+                        == (progress != RestartProgress::AwaitingInventory)
             }
         };
         if !current || canonical.state_removed {
@@ -89,7 +135,6 @@ impl Cluster {
             || placement.launch.generation != launch.generation
             || placement.launch.directory != launch.directory
             || placement.launch.deployment != launch.deployment
-            || placement.restart_inventory.is_none()
             || placement.profile.is_some()
             || placement.created
             || placement.node_down.is_some()
@@ -101,11 +146,27 @@ impl Cluster {
                     })
             })
         {
-            return Err("not the exact failed pre-Hosting RA owner".into());
+            return Err("not the exact failed pre-admission RA owner".into());
         }
         if let Some(metadata) = &child.metadata {
             self.manager.validate_metadata(index, metadata, false)?;
         }
+        let inventory = placement
+            .restart_inventory
+            .as_ref()
+            .ok_or("missing restart inventory")?;
+        let profile = match (&inventory.host, progress) {
+            (Some(host), RestartProgress::AwaitingProfile) if child.metadata.is_some() => {
+                self.manager
+                    .validate_metadata(index, &host.metadata, true)?;
+                Some(host.profile(launch)?)
+            }
+            (_, RestartProgress::AwaitingProfile) => {
+                return Err("Hosting release lacks a live-observed app owner".into())
+            }
+            (Some(_), _) => return Err("app owner predates Hosting release".into()),
+            (None, _) => None,
+        };
         let process = self.processes[index]
             .as_mut()
             .ok_or("missing launched RA child")?;
@@ -119,12 +180,13 @@ impl Cluster {
             session: launch.session.clone(),
             node: launch.node.clone(),
             node_pid: process.pid(),
-            profile: None,
+            profile: profile.cloned(),
             node_group_drained: physical.exit_observed && physical.reaped && physical.group_drained,
-            app_group_drained: true, // no Hosting release in these bootstrap phases
+            // As in node_down_typed, verify_fencing checks both groups below.
+            app_group_drained: true,
         };
-        proof.validate(launch, child.node_pid, None)?;
         verify_fencing(&proof)?;
+        proof.validate(launch, child.node_pid, profile)?;
         let mut status = self.manager.status_typed();
         status.details.insert(
             "ra_restart".into(),

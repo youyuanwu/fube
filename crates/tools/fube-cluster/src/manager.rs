@@ -222,7 +222,7 @@ impl Manager {
     }
 
     pub(crate) async fn attach(&mut self, index: usize, metadata: Metadata) -> Result<Metadata> {
-        self.attach_with_progress(index, metadata, |_| {
+        self.attach_with_progress(index, metadata, |_, _| {
             Err("missing recovered Hosting owner".into())
         })
         .await
@@ -232,7 +232,7 @@ impl Manager {
         &mut self,
         index: usize,
         metadata: Metadata,
-        mut recovered: impl FnMut(&Bootstrap) -> Result<()> + Send,
+        mut recovered: impl FnMut(&Bootstrap, Option<&RecoveredHost>) -> Result<()> + Send,
     ) -> Result<Metadata> {
         if self.commits.busy() {
             return Err("FM update owner is awaiting its original commit/actions".into());
@@ -284,7 +284,7 @@ impl Manager {
         let resuming = self.ledger.placements[index].restart_inventory.is_some();
         let mut phase = Bootstrap::NodeUp;
         if resuming {
-            recovered(&phase)?;
+            recovered(&phase, None)?;
         }
         self.targets.set_address(&launch.node, metadata.address)?;
         self.children[index].link = Some(self.targets.connect(&launch.node, end).await?);
@@ -299,7 +299,12 @@ impl Manager {
             }
             if resuming && phase != self.ledger.placements[index].bootstrap {
                 phase = self.ledger.placements[index].bootstrap.clone();
-                recovered(&phase)?;
+                recovered(&phase, None)?;
+            }
+            if resuming && phase == Bootstrap::Metadata {
+                if let Some(host) = self.observe_recovered_host(index)? {
+                    recovered(&phase, Some(host))?;
+                }
             }
             if self.ledger.placements[index].bootstrap == Bootstrap::Metadata
                 && launch
@@ -310,6 +315,16 @@ impl Manager {
             {
                 let metadata: Metadata = read_json(&launch.directory.join("profile.json"))?;
                 self.validate_metadata(index, &metadata, true)?;
+                if let Some(inventory) = &self.ledger.placements[index].restart_inventory {
+                    let host = inventory
+                        .host
+                        .as_ref()
+                        .ok_or("missing recovered host owner")?;
+                    if host.metadata != metadata {
+                        return Err("profile changed after recovered host observation".into());
+                    }
+                    host.observe_live(&launch)?;
+                }
                 self.ledger.placements[index]
                     .admit_profile(metadata.profile.clone().ok_or("missing actual profile")?)?;
                 self.children[index].metadata = Some(metadata.clone());
@@ -320,6 +335,22 @@ impl Manager {
             }
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
+    }
+
+    fn observe_recovered_host(&mut self, index: usize) -> Result<Option<&RecoveredHost>> {
+        let owner = &self.children[index];
+        let inventory = self.ledger.placements[index]
+            .restart_inventory
+            .as_mut()
+            .ok_or("missing recovered inventory")?;
+        let path = owner.launch.directory.join("recovered-host.json");
+        if inventory.host.is_some() || !path.try_exists().map_err(err)? {
+            return Ok(None);
+        }
+        let host: RecoveredHost = read_json(&path)?;
+        Self::check_metadata(owner, &host.metadata, true)?;
+        host.observe_live(&owner.launch)?;
+        Ok(Some(inventory.host.insert(Box::new(host))))
     }
 
     pub(crate) fn validate_metadata(

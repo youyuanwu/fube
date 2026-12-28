@@ -1,5 +1,5 @@
 use super::*;
-use crate::profile::{NodeDownReceipt, Peer};
+use crate::profile::{NodeDownReceipt, Peer, RecoveredHost};
 use fube_ra::protocol::{NativeReplicaRole, NativeReplicaState};
 
 /// One closed stateless slot on an explicitly fenced successor. A deleted
@@ -8,6 +8,7 @@ use fube_ra::protocol::{NativeReplicaRole, NativeReplicaState};
 pub(crate) struct RestartInventory {
     pub(crate) tombstone: Option<Box<AddInstance>>,
     pub(crate) origin: NodeInstance,
+    pub(crate) host: Option<Box<RecoveredHost>>,
     predecessor: NodeInstance,
     deleted: bool,
     interrupted: bool,
@@ -54,6 +55,7 @@ impl RestartInventory {
         };
         Ok(Self {
             tombstone,
+            host: None,
             origin: interrupted
                 .map_or(&failure.receipt.node, |prior| &prior.origin)
                 .clone(),
@@ -68,7 +70,9 @@ impl RestartInventory {
     pub(crate) fn interrupt(&mut self, child: &NodeInstance, phase: &Bootstrap, deleted: bool) {
         // Before ReplicaUp commits the catalog still owns the older Node.
         // After it commits a retry must instead retire this child's description.
-        if *phase == Bootstrap::RestartRemoval {
+        if matches!(phase, Bootstrap::RestartRemoval | Bootstrap::Metadata)
+            && self.dropped().is_some()
+        {
             self.predecessor = child.clone();
         }
         self.deleted = deleted;

@@ -135,8 +135,8 @@ impl RestartBinding {
         }
     }
 
-    /// After the original supervisor proves the child exited before Hosting
-    /// release, retire its exact grant (if unclaimed). Never lower the counter.
+    /// After the original supervisor fences the child and any app before profile
+    /// admission, retire its exact grant (if unclaimed). Never lower the counter.
     /// Returns whether the retained tombstone is now locally deleted.
     pub async fn retire_stateless_handoff(
         &self,
@@ -184,7 +184,14 @@ impl RestartBinding {
             let deleted = match (slot, entities.as_slice()) {
                 (None, []) => false,
                 (Some((body, deleted)), [row]) if row.key == entity_key(body.unit.id.guid.0) => {
-                    if row.value == fixed {
+                    if progress == RestartProgress::AwaitingProfile {
+                        // FM could only have reached this phase with an empty
+                        // upload or the reply following a committed deletion.
+                        if row.value != encode(body, Phase::Closed, None, true)? {
+                            return Err(Failure::Admission("missing confirmed RA deletion"));
+                        }
+                        true
+                    } else if row.value == fixed {
                         deleted
                     } else if !deleted
                         && progress == RestartProgress::AwaitingRemoval

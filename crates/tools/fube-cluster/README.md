@@ -265,14 +265,16 @@ reports a frozen snapshot with `ra_restart` while other controls are fenced.
 An `unknown` outcome after transfer admission does not authorize another
 launch. Use `shutdown()` to drain owners. See [interrupted handoff](../../../docs/cluster/RustRaPort.md#r5e-interrupted-stateless-handoff).
 
-For a replacement child that exited **before Hosting release**, retain the
+For a replacement child that exited **before FM profile admission**, retain the
 `NodeInstance` from `cluster.prepare_ra_restart(node).await?.local_node().clone()` and call
 `cluster.refence_ra_restart(node, &failed).await` under the same supervisor.
 This [explicit fence](../../../docs/cluster/RustRaPort.md#r5f-re-fencing-a-failed-replacement-child)
 does not kill the child or restart it. Only after it succeeds can you
 prepare a higher incarnation, submit a new restart operation, then explicitly
-rebuild using the original replica predecessor. Missing process ownership
-or uncertain app startup blocks this path.
+rebuild using the original replica predecessor. [After Hosting release](../../../docs/cluster/RustRaPort.md#r5g-loss-after-hosting-release),
+the supervisor must have observed the registered app while it was alive
+and must verify that both process groups have stopped. A crash before
+that observation blocks replacement, even if the app left metadata on disk.
 
 The [transient quorum regression](src/tests/quorum.rs) pauses both Secondary
 application processes in a 3/2 replica set, verifies that an admitted write cannot

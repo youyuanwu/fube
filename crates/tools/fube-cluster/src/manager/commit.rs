@@ -545,7 +545,7 @@ impl Manager {
         for (child, placement) in self.children.iter_mut().zip(&self.ledger.placements) {
             if let Some(metadata) = &mut child.metadata {
                 if child.launch.node == placement.launch.node {
-                    metadata.profile = placement.profile.clone();
+                    metadata.profile = placement.owned_profile().cloned();
                 }
             }
         }

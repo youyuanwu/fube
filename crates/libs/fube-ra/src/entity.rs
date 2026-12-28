@@ -216,12 +216,13 @@ pub struct RestartBinding {
     pub fm: FmSession,
 }
 
-/// Last confirmed FM progress when the supervisor fenced a pre-Hosting child.
+/// Last confirmed FM progress when the supervisor fenced a pre-admission child.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RestartProgress {
     BeforeNodeUp,
     AwaitingInventory,
     AwaitingRemoval,
+    AwaitingProfile,
 }
 
 #[derive(Debug, Clone)]

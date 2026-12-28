@@ -712,13 +712,21 @@ impl Cluster {
                     #[cfg(test)]
                     let crash_at = manager.crash_ra_at.take();
                     manager
-                        .attach_with_progress(index, metadata, |phase| {
+                        .attach_with_progress(index, metadata, |phase, host| {
                             #[cfg(test)]
-                            if crash_at.as_ref() == Some(phase) {
+                            if crash_at.as_ref() == Some(phase)
+                                && (*phase != Bootstrap::Metadata || host.is_some())
+                            {
                                 process.cleanup().map_err(err)?;
                                 return Err(format!("owned RA child killed at {phase:?}"));
                             }
-                            if *phase == Bootstrap::Metadata {
+                            if let Some(host) = host {
+                                process_control::send(
+                                    process,
+                                    &launch,
+                                    host.confirmation(&launch)?,
+                                )?;
+                            } else if *phase == Bootstrap::Metadata {
                                 process_control::send(
                                     process,
                                     &launch,

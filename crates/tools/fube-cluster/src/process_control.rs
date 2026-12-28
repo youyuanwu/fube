@@ -14,6 +14,7 @@ pub(crate) enum NodeControl {
     AdmitSqliteRa {},
     ResumeSqliteRa {},
     StartRecoveredHosting {},
+    PublishRecoveredProfile { app_pid: u32, runtime_id: String },
     Stop {},
     DialPeer { slot: usize, address: SocketAddr },
     ReplaceHost { replica: i64, instance: i64 },

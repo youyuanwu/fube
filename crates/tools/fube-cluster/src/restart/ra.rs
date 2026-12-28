@@ -156,9 +156,12 @@ impl Cluster {
             .as_ref()
             .is_some_and(|inventory| inventory.interrupted());
         if let Some(metadata) = &child.metadata {
-            self.manager
-                .validate_metadata(index, metadata, !interrupted)?;
-        } else if !interrupted {
+            self.manager.validate_metadata(
+                index,
+                metadata,
+                !interrupted || proof.profile.is_some(),
+            )?;
+        } else if !interrupted || proof.profile.is_some() {
             return Err("missing original app owner".into());
         }
         proof.validate(
@@ -187,7 +190,7 @@ impl Cluster {
             || placement.observed != Observed::Down
             || placement.endpoint.is_some()
             || placement.service_update.is_some()
-            || placement.profile != proof.profile
+            || placement.owned_profile() != proof.profile.as_ref()
             || !self.fenced_nodes.contains(proof)
             || !status.exit_observed
             || !status.reaped

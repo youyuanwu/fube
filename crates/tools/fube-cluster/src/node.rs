@@ -243,18 +243,29 @@ async fn run_owned(launch: &mut Launch) -> Result<()> {
         arguments.push(("TargetReplicaSetSize".into(), target.to_string()));
         arguments.push(("MinReplicaSetSize".into(), minimum.to_string()));
     }
-    let started = node
-        .start(&launch.package, APPLICATION, &arguments)
-        .map_err(err);
-    let startup = if started.is_ok() {
-        actual_profile(&node).and_then(|profile| {
-            profile.validate(launch)?;
-            metadata.profile = Some(profile);
-            write_json(&launch.directory.join("profile.json"), &metadata)
-        })
-    } else {
-        started
-    };
+    let startup = async {
+        node.start(&launch.package, APPLICATION, &arguments)
+            .map_err(err)?;
+        let profile = actual_profile(&node)?;
+        profile.validate(launch)?;
+        metadata.profile = Some(profile);
+        if matches!(admission, NodeControl::ResumeSqliteRa {}) {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let host = recovered_host(&node, &metadata).await?;
+                write_json(&launch.directory.join("recovered-host.json"), &host)?;
+                if control.next(launch).await? != Some(host.confirmation(launch)?)
+                    || recovered_host(&node, &metadata).await?.runtime_id != host.runtime_id
+                {
+                    return Err("missing recovered app ownership confirmation".to_string());
+                }
+                Ok(())
+            })
+            .await
+            .map_err(err)??;
+        }
+        write_json(&launch.directory.join("profile.json"), &metadata)
+    }
+    .await;
     let mut link = Some(link);
     let mut connections: Vec<_> = launch
         .peers
@@ -1062,6 +1073,41 @@ fn publish_host_loss(launch: &Launch, node: &Node, published: &mut bool) -> Resu
     *published = true;
     Ok(())
 }
+async fn recovered_host(node: &Node, metadata: &Metadata) -> Result<RecoveredHost> {
+    let activation = node.activation();
+    let identity = activation.identity().ok_or("missing recovered host")?;
+    let premise = activation.premise().ok_or("missing recovered package")?;
+    let profile = metadata.profile.as_ref().ok_or("missing recovered app")?;
+    loop {
+        let status = activation
+            .session_status()
+            .map_err(err)?
+            .ok_or("missing recovered Hosting session")?;
+        if status.loss.is_some() || status.cleanup.is_some() || status.runtimes.len() > 1 {
+            return Err("lost or ambiguous recovered Hosting session".into());
+        }
+        if let [runtime] = status.runtimes.as_slice() {
+            if !status.connected
+                || !status.registered_host
+                || runtime.process_id != profile.app_pid
+                || runtime.host_id != identity.host_id
+                || runtime.package != premise.package
+                || runtime.version != premise.version
+                || runtime.package_instance_sequence != identity.code.package_sequence
+                || runtime.code_package != profile.code_package
+            {
+                return Err("runtime does not belong to the recovered app".into());
+            }
+            return Ok(RecoveredHost {
+                metadata: metadata.clone(),
+                host_id: runtime.host_id.clone(),
+                runtime_id: runtime.runtime_id.clone(),
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
 fn actual_profile(node: &Node) -> Result<ActualProfile> {
     let activation = node.activation();
     let identity = activation

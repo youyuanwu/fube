@@ -364,7 +364,7 @@ impl Launch {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Metadata {
     pub deployment: String,
@@ -378,6 +378,14 @@ pub struct Metadata {
     #[serde(default)]
     pub peer_addresses: Vec<SocketAddr>,
     pub profile: Option<ActualProfile>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RecoveredHost {
+    pub metadata: Metadata,
+    pub host_id: String,
+    pub runtime_id: String,
 }
 
 #[derive(Serialize, Deserialize)]

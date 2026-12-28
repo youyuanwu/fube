@@ -659,6 +659,38 @@ and explicitly rebuilding. [Store cases](../../crates/libs/fube-ra/tests/entity/
 cover session mismatch and deletion committed before reply delivery.
 No supervisor recovery, PID-based adoption or automatic replacement.
 
+### R5g. Loss after Hosting release
+
+`StartRecoveredHosting` authorizes a launch, not a claim that an app exists
+or has exited. In the embedded SQLite profile the [Node](../../crates/tools/fube-cluster/src/node.rs)
+waits for one connected runtime belonging to its activation, app process
+and package. It reports the host and runtime IDs with the actual package
+profile in `recovered-host.json`. The [supervisor](../../crates/tools/fube-cluster/src/manager.rs)
+checks the original listener/session, observes the live app as the Node's
+direct child and process-group leader running from that deployment, and
+retains the observation **before** authorizing `PublishRecoveredProfile`.
+The Node rechecks the runtime before writing `profile.json`. FM requires
+the same profile and a live owner to admit it. Neither the observation nor
+admission creates a service instance.
+
+OpenSF `Hosting2/ApplicationHostManager.cpp::OnRegisteredApplicationHostTerminated`
+removes the host registration and `FabricRuntimeManager.cpp::OnApplicationHostUnregistered`
+retires that host's runtimes. Here the registration table and IPC server
+live in the original Node. Its exit and reap fence those registrations;
+the app runs in a **separate** process group, which must independently
+have no live members. The [explicit fence](../../crates/tools/fube-cluster/src/restart/ra/refence.rs)
+retains the app profile for cleanup without admitting it. The grant must
+be consumed and any FT must match its exact committed deletion. Runtime
+directories left by a crash are not reused or proof of graceful cleanup.
+
+The [process case](../../crates/tools/fube-cluster/src/tests/restart.rs)
+kills the replacement between registration and profile publication. It
+rejects missing in-memory ownership, a stale session and a live app group,
+then re-fences, rejoins at a higher incarnation and explicitly rebuilds.
+A crash after release **before live observation** remains blocked. Neither
+files nor Node exit can recover that evidence. After profile admission,
+use the ordinary Node lifecycle instead.
+
 ## 9. Port sequence and evidence gates
 
 These define delivery gates. P1's implementation/evidence is described in the
@@ -717,7 +749,7 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 | R2. [RAP faults](#r2-rap-faults) | One-way `RAReportFault` reaches the live RA from the owned application session. Stateless and volatile Primary callbacks exercise Drop and Abort. | Persisted transient faults require Restart, not Drop. Keep persisted execution gated until Hosting/RAP reopen is qualified. |
 | R3. Replica lifecycle | [R3a](#r3a-missing-and-closed-getlsn) handles missing and closed `GetLSN` targets. [R3b](#r3b-closed-deactivate-and-replacement) and [R3c](#r3c-closed-activate-and-createreplica-retries) cover closed peer configuration and volatile Idle replacement races. [R3d](#r3d-primary-changes-during-creation-and-activation) covers volatile Idle Drop and pending I/S redirection. | Qualify persisted rebuild and broader in-flight membership changes separately. |
 | R4. Reconfiguration | Live swaps, failover, [R4a phase-0 abort](#r4a-phase-0-demotion-abort) and [R4b phase-1 data-loss reporting](#r4b-phase-1-data-loss-reporting). | General supersession, forced restart of unknown failover members and multi-survivor recovery after declared loss remain separate. |
-| R5. [Durable restart](#8-restart-protocol-and-safety-boundary) | [R5a](#r5a-local-store-load-and-fixups) loads committed entities. [R5b](#r5b-bound-restart-and-node-incarnation) reserves the incarnation. [R5c](#r5c-supervisor-fenced-startup-preparation) fences the old owners. [R5d](#r5d-reserved-stateless-rejoin) reconciles embedded stateless inventory. [R5e](#r5e-interrupted-stateless-handoff) retains ownership across cancelled waits. [R5f](#r5f-re-fencing-a-failed-replacement-child) re-fences failed pre-Hosting children. | R5g: qualify replacement loss after Hosting release but before app profile admission, requiring positive app ownership and cleanup evidence. Separate FM, persisted RAP reopen and explicit volatile rebuild remain separate. Never restore saved access or adopt an old host. |
+| R5. [Durable restart](#8-restart-protocol-and-safety-boundary) | [R5a](#r5a-local-store-load-and-fixups) loads committed entities. [R5b](#r5b-bound-restart-and-node-incarnation) reserves the incarnation. [R5c](#r5c-supervisor-fenced-startup-preparation) fences the old owners. [R5d](#r5d-reserved-stateless-rejoin) reconciles embedded stateless inventory. [R5e](#r5e-interrupted-stateless-handoff) retains ownership across cancelled waits. [R5f](#r5f-re-fencing-a-failed-replacement-child) re-fences failed pre-Hosting children. [R5g](#r5g-loss-after-hosting-release) covers a live-observed registered app before profile admission. | R5h: qualify loss between Hosting release and live observation; require positive ownership or non-acquisition evidence, otherwise stay blocked. Separate FM, persisted RAP reopen and explicit volatile rebuild remain separate. Never restore saved access or adopt an old host. |
 | R6. Remaining RA dependencies | [Generation admission](../../crates/libs/fube-ra/src/generation.rs) excludes FMM. Upgrade, notification and operational handlers remain incomplete. | Qualify independent owner readiness, generations and uploads; application/fabric upgrade and cancellation with Hosting; partition notifications; client queries/faults, health and resource reporting. Test each RA endpoint against its own contract, not an FM implementation. |
 
 For each increment, port native state-machine cases with the same starting

@@ -413,11 +413,27 @@ impl Placement {
             action_last_at: None,
         }
     }
+    // Physical ownership for cleanup is not FM admission.
+    pub(crate) fn owned_profile(&self) -> Option<&ActualProfile> {
+        self.profile.as_ref().or_else(|| {
+            self.restart_inventory
+                .as_ref()
+                .filter(|inventory| inventory.interrupted())?
+                .host
+                .as_ref()?
+                .metadata
+                .profile
+                .as_ref()
+        })
+    }
     pub fn admit_profile(&mut self, profile: ActualProfile) -> Result<()> {
         if self.bootstrap != Bootstrap::Metadata {
             return Err("profile cannot replace native bootstrap".into());
         }
         profile.validate(&self.launch)?;
+        if let Some(inventory) = &mut self.restart_inventory {
+            inventory.host = None;
+        }
         self.profile = Some(profile);
         self.bootstrap = Bootstrap::Admitted;
         Ok(())

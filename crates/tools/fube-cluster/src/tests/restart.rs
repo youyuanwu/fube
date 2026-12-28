@@ -218,6 +218,126 @@ async fn sqlite_ra_child_exit_needs_exact_refencing_and_never_reuses_a_reservati
 }
 
 #[tokio::test]
+async fn sqlite_ra_registered_app_exit_requires_live_ownership_before_profile_admission() {
+    let fixture = Fixture::new("sqlite-ra-host-fence");
+    let mut cluster = Cluster::new(fixture.config()).unwrap();
+    cluster.start_with_ra_store().await.unwrap();
+    let result = peer_idle_catch(async {
+        let original = cluster.manager.children[0].launch.clone();
+        cluster
+            .create_partition("create", &original.partition, 1)
+            .await?;
+        cluster
+            .wait_operation("create", Duration::from_secs(15))
+            .await?;
+        cluster.kill_node("kill", 1).await?;
+        cluster.node_down(1).await?;
+        let predecessor =
+            serde_json::from_value(cluster.status()["node_failures"][0]["predecessor"].clone())
+                .map_err(err)?;
+        let model = cluster.prepare_ra_restart(1).await?;
+        let failed = model.local_node().clone();
+        let (ft, deleted) = model.stateless_tombstone().map_err(err)?.unwrap();
+        assert!(!deleted);
+        let unit = ft.unit.id.clone();
+        cluster.manager.crash_ra_at = Some(Bootstrap::Metadata);
+        let restart = || command("registered", "restart-node", Some(1));
+        let attempt = cluster.execute(restart()).await?;
+        assert_eq!(attempt["state"], "unknown", "{attempt}");
+        assert!(
+            attempt["error"]
+                .as_str()
+                .unwrap()
+                .contains("owned RA child killed"),
+            "{attempt}"
+        );
+        let child = &cluster.manager.children[0];
+        assert!(child.launch.directory.join("recovered-host.json").exists());
+        assert!(!child.launch.directory.join("profile.json").exists());
+        assert!(child.metadata.as_ref().unwrap().profile.is_none());
+        let placement = &cluster.manager.ledger.placements[0];
+        assert_eq!(placement.bootstrap, Bootstrap::Metadata);
+        assert!(placement.profile.is_none() && placement.endpoint.is_none());
+        assert!(
+            cluster
+                .manager
+                .ledger
+                .catalog
+                .replica(&unit, &failed)
+                .unwrap()
+                .flags
+                .deleted
+        );
+
+        // Even the original on-disk observation is insufficient after exit.
+        let inventory = &mut cluster.manager.ledger.placements[0].restart_inventory;
+        let host = inventory.as_mut().unwrap().host.take().unwrap();
+        assert!(cluster
+            .refence_ra_restart(1, &failed)
+            .await
+            .unwrap_err()
+            .contains("live-observed"));
+        assert!(cluster.node_down(1).await.is_err());
+        assert!(cluster.prepare_ra_restart(1).await.is_err());
+        assert!(cluster.restart_node_infrastructure(1).await.is_err());
+        let mut stale = host.clone();
+        stale.metadata.session = original.session;
+        cluster.manager.ledger.placements[0]
+            .restart_inventory
+            .as_mut()
+            .unwrap()
+            .host = Some(stale);
+        assert!(cluster.refence_ra_restart(1, &failed).await.is_err());
+        let mut live = host.clone();
+        live.metadata.profile.as_mut().unwrap().app_pid = cluster.manager.children[1]
+            .metadata
+            .as_ref()
+            .unwrap()
+            .profile
+            .as_ref()
+            .unwrap()
+            .app_pid;
+        cluster.manager.ledger.placements[0]
+            .restart_inventory
+            .as_mut()
+            .unwrap()
+            .host = Some(live);
+        assert!(cluster.refence_ra_restart(1, &failed).await.is_err());
+        assert!(cluster.manager.ledger.placements[0].node_down.is_none());
+
+        let profile = host.metadata.profile.clone();
+        cluster.manager.ledger.placements[0]
+            .restart_inventory
+            .as_mut()
+            .unwrap()
+            .host = Some(host);
+        cluster.refence_ra_restart(1, &failed).await?;
+        cluster.refence_ra_restart(1, &failed).await?;
+        let placement = &cluster.manager.ledger.placements[0];
+        assert_eq!(placement.node_down.as_ref().unwrap().profile, profile);
+        assert!(placement.profile.is_none());
+        assert_eq!(cluster.execute(restart()).await?, attempt);
+        let next = cluster.prepare_ra_restart(1).await?;
+        assert!(next.local_node().instance > failed.instance);
+        assert!(next.stateless_tombstone().map_err(err)?.unwrap().1);
+        cluster.restart_node_infrastructure(1).await?;
+        assert_eq!(cluster.status_typed().nodes[0].observed, Observed::Absent);
+        cluster
+            .rebuild_replica("rebuild", &original.partition, predecessor, 1)
+            .await?;
+        cluster
+            .wait_operation("rebuild", Duration::from_secs(15))
+            .await?;
+        assert_eq!(cluster.status_typed().nodes[0].observed, Observed::Running);
+        Ok::<(), String>(())
+    })
+    .await;
+    let cleanup = cluster.shutdown().await;
+    assert_eq!(cleanup["clean"], true, "{cleanup}");
+    result.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn sqlite_ra_failure_after_grant_cannot_launch_a_second_child() {
     let fixture = Fixture::new("sqlite-ra-grant-failure");
     let mut cluster = Cluster::new(fixture.config()).unwrap();

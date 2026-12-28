@@ -113,6 +113,10 @@ async fn stateless_handoff_is_single_use_and_binds_the_exact_fixed_slot() {
     assert!(state.runtime.is_none() && state.usage.is_none());
     finish(&store, &executor).await;
     assert!(current
+        .retire_stateless_handoff(&path, 15, &mut model, RestartProgress::AwaitingProfile)
+        .await
+        .is_err());
+    assert!(current
         .claim_stateless(&path, 15, Settings::default())
         .await
         .is_err());
