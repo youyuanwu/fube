@@ -112,13 +112,17 @@ async fn run_owned(launch: &mut Launch) -> Result<()> {
     let mut durable = match admission {
         NodeControl::Admit {} => None,
         NodeControl::ResumeSqliteRa {} if launch.profile.restart_profile().is_ok() => None,
-        NodeControl::AdmitSqliteRa {} if launch.profile.restart_profile().is_ok() => Some(
-            launch
-                .ra_binding()
-                .create_new(launch.ra_path(), Settings::default())
-                .await
-                .map_err(err)?,
-        ),
+        NodeControl::AdmitSqliteRa {}
+            if launch.profile.restart_profile().is_ok() || launch.profile.secondary_inventory() =>
+        {
+            Some(
+                launch
+                    .ra_binding()
+                    .create_new(launch.ra_path(), Settings::default())
+                    .await
+                    .map_err(err)?,
+            )
+        }
         _ => return Err("Node startup requires one-use launch admission".into()),
     };
     let (stream, _) = tokio::time::timeout(Duration::from_secs(20), listener.accept())

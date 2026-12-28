@@ -219,6 +219,132 @@ async fn sqlite_ra_volatile_singleton_rejoins_without_resurrecting_primary() {
 }
 
 #[tokio::test]
+async fn sqlite_ra_secondary_preparation_requires_completed_survivor_membership() {
+    let fixture = Fixture::new("sqlite-ra-secondary");
+    let mut config = fixture.config();
+    config.profile = ServiceProfile::Stateful {
+        target: 3,
+        minimum: 2,
+    };
+    config.app = support::binary("hosting-local-app", "FUBE_CLUSTER_STATEFUL_APP");
+    let mut cluster = Cluster::new(config).unwrap();
+    cluster.start_with_ra_store().await.unwrap();
+    let result = peer_idle_catch(async {
+        let partition = cluster.manager.children[0].launch.partition.clone();
+        cluster.create_partition("create", &partition, 1).await?;
+        cluster
+            .wait_operation("create", Duration::from_secs(30))
+            .await?;
+        let original = cluster.status();
+        let endpoint = original["nodes"][0]["endpoint"].as_str().unwrap();
+        until(&mut cluster, |_| {
+            data_contact(endpoint, b"read\n").starts_with("OK ")
+        })
+        .await;
+        assert!(data_contact(endpoint, b"write\n").contains("committed=1"));
+        until(&mut cluster, |c| {
+            c.status()["nodes"][2]["retained_work"]["app_observation"]["idle_data"]["provider"]
+                ["last"]
+                == 1
+        })
+        .await;
+        let old = cluster.manager.ledger.placements[2].observed_body()?;
+        let predecessor = replica_ref(&cluster.manager.ledger, 2);
+        cluster.kill_node("kill", 3).await?;
+        cluster.node_down(3).await?;
+        assert!(cluster.prepare_ra_restart(3).await.is_err());
+        cluster
+            .reconfigure_partition("remove", &partition, predecessor)
+            .await?;
+        cluster
+            .wait_operation("remove", Duration::from_secs(30))
+            .await?;
+        let model = cluster.prepare_ra_restart(3).await?;
+        let reserved = model.local_node().clone();
+        assert!(reserved.instance > old.replica.node.instance);
+        assert!(
+            model.registration().any_replica_found && model.registration().packages.0.is_empty()
+        );
+        let mut expected = old.clone();
+        expected.replica = dropped_replica(&old.replica);
+        expected.replica.node = reserved.clone();
+        assert_eq!(
+            model.inspect_volatile_tombstone().map_err(err)?,
+            Some((&expected, false))
+        );
+        assert!(model
+            .volatile_tombstone(fube_ra::entity::RestartProfile::VolatileSingleton)
+            .is_err());
+        let key = crate::model::partition_key(&old.unit.id);
+        let unit = &mut cluster
+            .manager
+            .ledger
+            .catalog
+            .units
+            .get_mut(&key)
+            .unwrap()
+            .description;
+        assert_eq!(
+            unit.current.configuration,
+            old.unit.current.configuration + 1
+        );
+        assert_eq!(unit.current.data_loss, old.unit.current.data_loss);
+        unit.current.data_loss += 1;
+        assert!(cluster.prepare_ra_restart(3).await.is_err());
+        cluster
+            .manager
+            .ledger
+            .catalog
+            .units
+            .get_mut(&key)
+            .unwrap()
+            .description
+            .current
+            .data_loss -= 1;
+        let survivor = &cluster.manager.children[0].launch;
+        let slot = survivor
+            .peers
+            .iter()
+            .position(|p| p.node == old.replica.node)
+            .unwrap();
+        let ready = survivor.directory.join(format!(
+            "peer-down-{slot}-{}-ready.json",
+            old.replica.node.instance
+        ));
+        let mut receipt: PeerDownReceipt = read_json(&ready)?;
+        receipt.node_pid += 1;
+        write_json(&ready, &receipt)?;
+        assert!(cluster.prepare_ra_restart(3).await.is_err());
+        receipt.node_pid -= 1;
+        write_json(&ready, &receipt)?;
+        assert_eq!(cluster.prepare_ra_restart(3).await?.local_node(), &reserved);
+        assert!(cluster.restart_node_infrastructure(3).await.is_err());
+        assert!(cluster.restart_node(3).await.is_err());
+        assert_eq!(cluster.manager.children[2].launch.node, old.replica.node);
+        assert_eq!(cluster.status_typed().nodes[2].observed, Observed::Down);
+        let after = cluster.status();
+        for i in 0..2 {
+            assert_eq!(
+                after["nodes"][i]["node_pid"],
+                original["nodes"][i]["node_pid"]
+            );
+            assert_eq!(
+                after["nodes"][i]["app_pid"],
+                original["nodes"][i]["app_pid"]
+            );
+        }
+        assert!(data_contact(endpoint, b"write 2\n").contains("committed=2"));
+        cluster.abandon_ra_restart(3, &reserved).await?;
+        assert!(cluster.prepare_ra_restart(3).await?.local_node().instance > reserved.instance);
+        Ok::<(), String>(())
+    })
+    .await;
+    let cleanup = cluster.shutdown().await;
+    result.unwrap().unwrap();
+    assert_eq!(cleanup["clean"], true, "{cleanup}");
+}
+
+#[tokio::test]
 async fn sqlite_ra_abandonment_burns_only_the_exact_unpublished_reservation() {
     let fixture = Fixture::new("sqlite-ra-abandon");
     let mut cluster = Cluster::new(fixture.config()).unwrap();
@@ -1100,6 +1226,45 @@ fn completed(body: &DoReconfiguration) -> ConfigurationReply {
         };
     }
     reply
+}
+
+#[test]
+fn secondary_inventory_rejects_primary_loss_and_stale_or_incomplete_removal() {
+    for lost in [0, 1] {
+        let mut ledger = configured_ledger(3, 2);
+        ledger.record_node_down(lost, proof(&ledger, lost)).unwrap();
+        let request = ledger.reconfigure_node_down(lost).unwrap().unwrap();
+        assert!(ledger.secondary_restart_predecessor(lost).is_err());
+        ledger
+            .configuration_reply(ledger.configuration_target_index(), completed(&request))
+            .unwrap();
+        if lost == 0 {
+            assert!(ledger.secondary_restart_predecessor(lost).is_err());
+            continue;
+        }
+        ledger.secondary_restart_predecessor(lost).unwrap();
+        let mut stale = ledger.clone();
+        stale.node_failures[0]
+            .body
+            .as_mut()
+            .unwrap()
+            .replica
+            .instance += 1;
+        assert!(stale.secondary_restart_predecessor(lost).is_err());
+        let mut stale = ledger.clone();
+        stale
+            .swap
+            .as_mut()
+            .unwrap()
+            .body
+            .configuration
+            .unit
+            .previous
+            .configuration -= 1;
+        assert!(stale.secondary_restart_predecessor(lost).is_err());
+        ledger.placements[2].link_alive = false;
+        assert!(ledger.secondary_restart_predecessor(lost).is_err());
+    }
 }
 
 #[test]

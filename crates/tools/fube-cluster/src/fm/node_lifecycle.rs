@@ -556,6 +556,122 @@ impl Ledger {
         Ok(body)
     }
 
+    /// The failed Secondary's store predates its removal. Its old epoch is
+    /// evidence only against the completed, same-Primary NodeDown transition.
+    pub(crate) fn secondary_restart_predecessor(&self, index: usize) -> Result<&AddInstance> {
+        let placement = self
+            .placements
+            .get(index)
+            .ok_or("unknown Secondary placement")?;
+        let proof = placement
+            .node_down
+            .as_ref()
+            .ok_or("missing Secondary NodeDown")?;
+        let failure = self
+            .node_failures
+            .iter()
+            .find(|f| f.index == index && &f.receipt == proof)
+            .ok_or("missing fenced Secondary lineage")?;
+        let old = failure.body.as_ref().ok_or("no failed Secondary replica")?;
+        if self.placements.len() != 3
+            || !placement.launch.profile.secondary_inventory()
+            || self.repair.is_some()
+            || self.restoration.is_some()
+            || self.generation_pending()
+            || failure.replacement.is_some()
+            || failure.recovery_error.is_some()
+            || failure.desired != Desired::Running
+            || old.replica.node != proof.node
+            || old.replica.current_role != NativeReplicaRole::Secondary
+            || old.replica.previous_role != NativeReplicaRole::None
+            || !old.replica.up
+            || old.replica.state != NativeReplicaState::Ready
+            || !old.service.stateful
+            || old.service.persisted
+            || old.service.group
+            || (old.service.target, old.service.minimum) != (3, 2)
+            || (old.unit.target, old.unit.minimum) != (3, 2)
+            || old.unit.previous != Epoch::default()
+        {
+            return Err("SQLite inventory requires one fenced volatile 3/2 Secondary".into());
+        }
+        let removal = self
+            .swap
+            .as_ref()
+            .filter(|swap| {
+                !swap.unknown
+                    && self.node_reconfiguration == Some(swap.body.configuration.unit.current)
+            })
+            .ok_or("Secondary inventory requires explicit survivor reconfiguration")?;
+        let reply = removal
+            .reply
+            .as_ref()
+            .filter(|r| r.error == 0)
+            .ok_or("Secondary inventory waits for survivor reconfiguration completion")?;
+        let request = &removal.body.configuration;
+        let mut unit = old.unit.clone();
+        unit.previous = old.unit.current;
+        unit.current.configuration = unit
+            .current
+            .configuration
+            .checked_add(1)
+            .ok_or("Secondary removal epoch exhausted")?;
+        let mut lost = old.replica.clone();
+        lost.previous_role = NativeReplicaRole::Secondary;
+        lost.current_role = NativeReplicaRole::None;
+        lost.up = false;
+        lost.state = NativeReplicaState::Dropped;
+        lost.first_lsn = -1;
+        lost.last_lsn = -1;
+        if request.unit != unit
+            || request.service != old.service
+            || request.replicas.0.len() != 3
+            || !request.replicas.0.contains(&lost)
+        {
+            return Err("Secondary does not match the removal epoch or lifetime".into());
+        }
+        unit.previous = Epoch::default();
+        let current = self.current_membership()?;
+        let retired = self
+            .catalog
+            .replica(&unit.id, &proof.node)
+            .ok_or("missing retired Secondary")?;
+        lost.previous_role = NativeReplicaRole::None;
+        if reply.unit != unit
+            || current.unit != unit
+            || current.service != old.service
+            || retired.description != lost
+            || !retired.flags.to_be_dropped_by_fm
+            || current.replicas.0.len() != 2
+            || reply.replicas.0.len() != 2
+            || !self.healthy_transfer_members(&current.replicas.0)
+            || current
+                .replicas
+                .0
+                .iter()
+                .filter(|r| r.current_role == NativeReplicaRole::Primary)
+                .count()
+                != 1
+            || current.replicas.0.iter().any(|r| {
+                !reply.replicas.0.contains(r)
+                    || !request.replicas.0.iter().any(|before| {
+                        before.node == r.node
+                            && before.id == r.id
+                            && before.instance == r.instance
+                            && before.previous_role == r.current_role
+                            && before.current_role == r.current_role
+                            && before.up
+                            && before.state == NativeReplicaState::Ready
+                    })
+            })
+        {
+            return Err(
+                "Secondary inventory requires the exact surviving Primary and Secondary".into(),
+            );
+        }
+        Ok(old)
+    }
+
     pub(crate) fn prepare_node_restart(&mut self, index: usize) -> Result<Launch> {
         self.prepare_restart_at(index, None)
     }

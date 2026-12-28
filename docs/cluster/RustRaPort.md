@@ -751,6 +751,39 @@ no endpoint, and both fresh creation and rebuild without a survivor are
 refused. This does not qualify configured membership, persisted replicas
 or accepting data loss to create an empty Primary.
 
+### R5j. Configured Secondary inventory
+
+For exactly three embedded `Stateful { target: 3, minimum: 2 }` Nodes,
+`start_with_ra_store()` provisions SQLite for the original RAs. Only
+**preparation** is enabled for a failed Ready Secondary. `node_down` must
+fence its owners and retire both surviving peer routes. The caller must
+explicitly request `reconfigure_partition` and wait for completion.
+
+The failed Node could not have committed its own removal. Its local FT
+therefore carries the **old** epoch. OpenSF `fm/FailoverUnit.cpp:878–895`
+increments the configuration by one when the Primary is unchanged, without
+changing the data-loss version. `OnReplicaDown` treats a volatile replica
+as dropped. The [scenario FM](../../crates/tools/fube-cluster/src/fm/node_lifecycle.rs)
+requires that exact transition from the fenced Secondary's epoch, service
+and replica lifetime. The completed reply and canonical membership must
+agree on one live Primary and one live Secondary. The retired member must
+remain dropped and outside the current configuration.
+
+The [supervisor](../../crates/tools/fube-cluster/src/restart/ra.rs) checks
+the two original Node processes, sessions, links and peer-down receipts
+before reservation and after loading, including on repeated calls.
+`inspect_volatile_tombstone()` exposes the roleless drop under the reserved
+Node incarnation. It must still match the previous epoch, exact service
+and replica IDs, with no local deletion. It cannot be claimed as a
+stateless or singleton grant.
+
+The [process case](../../crates/tools/fube-cluster/src/tests/restart.rs)
+waits for a write on the Secondary before killing its Node. It rejects
+premature preparation, changed epochs and foreign peer evidence, then
+checks continued writes on the same surviving processes. Abandonment
+consumes the reservation. No new `NodeUp`, peer rebinding, membership
+change or replica build is caused by inspection.
+
 ## 9. Port sequence and evidence gates
 
 These define delivery gates. P1's implementation/evidence is described in the
@@ -809,7 +842,7 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 | R2. [RAP faults](#r2-rap-faults) | One-way `RAReportFault` reaches the live RA from the owned application session. Stateless and volatile Primary callbacks exercise Drop and Abort. | Persisted transient faults require Restart, not Drop. Keep persisted execution gated until Hosting/RAP reopen is qualified. |
 | R3. Replica lifecycle | [R3a](#r3a-missing-and-closed-getlsn) handles missing and closed `GetLSN` targets. [R3b](#r3b-closed-deactivate-and-replacement) and [R3c](#r3c-closed-activate-and-createreplica-retries) cover closed peer configuration and volatile Idle replacement races. [R3d](#r3d-primary-changes-during-creation-and-activation) covers volatile Idle Drop and pending I/S redirection. | Qualify persisted rebuild and broader in-flight membership changes separately. |
 | R4. Reconfiguration | Live swaps, failover, [R4a phase-0 abort](#r4a-phase-0-demotion-abort) and [R4b phase-1 data-loss reporting](#r4b-phase-1-data-loss-reporting). | General supersession, forced restart of unknown failover members and multi-survivor recovery after declared loss remain separate. |
-| R5. [Durable restart](#8-restart-protocol-and-safety-boundary) | [R5a](#r5a-local-store-load-and-fixups) loads committed entities. [R5b](#r5b-bound-restart-and-node-incarnation) reserves the incarnation. [R5c](#r5c-supervisor-fenced-startup-preparation) fences the old owners. [R5d](#r5d-reserved-stateless-rejoin) reconciles embedded stateless inventory. [R5e](#r5e-interrupted-stateless-handoff) retains ownership across cancelled waits. [R5f](#r5f-re-fencing-a-failed-replacement-child) re-fences failed pre-Hosting children. [R5g](#r5g-loss-after-hosting-release) covers a live-observed registered app. [R5h](#r5h-loss-before-live-app-observation) distinguishes withheld from issued launch permission. [R5i](#r5i-volatile-singleton-inventory) reconciles a lost volatile singleton. | Next: qualify a configured volatile Secondary's inventory against surviving membership and its reconfiguration epoch before explicit rebuild. Separate FM and persisted RAP reopen remain separate. Never restore saved access or adopt an old host. |
+| R5. [Durable restart](#8-restart-protocol-and-safety-boundary) | [R5a](#r5a-local-store-load-and-fixups) loads committed entities. [R5b](#r5b-bound-restart-and-node-incarnation) reserves the incarnation. [R5c](#r5c-supervisor-fenced-startup-preparation) fences the old owners. [R5d](#r5d-reserved-stateless-rejoin) reconciles embedded stateless inventory. [R5e](#r5e-interrupted-stateless-handoff) retains ownership across cancelled waits. [R5f](#r5f-re-fencing-a-failed-replacement-child) re-fences failed pre-Hosting children. [R5g](#r5g-loss-after-hosting-release) covers a live-observed registered app. [R5h](#r5h-loss-before-live-app-observation) distinguishes withheld from issued launch permission. [R5i](#r5i-volatile-singleton-inventory) reconciles a lost volatile singleton. [R5j](#r5j-configured-secondary-inventory) qualifies 3/2 Secondary preparation against surviving membership. | Next: transfer the configured Secondary's closed slot, reconcile its historical drop without regressing the survivor epoch and rebind peer routes before explicit rebuild. Separate FM and persisted RAP reopen remain separate. Never restore saved access or adopt an old host. |
 | R6. Remaining RA dependencies | [Generation admission](../../crates/libs/fube-ra/src/generation.rs) excludes FMM. Upgrade, notification and operational handlers remain incomplete. | Qualify independent owner readiness, generations and uploads; application/fabric upgrade and cancellation with Hosting; partition notifications; client queries/faults, health and resource reporting. Test each RA endpoint against its own contract, not an FM implementation. |
 
 For each increment, port native state-machine cases with the same starting

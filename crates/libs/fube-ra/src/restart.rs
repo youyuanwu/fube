@@ -116,16 +116,26 @@ impl StandbyDiscovery {
         &self,
         profile: RestartProfile,
     ) -> Result<Option<(&AddInstance, bool)>> {
+        let slot = self.inspect_volatile_tombstone()?;
+        if let Some((body, _)) = slot {
+            profile.validate_slot(body)?;
+        }
+        Ok(slot)
+    }
+
+    /// Inspect a fixed local slot without authorizing a handoff. The closed
+    /// description has no role; only the surviving FM can identify its owner.
+    pub fn inspect_volatile_tombstone(&self) -> Result<Option<(&AddInstance, bool)>> {
         if self.activation.is_some() || self.units.len() > 1 {
             return Err(Failure::Admission(
                 "expected unregistered single-slot restart",
             ));
         }
         match self.units.values().next() {
-            Some(unit) => {
-                profile.validate_slot(&unit.body)?;
-                Ok(Some((&unit.body, unit.delete.deleted())))
+            Some(unit) if unit.body.service.persisted => {
+                Err(Failure::Unsupported("expected volatile inventory"))
             }
+            Some(unit) => Ok(Some((&unit.body, unit.delete.deleted()))),
             None => Ok(None),
         }
     }

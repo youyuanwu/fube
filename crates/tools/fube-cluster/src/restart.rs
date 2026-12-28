@@ -68,6 +68,24 @@ fn fencing_observed(receipt: &NodeDownReceipt) -> Result<bool> {
             .is_none_or(|stopped| stopped))
 }
 
+impl Connection {
+    fn verify_peer_down(&self, slot: usize, proof: &NodeDownReceipt) -> Result<()> {
+        let path = self.launch.directory.join(format!(
+            "peer-down-{slot}-{}-ready.json",
+            proof.node.instance
+        ));
+        let receipt: PeerDownReceipt = read_json(&path)?;
+        if receipt.deployment != self.launch.deployment
+            || receipt.session != self.launch.session
+            || receipt.node_pid != self.node_pid
+            || receipt.peer != proof.node
+        {
+            return Err("peer fencing receipt has a foreign owner".into());
+        }
+        Ok(())
+    }
+}
+
 impl Manager {
     pub(crate) async fn node_down(
         &mut self,
@@ -490,14 +508,7 @@ impl Cluster {
                     tokio::time::sleep(Duration::from_millis(2)).await;
                 }
             }
-            let receipt: PeerDownReceipt = read_json(&ready)?;
-            if receipt.deployment != local.deployment
-                || receipt.session != local.session
-                || receipt.node_pid != self.manager.children[survivor].node_pid
-                || receipt.peer != proof.node
-            {
-                return Err("peer fencing receipt has a foreign owner".into());
-            }
+            self.manager.children[survivor].verify_peer_down(slot, proof)?;
         }
         Ok(())
     }

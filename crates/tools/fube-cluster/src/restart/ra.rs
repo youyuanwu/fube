@@ -19,11 +19,15 @@ use tokio::task::JoinHandle;
 mod refence;
 
 impl ServiceProfile {
+    pub(crate) fn secondary_inventory(self) -> bool {
+        self.configured_sizes() == Some((3, 2))
+    }
+
     pub(crate) fn restart_profile(self) -> Result<RestartProfile> {
         match self {
             Self::Stateless => Ok(RestartProfile::Stateless),
             Self::StatefulSingleton => Ok(RestartProfile::VolatileSingleton),
-            _ => Err("SQLite RA requires stateless or volatile singleton Nodes".into()),
+            _ => Err("SQLite RA handoff requires stateless or volatile singleton Nodes".into()),
         }
     }
 }
@@ -131,11 +135,77 @@ impl RaStores {
     }
 }
 
+impl Manager {
+    fn verify_secondary_survivors(
+        &self,
+        index: usize,
+        processes: &mut [Option<OwnedApp>],
+    ) -> Result<()> {
+        let proof = self.ledger.placements[index]
+            .node_down
+            .as_ref()
+            .ok_or("missing Secondary NodeDown")?;
+        if self.children.len() != self.ledger.placements.len()
+            || self
+                .ledger
+                .catalog
+                .nodes
+                .get(&crate::model::node_key(&proof.node))
+                .is_none_or(|node| node.instance != proof.node || node.is_up || node.state_removed)
+        {
+            return Err("Secondary is not the current fenced FM owner".into());
+        }
+        for (i, child) in self.children.iter().enumerate() {
+            if i == index {
+                continue;
+            }
+            let process = processes
+                .get_mut(i)
+                .and_then(Option::as_mut)
+                .ok_or("missing surviving Node owner")?;
+            let placement = &self.ledger.placements[i];
+            let node = self
+                .ledger
+                .catalog
+                .nodes
+                .get(&crate::model::node_key(&child.launch.node))
+                .ok_or("missing canonical survivor")?;
+            if child.node_pid != process.pid()
+                || child.launch.node != placement.launch.node
+                || child.launch.session != placement.launch.session
+                || child.launch.deployment != proof.deployment
+                || node.instance != child.launch.node
+                || !node.is_up
+                || !node.replica_uploaded
+                || node.state_removed
+                || child.link.as_ref().is_none_or(|link| !link.is_live())
+            {
+                return Err("missing original live survivor session".into());
+            }
+            process.check_alive().map_err(err)?;
+            let slot = child
+                .launch
+                .peers
+                .iter()
+                .position(|peer| peer.node == proof.node && peer.session == proof.session)
+                .ok_or("survivor does not own the fenced Secondary route")?;
+            child.verify_peer_down(slot, proof)?;
+        }
+        Ok(())
+    }
+}
+
 impl Cluster {
     /// Opt in before launching the original Nodes. The embedded FM
     /// stays alive; this profile does not support fresh-empty replacement.
     pub async fn start_with_ra_store(&mut self) -> Result<()> {
-        self.config.profile.restart_profile()?;
+        if self.config.profile.secondary_inventory() {
+            if self.manager.ledger.placements.len() != 3 {
+                return Err("configured SQLite inventory requires exactly three Nodes".into());
+            }
+        } else {
+            self.config.profile.restart_profile()?;
+        }
         if self.manager.finished.is_some()
             || !self.manager.children.is_empty()
             || self.remote.is_some()
@@ -248,6 +318,14 @@ impl Cluster {
         let (launch, description) = self.fenced_ra_owner(index)?;
         let path = launch.ra_path();
         let binding = launch.ra_binding();
+        let secondary = if launch.profile.secondary_inventory() {
+            let previous = self.manager.ledger.secondary_restart_predecessor(index)?;
+            self.manager
+                .verify_secondary_survivors(index, &mut self.processes)?;
+            Some(previous)
+        } else {
+            None
+        };
         let stores = self
             .ra_stores
             .as_mut()
@@ -273,7 +351,18 @@ impl Cluster {
                     .map_err(err)
             }))
         });
-        Ok(&load.resolve().await?.1)
+        let model = &load.resolve().await?.1;
+        if let Some(previous) = secondary {
+            self.manager
+                .verify_secondary_survivors(index, &mut self.processes)?;
+            let mut expected = previous.clone();
+            expected.replica = dropped_replica(&previous.replica);
+            expected.replica.node = model.local_node().clone();
+            if model.inspect_volatile_tombstone().map_err(err)? != Some((&expected, false)) {
+                return Err("recovered FT does not match the fenced Secondary".into());
+            }
+        }
+        Ok(model)
     }
 
     /// Retire an exact, unpublished reservation before a handoff is admitted.
@@ -324,6 +413,9 @@ impl Cluster {
         }
         let index = self.node_index(node)?;
         let (original, _) = self.fenced_ra_owner(index)?;
+        if original.profile.secondary_inventory() {
+            return Err("configured SQLite Secondary inventory is inspection-only".into());
+        }
         let policy = self
             .manager
             .ledger
