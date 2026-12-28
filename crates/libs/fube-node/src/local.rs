@@ -1841,18 +1841,7 @@ impl Node {
         source: &NodeInstance,
         generation: &GenerationHeader,
     ) -> Result<u64> {
-        let swapping = self
-            .ra
-            .snapshot(body.configuration.unit.id.guid.0)
-            .committed
-            .is_some_and(|s| s.swap.is_some());
-        if (!swapping && !self.peer_profile())
-            || !self.ra.is_peer(source)
-            || generation.for_fm_replica
-        {
-            return Err(Error::Unsupported);
-        }
-        self.admit_configuration(&body.configuration)?;
+        self.admit_peer_configuration(&body.configuration, source, generation, &body)?;
         self.enqueue(Work::Activate(
             Arc::new(body),
             source.clone(),
@@ -1865,7 +1854,20 @@ impl Node {
         source: &NodeInstance,
         generation: &GenerationHeader,
     ) -> Result<u64> {
-        let config = &body.configuration;
+        self.admit_peer_configuration(&body.configuration, source, generation, &body)?;
+        self.enqueue(Work::Deactivate(
+            Arc::new(body),
+            source.clone(),
+            generation.clone(),
+        ))
+    }
+    fn admit_peer_configuration(
+        &self,
+        config: &Configuration,
+        source: &NodeInstance,
+        generation: &GenerationHeader,
+        body: &impl Serialize,
+    ) -> Result<()> {
         let current = self.ra.snapshot(config.unit.id.guid.0).committed;
         let inactive = current
             .as_ref()
@@ -1885,18 +1887,14 @@ impl Node {
                     .as_ref()
                     .is_some_and(|b| b.unit.id != config.unit.id)
                 || !(1..=ra::MAX_CONFIGURATION_REPLICAS).contains(&config.replicas.0.len())
-                || to_vec(&body).map_err(|_| Error::Protocol)?.len() > ADD_BODY
+                || to_vec(body).map_err(|_| Error::Protocol)?.len() > ADD_BODY
             {
                 return Err(Error::Unsupported);
             }
         } else {
             self.admit_configuration(config)?;
         }
-        self.enqueue(Work::Deactivate(
-            Arc::new(body),
-            source.clone(),
-            generation.clone(),
-        ))
+        Ok(())
     }
     pub fn deactivate_reply_from_peer(
         &mut self,
@@ -4259,7 +4257,7 @@ mod ingress_tests {
     }
 
     #[tokio::test]
-    async fn closed_deactivate_replies_revalidate_epoch_but_echo_the_requested_instance() {
+    async fn closed_peer_configuration_replies_revalidate_epoch_but_echo_the_requested_instance() {
         let (sender, peer) = links(true).await;
         let header = sender.generation();
         let (mut node, store) = control_node(header.number.clone()).await;
@@ -4289,56 +4287,65 @@ mod ingress_tests {
         old.unit.target = 1;
         old.unit.minimum = 1;
         old.replica.instance -= 1;
-        for epoch in [11, 12] {
+        for (epoch, activate) in [(11, true), (11, false), (12, true), (12, false)] {
             old.unit.current.configuration = epoch;
-            let body = Deactivate {
-                configuration: Configuration {
-                    unit: old.unit.clone(),
-                    service: old.service.clone(),
-                    replicas: ObjectArray(vec![
-                        Replica {
-                            node: sender.remote().clone(),
-                            id: 30,
-                            instance: 40,
-                            current_role: NativeReplicaRole::Primary,
-                            ..Default::default()
-                        },
-                        old.replica.clone(),
-                    ]),
-                },
-                force: false,
-                deactivation: Default::default(),
+            let configuration = Configuration {
+                unit: old.unit.clone(),
+                service: old.service.clone(),
+                replicas: ObjectArray(vec![
+                    Replica {
+                        node: sender.remote().clone(),
+                        id: 30,
+                        instance: 40,
+                        current_role: NativeReplicaRole::Primary,
+                        ..Default::default()
+                    },
+                    old.replica.clone(),
+                ]),
             };
-            node.ra
-                .submit(ra::Command::Deactivate {
+            let command = if activate {
+                ra::Command::Activate {
                     source: sender.remote().clone(),
                     generation: header.clone(),
-                    body: Box::new(body),
-                })
-                .unwrap()
-                .wait(wait)
-                .await
-                .unwrap();
+                    body: Box::new(Activate {
+                        configuration,
+                        deactivation: Default::default(),
+                    }),
+                }
+            } else {
+                ra::Command::Deactivate {
+                    source: sender.remote().clone(),
+                    generation: header.clone(),
+                    body: Box::new(Deactivate {
+                        configuration,
+                        force: false,
+                        deactivation: Default::default(),
+                    }),
+                }
+            };
+            node.ra.submit(command).unwrap().wait(wait).await.unwrap();
             node.drive().unwrap();
         }
         adapter.capture(&mut node);
-        assert_eq!(adapter.peer_replies().len(), 2);
-        for _ in 0..2 {
+        assert_eq!(adapter.peer_replies().len(), 4);
+        for _ in 0..4 {
             adapter
                 .advance_with_peer(&mut node, None, Some(&sender), Some(sender.remote()))
                 .await
                 .unwrap();
         }
         assert!(adapter.peer_replies().is_empty());
-        let frame = peer
-            .receive(crate::control::wire::deadline())
-            .await
-            .unwrap()
-            .unwrap();
-        let (reply, generation) = decode_deactivate_reply(&frame.message).unwrap();
-        assert_eq!(generation, header);
-        assert_eq!(reply.unit.current.configuration, 12);
-        assert_eq!(reply.replica, old.replica);
+        for decode in [decode_activate_reply, decode_deactivate_reply] {
+            let frame = peer
+                .receive(crate::control::wire::deadline())
+                .await
+                .unwrap()
+                .unwrap();
+            let (reply, generation) = decode(&frame.message).unwrap();
+            assert_eq!(generation, header);
+            assert_eq!(reply.unit.current.configuration, 12);
+            assert_eq!(reply.replica, old.replica);
+        }
         assert_eq!(
             node.snapshot([1; 16])
                 .committed

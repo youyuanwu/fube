@@ -608,7 +608,7 @@ pub(super) fn primary_existing(
     add_existing(work, current, body)
 }
 
-fn close_transition(current: &EntityState, mode: CloseMode, token: u64) -> Transition {
+pub(super) fn close_transition(current: &EntityState, mode: CloseMode, token: u64) -> Transition {
     let mut state = current.clone();
     let mut effects = Vec::new();
     if !start_close(&mut state, mode, token, &mut effects) {

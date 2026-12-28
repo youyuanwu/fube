@@ -2109,30 +2109,30 @@ pub(super) fn transition(
             };
             let expected = stable(&swap.body);
             let remote = replica(&expected, peer)?;
+            let identity_only =
+                reconfiguration::matches_identity_reply(&body, &expected.unit, remote);
             if !remote.up
                 || remote.current_role != NativeReplicaRole::Secondary
+                || remote.state != NativeReplicaState::Ready
                 || swap.restarting.contains(peer)
                 || swap.activated.contains(peer)
-                || body.unit != expected.unit
                 || body.error != 0
-                || !same_replica(&body.replica, remote)
-                || body.replica.first_lsn < 0
-                || body.replica.last_lsn < 0
-                || !body.replica.service_endpoint.is_empty()
+                || (!identity_only
+                    && (body.unit != expected.unit
+                        || !same_replica(&body.replica, remote)
+                        || body.replica.first_lsn < 0
+                        || body.replica.last_lsn < 0
+                        || !body.replica.service_endpoint.is_empty()))
             {
                 return stale();
             }
             let s = state.swap.as_mut().expect("swap");
-            replace(&mut s.body, body.replica)?;
-            // EndReconfiguration still needs the transition's PC roles.
-            let original = replica(&s.intent, peer)?;
-            s.body
-                .replicas
-                .0
-                .iter_mut()
-                .find(|r| r.node == *peer)
-                .expect("peer")
-                .previous_role = original.previous_role;
+            if !identity_only {
+                // EndReconfiguration still needs the transition's PC roles.
+                let mut reported = body.replica;
+                reported.previous_role = replica(&s.intent, peer)?.previous_role;
+                replace(&mut s.body, reported)?;
+            }
             s.activated.push(peer.clone());
             finish_activation(s);
         }

@@ -6,6 +6,21 @@ use fube_ra::{
 };
 
 pub(super) fn peer_obsolete(node: &Node, reply: &ra::Dispatched) -> bool {
+    if let ra::Effect::PeerCreateReplicaReply { target, body } = &reply.effect {
+        if body.error == 0 {
+            let snapshot = node.snapshot(reply.entity);
+            return snapshot.fenced
+                || snapshot.committed.is_none_or(|state| {
+                    state.phase != ra::Phase::Ready
+                        || state.body.unit != body.unit
+                        || state.body.replica != body.replica
+                        || state
+                            .peer_creation
+                            .as_ref()
+                            .is_none_or(|p| p.source != *target)
+                });
+        }
+    }
     if let ra::Effect::PeerGetLsnReply { body, .. } = &reply.effect {
         let missing = body.replica.error == fube_ra::protocol::GET_LSN_NOT_FOUND;
         if missing || body.is_closed() {
@@ -43,20 +58,28 @@ pub(super) fn peer_obsolete(node: &Node, reply: &ra::Dispatched) -> bool {
             return true;
         }
     }
+    if let ra::Effect::PeerDeactivateReply { body, .. }
+    | ra::Effect::PeerActivateReply { body, .. } = &reply.effect
+    {
+        // Closed metadata replies echo the requester's instance. A new
+        // lifetime must invalidate the reply even at the same CC epoch.
+        if body.replica.up
+            && body.replica.state == NativeReplicaState::Ready
+            && body.replica.current_role == NativeReplicaRole::None
+        {
+            let snapshot = node.snapshot(reply.entity);
+            if let Some(state) = snapshot.committed.filter(|s| s.phase == ra::Phase::Closed) {
+                return snapshot.fenced
+                    || state.body.unit != body.unit
+                    || state.body.replica.node != body.replica.node
+                    || state.body.replica.id != body.replica.id;
+            }
+        }
+    }
     if let ra::Effect::PeerDeactivateReply { body, target } = &reply.effect {
         let snapshot = node.snapshot(reply.entity);
         if snapshot.fenced
             || snapshot.committed.is_none_or(|state| {
-                // The closed metadata reply echoes the requester's instance,
-                // not the tombstone's instance. A new lifetime invalidates it.
-                if state.phase == ra::Phase::Closed
-                    && body.replica.up
-                    && body.replica.state == NativeReplicaState::Ready
-                {
-                    return state.body.unit != body.unit
-                        || state.body.replica.node != body.replica.node
-                        || state.body.replica.id != body.replica.id;
-                }
                 let survivor_ack = state.phase == ra::Phase::Ready
                     && (state
                         .reconfiguration

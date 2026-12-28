@@ -557,13 +557,14 @@ fn identity(replica: &Replica) -> Replica {
     }
 }
 
-/// A retry after closure is a metadata operation, not a second close.
-/// Native DeactivateMessageProcessor looks up the stored ID, not the instance.
-pub(super) fn closed_deactivate(
+/// Both native processors look up the stored ID, not the instance. Neither
+/// starts a role change or closes the replica again.
+pub(super) fn closed_configuration(
     current: &EntityState,
     source: &NodeInstance,
     body: Configuration,
     admission: &Admission,
+    activate: bool,
 ) -> Result<Transition> {
     if !admission.owner_ready || !admission.node_open {
         return Ok(Transition::ignored(Disposition::IgnoredNotReady));
@@ -593,9 +594,7 @@ pub(super) fn closed_deactivate(
                     .any(|other| other.id == r.id || other.node == r.node)
         })
     {
-        return Err(Failure::Unsupported(
-            "invalid closed Deactivate configuration",
-        ));
+        return Err(Failure::Unsupported("invalid closed peer configuration"));
     }
     let mut state = current.clone();
     let mut effects = vec![];
@@ -604,16 +603,38 @@ pub(super) fn closed_deactivate(
     if let Some(requested) = members.iter().find(|r| r.id == state.body.replica.id) {
         let mut replica = identity(&state.body.replica);
         replica.instance = requested.instance;
-        effects.push(Effect::PeerDeactivateReply {
-            target: source.clone(),
-            body: Box::new(DeactivateReply {
-                unit: state.body.unit.clone(),
-                replica,
-                error: 0,
-            }),
+        let target = source.clone();
+        let body = Box::new(AddInstanceReply {
+            unit: state.body.unit.clone(),
+            replica,
+            error: 0,
+        });
+        effects.push(if activate {
+            Effect::PeerActivateReply { target, body }
+        } else {
+            Effect::PeerDeactivateReply { target, body }
         });
     }
     Ok(lifecycle::changed(state, effects, true))
+}
+
+pub(super) fn matches_identity_reply(
+    reply: &AddInstanceReply,
+    unit: &FailoverUnit,
+    target: &Replica,
+) -> bool {
+    if reply.error != 0 || reply.replica != identity(target) {
+        return false;
+    }
+    // A closed recipient retains its own PC. A tombstone created by
+    // DeleteReplica before CreateReplica has no replica-set sizes.
+    let mut reported = reply.unit.clone();
+    reported.previous = unit.previous;
+    if reported.target == 0 && reported.minimum == 0 {
+        reported.target = unit.target;
+        reported.minimum = unit.minimum;
+    }
+    reported == *unit
 }
 
 pub(super) fn matches_deactivate_reply(
@@ -621,22 +642,10 @@ pub(super) fn matches_deactivate_reply(
     unit: &FailoverUnit,
     target: &Replica,
 ) -> bool {
-    if reply.error != 0 {
-        return false;
-    }
-    if reply.replica == identity(target) {
-        // A closed recipient retains its own PC. A tombstone created by
-        // DeleteReplica before CreateReplica has no replica-set sizes.
-        let mut reported = reply.unit.clone();
-        reported.previous = unit.previous;
-        if reported.target == 0 && reported.minimum == 0 {
-            reported.target = unit.target;
-            reported.minimum = unit.minimum;
-        }
-        reported == *unit
-    } else {
-        reply.unit == *unit && reply.replica == lifecycle::dropped_replica(target)
-    }
+    matches_identity_reply(reply, unit, target)
+        || (reply.error == 0
+            && reply.unit == *unit
+            && reply.replica == lifecycle::dropped_replica(target))
 }
 
 pub(super) fn deactivate_reply(state: &EntityState) -> Effect {
@@ -1376,12 +1385,17 @@ pub(super) fn transition(
             if !current.fm_primary
                 || config.stage != ConfigurationStage::Activate
                 || body.error != 0
-                || body.unit != stable(&config.request).unit
             {
                 return Ok(Transition::ignored(Disposition::IgnoredStale));
             }
-            let expected = local(&stable(&config.request), source)?.clone();
-            if body.replica != expected {
+            let stable = stable(&config.request);
+            let expected = local(&stable, source)?;
+            if !expected.up
+                || expected.current_role != NativeReplicaRole::Secondary
+                || expected.state != NativeReplicaState::Ready
+                || (!matches_identity_reply(&body, &stable.unit, expected)
+                    && (body.unit != stable.unit || body.replica != *expected))
+            {
                 return Ok(Transition::ignored(Disposition::IgnoredStale));
             }
             let mut state = current.clone();

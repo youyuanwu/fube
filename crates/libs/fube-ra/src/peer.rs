@@ -495,6 +495,51 @@ pub(super) fn creation_reply(state: &EntityState, body: &AddInstance, error: i64
     }
 }
 
+pub(super) fn same_create_unit(request: &FailoverUnit, stored: &FailoverUnit) -> bool {
+    // Initial creation fills unset sizes from the service description.
+    request == stored
+        || (request.target == 0
+            && request.minimum == 0
+            && request.id == stored.id
+            && request.consistency == stored.consistency
+            && request.current == stored.current
+            && request.previous == stored.previous)
+}
+
+/// SendReplicaDroppedMessage describes the tombstone. StaleRequest instead
+/// echoes the incoming replica and goes to this request's sender.
+pub(super) fn closed_create_retry(
+    current: &EntityState,
+    request: &AddInstance,
+    source: &NodeInstance,
+) -> Result<Transition> {
+    let mut effects = Vec::new();
+    if !current.local_deleted {
+        if current.fm_stage == FmStage::None {
+            return Err(Failure::Unsupported("unqualified closed replica report"));
+        }
+        effects.push(Effect::ReplicaUp(Box::new(lifecycle::report(current))));
+    }
+    if request.replica.instance < current.body.replica.instance {
+        effects.push(Effect::PeerCreateReplicaReply {
+            target: source.clone(),
+            body: Box::new(CreateReplicaReply {
+                unit: current.body.unit.clone(),
+                replica: request.replica.clone(),
+                error: lifecycle::STALE_REQUEST,
+            }),
+        });
+    }
+    if effects.is_empty() {
+        return Ok(Transition::ignored(Disposition::IgnoredStale));
+    }
+    Ok(Transition {
+        update: Update::None,
+        effects,
+        disposition: Disposition::Applied,
+    })
+}
+
 pub(super) fn start_remote(
     work: &Submission,
     current: Option<&EntityState>,

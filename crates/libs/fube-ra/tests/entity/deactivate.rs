@@ -26,7 +26,7 @@ pub(super) async fn assert_fenced_replay(executor: &Executor, command: Command) 
     assert!(effects(executor).is_empty());
 }
 
-fn request(body: &AddInstance, force: bool) -> Deactivate {
+pub(super) fn request(body: &AddInstance, force: bool) -> Deactivate {
     let mut configuration = Configuration {
         unit: body.unit.clone(),
         service: body.service.clone(),

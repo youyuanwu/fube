@@ -1514,6 +1514,8 @@ impl Executor {
                 kind,
                 Kind::ReportFault
                     | Kind::GetLsnReply { .. }
+                    | Kind::Activate { .. }
+                    | Kind::ActivateReply { .. }
                     | Kind::Deactivate { .. }
                     | Kind::DeactivateReply { .. }
             )
@@ -1526,7 +1528,6 @@ impl Executor {
                 Kind::AddReplica { .. }
                     | Kind::RemoveReplica { .. }
                     | Kind::DoReconfiguration { .. }
-                    | Kind::Activate { .. }
             )
         {
             return Err(Failure::Admission(
@@ -2017,14 +2018,7 @@ fn transition(
                 .unit
                 .current,
         ),
-        Kind::Activate { .. } if peer.is_some() => Some(
-            from_slice::<Activate>(&work.bytes)
-                .map_err(decode_error)?
-                .configuration
-                .unit
-                .current,
-        ),
-        Kind::Deactivate { source, generation } => {
+        Kind::Activate { source, generation } | Kind::Deactivate { source, generation } => {
             peer::admit(source, generation, admission, peer)?;
             if generation.number.older_than(&admission.generation) {
                 return Ok(Transition::ignored(Disposition::IgnoredStale));
@@ -2032,9 +2026,16 @@ fn transition(
             let Some(current) = state else {
                 return Ok(Transition::ignored(Disposition::IgnoredStale));
             };
-            let body = from_slice::<Deactivate>(&work.bytes)
-                .map_err(decode_error)?
-                .configuration;
+            let activate = matches!(work.kind, Kind::Activate { .. });
+            let body = if activate {
+                from_slice::<Activate>(&work.bytes)
+                    .map_err(decode_error)?
+                    .configuration
+            } else {
+                from_slice::<Deactivate>(&work.bytes)
+                    .map_err(decode_error)?
+                    .configuration
+            };
             if body.unit.current.older_than(current.body.unit.current) {
                 return Ok(Transition::ignored(Disposition::IgnoredStale));
             }
@@ -2043,7 +2044,9 @@ fn transition(
                     return Ok(Transition::ignored(Disposition::IgnoredPending));
                 }
                 Phase::Closed => {
-                    return reconfiguration::closed_deactivate(current, source, body, admission);
+                    return reconfiguration::closed_configuration(
+                        current, source, body, admission, activate,
+                    );
                 }
                 Phase::Ready => {
                     if body.replicas.0.iter().any(|r| {
@@ -2131,6 +2134,9 @@ fn transition(
                     if state.is_some_and(|s| body.unit.current.older_than(s.body.unit.current)) {
                         return Ok(Transition::ignored(Disposition::IgnoredStale));
                     }
+                    if state.is_some_and(|s| matches!(s.phase, Phase::Opening | Phase::Closing)) {
+                        return Ok(Transition::ignored(Disposition::IgnoredPending));
+                    }
                     let retired_peer = state.is_some_and(|s| {
                         s.phase == Phase::Closed
                             && s.local_deleted
@@ -2146,15 +2152,19 @@ fn transition(
                         peer::lost_replica_replacement(s, &body, source, deactivation)
                     });
                     let retained_peer = state.is_some_and(|s| {
-                        matches!(s.phase, Phase::Opening | Phase::Ready)
-                            && s.peer_creation.as_ref().is_some_and(|p| {
-                                p.source == *source && p.deactivation == *deactivation
-                            })
-                            && body.unit == s.body.unit
+                        s.peer_creation
+                            .as_ref()
+                            .is_some_and(|p| p.source == *source && p.deactivation == *deactivation)
+                            && peer::same_create_unit(&body.unit, &s.body.unit)
                             && body.service == s.body.service
                             && body.replica.node == s.body.replica.node
-                            && body.replica.id == s.body.replica.id
-                            && body.replica.instance == s.body.replica.instance
+                            && ((s.phase == Phase::Closed
+                                && body.replica.instance <= s.body.replica.instance)
+                                || (body.replica.id == s.body.replica.id
+                                    && body.replica.instance == s.body.replica.instance)
+                                || (s.phase == Phase::Ready
+                                    && body.replica.id > s.body.replica.id
+                                    && body.replica.instance > s.body.replica.instance))
                             && body.replica.current_role == NativeReplicaRole::Idle
                     });
                     let fresh_idle = state.is_none()
@@ -2269,50 +2279,49 @@ fn transition(
                     "initial Primary cannot inherit a previous configuration",
                 ));
             }
+            if let Some(origin) = &peer_creation {
+                if admission.fabric_upgrading {
+                    return Ok(Transition::ignored(Disposition::IgnoredNotReady));
+                }
+                if !admission.node_activated {
+                    return Ok(Transition {
+                        update: Update::None,
+                        effects: vec![Effect::PeerCreateReplicaReply {
+                            target: origin.source.clone(),
+                            body: Box::new(CreateReplicaReply {
+                                unit: body.unit.clone(),
+                                replica: body.replica.clone(),
+                                error: RA_NOT_READY,
+                            }),
+                        }],
+                        disposition: Disposition::Applied,
+                    });
+                }
+            }
             // Native locked-entity TCP admission precedes processor prechecks,
             // description updates and identity decisions. No receipt-time latch.
             let mut replacing_peer = false;
             if let Some(current) = state {
-                if peer_creation.is_some() && current.phase == Phase::Closed {
-                    // Native SendReplicaDroppedMessage suppresses a locally deleted replica.
+                if let Some(origin) = peer_creation
+                    .as_ref()
+                    .filter(|_| current.phase == Phase::Closed)
+                {
                     let mut service = body.service.clone();
                     if service.version == current.requested_version {
                         service.version = current.body.service.version.clone();
                     }
-                    if current.local_deleted
-                        && body.replica.id == current.body.replica.id
-                        && body.replica.instance == current.body.replica.instance
-                        && body.unit.current == current.body.unit.current
+                    if body.replica.instance <= current.body.replica.instance
+                        && body.unit.consistency == current.body.unit.consistency
                         && service == current.body.service
                     {
-                        return Ok(Transition::ignored(Disposition::IgnoredStale));
+                        return peer::closed_create_retry(current, &body, &origin.source);
                     }
-                    if current.local_deleted
-                        && body.replica.id < current.body.replica.id
-                        && body.replica.instance < current.body.replica.instance
-                        && body.unit.current == current.body.unit.current
-                        && service == current.body.service
-                    {
-                        let mut reply_body = body.clone();
-                        reply_body.unit = current.body.unit.clone();
-                        return Ok(Transition {
-                            update: Update::None,
-                            effects: vec![peer::creation_reply(
-                                current,
-                                &reply_body,
-                                lifecycle::STALE_REQUEST,
-                            )],
-                            disposition: Disposition::Applied,
-                        });
-                    }
-                    replacing_peer = peer_creation.as_ref().is_some_and(|origin| {
-                        peer::lost_replica_replacement(
-                            current,
-                            &body,
-                            &origin.source,
-                            &origin.deactivation,
-                        )
-                    }) || (current.local_deleted
+                    replacing_peer = peer::lost_replica_replacement(
+                        current,
+                        &body,
+                        &origin.source,
+                        &origin.deactivation,
+                    ) || (current.local_deleted
                         && current.fm_stage == FmStage::None
                         && current.close_token != 0
                         && current.runtime.is_none()
@@ -2378,10 +2387,30 @@ fn transition(
                     if body.replica.instance < current.body.replica.instance {
                         return Ok(Transition::ignored(Disposition::IgnoredStale));
                     }
-                    if peer_creation.is_some() {
+                    if let Some(origin) = &peer_creation {
                         let mut requested_service = body.service.clone();
                         if requested_service.version == current.requested_version {
                             requested_service.version = current.body.service.version.clone();
+                        }
+                        if body.replica.id > current.body.replica.id
+                            && body.replica.instance > current.body.replica.instance
+                            && current.body.replica.current_role == NativeReplicaRole::Idle
+                            && current.reconfiguration.is_none()
+                            && current.swap.is_none()
+                            && peer::same_create_unit(&body.unit, &current.body.unit)
+                            && requested_service == current.body.service
+                            && current
+                                .peer_creation
+                                .as_ref()
+                                .is_some_and(|p| p.deactivation == origin.deactivation)
+                            && current.runtime.is_some()
+                            && current.usage.is_some()
+                        {
+                            return Ok(lifecycle::close_transition(
+                                current,
+                                CloseMode::Drop,
+                                work.id,
+                            ));
                         }
                         if requested_service != current.body.service
                             || body.replica.id != current.body.replica.id
@@ -2407,18 +2436,7 @@ fn transition(
             if !admission.node_activated {
                 return Ok(Transition {
                     update: Update::None,
-                    effects: vec![if let Some(peer) = &peer_creation {
-                        Effect::PeerCreateReplicaReply {
-                            target: peer.source.clone(),
-                            body: Box::new(CreateReplicaReply {
-                                unit: body.unit.clone(),
-                                replica: body.replica.clone(),
-                                error: RA_NOT_READY,
-                            }),
-                        }
-                    } else {
-                        reply(&body, RA_NOT_READY, fm_primary)
-                    }],
+                    effects: vec![reply(&body, RA_NOT_READY, fm_primary)],
                     disposition: Disposition::Applied,
                 });
             }

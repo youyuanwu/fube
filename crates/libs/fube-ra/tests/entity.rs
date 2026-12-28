@@ -18,6 +18,10 @@ use std::{
 use tokio::sync::oneshot;
 
 const WAIT: Duration = Duration::from_secs(3);
+#[path = "entity/activate.rs"]
+mod activate;
+#[path = "entity/create_replica.rs"]
+mod create_replica;
 #[path = "entity/deactivate.rs"]
 mod deactivate;
 #[path = "entity/fault.rs"]
@@ -14032,12 +14036,23 @@ async fn planned_swap_candidate_requires_both_lsn_results_endpoint_commit_and_fi
         for r in &mut stable.replicas.0 {
             r.previous_role = NativeReplicaRole::None;
         }
+        let expected = activate.configuration.replicas.0[0].clone();
+        let mut ack = stable.replicas.0[0].clone();
+        if fail {
+            ack = Replica {
+                node: ack.node,
+                id: ack.id,
+                instance: ack.instance,
+                ..Default::default()
+            };
+            stable.unit.previous = activate.configuration.unit.previous;
+        }
         run(
             &executor,
             Command::ActivateReply {
                 body: Box::new(ActivateReply {
                     unit: stable.unit,
-                    replica: stable.replicas.0[0].clone(),
+                    replica: ack,
                     error: 0,
                 }),
                 source: peer_source(),
@@ -14050,6 +14065,7 @@ async fn planned_swap_candidate_requires_both_lsn_results_endpoint_commit_and_fi
         .await;
         let end = configured(&effects(&executor));
         assert_eq!(end.flags, NativeProxyFlags::END_RECONFIGURATION);
+        assert_eq!(end.replicas.0[0], expected);
         let (entered, release) = hooks.pause(false);
         let ticket = executor
             .submit(Command::CompleteConfiguration(Box::new(end)))
