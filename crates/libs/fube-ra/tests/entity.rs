@@ -24,6 +24,8 @@ mod abort_demote;
 mod activate;
 #[path = "entity/create_replica.rs"]
 mod create_replica;
+#[path = "entity/data_loss.rs"]
+mod data_loss;
 #[path = "entity/deactivate.rs"]
 mod deactivate;
 #[path = "entity/fault.rs"]
@@ -8481,11 +8483,24 @@ async fn configured_failover_keeps_pc_and_cc_read_quorums_separate_and_waits_for
             ),
         )
         .await;
-        assert!(effects(&executor).is_empty());
-        assert_eq!(
-            state(&executor).swap.as_ref().unwrap().stage,
-            SwapStage::GetLsn
-        );
+        let report = effects(&executor);
+        let [Effect::DataLossReport(body)] = report.as_slice() else {
+            panic!("expected a phase-1 data-loss report")
+        };
+        assert_eq!(body.unit, intent.unit);
+        assert_eq!(body.service, intent.service);
+        assert_eq!(body.replicas.0.len(), if pc_only { 2 } else { 4 });
+        assert!(body
+            .replicas
+            .0
+            .iter()
+            .all(|r| r.current_role.is_active() && r.previous_role == NativeReplicaRole::None));
+        assert!(body
+            .replicas
+            .0
+            .iter()
+            .filter(|r| r.up)
+            .all(|r| (r.first_lsn, r.last_lsn) == (1, 8)));
         // Even expiration cannot turn two PC replies into a read quorum of three.
         executor
             .config()
@@ -8495,10 +8510,10 @@ async fn configured_failover_keeps_pc_and_cc_read_quorums_separate_and_waits_for
             Command::RetryConfiguration(intent.unit.id.clone()),
         )
         .await;
-        assert!(effects(&executor).is_empty());
+        assert_eq!(effects(&executor), report);
         assert_eq!(
             state(&executor).swap.as_ref().unwrap().stage,
-            SwapStage::GetLsn
+            SwapStage::DataLoss
         );
         finish(&store, &executor).await;
     }

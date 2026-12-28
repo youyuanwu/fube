@@ -730,6 +730,7 @@ pub struct Snapshot {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
     ChangeConfiguration(Box<Configuration>),
+    DataLossReport(Box<Configuration>),
     PeerContinueSwap {
         target: NodeInstance,
         body: Box<DoReconfiguration>,

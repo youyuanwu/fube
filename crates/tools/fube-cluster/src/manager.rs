@@ -558,6 +558,14 @@ impl Manager {
                     }
                 }
             }
+            FmReport::DataLossReport(payload) => {
+                let (_, owner) = payload.into_parts()?;
+                if owner != Owner::Fm {
+                    return Err("FMM data-loss reporting is gated".into());
+                }
+                // A report is not scenario authorization to accept data loss.
+                return Ok(None);
+            }
             FmReport::GenerationUpdateReject(payload) => {
                 let (current, _) = payload.into_parts()?;
                 if let Some(round) = &mut next.generation {

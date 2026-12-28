@@ -485,7 +485,7 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 | R1. [Startup and reporting](#r1-startup-and-replica-reporting) | Shared RA and configured startup transport support empty and closed volatile inventory. The model adds persisted StandBy and InDrop singletons, activation, registration, reopen and close retries. Launchers still bootstrap fresh-empty. | Extend to persisted Hosting/RAP execution and live Node admission. Separate node readiness, upload completion and serving authority. |
 | R2. [RAP faults](#r2-rap-faults) | One-way `RAReportFault` reaches the live RA from the owned application session. Stateless and volatile Primary callbacks exercise Drop and Abort. | Persisted transient faults require Restart, not Drop. Keep persisted execution gated until Hosting/RAP reopen is qualified. |
 | R3. Replica lifecycle | [R3a](#r3a-missing-and-closed-getlsn) handles missing and closed `GetLSN` targets. [R3b](#r3b-closed-deactivate-and-replacement) and [R3c](#r3c-closed-activate-and-createreplica-retries) cover closed peer configuration and volatile Idle replacement races. [R3d](#r3d-primary-changes-during-creation-and-activation) covers volatile Idle Drop and pending I/S redirection. | Qualify persisted rebuild and broader in-flight membership changes separately. |
-| R4. Reconfiguration | Live swaps, failover and [R4a phase-0 abort](#r4a-phase-0-demotion-abort) for an unchanged-membership return to the old Primary. | R4b: retry `DatalossReport` until the data-loss version advances (`FailoverUnit.cpp:3470–3484,3774`); do not invent an ACK. General supersession remains separate. |
+| R4. Reconfiguration | Live swaps, failover, [R4a phase-0 abort](#r4a-phase-0-demotion-abort) and [R4b phase-1 data-loss reporting](#r4b-phase-1-data-loss-reporting). | General supersession, forced restart of unknown failover members and multi-survivor recovery after declared loss remain separate. |
 | R5. [Durable restart](#8-restart-protocol-and-safety-boundary) | Store durability does not load or reconcile a running RA. | Port `LocalStorageInitializer` and load fixups: closed/volatile replicas become Dropped; open persisted replicas become Down under the fresh node incarnation. Qualify persisted RAP reopen separately from explicit volatile rebuild. Never restore saved access or adopt an old host. |
 | R6. Remaining RA dependencies | [Generation admission](../../crates/libs/fube-ra/src/generation.rs) excludes FMM. Upgrade, notification and operational handlers remain incomplete. | Qualify independent owner readiness, generations and uploads; application/fabric upgrade and cancellation with Hosting; partition notifications; client queries/faults, health and resource reporting. Test each RA endpoint against its own contract, not an FM implementation. |
 
@@ -918,18 +918,52 @@ not a deployed multi-process abort scenario or new FM recovery policy.
 See `FailoverUnit.cpp:720–734,821–845,1355–1405,1507–1546,2552–2564,3543–3577,3748–3749`
 and `Test.StateMachine.DoReconfiguration.cpp:167–182,235–270`.
 
+#### R4b. Phase-1 data-loss reporting
+
+The [phase-1 handler](../../crates/libs/fube-ra/src/data_loss.rs) counts PC
+and CC separately. Each needs `ceil(members / 2)` known progress results.
+Dropped and `NotFound` members still count toward the denominator, but
+neither supplies progress. A Down replica that is not Dropped is still
+unresolved. The progress timeout can end the wait for extra up responders;
+it cannot turn a missing response into evidence of loss.
+
+When a failover lacks a read quorum and neither deficient set has outstanding
+responses, the RA commits `DataLoss` before sending `DatalossReport`. A PC
+deficit alone does not trigger a report after the data-loss version has
+advanced beyond PC. A forwarded planned swap never reports loss. If
+quorum exists but a failover member returned `NotFound`, the bounded RA
+retries the query instead of treating that member as a ready voter.
+
+The high-priority one-way report retains both FT epochs and the service.
+It includes only CC members, with previous roles set to None and their
+observed progress, including the unknown-LSN sentinel. A retry or exact
+FM replay sends the report again. **There is no ACK.** A transport write
+or configuration-counter increment cannot retire the report. Node checks
+queued reports against the committed FT before sending.
+
+An ordinary FM `DoReconfiguration` must advance the data-loss version
+for the same configuration, service and replica identities. Only the
+qualified single-survivor cold configuration restarts phase 1 with fresh
+RAP progress. Otherwise `DataLossDeclared` stops reporting without
+promoting a replica or granting access. The scenario FM consumes reports
+without authorizing loss; [explicit cold recovery](MinimalFmCluster.md)
+is still a separate operator decision.
+
+See `FailoverUnit.cpp:2968–3089,3470–3484,3774,4138–4151`,
+`Replica.cpp:159–186,406–419` and the [entity tests](../../crates/libs/fube-ra/tests/entity/data_loss.rs).
+
 #### Action inventory and ownership
 
 The [catalog](NativeRaProtocol.md) counts 66 distinct boundary actions and
 67 directions (`DoReconfiguration` also travels peer-to-peer). The
-[registry](NativeRaRegistry.csv) marks 48 selected: 40 of 58 FM/common and
-all eight peer actions. Rust has **49 public message factories** because
+[registry](NativeRaRegistry.csv) marks 49 selected: 41 of 58 FM/common and
+all eight peer actions. Rust has **50 public message factories** because
 `ChangeConfigurationReply` also has a codec but is deprecated and rejected
 by native RA. These counts measure neither handler coverage nor parity.
 
 | Without a Rust factory | RA obligation |
 |---|---|
-| `DatalossReport` (1), upgrade/cancel requests and replies (8), `PartitionNotification` pair (2) | Implement the RA paths in R4/R6. Test partition notification send/reply independently; the pinned catalog has no evidenced FM counterpart. |
+| Upgrade/cancel requests and replies (8), `PartitionNotification` pair (2) | Implement the RA paths in R6. Test partition notification send/reply independently; the pinned catalog has no evidenced FM counterpart. |
 | `ServiceBusy` (1) | Preserve the native no-op (`MessageHandler.cpp:316–319`), not a successful command reply. |
 | Legacy `ReplicaDown` and `ReplicaDropped` pairs (4) | Preserve the absence of current RA senders and reply dispatch. Use `ReplicaUp` for current reporting. |
 | `GFUMTransfer` (1) | Former FMM/common saved state to the new FMM. Retain the catalog entry; no RA handler or FM rebuild implementation. |
@@ -947,7 +981,7 @@ native handler branch.
 | 2. Complete node-wide coordination | Bounded implementation: broader P2 multi-entity execution; NodeActivateRequest/Reply, NodeDeactivateRequest/Reply, NodeUpdateServiceRequest/Reply, ServiceTypeEnabled/Disabled and their replies, existing registration notifications and complete ReportLoad codecs/forwarding. ReplicaEndpointUpdated/Reply codecs and helper integrate with bounded planned-swap publication in stage 5. | Preserve sequence/version checks and action-specific completion barriers. Deactivation replies follow required replica closure, not admission; ReportLoad remains best-effort without an invented per-report ACK. Keep one FT per deployed Node; qualify multiple FTs in RA model/store tests. |
 | 3. Ordinary-FM generation and upload | Core live-session handshake/inventory/upload is implemented. The [LFUM alignment plan](#lfum-alignment-plan) and [current evidence](MinimalFmCluster.md#live-session-lfum-upload) distinguish shared RA coverage from test-FM/process admission. | Preserve proposed/receive/send generations, per-entity commit barriers and independent upload ownership. Only a reply matching current receive advances send generation; neither upload ACK nor startup/report ACK grants runtime authority. |
 | 4. Build and remove remote replicas | Bounded original two-node volatile Idle creation, nonempty copy/continuing replication, FM Add/build, pending/failed/opened Primary removal and same-lifetime retry/replay are implemented. The [original-session destination Delete contract](MinimalFmCluster.md#complete-original-session-destination-delete-contract) covers normal/force and opening/closing/closed/failed/absent/lost targets and separate original cleanup proofs. Close/Drop/Abort and host-loss reporting retain native stage/ACK distinctions. [Explicit fresh replacement](MinimalFmCluster.md#explicit-fresh-idle-replacement) now rebuilds one successor after original successful build, Primary removal and normal Delete/disposal. Remaining: broader replacement/lifecycle/report profiles, active configuration/reconfiguration/removal and native interoperability qualification. | Copy completion grants no active membership or serving; AddReplicaReply completes FM build and Ready/Idle is not ActiveSecondary. Only RemoveReplicaReply clears Primary pending-remove. Destination Delete independently joins its semantic reply with original cleanup evidence. Neither metadata/report ACK nor cleanup proof authorizes a successor: the bounded replacement requires a separate explicit FM request and destination-local disposal/drain admission. Original history and stale-incarnation fences survive replacement. |
-| 5. Implement reconfiguration | Immutable configured initial admission and [Primary app-host failover](MinimalFmCluster.md#immutable-configured-primary-failover) now use per-member GetLSN/history, separate PC/CC read quorums, history-first selection, ChangeConfiguration and per-survivor Deactivate/Activate commits before final RAP/FM completion. [Explicit configured repair](MinimalFmCluster.md#immutable-configured-primary-repair) restores one missing member at unchanged sizes and enables repeated live-session failover/repair. [Standalone Secondary-loss repair](MinimalFmCluster.md#standalone-secondary-app-host-loss-repair) preserves the healthy Primary and native minimum/history rules through committed removal and fresh readmission. [Pre-replacement Primary-loss supersession](MinimalFmCluster.md#primary-loss-during-secondary-removal) retains original PC/CC during pending Secondary removal; [sequential restoration](MinimalFmCluster.md#sequential-restoration-after-supersession) repairs its two known losses through partial/full admission, including Ready-Idle-first combined removal/admission at minimum. Named profiles retain healthy two-member retirement/replacement/planned transfer and [explicit 3/2 repair](MinimalFmCluster.md#post-failover-third-replica-repair) with [repeated cycles](MinimalFmCluster.md#repeated-live-session-primary-failover-and-repair). Repeated/reverse healthy planned transfer uses the latest completed membership, including after qualified repair. Remaining: general multi-loss repair, spare-node placement, broader interrupted recovery/supersession, swap abort, broader planned-transfer profiles and DatalossReport. | Preserve native phase ordering, separate previous/current quorum obligations, catch-up/cancellation, old-primary fencing and endpoint publication. The deprecated ChangeConfigurationReply is rejected, never an RA progress gate. Repair retains original Node/RA/store/Channels and physically retires predecessor owners; it neither adopts lost runtimes nor recovers persisted state. Current source-stream and native-free evidence is not complete original-handler/interoperability qualification. |
+| 5. Implement reconfiguration | Immutable configured initial admission and [Primary app-host failover](MinimalFmCluster.md#immutable-configured-primary-failover) now use per-member GetLSN/history, separate PC/CC read quorums, history-first selection, ChangeConfiguration and per-survivor Deactivate/Activate commits before final RAP/FM completion. [Explicit configured repair](MinimalFmCluster.md#immutable-configured-primary-repair) restores one missing member at unchanged sizes and enables repeated live-session failover/repair. [Standalone Secondary-loss repair](MinimalFmCluster.md#standalone-secondary-app-host-loss-repair) preserves the healthy Primary and native minimum/history rules through committed removal and fresh readmission. [Pre-replacement Primary-loss supersession](MinimalFmCluster.md#primary-loss-during-secondary-removal) retains original PC/CC during pending Secondary removal; [sequential restoration](MinimalFmCluster.md#sequential-restoration-after-supersession) repairs its two known losses through partial/full admission, including Ready-Idle-first combined removal/admission at minimum. Named profiles retain healthy two-member retirement/replacement/planned transfer and [explicit 3/2 repair](MinimalFmCluster.md#post-failover-third-replica-repair) with [repeated cycles](MinimalFmCluster.md#repeated-live-session-primary-failover-and-repair). Repeated/reverse healthy planned transfer uses the latest completed membership, including after qualified repair. Remaining: general multi-loss repair, spare-node placement, broader interrupted recovery/supersession and deployed qualification of R4a/R4b. | Preserve native phase ordering, separate previous/current quorum obligations, catch-up/cancellation, old-primary fencing and endpoint publication. The deprecated ChangeConfigurationReply is rejected, never an RA progress gate. Repair retains original Node/RA/store/Channels and physically retires predecessor owners; it neither adopts lost runtimes nor recovers persisted state. Current source-stream and native-free evidence is not complete original-handler/interoperability qualification. |
 
 Stage 2 is implemented within those explicit bounds; see
 [node-wide coordination](MinimalFmCluster.md#node-wide-coordination-stage-2).

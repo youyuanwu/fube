@@ -449,6 +449,7 @@ pub(super) async fn establish(
                 "AddReplicaReply",
                 "DoReconfigurationReply",
                 "ChangeConfiguration",
+                "DatalossReport",
                 "ReplicaEndpointUpdated",
                 "RemoveReplicaReply",
                 "RemoveInstanceReply",

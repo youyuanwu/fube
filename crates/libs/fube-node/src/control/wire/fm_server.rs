@@ -60,6 +60,7 @@ pub enum FmReport {
     ReplicaEndpointUpdated(FmPayload<AddInstance>),
     DoReconfigurationReply(FmPayload<ConfigurationReply>),
     ChangeConfiguration(FmPayload<Configuration>),
+    DataLossReport(FmPayload<Configuration>),
     GenerationUpdateReject(FmPayload<GenerationNumber>),
     ServiceTypeStatus {
         enabled: bool,
@@ -103,6 +104,9 @@ impl FmReport {
             )?),
             "ChangeConfiguration" => {
                 Self::ChangeConfiguration(FmPayload::decode(headers, src, "ChangeConfiguration")?)
+            }
+            "DatalossReport" => {
+                Self::DataLossReport(FmPayload::decode(headers, src, "DatalossReport")?)
             }
             "GenerationUpdateReject" => Self::GenerationUpdateReject(FmPayload::decode(
                 headers,
@@ -206,6 +210,7 @@ mod tests {
             replica_endpoint_updated_message(&base, Owner::Fm).unwrap(),
             do_reconfiguration_reply_message(&ConfigurationReply::default(), Owner::Fm).unwrap(),
             change_configuration_message(&Configuration::default(), Owner::Fm).unwrap(),
+            data_loss_report_message(&Configuration::default(), Owner::Fm).unwrap(),
             generation_update_reject_message(&GenerationNumber {
                 generation: 41,
                 ..Default::default()
@@ -285,6 +290,10 @@ mod tests {
                     FmReport::ChangeConfiguration(payload) => assert_eq!(
                         payload.into_parts().unwrap(),
                         decode_change_configuration(&original).unwrap()
+                    ),
+                    FmReport::DataLossReport(payload) => assert_eq!(
+                        payload.into_parts().unwrap(),
+                        decode_data_loss_report(&original).unwrap()
                     ),
                     FmReport::GenerationUpdateReject(payload) => assert_eq!(
                         payload.into_parts().unwrap().0,

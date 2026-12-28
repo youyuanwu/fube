@@ -317,6 +317,7 @@ def configuration_factories(native):
         ("GetLSN", "CreateRAToRAMessage", 12),
         ("GetLSNReply", "CreateRAToRAMessage", 12),
         ("ChangeConfiguration", "CreateRAToFMMessage", 11),
+        ("DatalossReport", "CreateRAToFMMessage", 11),
         ("ChangeConfigurationReply", "CreateFMToRAMessage", 12),
     ]:
         matches = re.findall(

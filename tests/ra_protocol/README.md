@@ -36,7 +36,11 @@ not the complete production C++ RA classes, KTL/PAL qualification, a native
 handler trace test, or interoperability with the SF 11.8.121.4 qualification
 binaries. Neither runtime nor Federation compatibility follows from it.
 
-The C++ producer independently constructs expected values and emits 181 inputs.
+The C++ producer independently constructs expected values and emits 182 inputs.
+`DatalossReport` adds a native action header and source-extracted priority
+and actor checks. Both owners reuse the default and rich
+`ConfigurationMessageBody` fixtures; Rust rejects cross-action decoding
+with `ChangeConfiguration`.
 `closed-get-lsn-reply` sends a base `ReplicaReplyMessageBody` with Dropped
 state and no derived scope. The native reader also decodes both producers'
 base-only bodies as `GetLSNReplyMessageBody` and checks default deactivation
@@ -54,7 +58,7 @@ Healthy three-member admission adds three-element-vector cases for
 DoReconfiguration, Activate and DoReconfigurationReply. A separately initialized
 third descriptor is appended to the rich native/Rust bodies; these are synthetic
 codec fixtures, not a native handler trace or live membership proof.
-The maintained gate covers 85 types/257 fields, 185 bundle files and 57 actual
+The maintained gate covers 85 types/257 fields, 186 bundle files and 57 actual
 native truncation rejections, retaining the prior 179-case and 173-case failover gates,
 172-case three-member gate
 and all prior 169 LFUM cases.
@@ -571,8 +575,8 @@ env PATH=/nonexistent /usr/bin/python3 -m tests.ra_protocol.consumer \
   --expected-head COMMIT --expected-source SOURCE_DIGEST
 ```
 
-The bundle has exactly 124 `native/*.bin`, `schema.h`, `native-oracle`,
-`ra-conformance` and `manifest.json` (128 files total). No other files are
+The bundle has exactly 182 `native/*.bin`, `schema.h`, `native-oracle`,
+`ra-conformance` and `manifest.json` (186 files total). No other files are
 accepted. The consumer verifies exact coverage/type/member counts, regular files, hashes,
 provenance and both compiled source identities **before** execution. Missing,
 modified, wrong-source and symlink inputs fail; it imports no producer and

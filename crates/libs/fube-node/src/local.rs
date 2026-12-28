@@ -3311,6 +3311,7 @@ impl Node {
             }
             ra::Effect::Reply(_)
             | ra::Effect::ChangeConfiguration(_)
+            | ra::Effect::DataLossReport(_)
             | ra::Effect::DoReconfigurationReply(_)
             | ra::Effect::PeerActivate { .. }
             | ra::Effect::PeerActivateReply { .. }
@@ -4232,18 +4233,19 @@ mod ingress_tests {
     }
 
     #[tokio::test]
-    async fn adapter_suppresses_obsolete_change_configuration_without_losing_next_reply() {
+    async fn adapter_suppresses_obsolete_configuration_reports_without_losing_next_reply() {
         let (sender, fm) = links(false).await;
         let (mut node, store) = control_node(sender.generation().number).await;
         let mut adapter = Adapter::default();
         node.receipts.extend([
             local_response(1, ra::Effect::ChangeConfiguration(Box::default())),
+            local_response(2, ra::Effect::DataLossReport(Box::default())),
             local_response(
-                2,
+                3,
                 ra::Effect::NodeActivateReply(NodeActivationReply { sequence: 4 }),
             ),
         ]);
-        for _ in 0..2 {
+        for _ in 0..3 {
             adapter.advance(&mut node, Some(&sender)).await.unwrap();
         }
         let incoming = fm
@@ -4258,26 +4260,27 @@ mod ingress_tests {
         close_control_node(node, store).await;
     }
 
-    #[tokio::test]
-    async fn redirected_activation_only_sends_the_committed_coordinators_reply() {
-        let (sender, peer) = links(true).await;
-        let header = sender.generation();
-        let (mut node, store) = control_node(header.number.clone()).await;
+    async fn submit_control(node: &Node, command: ra::Command) -> Vec<ra::Dispatched> {
+        node.ra
+            .submit(command)
+            .unwrap()
+            .wait(Duration::from_secs(3))
+            .await
+            .unwrap();
+        node.ra.take_effects()
+    }
+
+    async fn pending_secondary(
+        node: &Node,
+        header: &GenerationHeader,
+        new: &NodeInstance,
+    ) -> Configuration {
         let old = NodeInstance {
             id: [3; 16],
             instance: 30,
         };
-        let new = sender.remote().clone();
         node.bind_peers(vec![old.clone(), new.clone()]).unwrap();
-        let submit = async |command| {
-            node.ra
-                .submit(command)
-                .unwrap()
-                .wait(Duration::from_secs(3))
-                .await
-                .unwrap();
-            node.ra.take_effects()
-        };
+        let submit = |command| submit_control(node, command);
         let mut idle = AddInstance::default();
         idle.unit.id.guid.0 = [1; 16];
         idle.unit.consistency.id = idle.unit.id.clone();
@@ -4354,6 +4357,138 @@ mod ingress_tests {
         };
         config.unit.previous = config.unit.current;
         config.unit.current.configuration += 1;
+        submit(ra::Command::Activate {
+            source: old,
+            generation: header.clone(),
+            body: Box::new(Activate {
+                configuration: config.clone(),
+                deactivation: history,
+            }),
+        })
+        .await;
+        config
+    }
+
+    #[tokio::test]
+    async fn data_loss_report_retries_over_the_link_but_a_new_version_retires_queued_work() {
+        let (sender, fm) = links(false).await;
+        let header = sender.generation();
+        let (mut node, store) = control_node(header.number.clone()).await;
+        let mut config = pending_secondary(
+            &node,
+            &header,
+            &NodeInstance {
+                id: [7; 16],
+                instance: 70,
+            },
+        )
+        .await;
+        submit_control(
+            &node,
+            ra::Command::CompleteConfiguration(Box::new(ra::ConfigurationCompletion {
+                unit: config.unit.clone(),
+                local: config.replicas.0[1].clone(),
+                replicas: config.replicas.clone(),
+                flags: NativeProxyFlags::NONE,
+                error: 0,
+            })),
+        )
+        .await;
+        config.unit.previous = config.unit.current;
+        config.unit.current.configuration += 0x1_0000_0001;
+        for r in &mut config.replicas.0 {
+            r.previous_role = r.current_role;
+            if r.node == NodeInstance::default() {
+                r.current_role = NativeReplicaRole::Primary;
+            } else {
+                r.up = false;
+                r.current_role = NativeReplicaRole::None;
+                r.state = NativeReplicaState::Dropped;
+            }
+        }
+        let fm_request = |configuration| ra::Command::DoReconfiguration {
+            source: NodeInstance::default(),
+            generation: header.clone(),
+            origin: ra::ReconfigurationOrigin::Fm,
+            body: Box::new(DoReconfiguration {
+                configuration,
+                phase0_duration: i64::MAX,
+            }),
+        };
+        let actions = submit_control(&node, fm_request(config.clone())).await;
+        let ra::Effect::QueryReplicaStatus { body, .. } = &actions[0].effect else {
+            panic!("expected phase 1")
+        };
+        let mut local = body.replica.clone();
+        local.first_lsn = 1;
+        local.last_lsn = 8;
+        let mut command = ra::Command::CompleteStatus(Box::new(ra::ConfigurationCompletion {
+            unit: config.unit.clone(),
+            local,
+            replicas: ObjectArray(vec![]),
+            flags: NativeProxyFlags::NONE,
+            error: 0,
+        }));
+        let mut adapter = Adapter::default();
+        for attempt in 0..3 {
+            let [dispatch]: [ra::Dispatched; 1] =
+                submit_control(&node, command).await.try_into().unwrap();
+            assert!(matches!(dispatch.effect, ra::Effect::DataLossReport(_)));
+            node.receipts.push_back(EffectReceipt {
+                dispatch,
+                disposition: LocalDisposition::LocalResponse,
+            });
+            adapter.capture(&mut node);
+            if attempt == 2 {
+                config.unit.current.data_loss += 1;
+                let resumed = submit_control(&node, fm_request(config.clone())).await;
+                assert!(matches!(
+                    resumed[0].effect,
+                    ra::Effect::QueryReplicaStatus { .. }
+                ));
+            }
+            adapter.advance(&mut node, Some(&sender)).await.unwrap();
+            assert!(adapter.replies().is_empty());
+            if attempt < 2 {
+                let frame = fm
+                    .receive(crate::control::wire::deadline())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let (report, owner) = decode_data_loss_report(&frame.message).unwrap();
+                assert_eq!(owner, Owner::Fm);
+                assert_eq!(report.unit, config.unit);
+                assert_eq!(report.replicas.0.len(), 1);
+                assert_eq!(report.replicas.0[0].last_lsn, 8);
+            }
+            command = ra::Command::RetryConfiguration(config.unit.id.clone());
+        }
+        node.receipts.push_back(local_response(
+            10,
+            ra::Effect::NodeActivateReply(NodeActivationReply { sequence: 9 }),
+        ));
+        adapter.advance(&mut node, Some(&sender)).await.unwrap();
+        let frame = fm
+            .receive(crate::control::wire::deadline())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame.action().unwrap(), "NodeActivateReply");
+        sender.close().await.unwrap();
+        fm.close().await.unwrap();
+        close_control_node(node, store).await;
+    }
+
+    #[tokio::test]
+    async fn redirected_activation_only_sends_the_committed_coordinators_reply() {
+        use NativeReplicaRole::{Primary, Secondary};
+        let (sender, peer) = links(true).await;
+        let header = sender.generation();
+        let (mut node, store) = control_node(header.number.clone()).await;
+        let new = sender.remote().clone();
+        let mut config = pending_secondary(&node, &header, &new).await;
+        let old = config.replicas.0[0].node.clone();
+        let submit = |command| submit_control(&node, command);
         let activate = |source, configuration, deactivation| ra::Command::Activate {
             source,
             generation: header.clone(),
@@ -4362,7 +4497,6 @@ mod ingress_tests {
                 deactivation,
             }),
         };
-        submit(activate(old.clone(), config.clone(), history)).await;
         config.unit.current.configuration += 0x1_0000_0001;
         submit(ra::Command::GetLsn {
             source: new.clone(),

@@ -6,6 +6,8 @@ use std::time::Instant;
 
 #[path = "abort_demote.rs"]
 mod abort_demote;
+#[path = "data_loss.rs"]
+mod data_loss;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SwapStage {
@@ -15,6 +17,8 @@ pub enum SwapStage {
     DemoteCompleted,
     Continue,
     GetLsn,
+    DataLoss,
+    DataLossDeclared,
     ChangeConfiguration,
     Catchup,
     Deactivate,
@@ -28,7 +32,7 @@ impl SwapStage {
     pub fn retry_pending(self) -> bool {
         !matches!(
             self,
-            Self::Complete | Self::DemoteCancelled | Self::DemoteCompleted
+            Self::Complete | Self::DemoteCancelled | Self::DemoteCompleted | Self::DataLossDeclared
         )
     }
 }
@@ -232,7 +236,7 @@ fn cold_data_loss(body: &Configuration) -> bool {
         && body.service.target >= 2
         && body.unit.target == body.service.target
         && body.unit.minimum == body.service.minimum
-        && body.unit.previous.data_loss.checked_add(1) == Some(body.unit.current.data_loss)
+        && body.unit.previous.data_loss < body.unit.current.data_loss
         && body.unit.previous.configuration.checked_add(0x1_0000_0001)
             == Some(body.unit.current.configuration)
         && body.replicas.0.len() >= 2
@@ -262,6 +266,7 @@ fn validate_cold_data_loss(body: &Configuration, state: &EntityState) -> Result<
         .0
         .retain(|replica| replica.current_role.is_active());
     if !cold_data_loss(body)
+        || body.unit.previous.data_loss.checked_add(1) != Some(body.unit.current.data_loss)
         || body.service != active.service
         || body.unit.previous != active.unit.current
         || body.unit.id != active.unit.id
@@ -1172,6 +1177,10 @@ fn effects(state: &EntityState) -> Vec<Effect> {
             registration: state.runtime.clone().expect("demoting runtime"),
         }],
         SwapStage::DemoteCancelled | SwapStage::DemoteCompleted => vec![],
+        SwapStage::DataLoss => vec![Effect::DataLossReport(Box::new(
+            swap.data_loss_report().expect("phase 1 data loss"),
+        ))],
+        SwapStage::DataLossDeclared => vec![],
         SwapStage::Demote | SwapStage::Catchup => {
             vec![configuration_effect(state, NativeProxyFlags::CATCH_UP)]
         }
@@ -1349,39 +1358,21 @@ fn advance_get_lsn(state: &mut EntityState, config: &NativeConfig) -> Result<()>
     }) {
         return Err(Failure::Admission("invalid no-data-loss progress/history"));
     }
-    for previous in [true, false] {
-        let members: Vec<_> = swap
-            .body
-            .replicas
-            .0
-            .iter()
-            .filter(|r| {
-                if previous {
-                    r.previous_role.is_active()
-                } else {
-                    r.current_role.is_active()
-                }
-            })
-            .collect();
-        if !cold_data_loss(&swap.body)
-            && progress
-                .iter()
-                .filter(|(p, _)| members.iter().any(|r| r.node == p.node))
-                .count()
-                < members.len().div_ceil(2)
-        {
+    match data_loss::quorum(swap, config) {
+        data_loss::Quorum::Wait => return Ok(()),
+        data_loss::Quorum::Lost => {
+            swap.stage = SwapStage::DataLoss;
             return Ok(());
         }
+        data_loss::Quorum::Ready => {}
     }
-    if elapsed(swap) < config.node(NodeProperty::RemoteReplicaProgressQueryWaitTicks)
-        && swap.body.replicas.0.iter().any(|r| {
-            r.up && r.current_role.is_active()
-                && r.node != local.node
-                && !swap
-                    .remote_progress
-                    .iter()
-                    .any(|p| p.replica.replica.node == r.node)
-        })
+    // Failover does not yet own the forced-restart path for an unknown
+    // member. Never install it as an up voter on the strength of NotFound.
+    if swap.failover
+        && swap
+            .remote_progress
+            .iter()
+            .any(|p| p.replica.error == GET_LSN_NOT_FOUND)
     {
         return Ok(());
     }
@@ -1638,6 +1629,12 @@ pub(super) fn transition(
                     .current
                     .older_than(body.configuration.unit.current)
             }) {
+                if matches!(
+                    swap.stage,
+                    SwapStage::DataLoss | SwapStage::DataLossDeclared
+                ) {
+                    return data_loss::reconfigure(current, swap, body, from_fm);
+                }
                 if let Some(result) = abort_demote::handle(current, swap, &body, from_fm)? {
                     return Ok(result);
                 }
@@ -1840,10 +1837,12 @@ pub(super) fn transition(
             if reported_unit != swap.body.unit
                 || !expected.up
                 || expected.current_role != NativeReplicaRole::Secondary
-                || swap
-                    .remote_progress
-                    .iter()
-                    .any(|r| r.replica.replica.node == *peer)
+                || swap.remote_progress.iter().any(|r| {
+                    r.replica.replica.node == *peer
+                        && (!swap.failover
+                            || r.replica.error != GET_LSN_NOT_FOUND
+                            || body.replica.error == GET_LSN_NOT_FOUND)
+                })
             {
                 return stale();
             }
@@ -1869,10 +1868,10 @@ pub(super) fn transition(
                 dropped.up = false;
                 dropped.state = NativeReplicaState::Dropped;
                 replace(&mut state.swap.as_mut().expect("swap").body, dropped)?;
-            } else if body.replica.error == GET_LSN_NOT_FOUND && !swap.failover {
+            } else if body.replica.error == GET_LSN_NOT_FOUND {
                 // The wire carries the request echo and invalid (-1) history.
                 // SetLSNToUnknown uses the dropped (-2) sentinel locally.
-                if (*remote != identity && !same_replica(remote, expected))
+                if (*remote != identity && (swap.failover || !same_replica(remote, expected)))
                     || body.deactivation.epoch != Epoch::default()
                     || !matches!(body.deactivation.catchup_lsn, -1 | -2)
                 {
@@ -1893,12 +1892,9 @@ pub(super) fn transition(
             {
                 return stale();
             }
-            state
-                .swap
-                .as_mut()
-                .expect("swap")
-                .remote_progress
-                .push(body);
+            let progress = &mut state.swap.as_mut().expect("swap").remote_progress;
+            progress.retain(|p| p.replica.replica.node != *peer);
+            progress.push(body);
             advance_get_lsn(&mut state, config)?;
         }
         Kind::CompleteConfiguration => {
@@ -2284,9 +2280,18 @@ pub(super) fn transition(
                 advance_get_lsn(&mut state, config)?;
             }
             if state.swap == current.swap {
+                let mut out = effects(current);
+                let swap = current.swap.as_ref().expect("retry");
+                if swap.failover && swap.stage == SwapStage::GetLsn {
+                    for p in &swap.remote_progress {
+                        if p.replica.error == GET_LSN_NOT_FOUND {
+                            out.push(get_lsn_request(current, &p.replica.replica));
+                        }
+                    }
+                }
                 return Ok(Transition {
                     update: Update::None,
-                    effects: effects(current),
+                    effects: out,
                     disposition: Disposition::Applied,
                 });
             }

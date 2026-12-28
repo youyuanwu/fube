@@ -348,7 +348,7 @@ pub(super) fn discard(
         | "CreateReplicaReply" => body!(AddInstanceReply),
         "DoReconfiguration" => body!(DoReconfiguration),
         "DoReconfigurationReply" => body!(ConfigurationReply),
-        "ChangeConfiguration" => body!(Configuration),
+        "ChangeConfiguration" | "DatalossReport" => body!(Configuration),
         "ChangeConfigurationReply" => body!(FailoverUnitReply),
         "Activate" => body!(Activate),
         "ActivateReply" => body!(ActivateReply),

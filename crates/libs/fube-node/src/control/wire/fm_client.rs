@@ -39,6 +39,7 @@ impl FmClient {
             Effect::ChangeConfiguration(body) => {
                 self.send_body(body, "ChangeConfiguration", true).await
             }
+            Effect::DataLossReport(body) => self.send_body(body, "DatalossReport", true).await,
             Effect::ReplicaEndpointUpdated(body) => {
                 self.send_body(body, "ReplicaEndpointUpdated", false).await
             }
@@ -208,6 +209,12 @@ mod tests {
             (
                 Effect::ChangeConfiguration(Box::new(configuration.clone())),
                 "ChangeConfiguration",
+                true,
+                to_vec(&configuration).unwrap(),
+            ),
+            (
+                Effect::DataLossReport(Box::new(configuration.clone())),
+                "DatalossReport",
                 true,
                 to_vec(&configuration).unwrap(),
             ),

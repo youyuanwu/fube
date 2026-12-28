@@ -405,11 +405,12 @@ int main(int argc,char** argv) {
         if(DoReconfigurationActor!=12 || DoReconfigurationReplyActor!=11 ||
            ActivateActor!=12 || ActivateReplyActor!=12 || DeactivateActor!=12 || DeactivateReplyActor!=12 || GetLSNActor!=12 || GetLSNReplyActor!=12 ||
            ChangeConfigurationActor!=11 || ChangeConfigurationReplyActor!=12 ||
+           DatalossReportActor!=11 || !DatalossReportPriority ||
            !DoReconfigurationPriority || !DoReconfigurationReplyPriority ||
            !ChangeConfigurationPriority || !ChangeConfigurationReplyPriority ||
            !ActivatePriority || !ActivateReplyPriority || !DeactivatePriority || !DeactivateReplyPriority || !GetLSNPriority || !GetLSNReplyPriority)
             throw std::runtime_error("native configuration factory metadata mismatch");
-        for(auto name:{u"DoReconfiguration",u"DoReconfigurationReply",u"Activate",u"ActivateReply",u"Deactivate",u"DeactivateReply",u"GetLSN",u"GetLSNReply",u"ChangeConfiguration",u"ChangeConfigurationReply"}) {
+        for(auto name:{u"DoReconfiguration",u"DoReconfigurationReply",u"Activate",u"ActivateReply",u"Deactivate",u"DeactivateReply",u"GetLSN",u"GetLSNReply",u"ChangeConfiguration",u"ChangeConfigurationReply",u"DatalossReport"}) {
             action.action_=text(name);
             std::string ascii; for(const auto ch:std::u16string(name)) ascii.push_back(char(ch));
             run(mode,dir,"action-"+ascii,action);

@@ -91,8 +91,8 @@ REPLICA_CASES = {
 }
 CASES |= REPLICA_CASES
 CONFIGURATION_FACTORIES = {
-    action: {"actor": 11 if action in {"DoReconfigurationReply", "ChangeConfiguration"} else 12, "high_priority": True}
-    for action in ["DoReconfiguration", "DoReconfigurationReply", "Activate", "ActivateReply", "Deactivate", "DeactivateReply", "GetLSN", "GetLSNReply", "ChangeConfiguration", "ChangeConfigurationReply"]
+    action: {"actor": 11 if action in {"DoReconfigurationReply", "ChangeConfiguration", "DatalossReport"} else 12, "high_priority": True}
+    for action in ["DoReconfiguration", "DoReconfigurationReply", "Activate", "ActivateReply", "Deactivate", "DeactivateReply", "GetLSN", "GetLSNReply", "ChangeConfiguration", "ChangeConfigurationReply", "DatalossReport"]
 }
 CONFIGURATION_CASES = {
     f"{profile}-{root}" for profile in ["default", "rich"]

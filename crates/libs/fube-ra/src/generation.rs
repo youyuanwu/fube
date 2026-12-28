@@ -127,6 +127,8 @@ fn configuration(state: Option<&EntityState>) -> Option<FailoverUnitInfo> {
             SwapStage::Demote
                 | SwapStage::AbortDemote
                 | SwapStage::GetLsn
+                | SwapStage::DataLoss
+                | SwapStage::DataLossDeclared
                 | SwapStage::Catchup
                 | SwapStage::Deactivate
                 | SwapStage::Activate

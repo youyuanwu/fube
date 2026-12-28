@@ -70,19 +70,19 @@ pub struct FailoverUnitReply {
 }
 
 pub fn change_configuration_message(body: &Configuration, owner: Owner) -> Result<Message> {
-    reliability_message(
-        body,
-        "ChangeConfiguration",
-        match owner {
-            Owner::Fm => FM_ACTOR,
-            Owner::Fmm => FMM_ACTOR,
-        },
-        true,
-        None,
-    )
+    reliability_message(body, "ChangeConfiguration", owner_actor(owner), true, None)
 }
 pub fn decode_change_configuration(message: &Message) -> Result<(Configuration, Owner)> {
-    let actor = check_factory(message, "ChangeConfiguration", &[FM_ACTOR, FMM_ACTOR])?;
+    decode_configuration_report(message, "ChangeConfiguration")
+}
+pub fn data_loss_report_message(body: &Configuration, owner: Owner) -> Result<Message> {
+    reliability_message(body, "DatalossReport", owner_actor(owner), true, None)
+}
+pub fn decode_data_loss_report(message: &Message) -> Result<(Configuration, Owner)> {
+    decode_configuration_report(message, "DatalossReport")
+}
+fn decode_configuration_report(message: &Message, action: &str) -> Result<(Configuration, Owner)> {
+    let actor = check_factory(message, action, &[FM_ACTOR, FMM_ACTOR])?;
     Ok((
         decode_body(message)?,
         if actor == FM_ACTOR {

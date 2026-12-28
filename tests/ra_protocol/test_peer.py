@@ -82,7 +82,7 @@ class RAReplicaMessageBody : public ReplicaMessageBody {
         self.assertEqual(len(peer), 8)
         self.assertEqual({row["action"] for row in peer if "selected" in row["status"]},
                          consumer.PEER_ACTIONS | {"Activate", "ActivateReply", "Deactivate", "DeactivateReply", "GetLSN", "GetLSNReply"})
-        self.assertEqual(sum("selected" in row["status"] for row in rows if row not in peer), 40)
+        self.assertEqual(sum("selected" in row["status"] for row in rows if row not in peer), 41)
         records = {row["action"]: row for row in rows}
         self.assertEqual(records["CreateReplica"]["ra_metadata"], "FC")
         self.assertEqual(records["CreateReplicaReply"]["ra_metadata"], "F")
@@ -91,6 +91,9 @@ class RAReplicaMessageBody : public ReplicaMessageBody {
         for action in ["RemoveReplica", "RemoveReplicaReply"]:
             self.assertIn("selected-C10", records[action]["status"])
         for action in consumer.CONFIGURATION_FACTORIES:
+            if action == "DatalossReport":
+                self.assertIn("selected-R4b", records[action]["status"])
+                continue
             if action == "ChangeConfigurationReply":
                 self.assertEqual(records[action]["ra_metadata"], "D")
                 self.assertNotIn("selected", records[action]["status"])
@@ -108,7 +111,8 @@ class RAReplicaMessageBody : public ReplicaMessageBody {
                      "Activate": "CreateRAToRAMessage", "ActivateReply": "CreateRAToRAMessage",
                      "Deactivate": "CreateRAToRAMessage", "DeactivateReply": "CreateRAToRAMessage",
                      "GetLSN": "CreateRAToRAMessage", "GetLSNReply": "CreateRAToRAMessage",
-                     "ChangeConfiguration": "CreateRAToFMMessage", "ChangeConfigurationReply": "CreateFMToRAMessage"}
+                     "ChangeConfiguration": "CreateRAToFMMessage", "ChangeConfigurationReply": "CreateFMToRAMessage",
+                     "DatalossReport": "CreateRAToFMMessage"}
         lines = [f'RSMessage::{action} = {factory}(L"{action}", true);'
                  for action, factory in factories.items()]
         text = "\n".join(lines)

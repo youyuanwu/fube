@@ -800,15 +800,19 @@ fn configuration_contracts(input: &Path, output: &Path) {
     ] {
         check(input, output, name, body.clone());
         for (actor, owner) in [("actor-11", Owner::Fm), ("actor-10", Owner::Fmm)] {
-            let mut native = stage_two_envelope(input, name, "ChangeConfiguration", actor, None);
-            edit_headers(&mut native, |values| {
-                values
-                    .iter_mut()
-                    .find(|h| h.id == HIGH_PRIORITY)
-                    .unwrap()
-                    .value = fs::read(input.join("priority.bin")).unwrap();
-            })
-            .unwrap();
+            let envelope = |action| {
+                let mut message = stage_two_envelope(input, name, action, actor, None);
+                edit_headers(&mut message, |values| {
+                    values
+                        .iter_mut()
+                        .find(|h| h.id == HIGH_PRIORITY)
+                        .unwrap()
+                        .value = fs::read(input.join("priority.bin")).unwrap();
+                })
+                .unwrap();
+                message
+            };
+            let native = envelope("ChangeConfiguration");
             assert_eq!(
                 decode_change_configuration(&native).unwrap(),
                 (body.clone(), owner)
@@ -817,6 +821,14 @@ fn configuration_contracts(input: &Path, output: &Path) {
                 &native,
                 &change_configuration_message(&body, owner).unwrap(),
             );
+            assert!(decode_data_loss_report(&native).is_err());
+            let report = envelope("DatalossReport");
+            assert_eq!(
+                decode_data_loss_report(&report).unwrap(),
+                (body.clone(), owner)
+            );
+            assert!(decode_change_configuration(&report).is_err());
+            factory_contract(&report, &data_loss_report_message(&body, owner).unwrap());
         }
         reject_prefixes::<Configuration>(input, name);
     }
@@ -1081,6 +1093,7 @@ fn configuration_contracts(input: &Path, output: &Path) {
         "GetLSNReply",
         "ChangeConfiguration",
         "ChangeConfigurationReply",
+        "DatalossReport",
     ] {
         check(
             input,

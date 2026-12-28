@@ -28,11 +28,11 @@ selected action codecs. The [minimal FM profile](MinimalFmCluster.md) adds full
 Distinct `AddPrimary`/`AddPrimaryReply` and `DeleteReplica`/`DeleteReplicaReply`
 factories reuse the native schemas for the bounded volatile singleton profile.
 
-The [registry](NativeRaRegistry.csv) marks **48 of 66 boundary actions selected**:
-40 of 58 FM/common actions and all eight peer actions. Of the 18 unselected
+The [registry](NativeRaRegistry.csv) marks **49 of 66 boundary actions selected**:
+41 of 58 FM/common actions and all eight peer actions. Of the 17 unselected
 actions, deprecated `ChangeConfigurationReply` has a codec but is not an RA
-progress gate. This accounts for **49 public Rust message factories** and
-17 actions without factories. See [RA ownership and remaining work](RustRaPort.md#action-inventory-and-ownership):
+progress gate. This accounts for **50 public Rust message factories** and
+16 actions without factories. See [RA ownership and remaining work](RustRaPort.md#action-inventory-and-ownership):
 the catalog includes legacy and common-layer actions, not a requirement to
 port the FM. The catalog still has 67 directional contracts.
 DoReconfiguration's peer-swap direction now has bounded healthy-transfer
@@ -116,10 +116,11 @@ and per-cycle completion do not introduce a wire schema or private runtime seam.
 Its Ready-Idle-first path combines down-Secondary removal with copied Idle
 admission at minimum, reusing the same configuration vectors and final reply
 contract; it adds no native action or schema.
-The maintained source-stream oracle now has 181 inputs, 85 types/257 fields,
-185 bundle files and 57 native truncation rejections, including the
+The maintained source-stream oracle now has 182 inputs, 85 types/257 fields,
+186 bundle files and 57 native truncation rejections, including the
+`DatalossReport` action with the existing configuration body and the
 [closed and missing GetLSN replies](RustRaPort.md#r3a-missing-and-closed-getlsn).
-This retains the previous 179-case gate and the preceding
+This retains the previous 181-case and 179-case gates and the preceding
 173-case failover gate and its 84 types/255 fields, 177 bundle files and
 53 native truncation rejections, the
 172-case healthy three-member gate, the
@@ -482,7 +483,7 @@ the exact pinned checkout; it does not build native code.
 | `DeleteReplica`; RA; FM/FMM→replica RA. `DeleteReplicaReply`; FM*; RA→owner | [fm-send:193–217][fm-send] → [handler:541–551][handler], [RA:2239–2242,776–834][ra-main]; FC; `DeleteReplicaMessageBody`. Reverse [RA:696–709][ra-main] → [FM:965][fm], [fm-task:167–170,207][fm-task], [fm-processor:224–255][fm-processor]; `ReplicaReplyMessageBody`. | Tombstone creation, own replica ID, force/epoch behavior; force uses Obliterate, normal uses Delete. Closed stale state still updates identity according to UpdateInstanceForClosedReplica. Reply can be processed when FM FT absent. Tests [DeleteReplica][delete-tests], [Close:346–350][close-tests]. **C5** distinct codec evidence plus bounded singleton normal/force and missing/closed tombstone semantics, and normal opened/opening/never-created original-Idle destination deletion independent of pending-remove. Physical disposal, pre-Open cancellation and zero-history absence have distinct original-owner proof joins. Force host termination has no graceful disposal/reuse proof; fresh singleton recreation requires verified normal deletion, while peer replacement remains gated. Reconfiguration, FMM and recovery remain excluded. Original-handler execution remains separate qualification. |
 | `DoReconfiguration`; RA; **FM/FMM→RA and old-primary RA→new-primary RA**. `DoReconfigurationReply`; FM*; RA→owner | FM [fm-send:153–159][fm-send]; peer [RA:3435–3451][ra-main], [FT:3497–3541][ft] → [handler:530–540][handler], [RA:2142–2238][ra-main]; FC; **`DoReconfigurationMessageBody : ConfigurationMessageBody`**. Reverse [FT:3487–3495][ft] → [FM:974–976][fm], [fm-task:187–190][fm-task]; `ConfigurationReplyMessageBody`. | Peer swap continuation carries phase0Duration, full FT/config/service fields. Closed/missing FT becomes tombstone and reports dropped, not a successful live replica. Open must actually have local replica and matching incarnation. FT phase algorithms drive reply after completion; peer continuation does **not** redirect final reply to peer. Retry [FT:3710–3791][ft]; tests [DoReconfiguration:41–169][doreconfig-tests], [Reconfiguration:61–117][reconfiguration-tests]. **C11** enables only the ordinary-FM unchanged-Primary 1-to-2 configuration; peer swap, FMM, missing/closed and broader reconfiguration remain staged. Preserve both actual directions. |
 | `ChangeConfiguration`; FM*; RA→owner. `ChangeConfigurationReply`; RA; owner→RA | [FT:3457–3468][ft] → [FM:969–972][fm], [fm-task:179–182][fm-task], [fm-processor:531–662][fm-processor]; `ConfigurationMessageBody`. Reverse [fm-send:229–236][fm-send]; `FailoverUnitReplyMessageBody`; **D** at [metadata:46][metadata], rejected [handler:161–165][handler]. | Request reports candidate/configuration information, processed only in suitable reconfiguration/source state by FM; ChangeConfigurationReply is **not** an RA progress gate in this baseline. C15 implements bounded candidate reporting/new-epoch routing and explicitly records deprecated-reply rejection. Tests [DoReconfiguration:137–154,221][doreconfig-tests]. **C15 / D**. |
-| `DatalossReport`; FM*; RA→owner; no dedicated reply action | [FT:3470–3484][ft] → [FM:969–972][fm], [fm-task:175–178][fm-task], [fm-processor:663–end][fm-processor]; `ConfigurationMessageBody`; —. | Contains full configuration/service; retransmitted while current DataLossVersion has not advanced past version being reported. [FT:3776][ft] includes it in retries. It is not a generic fault event. Native phase/get-LSN/reconfiguration tests; **S**. |
+| `DatalossReport`; FM*; RA→owner; no dedicated reply action | [FT:2968–3089,3470–3484,4138–4151][ft] → [FM:969–972][fm], [fm-task:175–178][fm-task], [fm-processor:663–end][fm-processor]; `ConfigurationMessageBody`; —. | [R4b](RustRaPort.md#r4b-phase-1-data-loss-reporting): unresolved read-quorum loss after all required replies. Carries FT, CC members with PC roles cleared, and service. High priority, no generation header. [FT:3774][ft] retries until the data-loss version advances. Neither a write nor a generic fault acknowledgment is a declaration. FM policy stays external. |
 | `ServiceBusy`; RA; FM/FMM→RA; no semantic reply | [fm/FailoverUnitJobQueue.cpp:42–56][busy] → [metadata:49][metadata], [handler:316–319][handler]; N; **empty** body. | Queue-throttled FM notification; RA branch explicitly says it does not process it yet. Preserve as a documented no-op, not a substitute for any command reply. **S (native no-op)**. |
 
 ### Replica reporting and retained old actions

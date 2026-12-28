@@ -167,7 +167,9 @@ advances the epoch through ordinary DoReconfiguration, real GetLSN and RAP
 `OnDataLoss`. Changed-state completion uses native
 `RAProxyStateChangedOnDataLoss` (`0x80071d28`) as an internal RA/RAP result only
 in that declared-data-loss Catchup stage; it is not an FM approval or a
-pre-declaration DatalossReport.
+pre-declaration `DatalossReport`. The scenario manager receives
+[RA reports](RustRaPort.md#r4b-phase-1-data-loss-reporting) without replying
+or starting recovery.
 
 Successful callback/reconciliation is distinct from restored write quorum.
 Minimums above one still deny writes with only the survivor. Explicit Node
@@ -406,7 +408,7 @@ repairs after redirection and fails over to the rebuilt replica; it remains
 routing/repair evidence, not live differing-history selection qualification.
 
 This reuses existing wire contracts and adds no schema/action. The maintained
-native-stream gate covers 181 cases/57 native truncation rejections, not full
+native-stream gate covers 182 cases/57 native truncation rejections, not full
 native C++ handler/Federation interoperability. Sixty-four is a model/resource
 bound, not 64-process qualification. Multi-loss or interrupted transition recovery,
 node/FM restart, data-loss exchange and persisted
@@ -481,7 +483,7 @@ Separate 4/4 minimum, 4/2 and 5/3 quorum-loss, and further-loss-during-removal
 cases reject unsafe progress without weakening write quorum.
 
 No new native schema/action is introduced: the source-stream gate covers
-181 cases/57 native truncation rejections. This is source-derived model/process
+182 cases/57 native truncation rejections. This is source-derived model/process
 and native-stream/schema-adapter evidence, not full original C++ handler or
 Federation interoperability. Multi-loss repair, automatic
 restart, broader interrupted-transition recovery, resize and FM restart are
@@ -696,7 +698,7 @@ continued writes, then fail over to a rebuilt replica and repair that later
 Primary loss. The 4/3 cases also acknowledge a write while the fresh Idle's
 build reply is held, then recopy that continued data into the old Primary's
 fresh replacement. Shutdown independently joins cleanup.
-Native-stream qualification covers 181 cases; this is not
+Native-stream qualification covers 182 cases; this is not
 native C++ handler/Federation interoperability, generic interrupted-copy recovery,
 automatic restart, resize or durable/node/FM recovery.
 
@@ -1159,8 +1161,8 @@ profile's original process acceptance used both survivors' initialized,
 matching tails and compatible original history. Missing progress, a changed
 data-loss epoch or catch-up progress inconsistent with phase 1 cannot grant
 promotion. The configured-failover extension above subsequently generalizes RA
-history selection and ChangeConfiguration; broader history repair and
-DatalossReport remain gated.
+history selection and ChangeConfiguration. Broader history repair and
+automatic data-loss declaration remain gated.
 
 Real promotion/catch-up retains separate PC/CC quorum obligations. Because PC
 and CC differ, phase 3 cannot use the equal-membership skip optimization:

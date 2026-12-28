@@ -52,7 +52,8 @@ pub(super) fn peer_obsolete(node: &Node, reply: &ra::Dispatched) -> bool {
                 || matches!(&reply.effect, ra::Effect::PeerGetLsn { target, .. }
                 if s.swap.as_ref().is_none_or(|swap| {
                     swap.stage != ra::SwapStage::GetLsn
-                        || swap.remote_progress.iter().any(|p| p.replica.replica.node == *target)
+                        || swap.remote_progress.iter().any(|p| p.replica.replica.node == *target
+                            && !(swap.failover && p.replica.error == fube_ra::protocol::GET_LSN_NOT_FOUND))
                 }))
         }) {
             return true;
@@ -141,6 +142,20 @@ pub(super) fn peer_obsolete(node: &Node, reply: &ra::Dispatched) -> bool {
 }
 
 pub(super) fn fm_obsolete(node: &Node, reply: &ra::Dispatched) -> bool {
+    if let ra::Effect::DataLossReport(body) = &reply.effect {
+        let snapshot = node.snapshot(reply.entity);
+        return snapshot.fenced
+            || snapshot.committed.is_none_or(|state| {
+                state.phase != ra::Phase::Ready
+                    || state.body.unit != body.unit
+                    || state
+                        .swap
+                        .as_ref()
+                        .and_then(ra::PrimarySwap::data_loss_report)
+                        .as_ref()
+                        != Some(body.as_ref())
+            });
+    }
     if let ra::Effect::ReplicaEndpointUpdated(body) = &reply.effect {
         let snapshot = node.snapshot(reply.entity);
         if snapshot.fenced
