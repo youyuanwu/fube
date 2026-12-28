@@ -158,6 +158,12 @@ impl Shared {
 }
 
 impl Store {
+    /// No other submission handle exists. Keep the mutable borrow through
+    /// exclusive initialization and check outstanding operations separately.
+    pub fn is_exclusive(&mut self) -> bool {
+        Arc::get_mut(&mut self.client).is_some()
+    }
+
     /// Initialize and exclusively own a caller-selected backend under supervision.
     /// Accepts concrete engines or `Box<dyn Backend>`; initialization outlives
     /// cancellation of this constructor, just like the convenience constructors.

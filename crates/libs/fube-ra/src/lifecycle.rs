@@ -111,7 +111,7 @@ impl LocalCloseRequest {
     }
 }
 impl CloseMode {
-    fn from_code(code: i64) -> Result<Self> {
+    pub(super) fn from_code(code: i64) -> Result<Self> {
         match code {
             1 => Ok(Self::Delete),
             2 => Ok(Self::Obliterate),

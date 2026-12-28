@@ -1,0 +1,315 @@
+//! LocalStorageInitializer and UpdateStateOnLFUMLoad for Fube's local
+//! aggregate, not a native database importer or a live executor restart.
+use super::*;
+use fubst::serde::from_slice_with_budget;
+
+enum Fixed {
+    Closed { deleted: bool },
+    Open(StandbyLoad),
+}
+
+fn store_error(error: store::Error) -> Failure {
+    if error.kind == store::ErrorKind::Unknown {
+        Failure::Unknown
+    } else {
+        Failure::Store(error)
+    }
+}
+
+async fn execute(store: &dyn KeyValueStore, request: Request) -> Result<Arc<Output>> {
+    store
+        .submit(request)
+        .map_err(store_error)?
+        .wait()
+        .await
+        .map_err(store_error)
+}
+
+fn encode(
+    body: &AddInstance,
+    phase: Phase,
+    mode: Option<CloseMode>,
+    deleted: bool,
+) -> Result<Vec<u8>> {
+    to_vec(&Stored {
+        format: ENTITY_FORMAT,
+        body,
+        phase: phase as i64,
+        open_token: 0,
+        deleted,
+        cleanup_pending: phase == Phase::Closed && deleted,
+        close_mode: mode.map_or(0, |mode| mode as i64),
+        close_token: 0,
+        fm_stage: FmStage::None as i64,
+    })
+    .map_err(|_| Failure::Capacity)
+}
+
+fn fixup(
+    record: &Record,
+    local: &NodeInstance,
+    budget: &mut usize,
+) -> Result<(AddInstance, Fixed)> {
+    let saved: Stored<AddInstance> = from_slice_with_budget(&record.value, &mut |bytes| {
+        *budget = budget
+            .checked_sub(bytes)
+            .ok_or(fubst::Error::ResourceLimit("LFUM load"))?;
+        Ok(())
+    })
+    .map_err(|error| match error {
+        fubst::Error::ResourceLimit(_) => Failure::Capacity,
+        _ => Failure::Admission("invalid stored FT"),
+    })?;
+    if saved.format != ENTITY_FORMAT {
+        return Err(Failure::Unsupported("unsupported stored FT format"));
+    }
+    // The native wire decoder tolerates missing trailing fields. Local records
+    // must instead have the complete, canonical representation for this format.
+    if to_vec(&saved).map_err(|_| Failure::Capacity)? != record.value {
+        return Err(Failure::Admission("noncanonical stored FT"));
+    }
+    let mut body = saved.body;
+    let id = body.unit.id.guid.0;
+    let replica = &mut body.replica;
+    if record.key != entity_key(id)
+        || body.unit.id != body.unit.consistency.id
+        || replica.node.id != local.id
+        || replica.node.instance >= local.instance
+        || replica.id < 0
+        || replica.instance < 0
+    {
+        return Err(Failure::Admission(
+            "invalid stored FT identity or stale node incarnation",
+        ));
+    }
+    if id == FM_SERVICE_ID
+        || body.service.group
+        || (body.service.persisted && !body.service.stateful)
+    {
+        return Err(Failure::Unsupported("unsupported stored service"));
+    }
+    let phase = [Phase::Opening, Phase::Ready, Phase::Closing, Phase::Closed]
+        .into_iter()
+        .find(|phase| *phase as i64 == saved.phase)
+        .ok_or(Failure::Admission("unknown stored FT phase"))?;
+    if !replica.current_role.is_known()
+        || !replica.previous_role.is_known()
+        || replica.current_role == NativeReplicaRole::Unknown
+        || replica.previous_role == NativeReplicaRole::Unknown
+        || !replica.state.is_known()
+        || body.unit.current.configuration < 0
+        || body.unit.current.data_loss < 0
+        || !(0..=2).contains(&saved.fm_stage)
+        || saved.cleanup_pending != (phase == Phase::Closed && saved.deleted)
+        || ((saved.deleted || phase != Phase::Closed) && saved.fm_stage != 0)
+    {
+        return Err(Failure::Admission("invalid stored FT state"));
+    }
+    let mode = if saved.close_mode == 0 {
+        None
+    } else {
+        Some(CloseMode::from_code(saved.close_mode)?)
+    };
+    let valid = match phase {
+        Phase::Opening | Phase::Ready => {
+            mode.is_none()
+                && !saved.deleted
+                && saved.close_token == 0
+                && replica.state != NativeReplicaState::Dropped
+                && (replica.up
+                    || (body.service.persisted && replica.state == NativeReplicaState::StandBy))
+        }
+        Phase::Closing => {
+            mode.is_some()
+                && replica.state == NativeReplicaState::Dropped
+                && (!matches!(mode, Some(CloseMode::Delete | CloseMode::ForceDelete))
+                    || saved.deleted)
+        }
+        Phase::Closed => {
+            mode.is_none() && !replica.up && replica.state == NativeReplicaState::Dropped
+        }
+    };
+    if !valid {
+        return Err(Failure::Admission("inconsistent stored lifecycle"));
+    }
+    if phase != Phase::Closed {
+        // FixupServiceDescriptionOnLfumLoad selects the higher instance.
+        if body.service.version.instance > replica.version.instance {
+            replica.version = body.service.version.clone();
+        } else if replica.version.instance > body.service.version.instance {
+            body.service.version = replica.version.clone();
+        }
+    }
+    replica.node = local.clone();
+    if phase == Phase::Closed || !body.service.persisted {
+        *replica = lifecycle::dropped_replica(replica);
+        return Ok((
+            body,
+            Fixed::Closed {
+                deleted: saved.deleted,
+            },
+        ));
+    }
+    if body.unit.target != 1
+        || body.unit.minimum != 1
+        || body.service.partitions != 1
+        || body.unit.consistency.kind != NativePartitionKind::Singleton
+    {
+        return Err(Failure::Unsupported(
+            "only persisted singleton load is enabled",
+        ));
+    }
+    replica.up = false;
+    replica.first_lsn = -1;
+    replica.last_lsn = -1;
+    replica.service_endpoint.clear();
+    replica.replication_endpoint.clear();
+    let load = match mode {
+        Some(
+            CloseMode::Drop
+            | CloseMode::Delete
+            | CloseMode::ForceDelete
+            | CloseMode::ForceAbort
+            | CloseMode::Abort
+            | CloseMode::Obliterate
+            | CloseMode::Deactivate,
+        ) => StandbyLoad::InDrop {
+            local_deleted: saved.deleted,
+        },
+        _ if saved.deleted => {
+            return Err(Failure::Admission("deleted persisted FT outside InDrop"))
+        }
+        _ => {
+            replica.state = NativeReplicaState::StandBy;
+            StandbyLoad::StandBy
+        }
+    };
+    Ok((body, Fixed::Open(load)))
+}
+
+impl StandbyDiscovery {
+    /// Load an exclusively owned, already identity-checked store for a fresh
+    /// incarnation. The caller fences the old owners and serializes startup.
+    /// No registration is exposed until every fixup has committed. On error
+    /// or cancellation drain the store; a partial load needs a newer incarnation.
+    pub async fn load(
+        local: &NodeInstance,
+        owner: FmSession,
+        node: NodeDescription,
+        store: &mut store::Store,
+        settings: Settings,
+    ) -> Result<Self> {
+        settings.validate()?;
+        let stats = store.stats();
+        if !store.is_exclusive()
+            || stats.lifecycle != store::Lifecycle::Open
+            || stats.outstanding != 0
+        {
+            return Err(Failure::Admission(
+                "LFUM load requires an exclusive, quiescent open store",
+            ));
+        }
+        let snapshot = execute(store, Request::Enumerate(ENTITY_RECORD_TYPE.into())).await?;
+        let Output::Snapshot(records) = &*snapshot else {
+            return Err(Failure::Admission("expected LFUM snapshot"));
+        };
+        if records.len() > settings.max_entities {
+            return Err(Failure::Capacity);
+        }
+        let mut bytes = settings.max_queued_bytes;
+        let mut budget = settings.max_queued_bytes;
+        let mut open = vec![];
+        let mut closed = BTreeMap::new();
+        let mut seen = BTreeSet::new();
+        let mut updates = Vec::with_capacity(records.len());
+        for record in records {
+            if record.value.len() > settings.max_command_bytes {
+                return Err(Failure::Capacity);
+            }
+            let overhead = SUBMISSION_OVERHEAD + record.key.id.len() + record.key.record_type.len();
+            bytes = bytes
+                .checked_sub(overhead + record.value.len())
+                .ok_or(Failure::Capacity)?;
+            let (body, load) = fixup(record, local, &mut budget)?;
+            let id = body.unit.id.guid.0;
+            if !seen.insert(id) {
+                return Err(Failure::Admission("duplicate stored FT"));
+            }
+            let value = match load {
+                Fixed::Closed { deleted } => encode(&body, Phase::Closed, None, deleted)?,
+                Fixed::Open(StandbyLoad::StandBy) => encode(&body, Phase::Ready, None, false)?,
+                Fixed::Open(StandbyLoad::InDrop {
+                    local_deleted: deleted,
+                }) => encode(
+                    &body,
+                    Phase::Closing,
+                    Some(if deleted {
+                        CloseMode::ForceDelete
+                    } else {
+                        CloseMode::Drop
+                    }),
+                    deleted,
+                )?,
+            };
+            if value.len() > settings.max_command_bytes {
+                return Err(Failure::Capacity);
+            }
+            bytes = bytes
+                .checked_sub(value.len().saturating_sub(record.value.len()))
+                .ok_or(Failure::Capacity)?;
+            updates.push(Record {
+                key: record.key.clone(),
+                value,
+            });
+            match load {
+                Fixed::Open(load) => open.push((record.key.clone(), body, load)),
+                Fixed::Closed { deleted } => {
+                    closed.insert(
+                        id,
+                        Standby::restored(record.key.clone(), body, delete::State::closed(deleted)),
+                    );
+                }
+            }
+        }
+        drop(snapshot);
+        let mut model =
+            Self::from_post_fixup(local, owner, node, Arc::new(store.clone()), open, settings)?;
+        model.units.append(&mut closed);
+        model.registration.any_replica_found = !model.units.is_empty();
+        for update in updates {
+            if *execute(&*model.store, Request::Update(update)).await? != Output::Written {
+                return Err(Failure::Unknown);
+            }
+        }
+        Ok(model)
+    }
+
+    /// Persist the next instance in the same aggregate format as `load`.
+    pub fn submit_stored_reopen(&mut self, id: EntityId) -> Result<store::Operation> {
+        self.submit_reopen(id, |body| encode(body, Phase::Opening, None, false))
+    }
+
+    /// Keep the InDrop/deleted distinction across another process loss.
+    pub fn submit_stored_delete(&mut self, id: EntityId) -> Result<store::Operation> {
+        self.submit_delete(id, |update| {
+            use StandbyDeleteStage::*;
+            let (mode, deleted) = match update.stage {
+                InDrop | Drop => (Some(CloseMode::Drop), false),
+                QueuedDelete | ForceDelete => (Some(CloseMode::ForceDelete), true),
+                ForceAbort { local_deleted } => (Some(CloseMode::ForceAbort), local_deleted),
+                Dropped => (None, false),
+                Closed => (None, true),
+            };
+            encode(
+                &update.body,
+                if mode.is_some() {
+                    Phase::Closing
+                } else {
+                    Phase::Closed
+                },
+                mode,
+                deleted,
+            )
+        })
+    }
+}

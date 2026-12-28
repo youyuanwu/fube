@@ -33,6 +33,8 @@ mod fault;
 #[path = "entity/get_lsn.rs"]
 mod get_lsn;
 mod standby;
+#[path = "entity/storage_load.rs"]
+mod storage_load;
 
 struct Gate {
     entered: oneshot::Sender<()>,
@@ -3058,7 +3060,7 @@ async fn bounded_effect_reservation_and_close_do_not_duplicate_or_admit_more_wor
 }
 
 #[tokio::test]
-async fn real_sqlite_store_commits_one_versioned_aggregate_without_restart_claim() {
+async fn real_sqlite_storage_load_reports_only_fresh_tombstones_and_preserves_deletion() {
     use std::os::unix::fs::DirBuilderExt;
     use std::os::unix::fs::PermissionsExt;
     struct Directory(std::path::PathBuf);
@@ -3084,16 +3086,14 @@ async fn real_sqlite_store_commits_one_versioned_aggregate_without_restart_claim
         std::fs::metadata(&dir.0).unwrap().permissions().mode() & 0o777,
         0o700
     );
-    let store = Store::create_new(
-        dir.0.join("ra.sqlite"),
-        Identity {
-            deployment: "test".into(),
-            node: "node".into(),
-        },
-        StoreSettings::default(),
-    )
-    .await
-    .unwrap();
+    let path = dir.0.join("ra.sqlite");
+    let identity = Identity {
+        deployment: "test".into(),
+        node: "node".into(),
+    };
+    let store = Store::create_new(&path, identity.clone(), StoreSettings::default())
+        .await
+        .unwrap();
     let executor =
         Executor::new(Arc::new(store.clone()), admission(), Settings::default()).unwrap();
     let request = body(1);
@@ -3124,6 +3124,68 @@ async fn real_sqlite_store_commits_one_versioned_aggregate_without_restart_claim
         _ => panic!("expected committed entity aggregate"),
     }
     finish(&store, &executor).await;
+    let mut store = Store::open_existing(&path, identity.clone(), StoreSettings::default())
+        .await
+        .unwrap();
+    let mut loaded = storage_load::load(&mut store, 21).await.unwrap();
+    assert!(loaded.registration().any_replica_found);
+    assert!(loaded.registration().packages.0.is_empty());
+    assert!(storage_load::start(&mut loaded, true).is_empty());
+    let mut report = loaded.take_report(0).unwrap().unwrap();
+    assert!(report.last && report.replicas.0.is_empty());
+    let info = report.dropped.0.pop().unwrap();
+    assert_eq!(info.unit.current, request.unit.current);
+    assert_eq!(
+        info.replicas.0[0].description,
+        Replica {
+            node: NodeInstance {
+                instance: 21,
+                ..admission().local_node
+            },
+            id: request.replica.id,
+            instance: request.replica.instance,
+            state: NativeReplicaState::Dropped,
+            up: false,
+            ..Default::default()
+        }
+    );
+    report.replicas.0.push(info);
+    let mut stale = report.clone();
+    stale.replicas.0[0].replicas.0[0].description.node = admission().local_node;
+    assert_eq!(
+        loaded.replica_up_reply(&admission().fm_source, &generation_header(7), &stale),
+        Ok(Disposition::IgnoredStale)
+    );
+    assert!(loaded.delete_updates().next().is_none());
+    loaded
+        .replica_up_reply(&admission().fm_source, &generation_header(7), &report)
+        .unwrap();
+    assert!(loaded.take_remove_reply().is_none());
+    loaded
+        .submit_stored_delete([1; 16])
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    loaded.poll_delete([1; 16], 1).unwrap();
+    assert!(loaded.take_delete_reply().is_none());
+    assert_eq!(
+        loaded.take_remove_reply().unwrap().replica.node.instance,
+        21
+    );
+    assert_eq!(loaded.status(), ReplicaUploadStatus::Complete);
+    drop(loaded);
+    store.close().await.unwrap();
+    let mut store = Store::open_existing(&path, identity, StoreSettings::default())
+        .await
+        .unwrap();
+    assert!(storage_load::load(&mut store, 21).await.is_err());
+    let mut deleted = storage_load::load(&mut store, 22).await.unwrap();
+    assert!(deleted.registration().any_replica_found);
+    assert!(storage_load::start(&mut deleted, true).is_empty());
+    let last = deleted.take_report(0).unwrap().unwrap();
+    assert!(last.last && last.dropped.0.is_empty() && last.replicas.0.is_empty());
+    store.close().await.unwrap();
 }
 
 // Translated native scenarios, not executions of C++ handlers. All native paths
@@ -18089,7 +18151,7 @@ async fn cancellation_does_not_retract_removal_or_release_its_effect_reservation
     store.close().await.unwrap();
 }
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct StoredAggregate {
     format: u32,
     body: AddInstance,

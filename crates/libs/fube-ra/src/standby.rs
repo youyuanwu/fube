@@ -1,10 +1,11 @@
-//! Post-load RA state machine for persisted singleton StandBy replicas.
-//! Inputs are committed load fixups and trusted completion events, not a disk
-//! loader, a RAP implementation or a path to serving authority.
+//! Startup reporting for closed FTs and persisted singleton StandBy replicas.
+//! No runtime, registration or serving authority survives a load.
 use super::*;
 
 #[path = "mixed.rs"]
 mod mixed;
+#[path = "storage_load.rs"]
+mod storage_load;
 pub use mixed::MixedDiscovery;
 #[path = "standby_delete.rs"]
 mod delete;
@@ -51,6 +52,20 @@ struct Standby {
 }
 
 impl Standby {
+    fn restored(key: RecordId, body: AddInstance, delete: delete::State) -> Self {
+        Self {
+            key,
+            down_instance: body.replica.instance,
+            body,
+            reopen: Reopen::Down,
+            registration: Registration::default(),
+            failures: 0,
+            health: None,
+            down_sent: false,
+            delete,
+        }
+    }
+
     fn proposal(&self) -> AddInstance {
         let mut next = self.body.clone();
         next.replica.instance = self.down_instance + 1;
@@ -207,17 +222,7 @@ impl StandbyDiscovery {
             }
             units.insert(
                 id,
-                Standby {
-                    key,
-                    down_instance: body.replica.instance,
-                    body,
-                    reopen: Reopen::Down,
-                    registration: Registration::default(),
-                    failures: 0,
-                    health: None,
-                    down_sent: false,
-                    delete: delete::State::restore(load),
-                },
+                Standby::restored(key, body, delete::State::restore(load)),
             );
         }
         registration.any_replica_found = !units.is_empty();

@@ -666,12 +666,13 @@ impl Kind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i64)]
 pub enum Phase {
-    Opening,
+    Opening = 0,
     /// Open completed. A local stateful Idle remains native InBuild, not serving Ready.
-    Ready,
-    Closing,
-    Closed,
+    Ready = 1,
+    Closing = 2,
+    Closed = 3,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct EntityState {
@@ -2613,10 +2614,13 @@ fn transition(
     }
 }
 
-#[derive(Serialize)]
-struct Stored<'a> {
+const ENTITY_RECORD_TYPE: &str = "ra/entity/v1";
+const ENTITY_FORMAT: u32 = 2;
+
+#[derive(Serialize, Deserialize)]
+struct Stored<T> {
     format: u32,
-    body: &'a AddInstance,
+    body: T,
     phase: i64,
     open_token: u64,
     deleted: bool,
@@ -2627,7 +2631,7 @@ struct Stored<'a> {
 }
 fn entity_key(entity: EntityId) -> RecordId {
     RecordId::new(
-        "ra/entity/v1",
+        ENTITY_RECORD_TYPE,
         entity
             .iter()
             .map(|b| format!("{b:02x}"))
@@ -2643,14 +2647,9 @@ async fn persist(
     insert: bool,
 ) -> Result<()> {
     let value = to_vec(&Stored {
-        format: 2,
-        body: &state.body,
-        phase: match state.phase {
-            Phase::Opening => 0,
-            Phase::Ready => 1,
-            Phase::Closing => 2,
-            Phase::Closed => 3,
-        },
+        format: ENTITY_FORMAT,
+        body: state.body.as_ref(),
+        phase: state.phase as i64,
         open_token: state.open_token,
         deleted: state.local_deleted,
         cleanup_pending: state.cleanup_pending,

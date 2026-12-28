@@ -139,7 +139,9 @@ keeps proposed state private. Durable creation/Ready/close/tombstone updates com
 under record type `ra/entity/v1` and a lowercase hex native-GUID ID. Format 2
 stores the full selected body, phase, deletion/cleanup, tokens/mode and FM stage;
 registration and retry counters remain volatile. It is an internal envelope,
-not native disk migration, a durable outbox or a restart loader.
+not native disk migration or a durable outbox. The separate
+[R5a loader](RustRaPort.md#r5a-local-store-load-and-fixups) consumes format 2
+for startup reporting without restoring the running executor.
 Accepted RAP Open replies/opening host-down select persistent Update;
 registration retry/adoption (including terminal lookup failure) is memory-only
 as selected by native source. Requested version, usage and the node ledger are

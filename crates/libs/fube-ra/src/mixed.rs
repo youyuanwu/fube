@@ -350,6 +350,10 @@ impl MixedDiscovery<'_> {
         self.standby.take_delete_reply()
     }
 
+    pub fn take_remove_reply(&mut self) -> Option<RemoveInstanceReply> {
+        self.standby.take_remove_reply()
+    }
+
     pub fn delete_stage(&self, id: EntityId) -> Option<StandbyDeleteStage> {
         self.standby.delete_stage(id)
     }

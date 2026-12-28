@@ -58,6 +58,17 @@ pub(super) struct DropGroup {
 }
 
 impl State {
+    pub(super) fn closed(deleted: bool) -> Self {
+        Self {
+            committed: Some(if deleted {
+                StandbyDeleteStage::Closed
+            } else {
+                StandbyDeleteStage::Dropped
+            }),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn restore(load: StandbyLoad) -> Self {
         Self {
             committed: match load {
@@ -187,6 +198,11 @@ impl StandbyDiscovery {
                 && desc.instance == local.instance
                 && desc.state == NativeReplicaState::Dropped
                 && !desc.up;
+            // A loaded tombstone, unlike an open InDrop, has no earlier
+            // Down lifetime for the FM to acknowledge.
+            if local.current_role == NativeReplicaRole::None && !current_dropped {
+                continue;
+            }
             let stage = match unit.delete.committed {
                 Some(Dropped) if dropped || current_dropped => Closed,
                 Some(InDrop) if dropped => QueuedDelete,
@@ -367,7 +383,19 @@ impl StandbyDiscovery {
 
     /// Only a committed processed-list delete of an already closed FT replies.
     pub fn take_delete_reply(&mut self) -> Option<DeleteReplicaReply> {
-        let unit = self.units.values_mut().find(|u| u.delete.reply_pending)?;
+        self.take_closed_reply(true)
+    }
+
+    /// Processed-list ACK of a recovered stateless tombstone.
+    pub fn take_remove_reply(&mut self) -> Option<RemoveInstanceReply> {
+        self.take_closed_reply(false)
+    }
+
+    fn take_closed_reply(&mut self, stateful: bool) -> Option<RemoveInstanceReply> {
+        let unit = self
+            .units
+            .values_mut()
+            .find(|u| u.delete.reply_pending && u.body.service.stateful == stateful)?;
         unit.delete.reply_pending = false;
         Some(DeleteReplicaReply {
             unit: unit.body.unit.clone(),

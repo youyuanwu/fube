@@ -214,7 +214,9 @@ limits reject oversized existing contents, never truncate them. Structural
 integrity checks do not detect arbitrary valid-looking payload edits; no
 cryptographic envelope or native migration is claimed. RA entity serialization/
 envelopes belong above P1. The [minimal P2 seam](RaProtocolFoundation.md) now
-stores a selected aggregate; restart loading/recovery remains unimplemented.
+stores a selected aggregate. [R5a](RustRaPort.md#r5a-local-store-load-and-fixups)
+loads and fixes these records for startup reporting only. `Store::is_exclusive`
+checks client ownership, not application exit or node incarnation allocation.
 
 [`sqlite.rs`](../../crates/libs/fube-ra-store/src/sqlite.rs) configures and queries
 effective **WAL + synchronous=FULL** on the sole writer before any successful
