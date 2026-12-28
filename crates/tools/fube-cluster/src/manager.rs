@@ -29,6 +29,8 @@ pub(crate) enum RaCrash {
     BeforeLaunch,
     BeforeObservation,
     Registered,
+    PeerReady(usize),
+    PeerConnected(usize),
 }
 
 #[cfg(test)]

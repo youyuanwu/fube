@@ -226,8 +226,10 @@ record in that namespace, `handoff`, containing the session ID, expected
 node record and exact fixed FT bytes (if present). The [volatile singleton](RustRaPort.md#r5i-volatile-singleton-inventory)
 adds a profile tag between the node record and FT bytes, even for an empty
 slot. A [configured Secondary](RustRaPort.md#r5k-configured-secondary-rejoin-and-rebuild)
-requires a nondeleted drop and binds both surviving Node instances and
-the new replica ID and instance in its grant. The stateless encoding is
+binds both surviving Node instances and the new replica ID and instance
+in its grant. Its first transfer requires a nondeleted drop; [after a failed
+peer rebind](RustRaPort.md#r5l-interrupted-secondary-peer-rebinding) the exact
+committed deletion travels with the next grant. The stateless encoding is
 unchanged. Both the value and the
 snapshot must fit P1 budgets. The successor checks the complete snapshot
 and deletes the grant under exclusive ownership before registration.

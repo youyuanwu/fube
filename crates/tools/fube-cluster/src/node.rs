@@ -336,6 +336,8 @@ async fn run_owned(launch: &mut Launch) -> Result<()> {
                                         failure = Some("peer control slot is outside the configured topology".into());
                                         break;
                                     }
+                                    // An interrupted rebind may have installed a listener but never dialed it.
+                                    peer_listeners[slot].take();
                                     if let Err(error) = peers::fence(launch, slot, instance, &mut node, &mut adapter, &mut connections).await {
                                         failure = Some(error); break;
                                     }

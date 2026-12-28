@@ -138,12 +138,8 @@ impl StandbyDiscovery {
         profile: RestartProfile,
     ) -> Result<Option<(&AddInstance, bool)>> {
         let slot = self.inspect_volatile_tombstone()?;
-        if matches!(profile, RestartProfile::VolatileSecondary(_))
-            && !matches!(slot, Some((_, false)))
-        {
-            return Err(Failure::Admission(
-                "Secondary handoff requires an undeleted drop",
-            ));
+        if matches!(profile, RestartProfile::VolatileSecondary(_)) && slot.is_none() {
+            return Err(Failure::Admission("Secondary handoff requires a drop"));
         }
         if let Some((body, _)) = slot {
             profile.validate_slot(body)?;
@@ -284,7 +280,10 @@ impl RestartBinding {
             let deleted = match (slot, entities.as_slice()) {
                 (None, []) => false,
                 (Some((body, deleted)), [row]) if row.key == entity_key(body.unit.id.guid.0) => {
-                    if progress == RestartProgress::AwaitingProfile {
+                    if matches!(
+                        progress,
+                        RestartProgress::AwaitingProfile | RestartProgress::BindingPeers
+                    ) {
                         // FM could only have reached this phase with an empty
                         // upload or the reply following a committed deletion.
                         if row.value != encode(body, Phase::Closed, None, true)? {
@@ -353,8 +352,7 @@ impl RestartBinding {
                 }
                 let mut state = lifecycle::closed_state(body, deleted);
                 if let RestartProfile::VolatileSecondary(owner) = &session.profile {
-                    if deleted
-                        || owner.primary.id == self.fm.source.id
+                    if owner.primary.id == self.fm.source.id
                         || owner.secondary.id == self.fm.source.id
                     {
                         return Err(Failure::Admission("invalid Secondary handoff"));

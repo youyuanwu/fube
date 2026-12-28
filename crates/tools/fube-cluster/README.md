@@ -288,13 +288,19 @@ reports a frozen snapshot with `ra_restart` while other controls are fenced.
 An `unknown` outcome after transfer admission does not authorize another
 launch. Use `shutdown()` to drain owners. See [interrupted handoff](../../../docs/cluster/RustRaPort.md#r5e-interrupted-stateless-handoff).
 
-For a replacement child that exited **before FM profile admission**, retain the
+For a replacement child that exited **before FM profile admission** or
+[during configured Secondary peer rebinding](../../../docs/cluster/RustRaPort.md#r5l-interrupted-secondary-peer-rebinding), retain the
 `NodeInstance` from `cluster.prepare_ra_restart(node).await?.local_node().clone()` and call
 `cluster.refence_ra_restart(node, &failed).await` under the same supervisor.
 This [explicit fence](../../../docs/cluster/RustRaPort.md#r5f-re-fencing-a-failed-replacement-child)
 does not kill the child or restart it. Only after it succeeds can you
 prepare a higher incarnation, submit a new restart operation, then explicitly
 rebuild using the original replica predecessor.
+
+During rebinding the two survivors may have accepted different Node
+incarnations. The supervisor checks each route separately. A missing
+acknowledgement for an issued peer update blocks re-fencing; if the
+original receipt arrives later, repeat the fence, not the launch.
 
 [Hosting preparation and app launch](../../../docs/cluster/RustRaPort.md#r5h-loss-before-live-app-observation)
 are separate. The supervisor can re-fence a child that was still waiting

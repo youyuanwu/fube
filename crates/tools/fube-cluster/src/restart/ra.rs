@@ -156,6 +156,7 @@ impl Manager {
         &self,
         index: usize,
         processes: &mut [Option<OwnedApp>],
+        fenced: &[NodeDownReceipt],
     ) -> Result<()> {
         let proof = self.ledger.placements[index]
             .node_down
@@ -175,39 +176,47 @@ impl Manager {
             if i == index {
                 continue;
             }
-            let process = processes
-                .get_mut(i)
-                .and_then(Option::as_mut)
-                .ok_or("missing surviving Node owner")?;
-            let placement = &self.ledger.placements[i];
-            let node = self
-                .ledger
-                .catalog
-                .nodes
-                .get(&crate::model::node_key(&child.launch.node))
-                .ok_or("missing canonical survivor")?;
-            if child.node_pid != process.pid()
-                || child.launch.node != placement.launch.node
-                || child.launch.session != placement.launch.session
-                || child.launch.deployment != proof.deployment
-                || node.instance != child.launch.node
-                || !node.is_up
-                || !node.replica_uploaded
-                || node.state_removed
-                || child.link.as_ref().is_none_or(|link| !link.is_live())
-            {
-                return Err("missing original live survivor session".into());
-            }
-            process.check_alive().map_err(err)?;
+            self.verify_survivor(i, processes)?;
             let slot = child
                 .launch
                 .peers
                 .iter()
-                .position(|peer| peer.node == proof.node && peer.session == proof.session)
+                .position(|peer| peer.node.id == proof.node.id)
                 .ok_or("survivor does not own the fenced Secondary route")?;
-            child.verify_peer_down(slot, proof)?;
+            let previous = self.route_fence(index, &child.launch.peers[slot], fenced)?;
+            child.verify_peer_down(slot, previous)?;
         }
         Ok(())
+    }
+
+    fn verify_survivor(&self, i: usize, processes: &mut [Option<OwnedApp>]) -> Result<()> {
+        let child = &self.children[i];
+        let process = processes
+            .get_mut(i)
+            .and_then(Option::as_mut)
+            .ok_or("missing surviving Node owner")?;
+        let placement = &self.ledger.placements[i];
+        let node = self
+            .ledger
+            .catalog
+            .nodes
+            .get(&crate::model::node_key(&child.launch.node))
+            .ok_or("missing canonical survivor")?;
+        if child.node_pid != process.pid()
+            || child.launch.node != placement.launch.node
+            || child.launch.session != placement.launch.session
+            || child.launch.deployment != self.deployment
+            || node.instance != child.launch.node
+            || !node.is_up
+            || !node.replica_uploaded
+            || node.state_removed
+            || !placement.link_alive
+            || placement.observed != Observed::Running
+            || child.link.as_ref().is_none_or(|link| !link.is_live())
+        {
+            return Err("missing original live survivor session".into());
+        }
+        process.check_alive().map_err(err)
     }
 }
 
@@ -336,8 +345,11 @@ impl Cluster {
         let binding = launch.ra_binding();
         let secondary = if launch.profile.secondary_inventory() {
             let previous = self.manager.ledger.secondary_restart_predecessor(index)?;
-            self.manager
-                .verify_secondary_survivors(index, &mut self.processes)?;
+            self.manager.verify_secondary_survivors(
+                index,
+                &mut self.processes,
+                &self.fenced_nodes,
+            )?;
             Some(previous)
         } else {
             None
@@ -369,12 +381,19 @@ impl Cluster {
         });
         let model = &load.resolve().await?.1;
         if let Some(previous) = secondary {
-            self.manager
-                .verify_secondary_survivors(index, &mut self.processes)?;
+            self.manager.verify_secondary_survivors(
+                index,
+                &mut self.processes,
+                &self.fenced_nodes,
+            )?;
             let mut expected = previous.clone();
             expected.replica = dropped_replica(&previous.replica);
             expected.replica.node = model.local_node().clone();
-            if model.inspect_volatile_tombstone().map_err(err)? != Some((&expected, false)) {
+            let deleted = self.manager.ledger.placements[index]
+                .restart_inventory
+                .as_ref()
+                .is_some_and(|inventory| inventory.interrupted_delete());
+            if model.inspect_volatile_tombstone().map_err(err)? != Some((&expected, deleted)) {
                 return Err("recovered FT does not match the fenced Secondary".into());
             }
         }
@@ -432,8 +451,11 @@ impl Cluster {
         let original = original.clone();
         if original.profile.secondary_inventory() {
             self.manager.ledger.secondary_restart_predecessor(index)?;
-            self.manager
-                .verify_secondary_survivors(index, &mut self.processes)?;
+            self.manager.verify_secondary_survivors(
+                index,
+                &mut self.processes,
+                &self.fenced_nodes,
+            )?;
         }
         let policy = self
             .manager
@@ -499,6 +521,7 @@ impl Cluster {
         }
         inventory.validate_predecessor(&self.manager.ledger.catalog)?;
         let fencing = failure.receipt.clone();
+        let fenced = self.fenced_nodes.clone();
         if stores.transferring.contains(&index) {
             return Err("restart reservation already handed off".into());
         }
@@ -524,7 +547,7 @@ impl Cluster {
                     return Err("RA store handoff did not drain cleanly".into());
                 }
                 if original.profile.secondary_inventory() {
-                    manager.verify_secondary_survivors(index, &mut processes)?;
+                    manager.verify_secondary_survivors(index, &mut processes, &fenced)?;
                 }
                 manager
                     .install_restart(index, launch, Some(inventory))
@@ -544,7 +567,7 @@ impl Cluster {
                         &mut manager,
                         &mut processes,
                         None,
-                        &[],
+                        &fenced,
                         index,
                         &original,
                         &fencing,

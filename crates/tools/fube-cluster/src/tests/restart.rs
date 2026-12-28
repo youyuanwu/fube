@@ -398,6 +398,97 @@ async fn sqlite_ra_secondary_rejoins_survivors_before_explicit_rebuild() {
 }
 
 #[tokio::test]
+async fn sqlite_ra_secondary_refences_split_routes_without_replaying_a_launch() {
+    let fixture = Fixture::new("sqlite-ra-split-routes");
+    let mut config = fixture.config();
+    config.profile = ServiceProfile::Stateful {
+        target: 3,
+        minimum: 2,
+    };
+    config.app = support::binary("hosting-local-app", "FUBE_CLUSTER_STATEFUL_APP");
+    let mut cluster = Cluster::new(config).unwrap();
+    cluster.start_with_ra_store().await.unwrap();
+    let result = peer_idle_catch(async {
+        let original = cluster.manager.children[2].launch.clone();
+        let partition = &original.partition;
+        cluster.create_partition("create", partition, 1).await?;
+        cluster.wait_operation("create", Duration::from_secs(30)).await?;
+        let predecessor = replica_ref(&cluster.manager.ledger, 2);
+        let endpoint = cluster.manager.ledger.placements[0].endpoint.clone().unwrap();
+        until(&mut cluster, |_| data_contact(&endpoint, b"read\n").starts_with("OK ")).await;
+        assert!(data_contact(&endpoint, b"write\n").contains("committed=1"));
+        cluster.kill_node("kill", 3).await?;
+        cluster.node_down(3).await?;
+        cluster.reconfigure_partition("remove", partition, predecessor.clone()).await?;
+        cluster.wait_operation("remove", Duration::from_secs(30)).await?;
+        let survivors = cluster.manager.ledger.current_membership()?;
+        let mut previous = original.node.clone();
+        for (op, fault) in [
+            ("first", manager::RaCrash::PeerConnected(0)),
+            ("second", manager::RaCrash::PeerReady(1)),
+        ] {
+            let failed = cluster.prepare_ra_restart(3).await?.local_node().clone();
+            assert!(failed.instance > previous.instance);
+            cluster.manager.crash_ra_at = Some(fault);
+            let restart = || command(op, "restart-node", Some(3));
+            let attempt = cluster.execute(restart()).await?;
+            assert_eq!(attempt["state"], "unknown", "{attempt}");
+            assert!(attempt["error"].as_str().unwrap().contains("owned Secondary exited"), "{attempt}");
+            assert_eq!(cluster.manager.ledger.current_membership()?, survivors);
+            let route = |i: usize| cluster.manager.children[i].launch.peers.iter()
+                .find(|p| p.node.id == original.node.id).unwrap().node.clone();
+            assert_eq!(route(0), failed);
+            assert_eq!(route(1), original.node);
+            assert!(cluster.refence_ra_restart(3, &previous).await.is_err());
+            assert!(cluster.node_down(3).await.is_err());
+            assert!(cluster.prepare_ra_restart(3).await.is_err());
+            assert!(cluster.rebuild_replica(&format!("{op}-early"), partition, predecessor.clone(), 3).await.is_err());
+            if op == "second" {
+                let survivor = &cluster.manager.children[1].launch;
+                let slot = survivor.peers.iter().position(|p| p.node == original.node).unwrap();
+                let path = survivor.directory.join(format!("peer-update-{slot}-{}-ready.json", failed.instance));
+                let mut receipt: PeerUpdateReceipt = read_json(&path)?;
+                fs::remove_file(&path).map_err(err)?;
+                assert!(cluster.refence_ra_restart(3, &failed).await.is_err());
+                receipt.previous = previous.clone();
+                write_json(&path, &receipt)?;
+                assert!(cluster.refence_ra_restart(3, &failed).await.is_err());
+                assert!(cluster.manager.ledger.placements[2].node_down.is_none());
+                receipt.previous = original.node.clone();
+                write_json(&path, &receipt)?;
+            }
+            tokio::select! {
+                biased;
+                result = cluster.refence_ra_restart(3, &failed) => panic!("expected retained peer fence: {result:?}"),
+                _ = std::future::ready(()) => {}
+            }
+            cluster.refence_ra_restart(3, &failed).await?;
+            cluster.refence_ra_restart(3, &failed).await?;
+            assert_eq!(cluster.execute(restart()).await?, attempt);
+            assert_eq!(cluster.manager.ledger.current_membership()?, survivors);
+            assert!(cluster.prepare_ra_restart(3).await?.inspect_volatile_tombstone().map_err(err)?.unwrap().1);
+            previous = failed;
+        }
+        let successor = cluster.prepare_ra_restart(3).await?.local_node().clone();
+        cluster.restart_node_infrastructure(3).await?;
+        assert_eq!(cluster.manager.children[2].launch.node, successor);
+        assert_eq!(cluster.manager.ledger.current_membership()?, survivors);
+        assert_eq!(cluster.status_typed().nodes[2].observed, Observed::Absent);
+        assert!(data_contact(&endpoint, b"write 2\n").contains("committed=2"));
+        cluster.rebuild_replica("rebuild", partition, predecessor, 3).await?;
+        cluster.wait_operation("rebuild", Duration::from_secs(30)).await?;
+        assert!(data_contact(&endpoint, b"write 3\n").contains("committed=3"));
+        until(&mut cluster, |c| {
+            c.status()["nodes"][2]["retained_work"]["app_observation"]["idle_data"]["provider"]["last"] == 3
+        }).await;
+        Ok::<(), String>(())
+    }).await;
+    let cleanup = cluster.shutdown().await;
+    result.unwrap().unwrap();
+    assert_eq!(cleanup["clean"], true, "{cleanup}");
+}
+
+#[tokio::test]
 async fn sqlite_ra_abandonment_burns_only_the_exact_unpublished_reservation() {
     let fixture = Fixture::new("sqlite-ra-abandon");
     let mut cluster = Cluster::new(fixture.config()).unwrap();

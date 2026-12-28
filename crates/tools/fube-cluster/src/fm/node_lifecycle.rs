@@ -19,6 +19,7 @@ pub(crate) struct RestartInventory {
     pub(crate) host: Option<Box<RecoveredHost>>,
     survivors: Option<Box<Configuration>>,
     peers_bound: bool,
+    pub(crate) pending_peer: Option<usize>,
     predecessor: NodeInstance,
     deleted: bool,
     interrupted: bool,
@@ -73,6 +74,7 @@ impl RestartInventory {
             host: None,
             survivors: None,
             peers_bound: false,
+            pending_peer: None,
             origin: interrupted
                 .map_or(&failure.receipt.node, |prior| &prior.origin)
                 .clone(),
@@ -87,12 +89,15 @@ impl RestartInventory {
     pub(crate) fn interrupt(&mut self, child: &NodeInstance, phase: &Bootstrap, deleted: bool) {
         // Before ReplicaUp commits the catalog still owns the older Node.
         // After it commits a retry must instead retire this child's description.
-        if matches!(phase, Bootstrap::RestartRemoval | Bootstrap::Metadata)
-            && self.dropped().is_some()
+        if matches!(
+            phase,
+            Bootstrap::RestartRemoval | Bootstrap::Metadata | Bootstrap::Admitted
+        ) && self.dropped().is_some()
         {
             self.predecessor = child.clone();
         }
         self.deleted = deleted;
+        self.pending_peer = None;
         self.interrupted = true;
     }
 
@@ -100,12 +105,19 @@ impl RestartInventory {
         self.interrupted
     }
 
+    pub(crate) fn interrupted_delete(&self) -> bool {
+        self.interrupted && self.deleted
+    }
+
     fn dropped(&self) -> Option<&AddInstance> {
         self.tombstone.as_deref().filter(|_| !self.deleted)
     }
 
     pub(crate) fn bind_survivors(&mut self, launch: &Launch, current: Configuration) -> Result<()> {
-        let slot = self.dropped().ok_or("missing configured Secondary drop")?;
+        let slot = self
+            .tombstone
+            .as_deref()
+            .ok_or("missing configured Secondary drop")?;
         let mut expected = slot.unit.clone();
         expected.current.configuration = expected
             .current
@@ -138,6 +150,9 @@ impl RestartInventory {
     }
 
     pub(crate) fn validate_predecessor(&self, catalog: &crate::model::Catalog) -> Result<()> {
+        if self.deleted && self.survivors.is_some() {
+            return self.check_secondary_delete(catalog);
+        }
         let Some(info) = self.dropped() else {
             return Ok(());
         };
@@ -184,25 +199,52 @@ impl RestartInventory {
     }
 
     pub(crate) fn finish_peer_binding(&mut self, current: &Configuration) -> Result<()> {
-        if self.survivors.as_deref() != Some(current) || self.peers_bound {
+        if self.survivors.as_deref() != Some(current)
+            || self.peers_bound
+            || self.pending_peer.is_some()
+        {
             return Err("surviving membership changed during peer binding".into());
         }
         self.peers_bound = true;
         Ok(())
     }
 
-    fn check_rebuild(
-        &self,
-        catalog: &crate::model::Catalog,
-        current: &Configuration,
-    ) -> Result<()> {
-        let slot = self.dropped().ok_or("missing recovered Secondary drop")?;
-        if !self.peers_bound
-            || self.survivors.as_deref() != Some(current)
+    fn check_secondary_delete(&self, catalog: &crate::model::Catalog) -> Result<()> {
+        let slot = self
+            .tombstone
+            .as_deref()
+            .ok_or("missing recovered Secondary drop")?;
+        // A deleted tombstone is omitted from later uploads. The catalog
+        // still names the last child whose drop was actually processed.
+        let mut expected = slot.replica.clone();
+        if self.deleted {
+            expected.node = self.predecessor.clone();
+        }
+        if self.survivors.is_none()
+            || catalog.configuration(&slot.unit.id).as_ref() != self.survivors.as_deref()
             || catalog
-                .replica(&slot.unit.id, &slot.replica.node)
-                .is_none_or(|record| record.description != slot.replica || !record.flags.deleted)
+                .replica(&slot.unit.id, &expected.node)
+                .is_none_or(|record| {
+                    record.description != expected
+                        || !record.flags.deleted
+                        || record.flags.endpoint_available
+                })
         {
+            return Err("missing exact Secondary deletion or surviving membership".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_interrupted_binding(&self, catalog: &crate::model::Catalog) -> Result<()> {
+        if self.peers_bound || self.interrupted {
+            return Err("Secondary peer binding is not pending".into());
+        }
+        self.check_secondary_delete(catalog)
+    }
+
+    fn check_rebuild(&self, catalog: &crate::model::Catalog) -> Result<()> {
+        self.check_secondary_delete(catalog)?;
+        if !self.peers_bound {
             return Err(
                 "rebuild requires the reconciled membership and rebound peer routes".into(),
             );
@@ -649,7 +691,19 @@ impl Ledger {
             .iter()
             .find(|f| f.index == index && &f.receipt == proof)
             .ok_or("missing fenced Secondary lineage")?;
-        let old = failure.body.as_ref().ok_or("no failed Secondary replica")?;
+        let interrupted = placement
+            .restart_inventory
+            .as_ref()
+            .filter(|i| i.interrupted());
+        let origin = match interrupted {
+            Some(inventory) => self
+                .node_failures
+                .iter()
+                .find(|f| f.index == index && f.receipt.node == inventory.origin)
+                .ok_or("missing original Secondary failure")?,
+            None => failure,
+        };
+        let old = origin.body.as_ref().ok_or("no failed Secondary replica")?;
         if self.placements.len() != 3
             || !placement.launch.profile.secondary_inventory()
             || self.repair.is_some()
@@ -657,8 +711,8 @@ impl Ledger {
             || self.generation_pending()
             || failure.replacement.is_some()
             || failure.recovery_error.is_some()
-            || failure.desired != Desired::Running
-            || old.replica.node != proof.node
+            || origin.desired != Desired::Running
+            || old.replica.node != origin.receipt.node
             || old.replica.current_role != NativeReplicaRole::Secondary
             || old.replica.previous_role != NativeReplicaRole::None
             || !old.replica.up
@@ -709,11 +763,21 @@ impl Ledger {
         }
         unit.previous = Epoch::default();
         let current = self.current_membership()?;
+        let retired_node = interrupted.map_or(&proof.node, |i| &i.predecessor);
         let retired = self
             .catalog
-            .replica(&unit.id, &proof.node)
+            .replica(&unit.id, retired_node)
             .ok_or("missing retired Secondary")?;
         lost.previous_role = NativeReplicaRole::None;
+        if let Some(inventory) = interrupted {
+            if inventory.deleted {
+                inventory.check_secondary_delete(&self.catalog)?;
+            }
+            if inventory.predecessor != inventory.origin {
+                lost = dropped_replica(&lost);
+                lost.node = inventory.predecessor.clone();
+            }
+        }
         if reply.unit != unit
             || current.unit != unit
             || current.service != old.service
@@ -907,17 +971,22 @@ impl Ledger {
             .rev()
             .find(|f| f.index == index)
             .ok_or("missing rejoined Node lineage")?;
-        let predecessor = failure
-            .body
-            .clone()
-            .ok_or("restarted Node had no replica")?;
+        let origin = match &target.restart_inventory {
+            Some(inventory) => self
+                .node_failures
+                .iter()
+                .find(|f| f.index == index && f.receipt.node == inventory.origin)
+                .ok_or("missing original rebuild predecessor")?,
+            None => failure,
+        };
+        let predecessor = origin.body.clone().ok_or("restarted Node had no replica")?;
         let active = self
             .latest_completed_configuration()
             .cloned()
             .ok_or("missing completed failure reconfiguration")?;
         let previous = self.current_membership()?;
         if let Some(inventory) = &target.restart_inventory {
-            inventory.check_rebuild(&self.catalog, &previous)?;
+            inventory.check_rebuild(&self.catalog)?;
         }
         if self.generation_pending()
             || self
@@ -974,7 +1043,7 @@ impl Ledger {
         build.replica.state = NativeReplicaState::InBuild;
         let repair = ReplicaRepair {
             predecessor,
-            old_profile: failure
+            old_profile: origin
                 .receipt
                 .profile
                 .clone()

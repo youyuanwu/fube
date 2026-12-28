@@ -48,9 +48,97 @@ impl RecoveredHost {
     }
 }
 
+impl Manager {
+    // Only an exact survivor receipt resolves a write whose outcome was
+    // unknown. A missing receipt cannot mean the old route stayed installed.
+    fn interrupted_routes(
+        &self,
+        index: usize,
+        processes: &mut [Option<OwnedApp>],
+        fenced: &[NodeDownReceipt],
+    ) -> Result<Vec<(usize, usize)>> {
+        let failed = &self.children[index].launch;
+        let inventory = self.ledger.placements[index]
+            .restart_inventory
+            .as_ref()
+            .ok_or("missing Secondary restart inventory")?;
+        inventory.check_interrupted_binding(&self.ledger.catalog)?;
+        let mut pending = inventory.pending_peer;
+        let mut retire = Vec::new();
+        for (i, survivor) in self.children.iter().enumerate() {
+            if i == index {
+                continue;
+            }
+            self.verify_survivor(i, processes)?;
+            let (slot, route) = survivor
+                .launch
+                .peers
+                .iter()
+                .enumerate()
+                .find(|(_, peer)| peer.node.id == failed.node.id)
+                .ok_or("missing survivor route")?;
+            if pending == Some(i) {
+                survivor.peer_update_receipt(slot, failed)?;
+                pending = None;
+            } else if route.node != failed.node {
+                let proof = self.route_fence(index, route, fenced)?;
+                survivor.verify_peer_down(slot, proof)?;
+                continue;
+            } else if route.session != failed.session
+                || route.replica != failed.replica
+                || route.incarnation != failed.incarnation
+                || route.partition != failed.partition
+            {
+                return Err("failed Secondary route has a foreign owner".into());
+            }
+            retire.push((i, slot));
+        }
+        if pending.is_some() || self.children.len() != 3 {
+            return Err("unresolved Secondary route ownership".into());
+        }
+        Ok(retire)
+    }
+
+    async fn retire_interrupted_routes(
+        &mut self,
+        index: usize,
+        processes: &mut [Option<OwnedApp>],
+        receipt: &NodeDownReceipt,
+        routes: Vec<(usize, usize)>,
+    ) -> Result<()> {
+        let failed = &self.children[index].launch;
+        let peer = Peer {
+            node: failed.node.clone(),
+            session: failed.session.clone(),
+            partition: failed.partition.clone(),
+            replica: failed.replica,
+            incarnation: failed.incarnation,
+        };
+        for (i, slot) in routes {
+            self.verify_survivor(i, processes)?;
+            let survivor = &mut self.children[i];
+            survivor.launch.peers[slot] = peer.clone();
+            let process = processes[i]
+                .as_mut()
+                .ok_or("missing surviving Node owner")?;
+            let ready = survivor.request_peer_down(process, slot, receipt)?;
+            let until = Instant::now() + Duration::from_secs(10);
+            while !ready.try_exists().map_err(err)? {
+                process.check_alive().map_err(err)?;
+                if Instant::now() >= until {
+                    return Err("survivor did not retire interrupted Secondary route".into());
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            survivor.verify_peer_down(slot, receipt)?;
+        }
+        Ok(())
+    }
+}
+
 impl Cluster {
-    /// Confirm the exit of an exact failed replacement before profile
-    /// admission. This operation neither kills a child nor starts a new one.
+    /// Confirm the exit of an exact failed replacement before admission or
+    /// during Secondary peer binding. Never kill a child or start a new one.
     pub async fn refence_ra_restart(&mut self, node: u8, failed: &NodeInstance) -> Result<()> {
         if let Some(transfer) = &self.ra_restart {
             if transfer.index + 1 == usize::from(node)
@@ -83,6 +171,9 @@ impl Cluster {
             Bootstrap::FinalUpload => RestartProgress::AwaitingInventory,
             Bootstrap::RestartRemoval => RestartProgress::AwaitingRemoval,
             Bootstrap::Metadata => RestartProgress::AwaitingProfile,
+            Bootstrap::Admitted if launch.profile.secondary_inventory() => {
+                RestartProgress::BindingPeers
+            }
             Bootstrap::Admitted => return Err("profile already admitted".into()),
         };
         let canonical = ledger
@@ -98,7 +189,8 @@ impl Cluster {
             }
             RestartProgress::AwaitingInventory
             | RestartProgress::AwaitingRemoval
-            | RestartProgress::AwaitingProfile => {
+            | RestartProgress::AwaitingProfile
+            | RestartProgress::BindingPeers => {
                 canonical.is_up
                     && &canonical.instance == failed
                     && canonical.replica_uploaded
@@ -136,7 +228,7 @@ impl Cluster {
             || placement.launch.generation != launch.generation
             || placement.launch.directory != launch.directory
             || placement.launch.deployment != launch.deployment
-            || placement.profile.is_some()
+            || placement.profile.is_some() != (progress == RestartProgress::BindingPeers)
             || placement.created
             || placement.node_down.is_some()
             || !ledger.node_failures.iter().any(|failure| {
@@ -147,16 +239,29 @@ impl Cluster {
                     })
             })
         {
-            return Err("not the exact failed pre-admission RA owner".into());
+            return Err("not the exact failed RA startup owner".into());
         }
         if let Some(metadata) = &child.metadata {
-            self.manager.validate_metadata(index, metadata, false)?;
+            self.manager.validate_metadata(
+                index,
+                metadata,
+                progress == RestartProgress::BindingPeers,
+            )?;
         }
         let inventory = placement
             .restart_inventory
             .as_ref()
             .ok_or("missing restart inventory")?;
         let profile = match (&inventory.app_launch, &inventory.host, progress) {
+            (AppLaunch::Issued, None, RestartProgress::BindingPeers)
+                if child.metadata.as_ref().and_then(|m| m.profile.as_ref())
+                    == placement.profile.as_ref() =>
+            {
+                placement.profile.as_ref()
+            }
+            (_, _, RestartProgress::BindingPeers) => {
+                return Err("missing admitted Secondary owner".into())
+            }
             (AppLaunch::Withheld(listener), None, RestartProgress::AwaitingProfile)
                 if child.metadata.as_ref() == Some(listener.as_ref()) =>
             {
@@ -195,6 +300,12 @@ impl Cluster {
         };
         verify_fencing(&proof)?;
         proof.validate(launch, child.node_pid, profile)?;
+        let routes = if progress == RestartProgress::BindingPeers {
+            self.manager
+                .interrupted_routes(index, &mut self.processes, &self.fenced_nodes)?
+        } else {
+            Vec::new()
+        };
         let mut status = self.manager.status_typed();
         status.details.insert(
             "ra_restart".into(),
@@ -203,7 +314,7 @@ impl Cluster {
             }),
         );
         let mut manager = self.manager.take_for_ra_restart()?;
-        let processes = std::mem::take(&mut self.processes);
+        let mut processes = std::mem::take(&mut self.processes);
         let Some(Load::Finished(mut loaded)) = stores.loads.remove(&index) else {
             unreachable!()
         };
@@ -215,7 +326,10 @@ impl Cluster {
                     link.close().await?;
                 }
                 child.link = None;
-                let launch = &child.launch;
+                manager
+                    .retire_interrupted_routes(index, &mut processes, &receipt, routes)
+                    .await?;
+                let launch = &manager.children[index].launch;
                 let (_, model) = loaded.as_mut().as_mut().map_err(|e| e.clone())?;
                 let session = launch.restart_session()?;
                 let deleted = launch

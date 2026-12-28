@@ -711,7 +711,12 @@ impl Cluster {
                 } else {
                     use manager::RecoveryStep;
                     #[cfg(test)]
-                    let crash_at = manager.crash_ra_at.take();
+                    let crash_at = manager.crash_ra_at.take_if(|point| {
+                        !matches!(
+                            point,
+                            manager::RaCrash::PeerReady(_) | manager::RaCrash::PeerConnected(_)
+                        )
+                    });
                     manager
                         .attach_with_progress(index, metadata, |step| {
                             #[cfg(test)]

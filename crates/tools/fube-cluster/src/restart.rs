@@ -69,6 +69,47 @@ fn fencing_observed(receipt: &NodeDownReceipt) -> Result<bool> {
 }
 
 impl Connection {
+    fn request_peer_down(
+        &self,
+        process: &mut fube_local_host::process::OwnedApp,
+        slot: usize,
+        proof: &NodeDownReceipt,
+    ) -> Result<std::path::PathBuf> {
+        let name = format!("peer-down-{slot}-{}", proof.node.instance);
+        let ready = self.launch.directory.join(format!("{name}-ready.json"));
+        if !ready.try_exists().map_err(err)? {
+            write_json(&self.launch.directory.join(format!("{name}.json")), proof)?;
+            process_control::send(
+                process,
+                &self.launch,
+                NodeControl::PeerDown {
+                    slot,
+                    instance: proof.node.instance,
+                },
+            )?;
+        }
+        Ok(ready)
+    }
+
+    fn peer_update_receipt(&self, slot: usize, replacement: &Launch) -> Result<PeerUpdateReceipt> {
+        let path = self.launch.directory.join(format!(
+            "peer-update-{slot}-{}-ready.json",
+            replacement.node.instance
+        ));
+        let receipt: PeerUpdateReceipt = read_json(&path)?;
+        if receipt.deployment != self.launch.deployment
+            || receipt.session != self.launch.session
+            || receipt.node_pid != self.node_pid
+            || receipt.previous != self.launch.peers[slot].node
+            || receipt.replacement != replacement.node
+            || !receipt.address.ip().is_loopback()
+            || receipt.address.port() == 0
+        {
+            return Err("peer replacement receipt is not from the original surviving owner".into());
+        }
+        Ok(receipt)
+    }
+
     fn verify_peer_down(&self, slot: usize, proof: &NodeDownReceipt) -> Result<()> {
         let path = self.launch.directory.join(format!(
             "peer-down-{slot}-{}-ready.json",
@@ -87,6 +128,34 @@ impl Connection {
 }
 
 impl Manager {
+    // A partial rebind can leave the two survivors on different retired
+    // incarnations. Each route must have its own original physical fence.
+    fn route_fence<'a>(
+        &self,
+        index: usize,
+        peer: &Peer,
+        fenced: &'a [NodeDownReceipt],
+    ) -> Result<&'a NodeDownReceipt> {
+        let proof = fenced
+            .iter()
+            .find(|proof| {
+                proof.node == peer.node
+                    && proof.session == peer.session
+                    && proof.deployment == self.deployment
+            })
+            .ok_or("missing exact retired peer owner")?;
+        if !self
+            .ledger
+            .node_failures
+            .iter()
+            .any(|f| f.index == index && f.receipt == *proof)
+        {
+            return Err("retired peer is not in the committed failure history".into());
+        }
+        verify_fencing(proof)?;
+        Ok(proof)
+    }
+
     pub(crate) async fn node_down(
         &mut self,
         index: usize,
@@ -485,20 +554,14 @@ impl Cluster {
             {
                 continue;
             }
-            let name = format!("peer-down-{slot}-{}", proof.node.instance);
-            let ready = local.directory.join(format!("{name}-ready.json"));
+            let ready = self.manager.children[survivor].request_peer_down(
+                self.processes[survivor]
+                    .as_mut()
+                    .ok_or("missing surviving Node owner")?,
+                slot,
+                proof,
+            )?;
             if !ready.try_exists().map_err(err)? {
-                write_json(&local.directory.join(format!("{name}.json")), proof)?;
-                process_control::send(
-                    self.processes[survivor]
-                        .as_mut()
-                        .ok_or("missing surviving Node owner")?,
-                    &local,
-                    NodeControl::PeerDown {
-                        slot,
-                        instance: proof.node.instance,
-                    },
-                )?;
                 let until = Instant::now() + Duration::from_secs(10);
                 while !ready.try_exists().map_err(err)? {
                     self.drive().await;
@@ -708,12 +771,14 @@ async fn rebind_node_peers(
             }
             continue;
         };
-        if recovered
-            && (local.peers[slot].node != predecessor.node
-                || local.peers[slot].session != predecessor.session)
-        {
-            return Err("survivor no longer owns the fenced Secondary route".into());
-        }
+        let prior = if recovered {
+            manager.check_update_admission()?;
+            let proof = manager.route_fence(index, &local.peers[slot], fenced_nodes)?;
+            manager.children[survivor].verify_peer_down(slot, proof)?;
+            proof
+        } else {
+            fencing
+        };
         let peer = Peer {
             node: replacement.node.clone(),
             session: replacement.session.clone(),
@@ -726,10 +791,13 @@ async fn rebind_node_peers(
             session: local.session.clone(),
             previous: local.peers[slot].clone(),
             replacement: peer.clone(),
-            fencing: fencing.clone(),
+            fencing: prior.clone(),
         };
         let name = format!("peer-update-{slot}-{}", replacement.node.instance);
         write_json(&local.directory.join(format!("{name}.json")), &update)?;
+        if let Some(inventory) = &mut manager.ledger.placements[index].restart_inventory {
+            inventory.pending_peer = Some(survivor);
+        }
         process_control::send(
             processes[survivor]
                 .as_mut()
@@ -753,18 +821,20 @@ async fn rebind_node_peers(
             }
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
-        let receipt: PeerUpdateReceipt = read_json(&path)?;
-        if receipt.deployment != local.deployment
-            || receipt.session != local.session
-            || receipt.node_pid != manager.children[survivor].node_pid
-            || receipt.previous != predecessor.node
-            || receipt.replacement != replacement.node
-            || !receipt.address.ip().is_loopback()
-            || receipt.address.port() == 0
-        {
-            return Err("peer replacement receipt is not from the original surviving owner".into());
+        #[cfg(test)]
+        if manager.crash_ra_at == Some(crate::manager::RaCrash::PeerReady(survivor)) {
+            manager.crash_ra_at = None;
+            processes[index].as_mut().unwrap().cleanup().map_err(err)?;
+            return Err("owned Secondary exited before observing the peer receipt".into());
+        }
+        let receipt = manager.children[survivor].peer_update_receipt(slot, &replacement)?;
+        if recovered {
+            manager.check_update_admission()?;
         }
         manager.children[survivor].launch.peers[slot] = peer;
+        if let Some(inventory) = &mut manager.ledger.placements[index].restart_inventory {
+            inventory.pending_peer = None;
+        }
         let outgoing = replacement
             .peers
             .iter()
@@ -804,6 +874,12 @@ async fn rebind_node_peers(
                 || connected.address != receipt.address
             {
                 return Err("foreign Secondary peer connection receipt".into());
+            }
+            #[cfg(test)]
+            if manager.crash_ra_at == Some(crate::manager::RaCrash::PeerConnected(survivor)) {
+                manager.crash_ra_at = None;
+                processes[index].as_mut().unwrap().cleanup().map_err(err)?;
+                return Err("owned Secondary exited after peer connection".into());
             }
         }
     }

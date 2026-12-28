@@ -340,6 +340,94 @@ async fn secondary_grant_binds_peers_and_only_the_reserved_new_idle() {
 }
 
 #[tokio::test]
+async fn deleted_secondary_must_finish_empty_upload_before_accepting_peer_creation() {
+    let dir = private_directory();
+    let path = dir.0.join("ra.sqlite");
+    let mut current = binding();
+    let store = current
+        .create_new(&path, StoreSettings::default())
+        .await
+        .unwrap();
+    let mut saved = persisted(1);
+    saved.body.service.persisted = false;
+    saved.body.service.target = 3;
+    saved.body.service.minimum = 2;
+    saved.body.unit.target = 3;
+    saved.body.unit.minimum = 2;
+    saved.body.replica.up = false;
+    saved.body.replica.state = NativeReplicaState::Dropped;
+    saved.phase = Phase::Closed as i64;
+    saved.deleted = true;
+    saved.cleanup_pending = true;
+    insert(&store, record(saved)).await;
+    store.close().await.unwrap();
+    let (store, mut model) = restart(&current, &path, 30).await.unwrap();
+    current.local = model.local_node().clone();
+    let session = RestartSession {
+        profile: RestartProfile::VolatileSecondary(SecondaryRestart {
+            primary: peer_source(),
+            secondary: NodeInstance {
+                id: [7; 16],
+                instance: 42,
+            },
+            replica: 60,
+            instance: 61,
+        }),
+        id: 16,
+    };
+    model.stage_volatile_restart(session.clone()).await.unwrap();
+    store.close().await.unwrap();
+    let (store, mut executor) = current
+        .claim_volatile(&path, session, Settings::default())
+        .await
+        .unwrap();
+    let mut idle = (*state(&executor).body).clone();
+    idle.unit.current.configuration += 1;
+    idle.replica = Replica {
+        node: current.local.clone(),
+        id: 60,
+        instance: 61,
+        current_role: NativeReplicaRole::Idle,
+        state: NativeReplicaState::InBuild,
+        version: idle.service.version.clone(),
+        ..Default::default()
+    };
+    let history = ReplicaDeactivationInfo {
+        epoch: idle.unit.current,
+        catchup_lsn: 0,
+    };
+    let create = || peer_create(CreateReplica::new(idle.clone(), history.clone()));
+    assert!(executor.submit(create()).is_err());
+    let generation = generation_header(7);
+    {
+        let upload = executor
+            .initial_discovery(
+                &current.local,
+                &current.fm.source,
+                &generation,
+                NodeDescription::default(),
+            )
+            .unwrap();
+        assert!(upload.registration().unwrap().any_replica_found);
+        upload
+            .accept_node_up_ack(&NodeUpAck::default(), &generation)
+            .unwrap();
+        let report = upload.take_report(65536).unwrap().unwrap();
+        assert!(report.last && report.dropped.0.is_empty() && report.replicas.0.is_empty());
+        upload
+            .submit_reply(report, generation)
+            .unwrap()
+            .wait(WAIT)
+            .await
+            .unwrap();
+        assert!(upload.pending_effect().is_none());
+    }
+    run(&executor, create()).await;
+    assert_eq!(state(&executor).phase, Phase::Opening);
+    finish(&store, &executor).await;
+}
+
+#[tokio::test]
 async fn singleton_handoff_rejects_persisted_and_configured_volatile_records() {
     for persisted_service in [true, false] {
         let dir = private_directory();

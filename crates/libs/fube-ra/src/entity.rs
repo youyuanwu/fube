@@ -255,6 +255,7 @@ pub enum RestartProgress {
     AwaitingInventory,
     AwaitingRemoval,
     AwaitingProfile,
+    BindingPeers,
 }
 
 #[derive(Debug, Clone)]
@@ -1516,6 +1517,20 @@ impl Executor {
         bytes: fubst::Result<Vec<u8>>,
         view: &mut View,
     ) -> Result<Ticket> {
+        // A previously deleted Secondary still owes the fresh empty final upload.
+        if matches!(kind, Kind::CreateReplica { .. })
+            && view
+                .entities
+                .get(&entity)
+                .and_then(|s| s.committed.as_ref())
+                .is_some_and(|s| s.recovered_secondary.is_some())
+            && view
+                .initial_upload
+                .as_ref()
+                .is_none_or(|upload| upload.status() != ReplicaUploadStatus::Complete)
+        {
+            return Err(Failure::Admission("Secondary inventory is not reconciled"));
+        }
         // The lock orders absence against the first Create. Never consume an
         // entity/worker slot for a query on a cleaned-up FT.
         let kind = match kind {

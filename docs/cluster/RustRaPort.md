@@ -786,7 +786,7 @@ change or replica build is caused by inspection.
 
 ### R5k. Configured Secondary rejoin and rebuild
 
-After R5j, the original supervisor can transfer a closed, undeleted
+After R5j, the original supervisor can initially transfer a closed, undeleted
 Secondary slot to a replacement on the same placement. The original
 Primary must still be on Node 1. The [one-use grant](../../crates/libs/fube-ra/src/restart.rs)
 binds both surviving Node instances and the fresh replica ID and instance.
@@ -823,6 +823,39 @@ membership and a continuing writer, rejects a stale predecessor and
 observes the rebuilt Secondary replicate a subsequent write. [RA cases](../../crates/libs/fube-ra/tests/entity/storage_load/restart.rs)
 reject foreign peer claims and wrong source, epoch or replica lifetime.
 An interrupted configured transfer does not authorize another launch.
+
+### R5l. Interrupted Secondary peer rebinding
+
+A replacement can exit after profile admission but before both peer
+connections complete. The original supervisor can explicitly
+[re-fence that attempt](../../crates/tools/fube-cluster/src/restart/ra/refence.rs)
+only while the replica is absent, the original two-member configuration
+is unchanged and the processed drop and local deletion match. It requires
+the admitted app identity, the owned Node's exit and reap, and both
+process groups stopped. A live or fully rebound Node is not eligible.
+
+The supervisor records which survivor it is updating **before** sending
+`PeerUpdate`. It handles each survivor's route separately:
+
+| Last known route state | Required evidence |
+|---|---|
+| Previous incarnation retained | Its original NodeDown and the survivor's matching peer-down receipt. |
+| Update sent, result not yet consumed | The original survivor's exact update receipt. Missing or mismatched evidence blocks the fence; never resend the update to guess the result. |
+| Replacement installed | Retire its listener and connection and wait for the matching peer-down receipt, even if the replacement never dialed. |
+
+Only after the fence completes may a new operation reserve a higher
+incarnation. Each route advances from its own fenced predecessor. The
+catalog still identifies the last Node that reported the drop, not the
+last Node to attempt a connection. As in OpenSF `ra/FailoverUnit.cpp:4027–4046`,
+a locally deleted replica is omitted from the upload. It still counts for
+`NodeUp` presence. RA must complete the empty final exchange before accepting
+a new Idle. The original failed replica remains the only rebuild predecessor.
+
+The [process scenario](../../crates/tools/fube-cluster/src/tests/restart.rs)
+interrupts two successive attempts, first after one connection and then
+before consuming the second survivor's receipt. It rejects missing and
+stale evidence, resumes cancelled fence waits, preserves both `unknown`
+results and the survivor epoch, then explicitly rejoins and rebuilds.
 
 ## 9. Port sequence and evidence gates
 
@@ -882,7 +915,7 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 | R2. [RAP faults](#r2-rap-faults) | One-way `RAReportFault` reaches the live RA from the owned application session. Stateless and volatile Primary callbacks exercise Drop and Abort. | Persisted transient faults require Restart, not Drop. Keep persisted execution gated until Hosting/RAP reopen is qualified. |
 | R3. Replica lifecycle | [R3a](#r3a-missing-and-closed-getlsn) handles missing and closed `GetLSN` targets. [R3b](#r3b-closed-deactivate-and-replacement) and [R3c](#r3c-closed-activate-and-createreplica-retries) cover closed peer configuration and volatile Idle replacement races. [R3d](#r3d-primary-changes-during-creation-and-activation) covers volatile Idle Drop and pending I/S redirection. | Qualify persisted rebuild and broader in-flight membership changes separately. |
 | R4. Reconfiguration | Live swaps, failover, [R4a phase-0 abort](#r4a-phase-0-demotion-abort) and [R4b phase-1 data-loss reporting](#r4b-phase-1-data-loss-reporting). | General supersession, forced restart of unknown failover members and multi-survivor recovery after declared loss remain separate. |
-| R5. [Durable restart](#8-restart-protocol-and-safety-boundary) | [R5a](#r5a-local-store-load-and-fixups) loads committed entities. [R5b](#r5b-bound-restart-and-node-incarnation) reserves the incarnation. [R5c](#r5c-supervisor-fenced-startup-preparation) fences the old owners. [R5d](#r5d-reserved-stateless-rejoin) reconciles embedded stateless inventory. [R5e](#r5e-interrupted-stateless-handoff) retains ownership across cancelled waits. [R5f](#r5f-re-fencing-a-failed-replacement-child) re-fences failed pre-Hosting children. [R5g](#r5g-loss-after-hosting-release) covers a live-observed registered app. [R5h](#r5h-loss-before-live-app-observation) distinguishes withheld from issued launch permission. [R5i](#r5i-volatile-singleton-inventory) reconciles a lost volatile singleton. [R5j](#r5j-configured-secondary-inventory) qualifies 3/2 Secondary preparation. [R5k](#r5k-configured-secondary-rejoin-and-rebuild) rejoins and explicitly rebuilds it. | Next: qualify interrupted configured peer rebinding and re-fencing without replaying a launch or changing the survivor epoch. Separate FM, configured Primary loss and persisted RAP reopen remain separate. Never restore saved access or adopt an old host. |
+| R5. [Durable restart](#8-restart-protocol-and-safety-boundary) | [R5a](#r5a-local-store-load-and-fixups) loads committed entities. [R5b](#r5b-bound-restart-and-node-incarnation) reserves the incarnation. [R5c](#r5c-supervisor-fenced-startup-preparation) fences the old owners. [R5d](#r5d-reserved-stateless-rejoin) reconciles embedded stateless inventory. [R5e](#r5e-interrupted-stateless-handoff) retains ownership across cancelled waits. [R5f](#r5f-re-fencing-a-failed-replacement-child) re-fences failed pre-Hosting children. [R5g](#r5g-loss-after-hosting-release) covers a live-observed registered app. [R5h](#r5h-loss-before-live-app-observation) distinguishes withheld from issued launch permission. [R5i](#r5i-volatile-singleton-inventory) reconciles a lost volatile singleton. [R5j](#r5j-configured-secondary-inventory) qualifies 3/2 Secondary preparation. [R5k](#r5k-configured-secondary-rejoin-and-rebuild) rejoins and explicitly rebuilds it. [R5l](#r5l-interrupted-secondary-peer-rebinding) re-fences interrupted peer updates. | Next: qualify configured Primary loss against the surviving quorum's promotion and new Primary epoch before any replacement. Separate FM and persisted RAP reopen remain separate. Never restore saved access or adopt an old host. |
 | R6. Remaining RA dependencies | [Generation admission](../../crates/libs/fube-ra/src/generation.rs) excludes FMM. Upgrade, notification and operational handlers remain incomplete. | Qualify independent owner readiness, generations and uploads; application/fabric upgrade and cancellation with Hosting; partition notifications; client queries/faults, health and resource reporting. Test each RA endpoint against its own contract, not an FM implementation. |
 
 For each increment, port native state-machine cases with the same starting
