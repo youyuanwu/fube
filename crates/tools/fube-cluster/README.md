@@ -289,6 +289,14 @@ operation ID. Do not repeat `reconfigure_partition` or use
 `refence_ra_restart` for a completed rejoin. Step 3 still needs the
 original failed replica, not a replica ID reserved by an absent Node.
 
+If the [rejoined Node dies during Idle copy](../../../docs/cluster/RustRaPort.md#r5s-node-loss-during-idle-copy)
+in step 3, call `node_down` and save **this Idle's** predecessor. Submit
+`cancel_rebuild("cancel-copy", "build")`, where `"build"` is the pending
+rebuild operation ID. Wait for `"cancel-copy"` to complete. Then repeat
+steps 2 and 3 with new operation IDs and the Idle's predecessor. There
+is no new membership removal or `delete_cancelled_repair` on the dead
+Node. This path requires a known pending copy and both live survivors.
+
 If the [rebuilt Secondary fails after step 3 completes](../../../docs/cluster/RustRaPort.md#r5p-loss-of-a-rebuilt-secondary),
 call `node_down` and repeat all three steps with new operation IDs. Save
 the **new** predecessor for this failure. The previous replica no longer

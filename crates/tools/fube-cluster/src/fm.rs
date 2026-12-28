@@ -4937,13 +4937,17 @@ impl Ledger {
     }
 
     pub fn cancel_repair_build(&mut self, now: Instant) -> Result<RemoveReplica> {
-        let live = self.repair_members_live();
+        let ordinary = self.repair_members_live()
+            && self
+                .repair
+                .as_ref()
+                .is_some_and(|r| !r.uses_spare() && r.base.is_none());
+        if !ordinary {
+            self.fenced_restart_idle()?;
+        }
         let repair = self.repair.as_mut().ok_or("no repair build to cancel")?;
-        if !live
-            || repair.unknown
-            || repair.uses_spare()
+        if repair.unknown
             || repair.removal.is_some()
-            || repair.base.is_some()
             || repair.configuration.is_some()
             || repair.profile.is_none()
             || !repair.host_requested
@@ -4983,10 +4987,10 @@ impl Ledger {
 
     fn repair_removal_reply(&mut self, index: usize, body: RemoveReplicaReply) -> Result<()> {
         let primary = self.primary_index();
-        let repair = self.repair.as_mut().ok_or("unsolicited repair removal")?;
+        let repair = self.repair.as_ref().ok_or("unsolicited repair removal")?;
         let cancellation = repair
             .cancellation
-            .as_mut()
+            .as_ref()
             .ok_or("repair was not cancelled")?;
         let expected = &cancellation.body;
         if index != primary
@@ -5000,6 +5004,16 @@ impl Ledger {
         {
             return Ok(());
         }
+        let restart = if repair.base.is_some() {
+            // An unopened Idle can echo the request without RAP removal.
+            // It does not prove the destination had started this copy.
+            if body.replica == expected.replica {
+                return Ok(());
+            }
+            Some(self.fenced_restart_idle()?)
+        } else {
+            None
+        };
         let mut replica = expected.replica.clone();
         replica.state = NativeReplicaState::Dropped;
         replica.replication_endpoint = body.replica.replication_endpoint.clone();
@@ -5017,13 +5031,28 @@ impl Ledger {
             .edit_replica(&body.unit.id, &body.replica.node, |replica| {
                 replica.flags.pending_remove = false
             })?;
-        cancellation.reply = Some(body);
+        let repair = self.repair.as_mut().expect("validated repair");
+        repair
+            .cancellation
+            .as_mut()
+            .expect("validated cancellation")
+            .reply = Some(body);
+        if let Some(destination) = restart {
+            // Complete both operation owners before archiving this attempt.
+            self.refresh_scenario_operations();
+            self.repair_history
+                .push(self.repair.take().expect("cancelled restart"));
+            self.placements[destination].restart_inventory = None;
+        }
         Ok(())
     }
 
     pub fn delete_cancelled_repair(&mut self) -> Result<DeleteReplica> {
         let repair = self.repair.as_mut().ok_or("no repair to delete")?;
-        if repair.unknown || repair.cancellation.as_ref().is_none_or(|c| c.unknown) {
+        if repair.base.is_some()
+            || repair.unknown
+            || repair.cancellation.as_ref().is_none_or(|c| c.unknown)
+        {
             return Err("destination deletion requires the known cancelled repair owner".into());
         }
         let now = Instant::now();
@@ -6246,6 +6275,9 @@ impl Ledger {
         let primary = self.primary_index();
         if let Some(repair) = &mut self.repair {
             if index != primary
+                || self.placements.iter().any(|p| {
+                    p.launch.node == repair.build.body.replica.node && p.node_down.is_some()
+                })
                 || repair.unknown
                 || repair.build.cancelled
                 || repair.profile.is_none()

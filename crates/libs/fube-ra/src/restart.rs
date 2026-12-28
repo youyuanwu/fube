@@ -117,13 +117,16 @@ impl RestartProfile {
                     && owner.survivor_epoch.data_loss == body.unit.current.data_loss
                     && matches!(
                         (body.replica.current_role, delta),
-                        (
-                            NativeReplicaRole::None | NativeReplicaRole::Secondary,
-                            Some(1)
-                        ) | (
-                            NativeReplicaRole::None | NativeReplicaRole::Primary,
-                            Some(0x1_0000_0001)
-                        )
+                        // A removed, unadmitted Idle never changed membership.
+                        (NativeReplicaRole::None | NativeReplicaRole::Idle, Some(0))
+                            | (
+                                NativeReplicaRole::None | NativeReplicaRole::Secondary,
+                                Some(1)
+                            )
+                            | (
+                                NativeReplicaRole::None | NativeReplicaRole::Primary,
+                                Some(0x1_0000_0001)
+                            )
                     )
                     && owner.primary.id != owner.secondary.id
                     && [&owner.primary, &owner.secondary]

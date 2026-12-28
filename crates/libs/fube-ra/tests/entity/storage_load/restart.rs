@@ -227,7 +227,11 @@ async fn loaded_singleton_only_deletes_on_its_sent_roleless_drop() {
 
 #[tokio::test]
 async fn secondary_grant_binds_peers_and_only_the_reserved_new_idle() {
-    for role in [NativeReplicaRole::Secondary, NativeReplicaRole::Primary] {
+    for role in [
+        NativeReplicaRole::Idle,
+        NativeReplicaRole::Secondary,
+        NativeReplicaRole::Primary,
+    ] {
         check_secondary_grant(role).await;
     }
 }
@@ -252,10 +256,13 @@ async fn check_secondary_grant(role: NativeReplicaRole) {
     removal.configuration += 1;
     let mut promotion = old_epoch;
     promotion.configuration += 0x1_0000_0001;
-    let (survivor_epoch, wrong_epoch) = if role == NativeReplicaRole::Primary {
-        (promotion, removal)
-    } else {
-        (removal, promotion)
+    let (survivor_epoch, wrong_epoch) = match role {
+        NativeReplicaRole::Idle => {
+            saved.body.replica.state = NativeReplicaState::InBuild;
+            (old_epoch, removal)
+        }
+        NativeReplicaRole::Primary => (promotion, removal),
+        _ => (removal, promotion),
     };
     insert(&store, record(saved)).await;
     store.close().await.unwrap();

@@ -574,6 +574,183 @@ async fn lose_rebuilt_secondary(
 }
 
 #[tokio::test]
+async fn sqlite_ra_lost_idle_requires_primary_removal_before_another_copy() {
+    let fixture = Fixture::new("sqlite-ra-lost-copy");
+    let mut config = fixture.config();
+    config.profile = ServiceProfile::Stateful {
+        target: 3,
+        minimum: 2,
+    };
+    config.app = support::binary("hosting-local-app", "FUBE_CLUSTER_STATEFUL_APP");
+    let mut cluster = Cluster::new(config).unwrap();
+    cluster.start_with_ra_store().await.unwrap();
+    let mut release = None;
+    let result = peer_idle_catch(Box::pin(async {
+        let partition = cluster.children[0].launch.partition.clone();
+        let budget = Duration::from_secs(30);
+        cluster.create_partition("create", &partition, 1).await?;
+        cluster.wait_operation("create", budget).await?;
+        let writer = cluster.ledger.placements[0].endpoint.clone().unwrap();
+        until(&mut cluster, |_| {
+            data_contact(&writer, b"read\n").starts_with("OK ")
+        })
+        .await;
+        assert!(data_contact(&writer, b"write\n").contains("committed=1"));
+        let original = replica_ref(&cluster.ledger, 2);
+        cluster.kill_node("kill", 3).await?;
+        cluster.node_down(3).await?;
+        cluster
+            .reconfigure_partition("remove", &partition, original.clone())
+            .await?;
+        cluster.wait_operation("remove", budget).await?;
+        let survivors = cluster.ledger.current_membership()?;
+        cluster.prepare_ra_restart(3).await?;
+        cluster.restart_node_infrastructure(3).await?;
+        let work = cluster.ledger.placements[0]
+            .profile
+            .as_ref()
+            .unwrap()
+            .runtime_root
+            .join("deployment/HostingLocalStatefulApp_App1/work");
+        fs::write(work.join("local-copy-state.block"), b"hold copy").map_err(err)?;
+        release = Some(work.join("local-copy-state.release"));
+        cluster
+            .rebuild_replica("build", &partition, original.clone(), 3)
+            .await?;
+        until(&mut cluster, |_| {
+            work.join("local-copy-state.held").exists()
+        })
+        .await;
+        let idle = replica_ref(&cluster.ledger, 2);
+        let build = cluster.ledger.repair.as_ref().unwrap().build.body.clone();
+        assert!(cluster.cancel_rebuild("live", "build").await.is_err());
+        cluster.kill_node("kill-idle", 3).await?;
+        cluster.node_down(3).await?;
+        assert_eq!(cluster.ledger.current_membership()?, survivors);
+        assert!(cluster.prepare_ra_restart(3).await.is_err());
+        assert!(cluster
+            .rebuild_replica("early", &partition, idle.clone(), 3)
+            .await
+            .is_err());
+        let mut missing = cluster.ledger.clone();
+        missing.placements[1].link_alive = false;
+        assert!(missing.cancel_repair_build(Instant::now()).is_err());
+        assert!(cluster
+            .ledger
+            .idle_retry(0, Instant::now() + Duration::from_secs(11))
+            .is_none());
+        let cancelling = cluster.cancel_rebuild("cancel", "build").await?;
+        assert_eq!(cancelling["state"], "pending");
+        assert!(cluster.prepare_ra_restart(3).await.is_err());
+        // The first RAP remove can only cancel the running provider stream.
+        observe_without_fm_scan(&cluster, |_| work.join("local-copy-state.retired").exists())
+            .await?;
+        let retry_at = Instant::now() + Duration::from_secs(11);
+        let retry = cluster
+            .ledger
+            .idle_removal_retry(0, retry_at)
+            .ok_or("missing remove after copy cancellation")?;
+        assert_eq!(retry, build);
+        cluster.send_idle_removal(&retry).await?;
+        let deadline = Instant::now() + budget;
+        let removed = loop {
+            let incoming = cluster.children[0]
+                .link
+                .as_ref()
+                .unwrap()
+                .receive(deadline)
+                .await?
+                .ok_or("missing Primary removal reply")?;
+            if incoming.action()? == "RemoveReplicaReply" {
+                break decode_remove_replica_reply(&incoming.message)
+                    .map_err(err)?
+                    .0;
+            }
+            cluster.receive_message(0, incoming).await?;
+        };
+        assert_eq!(
+            fs::read_to_string(work.join("local-copy-state.retired")).map_err(err)?,
+            "cancelled"
+        );
+        let mut stale = removed.clone();
+        stale.replica.instance -= 1;
+        cluster.ledger.idle_removal_reply(0, stale)?;
+        cluster.ledger.idle_removal_reply(1, removed.clone())?;
+        let mut unopened = removed;
+        unopened.replica = build.replica.clone();
+        cluster.ledger.idle_removal_reply(0, unopened)?;
+        let mut late = build.replica.clone();
+        late.state = NativeReplicaState::Ready;
+        late.replication_endpoint = "127.0.0.1:23460".into();
+        cluster.ledger.idle_reply(
+            0,
+            AddReplicaReply {
+                unit: build.unit.clone(),
+                replica: late,
+                error: 0,
+            },
+        )?;
+        assert_eq!(cluster.ledger.repair_status()["built"], false);
+        assert_eq!(cluster.ledger.repair_status()["pending_remove"], true);
+        assert_eq!(cluster.cancel_rebuild("cancel", "build").await?, cancelling);
+        assert!(cluster.prepare_ra_restart(3).await.is_err());
+        let retry = cluster
+            .ledger
+            .idle_removal_retry(0, retry_at + Duration::from_secs(11))
+            .ok_or("missing pending Idle removal retry")?;
+        assert_eq!(retry, build);
+        cluster.send_idle_removal(&retry).await?;
+        let cancelled = cluster.wait_operation("cancel", budget).await?;
+        assert_eq!(cancelled["state"], "complete");
+        assert_eq!(cluster.ledger.result("build")["state"], "cancelled");
+        let mut unproved = cluster.ledger.clone();
+        unproved.repair_history.pop();
+        assert!(unproved.configured_restart_predecessor(2).is_err());
+        fs::remove_file(work.join("local-copy-state.block")).map_err(err)?;
+        assert_eq!(cluster.ledger.current_membership()?, survivors);
+        assert!(data_contact(&writer, b"write 2\n").contains("committed=2"));
+        let model = cluster.prepare_ra_restart(3).await?;
+        let (slot, deleted) = model.inspect_volatile_tombstone().map_err(err)?.unwrap();
+        assert!(!deleted);
+        assert_eq!(slot.replica.id, idle.replica);
+        assert_eq!(slot.unit, survivors.unit);
+        cluster.restart_node_infrastructure(3).await?;
+        assert_eq!(cluster.ledger.current_membership()?, survivors);
+        assert!(cluster
+            .rebuild_replica("stale", &partition, original, 3)
+            .await
+            .is_err());
+        cluster
+            .rebuild_replica("again", &partition, idle, 3)
+            .await?;
+        cluster.wait_operation("again", budget).await?;
+        assert_eq!(cluster.cancel_rebuild("cancel", "build").await?, cancelled);
+        assert_eq!(cluster.ledger.current_membership()?.replicas.0.len(), 3);
+        until(&mut cluster, |c| {
+            c.status()["nodes"][2]["retained_work"]["app_observation"]["idle_data"]["provider"]
+                ["last"]
+                == 2
+        })
+        .await;
+        assert!(data_contact(&writer, b"write 3\n").contains("committed=3"));
+        until(&mut cluster, |c| {
+            c.status()["nodes"][2]["retained_work"]["app_observation"]["idle_data"]["provider"]
+                ["last"]
+                == 3
+        })
+        .await;
+        Ok::<(), String>(())
+    }))
+    .await;
+    if let Some(path) = release {
+        let _ = fs::write(path, b"release copy");
+    }
+    let cleanup = cluster.shutdown().await;
+    result.unwrap().unwrap();
+    assert_eq!(cleanup["clean"], true, "{cleanup}");
+}
+
+#[tokio::test]
 async fn sqlite_ra_rejoined_node_can_fail_again_before_explicit_rebuild() {
     for lost in [0, 2] {
         let node = (lost + 1) as u8;

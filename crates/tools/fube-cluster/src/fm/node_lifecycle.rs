@@ -48,8 +48,15 @@ impl RestartInventory {
         let retained = prior.filter(|inventory| {
             inventory.interrupted || (inventory.peers_bound && failure.body.is_none())
         });
-        let expected_deleted =
-            retained.map_or(failure.desired == Desired::Absent, |prior| prior.deleted);
+        // A failed Idle is absent from membership, not deleted from SQLite.
+        let lost_idle = failure
+            .body
+            .as_ref()
+            .is_some_and(|body| body.replica.current_role == NativeReplicaRole::Idle);
+        let expected_deleted = retained
+            .map_or(failure.desired == Desired::Absent && !lost_idle, |prior| {
+                prior.deleted
+            });
         let previous = failure
             .body
             .as_ref()
@@ -572,6 +579,29 @@ impl Ledger {
             placement.delete_op.clone(),
             control,
         ];
+        // A lost volatile Idle never voted. Retire it from the Primary's
+        // replicator, not by starting a membership reconfiguration.
+        if let Some(body) = failure.body.as_ref().filter(|body| {
+            placement.restart_inventory.is_some()
+                && affects_membership == Some(false)
+                && body.replica.current_role == NativeReplicaRole::Idle
+                && self.repair.as_ref().is_some_and(|repair| {
+                    repair.configuration.is_none()
+                        && repair.build.reply.is_none()
+                        && *body == &repair.build.body
+                })
+                && self
+                    .catalog
+                    .replica(&body.unit.id, &body.replica.node)
+                    .is_some_and(|record| record.description == body.replica)
+        }) {
+            self.catalog
+                .edit_replica(&body.unit.id, &body.replica.node, |record| {
+                    record.description = dropped_replica(&body.replica);
+                    record.flags.pending_remove = true;
+                    record.flags.to_be_dropped_by_fm = true;
+                })?;
+        }
         self.node_failures.push(failure);
         for operation in operations.into_iter().flatten() {
             self.complete(
@@ -596,6 +626,57 @@ impl Ledger {
             repair.unknown = true;
         }
         Ok(None)
+    }
+
+    pub(super) fn fenced_restart_idle(&self) -> Result<usize> {
+        let repair = self.repair.as_ref().ok_or("no restart build")?;
+        let index = self
+            .repair_destination_index()
+            .ok_or("missing restart destination")?;
+        let target = &self.placements[index];
+        let inventory = target
+            .restart_inventory
+            .as_ref()
+            .ok_or("not a SQLite rejoin")?;
+        let build = &repair.build.body;
+        let current = self.current_membership()?;
+        if !target.launch.profile.configured_inventory()
+            || !inventory.peers_bound
+            || inventory.catalog_node != build.replica.node
+            || inventory.survivors.as_deref() != Some(&current)
+            || current.unit != build.unit
+            || current.service != build.service
+            || !self.healthy_transfer_members(&current.replicas.0)
+            || self.generation_pending()
+            || repair.unknown
+            || repair.base.is_none()
+            || repair.configuration.is_some()
+            || repair.build.reply.is_some()
+            || repair.profile != target.profile
+            || build.replica.current_role != NativeReplicaRole::Idle
+            || build.replica.state != NativeReplicaState::InBuild
+            || target.link_alive
+            || target.observed != Observed::Down
+            || !self.node_failures.iter().any(|failure| {
+                failure.index == index
+                    && Some(&failure.receipt) == target.node_down.as_ref()
+                    && failure.receipt.node == build.replica.node
+                    && failure.body.as_ref() == Some(build)
+                    && failure.replacement.is_none()
+            })
+            || self
+                .catalog
+                .replica(&build.unit.id, &build.replica.node)
+                .is_none_or(|r| {
+                    r.description != dropped_replica(&build.replica)
+                        || !r.flags.pending_remove
+                        || !r.flags.to_be_dropped_by_fm
+                        || r.flags.deleted
+                })
+        {
+            return Err("restart cancellation requires the exact fenced unadmitted Idle".into());
+        }
+        Ok(index)
     }
 
     pub(crate) fn reconfigure_node_down(
@@ -729,8 +810,8 @@ impl Ledger {
         Ok(body)
     }
 
-    /// The failed replica's store predates its removal. Match the exact
-    /// NodeDown transition, including both surviving votes on promotion.
+    /// Match the exact member removal or the completed cancellation of a
+    /// non-voting Idle at the unchanged survivor epoch.
     pub(crate) fn configured_restart_predecessor(&self, index: usize) -> Result<&AddInstance> {
         let placement = self
             .placements
@@ -770,7 +851,14 @@ impl Ledger {
             None => failure,
         };
         let old = origin.body.as_ref().ok_or("no failed configured replica")?;
-        let promotion = old.replica.current_role == NativeReplicaRole::Primary;
+        let idle = old.replica.current_role == NativeReplicaRole::Idle;
+        let valid_loss = if idle {
+            origin.desired == Desired::Absent && old.replica.state == NativeReplicaState::InBuild
+        } else {
+            origin.desired == Desired::Running
+                && old.replica.current_role.is_active()
+                && old.replica.state == NativeReplicaState::Ready
+        };
         if self.placements.len() != 3
             || !placement.launch.profile.configured_inventory()
             || self.repair.is_some()
@@ -778,12 +866,10 @@ impl Ledger {
             || self.generation_pending()
             || failure.replacement.is_some()
             || failure.recovery_error.is_some()
-            || origin.desired != Desired::Running
+            || !valid_loss
             || old.replica.node != origin.receipt.node
-            || !old.replica.current_role.is_active()
             || old.replica.previous_role != NativeReplicaRole::None
             || !old.replica.up
-            || old.replica.state != NativeReplicaState::Ready
             || !old.service.stateful
             || old.service.persisted
             || old.service.group
@@ -807,31 +893,45 @@ impl Ledger {
             .filter(|r| r.error == 0)
             .ok_or("inventory waits for survivor reconfiguration completion")?;
         let request = &removal.body.configuration;
+        let promotion = primary_failover_configuration(request);
         let mut unit = old.unit.clone();
-        unit.previous = old.unit.current;
-        unit.current = node_down_epoch(old.unit.current, promotion)?;
-        let mut lost = old.replica.clone();
-        lost.previous_role = lost.current_role;
-        lost.current_role = NativeReplicaRole::None;
-        lost.up = false;
-        lost.state = NativeReplicaState::Dropped;
-        lost.first_lsn = -1;
-        lost.last_lsn = -1;
-        if request.unit != unit
-            || request.service != old.service
-            || request.replicas.0.len() != 3
-            || !request.replicas.0.contains(&lost)
-        {
-            return Err("failed replica does not match the removal epoch or lifetime".into());
-        }
-        unit.previous = Epoch::default();
+        let mut lost = if idle {
+            // The previous member removal still owns the survivor epoch. Only
+            // the exact completed Primary removal retires this later Idle.
+            if !self.repair_history.last().is_some_and(|repair| {
+                !repair.unknown
+                    && repair.build.cancelled
+                    && repair.build.body == *old
+                    && repair.replicator_removed()
+                    && repair.configuration.is_none()
+                    && repair.base.as_ref().and_then(|base| base.reply.as_ref()) == Some(reply)
+            }) {
+                return Err("Idle inventory requires completed Primary removal".into());
+            }
+            dropped_replica(&old.replica)
+        } else {
+            unit.previous = old.unit.current;
+            unit.current = node_down_epoch(old.unit.current, promotion)?;
+            let mut lost = old.replica.clone();
+            lost.previous_role = lost.current_role;
+            lost.current_role = NativeReplicaRole::None;
+            lost.up = false;
+            lost.state = NativeReplicaState::Dropped;
+            lost.first_lsn = -1;
+            lost.last_lsn = -1;
+            if request.unit != unit || !request.replicas.0.contains(&lost) {
+                return Err("failed replica does not match the removal epoch or lifetime".into());
+            }
+            unit.previous = Epoch::default();
+            lost.previous_role = NativeReplicaRole::None;
+            lost
+        };
         let current = self.current_membership()?;
         let retired_node = retained.map_or(&proof.node, |i| &i.predecessor);
         let retired = self
             .catalog
             .replica(&unit.id, retired_node)
             .ok_or("missing retired configured replica")?;
-        lost.previous_role = NativeReplicaRole::None;
         if let Some(inventory) = retained {
             if inventory.deleted {
                 inventory.check_configured_drop(&self.catalog)?;
@@ -841,11 +941,14 @@ impl Ledger {
                 lost.node = inventory.predecessor.clone();
             }
         }
-        if reply.unit != unit
+        if request.service != old.service
+            || request.replicas.0.len() != 3
+            || reply.unit != unit
             || current.unit != unit
             || current.service != old.service
             || retired.description != lost
             || !retired.flags.to_be_dropped_by_fm
+            || retired.flags.pending_remove
             || current.replicas.0.len() != 2
             || reply.replicas.0.len() != 2
             || !self.healthy_transfer_members(&current.replicas.0)
@@ -1054,6 +1157,9 @@ impl Ledger {
             .as_ref()
             .is_some_and(|r| r.build.body.replica.node == target.launch.node)
         {
+            if target.node_down.is_some() {
+                return Err("a fenced repair destination cannot own a new rebuild".into());
+            }
             return Ok(false);
         }
         let failure = self
