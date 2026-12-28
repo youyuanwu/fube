@@ -34,8 +34,24 @@ impl ServiceProfile {
 
 impl Launch {
     pub(crate) fn restart_session(&self) -> Result<RestartSession> {
+        let profile = if self.profile.secondary_inventory() {
+            let [primary, secondary] = self.peers.as_slice() else {
+                return Err("Secondary restart requires two original peers".into());
+            };
+            if self.placement == 1 {
+                return Err("configured Primary restart is not supported".into());
+            }
+            RestartProfile::VolatileSecondary(fube_ra::entity::SecondaryRestart {
+                primary: primary.node.clone(),
+                secondary: secondary.node.clone(),
+                replica: self.replica,
+                instance: self.incarnation,
+            })
+        } else {
+            self.profile.restart_profile()?
+        };
         Ok(RestartSession {
-            profile: self.profile.restart_profile()?,
+            profile,
             id: uuid::Uuid::parse_str(&self.session).map_err(err)?.as_u128(),
         })
     }
@@ -62,7 +78,7 @@ type Loaded = Result<(Store, StandbyDiscovery)>;
 
 struct Completion {
     manager: Manager,
-    process: Option<OwnedApp>,
+    processes: Vec<Option<OwnedApp>>,
     loaded: Box<Loaded>,
     outcome: Result<Value>,
 }
@@ -413,8 +429,11 @@ impl Cluster {
         }
         let index = self.node_index(node)?;
         let (original, _) = self.fenced_ra_owner(index)?;
+        let original = original.clone();
         if original.profile.secondary_inventory() {
-            return Err("configured SQLite Secondary inventory is inspection-only".into());
+            self.manager.ledger.secondary_restart_predecessor(index)?;
+            self.manager
+                .verify_secondary_survivors(index, &mut self.processes)?;
         }
         let policy = self
             .manager
@@ -465,15 +484,21 @@ impl Cluster {
             })
             .ok_or("missing confirmed RA predecessor")?;
         let session = launch.restart_session()?;
-        let inventory = crate::fm::RestartInventory::new(
+        let mut inventory = crate::fm::RestartInventory::new(
             failure,
             self.manager.ledger.placements[index]
                 .restart_inventory
                 .as_ref(),
             &launch,
-            model.volatile_tombstone(session.profile).map_err(err)?,
+            model
+                .volatile_tombstone(session.profile.clone())
+                .map_err(err)?,
         )?;
+        if launch.profile.secondary_inventory() {
+            inventory.bind_survivors(&launch, self.manager.ledger.current_membership()?)?;
+        }
         inventory.validate_predecessor(&self.manager.ledger.catalog)?;
+        let fencing = failure.receipt.clone();
         if stores.transferring.contains(&index) {
             return Err("restart reservation already handed off".into());
         }
@@ -486,7 +511,7 @@ impl Cluster {
             }),
         );
         let mut manager = self.manager.take_for_ra_restart()?;
-        let mut process = self.processes[index].take();
+        let mut processes = std::mem::take(&mut self.processes);
         let Some(Load::Finished(mut loaded)) = stores.loads.remove(&index) else {
             unreachable!()
         };
@@ -498,18 +523,57 @@ impl Cluster {
                 if !store.close().await.map_err(err)?.is_clean() {
                     return Err("RA store handoff did not drain cleanly".into());
                 }
+                if original.profile.secondary_inventory() {
+                    manager.verify_secondary_survivors(index, &mut processes)?;
+                }
                 manager
                     .install_restart(index, launch, Some(inventory))
                     .await?;
-                process.take();
-                Self::spawn_owned(&mut manager, &mut process, None, &executable, index, true)
+                processes[index].take();
+                Self::spawn_owned(
+                    &mut manager,
+                    &mut processes[index],
+                    None,
+                    &executable,
+                    index,
+                    true,
+                )
+                .await?;
+                if original.profile.secondary_inventory() {
+                    rebind_node_peers(
+                        &mut manager,
+                        &mut processes,
+                        None,
+                        &[],
+                        index,
+                        &original,
+                        &fencing,
+                    )
                     .await?;
+                    manager.check_update_admission()?;
+                    for (i, child) in manager.children.iter().enumerate() {
+                        let owner = processes[i].as_mut().ok_or("missing rebound Node owner")?;
+                        owner.check_alive().map_err(err)?;
+                        if owner.pid() != child.node_pid
+                            || child.link.as_ref().is_none_or(|link| !link.is_live())
+                            || !manager.ledger.placements[i].link_alive
+                        {
+                            return Err("Node session lost during Secondary peer binding".into());
+                        }
+                    }
+                    let current = manager.ledger.current_membership()?;
+                    let slot = &mut manager.ledger.placements[index];
+                    slot.restart_inventory
+                        .as_mut()
+                        .ok_or("missing Secondary inventory")?
+                        .finish_peer_binding(&current)?;
+                }
                 manager.finish_node_infrastructure(index)
             }
             .await;
             Completion {
                 manager,
-                process,
+                processes,
                 loaded,
                 outcome,
             }
@@ -543,7 +607,7 @@ impl Cluster {
             index, op, refence, ..
         } = self.ra_restart.take().expect("completed RA restart");
         self.manager = completion.manager;
-        self.processes[index] = completion.process;
+        self.processes = completion.processes;
         let stores = self.ra_stores.as_mut().expect("SQLite RA");
         if completion.outcome.is_ok() {
             stores.transferring.remove(&index);

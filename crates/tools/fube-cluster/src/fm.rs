@@ -759,7 +759,7 @@ impl Ledger {
         Ok(body)
     }
 
-    fn current_membership(&self) -> Result<Configuration> {
+    pub(crate) fn current_membership(&self) -> Result<Configuration> {
         let id = self.placements[0].observed_body()?.unit.id;
         self.catalog
             .configuration(&id)

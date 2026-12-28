@@ -659,8 +659,16 @@ impl Cluster {
             write_json(&launch.directory.join("launch.json"), &launch)?;
         }
         self.spawn(index).await?;
-        self.rebind_node_peers(index, &predecessor, &fencing)
-            .await?;
+        rebind_node_peers(
+            &mut self.manager,
+            &mut self.processes,
+            self.remote.as_mut(),
+            &self.fenced_nodes,
+            index,
+            &predecessor,
+            &fencing,
+        )
+        .await?;
         if !restore {
             self.finish_node_infrastructure(index).await
         } else if let Some(remote) = &mut self.remote {
@@ -669,98 +677,135 @@ impl Cluster {
             self.manager.finish_node_restart(index).await
         }
     }
+}
 
-    async fn rebind_node_peers(
-        &mut self,
-        index: usize,
-        predecessor: &Launch,
-        fencing: &NodeDownReceipt,
-    ) -> Result<()> {
-        let replacement = self.manager.children[index].launch.clone();
-        for survivor in 0..self.manager.children.len() {
-            if survivor == index {
-                continue;
+async fn rebind_node_peers(
+    manager: &mut Manager,
+    processes: &mut [Option<fube_local_host::process::OwnedApp>],
+    mut remote: Option<&mut crate::management::Client>,
+    fenced_nodes: &[NodeDownReceipt],
+    index: usize,
+    predecessor: &Launch,
+    fencing: &NodeDownReceipt,
+) -> Result<()> {
+    let replacement = manager.children[index].launch.clone();
+    let recovered = manager.ledger.placements[index].restart_inventory.is_some();
+    for survivor in 0..manager.children.len() {
+        if survivor == index {
+            continue;
+        }
+        let local = manager.children[survivor].launch.clone();
+        if fenced_nodes.iter().any(|proof| proof.node == local.node) {
+            continue;
+        }
+        let Some(slot) = local
+            .peers
+            .iter()
+            .position(|peer| peer.node.id == predecessor.node.id)
+        else {
+            if recovered {
+                return Err("survivor is missing the retired Secondary route".into());
             }
-            let local = self.manager.children[survivor].launch.clone();
-            if self
-                .fenced_nodes
-                .iter()
-                .any(|proof| proof.node == local.node)
-            {
-                continue;
+            continue;
+        };
+        if recovered
+            && (local.peers[slot].node != predecessor.node
+                || local.peers[slot].session != predecessor.session)
+        {
+            return Err("survivor no longer owns the fenced Secondary route".into());
+        }
+        let peer = Peer {
+            node: replacement.node.clone(),
+            session: replacement.session.clone(),
+            partition: replacement.partition.clone(),
+            replica: replacement.replica,
+            incarnation: replacement.incarnation,
+        };
+        let update = PeerUpdate {
+            deployment: local.deployment.clone(),
+            session: local.session.clone(),
+            previous: local.peers[slot].clone(),
+            replacement: peer.clone(),
+            fencing: fencing.clone(),
+        };
+        let name = format!("peer-update-{slot}-{}", replacement.node.instance);
+        write_json(&local.directory.join(format!("{name}.json")), &update)?;
+        process_control::send(
+            processes[survivor]
+                .as_mut()
+                .ok_or("missing surviving Node owner")?,
+            &local,
+            NodeControl::PeerUpdate {
+                slot,
+                instance: replacement.node.instance,
+            },
+        )?;
+        let until = Instant::now() + Duration::from_secs(10);
+        let path = local.directory.join(format!("{name}-ready.json"));
+        while !path.try_exists().map_err(err)? {
+            if let Some(remote) = remote.as_mut() {
+                let _ = remote.request(Operation::Status).await;
+            } else {
+                manager.drive().await;
             }
-            let Some(slot) = local
-                .peers
-                .iter()
-                .position(|peer| peer.node.id == predecessor.node.id)
-            else {
-                continue;
-            };
-            let peer = Peer {
-                node: replacement.node.clone(),
-                session: replacement.session.clone(),
-                partition: replacement.partition.clone(),
-                replica: replacement.replica,
-                incarnation: replacement.incarnation,
-            };
-            let update = PeerUpdate {
-                deployment: local.deployment.clone(),
-                session: local.session.clone(),
-                previous: local.peers[slot].clone(),
-                replacement: peer.clone(),
-                fencing: fencing.clone(),
-            };
-            let name = format!("peer-update-{slot}-{}", replacement.node.instance);
-            write_json(&local.directory.join(format!("{name}.json")), &update)?;
-            process_control::send(
-                self.processes[survivor]
-                    .as_mut()
-                    .ok_or("missing surviving Node owner")?,
-                &local,
-                NodeControl::PeerUpdate {
-                    slot,
-                    instance: replacement.node.instance,
-                },
-            )?;
-            let until = Instant::now() + Duration::from_secs(10);
-            let path = local.directory.join(format!("{name}-ready.json"));
+            if Instant::now() >= until {
+                return Err("surviving Node did not admit the peer incarnation update".into());
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let receipt: PeerUpdateReceipt = read_json(&path)?;
+        if receipt.deployment != local.deployment
+            || receipt.session != local.session
+            || receipt.node_pid != manager.children[survivor].node_pid
+            || receipt.previous != predecessor.node
+            || receipt.replacement != replacement.node
+            || !receipt.address.ip().is_loopback()
+            || receipt.address.port() == 0
+        {
+            return Err("peer replacement receipt is not from the original surviving owner".into());
+        }
+        manager.children[survivor].launch.peers[slot] = peer;
+        let outgoing = replacement
+            .peers
+            .iter()
+            .position(|peer| peer.node == local.node)
+            .ok_or("restarted Node is missing the current survivor binding")?;
+        process_control::send(
+            processes[index]
+                .as_mut()
+                .ok_or("missing restarted Node owner")?,
+            &replacement,
+            NodeControl::DialPeer {
+                slot: outgoing,
+                address: receipt.address,
+            },
+        )?;
+        if recovered {
+            let path = replacement
+                .directory
+                .join(format!("peer-connected-{outgoing}.json"));
             while !path.try_exists().map_err(err)? {
-                self.drive().await;
+                processes[index]
+                    .as_mut()
+                    .ok_or("missing restarted Node")?
+                    .check_alive()
+                    .map_err(err)?;
+                manager.drive().await;
                 if Instant::now() >= until {
-                    return Err("surviving Node did not admit the peer incarnation update".into());
+                    return Err("restarted Secondary did not confirm the peer connection".into());
                 }
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
-            let receipt: PeerUpdateReceipt = read_json(&path)?;
-            if receipt.deployment != local.deployment
-                || receipt.session != local.session
-                || receipt.node_pid != self.manager.children[survivor].node_pid
-                || receipt.previous != predecessor.node
-                || receipt.replacement != replacement.node
-                || !receipt.address.ip().is_loopback()
-                || receipt.address.port() == 0
+            let connected: PeerDialReceipt = read_json(&path)?;
+            if connected.deployment != replacement.deployment
+                || connected.session != replacement.session
+                || connected.node_pid != manager.children[index].node_pid
+                || connected.peer != local.node
+                || connected.address != receipt.address
             {
-                return Err(
-                    "peer replacement receipt is not from the original surviving owner".into(),
-                );
+                return Err("foreign Secondary peer connection receipt".into());
             }
-            self.manager.children[survivor].launch.peers[slot] = peer;
-            let outgoing = replacement
-                .peers
-                .iter()
-                .position(|peer| peer.node == local.node)
-                .ok_or("restarted Node is missing the current survivor binding")?;
-            process_control::send(
-                self.processes[index]
-                    .as_mut()
-                    .ok_or("missing restarted Node owner")?,
-                &replacement,
-                NodeControl::DialPeer {
-                    slot: outgoing,
-                    address: receipt.address,
-                },
-            )?;
         }
-        Ok(())
     }
+    Ok(())
 }

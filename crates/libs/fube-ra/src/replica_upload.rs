@@ -363,7 +363,10 @@ impl Executor {
                 ));
             }
             if !state.local_deleted {
-                if state.body.service.stateful && !state.fm_primary && !state.peer_terminal_report()
+                if state.body.service.stateful
+                    && !state.fm_primary
+                    && !state.peer_terminal_report()
+                    && state.recovered_secondary.is_none()
                 {
                     return Err(Failure::Unsupported("unowned stateful startup report"));
                 }

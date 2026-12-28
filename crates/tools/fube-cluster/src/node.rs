@@ -111,7 +111,7 @@ async fn run_owned(launch: &mut Launch) -> Result<()> {
         .ok_or("owner vanished before admission")?;
     let mut durable = match admission {
         NodeControl::Admit {} => None,
-        NodeControl::ResumeSqliteRa {} if launch.profile.restart_profile().is_ok() => None,
+        NodeControl::ResumeSqliteRa {} if launch.restart_session().is_ok() => None,
         NodeControl::AdmitSqliteRa {}
             if launch.profile.restart_profile().is_ok() || launch.profile.secondary_inventory() =>
         {
@@ -375,7 +375,24 @@ async fn run_owned(launch: &mut Launch) -> Result<()> {
                                     connection.dialed = true;
                                     peer_listeners[slot].take();
                                     match dial_peer_target(&mut targets, &launch.peers[slot], address).await {
-                                        Ok(link) => connection.link = Some(link),
+                                        Ok(link) => {
+                                            connection.link = Some(link);
+                                            if matches!(admission, NodeControl::ResumeSqliteRa {}) {
+                                                if let Err(error) = write_json(
+                                                    &launch.directory.join(format!("peer-connected-{slot}.json")),
+                                                    &PeerDialReceipt {
+                                                        deployment: launch.deployment.clone(),
+                                                        session: launch.session.clone(),
+                                                        node_pid: std::process::id(),
+                                                        peer: launch.peers[slot].node.clone(),
+                                                        address,
+                                                    },
+                                                ) {
+                                                    failure = Some(error);
+                                                    break;
+                                                }
+                                            }
+                                        }
                                         Err(error) => adapter.record_peer_error(error),
                                     }
                                 }

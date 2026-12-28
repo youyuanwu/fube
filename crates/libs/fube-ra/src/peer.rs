@@ -7,6 +7,9 @@ pub(super) fn lost_replica_replacement(
     source: &NodeInstance,
     history: &ReplicaDeactivationInfo,
 ) -> bool {
+    if old.recovered_secondary.is_some() {
+        return old.accepts_secondary_rebuild(body, source, history);
+    }
     let completed = reconfiguration::completed_configuration(old);
     let active = old
         .reconfiguration
@@ -158,6 +161,46 @@ pub struct PeerCreation {
 }
 
 impl EntityState {
+    /// The old Node was fenced before handoff. Only the new Idle named by
+    /// that handoff can replace the historical drop at the removal epoch.
+    pub fn accepts_secondary_rebuild(
+        &self,
+        body: &AddInstance,
+        source: &NodeInstance,
+        history: &ReplicaDeactivationInfo,
+    ) -> bool {
+        let Some(owner) = &self.recovered_secondary else {
+            return false;
+        };
+        let mut unit = self.body.unit.clone();
+        let Some(next) = unit.current.configuration.checked_add(1) else {
+            return false;
+        };
+        unit.current.configuration = next;
+        self.phase == Phase::Closed
+            && self.local_deleted
+            && self.cleanup_pending
+            && self.fm_stage == FmStage::None
+            && self.runtime.is_none()
+            && self.usage.is_none()
+            && self.registration_lookups.is_empty()
+            && !self.fm_primary
+            && self.peer_creation.is_none()
+            && owner.primary == *source
+            && body.unit == unit
+            && body.service == self.body.service
+            && body.replica.node == self.body.replica.node
+            && body.replica.id == owner.replica
+            && body.replica.instance == owner.instance
+            && body.replica.current_role == NativeReplicaRole::Idle
+            && body.replica.previous_role == NativeReplicaRole::None
+            && body.replica.state == NativeReplicaState::InBuild
+            && body.replica.up
+            && history.catchup_lsn >= 0
+            && history.epoch.primary() == unit.current.primary()
+            && !unit.current.older_than(history.epoch)
+    }
+
     fn update_remote_configuration(&mut self, replica: Replica) {
         let configuration = self.configuration.get_or_insert_with(|| Configuration {
             unit: self.body.unit.clone(),

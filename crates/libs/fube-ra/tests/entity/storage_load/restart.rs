@@ -138,7 +138,7 @@ async fn empty_handoff_binds_the_profile_even_without_an_ft() {
         profile: RestartProfile::VolatileSingleton,
         id: 15,
     };
-    model.stage_volatile_restart(session).await.unwrap();
+    model.stage_volatile_restart(session.clone()).await.unwrap();
     store.close().await.unwrap();
     assert!(current
         .claim_stateless(&path, session.id, Settings::default())
@@ -174,7 +174,7 @@ async fn loaded_singleton_only_deletes_on_its_sent_roleless_drop() {
         id: 15,
     };
     current.local = model.local_node().clone();
-    model.stage_volatile_restart(session).await.unwrap();
+    model.stage_volatile_restart(session.clone()).await.unwrap();
     store.close().await.unwrap();
     let (store, mut executor) = current
         .claim_volatile(&path, session, Settings::default())
@@ -222,6 +222,120 @@ async fn loaded_singleton_only_deletes_on_its_sent_roleless_drop() {
             Effect::DeleteReplicaReply(_)
         ));
     }
+    finish(&store, &executor).await;
+}
+
+#[tokio::test]
+async fn secondary_grant_binds_peers_and_only_the_reserved_new_idle() {
+    let dir = private_directory();
+    let path = dir.0.join("ra.sqlite");
+    let mut current = binding();
+    let store = current
+        .create_new(&path, StoreSettings::default())
+        .await
+        .unwrap();
+    let mut saved = persisted(1);
+    saved.body.service.persisted = false;
+    saved.body.service.target = 3;
+    saved.body.service.minimum = 2;
+    saved.body.unit.target = 3;
+    saved.body.unit.minimum = 2;
+    saved.body.replica.current_role = NativeReplicaRole::Secondary;
+    insert(&store, record(saved)).await;
+    store.close().await.unwrap();
+    let (store, mut model) = restart(&current, &path, 30).await.unwrap();
+    current.local = model.local_node().clone();
+    let owner = SecondaryRestart {
+        primary: peer_source(),
+        secondary: NodeInstance {
+            id: [7; 16],
+            instance: 42,
+        },
+        replica: 60,
+        instance: 61,
+    };
+    let session = |owner| RestartSession {
+        profile: RestartProfile::VolatileSecondary(owner),
+        id: 15,
+    };
+    model
+        .stage_volatile_restart(session(owner.clone()))
+        .await
+        .unwrap();
+    store.close().await.unwrap();
+    let mut foreign = owner.clone();
+    foreign.primary.instance += 1;
+    assert!(current
+        .claim_volatile(&path, session(foreign), Settings::default())
+        .await
+        .is_err());
+    let (store, mut executor) = current
+        .claim_volatile(&path, session(owner.clone()), Settings::default())
+        .await
+        .unwrap();
+    let generation = generation_header(7);
+    let mut idle = (*state(&executor).body).clone();
+    idle.unit.current.configuration += 1;
+    idle.replica = Replica {
+        node: current.local.clone(),
+        id: owner.replica,
+        instance: owner.instance,
+        current_role: NativeReplicaRole::Idle,
+        state: NativeReplicaState::InBuild,
+        version: idle.service.version.clone(),
+        ..Default::default()
+    };
+    let history = ReplicaDeactivationInfo {
+        epoch: idle.unit.current,
+        catchup_lsn: 0,
+    };
+    assert!(!state(&executor).accepts_secondary_rebuild(&idle, &owner.primary, &history));
+    {
+        let upload = executor
+            .initial_discovery(
+                &current.local,
+                &current.fm.source,
+                &generation,
+                NodeDescription::default(),
+            )
+            .unwrap();
+        upload
+            .accept_node_up_ack(&NodeUpAck::default(), &generation)
+            .unwrap();
+        let mut reply = upload.take_report(65536).unwrap().unwrap();
+        reply.replicas = std::mem::take(&mut reply.dropped);
+        upload
+            .submit_reply(reply, generation.clone())
+            .unwrap()
+            .wait(WAIT)
+            .await
+            .unwrap();
+        let effect = upload.pending_effect().unwrap();
+        assert!(matches!(effect.effect, Effect::DeleteReplicaReply(_)));
+        upload.effect_written(effect.operation).unwrap();
+    }
+    let closed = state(&executor);
+    assert!(closed.local_deleted && !closed.fm_primary && closed.peer_creation.is_none());
+    for case in 0..4 {
+        let mut bad = idle.clone();
+        let mut source = owner.primary.clone();
+        match case {
+            0 => source = owner.secondary.clone(),
+            1 => bad.replica.instance += 1,
+            2 => bad.unit.current.configuration += 1,
+            _ => bad.unit.current.data_loss += 1,
+        }
+        let command = Command::CreateReplica {
+            body: Box::new(CreateReplica::new(bad, history.clone())),
+            source,
+            generation: generation.clone(),
+        };
+        assert!(executor.submit(command).unwrap().wait(WAIT).await.is_err());
+        assert_eq!(state(&executor), closed);
+    }
+    run(&executor, peer_create(CreateReplica::new(idle, history))).await;
+    assert_eq!(state(&executor).phase, Phase::Opening);
+    assert!(state(&executor).recovered_secondary.is_none());
     finish(&store, &executor).await;
 }
 

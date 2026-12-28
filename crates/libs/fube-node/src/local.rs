@@ -1188,6 +1188,7 @@ impl Node {
                             .is_none_or(|process| process.exit_observed)))
                 || (!admitted_retry
                     && ((!lost_host
+                        && !current.accepts_secondary_rebuild(base, source, &body.deactivation)
                         && self.host_predecessors.is_empty()
                         && self.instance_disposal().is_none())
                         || !self.quiescent()

@@ -217,13 +217,23 @@ pub struct RestartBinding {
 }
 
 /// Only closed, single-slot volatile inventories can resume live dispatch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RestartProfile {
     Stateless,
     VolatileSingleton,
+    VolatileSecondary(SecondaryRestart),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Session-only successor identity, not a recovered runtime or membership.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SecondaryRestart {
+    pub primary: NodeInstance,
+    pub secondary: NodeInstance,
+    pub replica: i64,
+    pub instance: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestartSession {
     pub profile: RestartProfile,
     pub id: u128,
@@ -724,6 +734,8 @@ pub struct EntityState {
     /// Original reply responsibility survives async registration/Open and retries.
     /// Session-only: there is no recovery/adoption loader.
     pub fm_primary: bool,
+    /// A closed inventory slot, never a live peer creation or Primary.
+    pub recovered_secondary: Option<SecondaryRestart>,
     /// Native FM Primary deactivation info, including the dropped tombstone sentinel.
     pub primary_deactivation: Option<(Epoch, i64)>,
     /// Session-only original peer responsibility; never restored by metadata.
@@ -2543,6 +2555,7 @@ fn transition(
                     body: body.clone(),
                     requested_version: body.service.version.clone(),
                     fm_primary,
+                    recovered_secondary: None,
                     primary_deactivation: fm_primary.then_some((body.unit.current, 0)),
                     peer_creation,
                     remote_idles: vec![],

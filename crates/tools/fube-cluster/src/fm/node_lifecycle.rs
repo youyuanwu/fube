@@ -17,6 +17,8 @@ pub(crate) struct RestartInventory {
     pub(crate) origin: NodeInstance,
     pub(crate) app_launch: AppLaunch,
     pub(crate) host: Option<Box<RecoveredHost>>,
+    survivors: Option<Box<Configuration>>,
+    peers_bound: bool,
     predecessor: NodeInstance,
     deleted: bool,
     interrupted: bool,
@@ -29,7 +31,7 @@ impl RestartInventory {
         launch: &Launch,
         slot: Option<(&AddInstance, bool)>,
     ) -> Result<Self> {
-        let profile = launch.profile.restart_profile()?;
+        let profile = launch.restart_session()?.profile;
         let successor = &launch.node;
         if failure.receipt.node.id != successor.id
             || failure.receipt.node.instance >= successor.instance
@@ -69,6 +71,8 @@ impl RestartInventory {
             tombstone,
             app_launch: AppLaunch::NotPrepared,
             host: None,
+            survivors: None,
+            peers_bound: false,
             origin: interrupted
                 .map_or(&failure.receipt.node, |prior| &prior.origin)
                 .clone(),
@@ -100,12 +104,58 @@ impl RestartInventory {
         self.tombstone.as_deref().filter(|_| !self.deleted)
     }
 
+    pub(crate) fn bind_survivors(&mut self, launch: &Launch, current: Configuration) -> Result<()> {
+        let slot = self.dropped().ok_or("missing configured Secondary drop")?;
+        let mut expected = slot.unit.clone();
+        expected.current.configuration = expected
+            .current
+            .configuration
+            .checked_add(1)
+            .ok_or("Secondary removal epoch exhausted")?;
+        if current.unit != expected
+            || current.service != slot.service
+            || current.replicas.0.len() != 2
+            || launch.peers.len() != 2
+            || launch
+                .peers
+                .iter()
+                .zip([NativeReplicaRole::Primary, NativeReplicaRole::Secondary])
+                .any(|(peer, role)| {
+                    !current.replicas.0.iter().any(|r| {
+                        r.node == peer.node
+                            && r.id == peer.replica
+                            && r.instance == peer.incarnation
+                            && r.current_role == role
+                            && r.up
+                            && r.state == NativeReplicaState::Ready
+                    })
+                })
+        {
+            return Err("restart requires the original surviving Primary and Secondary".into());
+        }
+        self.survivors = Some(Box::new(current));
+        Ok(())
+    }
+
     pub(crate) fn validate_predecessor(&self, catalog: &crate::model::Catalog) -> Result<()> {
         let Some(info) = self.dropped() else {
             return Ok(());
         };
         let reported = &info.replica;
-        if info.service.stateful {
+        if let Some(survivors) = &self.survivors {
+            if catalog.configuration(&info.unit.id).as_ref() != Some(survivors)
+                || catalog
+                    .replica(&info.unit.id, &self.predecessor)
+                    .is_none_or(|old| {
+                        !old.flags.to_be_dropped_by_fm
+                            || old.description.up
+                            || old.description.state != NativeReplicaState::Dropped
+                            || old.description.current_role != NativeReplicaRole::None
+                    })
+            {
+                return Err("configured survivor membership changed before inventory".into());
+            }
+        } else if info.service.stateful {
             let unit = catalog
                 .units
                 .get(&crate::model::partition_key(&info.unit.id))
@@ -129,6 +179,33 @@ impl RestartInventory {
             || previous.description.instance != reported.instance
         {
             return Err("restart inventory cannot retire a different replica".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish_peer_binding(&mut self, current: &Configuration) -> Result<()> {
+        if self.survivors.as_deref() != Some(current) || self.peers_bound {
+            return Err("surviving membership changed during peer binding".into());
+        }
+        self.peers_bound = true;
+        Ok(())
+    }
+
+    fn check_rebuild(
+        &self,
+        catalog: &crate::model::Catalog,
+        current: &Configuration,
+    ) -> Result<()> {
+        let slot = self.dropped().ok_or("missing recovered Secondary drop")?;
+        if !self.peers_bound
+            || self.survivors.as_deref() != Some(current)
+            || catalog
+                .replica(&slot.unit.id, &slot.replica.node)
+                .is_none_or(|record| record.description != slot.replica || !record.flags.deleted)
+        {
+            return Err(
+                "rebuild requires the reconciled membership and rebound peer routes".into(),
+            );
         }
         Ok(())
     }
@@ -735,7 +812,11 @@ impl Ledger {
         let mut launch = placement.launch.clone();
         launch.node.instance = match reserved {
             Some(instance) if instance > launch.node.instance => {
-                launch.profile.restart_profile()?;
+                if launch.profile.secondary_inventory() {
+                    self.secondary_restart_predecessor(index)?;
+                } else {
+                    launch.profile.restart_profile()?;
+                }
                 instance
             }
             Some(_) => return Err("invalid volatile restart reservation".into()),
@@ -835,6 +916,9 @@ impl Ledger {
             .cloned()
             .ok_or("missing completed failure reconfiguration")?;
         let previous = self.current_membership()?;
+        if let Some(inventory) = &target.restart_inventory {
+            inventory.check_rebuild(&self.catalog, &previous)?;
+        }
         if self.generation_pending()
             || self
                 .repair

@@ -44,6 +44,12 @@ impl VolatileStartup {
         let profile = match session.profile {
             ra::RestartProfile::Stateless => h::local::Profile::Stateless,
             ra::RestartProfile::VolatileSingleton => h::local::Profile::VolatileStatefulFmPrimary,
+            ra::RestartProfile::VolatileSecondary(_) => {
+                h::local::Profile::VolatileStatefulExternalFm {
+                    target: 3,
+                    minimum: 2,
+                }
+            }
         };
         Node::limit_settings(&mut settings, profile);
         let (store, mut executor) = binding

@@ -203,7 +203,7 @@ impl Cluster {
             }),
         );
         let mut manager = self.manager.take_for_ra_restart()?;
-        let process = self.processes[index].take();
+        let processes = std::mem::take(&mut self.processes);
         let Some(Load::Finished(mut loaded)) = stores.loads.remove(&index) else {
             unreachable!()
         };
@@ -239,7 +239,7 @@ impl Cluster {
             .await;
             Completion {
                 manager,
-                process,
+                processes,
                 loaded,
                 outcome,
             }

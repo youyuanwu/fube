@@ -205,6 +205,7 @@ pub(super) fn closed_state(body: AddInstance, deleted: bool) -> EntityState {
     EntityState {
         requested_version: body.service.version.clone(),
         fm_primary: body.service.stateful,
+        recovered_secondary: None,
         primary_deactivation: body.service.stateful.then_some((Epoch::default(), -2)),
         body: Arc::new(body),
         peer_creation: None,
@@ -1177,7 +1178,10 @@ pub(super) fn transition(
                 return Ok(Transition::ignored(Disposition::IgnoredStale));
             }
             if current.body.service.stateful {
-                if !current.fm_primary && !current.peer_terminal_report() {
+                if !current.fm_primary
+                    && !current.peer_terminal_report()
+                    && !(*initial && current.recovered_secondary.is_some())
+                {
                     return Err(Failure::Unsupported(
                         "local stateful terminal-report ACK is gated",
                     ));

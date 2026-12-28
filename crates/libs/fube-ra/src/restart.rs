@@ -67,26 +67,33 @@ impl RestartBinding {
 
 // The singleton grant is in the node namespace so another reservation cannot
 // race a handoff. Its tail is the exact canonical zero-or-one FT snapshot.
-fn grant(session: RestartSession, node: &Record, ft: &[u8]) -> Result<Record> {
+fn grant(session: &RestartSession, node: &Record, ft: &[u8]) -> Result<Record> {
     if session.id == 0 {
         return Err(Failure::Admission("missing restart session"));
     }
     // Preserve the original stateless grant. Bind even an empty singleton
     // inventory to the requested profile.
-    let tag: &[u8] = match session.profile {
-        RestartProfile::Stateless => b"",
-        RestartProfile::VolatileSingleton => b"volatile-singleton/v1",
-    };
+    let mut value = session.id.to_be_bytes().to_vec();
+    value.extend_from_slice(&node.value);
+    match &session.profile {
+        RestartProfile::Stateless => {}
+        RestartProfile::VolatileSingleton => value.extend_from_slice(b"volatile-singleton/v1"),
+        RestartProfile::VolatileSecondary(owner) => {
+            value.extend_from_slice(b"volatile-secondary/v1");
+            value.extend(to_vec(owner).map_err(|_| Failure::Capacity)?);
+        }
+    }
+    value.extend_from_slice(ft);
     Ok(Record {
         key: RecordId::new(RECORD_TYPE, "handoff"),
-        value: [session.id.to_be_bytes().as_slice(), &node.value, tag, ft].concat(),
+        value,
     })
 }
 
 impl RestartProfile {
     /// Apply the same service and partition limits to the FM predecessor
     /// and the RA's fixed record. Neither one confers a live replica role.
-    pub fn validate_slot(self, body: &AddInstance) -> Result<()> {
+    pub fn validate_slot(&self, body: &AddInstance) -> Result<()> {
         let supported = match self {
             Self::Stateless => !body.service.stateful,
             Self::VolatileSingleton => {
@@ -95,6 +102,20 @@ impl RestartProfile {
                     && (body.service.target, body.service.minimum) == (1, 1)
                     && (body.unit.target, body.unit.minimum) == (1, 1)
                     && body.unit.consistency.kind == NativePartitionKind::Singleton
+            }
+            Self::VolatileSecondary(owner) => {
+                body.service.stateful
+                    && body.service.partitions == 1
+                    && (body.service.target, body.service.minimum) == (3, 2)
+                    && (body.unit.target, body.unit.minimum) == (3, 2)
+                    && body.unit.consistency.kind == NativePartitionKind::Singleton
+                    && body.unit.previous == Epoch::default()
+                    && owner.primary.id != owner.secondary.id
+                    && [&owner.primary, &owner.secondary]
+                        .iter()
+                        .all(|node| node.instance != 0 && node.id != body.replica.node.id)
+                    && owner.replica > body.replica.id
+                    && owner.instance > body.replica.instance
             }
         };
         if !supported || body.service.persisted || body.service.group {
@@ -117,6 +138,13 @@ impl StandbyDiscovery {
         profile: RestartProfile,
     ) -> Result<Option<(&AddInstance, bool)>> {
         let slot = self.inspect_volatile_tombstone()?;
+        if matches!(profile, RestartProfile::VolatileSecondary(_))
+            && !matches!(slot, Some((_, false)))
+        {
+            return Err(Failure::Admission(
+                "Secondary handoff requires an undeleted drop",
+            ));
+        }
         if let Some((body, _)) = slot {
             profile.validate_slot(body)?;
         }
@@ -148,7 +176,7 @@ impl StandbyDiscovery {
     }
 
     pub async fn stage_volatile_restart(&mut self, session: RestartSession) -> Result<()> {
-        let ft = match self.volatile_tombstone(session.profile)? {
+        let ft = match self.volatile_tombstone(session.profile.clone())? {
             Some((body, deleted)) => encode(body, Phase::Closed, None, deleted)?,
             None => vec![],
         };
@@ -158,7 +186,7 @@ impl StandbyDiscovery {
         {
             return Err(Failure::Admission("missing or transferred reservation"));
         }
-        write(&*self.store, Request::Insert(grant(session, &node, &ft)?)).await?;
+        write(&*self.store, Request::Insert(grant(&session, &node, &ft)?)).await?;
         self.staged_session = Some(session);
         Ok(())
     }
@@ -219,11 +247,11 @@ impl RestartBinding {
     ) -> Result<bool> {
         if self.local != prepared.local
             || self.fm != prepared.owner
-            || prepared.staged_session != Some(session)
+            || prepared.staged_session.as_ref() != Some(&session)
         {
             return Err(Failure::Admission("foreign failed RA reservation"));
         }
-        let slot = prepared.volatile_tombstone(session.profile)?;
+        let slot = prepared.volatile_tombstone(session.profile.clone())?;
         if progress == RestartProgress::AwaitingRemoval && !matches!(slot, Some((_, false))) {
             return Err(Failure::Admission("no reported tombstone to remove"));
         }
@@ -232,7 +260,7 @@ impl RestartBinding {
             Some((body, deleted)) => encode(body, Phase::Closed, None, deleted)?,
             None => vec![],
         };
-        let transfer = grant(session, &node, &fixed)?;
+        let transfer = grant(&session, &node, &fixed)?;
         let store = store::Store::open_existing(path, self.identity()?, Default::default())
             .await
             .map_err(store_error)?;
@@ -300,6 +328,9 @@ impl RestartBinding {
             return Err(Failure::Admission("missing restart inventory"));
         };
         let state = match records.as_slice() {
+            [] if matches!(session.profile, RestartProfile::VolatileSecondary(_)) => {
+                return Err(Failure::Admission("missing Secondary tombstone"));
+            }
             [] => None,
             [record] => {
                 if record.value.len() > settings.max_command_bytes
@@ -320,13 +351,25 @@ impl RestartBinding {
                 if encode(&body, Phase::Closed, None, deleted)? != record.value {
                     return Err(Failure::Admission("expected fixed volatile tombstone"));
                 }
-                Some(lifecycle::closed_state(body, deleted))
+                let mut state = lifecycle::closed_state(body, deleted);
+                if let RestartProfile::VolatileSecondary(owner) = &session.profile {
+                    if deleted
+                        || owner.primary.id == self.fm.source.id
+                        || owner.secondary.id == self.fm.source.id
+                    {
+                        return Err(Failure::Admission("invalid Secondary handoff"));
+                    }
+                    state.fm_primary = false;
+                    state.primary_deactivation = None;
+                    state.recovered_secondary = Some(owner.clone());
+                }
+                Some(state)
             }
             _ => return Err(Failure::Unsupported("multiple restart FTs")),
         };
         let node = SavedNode::new(&self.local, &self.fm).record()?;
         let transfer = grant(
-            session,
+            &session,
             &node,
             records.first().map_or(&[], |r| r.value.as_slice()),
         )?;
@@ -337,6 +380,9 @@ impl RestartBinding {
         }
         write(store, Request::Delete(transfer.key)).await?;
         let executor = Executor::new(Arc::new(store.clone()), self.initial_admission(), settings)?;
+        if let RestartProfile::VolatileSecondary(owner) = session.profile {
+            executor.bind_peers(vec![owner.primary, owner.secondary])?;
+        }
         if let Some(state) = state {
             lock(&executor.shared.view).entities.insert(
                 state.body.unit.id.guid.0,

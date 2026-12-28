@@ -463,6 +463,17 @@ pub(crate) struct PeerUpdateReceipt {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct PeerDialReceipt {
+    pub deployment: String,
+    pub session: String,
+    pub node_pid: u32,
+    #[serde(with = "json_node")]
+    pub peer: NodeInstance,
+    pub address: SocketAddr,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct PeerDownReceipt {
     pub deployment: String,
     pub session: String,
