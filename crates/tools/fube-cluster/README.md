@@ -289,15 +289,18 @@ operation ID. Do not repeat `reconfigure_partition` or use
 `refence_ra_restart` for a completed rejoin. Step 3 still needs the
 original failed replica, not a replica ID reserved by an absent Node.
 
-If the rejoined Node dies [during Idle copy](../../../docs/cluster/RustRaPort.md#r5s-node-loss-during-idle-copy)
-or [after copy but before FM accepts the build reply](../../../docs/cluster/RustRaPort.md#r5t-node-loss-before-build-reply-acceptance)
-in step 3, call `node_down` and save **this Idle's** predecessor. Submit
+If the rejoined Node dies in step 3 **before membership admission starts**,
+call `node_down` and save **this Idle's** predecessor. This covers loss
+[during copy](../../../docs/cluster/RustRaPort.md#r5s-node-loss-during-idle-copy),
+[with the build reply in flight](../../../docs/cluster/RustRaPort.md#r5t-node-loss-before-build-reply-acceptance)
+and [after FM accepts the Ready Idle](../../../docs/cluster/RustRaPort.md#r5u-ready-idle-loss-before-admission). Submit
 `cancel_rebuild("cancel-copy", "build")`, where `"build"` is the pending
 rebuild operation ID. Wait for `"cancel-copy"` to complete. Then repeat
 steps 2 and 3 with new operation IDs and the Idle's predecessor. There
 is no new membership removal or `delete_cancelled_repair` on the dead
-Node. This path requires a known pending build and both live survivors.
-Local copy completion alone does not make the Idle a voting Secondary.
+Node. This requires both survivors and a known pending rebuild. A Ready
+Idle does not vote. Once FM starts `DoReconfiguration`, this cancellation
+path no longer applies.
 
 If the [rebuilt Secondary fails after step 3 completes](../../../docs/cluster/RustRaPort.md#r5p-loss-of-a-rebuilt-secondary),
 call `node_down` and repeat all three steps with new operation IDs. Save

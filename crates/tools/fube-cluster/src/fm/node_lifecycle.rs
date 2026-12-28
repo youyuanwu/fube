@@ -586,14 +586,8 @@ impl Ledger {
                 && affects_membership == Some(false)
                 && body.replica.current_role == NativeReplicaRole::Idle
                 && self.repair.as_ref().is_some_and(|repair| {
-                    repair.configuration.is_none()
-                        && repair.build.reply.is_none()
-                        && *body == &repair.build.body
+                    repair.matches_unadmitted_idle(body) && repair.has_current_idle(&self.catalog)
                 })
-                && self
-                    .catalog
-                    .replica(&body.unit.id, &body.replica.node)
-                    .is_some_and(|record| record.description == body.replica)
         }) {
             self.catalog
                 .edit_replica(&body.unit.id, &body.replica.node, |record| {
@@ -650,8 +644,6 @@ impl Ledger {
             || self.generation_pending()
             || repair.unknown
             || repair.base.is_none()
-            || repair.configuration.is_some()
-            || repair.build.reply.is_some()
             || repair.profile != target.profile
             || build.replica.current_role != NativeReplicaRole::Idle
             || build.replica.state != NativeReplicaState::InBuild
@@ -661,7 +653,10 @@ impl Ledger {
                 failure.index == index
                     && Some(&failure.receipt) == target.node_down.as_ref()
                     && failure.receipt.node == build.replica.node
-                    && failure.body.as_ref() == Some(build)
+                    && failure
+                        .body
+                        .as_ref()
+                        .is_some_and(|body| repair.matches_unadmitted_idle(body))
                     && failure.replacement.is_none()
             })
             || self
@@ -853,7 +848,11 @@ impl Ledger {
         let old = origin.body.as_ref().ok_or("no failed configured replica")?;
         let idle = old.replica.current_role == NativeReplicaRole::Idle;
         let valid_loss = if idle {
-            origin.desired == Desired::Absent && old.replica.state == NativeReplicaState::InBuild
+            origin.desired == Desired::Absent
+                && matches!(
+                    old.replica.state,
+                    NativeReplicaState::InBuild | NativeReplicaState::Ready
+                )
         } else {
             origin.desired == Desired::Running
                 && old.replica.current_role.is_active()
@@ -901,9 +900,9 @@ impl Ledger {
             if !self.repair_history.last().is_some_and(|repair| {
                 !repair.unknown
                     && repair.build.cancelled
-                    && repair.build.body == *old
+                    && repair.matches_unadmitted_idle(old)
+                    && repair.cancellation.as_ref().is_some_and(|c| c.body == *old)
                     && repair.replicator_removed()
-                    && repair.configuration.is_none()
                     && repair.base.as_ref().and_then(|base| base.reply.as_ref()) == Some(reply)
             }) {
                 return Err("Idle inventory requires completed Primary removal".into());

@@ -575,15 +575,29 @@ async fn lose_rebuilt_secondary(
 
 #[tokio::test]
 async fn sqlite_ra_lost_idle_requires_primary_removal_before_another_copy() {
-    lost_rebuild_idle(false).await;
+    lost_rebuild_idle(IdleLoss::Copying).await;
 }
 
 #[tokio::test]
 async fn sqlite_ra_lost_ready_idle_rejects_the_delayed_build_reply() {
-    lost_rebuild_idle(true).await;
+    lost_rebuild_idle(IdleLoss::ReplyHeld).await;
 }
 
-async fn lost_rebuild_idle(copy_complete: bool) {
+#[tokio::test]
+async fn sqlite_ra_lost_ready_idle_before_admission_removes_the_accepted_build() {
+    lost_rebuild_idle(IdleLoss::ReplyAccepted).await;
+}
+
+#[derive(PartialEq)]
+enum IdleLoss {
+    Copying,
+    ReplyHeld,
+    ReplyAccepted,
+}
+
+async fn lost_rebuild_idle(phase: IdleLoss) {
+    let copy_complete = phase != IdleLoss::Copying;
+    let accepted = phase == IdleLoss::ReplyAccepted;
     let fixture = Fixture::new("sqlite-ra-lost-copy");
     let mut config = fixture.config();
     config.profile = ServiceProfile::Stateful {
@@ -665,7 +679,31 @@ async fn lost_rebuild_idle(copy_complete: bool) {
                 stale.idle_reply(0, ready.clone())?;
                 assert_eq!(stale.repair_status()["built"], false, "case {case}");
             }
-            Some((incoming, ready))
+            let delayed = if accepted {
+                cluster.receive_message(0, incoming).await?;
+                let repair = cluster.ledger.repair.as_ref().unwrap();
+                assert_eq!(repair.build.reply.as_ref(), Some(&ready));
+                assert!(repair.configuration.is_none());
+                assert_eq!(cluster.ledger.current_membership()?, survivors);
+                let mut stale = cluster.ledger.clone();
+                stale
+                    .catalog
+                    .edit_replica(&build.unit.id, &build.replica.node, |r| {
+                        r.description.replication_endpoint.clear();
+                    })?;
+                assert!(stale.start_repair_configuration(Instant::now())?.is_none());
+                assert_eq!(stale.current_membership()?, survivors);
+                let mut admitting = cluster.ledger.clone();
+                assert!(admitting
+                    .start_repair_configuration(Instant::now())?
+                    .is_some());
+                admitting.record_node_down(2, proof(&admitting, 2))?;
+                assert!(admitting.cancel_repair_build(Instant::now()).is_err());
+                None
+            } else {
+                Some(incoming)
+            };
+            Some((delayed, ready))
         } else {
             until(&mut cluster, |_| {
                 work.join("local-copy-state.held").exists()
@@ -677,8 +715,24 @@ async fn lost_rebuild_idle(copy_complete: bool) {
         cluster.kill_node("kill-idle", 3).await?;
         cluster.node_down(3).await?;
         let late = if let Some((incoming, ready)) = held {
-            cluster.receive_message(0, incoming).await?;
-            assert_eq!(cluster.ledger.repair_status()["built"], false);
+            if let Some(incoming) = incoming {
+                cluster.receive_message(0, incoming).await?;
+            }
+            assert_eq!(cluster.ledger.repair_status()["built"], accepted);
+            if accepted {
+                assert_eq!(
+                    cluster
+                        .ledger
+                        .node_failures
+                        .last()
+                        .unwrap()
+                        .body
+                        .as_ref()
+                        .unwrap()
+                        .replica,
+                    ready.replica
+                );
+            }
             let record = cluster
                 .ledger
                 .catalog
@@ -739,6 +793,11 @@ async fn lost_rebuild_idle(copy_complete: bool) {
                 late.replica.replication_endpoint
             );
         }
+        if accepted {
+            let mut foreign = removed.clone();
+            foreign.replica.replication_endpoint = "127.0.0.1:1".into();
+            cluster.ledger.idle_removal_reply(0, foreign)?;
+        }
         let mut stale = removed.clone();
         stale.replica.instance -= 1;
         cluster.ledger.idle_removal_reply(0, stale)?;
@@ -747,7 +806,7 @@ async fn lost_rebuild_idle(copy_complete: bool) {
         unopened.replica = build.replica.clone();
         cluster.ledger.idle_removal_reply(0, unopened)?;
         cluster.ledger.idle_reply(0, late.clone())?;
-        assert_eq!(cluster.ledger.repair_status()["built"], false);
+        assert_eq!(cluster.ledger.repair_status()["built"], accepted);
         assert_eq!(cluster.ledger.repair_status()["pending_remove"], true);
         assert_eq!(cluster.cancel_rebuild("cancel", "build").await?, cancelling);
         assert!(cluster.prepare_ra_restart(3).await.is_err());
@@ -755,7 +814,11 @@ async fn lost_rebuild_idle(copy_complete: bool) {
             .ledger
             .idle_removal_retry(0, retry_at + Duration::from_secs(11))
             .ok_or("missing pending Idle removal retry")?;
-        assert_eq!(retry, build);
+        let mut expected = build.clone();
+        if accepted {
+            expected.replica = late.replica.clone();
+        }
+        assert_eq!(retry, expected);
         cluster.send_idle_removal(&retry).await?;
         let cancelled = cluster.wait_operation("cancel", budget).await?;
         assert_eq!(cancelled["state"], "complete");

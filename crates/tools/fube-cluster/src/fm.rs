@@ -140,19 +140,38 @@ pub(crate) struct ReplicaRepair {
     pub(crate) unknown: bool,
 }
 impl ReplicaRepair {
-    // The Primary may finish copy before FM learns that the Idle went down.
-    // A matching original request alone cannot make that replica Ready.
+    // The original AddReplica remains the retry owner. Once FM accepts its
+    // reply the Ready Idle, including its endpoint, owns any later removal.
+    fn idle_description(&self) -> Option<&Replica> {
+        match &self.build.reply {
+            None if self.build.body.replica.state == NativeReplicaState::InBuild => {
+                Some(&self.build.body.replica)
+            }
+            Some(reply) if reply.error == 0 && reply.replica.state == NativeReplicaState::Ready => {
+                Some(&reply.replica)
+            }
+            _ => None,
+        }
+    }
+
+    fn matches_unadmitted_idle(&self, body: &AddInstance) -> bool {
+        self.configuration.is_none()
+            && self.build.body.unit == body.unit
+            && self.build.body.service == body.service
+            && self.idle_description() == Some(&body.replica)
+    }
+
     fn has_current_idle(&self, catalog: &crate::model::Catalog) -> bool {
-        let expected = &self.build.body.replica;
+        let Some(expected) = self.idle_description() else {
+            return false;
+        };
         catalog
             .replica(&self.build.body.unit.id, &expected.node)
             .is_some_and(|record| {
                 let replica = &record.description;
-                replica.id == expected.id
-                    && replica.instance == expected.instance
+                replica == expected
                     && replica.up
                     && replica.current_role == NativeReplicaRole::Idle
-                    && replica.state == NativeReplicaState::InBuild
                     && !record.flags.pending_remove
                     && !record.flags.deleted
                     && !record.flags.to_be_dropped_by_fm
@@ -4817,6 +4836,13 @@ impl Ledger {
                 service: expected.service.clone(),
                 replica: body.replica.clone(),
             })?;
+            if let Some(target) = self
+                .placements
+                .iter_mut()
+                .find(|p| p.launch.node == body.replica.node && p.restart_inventory.is_some())
+            {
+                target.observed_replica = Some(body.replica.clone());
+            }
         }
         repair.build.reply = Some(body);
         Ok(())
@@ -4840,6 +4866,9 @@ impl Ledger {
         let Some(built) = repair.build.reply.as_ref().filter(|r| r.error == 0) else {
             return Ok(None);
         };
+        if !repair.has_current_idle(&self.catalog) {
+            return Ok(None);
+        }
         let _completed = repair
             .removal
             .as_ref()
@@ -4976,8 +5005,15 @@ impl Ledger {
         {
             return Err("cancellation requires the known fixed-3/2 original-Node repair Idle before admission".into());
         }
-        let cancellation = repair.cancellation.get_or_insert_with(|| IdleRemoval {
-            body: repair.build.body.clone(),
+        let mut body = repair.build.body.clone();
+        if !ordinary {
+            body.replica = repair
+                .idle_description()
+                .ok_or("missing restart Idle")?
+                .clone();
+        }
+        let cancellation = repair.cancellation.get_or_insert(IdleRemoval {
+            body,
             reply: None,
             failed_creation: false,
             unknown: false,
@@ -5027,7 +5063,10 @@ impl Ledger {
         let restart = if repair.base.is_some() {
             // An unopened Idle can echo the request without RAP removal.
             // It does not prove the destination had started this copy.
-            if body.replica == expected.replica {
+            if body.replica == expected.replica
+                || (expected.replica.state == NativeReplicaState::Ready
+                    && body.replica.replication_endpoint != expected.replica.replication_endpoint)
+            {
                 return Ok(());
             }
             Some(self.fenced_restart_idle()?)
