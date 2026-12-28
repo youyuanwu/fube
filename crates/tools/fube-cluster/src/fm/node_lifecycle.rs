@@ -665,13 +665,17 @@ impl Ledger {
             return Err("failed Node is not in the latest completed membership".into());
         }
         let available = |r: &&Replica| {
-            self.placements.iter().any(|p| {
-                p.launch.node == r.node
-                    && p.link_alive
-                    && !p.loss_reported
-                    && p.observed == Observed::Running
-                    && p.bootstrap == Bootstrap::Admitted
-            })
+            r.up && r.state == NativeReplicaState::Ready
+                && self.placements.iter().any(|p| {
+                    p.launch.node == r.node
+                        && p.replica == r.id
+                        && p.incarnation == r.instance
+                        && p.observed_unit.as_ref() == Some(&previous.unit)
+                        && p.link_alive
+                        && !p.loss_reported
+                        && p.observed == Observed::Running
+                        && p.bootstrap == Bootstrap::Admitted
+                })
         };
         let survivors: Vec<_> = previous.replicas.0.iter().filter(available).collect();
         if survivors.len() < previous.replicas.0.len() / 2 + 1 {
@@ -945,6 +949,22 @@ impl Ledger {
             .checked_add(1)
             .ok_or("restart replica identity exhausted")?;
         let mut launch = placement.launch.clone();
+        // A survivor may itself have rejoined since this Node was launched.
+        // Refresh its incarnation before ordering peers for the restart grant.
+        for peer in &mut launch.peers {
+            let current = self
+                .placements
+                .iter()
+                .find(|p| p.launch.node.id == peer.node.id)
+                .ok_or("missing configured peer")?;
+            *peer = Peer {
+                node: current.launch.node.clone(),
+                session: current.launch.session.clone(),
+                partition: current.launch.partition.clone(),
+                replica: current.replica,
+                incarnation: current.incarnation,
+            };
+        }
         launch.node.instance = match reserved {
             Some(instance) if instance > launch.node.instance => {
                 if launch.profile.configured_inventory() {
@@ -984,20 +1004,6 @@ impl Ledger {
             ));
         launch.replica = next;
         launch.incarnation = next;
-        for peer in &mut launch.peers {
-            let current = self
-                .placements
-                .iter()
-                .find(|p| p.launch.node.id == peer.node.id)
-                .ok_or("missing configured peer")?;
-            *peer = Peer {
-                node: current.launch.node.clone(),
-                session: current.launch.session.clone(),
-                partition: current.launch.partition.clone(),
-                replica: current.replica,
-                incarnation: current.incarnation,
-            };
-        }
         launch.validate()?;
         Ok(launch)
     }

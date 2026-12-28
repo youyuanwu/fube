@@ -294,6 +294,11 @@ call `node_down` and repeat all three steps with new operation IDs. Save
 the **new** predecessor for this failure. The previous replica no longer
 identifies the member to remove or rebuild.
 
+If the [Primary fails after step 3 completes](../../../docs/cluster/RustRaPort.md#r5q-primary-loss-after-rebuild),
+the rebuilt Secondary can be promoted or remain the other voter. Use
+the failed Primary's predecessor for all three steps. Both survivors
+must match the latest completed membership and stay available.
+
 If a wait is interrupted, repeat the **same** command or drive the original
 operation using `wait_operation` or `drive`. For the direct API, repeat
 the same infrastructure call. The supervisor retains one transfer and

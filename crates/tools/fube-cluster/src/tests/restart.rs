@@ -2008,6 +2008,16 @@ fn configured_inventory_requires_exact_completed_removal_or_promotion() {
         ledger.configured_restart_predecessor(lost).unwrap();
         let primary = ledger.primary_index();
         ledger.placements[lost].launch.peers.reverse();
+        // The original launch can predate a surviving peer's own rejoin.
+        let promoted = ledger.placements[primary].launch.node.clone();
+        ledger.placements[lost]
+            .launch
+            .peers
+            .iter_mut()
+            .find(|p| p.node == promoted)
+            .unwrap()
+            .node
+            .instance -= 1;
         let reserved = ledger.placements[lost].launch.node.instance + 1;
         let launch = ledger.prepare_restart_at(lost, Some(reserved)).unwrap();
         assert_eq!(launch.peers[0].node, ledger.placements[primary].launch.node);
