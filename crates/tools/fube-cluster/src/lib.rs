@@ -61,6 +61,7 @@ pub struct Cluster {
     fm_restart_sequence: u64,
     fenced_nodes: Vec<NodeDownReceipt>,
     ra_stores: Option<restart::RaStores>,
+    ra_restart: Option<restart::Transfer>,
     driver_commands: Vec<(CommandRequest, Option<Result<OperationOutcome>>)>,
 }
 macro_rules! fm_action {
@@ -154,10 +155,14 @@ impl Cluster {
     }
 
     pub fn status_typed(&self) -> status::ClusterStatus {
-        let mut status = self.remote.as_ref().map_or_else(
-            || self.manager.status_typed(),
-            management::Client::status_typed,
-        );
+        let mut status = if let Some(transfer) = &self.ra_restart {
+            transfer.status.clone()
+        } else {
+            self.remote.as_ref().map_or_else(
+                || self.manager.status_typed(),
+                management::Client::status_typed,
+            )
+        };
         if let Some(restart) = &self.fm_restart {
             status = restart.status(status);
         }
@@ -169,6 +174,13 @@ impl Cluster {
                     Some(Err(error)) => {
                         OperationOutcome::new(&command.op, OperationState::Rejected)
                             .with_error(error.clone())
+                    }
+                    None if self
+                        .ra_restart
+                        .as_ref()
+                        .is_some_and(|transfer| transfer.op.as_ref() == Some(&command.op)) =>
+                    {
+                        OperationOutcome::new(&command.op, OperationState::Pending)
                     }
                     None if matches!(command.action, CommandAction::RestartFm)
                         && self
@@ -190,7 +202,9 @@ impl Cluster {
         if self.manager.finished.is_some() {
             return Err("deployment already shut down".into());
         }
-        self.refresh_node_controls();
+        if self.ra_restart.is_none() {
+            self.refresh_node_controls();
+        }
         let request = command.request()?;
         if let Some((original, result)) = self
             .driver_commands
@@ -203,11 +217,18 @@ impl Cluster {
             if let Some(result) = result {
                 return result.clone().map(|outcome| outcome.json());
             }
+            if self
+                .ra_restart
+                .as_ref()
+                .is_some_and(|transfer| transfer.op.as_ref() == Some(&request.op))
+            {
+                return self.finish_ra_transfer().await;
+            }
             return Err(
                 "interrupted Node control cannot be replayed; inspect current ownership".into(),
             );
         }
-        if self.fm_restart.is_some() {
+        if self.fm_restart.is_some() || self.ra_restart.is_some() {
             if self
                 .status_typed()
                 .operations
@@ -239,6 +260,16 @@ impl Cluster {
                 return Err("operation identity is already owned by an FM command".into());
             }
             self.driver_commands.push((request.clone(), None));
+            if let CommandAction::RestartNode { node } = request.action {
+                if self.ra_stores.is_some() {
+                    let result = self.restart_prepared_ra(node, Some(request.op)).await;
+                    // Only pre-admission refusals return without publishing an outcome.
+                    if let Err(error) = &result {
+                        self.driver_commands.last_mut().unwrap().1 = Some(Err(error.clone()));
+                    }
+                    return result;
+                }
+            }
             let result = match request.action {
                 CommandAction::NodeDown { node } => self.node_down(node).await,
                 CommandAction::StopNode { node } => self.terminate_node_owned(node, false).await,
@@ -293,6 +324,10 @@ impl Cluster {
     }
 
     pub async fn drive(&mut self) {
+        if self.ra_restart.is_some() {
+            self.advance_ra_transfer().await;
+            return;
+        }
         if self.fm_restart.is_some() {
             self.advance_fm_restart().await;
             return;
@@ -436,6 +471,7 @@ impl Cluster {
             fm_restart_sequence: 0,
             fenced_nodes: Vec::new(),
             ra_stores: None,
+            ra_restart: None,
             driver_commands: Vec::new(),
         })
     }
@@ -449,6 +485,7 @@ impl Cluster {
     }
 
     async fn start_owner(&mut self, executable: Option<&Path>) -> Result<()> {
+        self.check_fm_restart()?;
         if self.manager.finished.is_some() || !self.manager.children.is_empty() {
             return Err("one cluster start per owner".into());
         }
@@ -589,49 +626,63 @@ impl Cluster {
         Ok(())
     }
     async fn spawn(&mut self, index: usize) -> Result<()> {
-        let launch = self.manager.ledger.placements[index].launch.clone();
-        if self.remote.is_none() {
+        if index == self.processes.len() {
+            self.processes.push(None);
+            self.manager.children.push(manager::Connection {
+                launch: self.manager.ledger.placements[index].launch.clone(),
+                node_pid: 0,
+                link: None,
+                metadata: None,
+            });
+        }
+        Self::spawn_owned(
+            &mut self.manager,
+            &mut self.processes[index],
+            self.remote.as_mut(),
+            &self.config.executable,
+            index,
+            self.ra_stores.is_some(),
+        )
+        .await
+    }
+
+    async fn spawn_owned(
+        manager: &mut Manager,
+        process: &mut Option<OwnedApp>,
+        remote: Option<&mut management::Client>,
+        executable: &Path,
+        index: usize,
+        sqlite: bool,
+    ) -> Result<()> {
+        if process.is_some() {
+            return Err("restart process slot still owns a predecessor".into());
+        }
+        let launch = manager.ledger.placements[index].launch.clone();
+        if remote.is_none() {
             private_dir(&launch.directory)?;
             private_dir(&launch.directory.join("scratch"))?;
             write_json(&launch.directory.join("launch.json"), &launch)?;
         }
-        let mut command = ProcessCommand::new(&self.config.executable);
+        let mut command = ProcessCommand::new(executable);
         command
             .arg("--internal-node")
             .arg(launch.directory.join("launch.json"))
             .env("TMPDIR", launch.directory.join("scratch"))
             .current_dir(&launch.directory);
-        if index == self.processes.len() {
-            self.processes.push(None);
-            self.manager.children.push(manager::Connection {
-                launch: launch.clone(),
-                node_pid: 0,
-                link: None,
-                metadata: None,
-            });
-        } else if self.processes[index].is_some() {
-            return Err("restart process slot still owns a predecessor".into());
-        }
-        let started = OwnedApp::start(&mut self.processes[index], command).map_err(err);
-        if let Some(process) = &self.processes[index] {
-            self.manager.children[index].node_pid = process.pid();
+        let started = OwnedApp::start(process, command).map_err(err);
+        if let Some(process) = process.as_ref() {
+            manager.children[index].node_pid = process.pid();
         }
         started?;
+        let process = process.as_mut().expect("stored Node");
         let end = Instant::now() + Duration::from_secs(30);
         loop {
-            self.processes[index]
-                .as_mut()
-                .unwrap()
+            process
                 .check_alive()
-                .map_err(|error| {
-                    format!(
-                        "{error:?}; logs={:?}",
-                        bounded_logs(self.processes[index].as_ref().unwrap())
-                    )
-                })?;
+                .map_err(|error| format!("{error:?}; logs={:?}", bounded_logs(process)))?;
             if launch.directory.join("listener.json").exists() {
                 let metadata: Metadata = read_json(&launch.directory.join("listener.json"))?;
-                let pid = self.processes[index].as_ref().expect("stored Node").pid();
+                let pid = process.pid();
                 if metadata.pid != pid
                     || metadata.session != launch.session
                     || metadata.deployment != launch.deployment
@@ -640,28 +691,25 @@ impl Cluster {
                     return Err("listener metadata is not the original owned Node".into());
                 }
                 process_control::send(
-                    self.processes[index].as_mut().unwrap(),
+                    process,
                     &launch,
-                    if self.manager.ledger.placements[index]
-                        .restart_inventory
-                        .is_some()
-                    {
+                    if manager.ledger.placements[index].restart_inventory.is_some() {
                         NodeControl::ResumeSqliteRa {}
-                    } else if self.ra_stores.is_some() {
+                    } else if sqlite {
                         NodeControl::AdmitSqliteRa {}
                     } else {
                         NodeControl::Admit {}
                     },
                 )?;
-                if let Some(remote) = &mut self.remote {
+                if let Some(remote) = remote {
                     let attached = remote
                         .request(management::Operation::Attach { index, metadata })
                         .await?;
                     let attached: Metadata = serde_json::from_value(attached).map_err(err)?;
-                    self.manager.validate_metadata(index, &attached, true)?;
-                    self.manager.children[index].metadata = Some(attached);
+                    manager.validate_metadata(index, &attached, true)?;
+                    manager.children[index].metadata = Some(attached);
                 } else {
-                    self.manager.attach(index, metadata).await?;
+                    manager.attach(index, metadata).await?;
                 }
                 break;
             }
@@ -817,6 +865,9 @@ impl Cluster {
         Ok(json!({"state":"pending","kind":"peer_idle_removal","built":false,"serving":false}))
     }
     pub async fn shutdown(&mut self) -> Value {
+        if self.ra_restart.is_some() {
+            let _ = self.finish_ra_transfer().await;
+        }
         while self
             .fm_restart
             .as_ref()

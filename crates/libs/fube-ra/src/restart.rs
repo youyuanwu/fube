@@ -96,7 +96,7 @@ impl StandbyDiscovery {
 
     /// Transfer an unpublished reservation to one trusted child session.
     /// The supervisor must close this store before the child can claim it.
-    pub async fn stage_stateless_restart(&self, session: u128) -> Result<()> {
+    pub async fn stage_stateless_restart(&mut self, session: u128) -> Result<()> {
         let ft = match self.stateless_tombstone()? {
             Some((body, deleted)) => encode(body, Phase::Closed, None, deleted)?,
             None => vec![],

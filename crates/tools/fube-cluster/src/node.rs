@@ -138,7 +138,6 @@ async fn run_owned(launch: &mut Launch) -> Result<()> {
         max_queued_bytes: 2 * 1024 * 1024,
         ..ra::Settings::default()
     };
-    let until = Instant::now() + Duration::from_secs(20);
     enum Startup {
         Recovered(fube_node::local::StatelessStartup),
         Fresh(NodeUpAck, GenerationHeader),
@@ -153,13 +152,16 @@ async fn run_owned(launch: &mut Launch) -> Result<()> {
                 .as_u128(),
             up.node.clone(),
             settings.clone(),
-            until,
+            // Allow the 30s FM report retry after a lost registration reply.
+            Instant::now() + crate::restart::RA_BOOTSTRAP_TIMEOUT,
         )
         .await?;
         durable = Some(store);
         Startup::Recovered(startup)
     } else {
-        let (ack, generation) = targets.bootstrap_fresh(&launch.fm, &up, until).await?;
+        let (ack, generation) = targets
+            .bootstrap_fresh(&launch.fm, &up, Instant::now() + Duration::from_secs(20))
+            .await?;
         Startup::Fresh(ack, generation)
     };
     // Hosting starts only after NodeUp and the final inventory reply.

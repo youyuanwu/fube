@@ -13,7 +13,8 @@ use std::{fs, time::Duration};
 use tokio::time::Instant;
 
 mod ra;
-pub(crate) use ra::RaStores;
+pub(crate) use ra::{RaStores, Transfer};
+pub(crate) const RA_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Read-only observation. Numeric PIDs are never reconstructed into signal authority.
 fn group_stopped(group: u32) -> Result<bool> {
@@ -506,7 +507,7 @@ impl Cluster {
                     "durable RA restart requires explicit infrastructure-only intent".into(),
                 );
             }
-            return self.restart_prepared_ra(node).await;
+            return self.restart_prepared_ra(node, None).await;
         }
         let index = self.node_index(node)?;
         if !restore

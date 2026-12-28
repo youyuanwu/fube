@@ -55,6 +55,23 @@ pub struct Manager {
     commits: CommitQueue,
 }
 impl Manager {
+    /// Move the only FM owner into the retained RA restart. The supervisor
+    /// serves a frozen status snapshot and fences commands until it returns.
+    pub(crate) fn take_for_ra_restart(&mut self) -> Result<Self> {
+        self.check_update_admission()?;
+        let inactive = Self {
+            profile: self.profile,
+            deployment: self.deployment.clone(),
+            ledger: Ledger::new([]),
+            children: Vec::new(),
+            finished: None,
+            targets: Targets::new(self.children[0].launch.fm.clone(), vec![])?,
+            progressing_io: false,
+            commits: CommitQueue::new(),
+        };
+        Ok(std::mem::replace(self, inactive))
+    }
+
     // Fence prior ordered ingress without claiming native completion or cancelling a consuming pump.
     pub(crate) async fn quiesce(&mut self) -> Result<()> {
         self.commits.advance(&mut self.ledger, true).await?;
@@ -240,7 +257,12 @@ impl Manager {
         }
         self.validate_metadata(index, &metadata, false)?;
         self.children[index].metadata = Some(metadata.clone());
-        let end = Instant::now() + Duration::from_secs(30);
+        let end = Instant::now()
+            + if self.ledger.placements[index].restart_inventory.is_some() {
+                crate::restart::RA_BOOTSTRAP_TIMEOUT + Duration::from_secs(10)
+            } else {
+                Duration::from_secs(30)
+            };
         self.targets.set_address(&launch.node, metadata.address)?;
         self.children[index].link = Some(self.targets.connect(&launch.node, end).await?);
         self.ledger.placements[index].link_alive = true;

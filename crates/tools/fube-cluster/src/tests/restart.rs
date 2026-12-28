@@ -104,6 +104,152 @@ async fn sqlite_ra_restart_requires_owned_exit_and_confirmed_down_before_loading
 }
 
 #[tokio::test]
+async fn sqlite_ra_abandonment_burns_only_the_exact_unpublished_reservation() {
+    let fixture = Fixture::new("sqlite-ra-abandon");
+    let mut cluster = Cluster::new(fixture.config()).unwrap();
+    cluster.start_with_ra_store().await.unwrap();
+    let result = peer_idle_catch(async {
+        cluster.stop_node("stop", 1).await?;
+        cluster.node_down(1).await?;
+        let retired = cluster.prepare_ra_restart(1).await?.local_node().clone();
+        cluster.abandon_ra_restart(1, &retired).await?;
+        assert!(cluster.restart_node_infrastructure(1).await.is_err());
+        let fresh = cluster.prepare_ra_restart(1).await?.local_node().clone();
+        assert_eq!(fresh.id, retired.id);
+        assert!(fresh.instance > retired.instance);
+        assert!(cluster.abandon_ra_restart(1, &retired).await.is_err());
+        let partition = cluster.manager.children[1].launch.partition.clone();
+        let restart = || command("restart", "restart-node", Some(1));
+        tokio::select! {
+            biased;
+            result = cluster.execute(restart()) => panic!("expected asynchronous handoff: {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(cluster.abandon_ra_restart(1, &fresh).await.is_err());
+        assert!(cluster.prepare_ra_restart(1).await.is_err());
+        assert!(cluster.create_partition("blocked", &partition, 2).await.is_err());
+        let complete = cluster.execute(restart()).await?;
+        assert_eq!(complete["state"], "complete");
+        assert_eq!(complete["node_instance"], fresh.instance);
+        assert_eq!(cluster.execute(restart()).await?, complete);
+
+        cluster.stop_node("stop-second", 2).await?;
+        cluster.node_down(2).await?;
+        cluster.prepare_ra_restart(2).await?;
+        tokio::select! {
+            biased;
+            result = cluster.restart_node_infrastructure(2) => panic!("expected asynchronous handoff: {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        Ok::<(), String>(())
+    }).await;
+    let cleanup = cluster.shutdown().await;
+    assert_eq!(cleanup["clean"], true, "{cleanup}");
+    assert!(cluster.ra_restart.is_none());
+    result.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_ra_failure_after_grant_cannot_launch_a_second_child() {
+    let fixture = Fixture::new("sqlite-ra-grant-failure");
+    let mut cluster = Cluster::new(fixture.config()).unwrap();
+    cluster.start_with_ra_store().await.unwrap();
+    let result = peer_idle_catch(async {
+        let original = cluster.manager.children[0].launch.clone();
+        cluster.stop_node("stop", 1).await?;
+        cluster.node_down(1).await?;
+        let reserved = cluster.prepare_ra_restart(1).await?.local_node().clone();
+        let directory = original
+            .directory
+            .with_file_name(format!("node1-instance-{}", reserved.instance));
+        // Refuse creation only after the supervisor commits and closes its grant.
+        private_dir(&directory)?;
+        let restart = || command("one-grant", "restart-node", Some(1));
+        let outcome = cluster.execute(restart()).await?;
+        assert_eq!(outcome["state"], "unknown");
+        assert!(cluster.processes[0].is_none());
+        fs::remove_dir(&directory).map_err(err)?;
+        assert_eq!(cluster.execute(restart()).await?, outcome);
+        assert!(cluster.abandon_ra_restart(1, &reserved).await.is_err());
+        assert!(cluster.restart_node_infrastructure(1).await.is_err());
+        assert!(cluster.prepare_ra_restart(1).await.is_err());
+        assert!(!directory.exists());
+        Ok::<(), String>(())
+    })
+    .await;
+    let cleanup = cluster.shutdown().await;
+    assert_eq!(cleanup["clean"], true, "{cleanup}");
+    result.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_ra_restart_keeps_one_child_across_cancelled_waits_and_lost_acks() {
+    let fixture = Fixture::new("sqlite-ra-interrupted");
+    let mut cluster = Cluster::new(fixture.config()).unwrap();
+    cluster.start_with_ra_store().await.unwrap();
+    let result = peer_idle_catch(async {
+        let original = cluster.manager.children[0].launch.clone();
+        cluster
+            .create_partition("create", &original.partition, 1)
+            .await?;
+        cluster
+            .wait_operation("create", Duration::from_secs(15))
+            .await?;
+        cluster.kill_node("kill", 1).await?;
+        cluster.node_down(1).await?;
+        let reserved = cluster.prepare_ra_restart(1).await?.local_node().clone();
+        let directory = original
+            .directory
+            .with_file_name(format!("node1-instance-{}", reserved.instance));
+        let mut lost = cluster.manager.lose_restart_acks(0);
+        let restart = || command("rejoin", "restart-node", Some(1));
+        for phase in [Bootstrap::FinalUpload, Bootstrap::RestartRemoval] {
+            tokio::select! {
+                biased;
+                observed = lost.recv() => assert_eq!(observed, Some(phase)),
+                result = cluster.execute(restart()) => panic!("premature restart: {result:?}"),
+            }
+            assert!(!directory.join("activation-acquired.json").exists());
+            let status = cluster.status_typed();
+            assert_eq!(status.nodes[0].observed, Observed::Down);
+            assert_eq!(
+                status.node_controls.unwrap().last().unwrap().state,
+                OperationState::Pending
+            );
+            assert!(cluster
+                .execute(command("rejoin", "restart-node", Some(2)))
+                .await
+                .is_err());
+            assert!(cluster
+                .execute(command("another", "restart-node", Some(1)))
+                .await
+                .is_err());
+            assert!(cluster.restart_node_infrastructure(1).await.is_err());
+            assert!(cluster
+                .wait_operation("rejoin", Duration::from_millis(10))
+                .await
+                .is_err());
+        }
+        let listener: Metadata = read_json(&directory.join("listener.json"))?;
+        let completed = cluster
+            .wait_operation("rejoin", Duration::from_secs(40))
+            .await?;
+        assert_eq!(completed["node_instance"], reserved.instance);
+        assert_eq!(cluster.execute(restart()).await?, completed);
+        let child = &cluster.manager.children[0];
+        assert_eq!(child.node_pid, listener.pid);
+        assert_eq!(child.launch.session, listener.session);
+        assert_eq!(child.launch.node, reserved);
+        assert_eq!(cluster.status_typed().nodes[0].observed, Observed::Absent);
+        Ok::<(), String>(())
+    })
+    .await;
+    let cleanup = cluster.shutdown().await;
+    assert_eq!(cleanup["clean"], true, "{cleanup}");
+    result.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn sqlite_ra_rejoins_reserved_session_before_explicit_rebuild() {
     let fixture = Fixture::new("sqlite-ra-rejoin");
     let mut cluster = Cluster::new(fixture.config()).unwrap();

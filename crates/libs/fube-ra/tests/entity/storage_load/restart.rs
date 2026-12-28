@@ -51,7 +51,7 @@ async fn stateless_handoff_is_single_use_and_binds_the_exact_fixed_slot() {
         Executor::new(Arc::new(store.clone()), admission(), Settings::default()).unwrap();
     make_ready(&executor, &body(1)).await;
     finish(&store, &executor).await;
-    let (store, model) = restart(&current, &path, 30).await.unwrap();
+    let (store, mut model) = restart(&current, &path, 30).await.unwrap();
     current.local = model.local_node().clone();
     assert!(model.stage_stateless_restart(0).await.is_err());
     model.stage_stateless_restart(15).await.unwrap();

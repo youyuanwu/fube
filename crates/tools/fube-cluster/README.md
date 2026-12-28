@@ -246,7 +246,9 @@ and the FM's committed receipt before reserving a fresh incarnation and
 loading the [startup model](../../../docs/cluster/RustRaPort.md#r5c-supervisor-fenced-startup-preparation).
 This is not a dry run: it writes the reservation and FT fixups. Repeating
 the call observes the same operation. The returned model is read-only;
-no NodeUp is sent, and the old Node stays Down.
+no NodeUp is sent, and the old Node stays Down. Before transfer, use
+`abandon_ra_restart(node, &reserved)` with the exact `local_node()` value
+to discard the preparation. The next reservation will be newer.
 
 After preparation, call `restart_node_infrastructure(node)` or submit the
 library `restart-node` command with a new operation ID. A new child claims
@@ -254,8 +256,14 @@ the reserved incarnation and the original database once. It must reconcile
 the [exact initial inventory](../../../docs/cluster/RustRaPort.md#r5d-reserved-stateless-rejoin)
 before starting Hosting. Use a separate `rebuild_replica` request to create
 a replacement service instance. This profile refuses both the fresh-empty
-shortcut and the combined `restart_node` operation. Do not retry an
-interrupted transfer as a fresh launch. Use `shutdown()` to drain owners.
+shortcut and the combined `restart_node` operation.
+
+If a wait is interrupted, repeat the **same** command or drive the original
+operation using `wait_operation` or `drive`. For the direct API, repeat
+the same infrastructure call. The supervisor retains one transfer and
+reports a frozen snapshot with `ra_restart` while other controls are fenced.
+An `unknown` outcome after transfer admission does not authorize another
+launch. Use `shutdown()` to drain owners. See [interrupted handoff](../../../docs/cluster/RustRaPort.md#r5e-interrupted-stateless-handoff).
 
 The [transient quorum regression](src/tests/quorum.rs) pauses both Secondary
 application processes in a 3/2 replica set, verifies that an admitted write cannot

@@ -559,8 +559,8 @@ runtime directory using **the reserved incarnation**, not another increment.
    The private admission selects resume, never create. The child opens the
    same database, checks all three inputs and commits grant deletion before
    using the reservation. Another allocation cannot pass an outstanding
-   grant. A failed or cancelled transfer cannot be retried as a second
-   launch; orphaned grants and interrupted launches require separate recovery.
+   grant. A failed or interrupted transfer cannot be retried as a second
+   launch. See [R5e](#r5e-interrupted-stateless-handoff) for ownership.
 2. [Child startup](../../crates/libs/fube-node/src/local/restart.rs): seed
    only a closed stateless tombstone, including the deletion fence, into the
    executor and its first worker. No registration, runtime usage or pending
@@ -572,8 +572,8 @@ runtime directory using **the reserved incarnation**, not another increment.
    final `ReplicaUp`. Empty slots and already deleted records upload no FT;
    only the latter sets presence. If the child exits before its first Add,
    the next preparation must match the last admitted tombstone. A reported
-   drop retains its service, epoch
-   and replica lifetime under the new node instance. Commit the canonical
+   drop retains its service, epoch and replica lifetime under the new node
+   instance. Commit the canonical
    dropped description and `replica_uploaded` before replying on the
    **processed** list. A lost ACK can replay the same report without moving
    the replica twice. Fresh sessions without a reservation remain empty-only.
@@ -588,6 +588,41 @@ the [handoff checks](../../crates/libs/fube-ra/tests/entity/storage_load/restart
 and [process cases](../../crates/tools/fube-cluster/src/tests/restart.rs).
 The grant is Fube-local, not a native wire action or process authentication.
 This does not transfer app data, adopt a host, restart FM or reopen RAP.
+
+### R5e. Interrupted stateless handoff
+
+The [embedded supervisor](../../crates/tools/fube-cluster/src/restart/ra.rs)
+distinguishes three cases. This is **same-supervisor** recovery; a new
+process cannot reconstruct ownership from the database or a PID.
+
+1. **Prepared, not transferred.** `abandon_ra_restart(node, &reserved)`
+   checks the original fence and exact reservation, withdraws it from
+   admission and closes its store. Cancellation while closing leaves the
+   slot retiring, not reusable. Repeat the same abandonment or drain at
+   shutdown. A new explicit preparation must allocate above the abandoned
+   high-water mark; a stale request cannot cancel its successor.
+2. **Transfer admitted.** Before the first asynchronous write, retain the
+   original operation, grant, FM owner and child slot. Cancelling a wait
+   cannot cancel or resubmit that work. Replay the same canonical command,
+   poll `drive` or `wait_operation`, or drain with `shutdown`. An interrupted
+   direct infrastructure call can be resumed by the same direct call.
+   During transfer, status shows the pre-handoff snapshot and `ra_restart`;
+   other lifecycle controls cannot take over. A wait deadline does not
+   renew the child or FM bootstrap budgets.
+3. **Transfer failed after admission.** The command outcome is `unknown`,
+   not preflight rejection or proof of rollback. Retain the slot fence
+   and any physical cleanup owners. Neither abandonment nor a different
+   operation ID grants another launch. Do not discard an outstanding grant
+   on reopen. Recovery from a lost supervisor remains unsupported.
+
+The recovered child has 45 seconds for registration and upload; FM allows
+another 10 seconds for profile publication. These are local budgets, not
+new native settings. They cover one lost `NodeUpAck` (the existing 3-second
+RPC attempt) and one lost `ReplicaUpReply` (the 30-second RA report retry)
+without reducing retry intervals. The [process test](../../crates/tools/fube-cluster/src/tests/restart.rs)
+withholds both committed replies, cancels both observers and verifies the
+same listener, session and child finish without premature Hosting. This
+does not qualify arbitrary loss, a new TCP link or automatic service repair.
 
 ## 9. Port sequence and evidence gates
 
@@ -647,7 +682,7 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 | R2. [RAP faults](#r2-rap-faults) | One-way `RAReportFault` reaches the live RA from the owned application session. Stateless and volatile Primary callbacks exercise Drop and Abort. | Persisted transient faults require Restart, not Drop. Keep persisted execution gated until Hosting/RAP reopen is qualified. |
 | R3. Replica lifecycle | [R3a](#r3a-missing-and-closed-getlsn) handles missing and closed `GetLSN` targets. [R3b](#r3b-closed-deactivate-and-replacement) and [R3c](#r3c-closed-activate-and-createreplica-retries) cover closed peer configuration and volatile Idle replacement races. [R3d](#r3d-primary-changes-during-creation-and-activation) covers volatile Idle Drop and pending I/S redirection. | Qualify persisted rebuild and broader in-flight membership changes separately. |
 | R4. Reconfiguration | Live swaps, failover, [R4a phase-0 abort](#r4a-phase-0-demotion-abort) and [R4b phase-1 data-loss reporting](#r4b-phase-1-data-loss-reporting). | General supersession, forced restart of unknown failover members and multi-survivor recovery after declared loss remain separate. |
-| R5. [Durable restart](#8-restart-protocol-and-safety-boundary) | [R5a](#r5a-local-store-load-and-fixups) loads committed entities. [R5b](#r5b-bound-restart-and-node-incarnation) reserves the incarnation. [R5c](#r5c-supervisor-fenced-startup-preparation) fences the old owners. [R5d](#r5d-reserved-stateless-rejoin) reconciles embedded stateless inventory before Hosting. | R5e: qualify interrupted handoff and registration, including lost acknowledgments and ownership of abandoned reservations. Separate FM, persisted RAP reopen and explicit volatile rebuild remain separate. Never restore saved access or adopt an old host. |
+| R5. [Durable restart](#8-restart-protocol-and-safety-boundary) | [R5a](#r5a-local-store-load-and-fixups) loads committed entities. [R5b](#r5b-bound-restart-and-node-incarnation) reserves the incarnation. [R5c](#r5c-supervisor-fenced-startup-preparation) fences the old owners. [R5d](#r5d-reserved-stateless-rejoin) reconciles embedded stateless inventory before Hosting. [R5e](#r5e-interrupted-stateless-handoff) retains handoff ownership through cancelled waits and lost ACKs. | R5f: qualify actual replacement-child exit during grant claim and inventory reconciliation, with explicit re-fencing before reuse. Separate FM, persisted RAP reopen and explicit volatile rebuild remain separate. Never restore saved access or adopt an old host. |
 | R6. Remaining RA dependencies | [Generation admission](../../crates/libs/fube-ra/src/generation.rs) excludes FMM. Upgrade, notification and operational handlers remain incomplete. | Qualify independent owner readiness, generations and uploads; application/fabric upgrade and cancellation with Hosting; partition notifications; client queries/faults, health and resource reporting. Test each RA endpoint against its own contract, not an FM implementation. |
 
 For each increment, port native state-machine cases with the same starting

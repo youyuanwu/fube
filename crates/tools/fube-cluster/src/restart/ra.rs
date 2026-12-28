@@ -1,13 +1,17 @@
-//! Fenced, reporting-only restart under the original embedded supervisor.
+//! Fenced stateless restart under the original embedded supervisor.
 use super::*;
+use fube_local_host::process::OwnedApp;
 use fube_ra::{
     entity::{FmSession, RestartBinding, StandbyDiscovery},
-    protocol::NodeDescription,
+    protocol::{NodeDescription, NodeInstance},
 };
 use fube_ra_store::Store;
 use std::{
     collections::BTreeMap,
+    future::Future,
     path::PathBuf,
+    pin::Pin,
+    task::Poll,
     time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::task::JoinHandle;
@@ -33,9 +37,26 @@ impl Launch {
 
 type Loaded = Result<(Store, StandbyDiscovery)>;
 
+struct Completion {
+    manager: Manager,
+    process: Option<OwnedApp>,
+    loaded: Box<Loaded>,
+    outcome: Result<Value>,
+}
+
+/// Polling an admitted transfer never moves it out of the supervisor. In
+/// particular a cancelled observer cannot drop a half-connected child or FM.
+pub(crate) struct Transfer {
+    pub(crate) op: Option<String>,
+    pub(crate) status: crate::status::ClusterStatus,
+    index: usize,
+    work: Pin<Box<dyn Future<Output = Completion> + Send>>,
+}
+
 enum Load {
     Pending(JoinHandle<Loaded>),
     Finished(Box<Loaded>),
+    Abandoning(NodeInstance, Store),
 }
 
 impl Load {
@@ -43,10 +64,24 @@ impl Load {
         if let Self::Pending(task) = self {
             *self = Self::Finished(Box::new(task.await.unwrap_or_else(|e| Err(err(e)))));
         }
-        let Self::Finished(result) = self else {
-            unreachable!()
+        match self {
+            Self::Finished(result) => (**result).as_ref().map_err(Clone::clone),
+            Self::Abandoning(..) => Err("RA reservation is being abandoned".into()),
+            Self::Pending(_) => unreachable!(),
+        }
+    }
+
+    async fn close(&mut self) -> Result<()> {
+        let store = match self {
+            Self::Abandoning(_, store) => store,
+            _ => &self.resolve().await?.0,
         };
-        (**result).as_ref().map_err(Clone::clone)
+        let report = store.close().await.map_err(err)?;
+        if report.is_clean() {
+            Ok(())
+        } else {
+            Err(err(report))
+        }
     }
 }
 
@@ -60,17 +95,7 @@ impl RaStores {
     pub(crate) async fn close(&mut self) -> Result<()> {
         let mut failures = vec![];
         for (index, load) in &mut self.loads {
-            let result = match load.resolve().await {
-                Ok((store, _)) => store.close().await.map_err(err).and_then(|report| {
-                    if report.is_clean() {
-                        Ok(())
-                    } else {
-                        Err(err(report))
-                    }
-                }),
-                Err(error) => Err(error),
-            };
-            if let Err(error) = result {
+            if let Err(error) = load.close().await {
                 failures.push(format!("node {}: {error}", index + 1));
             }
         }
@@ -200,7 +225,49 @@ impl Cluster {
         Ok(&load.resolve().await?.1)
     }
 
-    pub(super) async fn restart_prepared_ra(&mut self, node: u8) -> Result<Value> {
+    /// Retire an exact, unpublished reservation before a handoff is admitted.
+    /// The durable high-water mark remains consumed even if the clock rolls back.
+    pub async fn abandon_ra_restart(&mut self, node: u8, reserved: &NodeInstance) -> Result<()> {
+        let index = self.node_index(node)?;
+        self.fenced_ra_owner(index)?;
+        let stores = self
+            .ra_stores
+            .as_mut()
+            .ok_or("SQLite RA was not provisioned")?;
+        if stores.transferring.contains(&index) {
+            return Err("cannot abandon a transferred reservation".into());
+        }
+        let load = stores
+            .loads
+            .get_mut(&index)
+            .ok_or("no prepared RA reservation")?;
+        match load {
+            Load::Finished(result) => {
+                let (store, model) = result.as_ref().as_ref().map_err(Clone::clone)?;
+                if model.local_node() != reserved {
+                    return Err("stale RA reservation".into());
+                }
+                *load = Load::Abandoning(reserved.clone(), store.clone());
+            }
+            Load::Abandoning(owner, _) if owner == reserved => {}
+            _ => return Err("no matching completed RA reservation".into()),
+        }
+        load.close().await?;
+        stores.loads.remove(&index);
+        Ok(())
+    }
+
+    pub(crate) async fn restart_prepared_ra(
+        &mut self,
+        node: u8,
+        op: Option<String>,
+    ) -> Result<Value> {
+        if let Some(transfer) = &self.ra_restart {
+            if transfer.op == op && transfer.index + 1 == usize::from(node) {
+                return self.finish_ra_transfer().await;
+            }
+            return Err("another RA restart owns the original handoff".into());
+        }
         let index = self.node_index(node)?;
         let (original, _) = self.fenced_ra_owner(index)?;
         let policy = self
@@ -226,7 +293,7 @@ impl Cluster {
         let Some(Load::Finished(loaded)) = stores.loads.get(&index) else {
             return Err("complete prepare_ra_restart before infrastructure restart".into());
         };
-        let (store, model) = loaded.as_ref().as_ref().map_err(Clone::clone)?;
+        let (_, model) = loaded.as_ref().as_ref().map_err(Clone::clone)?;
         let mut launch = self
             .manager
             .ledger
@@ -251,29 +318,101 @@ impl Cluster {
             &launch.node,
             model.stateless_tombstone().map_err(err)?,
         )?;
-        if !stores.transferring.insert(index) {
+        if stores.transferring.contains(&index) {
             return Err("restart reservation already handed off".into());
         }
-        // From here cancellation cannot grant a second process the same slot.
-        model
-            .stage_stateless_restart(
-                uuid::Uuid::parse_str(&launch.session)
-                    .map_err(err)?
-                    .as_u128(),
-            )
-            .await
-            .map_err(err)?;
-        if !store.close().await.map_err(err)?.is_clean() {
-            return Err("RA store handoff did not drain cleanly".into());
+        let session = uuid::Uuid::parse_str(&launch.session)
+            .map_err(err)?
+            .as_u128();
+        let executable = self.config.executable.clone();
+        let mut status = self.manager.status_typed();
+        status.details.insert(
+            "ra_restart".into(),
+            json!({
+                "node":node, "reserved_instance":launch.node.instance, "op":op
+            }),
+        );
+        let mut manager = self.manager.take_for_ra_restart()?;
+        let mut process = self.processes[index].take();
+        let Some(Load::Finished(mut loaded)) = stores.loads.remove(&index) else {
+            unreachable!()
+        };
+        stores.transferring.insert(index);
+        let work = Box::pin(async move {
+            let outcome = async {
+                let (store, model) = loaded.as_mut().as_mut().map_err(|error| error.clone())?;
+                model.stage_stateless_restart(session).await.map_err(err)?;
+                if !store.close().await.map_err(err)?.is_clean() {
+                    return Err("RA store handoff did not drain cleanly".into());
+                }
+                manager
+                    .install_restart(index, launch, Some(inventory))
+                    .await?;
+                process.take();
+                Self::spawn_owned(&mut manager, &mut process, None, &executable, index, true)
+                    .await?;
+                manager.finish_node_infrastructure(index)
+            }
+            .await;
+            Completion {
+                manager,
+                process,
+                loaded,
+                outcome,
+            }
+        });
+        self.ra_restart = Some(Transfer {
+            op,
+            index,
+            status,
+            work,
+        });
+        self.finish_ra_transfer().await
+    }
+
+    pub(crate) async fn finish_ra_transfer(&mut self) -> Result<Value> {
+        let transfer = self.ra_restart.as_mut().expect("admitted RA restart");
+        let completion = transfer.work.as_mut().await;
+        self.publish_transfer(completion)
+    }
+
+    pub(crate) async fn advance_ra_transfer(&mut self) {
+        let transfer = self.ra_restart.as_mut().expect("admitted RA restart");
+        let ready = std::future::poll_fn(|cx| Poll::Ready(transfer.work.as_mut().poll(cx))).await;
+        if let Poll::Ready(completion) = ready {
+            let _ = self.publish_transfer(completion);
         }
-        self.manager
-            .install_restart(index, launch, Some(inventory))
-            .await?;
-        self.processes[index].take();
-        self.spawn(index).await?;
-        let stores = self.ra_stores.as_mut().unwrap();
-        stores.loads.remove(&index);
-        stores.transferring.remove(&index);
-        self.finish_node_infrastructure(index).await
+    }
+
+    fn publish_transfer(&mut self, completion: Completion) -> Result<Value> {
+        let Transfer { index, op, .. } = self.ra_restart.take().expect("completed RA restart");
+        self.manager = completion.manager;
+        self.processes[index] = completion.process;
+        let stores = self.ra_stores.as_mut().expect("SQLite RA");
+        if completion.outcome.is_ok() {
+            stores.transferring.remove(&index);
+        } else {
+            stores
+                .loads
+                .insert(index, Load::Finished(completion.loaded));
+        }
+        let Some(op) = op else {
+            return completion.outcome;
+        };
+        let outcome = completion
+            .outcome
+            .and_then(|mut outcome| {
+                outcome["op"] = json!(op);
+                serde_json::from_value::<OperationOutcome>(outcome).map_err(err)
+            })
+            .unwrap_or_else(|error| {
+                OperationOutcome::new(&op, OperationState::Unknown).with_error(error)
+            });
+        self.driver_commands
+            .iter_mut()
+            .find(|(request, _)| request.op == op)
+            .expect("admitted restart command")
+            .1 = Some(Ok(outcome.clone()));
+        Ok(outcome.json())
     }
 }
