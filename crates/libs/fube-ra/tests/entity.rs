@@ -3059,16 +3059,16 @@ async fn bounded_effect_reservation_and_close_do_not_duplicate_or_admit_more_wor
     store.close().await.unwrap();
 }
 
-#[tokio::test]
-async fn real_sqlite_storage_load_reports_only_fresh_tombstones_and_preserves_deletion() {
+struct Directory(std::path::PathBuf);
+impl Drop for Directory {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+fn private_directory() -> Directory {
     use std::os::unix::fs::DirBuilderExt;
     use std::os::unix::fs::PermissionsExt;
-    struct Directory(std::path::PathBuf);
-    impl Drop for Directory {
-        fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.0).unwrap();
-        }
-    }
     let path = std::env::temp_dir().join(format!(
         "fube-ra-entity-{}-{}",
         std::process::id(),
@@ -3086,6 +3086,12 @@ async fn real_sqlite_storage_load_reports_only_fresh_tombstones_and_preserves_de
         std::fs::metadata(&dir.0).unwrap().permissions().mode() & 0o777,
         0o700
     );
+    dir
+}
+
+#[tokio::test]
+async fn real_sqlite_storage_load_reports_only_fresh_tombstones_and_preserves_deletion() {
+    let dir = private_directory();
     let path = dir.0.join("ra.sqlite");
     let identity = Identity {
         deployment: "test".into(),

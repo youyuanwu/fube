@@ -3,6 +3,9 @@
 use super::*;
 use fubst::serde::from_slice_with_budget;
 
+#[path = "restart.rs"]
+mod restart;
+
 enum Fixed {
     Closed { deleted: bool },
     Open(StandbyLoad),
@@ -23,6 +26,13 @@ async fn execute(store: &dyn KeyValueStore, request: Request) -> Result<Arc<Outp
         .wait()
         .await
         .map_err(store_error)
+}
+
+async fn write(store: &dyn KeyValueStore, request: Request) -> Result<()> {
+    if *execute(store, request).await? != Output::Written {
+        return Err(Failure::Unknown);
+    }
+    Ok(())
 }
 
 fn encode(
@@ -48,6 +58,7 @@ fn encode(
 fn fixup(
     record: &Record,
     local: &NodeInstance,
+    previous: u64,
     budget: &mut usize,
 ) -> Result<(AddInstance, Fixed)> {
     let saved: Stored<AddInstance> = from_slice_with_budget(&record.value, &mut |bytes| {
@@ -74,7 +85,8 @@ fn fixup(
     if record.key != entity_key(id)
         || body.unit.id != body.unit.consistency.id
         || replica.node.id != local.id
-        || replica.node.instance >= local.instance
+        || replica.node.instance == 0
+        || replica.node.instance > previous
         || replica.id < 0
         || replica.instance < 0
     {
@@ -188,6 +200,11 @@ fn fixup(
 }
 
 impl StandbyDiscovery {
+    /// The incarnation to use for this model's NodeUp and initial reports.
+    pub fn local_node(&self) -> &NodeInstance {
+        &self.local
+    }
+
     /// Load an exclusively owned, already identity-checked store for a fresh
     /// incarnation. The caller fences the old owners and serializes startup.
     /// No registration is exposed until every fixup has committed. On error
@@ -199,6 +216,17 @@ impl StandbyDiscovery {
         store: &mut store::Store,
         settings: Settings,
     ) -> Result<Self> {
+        Self::load_inventory(local, owner, node, store, settings, None).await
+    }
+
+    async fn load_inventory(
+        local: &NodeInstance,
+        owner: FmSession,
+        node: NodeDescription,
+        store: &mut store::Store,
+        settings: Settings,
+        now_ticks: Option<u64>,
+    ) -> Result<Self> {
         settings.validate()?;
         let stats = store.stats();
         if !store.is_exclusive()
@@ -209,6 +237,8 @@ impl StandbyDiscovery {
                 "LFUM load requires an exclusive, quiescent open store",
             ));
         }
+        let (local, previous, reservation) =
+            restart::prepare(store, local, &owner, now_ticks).await?;
         let snapshot = execute(store, Request::Enumerate(ENTITY_RECORD_TYPE.into())).await?;
         let Output::Snapshot(records) = &*snapshot else {
             return Err(Failure::Admission("expected LFUM snapshot"));
@@ -230,7 +260,7 @@ impl StandbyDiscovery {
             bytes = bytes
                 .checked_sub(overhead + record.value.len())
                 .ok_or(Failure::Capacity)?;
-            let (body, load) = fixup(record, local, &mut budget)?;
+            let (body, load) = fixup(record, &local, previous, &mut budget)?;
             let id = body.unit.id.guid.0;
             if !seen.insert(id) {
                 return Err(Failure::Admission("duplicate stored FT"));
@@ -273,13 +303,14 @@ impl StandbyDiscovery {
         }
         drop(snapshot);
         let mut model =
-            Self::from_post_fixup(local, owner, node, Arc::new(store.clone()), open, settings)?;
+            Self::from_post_fixup(&local, owner, node, Arc::new(store.clone()), open, settings)?;
         model.units.append(&mut closed);
         model.registration.any_replica_found = !model.units.is_empty();
+        if let Some(record) = reservation {
+            write(&*model.store, Request::Update(record)).await?;
+        }
         for update in updates {
-            if *execute(&*model.store, Request::Update(update)).await? != Output::Written {
-                return Err(Failure::Unknown);
-            }
+            write(&*model.store, Request::Update(update)).await?;
         }
         Ok(model)
     }

@@ -2,6 +2,9 @@
 use super::*;
 use fube_ra_store::{Record, RecordId};
 
+#[path = "storage_load/restart.rs"]
+mod restart;
+
 fn owner() -> FmSession {
     FmSession {
         source: admission().fm_source,
@@ -297,11 +300,14 @@ async fn publication_waits_for_all_fixups_and_never_reissues_an_uncertain_write(
         executor.close(WAIT).await.unwrap();
         insert(&store, record(persisted(1))).await;
         insert(&store, record(persisted(2))).await;
-        let (read, resume_read) = hooks.pause(false);
+        let (binding, resume_binding) = hooks.pause(false);
         let task = tokio::spawn(async move {
             let result = load(&mut store, 21).await;
             (store, result)
         });
+        binding.await.unwrap();
+        let (read, resume_read) = hooks.pause(false);
+        resume_binding.send(()).unwrap();
         read.await.unwrap();
         let (first, resume_first) = hooks.pause(false);
         resume_read.send(()).unwrap();
@@ -331,7 +337,7 @@ async fn publication_waits_for_all_fixups_and_never_reissues_an_uncertain_write(
         if !veto {
             assert_eq!(
                 operations(&hooks),
-                ["Insert", "Insert", "other", "Update", "Update"]
+                ["Insert", "Insert", "other", "other", "Update", "Update"]
             );
         }
     }

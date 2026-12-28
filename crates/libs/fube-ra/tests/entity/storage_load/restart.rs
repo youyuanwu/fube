@@ -1,0 +1,263 @@
+use super::*;
+use std::path::Path;
+
+fn binding() -> RestartBinding {
+    RestartBinding {
+        deployment: "original".into(),
+        local: admission().local_node,
+        fm: owner(),
+    }
+}
+
+async fn restart(
+    binding: &RestartBinding,
+    path: &Path,
+    ticks: u64,
+) -> Result<(Store, StandbyDiscovery)> {
+    binding
+        .open_existing(
+            path,
+            StoreSettings::default(),
+            ticks,
+            NodeDescription::default(),
+            Settings::default(),
+        )
+        .await
+}
+
+async fn saved_node(store: &Store) -> Record {
+    let snapshot = store
+        .submit(Request::Enumerate("ra/node/v1".into()))
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    let Output::Snapshot(records) = &*snapshot else {
+        unreachable!()
+    };
+    records[0].clone()
+}
+
+#[tokio::test]
+async fn empty_inventory_reserves_each_incarnation_and_fences_stale_sessions() {
+    let dir = private_directory();
+    let path = dir.0.join("ra.sqlite");
+    let mut current = binding();
+    assert!(restart(&current, &path, 1).await.is_err());
+    assert!(!path.exists());
+    let mut store = current
+        .create_new(&path, StoreSettings::default())
+        .await
+        .unwrap();
+    assert!(matches!(
+        restart(&current, &path, 100).await,
+        Err(Failure::Store(error)) if error.kind == ErrorKind::Busy
+    ));
+    assert!(matches!(
+        load(&mut store, 21).await,
+        Err(Failure::Admission(_))
+    ));
+    store.close().await.unwrap();
+    assert!(current
+        .create_new(&path, StoreSettings::default())
+        .await
+        .is_err());
+
+    for case in 0..7 {
+        let mut foreign = current.clone();
+        match case {
+            0 => foreign.deployment = "replacement".into(),
+            1 => foreign.local.id = [9; 16],
+            2 => foreign.local.instance += 1,
+            3 => foreign.fm.source.instance += 1,
+            4 => {
+                foreign.fm.source.id = [9; 16];
+                foreign.fm.generation.owner = foreign.fm.source.id;
+            }
+            5 => foreign.fm.generation.owner = [9; 16],
+            _ => foreign.fm.generation.generation -= 1,
+        }
+        assert!(restart(&foreign, &path, 100).await.is_err(), "case {case}");
+    }
+    current.fm.generation.generation += 1;
+    let (store, mut model) = restart(&current, &path, 10).await.unwrap();
+    assert_eq!(model.local_node().instance, 21);
+    assert!(!model.registration().any_replica_found);
+    assert!(model
+        .node_up_ack(
+            &current.fm.source,
+            &generation_header(7),
+            &NodeUpAck::default(),
+            0
+        )
+        .is_err());
+    model
+        .node_up_ack(
+            &current.fm.source,
+            &generation_header(8),
+            &NodeUpAck::default(),
+            0,
+        )
+        .unwrap();
+    drop(model);
+    store.close().await.unwrap();
+    assert!(matches!(
+        restart(&binding(), &path, 200).await,
+        Err(Failure::Admission(_))
+    ));
+    for (ticks, expected) in [(100, 100), (100, 101), (1, 102), (u64::MAX, u64::MAX)] {
+        let (store, model) = restart(&current, &path, ticks).await.unwrap();
+        assert_eq!(model.local_node().instance, expected);
+        drop(model);
+        store.close().await.unwrap();
+    }
+    assert!(matches!(
+        restart(&current, &path, 1).await,
+        Err(Failure::Capacity)
+    ));
+}
+
+#[tokio::test]
+async fn failed_reservation_withholds_even_an_empty_registration() {
+    let dir = private_directory();
+    let path = dir.0.join("ra.sqlite");
+    let current = binding();
+    let store = current
+        .create_new(&path, StoreSettings::default())
+        .await
+        .unwrap();
+    let size = saved_node(&store).await.value.len();
+    store.close().await.unwrap();
+    let result = current
+        .open_existing(
+            &path,
+            StoreSettings {
+                max_value_bytes: size,
+                ..StoreSettings::default()
+            },
+            638_000_000_000_000_000,
+            NodeDescription::default(),
+            Settings::default(),
+        )
+        .await;
+    assert!(matches!(result, Err(Failure::Store(error)) if error.kind == ErrorKind::InvalidInput));
+    let (store, model) = restart(&current, &path, 1).await.unwrap();
+    assert_eq!(model.local_node().instance, 21);
+    drop(model);
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn invalid_or_missing_node_record_never_bootstraps_on_reopen() {
+    let dir = private_directory();
+    let current = binding();
+    for case in 0..4 {
+        let path = dir.0.join(format!("{case}.sqlite"));
+        let store = current
+            .create_new(&path, StoreSettings::default())
+            .await
+            .unwrap();
+        let mut row = saved_node(&store).await;
+        match case {
+            0 => {
+                store
+                    .submit(Request::Delete(row.key))
+                    .unwrap()
+                    .wait()
+                    .await
+                    .unwrap();
+            }
+            1 => {
+                row.key.id = "another".into();
+                insert(&store, row).await;
+            }
+            2 => {
+                row.value.pop();
+                store
+                    .submit(Request::Update(row))
+                    .unwrap()
+                    .wait()
+                    .await
+                    .unwrap();
+            }
+            _ => {
+                let mut future = persisted(1);
+                future.body.replica.node.instance = 21;
+                insert(&store, record(future)).await;
+            }
+        }
+        store.close().await.unwrap();
+        assert!(
+            matches!(
+                restart(&current, &path, 500).await,
+                Err(Failure::Admission(_))
+            ),
+            "case {case}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn validate_before_reservation_but_never_reuse_an_instance_after_failed_fixup() {
+    let dir = private_directory();
+    let path = dir.0.join("ra.sqlite");
+    let current = binding();
+    let store = current
+        .create_new(&path, StoreSettings::default())
+        .await
+        .unwrap();
+    let mut old = persisted(1);
+    old.body.replica.service_endpoint.clear();
+    old.body.replica.replication_endpoint.clear();
+    old.body.replica.first_lsn = -1;
+    old.body.replica.last_lsn = -1;
+    old.open_token = 0;
+    let row = record(old);
+    let size = row.value.len();
+    insert(&store, row).await;
+    store.close().await.unwrap();
+
+    let ticks = 638_000_000_000_000_000;
+    let before = current
+        .open_existing(
+            &path,
+            StoreSettings::default(),
+            ticks + 100,
+            NodeDescription::default(),
+            Settings {
+                max_command_bytes: size - 1,
+                ..Settings::default()
+            },
+        )
+        .await;
+    assert!(matches!(before, Err(Failure::Capacity)));
+    // The larger node instance expands the encoded FT past the store limit,
+    // but the smaller reservation fits and commits before that update.
+    let after = current
+        .open_existing(
+            &path,
+            StoreSettings {
+                max_value_bytes: size,
+                ..StoreSettings::default()
+            },
+            ticks,
+            NodeDescription::default(),
+            Settings::default(),
+        )
+        .await;
+    assert!(
+        matches!(after, Err(Failure::Store(ref error)) if error.kind == ErrorKind::InvalidInput),
+        "unexpected fixup result: {:?}",
+        after.err()
+    );
+    let (store, mut model) = restart(&current, &path, 1).await.unwrap();
+    assert_eq!(model.local_node().instance, ticks + 1);
+    assert!(start(&mut model, false).is_empty());
+    let report = model.take_report(0).unwrap().unwrap();
+    let replica = &report.replicas.0[0].replicas.0[0].description;
+    assert_eq!(&replica.node, model.local_node());
+    assert!(!replica.up);
+    assert_eq!(rows(&store).await[0].body.replica.node, replica.node);
+    drop(model);
+    store.close().await.unwrap();
+}

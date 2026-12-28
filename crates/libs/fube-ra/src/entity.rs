@@ -206,6 +206,16 @@ pub struct Admission {
     pub node_activated: bool,
     pub fabric_upgrading: bool,
 }
+
+/// Trusted deployment and surviving ordinary FM. `local` is the initial
+/// incarnation at creation, or the last incarnation known to FM on restart.
+#[derive(Debug, Clone)]
+pub struct RestartBinding {
+    pub deployment: String,
+    pub local: NodeInstance,
+    pub fm: FmSession,
+}
+
 #[derive(Debug, Clone)]
 pub struct Settings {
     /// Rust execution-profile capability, not a native dynamic property.

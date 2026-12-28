@@ -217,6 +217,10 @@ envelopes belong above P1. The [minimal P2 seam](RaProtocolFoundation.md) now
 stores a selected aggregate. [R5a](RustRaPort.md#r5a-local-store-load-and-fixups)
 loads and fixes these records for startup reporting only. `Store::is_exclusive`
 checks client ownership, not application exit or node incarnation allocation.
+The opt-in [R5b path](RustRaPort.md#r5b-bound-restart-and-node-incarnation)
+uses one additional P1 record (`ra/node/v1`, `incarnation`) for the local
+high-water mark and surviving FM binding. It counts against store limits,
+not the FT count. No SQLite schema change or automatic migration is involved.
 
 [`sqlite.rs`](../../crates/libs/fube-ra-store/src/sqlite.rs) configures and queries
 effective **WAL + synchronous=FULL** on the sole writer before any successful
