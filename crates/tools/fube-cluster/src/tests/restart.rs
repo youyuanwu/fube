@@ -150,6 +150,74 @@ async fn sqlite_ra_abandonment_burns_only_the_exact_unpublished_reservation() {
 }
 
 #[tokio::test]
+async fn sqlite_ra_child_exit_needs_exact_refencing_and_never_reuses_a_reservation() {
+    let fixture = Fixture::new("sqlite-ra-refence");
+    let mut cluster = Cluster::new(fixture.config()).unwrap();
+    cluster.start_with_ra_store().await.unwrap();
+    let result = peer_idle_catch(async {
+        let original = cluster.manager.children[0].launch.clone();
+        let survivor = cluster.manager.children[1].node_pid;
+        cluster.create_partition("create", &original.partition, 1).await?;
+        cluster.wait_operation("create", Duration::from_secs(15)).await?;
+        cluster.kill_node("kill", 1).await?;
+        cluster.node_down(1).await?;
+        let predecessor = serde_json::from_value(cluster.status()["node_failures"][0]["predecessor"].clone()).map_err(err)?;
+        let mut prior = original.node;
+        for phase in [Bootstrap::NodeUp, Bootstrap::FinalUpload, Bootstrap::RestartRemoval] {
+            let reserved = cluster.prepare_ra_restart(1).await?.local_node().clone();
+            assert!(reserved.instance > prior.instance);
+            let op = format!("exit-{phase:?}");
+            cluster.manager.crash_ra_at = Some(phase.clone());
+            let attempt = cluster.execute(command(&op, "restart-node", Some(1))).await?;
+            assert_eq!(attempt["state"], "unknown", "{attempt}");
+            assert!(attempt["error"].as_str().unwrap().contains("owned RA child killed"), "{attempt}");
+            let child = &cluster.manager.children[0];
+            assert_eq!(child.launch.node, reserved);
+            assert!(!child.launch.directory.join("activation-acquired.json").exists());
+            assert_eq!(cluster.manager.ledger.placements[0].bootstrap, phase);
+            assert!(cluster.prepare_ra_restart(1).await.is_err());
+            assert!(cluster.node_down(1).await.is_err());
+            assert!(cluster.restart_node_infrastructure(1).await.is_err());
+            assert!(cluster.refence_ra_restart(1, &prior).await.is_err());
+            assert!(cluster.refence_ra_restart(2, &reserved).await.is_err());
+            let key = crate::model::node_key(&reserved);
+            let canonical = cluster.manager.ledger.catalog.nodes[&key].instance.clone();
+            cluster.manager.ledger.catalog.nodes.get_mut(&key).unwrap().instance.instance = reserved.instance + 1;
+            let refused = cluster.refence_ra_restart(1, &reserved).await.is_err();
+            cluster.manager.ledger.catalog.nodes.get_mut(&key).unwrap().instance = canonical;
+            assert!(refused);
+            tokio::select! {
+                biased;
+                outcome = cluster.refence_ra_restart(1, &reserved) => panic!("unexpected inline fence: {outcome:?}"),
+                _ = std::future::ready(()) => {}
+            }
+            assert!(cluster.restart_node_infrastructure(1).await.is_err());
+            cluster.refence_ra_restart(1, &reserved).await?;
+            let count = cluster.fenced_nodes.len();
+            cluster.refence_ra_restart(1, &reserved).await?;
+            assert_eq!(cluster.fenced_nodes.len(), count);
+            assert_eq!(cluster.status_typed().nodes[0].observed, Observed::Down);
+            assert_eq!(cluster.execute(command(&op, "restart-node", Some(1))).await?, attempt);
+            assert_eq!(cluster.manager.children[1].node_pid, survivor);
+            prior = reserved;
+        }
+        let reserved = cluster.prepare_ra_restart(1).await?.local_node().clone();
+        assert!(reserved.instance > prior.instance);
+        cluster.restart_node_infrastructure(1).await?;
+        assert_eq!(cluster.manager.children[0].launch.node, reserved);
+        assert_eq!(cluster.status_typed().nodes[0].observed, Observed::Absent);
+        assert!(cluster.refence_ra_restart(1, &reserved).await.is_err());
+        cluster.rebuild_replica("rebuild", &original.partition, predecessor, 1).await?;
+        cluster.wait_operation("rebuild", Duration::from_secs(15)).await?;
+        assert_eq!(cluster.status_typed().nodes[0].observed, Observed::Running);
+        Ok::<(), String>(())
+    }).await;
+    let cleanup = cluster.shutdown().await;
+    assert_eq!(cleanup["clean"], true, "{cleanup}");
+    result.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn sqlite_ra_failure_after_grant_cannot_launch_a_second_child() {
     let fixture = Fixture::new("sqlite-ra-grant-failure");
     let mut cluster = Cluster::new(fixture.config()).unwrap();

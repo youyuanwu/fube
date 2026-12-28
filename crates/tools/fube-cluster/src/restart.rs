@@ -367,6 +367,13 @@ impl Cluster {
 
     pub(crate) async fn node_down_typed(&mut self, node: u8) -> Result<NodeDownStatus> {
         let index = self.node_index(node)?;
+        if self
+            .ra_stores
+            .as_ref()
+            .is_some_and(|stores| stores.transferred(index))
+        {
+            return Err("failed SQLite RA launch requires explicit incarnation re-fencing".into());
+        }
         let launch = self.manager.children[index].launch.clone();
         let metadata: Metadata = if let Some(remote) = &mut self.remote {
             serde_json::from_value(remote.request(Operation::NodeOwner { index }).await?)

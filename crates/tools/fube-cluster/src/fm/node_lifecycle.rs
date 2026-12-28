@@ -7,8 +7,10 @@ use fube_ra::protocol::{NativeReplicaRole, NativeReplicaState};
 #[derive(Clone)]
 pub(crate) struct RestartInventory {
     pub(crate) tombstone: Option<Box<AddInstance>>,
+    pub(crate) origin: NodeInstance,
     predecessor: NodeInstance,
     deleted: bool,
+    interrupted: bool,
 }
 
 impl RestartInventory {
@@ -26,6 +28,9 @@ impl RestartInventory {
         }
         // A second restart before a rebuild has no new creation in the FM
         // ledger. The last admitted tombstone still owns that deleted slot.
+        let interrupted = prior.filter(|inventory| inventory.interrupted);
+        let expected_deleted =
+            interrupted.map_or(failure.desired == Desired::Absent, |prior| prior.deleted);
         let previous = failure
             .body
             .as_ref()
@@ -39,7 +44,7 @@ impl RestartInventory {
                 if previous.service.stateful
                     || previous.replica.node != failure.receipt.node
                     || &expected != fixed
-                    || deleted != (failure.desired == Desired::Absent)
+                    || deleted != expected_deleted
                 {
                     return Err("recovered FT does not match the fenced stateless lifetime".into());
                 }
@@ -49,9 +54,29 @@ impl RestartInventory {
         };
         Ok(Self {
             tombstone,
-            predecessor: failure.receipt.node.clone(),
-            deleted: failure.desired == Desired::Absent,
+            origin: interrupted
+                .map_or(&failure.receipt.node, |prior| &prior.origin)
+                .clone(),
+            predecessor: interrupted
+                .map_or(&failure.receipt.node, |prior| &prior.predecessor)
+                .clone(),
+            deleted: expected_deleted,
+            interrupted: false,
         })
+    }
+
+    pub(crate) fn interrupt(&mut self, child: &NodeInstance, phase: &Bootstrap, deleted: bool) {
+        // Before ReplicaUp commits the catalog still owns the older Node.
+        // After it commits a retry must instead retire this child's description.
+        if *phase == Bootstrap::RestartRemoval {
+            self.predecessor = child.clone();
+        }
+        self.deleted = deleted;
+        self.interrupted = true;
+    }
+
+    pub(crate) fn interrupted(&self) -> bool {
+        self.interrupted
     }
 
     fn dropped(&self) -> Option<&AddInstance> {

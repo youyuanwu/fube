@@ -309,10 +309,13 @@ impl Ledger {
                             body.replica.instance,
                         )
                     })
-                    && failure
-                        .replacement
-                        .as_ref()
-                        .is_none_or(|launch| launch.node == placement.launch.node)
+                    && failure.replacement.as_ref().is_none_or(|launch| {
+                        launch.node == placement.launch.node
+                            || placement
+                                .restart_inventory
+                                .as_ref()
+                                .is_some_and(|inventory| inventory.origin == failure.receipt.node)
+                    })
             })
         {
             return Ok(index);

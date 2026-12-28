@@ -119,6 +119,94 @@ async fn stateless_handoff_is_single_use_and_binds_the_exact_fixed_slot() {
 }
 
 #[tokio::test]
+async fn refence_checks_exact_grant_and_only_accepts_deletion_after_inventory() {
+    use RestartProgress::*;
+    let dir = private_directory();
+    let path = dir.0.join("ra.sqlite");
+    let mut current = binding();
+    let store = current
+        .create_new(&path, StoreSettings::default())
+        .await
+        .unwrap();
+    let executor =
+        Executor::new(Arc::new(store.clone()), admission(), Settings::default()).unwrap();
+    make_ready(&executor, &body(1)).await;
+    finish(&store, &executor).await;
+    let (store, mut model) = restart(&current, &path, 30).await.unwrap();
+    current.local = model.local_node().clone();
+    model.stage_stateless_restart(15).await.unwrap();
+    store.close().await.unwrap();
+    assert!(current
+        .retire_stateless_handoff(&path, 16, &mut model, BeforeNodeUp)
+        .await
+        .is_err());
+    assert!(current
+        .retire_stateless_handoff(&path, 15, &mut model, AwaitingInventory)
+        .await
+        .is_err());
+    assert!(!current
+        .retire_stateless_handoff(&path, 15, &mut model, BeforeNodeUp)
+        .await
+        .unwrap());
+    assert!(current
+        .claim_stateless(&path, 15, Settings::default())
+        .await
+        .is_err());
+
+    let (store, mut model) = restart(&current, &path, 1).await.unwrap();
+    assert_eq!(model.local_node().instance, 31);
+    current.local = model.local_node().clone();
+    model.stage_stateless_restart(17).await.unwrap();
+    store.close().await.unwrap();
+    let (store, mut executor) = current
+        .claim_stateless(&path, 17, Settings::default())
+        .await
+        .unwrap();
+    let generation = generation_header(7);
+    {
+        let upload = executor
+            .initial_discovery(
+                &current.local,
+                &current.fm.source,
+                &generation,
+                NodeDescription::default(),
+            )
+            .unwrap();
+        upload
+            .accept_node_up_ack(&NodeUpAck::default(), &generation)
+            .unwrap();
+        let mut report = upload.take_report(65536).unwrap().unwrap();
+        report.replicas = std::mem::take(&mut report.dropped);
+        upload
+            .submit_reply(report, generation)
+            .unwrap()
+            .wait(WAIT)
+            .await
+            .unwrap();
+        assert!(matches!(
+            upload.pending_effect().unwrap().effect,
+            Effect::RemoveReply(_)
+        ));
+    }
+    finish(&store, &executor).await;
+    assert!(current
+        .retire_stateless_handoff(&path, 17, &mut model, AwaitingInventory)
+        .await
+        .is_err());
+    assert!(current
+        .retire_stateless_handoff(&path, 15, &mut model, AwaitingRemoval)
+        .await
+        .is_err());
+    assert!(current
+        .retire_stateless_handoff(&path, 17, &mut model, AwaitingRemoval)
+        .await
+        .unwrap());
+    let (store, model) = restart(&current, &path, 1).await.unwrap();
+    assert!(model.stateless_tombstone().unwrap().unwrap().1);
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn empty_inventory_reserves_each_incarnation_and_fences_stale_sessions() {
     let dir = private_directory();
     let path = dir.0.join("ra.sqlite");

@@ -227,6 +227,9 @@ node record and exact fixed FT bytes (if present). Both the value and the
 snapshot must fit P1 budgets. The successor checks the complete snapshot
 and deletes the grant under exclusive ownership before registration.
 An unconsumed grant blocks another reservation. It does not authorize adoption.
+Only [explicit pre-Hosting re-fencing](RustRaPort.md#r5f-re-fencing-a-failed-replacement-child)
+by the original owner may retire an abandoned grant after a child exit.
+Retirement never lowers the stored high-water mark.
 
 [`sqlite.rs`](../../crates/libs/fube-ra-store/src/sqlite.rs) configures and queries
 effective **WAL + synchronous=FULL** on the sole writer before any successful

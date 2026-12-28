@@ -156,6 +156,14 @@ async fn run_owned(launch: &mut Launch) -> Result<()> {
             Instant::now() + crate::restart::RA_BOOTSTRAP_TIMEOUT,
         )
         .await?;
+        // An unacknowledged profile is not proof of app absence. The original
+        // supervisor must release Hosting separately after FM reconciliation.
+        let release = tokio::time::timeout(Duration::from_secs(10), control.next(launch))
+            .await
+            .map_err(err)??;
+        if !matches!(release, Some(NodeControl::StartRecoveredHosting {})) {
+            return Err("missing recovered Hosting admission".into());
+        }
         durable = Some(store);
         Startup::Recovered(startup)
     } else {

@@ -52,6 +52,8 @@ pub struct Manager {
     pub(crate) finished: Option<Value>,
     pub(crate) targets: Targets,
     pub(crate) progressing_io: bool,
+    #[cfg(test)]
+    pub(crate) crash_ra_at: Option<Bootstrap>,
     commits: CommitQueue,
 }
 impl Manager {
@@ -67,6 +69,8 @@ impl Manager {
             finished: None,
             targets: Targets::new(self.children[0].launch.fm.clone(), vec![])?,
             progressing_io: false,
+            #[cfg(test)]
+            crash_ra_at: None,
             commits: CommitQueue::new(),
         };
         Ok(std::mem::replace(self, inactive))
@@ -211,11 +215,25 @@ impl Manager {
             finished: None,
             targets,
             progressing_io: false,
+            #[cfg(test)]
+            crash_ra_at: None,
             commits: CommitQueue::new(),
         })
     }
 
     pub(crate) async fn attach(&mut self, index: usize, metadata: Metadata) -> Result<Metadata> {
+        self.attach_with_progress(index, metadata, |_| {
+            Err("missing recovered Hosting owner".into())
+        })
+        .await
+    }
+
+    pub(crate) async fn attach_with_progress(
+        &mut self,
+        index: usize,
+        metadata: Metadata,
+        mut recovered: impl FnMut(&Bootstrap) -> Result<()> + Send,
+    ) -> Result<Metadata> {
         if self.commits.busy() {
             return Err("FM update owner is awaiting its original commit/actions".into());
         }
@@ -263,6 +281,11 @@ impl Manager {
             } else {
                 Duration::from_secs(30)
             };
+        let resuming = self.ledger.placements[index].restart_inventory.is_some();
+        let mut phase = Bootstrap::NodeUp;
+        if resuming {
+            recovered(&phase)?;
+        }
         self.targets.set_address(&launch.node, metadata.address)?;
         self.children[index].link = Some(self.targets.connect(&launch.node, end).await?);
         self.ledger.placements[index].link_alive = true;
@@ -273,6 +296,10 @@ impl Manager {
                 } else {
                     return Err(error);
                 }
+            }
+            if resuming && phase != self.ledger.placements[index].bootstrap {
+                phase = self.ledger.placements[index].bootstrap.clone();
+                recovered(&phase)?;
             }
             if self.ledger.placements[index].bootstrap == Bootstrap::Metadata
                 && launch

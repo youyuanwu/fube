@@ -216,6 +216,14 @@ pub struct RestartBinding {
     pub fm: FmSession,
 }
 
+/// Last confirmed FM progress when the supervisor fenced a pre-Hosting child.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestartProgress {
+    BeforeNodeUp,
+    AwaitingInventory,
+    AwaitingRemoval,
+}
+
 #[derive(Debug, Clone)]
 pub struct Settings {
     /// Rust execution-profile capability, not a native dynamic property.

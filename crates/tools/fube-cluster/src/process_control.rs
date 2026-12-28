@@ -13,6 +13,7 @@ pub(crate) enum NodeControl {
     Admit {},
     AdmitSqliteRa {},
     ResumeSqliteRa {},
+    StartRecoveredHosting {},
     Stop {},
     DialPeer { slot: usize, address: SocketAddr },
     ReplaceHost { replica: i64, instance: i64 },

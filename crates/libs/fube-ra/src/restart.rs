@@ -107,7 +107,9 @@ impl StandbyDiscovery {
         {
             return Err(Failure::Admission("missing or transferred reservation"));
         }
-        write(&*self.store, Request::Insert(grant(session, &node, &ft)?)).await
+        write(&*self.store, Request::Insert(grant(session, &node, &ft)?)).await?;
+        self.staged_session = Some(session);
+        Ok(())
     }
 }
 
@@ -131,6 +133,81 @@ impl RestartBinding {
                 Err(error)
             }
         }
+    }
+
+    /// After the original supervisor proves the child exited before Hosting
+    /// release, retire its exact grant (if unclaimed). Never lower the counter.
+    /// Returns whether the retained tombstone is now locally deleted.
+    pub async fn retire_stateless_handoff(
+        &self,
+        path: impl AsRef<Path>,
+        session: u128,
+        prepared: &mut StandbyDiscovery,
+        progress: RestartProgress,
+    ) -> Result<bool> {
+        if self.local != prepared.local
+            || self.fm != prepared.owner
+            || prepared.staged_session != Some(session)
+        {
+            return Err(Failure::Admission("foreign failed RA reservation"));
+        }
+        let slot = prepared.stateless_tombstone()?;
+        if progress == RestartProgress::AwaitingRemoval && !matches!(slot, Some((_, false))) {
+            return Err(Failure::Admission("no reported tombstone to remove"));
+        }
+        let node = SavedNode::new(&self.local, &self.fm).record()?;
+        let fixed = match slot {
+            Some((body, deleted)) => encode(body, Phase::Closed, None, deleted)?,
+            None => vec![],
+        };
+        let transfer = grant(session, &node, &fixed)?;
+        let store = store::Store::open_existing(path, self.identity()?, Default::default())
+            .await
+            .map_err(store_error)?;
+        let result = async {
+            let saved = execute(&store, Request::Enumerate(RECORD_TYPE.into())).await?;
+            let Output::Snapshot(records) = &*saved else {
+                return Err(Failure::Admission("missing failed RA reservation"));
+            };
+            let unclaimed = records.len() == 2
+                && records.contains(&transfer)
+                && progress == RestartProgress::BeforeNodeUp;
+            if !records.contains(&node) || (records.len() != 1 && !unclaimed) {
+                return Err(Failure::Admission(
+                    "foreign or inconsistent failed RA grant",
+                ));
+            }
+            let snapshot = execute(&store, Request::Enumerate(ENTITY_RECORD_TYPE.into())).await?;
+            let Output::Snapshot(entities) = &*snapshot else {
+                return Err(Failure::Admission("missing failed RA inventory"));
+            };
+            let deleted = match (slot, entities.as_slice()) {
+                (None, []) => false,
+                (Some((body, deleted)), [row]) if row.key == entity_key(body.unit.id.guid.0) => {
+                    if row.value == fixed {
+                        deleted
+                    } else if !deleted
+                        && progress == RestartProgress::AwaitingRemoval
+                        && row.value == encode(body, Phase::Closed, None, true)?
+                    {
+                        true
+                    } else {
+                        return Err(Failure::Admission("failed RA changed its fixed FT"));
+                    }
+                }
+                _ => return Err(Failure::Admission("failed RA slot mismatch")),
+            };
+            if unclaimed {
+                write(&store, Request::Delete(transfer.key)).await?;
+            }
+            Ok(deleted)
+        }
+        .await;
+        store.close().await.map_err(store_error)?;
+        if result.is_ok() {
+            prepared.staged_session = None;
+        }
+        result
     }
 
     async fn claim(

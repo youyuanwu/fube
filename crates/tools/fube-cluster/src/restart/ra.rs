@@ -16,6 +16,8 @@ use std::{
 };
 use tokio::task::JoinHandle;
 
+mod refence;
+
 impl Launch {
     pub(crate) fn ra_path(&self) -> PathBuf {
         self.directory
@@ -48,6 +50,7 @@ struct Completion {
 /// particular a cancelled observer cannot drop a half-connected child or FM.
 pub(crate) struct Transfer {
     pub(crate) op: Option<String>,
+    refence: Option<NodeDownReceipt>,
     pub(crate) status: crate::status::ClusterStatus,
     index: usize,
     work: Pin<Box<dyn Future<Output = Completion> + Send>>,
@@ -92,6 +95,10 @@ pub(crate) struct RaStores {
 }
 
 impl RaStores {
+    pub(super) fn transferred(&self, index: usize) -> bool {
+        self.transferring.contains(&index)
+    }
+
     pub(crate) async fn close(&mut self) -> Result<()> {
         let mut failures = vec![];
         for (index, load) in &mut self.loads {
@@ -144,12 +151,21 @@ impl Cluster {
             .and_then(Option::as_ref)
             .ok_or("missing original Node process owner")?;
         let status = process.status();
-        let metadata = child
-            .metadata
+        let interrupted = placement
+            .restart_inventory
             .as_ref()
-            .ok_or("missing original app owner")?;
-        self.manager.validate_metadata(index, metadata, true)?;
-        proof.validate(launch, process.pid(), metadata.profile.as_ref())?;
+            .is_some_and(|inventory| inventory.interrupted());
+        if let Some(metadata) = &child.metadata {
+            self.manager
+                .validate_metadata(index, metadata, !interrupted)?;
+        } else if !interrupted {
+            return Err("missing original app owner".into());
+        }
+        proof.validate(
+            launch,
+            process.pid(),
+            child.metadata.as_ref().and_then(|m| m.profile.as_ref()),
+        )?;
         if self.remote.is_some()
             || self.manager.progressing_io
             || self.manager.ledger.reopening
@@ -158,6 +174,7 @@ impl Cluster {
             || launch.deployment != self.manager.deployment
             || launch.deployment != placement.launch.deployment
             || launch.parent_pid != std::process::id()
+            || child.node_pid != process.pid()
             || launch.placement as usize != index + 1
             || launch.node != placement.launch.node
             || launch.fm != placement.launch.fm
@@ -183,6 +200,18 @@ impl Cluster {
         let mut node = placement
             .node_description
             .clone()
+            .or_else(|| {
+                if !interrupted {
+                    return None;
+                }
+                let prior = self
+                    .manager
+                    .ledger
+                    .catalog
+                    .nodes
+                    .get(&crate::model::node_key(&launch.node))?;
+                Some(prior.description.clone())
+            })
             .ok_or("missing original NodeUp")?;
         node.address.clear();
         node.cluster_connection_port = 0;
@@ -263,7 +292,10 @@ impl Cluster {
         op: Option<String>,
     ) -> Result<Value> {
         if let Some(transfer) = &self.ra_restart {
-            if transfer.op == op && transfer.index + 1 == usize::from(node) {
+            if transfer.refence.is_none()
+                && transfer.op == op
+                && transfer.index + 1 == usize::from(node)
+            {
                 return self.finish_ra_transfer().await;
             }
             return Err("another RA restart owns the original handoff".into());
@@ -277,7 +309,15 @@ impl Cluster {
             .nodes
             .get(&crate::model::node_key(&original.node))
             .ok_or("missing canonical NodeDown")?;
-        if policy.instance != original.node
+        let placement = &self.manager.ledger.placements[index];
+        let before_node_up = placement.bootstrap == crate::fm::Bootstrap::NodeUp
+            && placement
+                .restart_inventory
+                .as_ref()
+                .is_some_and(|inventory| inventory.interrupted())
+            && policy.instance.id == original.node.id
+            && policy.instance.instance < original.node.instance;
+        if (policy.instance != original.node && !before_node_up)
             || policy.is_up
             || policy.state_removed
             || !policy.activated
@@ -363,6 +403,7 @@ impl Cluster {
         });
         self.ra_restart = Some(Transfer {
             op,
+            refence: None,
             index,
             status,
             work,
@@ -385,12 +426,23 @@ impl Cluster {
     }
 
     fn publish_transfer(&mut self, completion: Completion) -> Result<Value> {
-        let Transfer { index, op, .. } = self.ra_restart.take().expect("completed RA restart");
+        let Transfer {
+            index, op, refence, ..
+        } = self.ra_restart.take().expect("completed RA restart");
         self.manager = completion.manager;
         self.processes[index] = completion.process;
         let stores = self.ra_stores.as_mut().expect("SQLite RA");
         if completion.outcome.is_ok() {
             stores.transferring.remove(&index);
+            if let Some(proof) = refence {
+                self.fenced_nodes.push(proof);
+            }
+        } else if refence.is_some() {
+            // An uncertain retirement cannot authorize a second grant mutation.
+            stores.loads.insert(
+                index,
+                Load::Finished(Box::new(Err("failed RA retirement remains fenced".into()))),
+            );
         } else {
             stores
                 .loads

@@ -709,7 +709,25 @@ impl Cluster {
                     manager.validate_metadata(index, &attached, true)?;
                     manager.children[index].metadata = Some(attached);
                 } else {
-                    manager.attach(index, metadata).await?;
+                    #[cfg(test)]
+                    let crash_at = manager.crash_ra_at.take();
+                    manager
+                        .attach_with_progress(index, metadata, |phase| {
+                            #[cfg(test)]
+                            if crash_at.as_ref() == Some(phase) {
+                                process.cleanup().map_err(err)?;
+                                return Err(format!("owned RA child killed at {phase:?}"));
+                            }
+                            if *phase == Bootstrap::Metadata {
+                                process_control::send(
+                                    process,
+                                    &launch,
+                                    NodeControl::StartRecoveredHosting {},
+                                )?;
+                            }
+                            Ok(())
+                        })
+                        .await?;
                 }
                 break;
             }
