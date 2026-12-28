@@ -851,6 +851,7 @@ pub(super) fn launches() -> [Launch; 2] {
         replica: i64::from(placement),
         incarnation: 800 + i64::from(placement),
         peers: vec![],
+        survivor_epoch: None,
     })
 }
 fn profile(launch: &Launch) -> ActualProfile {

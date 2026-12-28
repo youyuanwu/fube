@@ -171,7 +171,7 @@ impl Cluster {
             Bootstrap::FinalUpload => RestartProgress::AwaitingInventory,
             Bootstrap::RestartRemoval => RestartProgress::AwaitingRemoval,
             Bootstrap::Metadata => RestartProgress::AwaitingProfile,
-            Bootstrap::Admitted if launch.profile.secondary_inventory() => {
+            Bootstrap::Admitted if launch.profile.configured_inventory() => {
                 RestartProgress::BindingPeers
             }
             Bootstrap::Admitted => return Err("profile already admitted".into()),

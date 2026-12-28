@@ -265,21 +265,23 @@ losing the sole Primary, the Node can rejoin but its replica stays absent.
 Neither `create_partition` nor `rebuild_replica` can restore that service
 without a surviving copy.
 
-**Configured Secondary restart.** For exactly three embedded
+**Configured replica restart.** For exactly three embedded
 `ServiceProfile::Stateful { target: 3, minimum: 2 }` Nodes, `start_with_ra_store()`
-also supports [rejoining a failed Secondary](../../../docs/cluster/RustRaPort.md#r5k-configured-secondary-rejoin-and-rebuild)
-with the original Primary and other Secondary still running.
+also supports rejoining a failed [Secondary](../../../docs/cluster/RustRaPort.md#r5k-configured-secondary-rejoin-and-rebuild)
+or [Primary](../../../docs/cluster/RustRaPort.md#r5m-configured-primary-loss). Both survivors must remain live.
 
 1. After `node_down`, save the exact `node_failures[].predecessor`, call
-   `reconfigure_partition` with it and wait for completion.
+   `reconfigure_partition` with it and wait for completion. If the Primary
+   failed, this must promote a surviving Secondary before preparation.
 2. Call `prepare_ra_restart` and then `restart_node_infrastructure` on
    the failed placement. The new Node reconciles the historical drop and
    connects to both survivors. Its replica is still **absent**.
 3. Submit `rebuild_replica` with the saved predecessor and the rejoined
    placement. Wait for completion before treating it as a voting Secondary.
 
-The combined `restart_node` shortcut, configured Primary loss and spare
-destinations are not supported by this SQLite path.
+The promoted Primary stays in charge. Rebuilding the former Primary does
+not transfer the writer back. The combined `restart_node` shortcut and
+spare destinations are not supported by this SQLite path.
 
 If a wait is interrupted, repeat the **same** command or drive the original
 operation using `wait_operation` or `drive`. For the direct API, repeat

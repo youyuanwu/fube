@@ -79,7 +79,7 @@ fn grant(session: &RestartSession, node: &Record, ft: &[u8]) -> Result<Record> {
         RestartProfile::Stateless => {}
         RestartProfile::VolatileSingleton => value.extend_from_slice(b"volatile-singleton/v1"),
         RestartProfile::VolatileSecondary(owner) => {
-            value.extend_from_slice(b"volatile-secondary/v1");
+            value.extend_from_slice(b"volatile-secondary/v2");
             value.extend(to_vec(owner).map_err(|_| Failure::Capacity)?);
         }
     }
@@ -104,12 +104,27 @@ impl RestartProfile {
                     && body.unit.consistency.kind == NativePartitionKind::Singleton
             }
             Self::VolatileSecondary(owner) => {
+                let delta = owner
+                    .survivor_epoch
+                    .configuration
+                    .checked_sub(body.unit.current.configuration);
                 body.service.stateful
                     && body.service.partitions == 1
                     && (body.service.target, body.service.minimum) == (3, 2)
                     && (body.unit.target, body.unit.minimum) == (3, 2)
                     && body.unit.consistency.kind == NativePartitionKind::Singleton
                     && body.unit.previous == Epoch::default()
+                    && owner.survivor_epoch.data_loss == body.unit.current.data_loss
+                    && matches!(
+                        (body.replica.current_role, delta),
+                        (
+                            NativeReplicaRole::None | NativeReplicaRole::Secondary,
+                            Some(1)
+                        ) | (
+                            NativeReplicaRole::None | NativeReplicaRole::Primary,
+                            Some(0x1_0000_0001)
+                        )
+                    )
                     && owner.primary.id != owner.secondary.id
                     && [&owner.primary, &owner.secondary]
                         .iter()

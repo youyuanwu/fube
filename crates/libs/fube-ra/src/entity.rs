@@ -229,6 +229,8 @@ pub enum RestartProfile {
 pub struct SecondaryRestart {
     pub primary: NodeInstance,
     pub secondary: NodeInstance,
+    /// Completed removal or promotion, not the failed Node's historical FT.
+    pub survivor_epoch: Epoch,
     pub replica: i64,
     pub instance: i64,
 }

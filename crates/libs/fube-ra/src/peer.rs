@@ -162,7 +162,7 @@ pub struct PeerCreation {
 
 impl EntityState {
     /// The old Node was fenced before handoff. Only the new Idle named by
-    /// that handoff can replace the historical drop at the removal epoch.
+    /// that handoff can replace the historical drop at the survivors' epoch.
     pub fn accepts_secondary_rebuild(
         &self,
         body: &AddInstance,
@@ -173,10 +173,7 @@ impl EntityState {
             return false;
         };
         let mut unit = self.body.unit.clone();
-        let Some(next) = unit.current.configuration.checked_add(1) else {
-            return false;
-        };
-        unit.current.configuration = next;
+        unit.current = owner.survivor_epoch;
         self.phase == Phase::Closed
             && self.local_deleted
             && self.cleanup_pending

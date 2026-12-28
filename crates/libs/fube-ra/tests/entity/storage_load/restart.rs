@@ -227,6 +227,12 @@ async fn loaded_singleton_only_deletes_on_its_sent_roleless_drop() {
 
 #[tokio::test]
 async fn secondary_grant_binds_peers_and_only_the_reserved_new_idle() {
+    for role in [NativeReplicaRole::Secondary, NativeReplicaRole::Primary] {
+        check_secondary_grant(role).await;
+    }
+}
+
+async fn check_secondary_grant(role: NativeReplicaRole) {
     let dir = private_directory();
     let path = dir.0.join("ra.sqlite");
     let mut current = binding();
@@ -240,12 +246,23 @@ async fn secondary_grant_binds_peers_and_only_the_reserved_new_idle() {
     saved.body.service.minimum = 2;
     saved.body.unit.target = 3;
     saved.body.unit.minimum = 2;
-    saved.body.replica.current_role = NativeReplicaRole::Secondary;
+    saved.body.replica.current_role = role;
+    let old_epoch = saved.body.unit.current;
+    let mut removal = old_epoch;
+    removal.configuration += 1;
+    let mut promotion = old_epoch;
+    promotion.configuration += 0x1_0000_0001;
+    let (survivor_epoch, wrong_epoch) = if role == NativeReplicaRole::Primary {
+        (promotion, removal)
+    } else {
+        (removal, promotion)
+    };
     insert(&store, record(saved)).await;
     store.close().await.unwrap();
     let (store, mut model) = restart(&current, &path, 30).await.unwrap();
     current.local = model.local_node().clone();
     let owner = SecondaryRestart {
+        survivor_epoch,
         primary: peer_source(),
         secondary: NodeInstance {
             id: [7; 16],
@@ -264,6 +281,12 @@ async fn secondary_grant_binds_peers_and_only_the_reserved_new_idle() {
         .unwrap();
     store.close().await.unwrap();
     let mut foreign = owner.clone();
+    foreign.survivor_epoch = wrong_epoch;
+    assert!(current
+        .claim_volatile(&path, session(foreign), Settings::default())
+        .await
+        .is_err());
+    let mut foreign = owner.clone();
     foreign.primary.instance += 1;
     assert!(current
         .claim_volatile(&path, session(foreign), Settings::default())
@@ -275,7 +298,7 @@ async fn secondary_grant_binds_peers_and_only_the_reserved_new_idle() {
         .unwrap();
     let generation = generation_header(7);
     let mut idle = (*state(&executor).body).clone();
-    idle.unit.current.configuration += 1;
+    idle.unit.current = survivor_epoch;
     idle.replica = Replica {
         node: current.local.clone(),
         id: owner.replica,
@@ -316,17 +339,22 @@ async fn secondary_grant_binds_peers_and_only_the_reserved_new_idle() {
     }
     let closed = state(&executor);
     assert!(closed.local_deleted && !closed.fm_primary && closed.peer_creation.is_none());
-    for case in 0..4 {
+    for case in 0..5 {
         let mut bad = idle.clone();
         let mut source = owner.primary.clone();
+        let mut deactivation = history.clone();
         match case {
             0 => source = owner.secondary.clone(),
             1 => bad.replica.instance += 1,
             2 => bad.unit.current.configuration += 1,
-            _ => bad.unit.current.data_loss += 1,
+            3 => bad.unit.current.data_loss += 1,
+            _ => {
+                bad.unit.current = wrong_epoch;
+                deactivation.epoch = wrong_epoch;
+            }
         }
         let command = Command::CreateReplica {
-            body: Box::new(CreateReplica::new(bad, history.clone())),
+            body: Box::new(CreateReplica::new(bad, deactivation)),
             source,
             generation: generation.clone(),
         };
@@ -359,12 +387,15 @@ async fn deleted_secondary_must_finish_empty_upload_before_accepting_peer_creati
     saved.phase = Phase::Closed as i64;
     saved.deleted = true;
     saved.cleanup_pending = true;
+    let mut survivor_epoch = saved.body.unit.current;
+    survivor_epoch.configuration += 1;
     insert(&store, record(saved)).await;
     store.close().await.unwrap();
     let (store, mut model) = restart(&current, &path, 30).await.unwrap();
     current.local = model.local_node().clone();
     let session = RestartSession {
         profile: RestartProfile::VolatileSecondary(SecondaryRestart {
+            survivor_epoch,
             primary: peer_source(),
             secondary: NodeInstance {
                 id: [7; 16],

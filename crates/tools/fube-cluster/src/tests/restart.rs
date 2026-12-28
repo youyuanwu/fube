@@ -220,7 +220,18 @@ async fn sqlite_ra_volatile_singleton_rejoins_without_resurrecting_primary() {
 
 #[tokio::test]
 async fn sqlite_ra_secondary_rejoins_survivors_before_explicit_rebuild() {
-    let fixture = Fixture::new("sqlite-ra-secondary");
+    configured_ra_rejoin(2).await;
+}
+
+#[tokio::test]
+async fn sqlite_ra_failed_primary_rejoins_only_as_a_rebuilt_secondary() {
+    configured_ra_rejoin(0).await;
+}
+
+async fn configured_ra_rejoin(lost: usize) {
+    let node = (lost + 1) as u8;
+    let surviving = || (0..3).filter(|&i| i != lost);
+    let fixture = Fixture::new("sqlite-ra-configured");
     let mut config = fixture.config();
     config.profile = ServiceProfile::Stateful {
         target: 3,
@@ -243,23 +254,33 @@ async fn sqlite_ra_secondary_rejoins_survivors_before_explicit_rebuild() {
         .await;
         assert!(data_contact(endpoint, b"write\n").contains("committed=1"));
         until(&mut cluster, |c| {
-            c.status()["nodes"][2]["retained_work"]["app_observation"]["idle_data"]["provider"]
-                ["last"]
-                == 1
+            let status = c.status();
+            (1..3).all(|i| status["nodes"][i]["retained_work"]["app_observation"]["idle_data"]
+                ["provider"]["last"] == 1)
         })
         .await;
-        let old = cluster.manager.ledger.placements[2].observed_body()?;
-        let predecessor = replica_ref(&cluster.manager.ledger, 2);
-        cluster.kill_node("kill", 3).await?;
-        cluster.node_down(3).await?;
-        assert!(cluster.prepare_ra_restart(3).await.is_err());
+        let old = cluster.manager.ledger.placements[lost].observed_body()?;
+        let predecessor = replica_ref(&cluster.manager.ledger, lost);
+        cluster.kill_node("kill", node).await?;
+        cluster.node_down(node).await?;
+        assert!(cluster.prepare_ra_restart(node).await.is_err());
         cluster
             .reconfigure_partition("remove", &partition, predecessor.clone())
             .await?;
         cluster
             .wait_operation("remove", Duration::from_secs(30))
             .await?;
-        let model = cluster.prepare_ra_restart(3).await?;
+        let primary = cluster.manager.ledger.primary_index();
+        assert_ne!(primary, lost);
+        let promoted = cluster.status();
+        let writer = promoted["nodes"][primary]["endpoint"].as_str().unwrap();
+        if lost == 0 {
+            assert!(promoted["nodes"][lost]["endpoint"].is_null());
+            assert!(data_contact(writer, b"read\n").contains("committed=1"));
+        } else {
+            assert_eq!(writer, endpoint);
+        }
+        let model = cluster.prepare_ra_restart(node).await?;
         let reserved = model.local_node().clone();
         assert!(reserved.instance > old.replica.node.instance);
         assert!(
@@ -286,12 +307,12 @@ async fn sqlite_ra_secondary_rejoins_survivors_before_explicit_rebuild() {
             .description;
         assert_eq!(
             unit.current.configuration,
-            old.unit.current.configuration + 1
+            old.unit.current.configuration + if lost == 0 { 0x1_0000_0001 } else { 1 }
         );
         assert_eq!(unit.current.data_loss, old.unit.current.data_loss);
         unit.current.data_loss += 1;
-        assert!(cluster.prepare_ra_restart(3).await.is_err());
-        assert!(cluster.restart_node_infrastructure(3).await.is_err());
+        assert!(cluster.prepare_ra_restart(node).await.is_err());
+        assert!(cluster.restart_node_infrastructure(node).await.is_err());
         cluster
             .manager
             .ledger
@@ -302,7 +323,7 @@ async fn sqlite_ra_secondary_rejoins_survivors_before_explicit_rebuild() {
             .description
             .current
             .data_loss -= 1;
-        let survivor = &cluster.manager.children[0].launch;
+        let survivor = &cluster.manager.children[primary].launch;
         let slot = survivor
             .peers
             .iter()
@@ -315,16 +336,16 @@ async fn sqlite_ra_secondary_rejoins_survivors_before_explicit_rebuild() {
         let mut receipt: PeerDownReceipt = read_json(&ready)?;
         receipt.node_pid += 1;
         write_json(&ready, &receipt)?;
-        assert!(cluster.prepare_ra_restart(3).await.is_err());
-        assert!(cluster.restart_node_infrastructure(3).await.is_err());
+        assert!(cluster.prepare_ra_restart(node).await.is_err());
+        assert!(cluster.restart_node_infrastructure(node).await.is_err());
         receipt.node_pid -= 1;
         write_json(&ready, &receipt)?;
-        assert_eq!(cluster.prepare_ra_restart(3).await?.local_node(), &reserved);
-        assert!(cluster.restart_node(3).await.is_err());
-        assert_eq!(cluster.manager.children[2].launch.node, old.replica.node);
-        assert_eq!(cluster.status_typed().nodes[2].observed, Observed::Down);
+        assert_eq!(cluster.prepare_ra_restart(node).await?.local_node(), &reserved);
+        assert!(cluster.restart_node(node).await.is_err());
+        assert_eq!(cluster.manager.children[lost].launch.node, old.replica.node);
+        assert_eq!(cluster.status_typed().nodes[lost].observed, Observed::Down);
         let after = cluster.status();
-        for i in 0..2 {
+        for i in surviving() {
             assert_eq!(
                 after["nodes"][i]["node_pid"],
                 original["nodes"][i]["node_pid"]
@@ -334,44 +355,48 @@ async fn sqlite_ra_secondary_rejoins_survivors_before_explicit_rebuild() {
                 original["nodes"][i]["app_pid"]
             );
         }
-        assert!(data_contact(endpoint, b"write 2\n").contains("committed=2"));
-        cluster.abandon_ra_restart(3, &reserved).await?;
-        let successor = cluster.prepare_ra_restart(3).await?.local_node().clone();
+        assert!(data_contact(writer, b"write 2\n").contains("committed=2"));
+        cluster.abandon_ra_restart(node, &reserved).await?;
+        let successor = cluster.prepare_ra_restart(node).await?.local_node().clone();
         assert!(successor.instance > reserved.instance);
         let survivors = cluster.manager.ledger.current_membership()?;
-        let restart = || command("rejoin", "restart-node", Some(3));
+        let restart = || command("rejoin", "restart-node", Some(node));
         tokio::select! {
             biased;
             result = cluster.execute(restart()) => panic!("expected a retained transfer: {result:?}"),
             _ = std::future::ready(()) => {}
         }
-        assert!(cluster.rebuild_replica("early", &partition, predecessor.clone(), 3).await.is_err());
+        assert!(cluster.rebuild_replica("early", &partition, predecessor.clone(), node).await.is_err());
         let outcome = cluster.execute(restart()).await?;
         assert_eq!(outcome["state"], "complete", "{outcome}");
         assert_eq!(outcome["replica_recovery"], "not_requested");
         assert_eq!(cluster.execute(restart()).await?, outcome);
         assert_eq!(cluster.manager.ledger.current_membership()?, survivors);
-        assert_eq!(cluster.status_typed().nodes[2].observed, Observed::Absent);
+        assert_eq!(cluster.status_typed().nodes[lost].observed, Observed::Absent);
+        assert!(cluster.status()["nodes"][lost]["endpoint"].is_null());
         let catalog = &cluster.manager.ledger.catalog;
         let dropped = catalog.replica(&old.unit.id, &successor).unwrap();
         expected.replica.node = successor.clone();
         assert_eq!(dropped.description, expected.replica);
         assert!(dropped.flags.deleted && !dropped.flags.endpoint_available);
         assert!(catalog.replica(&old.unit.id, &old.replica.node).is_none());
-        for survivor in &cluster.manager.children[..2] {
+        for i in surviving() {
+            let survivor = &cluster.manager.children[i];
             assert!(survivor.launch.peers.iter().any(|peer| peer.node == successor));
         }
-        assert!(data_contact(endpoint, b"write 3\n").contains("committed=3"));
+        assert!(data_contact(writer, b"write 3\n").contains("committed=3"));
         let mut stale = predecessor.clone();
         stale.incarnation += 1;
-        assert!(cluster.rebuild_replica("stale", &partition, stale, 3).await.is_err());
-        cluster.rebuild_replica("restore", &partition, predecessor, 3).await?;
+        assert!(cluster.rebuild_replica("stale", &partition, stale, node).await.is_err());
+        cluster.rebuild_replica("restore", &partition, predecessor, node).await?;
         cluster.wait_operation("restore", Duration::from_secs(30)).await?;
         let restored = cluster.manager.ledger.current_membership()?;
         assert_eq!(restored.replicas.0.len(), 3);
         assert_eq!(restored.unit.current.data_loss, survivors.unit.current.data_loss);
         let after = cluster.status();
-        for i in 0..2 {
+        assert_eq!(cluster.manager.ledger.primary_index(), primary);
+        assert!(after["nodes"][lost]["endpoint"].is_null());
+        for i in surviving() {
             assert_eq!(after["nodes"][i]["node_pid"], original["nodes"][i]["node_pid"]);
             assert_eq!(after["nodes"][i]["app_pid"], original["nodes"][i]["app_pid"]);
         }
@@ -382,12 +407,12 @@ async fn sqlite_ra_secondary_rejoins_survivors_before_explicit_rebuild() {
         }));
         until(&mut cluster, |c| {
             let status = c.status();
-            let copy = &status["nodes"][2]["retained_work"]["app_observation"]["idle_data"]["provider"];
+            let copy = &status["nodes"][lost]["retained_work"]["app_observation"]["idle_data"]["provider"];
             copy["last"] == 3 && copy["copy_in_progress"] == false
         }).await;
-        assert!(data_contact(endpoint, b"write 4\n").contains("committed=4"));
+        assert!(data_contact(writer, b"write 4\n").contains("committed=4"));
         until(&mut cluster, |c| {
-            c.status()["nodes"][2]["retained_work"]["app_observation"]["idle_data"]["provider"]["last"] == 4
+            c.status()["nodes"][lost]["retained_work"]["app_observation"]["idle_data"]["provider"]["last"] == 4
         }).await;
         Ok::<(), String>(())
     })
@@ -1373,20 +1398,54 @@ fn completed(body: &DoReconfiguration) -> ConfigurationReply {
 }
 
 #[test]
-fn secondary_inventory_rejects_primary_loss_and_stale_or_incomplete_removal() {
+fn configured_inventory_requires_exact_completed_removal_or_promotion() {
     for lost in [0, 1] {
         let mut ledger = configured_ledger(3, 2);
         ledger.record_node_down(lost, proof(&ledger, lost)).unwrap();
         let request = ledger.reconfigure_node_down(lost).unwrap().unwrap();
-        assert!(ledger.secondary_restart_predecessor(lost).is_err());
+        assert!(ledger.configured_restart_predecessor(lost).is_err());
         ledger
             .configuration_reply(ledger.configuration_target_index(), completed(&request))
             .unwrap();
-        if lost == 0 {
-            assert!(ledger.secondary_restart_predecessor(lost).is_err());
-            continue;
-        }
-        ledger.secondary_restart_predecessor(lost).unwrap();
+        ledger.configured_restart_predecessor(lost).unwrap();
+        let primary = ledger.primary_index();
+        ledger.placements[lost].launch.peers.reverse();
+        let reserved = ledger.placements[lost].launch.node.instance + 1;
+        let launch = ledger.prepare_restart_at(lost, Some(reserved)).unwrap();
+        assert_eq!(launch.peers[0].node, ledger.placements[primary].launch.node);
+        assert_eq!(
+            launch.survivor_epoch,
+            Some(request.configuration.unit.current)
+        );
+        let mut stale = ledger.clone();
+        stale.placements[primary].endpoint = None;
+        assert!(stale.configured_restart_predecessor(lost).is_err());
+        let mut stale = ledger.clone();
+        let promoted = stale
+            .swap
+            .as_mut()
+            .unwrap()
+            .body
+            .configuration
+            .replicas
+            .0
+            .iter_mut()
+            .find(|r| r.current_role == NativeReplicaRole::Primary)
+            .unwrap();
+        promoted.previous_role = if lost == 0 {
+            NativeReplicaRole::Primary
+        } else {
+            NativeReplicaRole::Secondary
+        };
+        assert!(stale.configured_restart_predecessor(lost).is_err());
+        let mut stale = ledger.clone();
+        stale.placements[2]
+            .observed_unit
+            .as_mut()
+            .unwrap()
+            .current
+            .configuration -= 1;
+        assert!(stale.configured_restart_predecessor(lost).is_err());
         let mut stale = ledger.clone();
         stale.node_failures[0]
             .body
@@ -1394,7 +1453,7 @@ fn secondary_inventory_rejects_primary_loss_and_stale_or_incomplete_removal() {
             .unwrap()
             .replica
             .instance += 1;
-        assert!(stale.secondary_restart_predecessor(lost).is_err());
+        assert!(stale.configured_restart_predecessor(lost).is_err());
         let mut stale = ledger.clone();
         stale
             .swap
@@ -1405,9 +1464,9 @@ fn secondary_inventory_rejects_primary_loss_and_stale_or_incomplete_removal() {
             .unit
             .previous
             .configuration -= 1;
-        assert!(stale.secondary_restart_predecessor(lost).is_err());
+        assert!(stale.configured_restart_predecessor(lost).is_err());
         ledger.placements[2].link_alive = false;
-        assert!(ledger.secondary_restart_predecessor(lost).is_err());
+        assert!(ledger.configured_restart_predecessor(lost).is_err());
     }
 }
 

@@ -238,6 +238,8 @@ pub struct Launch {
     pub incarnation: i64,
     #[serde(default)]
     pub peers: Vec<Peer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub survivor_epoch: Option<Epoch>,
 }
 impl Launch {
     pub fn ingress(&self) -> Result<fube_node::control::ingress::Ingress> {

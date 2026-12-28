@@ -117,13 +117,9 @@ impl RestartInventory {
         let slot = self
             .tombstone
             .as_deref()
-            .ok_or("missing configured Secondary drop")?;
+            .ok_or("missing configured replica drop")?;
         let mut expected = slot.unit.clone();
-        expected.current.configuration = expected
-            .current
-            .configuration
-            .checked_add(1)
-            .ok_or("Secondary removal epoch exhausted")?;
+        expected.current = launch.survivor_epoch.ok_or("missing survivor epoch")?;
         if current.unit != expected
             || current.service != slot.service
             || current.replicas.0.len() != 2
@@ -306,6 +302,15 @@ pub(crate) struct NodeFailure {
     pub desired: Desired,
     pub replacement: Option<Launch>,
     pub recovery_error: Option<String>,
+}
+
+// OpenSF FailoverUnit::UpdateEpochForConfigurationChange preserves data loss.
+fn node_down_epoch(mut epoch: Epoch, primary_changed: bool) -> Result<Epoch> {
+    epoch.configuration = epoch
+        .configuration
+        .checked_add(if primary_changed { 0x1_0000_0001 } else { 1 })
+        .ok_or("NodeDown configuration epoch exhausted")?;
+    Ok(epoch)
 }
 
 impl Ledger {
@@ -648,12 +653,7 @@ impl Ledger {
         body.configuration.service = previous.service.clone();
         body.configuration.unit = previous.unit.clone();
         body.configuration.unit.previous = previous.unit.current;
-        body.configuration.unit.current.configuration = previous
-            .unit
-            .current
-            .configuration
-            .checked_add(if primary_changed { 0x1_0000_0001 } else { 1 })
-            .ok_or("NodeDown configuration epoch exhausted")?;
+        body.configuration.unit.current = node_down_epoch(previous.unit.current, primary_changed)?;
         body.configuration.replicas = previous.replicas.clone();
         for replica in &mut body.configuration.replicas.0 {
             replica.previous_role = replica.current_role;
@@ -675,22 +675,22 @@ impl Ledger {
         Ok(body)
     }
 
-    /// The failed Secondary's store predates its removal. Its old epoch is
-    /// evidence only against the completed, same-Primary NodeDown transition.
-    pub(crate) fn secondary_restart_predecessor(&self, index: usize) -> Result<&AddInstance> {
+    /// The failed replica's store predates its removal. Match the exact
+    /// NodeDown transition, including both surviving votes on promotion.
+    pub(crate) fn configured_restart_predecessor(&self, index: usize) -> Result<&AddInstance> {
         let placement = self
             .placements
             .get(index)
-            .ok_or("unknown Secondary placement")?;
+            .ok_or("unknown configured placement")?;
         let proof = placement
             .node_down
             .as_ref()
-            .ok_or("missing Secondary NodeDown")?;
+            .ok_or("missing configured NodeDown")?;
         let failure = self
             .node_failures
             .iter()
             .find(|f| f.index == index && &f.receipt == proof)
-            .ok_or("missing fenced Secondary lineage")?;
+            .ok_or("missing fenced replica lineage")?;
         let interrupted = placement
             .restart_inventory
             .as_ref()
@@ -700,12 +700,13 @@ impl Ledger {
                 .node_failures
                 .iter()
                 .find(|f| f.index == index && f.receipt.node == inventory.origin)
-                .ok_or("missing original Secondary failure")?,
+                .ok_or("missing original replica failure")?,
             None => failure,
         };
-        let old = origin.body.as_ref().ok_or("no failed Secondary replica")?;
+        let old = origin.body.as_ref().ok_or("no failed configured replica")?;
+        let promotion = old.replica.current_role == NativeReplicaRole::Primary;
         if self.placements.len() != 3
-            || !placement.launch.profile.secondary_inventory()
+            || !placement.launch.profile.configured_inventory()
             || self.repair.is_some()
             || self.restoration.is_some()
             || self.generation_pending()
@@ -713,7 +714,7 @@ impl Ledger {
             || failure.recovery_error.is_some()
             || origin.desired != Desired::Running
             || old.replica.node != origin.receipt.node
-            || old.replica.current_role != NativeReplicaRole::Secondary
+            || !old.replica.current_role.is_active()
             || old.replica.previous_role != NativeReplicaRole::None
             || !old.replica.up
             || old.replica.state != NativeReplicaState::Ready
@@ -724,7 +725,7 @@ impl Ledger {
             || (old.unit.target, old.unit.minimum) != (3, 2)
             || old.unit.previous != Epoch::default()
         {
-            return Err("SQLite inventory requires one fenced volatile 3/2 Secondary".into());
+            return Err("SQLite inventory requires one fenced volatile 3/2 member".into());
         }
         let removal = self
             .swap
@@ -733,22 +734,18 @@ impl Ledger {
                 !swap.unknown
                     && self.node_reconfiguration == Some(swap.body.configuration.unit.current)
             })
-            .ok_or("Secondary inventory requires explicit survivor reconfiguration")?;
+            .ok_or("inventory requires explicit survivor reconfiguration")?;
         let reply = removal
             .reply
             .as_ref()
             .filter(|r| r.error == 0)
-            .ok_or("Secondary inventory waits for survivor reconfiguration completion")?;
+            .ok_or("inventory waits for survivor reconfiguration completion")?;
         let request = &removal.body.configuration;
         let mut unit = old.unit.clone();
         unit.previous = old.unit.current;
-        unit.current.configuration = unit
-            .current
-            .configuration
-            .checked_add(1)
-            .ok_or("Secondary removal epoch exhausted")?;
+        unit.current = node_down_epoch(old.unit.current, promotion)?;
         let mut lost = old.replica.clone();
-        lost.previous_role = NativeReplicaRole::Secondary;
+        lost.previous_role = lost.current_role;
         lost.current_role = NativeReplicaRole::None;
         lost.up = false;
         lost.state = NativeReplicaState::Dropped;
@@ -759,7 +756,7 @@ impl Ledger {
             || request.replicas.0.len() != 3
             || !request.replicas.0.contains(&lost)
         {
-            return Err("Secondary does not match the removal epoch or lifetime".into());
+            return Err("failed replica does not match the removal epoch or lifetime".into());
         }
         unit.previous = Epoch::default();
         let current = self.current_membership()?;
@@ -767,7 +764,7 @@ impl Ledger {
         let retired = self
             .catalog
             .replica(&unit.id, retired_node)
-            .ok_or("missing retired Secondary")?;
+            .ok_or("missing retired configured replica")?;
         lost.previous_role = NativeReplicaRole::None;
         if let Some(inventory) = interrupted {
             if inventory.deleted {
@@ -794,21 +791,36 @@ impl Ledger {
                 .count()
                 != 1
             || current.replicas.0.iter().any(|r| {
+                let previous_role = if promotion {
+                    NativeReplicaRole::Secondary
+                } else {
+                    r.current_role
+                };
                 !reply.replicas.0.contains(r)
+                    || r.previous_role != NativeReplicaRole::None
+                    || (promotion && (r.first_lsn < 0 || r.last_lsn < 0))
+                    || !self.placements.iter().any(|p| {
+                        p.launch.node == r.node
+                            && p.replica == r.id
+                            && p.incarnation == r.instance
+                            && p.observed_unit.as_ref() == Some(&unit)
+                            && p.observed_replica.as_ref() == Some(r)
+                            && p.endpoint.as_ref()
+                                == (r.current_role == NativeReplicaRole::Primary)
+                                    .then_some(&r.service_endpoint)
+                    })
                     || !request.replicas.0.iter().any(|before| {
                         before.node == r.node
                             && before.id == r.id
                             && before.instance == r.instance
-                            && before.previous_role == r.current_role
+                            && before.previous_role == previous_role
                             && before.current_role == r.current_role
                             && before.up
                             && before.state == NativeReplicaState::Ready
                     })
             })
         {
-            return Err(
-                "Secondary inventory requires the exact surviving Primary and Secondary".into(),
-            );
+            return Err("inventory requires the exact surviving Primary and Secondary".into());
         }
         Ok(old)
     }
@@ -876,8 +888,19 @@ impl Ledger {
         let mut launch = placement.launch.clone();
         launch.node.instance = match reserved {
             Some(instance) if instance > launch.node.instance => {
-                if launch.profile.secondary_inventory() {
-                    self.secondary_restart_predecessor(index)?;
+                if launch.profile.configured_inventory() {
+                    self.configured_restart_predecessor(index)?;
+                    let current = self.current_membership()?;
+                    let primary = current
+                        .replicas
+                        .0
+                        .iter()
+                        .find(|r| r.current_role == NativeReplicaRole::Primary)
+                        .ok_or("missing surviving Primary")?;
+                    // The grant and the child use Primary, Secondary order,
+                    // independent of the original placement numbers.
+                    launch.peers.sort_by_key(|peer| peer.node != primary.node);
+                    launch.survivor_epoch = Some(current.unit.current);
                 } else {
                     launch.profile.restart_profile()?;
                 }

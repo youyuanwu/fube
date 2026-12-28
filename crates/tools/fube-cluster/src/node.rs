@@ -113,7 +113,8 @@ async fn run_owned(launch: &mut Launch) -> Result<()> {
         NodeControl::Admit {} => None,
         NodeControl::ResumeSqliteRa {} if launch.restart_session().is_ok() => None,
         NodeControl::AdmitSqliteRa {}
-            if launch.profile.restart_profile().is_ok() || launch.profile.secondary_inventory() =>
+            if launch.profile.restart_profile().is_ok()
+                || launch.profile.configured_inventory() =>
         {
             Some(
                 launch

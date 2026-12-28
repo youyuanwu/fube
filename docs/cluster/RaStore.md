@@ -225,9 +225,11 @@ not the FT count. No SQLite schema change or automatic migration is involved.
 record in that namespace, `handoff`, containing the session ID, expected
 node record and exact fixed FT bytes (if present). The [volatile singleton](RustRaPort.md#r5i-volatile-singleton-inventory)
 adds a profile tag between the node record and FT bytes, even for an empty
-slot. A [configured Secondary](RustRaPort.md#r5k-configured-secondary-rejoin-and-rebuild)
-binds both surviving Node instances and the new replica ID and instance
-in its grant. Its first transfer requires a nondeleted drop; [after a failed
+slot. A [configured replica](RustRaPort.md#r5m-configured-primary-loss)
+binds both surviving Node instances in role order, their completed epoch
+and the new replica ID and instance in the `volatile-secondary/v2` grant.
+The FT still carries its historical epoch. Its first transfer requires a
+nondeleted drop; [after a failed
 peer rebind](RustRaPort.md#r5l-interrupted-secondary-peer-rebinding) the exact
 committed deletion travels with the next grant. The stateless encoding is
 unchanged. Both the value and the

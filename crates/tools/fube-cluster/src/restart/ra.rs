@@ -19,7 +19,7 @@ use tokio::task::JoinHandle;
 mod refence;
 
 impl ServiceProfile {
-    pub(crate) fn secondary_inventory(self) -> bool {
+    pub(crate) fn configured_inventory(self) -> bool {
         self.configured_sizes() == Some((3, 2))
     }
 
@@ -34,16 +34,14 @@ impl ServiceProfile {
 
 impl Launch {
     pub(crate) fn restart_session(&self) -> Result<RestartSession> {
-        let profile = if self.profile.secondary_inventory() {
+        let profile = if self.profile.configured_inventory() {
             let [primary, secondary] = self.peers.as_slice() else {
-                return Err("Secondary restart requires two original peers".into());
+                return Err("configured restart requires two original peers".into());
             };
-            if self.placement == 1 {
-                return Err("configured Primary restart is not supported".into());
-            }
             RestartProfile::VolatileSecondary(fube_ra::entity::SecondaryRestart {
                 primary: primary.node.clone(),
                 secondary: secondary.node.clone(),
+                survivor_epoch: self.survivor_epoch.ok_or("missing survivor epoch")?,
                 replica: self.replica,
                 instance: self.incarnation,
             })
@@ -152,7 +150,7 @@ impl RaStores {
 }
 
 impl Manager {
-    fn verify_secondary_survivors(
+    fn verify_configured_survivors(
         &self,
         index: usize,
         processes: &mut [Option<OwnedApp>],
@@ -161,7 +159,7 @@ impl Manager {
         let proof = self.ledger.placements[index]
             .node_down
             .as_ref()
-            .ok_or("missing Secondary NodeDown")?;
+            .ok_or("missing configured NodeDown")?;
         if self.children.len() != self.ledger.placements.len()
             || self
                 .ledger
@@ -170,7 +168,7 @@ impl Manager {
                 .get(&crate::model::node_key(&proof.node))
                 .is_none_or(|node| node.instance != proof.node || node.is_up || node.state_removed)
         {
-            return Err("Secondary is not the current fenced FM owner".into());
+            return Err("failed Node is not the current fenced FM owner".into());
         }
         for (i, child) in self.children.iter().enumerate() {
             if i == index {
@@ -182,7 +180,7 @@ impl Manager {
                 .peers
                 .iter()
                 .position(|peer| peer.node.id == proof.node.id)
-                .ok_or("survivor does not own the fenced Secondary route")?;
+                .ok_or("survivor does not own the fenced Node route")?;
             let previous = self.route_fence(index, &child.launch.peers[slot], fenced)?;
             child.verify_peer_down(slot, previous)?;
         }
@@ -224,7 +222,7 @@ impl Cluster {
     /// Opt in before launching the original Nodes. The embedded FM
     /// stays alive; this profile does not support fresh-empty replacement.
     pub async fn start_with_ra_store(&mut self) -> Result<()> {
-        if self.config.profile.secondary_inventory() {
+        if self.config.profile.configured_inventory() {
             if self.manager.ledger.placements.len() != 3 {
                 return Err("configured SQLite inventory requires exactly three Nodes".into());
             }
@@ -343,9 +341,9 @@ impl Cluster {
         let (launch, description) = self.fenced_ra_owner(index)?;
         let path = launch.ra_path();
         let binding = launch.ra_binding();
-        let secondary = if launch.profile.secondary_inventory() {
-            let previous = self.manager.ledger.secondary_restart_predecessor(index)?;
-            self.manager.verify_secondary_survivors(
+        let configured = if launch.profile.configured_inventory() {
+            let previous = self.manager.ledger.configured_restart_predecessor(index)?;
+            self.manager.verify_configured_survivors(
                 index,
                 &mut self.processes,
                 &self.fenced_nodes,
@@ -380,8 +378,8 @@ impl Cluster {
             }))
         });
         let model = &load.resolve().await?.1;
-        if let Some(previous) = secondary {
-            self.manager.verify_secondary_survivors(
+        if let Some(previous) = configured {
+            self.manager.verify_configured_survivors(
                 index,
                 &mut self.processes,
                 &self.fenced_nodes,
@@ -394,7 +392,7 @@ impl Cluster {
                 .as_ref()
                 .is_some_and(|inventory| inventory.interrupted_delete());
             if model.inspect_volatile_tombstone().map_err(err)? != Some((&expected, deleted)) {
-                return Err("recovered FT does not match the fenced Secondary".into());
+                return Err("recovered FT does not match the fenced replica".into());
             }
         }
         Ok(model)
@@ -449,9 +447,9 @@ impl Cluster {
         let index = self.node_index(node)?;
         let (original, _) = self.fenced_ra_owner(index)?;
         let original = original.clone();
-        if original.profile.secondary_inventory() {
-            self.manager.ledger.secondary_restart_predecessor(index)?;
-            self.manager.verify_secondary_survivors(
+        if original.profile.configured_inventory() {
+            self.manager.ledger.configured_restart_predecessor(index)?;
+            self.manager.verify_configured_survivors(
                 index,
                 &mut self.processes,
                 &self.fenced_nodes,
@@ -516,7 +514,7 @@ impl Cluster {
                 .volatile_tombstone(session.profile.clone())
                 .map_err(err)?,
         )?;
-        if launch.profile.secondary_inventory() {
+        if launch.profile.configured_inventory() {
             inventory.bind_survivors(&launch, self.manager.ledger.current_membership()?)?;
         }
         inventory.validate_predecessor(&self.manager.ledger.catalog)?;
@@ -546,8 +544,8 @@ impl Cluster {
                 if !store.close().await.map_err(err)?.is_clean() {
                     return Err("RA store handoff did not drain cleanly".into());
                 }
-                if original.profile.secondary_inventory() {
-                    manager.verify_secondary_survivors(index, &mut processes, &fenced)?;
+                if original.profile.configured_inventory() {
+                    manager.verify_configured_survivors(index, &mut processes, &fenced)?;
                 }
                 manager
                     .install_restart(index, launch, Some(inventory))
@@ -562,7 +560,7 @@ impl Cluster {
                     true,
                 )
                 .await?;
-                if original.profile.secondary_inventory() {
+                if original.profile.configured_inventory() {
                     rebind_node_peers(
                         &mut manager,
                         &mut processes,
