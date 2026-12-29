@@ -900,6 +900,16 @@ async fn sqlite_ra_lost_admission_during_catchup_refreshes_both_quorums() {
 }
 
 #[tokio::test]
+async fn sqlite_ra_lost_admission_before_catchup_install_retires_the_unadopted_idle() {
+    lost_admission(AdmissionLoss::FailedCatchupInstall).await;
+}
+
+#[tokio::test]
+async fn sqlite_ra_lost_admission_late_catchup_install_preserves_the_adopted_session() {
+    lost_admission(AdmissionLoss::LateCatchupInstall).await;
+}
+
+#[tokio::test]
 async fn sqlite_ra_lost_admission_during_deactivation_waits_for_the_survivor() {
     lost_admission(AdmissionLoss::Deactivate).await;
 }
@@ -912,6 +922,8 @@ async fn sqlite_ra_lost_admission_first_delivery_already_has_the_destination_dow
 #[derive(PartialEq)]
 enum AdmissionLoss {
     FirstDelivery,
+    FailedCatchupInstall,
+    LateCatchupInstall,
     Catchup,
     Deactivate,
     BeforeActivate,
@@ -922,6 +934,10 @@ enum AdmissionLoss {
 
 async fn lost_admission(phase: AdmissionLoss) {
     let activation_pending = !matches!(phase, AdmissionLoss::End | AdmissionLoss::Reply);
+    let installing = matches!(
+        phase,
+        AdmissionLoss::FailedCatchupInstall | AdmissionLoss::LateCatchupInstall
+    );
     let fixture = Fixture::new("sqlite-ra-lost-admission");
     let mut config = fixture.config();
     config.profile = ServiceProfile::Stateful {
@@ -991,6 +1007,9 @@ async fn lost_admission(phase: AdmissionLoss) {
         } else if phase != AdmissionLoss::Reply {
             let built = hold_peer_loss_incoming(&mut cluster, 0, "AddReplicaReply", budget).await?;
             let (owner, barrier, stage) = match phase {
+                AdmissionLoss::FailedCatchupInstall | AdmissionLoss::LateCatchupInstall => {
+                    (0, "local-catchup-install", "Catchup")
+                }
                 AdmissionLoss::Catchup => (0, "local-catchup", "Catchup"),
                 AdmissionLoss::Activate => (2, "local-secondary-role", "Activate"),
                 AdmissionLoss::End => (0, "local-current-configuration", "End"),
@@ -1003,6 +1022,17 @@ async fn lost_admission(phase: AdmissionLoss) {
                 .runtime_root
                 .join("deployment/HostingLocalStatefulApp_App1/work");
             fs::write(work.join(format!("{barrier}.block")), b"hold admission").map_err(err)?;
+            if installing || phase == AdmissionLoss::Catchup {
+                fs::write(work.join("local-catchup.track-removal"), b"observe cleanup")
+                    .map_err(err)?;
+            }
+            if phase == AdmissionLoss::FailedCatchupInstall {
+                fs::write(
+                    work.join("local-catchup-install.fail"),
+                    b"fail before adoption",
+                )
+                .map_err(err)?;
+            }
             release = Some(work.join(format!("{barrier}.release")));
             cluster.receive_message(0, built).await?;
             until(&mut cluster, |c| {
@@ -1105,15 +1135,24 @@ async fn lost_admission(phase: AdmissionLoss) {
                     if phase == AdmissionLoss::FirstDelivery {
                         cluster.send_configuration(&admission).await?;
                     }
-                    if let Some(ready) = pending_fence {
+                    if installing || pending_fence.is_some() {
+                        let stage = if installing { "Catchup" } else { "Deactivate" };
                         let expected = serde_json::to_value(&retry.configuration).map_err(err)?;
                         observe_without_fm_scan(&cluster, |c| {
                             let status = c.status();
                             let config = &status["nodes"][0]["retained_work"]["local_replica"]
                                 ["configuration"];
-                            config["stage"] == "Deactivate" && config["request"] == expected
+                            config["stage"] == stage && config["request"] == expected
                         })
                         .await?;
+                    }
+                    if installing {
+                        let release = release.as_ref().unwrap();
+                        assert!(!release.with_file_name("local-catchup.removed").exists());
+                        fs::remove_file(release.with_extension("block")).map_err(err)?;
+                        fs::write(release, b"finish first installation").map_err(err)?;
+                    }
+                    if let Some(ready) = pending_fence {
                         paused.as_mut().unwrap().resume()?;
                         observe_without_fm_scan(&cluster, |_| ready.exists()).await?;
                         assert_eq!(cluster.node_down(3).await?["duplicate"], true);
@@ -1149,6 +1188,26 @@ async fn lost_admission(phase: AdmissionLoss) {
                 hold_peer_loss_incoming(&mut cluster, 0, "DoReconfigurationReply", budget).await?
             }
         };
+        if installing || phase == AdmissionLoss::Catchup {
+            let removed = release
+                .as_ref()
+                .unwrap()
+                .with_file_name("local-catchup.removed");
+            assert_eq!(
+                removed
+                    .with_file_name("local-catchup-install.installed")
+                    .exists(),
+                phase == AdmissionLoss::LateCatchupInstall
+            );
+            if phase == AdmissionLoss::FailedCatchupInstall {
+                assert_eq!(
+                    fs::read_to_string(removed).expect("unadopted Idle removal callback"),
+                    lost.replica.to_string()
+                );
+            } else {
+                assert!(!removed.exists());
+            }
+        }
         let (completed, _) = decode_do_reconfiguration_reply(&held.message).map_err(err)?;
         assert_eq!(
             completed.unit.current.configuration,
@@ -1300,6 +1359,8 @@ async fn lost_admission(phase: AdmissionLoss) {
             slot.unit,
             match phase {
                 AdmissionLoss::FirstDelivery
+                | AdmissionLoss::FailedCatchupInstall
+                | AdmissionLoss::LateCatchupInstall
                 | AdmissionLoss::Catchup
                 | AdmissionLoss::Deactivate
                 | AdmissionLoss::BeforeActivate => base.unit.clone(),

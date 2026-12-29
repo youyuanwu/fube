@@ -9361,6 +9361,22 @@ async fn fenced_admission_drop(stage: ConfigurationStage) {
             let updated = configured(&refresh);
             assert_eq!(updated.flags, NativeProxyFlags::CATCH_UP);
             assert_eq!(updated.replicas, down.replicas);
+            let removed = RemovalCompletion {
+                unit: down.unit.clone(),
+                local: updated.local.clone(),
+                remote: down.replicas.0[2].clone(),
+                error: 0,
+                detail: ProxyErrorDetail::default(),
+            };
+            assert!(matches!(refresh.as_slice(),
+                [Effect::RemoveIdle { body, replica, .. }, Effect::UpdateConfiguration { .. }]
+                if body.unit == removed.unit && body.replica == removed.local && **replica == removed.remote));
+            let mut stale = removed.clone();
+            stale.remote.instance -= 1;
+            assert_eq!(
+                run(&executor, Command::CompleteRemoval(Box::new(stale))).await,
+                Disposition::IgnoredStale
+            );
             let mut membership_only = updated.clone();
             membership_only.flags = NativeProxyFlags::NONE;
             for stale in [catchup, membership_only] {
@@ -9377,6 +9393,10 @@ async fn fenced_admission_drop(stage: ConfigurationStage) {
             assert!(effects(&executor).is_empty());
             run(&executor, reconfigure(down.clone())).await;
             assert_eq!(effects(&executor), refresh);
+            run(&executor, Command::CompleteRemoval(Box::new(removed))).await;
+            assert!(effects(&executor).is_empty());
+            run(&executor, Command::RetryConfiguration(down.unit.id.clone())).await;
+            assert_eq!(effects(&executor), refresh[1..]);
             run(&executor, Command::CompleteConfiguration(Box::new(updated))).await;
         }
         if stage == ConfigurationStage::Deactivate {

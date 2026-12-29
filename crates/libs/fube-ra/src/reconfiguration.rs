@@ -901,9 +901,16 @@ fn start_admission_removal(state: &mut EntityState, body: &Configuration) -> Res
         .iter_mut()
         .find(|r| r.target == target.node)
         .ok_or(Failure::Admission("missing dropped admission build"))?;
+    // The Idle was built at the stable PC, even when the up admission
+    // has already advanced the Primary's local FT to the new epoch.
+    let build_unit = FailoverUnit {
+        current: body.unit.previous,
+        previous: Epoch::default(),
+        ..body.unit.clone()
+    };
     let built = remote
         .add_reply()
-        .filter(|r| r.error == 0 && r.unit == state.body.unit)
+        .filter(|r| r.error == 0 && r.unit == build_unit)
         .ok_or(Failure::Admission(
             "dropped admission requires the current Ready Idle",
         ))?;
@@ -954,7 +961,7 @@ fn update_admission(
     current: &EntityState,
     config: &Reconfiguration,
     update: Configuration,
-) -> Transition {
+) -> Result<Transition> {
     let stage = match config.stage {
         // Refresh both quorums. Only a matching Catchup completion can
         // advance to Deactivate, not the overlapping refresh reply.
@@ -967,22 +974,27 @@ fn update_admission(
                 r.up && r.current_role == NativeReplicaRole::Secondary
                     && !config.activated.contains(&r.node)
             }) {
-                return Transition::ignored(Disposition::IgnoredPending);
+                return Ok(Transition::ignored(Disposition::IgnoredPending));
             }
             ConfigurationStage::End
         }
         // Do not replace an in-flight final RAP operation or rewrite its
         // committed result when activation won the race with NodeDown.
         ConfigurationStage::End | ConfigurationStage::Complete => {
-            return Transition {
+            return Ok(Transition {
                 update: Update::None,
                 effects: pending_effects(current),
                 disposition: Disposition::Applied,
-            };
+            });
         }
-        _ => return Transition::ignored(Disposition::IgnoredPending),
+        _ => return Ok(Transition::ignored(Disposition::IgnoredPending)),
     };
     let mut state = current.clone();
+    if stage == ConfigurationStage::Catchup {
+        // RAP may not have adopted the Idle yet. An adopted session can
+        // acknowledge this removal without invoking the replicator again.
+        start_admission_removal(&mut state, &update)?;
+    }
     state.configuration = Some(update.clone());
     let active = state.reconfiguration.as_mut().expect("pending admission");
     active.request = update;
@@ -992,7 +1004,7 @@ fn update_admission(
         // Refresh RAP without ending reconfiguration or satisfying the S/S reply.
         effects.push(configuration_effect(&state, NativeProxyFlags::NONE));
     }
-    lifecycle::changed(state, effects, true)
+    Ok(lifecycle::changed(state, effects, true))
 }
 
 fn admitted(
@@ -1054,7 +1066,7 @@ pub(super) fn transition(
                         {
                             return Ok(Transition::ignored(Disposition::IgnoredNotReady));
                         }
-                        return Ok(update_admission(current, config, body.configuration));
+                        return update_admission(current, config, body.configuration);
                     }
                     if admission_drop(&body.configuration, &config.request) {
                         return Ok(Transition::ignored(Disposition::IgnoredStale));

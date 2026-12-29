@@ -560,6 +560,32 @@ impl IReplicator for ObservedReplicator {
         self.inner.abort();
     }
 }
+impl ObservedReplicator {
+    fn configuration_barrier(&self, name: &str, message: &[u8]) -> Result<bool> {
+        if !self
+            .resource
+            .with_file_name(format!("{name}.block"))
+            .exists()
+        {
+            return Ok(false);
+        }
+        let release = self.resource.with_file_name(format!("{name}.release"));
+        std::fs::write(
+            self.resource.with_file_name(format!("{name}.held")),
+            message,
+        )?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !release.exists() {
+            if std::time::Instant::now() >= deadline {
+                return Err(Error::Protocol(
+                    "bounded fixture configuration barrier timed out",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Ok(true)
+    }
+}
 impl IPrimaryReplicator for ObservedReplicator {
     fn on_data_loss(&self, cancel: Cancellation) -> ApiFuture<'_, bool> {
         self.inner.on_data_loss(cancel)
@@ -569,6 +595,18 @@ impl IPrimaryReplicator for ObservedReplicator {
         current: ReplicaSetConfig,
         previous: ReplicaSetConfig,
     ) -> Result<()> {
+        let held = self.configuration_barrier("local-catchup-install", b"before installation")?;
+        if held
+            && self
+                .resource
+                .with_file_name("local-catchup-install.fail")
+                .exists()
+        {
+            return Err(Error::Remote {
+                code: 0x80004005u32 as i32 as i64,
+                message: "fixture catch-up configuration not installed".into(),
+            });
+        }
         let refresh = self
             .resource
             .with_file_name("local-catchup.held")
@@ -584,6 +622,13 @@ impl IPrimaryReplicator for ObservedReplicator {
             });
         self.inner
             .update_catch_up_replica_set_configuration(current, previous)?;
+        if held {
+            std::fs::write(
+                self.resource
+                    .with_file_name("local-catchup-install.installed"),
+                b"installed",
+            )?;
+        }
         if let Some(refresh) = refresh {
             std::fs::write(
                 self.resource.with_file_name("local-catchup.refreshed"),
@@ -593,29 +638,10 @@ impl IPrimaryReplicator for ObservedReplicator {
         Ok(())
     }
     fn update_current_replica_set_configuration(&self, current: ReplicaSetConfig) -> Result<()> {
-        if self
-            .resource
-            .with_file_name("local-current-configuration.block")
-            .exists()
-        {
-            let release = self
-                .resource
-                .with_file_name("local-current-configuration.release");
-            std::fs::write(
-                release.with_file_name("local-current-configuration.held"),
-                b"original current configuration",
-            )
-            .expect("publish fixture configuration barrier");
-            let deadline = std::time::Instant::now() + Duration::from_secs(30);
-            while !release.exists() {
-                if std::time::Instant::now() >= deadline {
-                    return Err(Error::Protocol(
-                        "bounded fixture configuration barrier timed out",
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(2));
-            }
-        }
+        self.configuration_barrier(
+            "local-current-configuration",
+            b"original current configuration",
+        )?;
         self.inner.update_current_replica_set_configuration(current)
     }
     fn wait_for_catch_up_quorum(
@@ -651,7 +677,18 @@ impl IPrimaryReplicator for ObservedReplicator {
         self.inner.build_replica(replica, cancel)
     }
     fn remove_replica(&self, replica: i64) -> Result<()> {
-        self.inner.remove_replica(replica)
+        self.inner.remove_replica(replica)?;
+        if self
+            .resource
+            .with_file_name("local-catchup.track-removal")
+            .exists()
+        {
+            std::fs::write(
+                self.resource.with_file_name("local-catchup.removed"),
+                replica.to_string(),
+            )?;
+        }
+        Ok(())
     }
 }
 impl IStateProvider for ObservedProvider {
