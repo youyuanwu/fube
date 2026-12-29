@@ -9323,7 +9323,7 @@ async fn fenced_admission_drop_on_first_delivery_retires_idle_without_removing_m
             );
         }
         let mut stale = end.clone();
-        stale.replicas = repair.replicas;
+        stale.replicas = repair.replicas.clone();
         assert_eq!(
             run(&executor, Command::CompleteConfiguration(Box::new(stale))).await,
             Disposition::IgnoredStale
@@ -9346,10 +9346,13 @@ async fn fenced_admission_drop_on_first_delivery_retires_idle_without_removing_m
         assert!(effects(&executor).is_empty());
         release.send(()).unwrap();
         ticket.wait(WAIT).await.unwrap();
+        let completion = effects(&executor);
         assert!(
-            matches!(effects(&executor).as_slice(), [Effect::DoReconfigurationReply(reply)]
+            matches!(completion.as_slice(), [Effect::DoReconfigurationReply(reply)]
             if !reply.replicas.0[2].up && reply.replicas.0[2].state == NativeReplicaState::Dropped)
         );
+        let committed = state(&executor);
+        let calls = hooks.calls.load(Ordering::SeqCst);
         assert_eq!(
             run(
                 &executor,
@@ -9358,8 +9361,20 @@ async fn fenced_admission_drop_on_first_delivery_retires_idle_without_removing_m
             .await,
             Disposition::IgnoredStale
         );
-        assert_eq!(state(&executor).reconfiguration.as_ref().unwrap().error, 0);
+        assert_eq!(committed.reconfiguration.as_ref().unwrap().error, 0);
+        assert_eq!(
+            run(&executor, Command::RetryConfiguration(down.unit.id.clone())).await,
+            Disposition::IgnoredStale
+        );
+        assert_eq!(
+            run(&executor, reconfigure(repair)).await,
+            Disposition::IgnoredStale
+        );
         assert!(effects(&executor).is_empty());
+        run(&executor, reconfigure(down)).await;
+        assert_eq!(effects(&executor), completion);
+        assert_eq!(state(&executor), committed);
+        assert_eq!(hooks.calls.load(Ordering::SeqCst), calls);
         finish(&store, &executor).await;
     }
 }

@@ -320,7 +320,9 @@ A nonzero `result` is the last failed attempt; keep driving the same admission.
 If cleanup succeeded but the [final update failed](../../../docs/cluster/RustRaPort.md#r5ae-failed-final-update-after-idle-cleanup),
 `retained_work.local_replica.configuration` stays in `End` with a nonzero
 `error`. The Primary retries only that update.
-Wait for the final reply; cleanup does not remove the down member from FM.
+If the [final reply is lost](../../../docs/cluster/RustRaPort.md#r5af-lost-final-down-admission-reply),
+keep driving the pending admission. The Primary replays its committed
+reply without repeating cleanup. Wait for FM to accept it before removal.
 During catch-up, both quorums still require both survivors.
 The surviving Secondary must still acknowledge deactivation and activation,
 and the Primary must finish its runtime update. The original rebuild stays

@@ -934,12 +934,18 @@ async fn sqlite_ra_lost_admission_retries_only_the_failed_final_update_after_idl
     lost_admission(AdmissionLoss::FailedFinalUpdate).await;
 }
 
+#[tokio::test]
+async fn sqlite_ra_lost_admission_replays_down_reply_without_runtime_or_survivor_work() {
+    lost_admission(AdmissionLoss::DownReply).await;
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum AdmissionLoss {
     FirstDelivery,
     HeldRemoval,
     FailedRemoval,
     FailedFinalUpdate,
+    DownReply,
     FailedCatchupInstall,
     LateCatchupInstall,
     Catchup,
@@ -957,6 +963,7 @@ async fn lost_admission(phase: AdmissionLoss) {
         AdmissionLoss::HeldRemoval
             | AdmissionLoss::FailedRemoval
             | AdmissionLoss::FailedFinalUpdate
+            | AdmissionLoss::DownReply
     );
     let installing = matches!(
         phase,
@@ -1136,7 +1143,7 @@ async fn lost_admission(phase: AdmissionLoss) {
             .unwrap();
         target.up = false;
         target.state = NativeReplicaState::Dropped;
-        let now = Instant::now() + Duration::from_secs(11);
+        let mut now = Instant::now() + Duration::from_secs(11);
         let held = match held {
             Some(held) => held,
             None => {
@@ -1301,17 +1308,47 @@ async fn lost_admission(phase: AdmissionLoss) {
             .unwrap()
             .instance -= 1;
         cluster.ledger.configuration_reply(0, stale)?;
-        if phase != AdmissionLoss::Reply {
-            cluster.receive_message(0, held).await?;
-        } else {
-            drop(held);
+        let held = if matches!(phase, AdmissionLoss::DownReply | AdmissionLoss::Reply) {
+            let committed = if phase == AdmissionLoss::DownReply {
+                // The down update already consumed the first FM retry.
+                now += Duration::from_secs(11);
+                &down_request
+            } else {
+                &admission
+            };
+            let expected = serde_json::to_value(&committed.configuration).map_err(err)?;
+            observe_without_fm_scan(&cluster, |c| {
+                let status = c.status();
+                let config = &status["nodes"][0]["retained_work"]["local_replica"]["configuration"];
+                config["stage"] == "Complete" && config["request"] == expected
+            })
+            .await?;
+            assert!(cluster
+                .ledger
+                .repair
+                .as_ref()
+                .unwrap()
+                .configuration
+                .as_ref()
+                .unwrap()
+                .reply
+                .is_none());
+            assert!(cluster.prepare_ra_restart(3).await.is_err());
+            assert!(cluster
+                .reconfigure_partition("lost-reply", &partition, lost.clone())
+                .await
+                .is_err());
+
             let retry = cluster
                 .ledger
                 .configuration_retry(now)
                 .ok_or("missing admission replay")?;
             assert_eq!(retry, down_request);
-            cluster.send_configuration(&retry).await?;
-        }
+            replay_completed_admission(&mut cluster, held, &retry).await?
+        } else {
+            held
+        };
+        cluster.receive_message(0, held).await?;
         until(&mut cluster, |c| {
             c.ledger
                 .repair
@@ -1408,6 +1445,7 @@ async fn lost_admission(phase: AdmissionLoss) {
                 | AdmissionLoss::HeldRemoval
                 | AdmissionLoss::FailedRemoval
                 | AdmissionLoss::FailedFinalUpdate
+                | AdmissionLoss::DownReply
                 | AdmissionLoss::FailedCatchupInstall
                 | AdmissionLoss::LateCatchupInstall
                 | AdmissionLoss::Catchup
@@ -1459,6 +1497,37 @@ async fn lost_admission(phase: AdmissionLoss) {
     let cleanup = cluster.shutdown().await;
     result.unwrap().unwrap();
     assert_eq!(cleanup["clean"], true, "{cleanup}");
+}
+
+async fn replay_completed_admission(
+    cluster: &mut Cluster,
+    lost: wire::Incoming,
+    retry: &DoReconfiguration,
+) -> Result<wire::Incoming> {
+    let original = lost.message.body().clone();
+    drop(lost);
+    let app_pid = cluster.ledger.placements[0]
+        .profile
+        .as_ref()
+        .unwrap()
+        .app_pid;
+    let mut app = quorum::PausedProcess::pause(app_pid).await?;
+    let mut survivor = quorum::PausedProcess::pause(cluster.children[1].node_pid).await?;
+    cluster.send_configuration(retry).await?;
+    let replay =
+        hold_peer_loss_incoming(cluster, 0, "DoReconfigurationReply", Duration::from_secs(5))
+            .await?;
+    survivor.resume()?;
+    app.resume()?;
+    let body = replay.message.body();
+    assert!(original.segments().flatten().eq(body.segments().flatten()));
+    assert_eq!(
+        decode_do_reconfiguration_reply(&replay.message)
+            .map_err(err)?
+            .1,
+        Owner::Fm
+    );
+    Ok(replay)
 }
 
 async fn held_admission_cleanup(
