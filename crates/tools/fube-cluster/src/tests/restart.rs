@@ -269,6 +269,16 @@ async fn sqlite_ra_bound_survivor_exit_blocks_second_peer_update() {
     survivor_exit_during_hosting(HostingGate::BindPeer(1)).await;
 }
 
+#[tokio::test]
+async fn sqlite_ra_recipient_exit_blocks_first_peer_receipt() {
+    survivor_exit_during_hosting(HostingGate::AcceptPeer(0)).await;
+}
+
+#[tokio::test]
+async fn sqlite_ra_bound_survivor_exit_blocks_second_peer_receipt() {
+    survivor_exit_during_hosting(HostingGate::AcceptPeer(1)).await;
+}
+
 async fn prepare_secondary_restart(cluster: &mut Cluster) -> Result<(NodeInstance, ReplicaRef)> {
     let budget = Duration::from_secs(30);
     let partition = cluster.children[0].launch.partition.clone();
@@ -294,6 +304,16 @@ fn check_interrupted_peer_routes(
     predecessor: &ReplicaRef,
 ) -> Result<()> {
     let replacement = &cluster.children[2].launch;
+    let (confirmed, pending) = match gate {
+        HostingGate::BindPeer(i) => (i, None),
+        HostingGate::AcceptPeer(i) => (i, Some(i)),
+        _ => (0, None),
+    };
+    let inventory = cluster.ledger.placements[2]
+        .restart_inventory
+        .as_ref()
+        .unwrap();
+    assert_eq!(inventory.pending_peer, pending);
     for (i, child) in cluster.children[..2].iter().enumerate() {
         let (slot, peer) = child
             .launch
@@ -302,26 +322,35 @@ fn check_interrupted_peer_routes(
             .enumerate()
             .find(|(_, peer)| peer.node.id == listener.node.id)
             .unwrap();
-        let update = format!("peer-update-{slot}-{}.json", listener.node.instance);
-        if matches!(gate, HostingGate::BindPeer(next) if i < next) {
+        let name = format!("peer-update-{slot}-{}", listener.node.instance);
+        let update = child.launch.directory.join(format!("{name}.json"));
+        let outgoing = replacement
+            .peers
+            .iter()
+            .position(|p| p.node == child.launch.node)
+            .unwrap();
+        let connection = replacement
+            .directory
+            .join(format!("peer-connected-{outgoing}.json"));
+        if i < confirmed {
             assert_eq!(peer.node, listener.node);
             assert_eq!(peer.session, listener.session);
-            assert!(child.launch.directory.join(update).exists());
-            let outgoing = replacement
-                .peers
-                .iter()
-                .position(|p| p.node == child.launch.node)
-                .unwrap();
-            let connected: PeerDialReceipt = read_json(
-                &replacement
-                    .directory
-                    .join(format!("peer-connected-{outgoing}.json")),
-            )?;
+            assert!(update.exists());
+            let connected: PeerDialReceipt = read_json(&connection)?;
             assert_eq!(connected.peer, child.launch.node);
             assert_eq!(connected.session, listener.session);
         } else {
             assert_eq!(peer.node.instance, predecessor.node_instance);
-            assert!(!child.launch.directory.join(update).exists());
+            assert!(!connection.exists());
+            assert_eq!(update.exists(), pending == Some(i));
+            if pending == Some(i) {
+                let receipt: PeerUpdateReceipt =
+                    read_json(&child.launch.directory.join(format!("{name}-ready.json")))?;
+                assert_eq!(receipt.session, child.launch.session);
+                assert_eq!(receipt.node_pid, child.node_pid);
+                assert_eq!(receipt.previous, peer.node);
+                assert_eq!(receipt.replacement, listener.node);
+            }
         }
     }
     Ok(())
@@ -344,12 +373,14 @@ async fn survivor_exit_during_hosting(gate: HostingGate) {
             .ledger
             .prepare_restart_at(2, Some(reserved.instance))?
             .directory;
-        let admitted = matches!(gate, HostingGate::BindPeer(_));
+        let admitted = matches!(gate, HostingGate::BindPeer(_) | HostingGate::AcceptPeer(_));
         let survivor = match gate {
             HostingGate::Prepare | HostingGate::Publish => 0,
             HostingGate::Launch | HostingGate::Admit => 1,
             // Lose the survivor other than the intended update recipient.
             HostingGate::BindPeer(next) => 1 - next,
+            // The Primary owns the first receipt and is already connected at the second.
+            HostingGate::AcceptPeer(_) => 0,
         };
         let pid = cluster.ledger.placements[survivor]
             .profile
@@ -416,7 +447,6 @@ async fn survivor_exit_during_hosting(gate: HostingGate) {
             assert_eq!(slot.bootstrap, Bootstrap::Metadata);
             assert!(slot.profile.is_none());
         }
-        assert!(inventory.pending_peer.is_none());
         check_interrupted_peer_routes(&cluster, gate, &listener, &predecessor)?;
         let profile = if let Some(report) = report {
             assert!(matches!(inventory.app_launch, fm::AppLaunch::Issued));
@@ -442,7 +472,7 @@ async fn survivor_exit_during_hosting(gate: HostingGate) {
         assert_eq!(directory.join("app-request.json").exists(), prepared);
         assert_eq!(directory.join("profile.json").exists(), published);
         let partition = slot.launch.partition.clone();
-        assert!(cluster.rebuild_replica("rebuild", &partition, predecessor, 3).await.is_err());
+        assert!(cluster.rebuild_replica("rebuild", &partition, predecessor.clone(), 3).await.is_err());
         assert!(cluster.abandon_ra_restart(3, &reserved).await.is_err());
         assert!(cluster.restart_node_infrastructure(3).await.is_err());
         assert_eq!(
@@ -483,6 +513,7 @@ async fn survivor_exit_during_hosting(gate: HostingGate) {
         if admitted {
             assert!(cluster.refence_ra_restart(3, &reserved).await.is_err());
             assert_eq!(cluster.execute(restart()).await?, attempt);
+            check_interrupted_peer_routes(&cluster, gate, &listener, &predecessor)?;
         }
         assert!(cluster.prepare_ra_restart(3).await.is_err());
         Ok::<(), String>(())

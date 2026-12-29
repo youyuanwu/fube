@@ -836,6 +836,12 @@ async fn rebind_node_peers(
         }
         let receipt = manager.children[survivor].peer_update_receipt(slot, &replacement)?;
         if recovered {
+            #[cfg(test)]
+            manager
+                .pause_hosting(crate::manager::HostingGate::AcceptPeer(survivor))
+                .await?;
+            // The listener may already be installed. Keep its update pending on loss.
+            Cluster::guard_rejoin_survivors(manager, processes, index)?;
             manager.check_update_admission()?;
         }
         manager.children[survivor].launch.peers[slot] = peer;
