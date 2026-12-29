@@ -817,6 +817,13 @@ async fn run_owned(launch: &mut Launch) -> Result<()> {
                         "package_sequence":node.activation().identity().map(|identity| identity.code.package_sequence),
                     })
                 });
+                let removal_observation = |removal: &ra::RemoteRemoval| {
+                    serde_json::json!({
+                        "fm_owned":removal.fm_request.is_some(),
+                        "replica":removal.replica,
+                        "result":removal.result, "detail":removal.detail,
+                    })
+                };
                 let remote_idle =
                     state
                         .and_then(|state| state.remote_idles.first())
@@ -830,11 +837,7 @@ async fn run_owned(launch: &mut Launch) -> Result<()> {
                                 "build":remote.build.as_ref().map(|build| serde_json::json!({
                                     "result":build.result, "detail":build.detail,
                                 })),
-                                "removal":remote.removal.as_ref().map(|removal| serde_json::json!({
-                                    "fm_owned":removal.fm_request.is_some(),
-                                    "replica":removal.replica,
-                                    "result":removal.result, "detail":removal.detail,
-                                })),
+                                "removal":remote.removal.as_ref().map(removal_observation),
                             })
                         });
                 let app_logs = node.activation().logs();
@@ -872,6 +875,7 @@ async fn run_owned(launch: &mut Launch) -> Result<()> {
                         "replica":r.body.replica.0.replica, "reply":r.reply,
                         "ready":r.ready && r.removal.is_none(),
                         "build":r.build.as_ref().map(|b| serde_json::json!({"result":b.result,"detail":b.detail})),
+                        "removal":r.removal.as_ref().map(removal_observation),
                     })).collect::<Vec<_>>()),
                     "peer_command_error":adapter.peer_command_error(),
                     "peer_idle":remote_idle, "local_replica":local_replica,

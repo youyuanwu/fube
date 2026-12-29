@@ -1309,6 +1309,30 @@ also checks the committed LFUM and rejects a cleanup reply with a changed
 endpoint. Both the FM retry and the RA timer resend only the outstanding
 cleanup, not the completed activation.
 
+### R5ad. Failed Idle cleanup after survivor activation
+
+OpenSF `ra/ReconfigurationAgent.cpp::ReplicatorRemoveIdleReplicaReplyHandler`
+returns on failure without clearing `ReplicatorRemovePending`. In Phase 4,
+`ra/FailoverUnit.cpp::ProcessReplicaMessageResend` retries the outstanding
+replica operation. The successful survivor activation is not repeated.
+
+The [process case](../../crates/tools/fube-cluster/src/tests/restart.rs)
+fails `remove_replica` at the [R5ac barrier](#r5ac-idle-cleanup-after-survivor-activation)
+and waits until the Primary RA records the error against the exact dropped
+I/S replica. The [Node observation](../../crates/tools/fube-cluster/src/node.rs)
+reports `removal` per remote Idle, including the replica, result and
+error detail. `fm_owned: false` distinguishes this local cleanup from an
+FM `RemoveReplica` request.
+
+The same down admission retries cleanup for that replica. While the
+second callback is held, the survivor remains `Complete`, the Primary
+remains in `End`, and neither restart nor membership removal is allowed.
+Cleanup success permits the final runtime update, not the FM reply.
+The [RA test](../../crates/libs/fube-ra/tests/entity.rs) checks that a
+late failure cannot reopen successful cleanup: only the final update
+is retried. Explicit removal, SQLite rejoin and a fresh rebuild still
+follow the [original epoch sequence](#r5x-destination-loss-before-activate-commits).
+
 ## 9. Port sequence and evidence gates
 
 These define delivery gates. P1's implementation/evidence is described in the
@@ -1368,7 +1392,7 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 | R3. Replica lifecycle | [R3a](#r3a-missing-and-closed-getlsn) handles missing and closed `GetLSN` targets. [R3b](#r3b-closed-deactivate-and-replacement) and [R3c](#r3c-closed-activate-and-createreplica-retries) cover closed peer configuration and volatile Idle replacement races. [R3d](#r3d-primary-changes-during-creation-and-activation) covers volatile Idle Drop and pending I/S redirection. | Qualify persisted rebuild and broader in-flight membership changes separately. |
 | R4. Reconfiguration | Live swaps, failover, [R4a phase-0 abort](#r4a-phase-0-demotion-abort) and [R4b phase-1 data-loss reporting](#r4b-phase-1-data-loss-reporting). | General supersession, forced restart of unknown failover members and multi-survivor recovery after declared loss remain separate. |
 | R5. [Durable restart](#8-restart-protocol-and-safety-boundary) | [R5a](#r5a-local-store-load-and-fixups) loads committed entities. [R5b](#r5b-bound-restart-and-node-incarnation) reserves the incarnation. [R5c](#r5c-supervisor-fenced-startup-preparation) fences the old owners. [R5d](#r5d-reserved-stateless-rejoin) reconciles embedded stateless inventory. [R5e](#r5e-interrupted-stateless-handoff) retains ownership across cancelled waits. [R5f](#r5f-re-fencing-a-failed-replacement-child) re-fences failed pre-Hosting children. [R5g](#r5g-loss-after-hosting-release) covers a live-observed registered app. [R5h](#r5h-loss-before-live-app-observation) distinguishes withheld from issued launch permission. [R5i](#r5i-volatile-singleton-inventory) reconciles a lost volatile singleton. [R5j](#r5j-configured-secondary-inventory) qualifies 3/2 Secondary preparation. [R5k](#r5k-configured-secondary-rejoin-and-rebuild) rejoins and explicitly rebuilds it. [R5l](#r5l-interrupted-secondary-peer-rebinding) re-fences interrupted peer updates. [R5m](#r5m-configured-primary-loss) rebuilds a failed Primary as a Secondary after promotion. [R5n](#r5n-interrupted-former-primary-rejoin) preserves promotion across interrupted uploads and peer binding. [R5o](#r5o-loss-after-rejoin-before-rebuild) handles repeated loss before rebuild. [R5p](#r5p-loss-of-a-rebuilt-secondary) handles a second loss after admission. [R5q](#r5q-primary-loss-after-rebuild) qualifies a rebuilt Secondary as candidate or voter after Primary loss. [R5r](#r5r-repeated-primary-loss) repeats promotion after restoration. | Separate FM and persisted RAP reopen remain separate. Never restore saved access or adopt an old host. |
-| R5. Interrupted rebuild | [R5s](#r5s-node-loss-during-idle-copy) retires a failed copy before retry. [R5t](#r5t-node-loss-before-build-reply-acceptance) fences late build success. [R5u](#r5u-ready-idle-loss-before-admission) retires a Ready Idle before admission. [R5v](#r5v-destination-loss-after-activation) reconciles a delayed or lost final reply after activation. [R5w](#r5w-destination-loss-during-activation) handles loss during the Secondary role callback. [R5x](#r5x-destination-loss-before-activate-commits) reconciles the earlier Idle epoch. [R5y](#r5y-destination-loss-during-admission-catch-up) refreshes both quorums during catch-up. [R5z](#r5z-destination-loss-during-deactivation) preserves the survivor's deactivation barrier. [R5aa](#r5aa-destination-loss-before-first-admission-delivery) retires an Idle when the down retry arrives first. [R5ab](#r5ab-destination-loss-before-catch-up-installation) covers failed and late catch-up installation. [R5ac](#r5ac-idle-cleanup-after-survivor-activation) separates delayed cleanup from final runtime completion. | Next: qualify retry after RAP Idle removal fails following survivor activation. |
+| R5. Interrupted rebuild | [R5s](#r5s-node-loss-during-idle-copy) retires a failed copy before retry. [R5t](#r5t-node-loss-before-build-reply-acceptance) fences late build success. [R5u](#r5u-ready-idle-loss-before-admission) retires a Ready Idle before admission. [R5v](#r5v-destination-loss-after-activation) reconciles a delayed or lost final reply after activation. [R5w](#r5w-destination-loss-during-activation) handles loss during the Secondary role callback. [R5x](#r5x-destination-loss-before-activate-commits) reconciles the earlier Idle epoch. [R5y](#r5y-destination-loss-during-admission-catch-up) refreshes both quorums during catch-up. [R5z](#r5z-destination-loss-during-deactivation) preserves the survivor's deactivation barrier. [R5aa](#r5aa-destination-loss-before-first-admission-delivery) retires an Idle when the down retry arrives first. [R5ab](#r5ab-destination-loss-before-catch-up-installation) covers failed and late catch-up installation. [R5ac](#r5ac-idle-cleanup-after-survivor-activation) separates delayed cleanup from final runtime completion. [R5ad](#r5ad-failed-idle-cleanup-after-survivor-activation) retries failed cleanup without replaying activation. | Next: qualify retry of a failed final Primary runtime update after successful Idle cleanup. |
 | R6. Remaining RA dependencies | [Generation admission](../../crates/libs/fube-ra/src/generation.rs) excludes FMM. Upgrade, notification and operational handlers remain incomplete. | Qualify independent owner readiness, generations and uploads; application/fabric upgrade and cancellation with Hosting; partition notifications; client queries/faults, health and resource reporting. Test each RA endpoint against its own contract, not an FM implementation. |
 
 For each increment, port native state-machine cases with the same starting

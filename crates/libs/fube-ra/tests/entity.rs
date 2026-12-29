@@ -9250,6 +9250,27 @@ async fn fenced_admission_drop_on_first_delivery_retires_idle_without_removing_m
         .await;
         let cleanup = effects(&executor);
         assert_eq!(cleanup, actions[..1]);
+        let mut failed = removed.clone();
+        failed.error = -2;
+        failed.detail.message = "Idle cleanup failed after activation".into();
+        run(
+            &executor,
+            Command::CompleteRemoval(Box::new(failed.clone())),
+        )
+        .await;
+        let waiting = state(&executor);
+        let removal = waiting
+            .remote_idle(&removed.remote.node)
+            .unwrap()
+            .removal
+            .as_ref()
+            .unwrap();
+        assert_eq!(removal.result, Some(failed.error));
+        assert_eq!(removal.detail, failed.detail);
+        assert_eq!(
+            waiting.reconfiguration.as_ref().unwrap().activated,
+            std::slice::from_ref(&survivor.node)
+        );
         assert_eq!(
             run(&executor, Command::CompleteConfiguration(Box::new(end))).await,
             Disposition::IgnoredStale
@@ -9283,10 +9304,15 @@ async fn fenced_admission_drop_on_first_delivery_retires_idle_without_removing_m
         assert_eq!(end.flags, NativeProxyFlags::END_RECONFIGURATION);
         assert_eq!(end.replicas, down.replicas);
         capture_committed_lfum(&executor, &down, down.unit.current, true).await;
-        assert_eq!(
-            run(&executor, Command::CompleteRemoval(Box::new(removed))).await,
-            Disposition::IgnoredStale
-        );
+        for late in [failed, removed] {
+            assert_eq!(
+                run(&executor, Command::CompleteRemoval(Box::new(late))).await,
+                Disposition::IgnoredStale
+            );
+        }
+        assert!(effects(&executor).is_empty());
+        run(&executor, reconfigure(down.clone())).await;
+        assert_eq!(effects(&executor), actions);
         run(&executor, Command::CompleteConfiguration(Box::new(end))).await;
         assert!(
             matches!(effects(&executor).as_slice(), [Effect::DoReconfigurationReply(reply)]

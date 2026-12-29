@@ -677,17 +677,28 @@ impl IPrimaryReplicator for ObservedReplicator {
         self.inner.build_replica(replica, cancel)
     }
     fn remove_replica(&self, replica: i64) -> Result<()> {
-        self.configuration_barrier("local-idle-removal", replica.to_string().as_bytes())?;
+        let id = replica.to_string();
+        if self.configuration_barrier("local-idle-removal", id.as_bytes())? {
+            if self
+                .resource
+                .with_file_name("local-idle-removal.fail")
+                .exists()
+            {
+                return Err(Error::Remote {
+                    code: 0x80004005u32 as i32 as i64,
+                    message: "fixture Idle removal failed".into(),
+                });
+            }
+        } else {
+            self.configuration_barrier("local-idle-removal-retry", id.as_bytes())?;
+        }
         self.inner.remove_replica(replica)?;
         if self
             .resource
             .with_file_name("local-catchup.track-removal")
             .exists()
         {
-            std::fs::write(
-                self.resource.with_file_name("local-catchup.removed"),
-                replica.to_string(),
-            )?;
+            std::fs::write(self.resource.with_file_name("local-catchup.removed"), id)?;
         }
         Ok(())
     }
