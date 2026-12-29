@@ -639,7 +639,7 @@ impl Cluster {
         }
         Self::spawn_owned(
             &mut self.manager,
-            &mut self.processes[index],
+            &mut self.processes,
             self.remote.as_mut(),
             &self.config.executable,
             index,
@@ -650,12 +650,13 @@ impl Cluster {
 
     async fn spawn_owned(
         manager: &mut Manager,
-        process: &mut Option<OwnedApp>,
+        processes: &mut [Option<OwnedApp>],
         remote: Option<&mut management::Client>,
         executable: &Path,
         index: usize,
         sqlite: bool,
     ) -> Result<()> {
+        let process = &mut processes[index];
         if process.is_some() {
             return Err("restart process slot still owns a predecessor".into());
         }
@@ -676,9 +677,9 @@ impl Cluster {
             manager.children[index].node_pid = process.pid();
         }
         started?;
-        let process = process.as_mut().expect("stored Node");
         let end = Instant::now() + Duration::from_secs(30);
         loop {
+            let process = processes[index].as_mut().expect("stored Node");
             process
                 .check_alive()
                 .map_err(|error| format!("{error:?}; logs={:?}", bounded_logs(process)))?;
@@ -723,12 +724,26 @@ impl Cluster {
                     });
                     manager
                         .attach_with_progress(index, metadata, |step| {
+                            let process = processes[index].as_mut().expect("stored Node");
                             #[cfg(test)]
                             if let Some(point) = crash_at.as_ref().filter(|p| p.matches(&step)) {
                                 process.cleanup().map_err(err)?;
                                 return Err(format!("owned RA child killed at {point:?}"));
                             }
                             let command = match step {
+                                RecoveryStep::CheckSurvivors(owner) => {
+                                    let result = owner.verify_hosting_survivors(index, processes);
+                                    if result.is_err() {
+                                        // The child is waiting for permission, with no app to retire.
+                                        let child = processes[index].as_mut().expect("stored Node");
+                                        process_control::send(
+                                            child,
+                                            &launch,
+                                            NodeControl::Stop {},
+                                        )?;
+                                    }
+                                    return result;
+                                }
                                 #[cfg(test)]
                                 RecoveryStep::LostRemovalReply => {
                                     process.cleanup().map_err(err)?;

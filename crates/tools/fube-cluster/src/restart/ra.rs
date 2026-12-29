@@ -200,6 +200,34 @@ impl Manager {
         Ok(())
     }
 
+    pub(crate) fn verify_hosting_survivors(
+        &self,
+        index: usize,
+        processes: &mut [Option<OwnedApp>],
+    ) -> Result<()> {
+        let replacement = &self.ledger.placements[index];
+        replacement
+            .restart_inventory
+            .as_ref()
+            .ok_or("missing configured restart inventory")?
+            .check_pending_binding(&self.ledger.catalog)?;
+        for peer in &replacement.launch.peers {
+            let i = self
+                .ledger
+                .placements
+                .iter()
+                .position(|p| {
+                    p.launch.node == peer.node
+                        && p.launch.session == peer.session
+                        && p.replica == peer.replica
+                        && p.incarnation == peer.incarnation
+                })
+                .ok_or("configured survivor changed before Hosting release")?;
+            self.verify_survivor(i, processes)?;
+        }
+        Ok(())
+    }
+
     fn verify_survivor(&self, i: usize, processes: &mut [Option<OwnedApp>]) -> Result<()> {
         let child = &self.children[i];
         let process = processes
@@ -583,15 +611,8 @@ impl Cluster {
                     .install_restart(index, launch, Some(inventory))
                     .await?;
                 processes[index].take();
-                Self::spawn_owned(
-                    &mut manager,
-                    &mut processes[index],
-                    None,
-                    &executable,
-                    index,
-                    true,
-                )
-                .await?;
+                Self::spawn_owned(&mut manager, &mut processes, None, &executable, index, true)
+                    .await?;
                 if original.profile.configured_inventory() {
                     rebind_node_peers(
                         &mut manager,

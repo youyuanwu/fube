@@ -16,6 +16,7 @@ use commit::{Action, CommitQueue};
 
 pub(crate) enum RecoveryStep<'a> {
     Phase(&'a Bootstrap),
+    CheckSurvivors(&'a Manager),
     #[cfg(test)]
     LostRemovalReply,
     AppRequested,
@@ -34,6 +35,13 @@ pub(crate) enum RaCrash {
     Registered,
     PeerReady(usize),
     PeerConnected(usize),
+}
+
+#[cfg(test)]
+pub(crate) struct HostingPause {
+    pub(crate) prepared: bool,
+    pub(crate) reached: tokio::sync::oneshot::Sender<()>,
+    pub(crate) resume: tokio::sync::oneshot::Receiver<()>,
 }
 
 #[cfg(test)]
@@ -89,6 +97,8 @@ pub struct Manager {
     pub(crate) progressing_io: bool,
     #[cfg(test)]
     pub(crate) crash_ra_at: Option<RaCrash>,
+    #[cfg(test)]
+    pub(crate) hosting_pause: Option<HostingPause>,
     commits: CommitQueue,
 }
 impl Manager {
@@ -106,6 +116,8 @@ impl Manager {
             progressing_io: false,
             #[cfg(test)]
             crash_ra_at: None,
+            #[cfg(test)]
+            hosting_pause: None,
             commits: CommitQueue::new(),
         };
         Ok(std::mem::replace(self, inactive))
@@ -252,6 +264,8 @@ impl Manager {
             progressing_io: false,
             #[cfg(test)]
             crash_ra_at: None,
+            #[cfg(test)]
+            hosting_pause: None,
             commits: CommitQueue::new(),
         })
     }
@@ -261,6 +275,15 @@ impl Manager {
             Err("missing recovered Hosting owner".into())
         })
         .await
+    }
+
+    #[cfg(test)]
+    async fn pause_hosting(&mut self, prepared: bool) -> Result<()> {
+        if let Some(pause) = self.hosting_pause.take_if(|p| p.prepared == prepared) {
+            let _ = pause.reached.send(());
+            pause.resume.await.map_err(err)?;
+        }
+        Ok(())
     }
 
     pub(crate) async fn attach_with_progress(
@@ -353,8 +376,17 @@ impl Manager {
                         return Err("duplicate recovered Hosting preparation".into());
                     }
                     inventory.app_launch = AppLaunch::Withheld(Box::new(metadata.clone()));
+                    #[cfg(test)]
+                    self.pause_hosting(false).await?;
+                    if launch.profile.configured_inventory() {
+                        recovered(RecoveryStep::CheckSurvivors(self))?;
+                    }
                 }
                 recovered(RecoveryStep::Phase(&phase))?;
+                #[cfg(test)]
+                if phase == Bootstrap::Metadata {
+                    self.pause_hosting(true).await?;
+                }
             }
             if resuming && phase == Bootstrap::Metadata {
                 self.advance_recovered_app(index, &mut recovered)?;
@@ -413,8 +445,15 @@ impl Manager {
                     return Err("recovered app request changed listener".into());
                 }
                 recovered(RecoveryStep::AppRequested)?;
+                if owner.launch.profile.configured_inventory() {
+                    recovered(RecoveryStep::CheckSurvivors(self))?;
+                }
                 // Even an uncertain pipe write burns the permission.
-                inventory.app_launch = AppLaunch::Issued;
+                self.ledger.placements[index]
+                    .restart_inventory
+                    .as_mut()
+                    .expect("withheld launch")
+                    .app_launch = AppLaunch::Issued;
                 return recovered(RecoveryStep::Launch);
             }
             AppLaunch::Issued => {}

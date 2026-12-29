@@ -289,6 +289,13 @@ admission, `abandon_ra_restart` can retire the exact unpublished reservation.
 After admission, a failed command stays `unknown` and the reservation
 cannot be reused, even if the replacement never launched.
 
+If [a survivor exits during recovered startup](../../../docs/cluster/RustRaPort.md#r5aj-survivor-loss-before-recovered-hosting-release),
+the supervisor checks both survivors again before preparing Hosting and
+before permitting the replacement app to start. A failed check stops the
+waiting child with launch permission withheld. After it exits, use
+`refence_ra_restart` for that exact attempt. Re-fencing does not replace
+the missing survivor or authorize another restart.
+
 If the [rejoined Node exits before rebuild](../../../docs/cluster/RustRaPort.md#r5o-loss-after-rejoin-before-rebuild),
 call `node_down` for that incarnation, then repeat step 2 with a new
 operation ID. Do not repeat `reconfigure_partition` or use

@@ -238,6 +238,127 @@ async fn sqlite_ra_admitted_restart_rechecks_survivor_apps_before_launch() {
     survivor_exit_before_handoff(true).await;
 }
 
+#[tokio::test]
+async fn sqlite_ra_survivor_exit_blocks_recovered_hosting_preparation() {
+    survivor_exit_before_hosting(false).await;
+}
+
+#[tokio::test]
+async fn sqlite_ra_survivor_exit_blocks_recovered_app_permission() {
+    survivor_exit_before_hosting(true).await;
+}
+
+async fn prepare_secondary_restart(cluster: &mut Cluster) -> Result<NodeInstance> {
+    let budget = Duration::from_secs(30);
+    let partition = cluster.children[0].launch.partition.clone();
+    cluster.create_partition("create", &partition, 1).await?;
+    cluster.wait_operation("create", budget).await?;
+    let predecessor = replica_ref(&cluster.ledger, 2);
+    cluster.kill_node("kill", 3).await?;
+    cluster.node_down(3).await?;
+    cluster
+        .reconfigure_partition("remove", &partition, predecessor)
+        .await?;
+    cluster.wait_operation("remove", budget).await?;
+    Ok(cluster.prepare_ra_restart(3).await?.local_node().clone())
+}
+
+async fn survivor_exit_before_hosting(prepared: bool) {
+    let fixture = Fixture::new("sqlite-ra-survivor-hosting");
+    let mut config = fixture.config();
+    config.profile = ServiceProfile::Stateful {
+        target: 3,
+        minimum: 2,
+    };
+    config.app = support::binary("hosting-local-app", "FUBE_CLUSTER_STATEFUL_APP");
+    let mut cluster = Cluster::new(config).unwrap();
+    cluster.start_with_ra_store().await.unwrap();
+    let result = peer_idle_catch(async {
+        let reserved = prepare_secondary_restart(&mut cluster).await?;
+        let directory = cluster
+            .ledger
+            .prepare_restart_at(2, Some(reserved.instance))?
+            .directory;
+        let survivor = usize::from(prepared);
+        let pid = cluster.ledger.placements[survivor]
+            .profile
+            .as_ref()
+            .unwrap()
+            .app_pid;
+        let (reached, waiting) = tokio::sync::oneshot::channel();
+        let (release, resume) = tokio::sync::oneshot::channel();
+        cluster.manager.hosting_pause = Some(manager::HostingPause {
+            prepared,
+            reached,
+            resume,
+        });
+        let restart = || command("rejoin", "restart-node", Some(3));
+        tokio::select! {
+            result = waiting => result.map_err(err)?,
+            result = cluster.execute(restart()) => panic!("premature handoff: {result:?}"),
+        }
+        let listener: Metadata = read_json(&directory.join("listener.json"))?;
+        assert_eq!(listener.node, reserved);
+        if prepared {
+            observe_without_fm_scan(&cluster, |_| directory.join("app-request.json").exists())
+                .await?;
+        }
+        quorum::PausedProcess::pause(pid).await?.kill()?;
+        observe_without_fm_scan(&cluster, |_| crate::restart::group_stopped(pid).unwrap()).await?;
+        release.send(()).unwrap();
+        let attempt = cluster.execute(restart()).await?;
+        assert_eq!(attempt["state"], "unknown", "{attempt}");
+        assert!(
+            attempt["error"].as_str().unwrap().contains("survivor app"),
+            "{attempt}"
+        );
+        assert_eq!(cluster.execute(restart()).await?, attempt);
+        assert_eq!(cluster.children[2].node_pid, listener.pid);
+        let slot = &cluster.ledger.placements[2];
+        assert_eq!(slot.bootstrap, Bootstrap::Metadata);
+        assert!(slot.profile.is_none() && !slot.created);
+        let inventory = slot.restart_inventory.as_ref().unwrap();
+        assert!(
+            matches!(&inventory.app_launch, fm::AppLaunch::Withheld(owner) if **owner == listener)
+        );
+        assert!(inventory.host.is_none());
+        assert_eq!(
+            directory.join("activation-acquired.json").exists(),
+            prepared
+        );
+        assert_eq!(directory.join("app-request.json").exists(), prepared);
+        assert!(!directory.join("recovered-host.json").exists());
+        assert!(!directory.join("profile.json").exists());
+        assert!(cluster.abandon_ra_restart(3, &reserved).await.is_err());
+        assert!(cluster.restart_node_infrastructure(3).await.is_err());
+        assert_eq!(
+            cluster.ledger.placements[survivor].observed,
+            Observed::Running
+        );
+        observe_without_fm_scan(&cluster, |_| directory.join("cleanup.json").exists()).await?;
+        let receipt: CleanupReceipt = read_json(&directory.join("cleanup.json"))?;
+        assert_eq!(receipt.activation_acquired, prepared);
+        assert!(receipt.app_pid.is_none());
+        observe_without_fm_scan(&cluster, |_| {
+            crate::restart::group_stopped(listener.pid).unwrap()
+        })
+        .await?;
+        cluster.refence_ra_restart(3, &reserved).await?;
+        assert!(cluster.fenced_nodes.last().unwrap().profile.is_none());
+        assert!(cluster.prepare_ra_restart(3).await.is_err());
+        until(&mut cluster, |c| {
+            c.ledger.placements[survivor].loss_reported
+        })
+        .await;
+        assert!(cluster.prepare_ra_restart(3).await.is_err());
+        Ok::<(), String>(())
+    })
+    .await;
+    let cleanup = cluster.shutdown().await;
+    result.unwrap().unwrap();
+    assert_eq!(cleanup["clean"], true, "{cleanup}");
+}
+
 async fn survivor_exit_before_handoff(admitted: bool) {
     let fixture = Fixture::new("sqlite-ra-survivor-exit");
     let mut config = fixture.config();
@@ -249,19 +370,8 @@ async fn survivor_exit_before_handoff(admitted: bool) {
     let mut cluster = Cluster::new(config).unwrap();
     cluster.start_with_ra_store().await.unwrap();
     let result = peer_idle_catch(async {
-        let budget = Duration::from_secs(30);
-        let partition = cluster.children[0].launch.partition.clone();
-        cluster.create_partition("create", &partition, 1).await?;
-        cluster.wait_operation("create", budget).await?;
         let old = cluster.children[2].launch.node.clone();
-        let predecessor = replica_ref(&cluster.ledger, 2);
-        cluster.kill_node("kill", 3).await?;
-        cluster.node_down(3).await?;
-        cluster
-            .reconfigure_partition("remove", &partition, predecessor)
-            .await?;
-        cluster.wait_operation("remove", budget).await?;
-        let reserved = cluster.prepare_ra_restart(3).await?.local_node().clone();
+        let reserved = prepare_secondary_restart(&mut cluster).await?;
         let survivor = if admitted { 0 } else { 1 };
         let pid = cluster.ledger.placements[survivor]
             .profile
