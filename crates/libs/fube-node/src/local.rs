@@ -1304,6 +1304,9 @@ impl Node {
         }
         Ok(self.ra.with_generation_state(apply)?)
     }
+    pub(crate) fn executor(&self) -> &ra::Executor {
+        &self.ra
+    }
     pub fn process_generation_proposal(
         &self,
         source: &NodeInstance,

@@ -134,6 +134,10 @@ pub struct Incoming {
     pub source: Source,
     pub(super) one_way: Option<OneWaySlot>,
     pub(super) prepared: Option<super::one_way::Prepared>,
+    pub(in crate::control) fm_check: Option<(
+        fube_ra::entity::ConsumerLifetime,
+        fube_ra::entity::FmReplicaCheck,
+    )>,
 }
 
 impl Incoming {
@@ -203,8 +207,8 @@ impl ResponseSlot {
         bounded(&message)?;
         let props = super::Properties::new(&message)?;
         match self.role {
-            Role::Fm => super::ack(&message, &props)?,
-            Role::Node => super::proposal_ack(&message, &props)?,
+            Role::Fm | Role::Fmm => super::ack(&message, &props)?,
+            Role::Node | Role::NodeToFmm => super::proposal_ack(&message, &props)?,
             Role::Peer => return Err(Error::Unsupported("peer RPC")),
         }
         self.response
@@ -268,6 +272,7 @@ impl Service<Request<Body>> for Ingress {
                     source,
                     reply: response,
                     one_way,
+                    fm_check: None,
                     prepared: None,
                 })
                 .map_err(|_| Error::ResourceLimit("Node control inbox"))?;
@@ -463,6 +468,21 @@ pub(super) async fn establish(
                 "GenerationUpdateReject",
             ],
             &["NodeUp", "LFUMUpload"],
+        ),
+        Role::Fmm => (
+            super::FMM_ACTOR,
+            &[
+                "ReplicaUp",
+                "GenerationUpdateReject",
+                "DeleteReplicaReply",
+                "RemoveInstanceReply",
+            ],
+            &["NodeUp", "LFUMUpload"],
+        ),
+        Role::NodeToFmm => (
+            super::RA_ACTOR,
+            &["ReplicaUpReply", "GenerationUpdate"],
+            &["GenerationProposal"],
         ),
         Role::Node => (
             super::RA_ACTOR,

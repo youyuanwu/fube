@@ -1,7 +1,8 @@
 //! Native FM/RA and RA/RA target/session policy, bounded decode and exact source binding.
 use super::{err, Result, MAX_BODY_BYTES as LIMIT};
 use fube_ra::protocol::{
-    GenerationHeader, NodeInstance, FM_ACTOR, GENERATION_HEADER, RA_ACTOR, RS_ACTOR,
+    GenerationHeader, NodeInstance, Owner, FMM_ACTOR, FM_ACTOR, GENERATION_HEADER, RA_ACTOR,
+    RS_ACTOR,
 };
 use fubst::serde::from_slice_with_budget;
 use furpc::{Body, HeaderId, HeaderRecord, Headers, Message};
@@ -37,7 +38,24 @@ pub use targets::{Target, Targets};
 pub enum Role {
     Fm,
     Node,
+    /// Manager and Node sides of a dedicated master startup/generation link.
+    Fmm,
+    NodeToFmm,
     Peer,
+}
+
+impl Role {
+    fn is_master(self) -> bool {
+        matches!(self, Self::Fmm | Self::NodeToFmm)
+    }
+
+    fn manager_actor(self) -> i64 {
+        if self.is_master() {
+            FMM_ACTOR
+        } else {
+            FM_ACTOR
+        }
+    }
 }
 
 struct Properties {
@@ -119,8 +137,18 @@ fn bounded_headers(headers: &Headers) -> furpc::Result<()> {
     }
     Ok(())
 }
-fn fm_profile(props: &Properties) -> furpc::Result<()> {
-    if props.actor != FM_ACTOR
+fn fm_profile(role: Role, props: &Properties) -> furpc::Result<()> {
+    if props.actor != role.manager_actor()
+        || (role.is_master()
+            && !matches!(
+                props.action.as_str(),
+                "NodeUp"
+                    | "LFUMUpload"
+                    | "ReplicaUp"
+                    | "GenerationUpdateReject"
+                    | "DeleteReplicaReply"
+                    | "RemoveInstanceReply"
+            ))
         || props.uncorrelated_reply
         || !matches!(
             props.action.as_str(),
@@ -169,8 +197,13 @@ fn fm_profile(props: &Properties) -> furpc::Result<()> {
     }
     Ok(())
 }
-fn node_profile(props: &Properties) -> furpc::Result<()> {
+fn node_profile(role: Role, props: &Properties) -> furpc::Result<()> {
     if props.actor != RA_ACTOR
+        || (role.is_master()
+            && !matches!(
+                props.action.as_str(),
+                "ReplicaUpReply" | "GenerationProposal" | "GenerationUpdate"
+            ))
         || props.expects_reply != (props.action == "GenerationProposal")
         || props.uncorrelated_reply
         || props.high_priority
@@ -272,8 +305,8 @@ fn inbound(role: Role, message: &Message) -> furpc::Result<()> {
     let props = Properties::new(message)?;
     bounded(message)?;
     match role {
-        Role::Fm => fm_profile(&props),
-        Role::Node => node_profile(&props),
+        Role::Fm | Role::Fmm => fm_profile(role, &props),
+        Role::Node | Role::NodeToFmm => node_profile(role, &props),
         Role::Peer => peer_profile(message.headers(), &props),
     }
 }
@@ -285,20 +318,20 @@ fn outbound_headers(role: Role, headers: &Headers, request: bool) -> furpc::Resu
     bounded_headers(headers)?;
     let mut props = Properties::from_headers(headers)?;
     match role {
-        Role::Fm => {
+        Role::Fm | Role::Fmm => {
             if request != (props.action == "GenerationProposal") {
                 return Err(furpc::Error::Protocol("wrong FM send mechanism"));
             }
             props.expects_reply = props.action == "GenerationProposal";
-            node_profile(&props)
+            node_profile(role, &props)
         }
-        Role::Node => {
+        Role::Node | Role::NodeToFmm => {
             if request != matches!(props.action.as_str(), "NodeUp" | "LFUMUpload") {
                 return Err(furpc::Error::Protocol("wrong node send mechanism"));
             }
             // RPC adds ExpectsReply below outbound policy.
             props.expects_reply = matches!(props.action.as_str(), "NodeUp" | "LFUMUpload");
-            fm_profile(&props)
+            fm_profile(role, &props)
         }
         Role::Peer => {
             if request {
@@ -354,7 +387,7 @@ impl Link {
             || &self.remote != remote
             || self.session.role() != role
             || (self.kind == LinkKind::Peer) != (role == Role::Peer)
-            || self.generation().for_fm_replica
+            || self.generation().for_fm_replica != role.is_master()
             || !self.is_live()
         {
             return Err("invalid or retired control binding".into());
@@ -365,12 +398,32 @@ impl Link {
     pub fn remote(&self) -> &NodeInstance {
         &self.remote
     }
+    pub fn manager_owner(&self) -> Result<Owner> {
+        match self.session.role() {
+            Role::Node => Ok(Owner::Fm),
+            Role::NodeToFmm => Ok(Owner::Fmm),
+            _ => Err("expected Node-side manager link".into()),
+        }
+    }
+    pub(super) fn ra_owner(&self, executor: &fube_ra::entity::Executor) -> Result<Owner> {
+        let owner = self.manager_owner()?;
+        let matches = match owner {
+            Owner::Fm => executor.fm_session().source == self.remote,
+            Owner::Fmm => executor.fmm_source() == Some(&self.remote),
+        };
+        if !matches || executor.local_node() != &self.local || !self.is_live() {
+            return Err("missing original RA manager binding".into());
+        }
+        Ok(owner)
+    }
     pub fn generation(&self) -> GenerationHeader {
         self.generation.lock().unwrap().clone()
     }
     pub fn advance_generation(&self, generation: &GenerationHeader) {
         let mut current = self.generation.lock().unwrap();
-        if !generation.number.older_than(&current.number) {
+        if generation.for_fm_replica == current.for_fm_replica
+            && !generation.number.older_than(&current.number)
+        {
             *current = generation.clone();
         }
     }
@@ -382,6 +435,9 @@ impl Link {
         remote: NodeInstance,
         generation: GenerationHeader,
     ) -> Result<Self> {
+        if generation.for_fm_replica != session.role().is_master() {
+            return Err("generation domain does not match the configured link role".into());
+        }
         Ok(Self {
             session: Arc::new(session),
             local,
@@ -454,7 +510,9 @@ impl Link {
                     .as_str(),
                 "GenerationProposal" | "GenerationUpdate" | "LFUMUploadReply"
             );
-            if generations.next().is_some() || generation.for_fm_replica {
+            if generations.next().is_some()
+                || generation.for_fm_replica != self.session.role().is_master()
+            {
                 return Err("foreign/stale/duplicate native FM generation".into());
             }
             if !generation_independent && generation.number.older_than(&self.generation().number) {

@@ -55,6 +55,17 @@ impl PartialEq for FmReplicaCheck {
 impl Eq for FmReplicaCheck {}
 
 impl FmReplicaCheck {
+    /// Poll a retained transport invocation without submitting another FT job.
+    pub fn try_result(&self) -> Option<Result<GenerationUpdateOutcome>> {
+        match self.ticket.observation() {
+            TicketObservation::Status(Status::Complete(result)) => {
+                Some(result.map(|_| self.decision()))
+            }
+            TicketObservation::OwnerLost => Some(Err(Failure::Unknown)),
+            _ => None,
+        }
+    }
+
     /// A private ForceAbort decision is not observable until its write commits.
     pub async fn wait(&self, budget: Duration) -> Result<GenerationUpdateOutcome> {
         self.observe(budget, false).await
@@ -67,11 +78,14 @@ impl FmReplicaCheck {
 
     async fn observe(&self, budget: Duration, resolve: bool) -> Result<GenerationUpdateOutcome> {
         self.ticket.observe(budget, resolve).await?;
-        Ok(self
-            .decision
+        Ok(self.decision())
+    }
+
+    fn decision(&self) -> GenerationUpdateOutcome {
+        self.decision
             .get()
             .expect("completed FM replica check")
-            .clone())
+            .clone()
     }
 }
 
@@ -352,6 +366,14 @@ impl View {
 }
 
 impl Executor {
+    pub fn local_node(&self) -> &NodeInstance {
+        &self.shared.local_node
+    }
+
+    pub fn fmm_source(&self) -> Option<&NodeInstance> {
+        self.shared.fmm_source.as_ref()
+    }
+
     pub fn fm_session(&self) -> FmSession {
         let view = lock(&self.shared.view);
         FmSession {

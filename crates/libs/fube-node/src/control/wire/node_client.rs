@@ -100,6 +100,9 @@ impl NodeRequest<AddInstanceReply> {
 
 impl NodeRequest<ReplicaUp> {
     pub fn replica_up_reply(body: &ReplicaUp, generation: &GenerationHeader) -> Result<Self> {
+        if body.from_fmm != generation.for_fm_replica {
+            return Err("ReplicaUpReply owner mismatch".into());
+        }
         Self::new(body, "ReplicaUpReply", true, generation)
     }
 }
@@ -175,12 +178,22 @@ pub struct NodeClient {
 
 impl NodeClient {
     pub fn new(link: &Link) -> Result<Self> {
-        if link.session.role() != Role::Fm {
+        if !matches!(link.session.role(), Role::Fm | Role::Fmm) {
             return Err("FM-to-Node client requires an original FM Link".into());
         }
         Ok(Self {
             sender: one_way::Sender::new(link)?,
         })
+    }
+
+    pub async fn fmm_generation_update(&mut self, generation: &GenerationHeader) -> Result<()> {
+        if !generation.for_fm_replica {
+            return Err("FMM generation header required".into());
+        }
+        let request = one_way::request((), "GenerationUpdate", RA_ACTOR, true, Some(generation))?;
+        self.sender
+            .send_with(request, super::bootstrap::EmptyEncoder)
+            .await
     }
 
     /// Await the actual local-write receipt, not remote execution or a semantic ACK.

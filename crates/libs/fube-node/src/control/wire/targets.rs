@@ -27,8 +27,8 @@ impl Target {
         generation: GenerationHeader,
     ) -> Result<Self> {
         identity(&node)?;
-        if generation.for_fm_replica {
-            return Err("FMM target routing is unsupported".into());
+        if generation.for_fm_replica != role.is_master() {
+            return Err("target role and generation domain disagree".into());
         }
         if let Some(address) = address {
             endpoint(address)?;
@@ -187,7 +187,7 @@ impl Targets {
         body: &NodeUp,
         until: Instant,
     ) -> Result<(NodeUpAck, GenerationHeader)> {
-        if self.target(node)?.role != Role::Node {
+        if !matches!(self.target(node)?.role, Role::Node | Role::NodeToFmm) {
             return Err("NodeUp requires a Node-to-FM target".into());
         }
         timeout_at(until, async {

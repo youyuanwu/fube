@@ -16,8 +16,7 @@ impl<T> FmPayload<T> {
     pub fn into_parts(self) -> Result<(T, Owner)> {
         let action = self.0.action();
         let actors: &[i64] = match action {
-            "GenerationUpdateReject"
-            | "ServiceTypeEnabled"
+            "ServiceTypeEnabled"
             | "ServiceTypeDisabled"
             | "ServiceTypeNotification"
             | "ReportLoad" => &[FM_ACTOR],

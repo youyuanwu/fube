@@ -7,6 +7,8 @@ use fube_ra::{
 };
 use fube_ra_store::Store;
 
+mod managers;
+
 const WAIT: Duration = Duration::from_secs(3);
 
 async fn executor() -> (Executor, Arc<Store>) {
@@ -29,8 +31,12 @@ async fn executor() -> (Executor, Arc<Store>) {
 }
 
 async fn closed(executor: &Executor, id: u8, deleted: bool) {
+    closed_unit(executor, id, [id; 16], deleted).await;
+}
+
+async fn closed_unit(executor: &Executor, id: u8, unit: [u8; 16], deleted: bool) {
     let mut body = AddInstance::default();
-    body.unit.id.guid.0 = [id; 16];
+    body.unit.id.guid.0 = unit;
     body.unit.consistency.id = body.unit.id.clone();
     body.unit.current.configuration = 5;
     body.unit.current.data_loss = 1;

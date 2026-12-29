@@ -106,6 +106,7 @@ type UploadRequest = Pin<Box<dyn Future<Output = Result<Option<GenerationHeader>
 
 struct LfumRequest {
     upload: u64,
+    owner: Owner,
     source: NodeInstance,
     request: Option<UploadRequest>,
     body: LfumUpload,
@@ -114,6 +115,7 @@ struct LfumRequest {
 
 #[derive(Default)]
 pub struct LfumUploadState {
+    lifetime: Option<ra::ConsumerLifetime>,
     uploads: Vec<LfumRequest>,
 }
 
@@ -161,6 +163,22 @@ impl LfumUploadState {
         completed: (u64, Result<Option<GenerationHeader>>),
         now: Instant,
     ) -> Result<()> {
+        self.complete_ra(node.executor(), completed, now)
+    }
+
+    pub fn complete_ra(
+        &mut self,
+        executor: &ra::Executor,
+        completed: (u64, Result<Option<GenerationHeader>>),
+        now: Instant,
+    ) -> Result<()> {
+        if !self
+            .lifetime
+            .as_ref()
+            .is_some_and(|lifetime| lifetime.belongs_to(executor))
+        {
+            return Err("LFUM completion requires its original executor".into());
+        }
         let (upload, reply) = completed;
         let index = self
             .uploads
@@ -171,14 +189,19 @@ impl LfumUploadState {
         request.request = None;
         request.retry_at = now
             + ticks(
-                node.native_config()
+                executor
+                    .config()
                     .node(ra::NodeProperty::LfumUploadRetryIntervalTicks)
                     .max(1),
             );
         if let Some(generation) = reply? {
-            node.complete_lfum_upload(upload, &request.source, &generation)
+            executor
+                .complete_lfum_upload(upload, &request.source, &generation)
                 .map_err(err)?;
             self.uploads.remove(index);
+            if self.uploads.is_empty() {
+                self.lifetime = None;
+            }
         }
         Ok(())
     }
@@ -191,9 +214,48 @@ impl LfumUploadState {
         now: Instant,
     ) -> Result<()> {
         let Some(link) = link else { return Ok(()) };
-        while let Some(inventory) = node.take_lfum_inventory().map_err(err)? {
+        self.advance_for(
+            node.executor(),
+            description,
+            link,
+            link.manager_owner()?,
+            now,
+        )
+    }
+
+    /// Claim only this manager's snapshots. A colocated FM and FMM may
+    /// have identical Node instances and generations but never share a request.
+    pub fn advance_ra(
+        &mut self,
+        executor: &ra::Executor,
+        description: &NodeDescription,
+        link: &Link,
+        now: Instant,
+    ) -> Result<()> {
+        self.advance_for(executor, description, link, link.ra_owner(executor)?, now)
+    }
+
+    fn advance_for(
+        &mut self,
+        executor: &ra::Executor,
+        description: &NodeDescription,
+        link: &Link,
+        owner: Owner,
+        now: Instant,
+    ) -> Result<()> {
+        if self
+            .lifetime
+            .as_ref()
+            .is_some_and(|lifetime| !lifetime.belongs_to(executor))
+        {
+            return Err("LFUM uploads belong to a different executor".into());
+        }
+        while let Some(inventory) = executor.take_lfum_inventory_for(owner).map_err(err)? {
+            self.lifetime
+                .get_or_insert_with(|| executor.consumer_lifetime());
             self.uploads.push(LfumRequest {
                 upload: inventory.upload,
+                owner: inventory.owner,
                 source: inventory.source,
                 body: LfumUpload {
                     generation: inventory.generation,
@@ -206,11 +268,14 @@ impl LfumUploadState {
             });
         }
         for upload in &mut self.uploads {
-            if upload.request.is_some() || now < upload.retry_at || link.remote() != &upload.source
+            if upload.owner != owner
+                || upload.request.is_some()
+                || now < upload.retry_at
+                || link.remote() != &upload.source
             {
                 continue;
             }
-            let request = LfumUploadRequest::new(&upload.body)?;
+            let request = LfumUploadRequest::new_for(&upload.body, owner)?;
             let link = link.clone();
             upload.request = Some(Box::pin(async move { link.lfum_upload(request).await }));
         }

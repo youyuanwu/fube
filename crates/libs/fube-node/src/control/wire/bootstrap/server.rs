@@ -2,8 +2,8 @@
 use super::{
     bounded_parts, decode_body, err, one_way, unique, Body, CodecError, DecodeBuf, Decoder,
     EmptyEncoder, Encoder, Error, FubstEncoder, GenerationHeader, GenerationProposalReply,
-    LfumUpload, Link, Method, NodeUp, NodeUpAck, Properties, Request, Result, FM_ACTOR,
-    GENERATION_HEADER, LIMIT, RA_ACTOR,
+    LfumUpload, Link, Method, NodeUp, NodeUpAck, Properties, Request, Result, GENERATION_HEADER,
+    LIMIT, RA_ACTOR,
 };
 use crate::control::wire::session::ResponseSlot;
 use furpc::{header, HeaderId, Reply};
@@ -39,8 +39,8 @@ impl ServerDecoder {
         let headers = request.headers();
         let props = Properties::from_headers(headers).map_err(err)?;
         let expected = match method {
-            Method::NodeUp => (FM_ACTOR, "NodeUp"),
-            Method::LfumUpload => (FM_ACTOR, "LFUMUpload"),
+            Method::NodeUp => (link.session.role().manager_actor(), "NodeUp"),
+            Method::LfumUpload => (link.session.role().manager_actor(), "LFUMUpload"),
             Method::GenerationProposal => (RA_ACTOR, "GenerationProposal"),
         };
         if (props.actor, props.action.as_str()) != expected
@@ -151,10 +151,8 @@ fn reply<T>(
     body: T,
     generation: Option<&GenerationHeader>,
 ) -> Result<Reply<T>> {
-    if method == Method::LfumUpload && generation.is_some_and(|header| header.for_fm_replica) {
-        return Err(err(Error::Protocol(
-            "FMM generation control is not supported",
-        )));
+    if generation.is_some_and(|header| header.for_fm_replica != link.session.role().is_master()) {
+        return Err("bootstrap reply belongs to another manager".into());
     }
     let (actor, action) = method.reply();
     let mut headers = one_way::headers(action, actor, true, generation)?;

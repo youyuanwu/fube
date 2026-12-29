@@ -190,6 +190,14 @@ pub struct ConsumerLifetime {
     accepting: Arc<AtomicBool>,
 }
 impl ConsumerLifetime {
+    /// Cloned executor handles share a lifetime; a restarted executor never does.
+    pub fn belongs_to(&self, executor: &Executor) -> bool {
+        Arc::ptr_eq(
+            &self.accepting,
+            &executor.shared.consumer_lifetime.accepting,
+        )
+    }
+
     /// Read-only, lock-free and terminal: this incarnation is never reenabled.
     pub fn is_accepting(&self) -> bool {
         self.accepting.load(Ordering::SeqCst)

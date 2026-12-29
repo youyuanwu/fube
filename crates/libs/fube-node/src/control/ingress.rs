@@ -575,16 +575,32 @@ impl Ingress {
     }
 
     pub(super) fn generation_update(
-        node: &Node,
+        executor: &ra::Executor,
         link: &wire::Link,
-        incoming: &wire::Incoming,
+        incoming: &mut wire::Incoming,
     ) -> Result<Update> {
         let wire::OneWayCall::GenerationUpdate(payload) = &incoming.prepared_on(link)?.call else {
             return Err("original typed invocation is not GenerationUpdate".into());
         };
-        let (body, header) = wire::generation_parts(payload.clone())?;
-        match node.process_generation_update(link.remote(), &body, &header) {
-            Err(Error::Ra(ra::Failure::Capacity)) => return Ok(Update::Retained),
+        let (body, header) = wire::generation_parts(payload.clone(), link.manager_owner()?)?;
+        let outcome = if let Some((lifetime, check)) = &incoming.fm_check {
+            if !lifetime.belongs_to(executor) {
+                return Err("FM epoch check belongs to a different executor".into());
+            }
+            let Some(result) = check.try_result() else {
+                return Ok(Update::Retained);
+            };
+            incoming.fm_check = None;
+            result
+        } else {
+            executor.process_generation_update(link.remote(), &body, &header)
+        };
+        match outcome {
+            Ok(ra::GenerationUpdateOutcome::CheckingFmReplica(check)) => {
+                incoming.fm_check = Some((executor.consumer_lifetime(), check));
+                return Ok(Update::Retained);
+            }
+            Err(ra::Failure::Capacity) => return Ok(Update::Retained),
             Err(error) => return Err(err(error)),
             Ok(ra::GenerationUpdateOutcome::Rejected(proposed)) => {
                 return Ok(Update::Reject(proposed))
@@ -601,6 +617,17 @@ impl Ingress {
         link: &wire::Link,
         incoming: &mut wire::Incoming,
     ) -> Result<Option<Admission>> {
+        Self::generation_ra(node.executor(), link, incoming).await
+    }
+
+    /// Drive generation negotiation on the executor that owns this manager session.
+    /// A retained update must be polled again on its original link.
+    pub async fn generation_ra(
+        executor: &ra::Executor,
+        link: &wire::Link,
+        incoming: &mut wire::Incoming,
+    ) -> Result<Option<Admission>> {
+        link.ra_owner(executor)?;
         match incoming.action()?.as_str() {
             "GenerationProposal" => {
                 incoming
@@ -608,12 +635,13 @@ impl Ingress {
                     .take()
                     .ok_or("GenerationProposal missing consuming request context")?
                     .generation_proposal(link, |header| {
-                        node.process_generation_proposal(link.remote(), &header)
+                        executor
+                            .process_generation_proposal(link.remote(), &header)
                             .map_err(err)
                     })
                     .await?;
             }
-            "GenerationUpdate" => match Self::generation_update(node, link, incoming)? {
+            "GenerationUpdate" => match Self::generation_update(executor, link, incoming)? {
                 Update::Retained => return Ok(Some(Admission::Retained)),
                 Update::Reject(proposed) => {
                     let mut client = wire::FmClient::new(link)?;

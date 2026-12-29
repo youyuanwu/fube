@@ -1851,7 +1851,7 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 | R5. Interrupted rebuild | [R5s](#r5s-node-loss-during-idle-copy) retires a failed copy before retry. [R5t](#r5t-node-loss-before-build-reply-acceptance) fences late build success. [R5u](#r5u-ready-idle-loss-before-admission) retires a Ready Idle before admission. [R5v](#r5v-destination-loss-after-activation) reconciles a delayed or lost final reply after activation. [R5w](#r5w-destination-loss-during-activation) handles loss during the Secondary role callback. [R5x](#r5x-destination-loss-before-activate-commits) reconciles the earlier Idle epoch. [R5y](#r5y-destination-loss-during-admission-catch-up) refreshes both quorums during catch-up. [R5z](#r5z-destination-loss-during-deactivation) preserves the survivor's deactivation barrier. [R5aa](#r5aa-destination-loss-before-first-admission-delivery) retires an Idle when the down retry arrives first. [R5ab](#r5ab-destination-loss-before-catch-up-installation) covers failed and late catch-up installation. [R5ac](#r5ac-idle-cleanup-after-survivor-activation) separates delayed cleanup from final runtime completion. [R5ad](#r5ad-failed-idle-cleanup-after-survivor-activation) retries failed cleanup without replaying activation. [R5ae](#r5ae-failed-final-update-after-idle-cleanup) retries only the failed final update. [R5af](#r5af-lost-final-down-admission-reply) replays a committed down admission. [R5ag](#r5ag-lost-explicit-removal-reply) gates rejoin on FM acceptance of the removal replay. | Require explicit removal before rejoining a failed member. |
 | R5. Survivor loss during rejoin | [R5ah](#r5ah-survivor-loss-during-explicit-removal) rejects removal after survivor loss or replacement. [R5ai](#r5ai-survivor-loss-before-restart-handoff) checks live survivor apps before handoff. [R5aj](#r5aj-survivor-loss-before-recovered-hosting-release) rechecks survivors before Hosting preparation and app launch. [R5ak](#r5ak-survivor-loss-before-recovered-profile-publication) withholds profile publication after app launch. [R5al](#r5al-survivor-loss-before-recovered-profile-admission) blocks admission of an already published profile. [R5am](#r5am-survivor-loss-before-peer-updates) checks both survivors before each peer update. [R5an](#r5an-survivor-loss-before-peer-receipt-acceptance) keeps sent updates pending on survivor loss. [R5ao](#r5ao-survivor-loss-during-peer-connection-confirmation) blocks connection confirmation after survivor loss. | Both survivors must remain live through peer binding. |
 | R5. Survivor loss during rebuild | [R5ap](#r5ap-survivor-loss-before-explicit-rebuild) rejects a new rebuild without undoing rejoin. [R5aq](#r5aq-survivor-loss-during-idle-copy) stops build retries and rejects late copy success. [R5ar](#r5ar-survivor-loss-before-build-reply-acceptance) rechecks both apps before accepting the Ready Idle. [R5as](#r5as-survivor-loss-after-ready-idle-acceptance) preserves the Ready Idle without starting membership admission. [R5at](#r5at-survivor-loss-before-admission-send) withholds the queued send without rolling back the committed epoch. [R5au](#r5au-survivor-loss-during-admission-catch-up) and [R5av](#r5av-survivor-loss-during-admission-deactivation) cover catch-up and deactivation. [R5aw](#r5aw-survivor-loss-during-admission-activation) and [R5ax](#r5ax-survivor-loss-during-the-final-runtime-update) cover activation and the final runtime update. [R5ay](#r5ay-survivor-loss-before-admission-reply-acceptance) checks live owners at FM reply acceptance. | Complete for the embedded volatile profile. Both survivors must remain live through FM acceptance. |
-| R6. Remaining RA dependencies | [R6a](#r6a-independent-fm-and-fmm-generations) separates generation negotiation and LFUM uploads. [R6b](#r6b-independent-node-registration-and-initial-uploads) separates startup readiness and initial replica reporting. [R6c](#r6c-remote-fm-service-epoch-check) serializes the remote FM epoch decision with the FM service replica. | Next: live owner routing for generation and startup exchanges. Upgrade/cancellation with Hosting, partition notifications, queries/faults, health and resource reporting remain separate. Test each RA endpoint against its own contract, not an FM implementation. |
+| R6. Remaining RA dependencies | [R6a](#r6a-independent-fm-and-fmm-generations) separates generation negotiation and LFUM uploads. [R6b](#r6b-independent-node-registration-and-initial-uploads) separates startup readiness and initial replica reporting. [R6c](#r6c-remote-fm-service-epoch-check) serializes the remote FM epoch decision with the FM service replica. [R6d](#r6d-live-manager-routing) carries startup and generation exchanges over separate links. | Next: application upgrade and cancellation decisions with Hosting. Fabric upgrades, partition notifications, queries/faults, health and resource reporting remain separate. Test each RA endpoint against its own contract, not an FM implementation. |
 
 For each increment, port native state-machine cases with the same starting
 state, inputs, timers, committed state and outgoing actions. Use a scripted
@@ -2343,7 +2343,7 @@ not for a correlated proposal reply. The [codec cases](../../crates/libs/fube-ra
 check both the actor and the generation domain.
 
 This is not `NodeUpAck`, initial replica upload completion or serving
-authority. Existing Node transports remain ordinary-FM only. A local FM
+authority. The [dual-manager transport](#r6d-live-manager-routing) is opt-in. A local FM
 and FMM bypass the [remote FM epoch check](#r6c-remote-fm-service-epoch-check).
 
 #### R6b. Independent node registration and initial uploads
@@ -2375,8 +2375,8 @@ The [model and store tests](../../crates/libs/fube-ra/tests/entity/fmm_startup.r
 cover identical sources and generations, activation ordering, mixed
 inventory, wrong-owner replies and failed or uncertain metadata deletion.
 The reserved GUID exercises ownership, not a running FM service.
-Persisted FM-service reopen, FMM lifecycle commands and live Node transport
-remain gated. Existing single-FM callers keep the ordinary profile.
+Persisted FM-service reopen and FMM lifecycle commands remain gated.
+Existing single-FM callers keep the ordinary profile.
 
 #### R6c. Remote FM service epoch check
 
@@ -2409,6 +2409,31 @@ They add proposal supersession, failed and uncertain writes, duplicate
 close prevention and stale report replies. The volatile Primary with the
 reserved GUID models the FT decision, not persisted FM service Hosting
 or an implementation of FM rebuild.
+
+#### R6d. Live manager routing
+
+The [Node transport](../../crates/libs/fube-node/src/control/wire.rs)
+binds a separate `Role::NodeToFmm` / `Role::Fmm` channel for startup
+and generation work. A target's configured role must agree with its
+generation domain. An ordinary link cannot become a master link when its
+generation advances. The master channel does not admit `AddInstance`,
+reconfiguration or general node controls.
+
+`Targets::bootstrap_ra` drives one manager's exclusive exchange at a time.
+`Ingress::generation_ra` processes the original typed invocation and retains
+an [FM epoch check](#r6c-remote-fm-service-epoch-check) across polls.
+FMM sends a bodyless update. A rejection goes to the requesting manager,
+but the correlated proposal reply still uses the native FM factory actor.
+`LfumUploadState` tracks both managers' requests independently and retains
+the original executor, manager, source, generation and frozen inventory on retry.
+
+The [TCP cases](../../crates/libs/fube-node/src/control/wire/targets/tests/startup/managers.rs)
+use the same Node instance and generation for both scripted managers.
+They reconcile separate closed records, complete FMM's upload while FM's
+reply is withheld, and reject an ordinary FM acknowledgement on the FMM
+channel. A retry cannot switch managers or pick up a changed Node description.
+This is Rust transport evidence, not a native FM/FMM deployment. The
+existing launchers and `ControlledNode` still use the ordinary FM profile.
 
 #### Action inventory and ownership
 

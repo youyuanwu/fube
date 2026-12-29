@@ -19,7 +19,7 @@ impl Drop for RetireOnDrop<'_> {
 }
 
 impl Targets {
-    /// Drive one exclusive ordinary-FM registration and initial upload on the
+    /// Drive one exclusive manager registration and initial upload on the
     /// original link. Only committed closed volatile records are supported.
     /// A failed or cancelled exchange after connection acquisition retires the
     /// link. Do not reuse the executor for a new startup after applying NodeUpAck.
@@ -31,7 +31,7 @@ impl Targets {
         until: Instant,
     ) -> Result<(NodeUpAck, GenerationHeader)> {
         let target = self.target(fm)?;
-        if target.role != Role::Node {
+        if !matches!(target.role, Role::Node | Role::NodeToFmm) {
             return Err("initial discovery requires a Node-to-FM target".into());
         }
         let expected = target.generation();

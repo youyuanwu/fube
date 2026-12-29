@@ -110,22 +110,32 @@ impl Sender {
         self.client.get_mut().called
     }
 
-    pub(super) async fn send<T: Serialize + Send>(
+    pub(super) async fn send<T: Serialize + Send>(&mut self, request: Request<T>) -> Result<()> {
+        self.send_with(request, FubstEncoder::<T>::default()).await
+    }
+
+    pub(super) async fn send_with<E: furpc::Encoder + Send>(
         &mut self,
-        mut request: Request<T>,
-    ) -> Result<()> {
+        mut request: Request<E::Item>,
+        encoder: E,
+    ) -> Result<()>
+    where
+        E::Item: Send,
+    {
         self.client.get_mut().called = false;
+        if matches!(self.link.session.role(), Role::Fm | Role::Fmm) {
+            let (generation, duplicate) = super::fm_generation(request.headers())?;
+            if duplicate || generation.for_fm_replica != self.link.session.role().is_master() {
+                return Err("wrong manager generation for typed request".into());
+            }
+        }
         self.link.seal_headers(request.headers_mut())?;
         if !self.link.is_live() {
             return Err(err(Error::Closed));
         }
         outbound_headers(self.link.session.role(), request.headers(), false).map_err(err)?;
         self.client
-            .send(
-                request,
-                FubstEncoder::<T>::default(),
-                self.until.unwrap_or_else(deadline),
-            )
+            .send(request, encoder, self.until.unwrap_or_else(deadline))
             .await
             .map(|_| ())
             .map_err(err)
@@ -220,6 +230,24 @@ fn node(headers: &Headers, src: &mut DecodeBuf<'_>) -> std::result::Result<Call,
     }
 }
 
+fn master_node(
+    headers: &Headers,
+    src: &mut DecodeBuf<'_>,
+) -> std::result::Result<Call, CodecError> {
+    let props = Properties::from_headers(headers).map_err(CodecError::invalid_payload)?;
+    if props.action != "GenerationUpdate" {
+        return node(headers, src);
+    }
+    if !src.is_empty() {
+        return Err(CodecError::invalid_payload(
+            "FMM GenerationUpdate must be bodyless",
+        ));
+    }
+    Ok(Call::GenerationUpdate(
+        peer_intake::Payload::empty_generation_update(headers),
+    ))
+}
+
 fn peer(headers: &Headers, src: &mut DecodeBuf<'_>) -> std::result::Result<Call, CodecError> {
     peer_intake::Incoming::decode_parts(headers, src).map(|(_, call)| Call::Peer(call))
 }
@@ -283,8 +311,9 @@ impl OneWaySlot {
             )?;
             let decode = match self.role {
                 Role::Node => node,
+                Role::NodeToFmm => master_node,
                 Role::Peer => peer,
-                Role::Fm => fm,
+                Role::Fm | Role::Fmm => fm,
             };
             let decoder = IntakeDecoder {
                 headers: self.request.headers().clone(),

@@ -5,7 +5,7 @@ use fube_ra::protocol::NativeReplicaRole;
 use fube_ra::protocol::{
     AddInstance, AddInstanceReply, AddPrimary, AddReplica, DeleteReplica, DoReconfiguration,
     GenerationHeader, GenerationUpdate, NodeActivateRequest, NodeDeactivateRequest,
-    NodeUpdateServiceRequest, RemoveInstance, ReplicaUp, ServiceTypeNotificationReply,
+    NodeUpdateServiceRequest, Owner, RemoveInstance, ReplicaUp, ServiceTypeNotificationReply,
     ServiceTypeUpdateReply,
 };
 use furpc::{CodecError, DecodeBuf, Error, Message};
@@ -20,14 +20,15 @@ pub(in crate::control) fn decode_generation_update(
     ) -> std::result::Result<Payload<GenerationUpdate>, CodecError> {
         Payload::decode_parts(headers, src, "GenerationUpdate")
     }
-    generation_parts(one_way::decode_message(message, parse)?)
+    generation_parts(one_way::decode_message(message, parse)?, Owner::Fm)
 }
 
 pub(in crate::control) fn generation_parts(
     payload: Payload<GenerationUpdate>,
+    owner: Owner,
 ) -> Result<(GenerationUpdate, GenerationHeader)> {
     let (body, generation) = payload.into_parts()?;
-    if generation.for_fm_replica {
+    if generation.owner() != owner {
         return Err(err(Error::Protocol(
             "FMM generation control is not supported",
         )));
