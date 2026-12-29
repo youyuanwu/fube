@@ -42,6 +42,7 @@ impl Launch {
                 primary: primary.node.clone(),
                 secondary: secondary.node.clone(),
                 survivor_epoch: self.survivor_epoch.ok_or("missing survivor epoch")?,
+                dropped_admission: fubst::serde::Trailing(self.dropped_admission),
                 replica: self.replica,
                 instance: self.incarnation,
             })

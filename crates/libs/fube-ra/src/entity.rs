@@ -233,6 +233,8 @@ pub struct SecondaryRestart {
     pub survivor_epoch: Epoch,
     pub replica: i64,
     pub instance: i64,
+    /// Admission that completed with this destination already down.
+    pub dropped_admission: fubst::serde::Trailing<Epoch>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

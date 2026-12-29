@@ -429,6 +429,7 @@ impl Cluster {
                 incarnation: (sequence() & i64::MAX as u64).max(1) as i64,
                 peers: vec![],
                 survivor_epoch: None,
+                dropped_admission: None,
             })
             .collect();
         if config.profile.peer_replicas() || config.profile.configured_sizes().is_some() {

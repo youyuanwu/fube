@@ -41,10 +41,18 @@ impl RestartInventory {
             && !previous.replica.up
             && previous.replica.state == NativeReplicaState::Dropped
             && (previous.unit.target, previous.unit.minimum) == (3, 2)
-            && fixed.unit.previous != Epoch::default()
-            && node_down_epoch(fixed.unit.previous, false).ok() == Some(previous.unit.current)
         {
-            expected.unit.previous = fixed.unit.previous;
+            if fixed.unit.previous == Epoch::default()
+                && node_down_epoch(fixed.unit.current, false).ok() == Some(previous.unit.current)
+            {
+                // The Node never committed Activate. Its closed slot still
+                // names the original Idle build, not the admission epoch.
+                expected.unit.current = fixed.unit.current;
+            } else if node_down_epoch(fixed.unit.previous, false).ok()
+                == Some(previous.unit.current)
+            {
+                expected.unit.previous = fixed.unit.previous;
+            }
         }
         expected.replica = dropped_replica(&previous.replica);
         expected.replica.node = successor.clone();
@@ -957,29 +965,10 @@ impl Ledger {
         let dropped_admission = !old.replica.up
             && old.replica.current_role == NativeReplicaRole::Secondary
             && old.replica.state == NativeReplicaState::Dropped
-            && self.repair_history.last().is_some_and(|repair| {
-                let Some(config) = &repair.configuration else {
-                    return false;
-                };
-                let mut admitted = old.replica.clone();
-                admitted.previous_role = NativeReplicaRole::Idle;
-                admitted.up = true;
-                admitted.state = NativeReplicaState::Ready;
-                repair.unknown
-                    && !config.unknown
-                    && config.body.configuration.unit.current == old.unit.current
-                    && config.body.configuration.unit.previous == repair.build.body.unit.current
-                    && repair.build.body.replica.node == old.replica.node
-                    && repair.build.body.replica.id == old.replica.id
-                    && repair.build.body.replica.instance == old.replica.instance
-                    && config.body.configuration.service == old.service
-                    && config.body.configuration.replicas.0.contains(&admitted)
-                    && config.reply.as_ref().is_some_and(|reply| {
-                        reply.error == 0
-                            && reply.unit == old.unit
-                            && reply.replicas.0.contains(&old.replica)
-                    })
-            });
+            && self
+                .repair_history
+                .last()
+                .is_some_and(|repair| repair.confirms_dropped_admission(old));
         let valid_loss = if idle {
             origin.desired == Desired::Absent
                 && matches!(
@@ -1206,7 +1195,9 @@ impl Ledger {
         launch.node.instance = match reserved {
             Some(instance) if instance > launch.node.instance => {
                 if launch.profile.configured_inventory() {
-                    self.configured_restart_predecessor(index)?;
+                    let previous = self.configured_restart_predecessor(index)?;
+                    launch.dropped_admission =
+                        (!previous.replica.up).then_some(previous.unit.current);
                     let current = self.current_membership()?;
                     let primary = current
                         .replicas

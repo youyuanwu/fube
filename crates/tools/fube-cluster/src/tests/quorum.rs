@@ -1,14 +1,14 @@
 use super::*;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
-struct PausedApplication {
+pub(super) struct PausedProcess {
     pid: u32,
     fd: OwnedFd,
     paused: bool,
 }
 
-impl PausedApplication {
-    async fn pause(pid: u32) -> Result<Self> {
+impl PausedProcess {
+    pub(super) async fn pause(pid: u32) -> Result<Self> {
         let pid_arg = libc::pid_t::try_from(pid).map_err(err)?;
         // A pidfd keeps later resume bound to this process, even if its PID is reused.
         let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid_arg, 0) };
@@ -35,7 +35,7 @@ impl PausedApplication {
                 return Ok(application);
             }
             if Instant::now() >= deadline {
-                return Err(format!("application {pid} did not stop"));
+                return Err(format!("process {pid} did not stop"));
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -65,12 +65,16 @@ impl PausedApplication {
         }
         Ok(())
     }
+
+    pub(super) fn reaped(mut self) {
+        self.paused = false;
+    }
 }
 
-impl Drop for PausedApplication {
+impl Drop for PausedProcess {
     fn drop(&mut self) {
         if let Err(error) = self.resume() {
-            eprintln!("failed to resume owned application {}: {error}", self.pid);
+            eprintln!("failed to resume owned process {}: {error}", self.pid);
         }
     }
 }
@@ -228,7 +232,7 @@ async fn lose_current_primary(
         .as_ref()
         .unwrap()
         .app_pid;
-    let mut paused = PausedApplication::pause(voter).await?;
+    let mut paused = PausedProcess::pause(voter).await?;
     let mut pending =
         TcpStream::connect_timeout(&endpoint.parse().map_err(err)?, Duration::from_secs(2))
             .map_err(err)?;
@@ -385,7 +389,7 @@ async fn paused_secondaries_block_write_quorum_then_resume_original_requests_and
             assert!(pids[0] != pids[1] && pids[0] != pids[2] && pids[1] != pids[2]);
             let mut paused = vec![];
             for &pid in &pids[1..] {
-                paused.push(PausedApplication::pause(pid).await?);
+                paused.push(PausedProcess::pause(pid).await?);
             }
 
             let mut pending =

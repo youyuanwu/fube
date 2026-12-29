@@ -889,14 +889,24 @@ async fn sqlite_ra_lost_admission_while_waiting_for_activation() {
     lost_admission(AdmissionLoss::Activate).await;
 }
 
+#[tokio::test]
+async fn sqlite_ra_lost_admission_before_activate_keeps_the_idle_epoch() {
+    lost_admission(AdmissionLoss::BeforeActivate).await;
+}
+
 #[derive(PartialEq)]
 enum AdmissionLoss {
+    BeforeActivate,
     Activate,
     End,
     Reply,
 }
 
 async fn lost_admission(phase: AdmissionLoss) {
+    let activation_pending = matches!(
+        phase,
+        AdmissionLoss::BeforeActivate | AdmissionLoss::Activate
+    );
     let fixture = Fixture::new("sqlite-ra-lost-admission");
     let mut config = fixture.config();
     config.profile = ServiceProfile::Stateful {
@@ -931,7 +941,18 @@ async fn lost_admission(phase: AdmissionLoss) {
         cluster
             .rebuild_replica("build", &partition, original.clone(), 3)
             .await?;
-        let held = if phase != AdmissionLoss::Reply {
+        let mut paused = None;
+        let held = if phase == AdmissionLoss::BeforeActivate {
+            let built = hold_peer_loss_incoming(&mut cluster, 0, "AddReplicaReply", budget).await?;
+            paused = Some(quorum::PausedProcess::pause(cluster.children[2].node_pid).await?);
+            cluster.receive_message(0, built).await?;
+            until(&mut cluster, |c| {
+                c.status()["nodes"][0]["retained_work"]["local_replica"]["configuration"]["stage"]
+                    == "Activate"
+            })
+            .await;
+            None
+        } else if phase != AdmissionLoss::Reply {
             let built = hold_peer_loss_incoming(&mut cluster, 0, "AddReplicaReply", budget).await?;
             let (owner, barrier, stage) = if phase == AdmissionLoss::Activate {
                 (2, "local-secondary-role", "Activate")
@@ -972,6 +993,9 @@ async fn lost_admission(phase: AdmissionLoss) {
         let lost = replica_ref(&cluster.ledger, 2);
         let failed = cluster.children[2].launch.node.clone();
         cluster.kill_node("kill-admitting", 3).await?;
+        if let Some(process) = paused {
+            process.reaped();
+        }
         cluster.node_down(3).await?;
         assert!(cluster.cancel_rebuild("cancel", "build").await.is_err());
         assert!(cluster.prepare_ra_restart(3).await.is_err());
@@ -1010,7 +1034,7 @@ async fn lost_admission(phase: AdmissionLoss) {
                     .unwrap()
                     .reply
                     .is_none());
-                if phase == AdmissionLoss::Activate {
+                if activation_pending {
                     let retry = cluster
                         .ledger
                         .configuration_retry(now)
@@ -1034,8 +1058,8 @@ async fn lost_admission(phase: AdmissionLoss) {
             .iter()
             .find(|r| r.node == failed)
             .unwrap();
-        assert_eq!(target.up, phase != AdmissionLoss::Activate);
-        if phase == AdmissionLoss::Activate {
+        assert_eq!(target.up, !activation_pending);
+        if activation_pending {
             assert_eq!(target.state, NativeReplicaState::Dropped);
         }
         for case in 0..4 {
@@ -1149,28 +1173,53 @@ async fn lost_admission(phase: AdmissionLoss) {
             base.unit.current.data_loss
         );
         assert_eq!(survivors.replicas.0.len(), 2);
-        if phase == AdmissionLoss::Activate {
+        if activation_pending {
             let mut unproved = cluster.ledger.clone();
             unproved.repair_history.pop();
             assert!(unproved.configured_restart_predecessor(2).is_err());
+            let mut stale = cluster.ledger.clone();
+            stale
+                .repair_history
+                .last_mut()
+                .unwrap()
+                .build
+                .reply
+                .as_mut()
+                .unwrap()
+                .replica
+                .replication_endpoint
+                .clear();
+            assert!(stale.configured_restart_predecessor(2).is_err());
         }
         assert!(data_contact(&writer, b"write 2\n").contains("committed=2"));
         let model = cluster.prepare_ra_restart(3).await?;
         let (slot, deleted) = model.inspect_volatile_tombstone().map_err(err)?.unwrap();
         assert_eq!(
             slot.unit,
-            if phase == AdmissionLoss::Activate {
-                admission.configuration.unit.clone()
-            } else {
-                completed.unit.clone()
+            match phase {
+                AdmissionLoss::BeforeActivate => base.unit.clone(),
+                AdmissionLoss::Activate => admission.configuration.unit.clone(),
+                AdmissionLoss::End | AdmissionLoss::Reply => completed.unit.clone(),
             }
         );
         assert!(!deleted && slot.replica.id == lost.replica);
+        let reported = slot.clone();
         cluster.restart_node_infrastructure(3).await?;
         assert_eq!(cluster.ledger.current_membership()?, survivors);
+        let retired = cluster
+            .ledger
+            .catalog
+            .replica(&reported.unit.id, &reported.replica.node)
+            .unwrap();
+        assert_eq!(retired.description, reported.replica);
+        assert!(retired.flags.deleted);
         cluster
             .rebuild_replica("again", &partition, lost, 3)
             .await?;
+        assert_eq!(
+            cluster.ledger.repair.as_ref().unwrap().build.body.unit,
+            survivors.unit
+        );
         cluster.wait_operation("again", budget).await?;
         assert_eq!(cluster.ledger.result("build")["state"], "unknown");
         assert!(data_contact(&writer, b"write 3\n").contains("committed=3"));

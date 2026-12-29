@@ -162,6 +162,13 @@ impl ReplicaRepair {
     }
 
     fn pending_admission(&self, idle: &AddInstance) -> Option<&Configuration> {
+        if self.configuration.as_ref()?.reply.is_some() {
+            return None;
+        }
+        self.admission_request(idle)
+    }
+
+    fn admission_request(&self, idle: &AddInstance) -> Option<&Configuration> {
         let config = self.configuration.as_ref()?;
         let request = &config.body.configuration;
         let mut unit = idle.unit.clone();
@@ -171,7 +178,6 @@ impl ReplicaRepair {
         expected.previous_role = NativeReplicaRole::Idle;
         expected.current_role = NativeReplicaRole::Secondary;
         if config.unknown
-            || config.reply.is_some()
             || self.build.cancelled
             || self.base.as_ref()?.reply.as_ref()?.unit != idle.unit
             || self.build.body.unit != idle.unit
@@ -187,6 +193,37 @@ impl ReplicaRepair {
             return None;
         }
         Some(request)
+    }
+
+    fn confirms_dropped_admission(&self, failed: &AddInstance) -> bool {
+        let Some(built) = &self.build.reply else {
+            return false;
+        };
+        let mut idle = self.build.body.clone();
+        idle.replica = built.replica.clone();
+        let mut dropped = built.replica.clone();
+        dropped.current_role = NativeReplicaRole::Secondary;
+        dropped.up = false;
+        dropped.state = NativeReplicaState::Dropped;
+        self.unknown
+            && self.build.body.unit.previous == Epoch::default()
+            && self.build.body.replica.node == failed.replica.node
+            && self.build.body.replica.id == failed.replica.id
+            && self.build.body.replica.instance == failed.replica.instance
+            && built.unit == idle.unit
+            && dropped == failed.replica
+            && self.admission_request(&idle).is_some_and(|request| {
+                request.unit.current == failed.unit.current && request.service == failed.service
+            })
+            && self
+                .configuration
+                .as_ref()
+                .and_then(|c| c.reply.as_ref())
+                .is_some_and(|reply| {
+                    reply.error == 0
+                        && reply.unit == failed.unit
+                        && reply.replicas.0.contains(&dropped)
+                })
     }
 
     fn has_current_idle(&self, catalog: &crate::model::Catalog) -> bool {

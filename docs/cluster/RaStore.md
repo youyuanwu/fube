@@ -228,6 +228,9 @@ adds a profile tag between the node record and FT bytes, even for an empty
 slot. A [configured replica](RustRaPort.md#r5m-configured-primary-loss)
 binds both surviving Node instances in role order, their completed epoch
 and the new replica ID and instance in the `volatile-secondary/v2` grant.
+For an [admission completed with the destination down](RustRaPort.md#r5x-destination-loss-before-activate-commits),
+the grant also binds that admission epoch as a trailing field. Ordinary
+grants omit it. The earlier Idle epoch is accepted only with that evidence.
 The FT still carries its historical epoch. Its first transfer requires a
 nondeleted drop. After a [lost deletion reply](RustRaPort.md#r5n-interrupted-former-primary-rejoin)
 or [failed peer rebind](RustRaPort.md#r5l-interrupted-secondary-peer-rebinding)

@@ -240,6 +240,8 @@ pub struct Launch {
     pub peers: Vec<Peer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub survivor_epoch: Option<Epoch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dropped_admission: Option<Epoch>,
 }
 impl Launch {
     pub fn ingress(&self) -> Result<fube_node::control::ingress::Ingress> {

@@ -90,6 +90,55 @@ fn grant(session: &RestartSession, node: &Record, ft: &[u8]) -> Result<Record> {
     })
 }
 
+impl SecondaryRestart {
+    fn matches_epoch(&self, body: &AddInstance) -> bool {
+        let next = |from: Epoch, to: Epoch| {
+            from.primary() == to.primary()
+                && from.configuration.checked_add(1) == Some(to.configuration)
+        };
+        let local = body.unit.current;
+        let role = body.replica.current_role;
+        if let Some(admission) = self.dropped_admission.0 {
+            if !next(admission, self.survivor_epoch)
+                || body.replica.up
+                || body.replica.state != NativeReplicaState::Dropped
+            {
+                return false;
+            }
+            // Only a confirmed down admission can bridge a local Idle
+            // that missed Activate and the subsequent member removal.
+            if local != admission {
+                return role == NativeReplicaRole::None
+                    && body.unit.previous == Epoch::default()
+                    && next(local, admission);
+            }
+            if body.unit.previous != Epoch::default() {
+                return role == NativeReplicaRole::None && next(body.unit.previous, local);
+            }
+        }
+        body.unit.previous == Epoch::default()
+            && self.survivor_epoch.data_loss == local.data_loss
+            && matches!(
+                (
+                    role,
+                    self.survivor_epoch
+                        .configuration
+                        .checked_sub(local.configuration)
+                ),
+                // A removed, unadmitted Idle never changed membership.
+                (NativeReplicaRole::None | NativeReplicaRole::Idle, Some(0))
+                    | (
+                        NativeReplicaRole::None | NativeReplicaRole::Secondary,
+                        Some(1)
+                    )
+                    | (
+                        NativeReplicaRole::None | NativeReplicaRole::Primary,
+                        Some(0x1_0000_0001)
+                    )
+            )
+    }
+}
+
 impl RestartProfile {
     /// Apply the same service and partition limits to the FM predecessor
     /// and the RA's fixed record. Neither one confers a live replica role.
@@ -104,37 +153,12 @@ impl RestartProfile {
                     && body.unit.consistency.kind == NativePartitionKind::Singleton
             }
             Self::VolatileSecondary(owner) => {
-                let delta = owner
-                    .survivor_epoch
-                    .configuration
-                    .checked_sub(body.unit.current.configuration);
-                let interrupted_activation = delta == Some(1)
-                    && body.replica.current_role == NativeReplicaRole::None
-                    && body.replica.state == NativeReplicaState::Dropped
-                    && !body.replica.up
-                    && body.unit.previous.primary() == body.unit.current.primary()
-                    && body.unit.previous.configuration.checked_add(1)
-                        == Some(body.unit.current.configuration);
                 body.service.stateful
                     && body.service.partitions == 1
                     && (body.service.target, body.service.minimum) == (3, 2)
                     && (body.unit.target, body.unit.minimum) == (3, 2)
                     && body.unit.consistency.kind == NativePartitionKind::Singleton
-                    && (body.unit.previous == Epoch::default() || interrupted_activation)
-                    && owner.survivor_epoch.data_loss == body.unit.current.data_loss
-                    && matches!(
-                        (body.replica.current_role, delta),
-                        // A removed, unadmitted Idle never changed membership.
-                        (NativeReplicaRole::None | NativeReplicaRole::Idle, Some(0))
-                            | (
-                                NativeReplicaRole::None | NativeReplicaRole::Secondary,
-                                Some(1)
-                            )
-                            | (
-                                NativeReplicaRole::None | NativeReplicaRole::Primary,
-                                Some(0x1_0000_0001)
-                            )
-                    )
+                    && owner.matches_epoch(body)
                     && owner.primary.id != owner.secondary.id
                     && [&owner.primary, &owner.secondary]
                         .iter()

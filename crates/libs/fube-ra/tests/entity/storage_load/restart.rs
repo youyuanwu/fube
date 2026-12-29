@@ -232,11 +232,16 @@ async fn secondary_grant_binds_peers_and_only_the_reserved_new_idle() {
         NativeReplicaRole::Secondary,
         NativeReplicaRole::Primary,
     ] {
-        check_secondary_grant(role).await;
+        check_secondary_grant(role, false).await;
     }
 }
 
-async fn check_secondary_grant(role: NativeReplicaRole) {
+#[tokio::test]
+async fn idle_that_missed_activate_requires_the_exact_intervening_epoch() {
+    check_secondary_grant(NativeReplicaRole::Idle, true).await;
+}
+
+async fn check_secondary_grant(role: NativeReplicaRole, missed_activation: bool) {
     let dir = private_directory();
     let path = dir.0.join("ra.sqlite");
     let mut current = binding();
@@ -259,7 +264,13 @@ async fn check_secondary_grant(role: NativeReplicaRole) {
     let (survivor_epoch, wrong_epoch) = match role {
         NativeReplicaRole::Idle => {
             saved.body.replica.state = NativeReplicaState::InBuild;
-            (old_epoch, removal)
+            if missed_activation {
+                let mut after_removal = removal;
+                after_removal.configuration += 1;
+                (after_removal, removal)
+            } else {
+                (old_epoch, removal)
+            }
         }
         NativeReplicaRole::Primary => (promotion, removal),
         _ => (removal, promotion),
@@ -270,6 +281,7 @@ async fn check_secondary_grant(role: NativeReplicaRole) {
     current.local = model.local_node().clone();
     let owner = SecondaryRestart {
         survivor_epoch,
+        dropped_admission: fubst::serde::Trailing(missed_activation.then_some(removal)),
         primary: peer_source(),
         secondary: NodeInstance {
             id: [7; 16],
@@ -282,6 +294,23 @@ async fn check_secondary_grant(role: NativeReplicaRole) {
         profile: RestartProfile::VolatileSecondary(owner),
         id: 15,
     };
+    if missed_activation {
+        let mut wrong_loss = removal;
+        wrong_loss.data_loss += 1;
+        for epoch in [
+            None,
+            Some(old_epoch),
+            Some(wrong_loss),
+            Some(survivor_epoch),
+        ] {
+            let mut foreign = owner.clone();
+            foreign.dropped_admission.0 = epoch;
+            assert!(model
+                .stage_volatile_restart(session(foreign))
+                .await
+                .is_err());
+        }
+    }
     model
         .stage_volatile_restart(session(owner.clone()))
         .await
@@ -403,6 +432,7 @@ async fn deleted_secondary_must_finish_empty_upload_before_accepting_peer_creati
     let session = RestartSession {
         profile: RestartProfile::VolatileSecondary(SecondaryRestart {
             survivor_epoch,
+            dropped_admission: fubst::serde::Trailing(None),
             primary: peer_source(),
             secondary: NodeInstance {
                 id: [7; 16],

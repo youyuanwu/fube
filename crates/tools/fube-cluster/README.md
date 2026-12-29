@@ -302,7 +302,8 @@ Node. This requires both survivors and a known pending rebuild. A Ready
 Idle does not vote. Once FM starts `DoReconfiguration`, this cancellation
 path no longer applies.
 
-If the destination dies [while applying Activate](../../../docs/cluster/RustRaPort.md#r5w-destination-loss-during-activation)
+If the destination dies [before committing Activate](../../../docs/cluster/RustRaPort.md#r5x-destination-loss-before-activate-commits),
+[while applying Activate](../../../docs/cluster/RustRaPort.md#r5w-destination-loss-during-activation)
 or [after activation during step 3](../../../docs/cluster/RustRaPort.md#r5v-destination-loss-after-activation),
 call `node_down` and save that incarnation's predecessor. Keep calling
 `drive()` until `configuration.reply` contains the Primary's successful
@@ -313,6 +314,9 @@ and the Primary must finish its runtime update. The original rebuild stays
 Use the saved predecessor to explicitly remove the down Secondary with
 `reconfigure_partition`, wait for completion, then repeat steps 2 and 3.
 Without the matching reply, removal and restart stay blocked.
+If SQLite still holds the earlier Idle epoch, keep that record intact.
+The supervisor verifies the intervening admission and removal before
+allowing the next rejoin.
 
 If the [rebuilt Secondary fails after step 3 completes](../../../docs/cluster/RustRaPort.md#r5p-loss-of-a-rebuilt-secondary),
 call `node_down` and repeat all three steps with new operation IDs. Save
