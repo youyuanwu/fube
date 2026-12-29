@@ -1338,9 +1338,20 @@ async fn sqlite_ra_secondary_exit_during_admission_catchup_fences_rebuild() {
     survivor_exit_during_admission(1, SurvivorLossPhase::Catchup).await;
 }
 
+#[tokio::test]
+async fn sqlite_ra_primary_exit_during_admission_deactivation_fences_rebuild() {
+    survivor_exit_during_admission(0, SurvivorLossPhase::Deactivate).await;
+}
+
+#[tokio::test]
+async fn sqlite_ra_secondary_exit_during_admission_deactivation_fences_rebuild() {
+    survivor_exit_during_admission(1, SurvivorLossPhase::Deactivate).await;
+}
+
 enum SurvivorLossPhase {
     BeforeSend,
     Catchup,
+    Deactivate,
 }
 
 async fn survivor_exit_during_admission(survivor: usize, phase: SurvivorLossPhase) {
@@ -1377,6 +1388,7 @@ async fn survivor_exit_during_admission(survivor: usize, phase: SurvivorLossPhas
             .clone()
             .unwrap();
         assert_eq!(ready.replica.node, reserved);
+        let mut secondary = None;
         match phase {
             SurvivorLossPhase::BeforeSend => {
                 cluster.manager.interrupt_before_send();
@@ -1397,6 +1409,10 @@ async fn survivor_exit_during_admission(survivor: usize, phase: SurvivorLossPhas
                 release = Some(work.join("local-catchup.release"));
                 cluster.advance_repair().await?;
             }
+            SurvivorLossPhase::Deactivate => {
+                secondary = Some(quorum::PausedProcess::pause(cluster.children[1].node_pid).await?);
+                cluster.advance_repair().await?;
+            }
         }
         let admission = cluster
             .ledger
@@ -1415,8 +1431,19 @@ async fn survivor_exit_during_admission(survivor: usize, phase: SurvivorLossPhas
             committed.unit.current.configuration,
             previous.unit.current.configuration + 1
         );
+        let expected = serde_json::to_value(&committed).map_err(err)?;
+        let awaiting_deactivation = |c: &Cluster| {
+            let status = c.status();
+            let config = &status["nodes"][0]["retained_work"]["local_replica"]["configuration"];
+            let idle = &status["nodes"][2]["retained_work"]["local_replica"];
+            config["stage"] == "Deactivate"
+                && config["request"] == expected
+                && idle["open"] == true
+                && idle["replica"]["id"] == ready.replica.id
+                && idle["replica"]["instance"] == ready.replica.instance
+                && idle["replica"]["current_role"] == json!(NativeReplicaRole::Idle)
+        };
         if let Some(path) = &release {
-            let expected = serde_json::to_value(&committed).map_err(err)?;
             observe_without_fm_scan(&cluster, |c| {
                 let status = c.status();
                 let config = &status["nodes"][0]["retained_work"]["local_replica"]["configuration"];
@@ -1425,6 +1452,8 @@ async fn survivor_exit_during_admission(survivor: usize, phase: SurvivorLossPhas
                     && config["request"] == expected
             })
             .await?;
+        } else if secondary.is_some() {
+            observe_without_fm_scan(&cluster, awaiting_deactivation).await?;
         }
 
         let pid = cluster.ledger.placements[survivor]
@@ -1432,7 +1461,10 @@ async fn survivor_exit_during_admission(survivor: usize, phase: SurvivorLossPhas
             .as_ref()
             .unwrap()
             .app_pid;
-        let mut node = quorum::PausedProcess::pause(cluster.children[survivor].node_pid).await?;
+        let mut node = match secondary.take_if(|_| survivor == 1) {
+            Some(paused) => paused,
+            None => quorum::PausedProcess::pause(cluster.children[survivor].node_pid).await?,
+        };
         quorum::PausedProcess::pause(pid).await?.kill()?;
         observe_without_fm_scan(&cluster, |_| crate::restart::group_stopped(pid).unwrap()).await?;
         until(&mut cluster, |c| c.manager.check_update_admission().is_ok()).await;
@@ -1464,6 +1496,19 @@ async fn survivor_exit_during_admission(survivor: usize, phase: SurvivorLossPhas
             unknown
         );
         assert!(cluster.cancel_rebuild("cancel", "build").await.is_err());
+        if matches!(phase, SurvivorLossPhase::Deactivate) {
+            assert!(awaiting_deactivation(&cluster));
+        }
+        if let Some(mut secondary) = secondary {
+            // Let the Secondary commit deactivation while the Primary Node is paused.
+            secondary.resume()?;
+            observe_without_fm_scan(&cluster, |c| {
+                let status = c.status();
+                let config = &status["nodes"][1]["retained_work"]["local_replica"]["configuration"];
+                config["stage"] == "Deactivated" && config["request"] == expected
+            })
+            .await?;
+        }
         if let Some(path) = &release {
             if survivor == 1 {
                 fs::write(path, b"finish catch-up").map_err(err)?;
