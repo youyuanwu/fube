@@ -918,6 +918,35 @@ impl Ledger {
         Ok(body)
     }
 
+    // A same-Primary removal cannot replace a survivor or revive a reported
+    // drop. Check the pending membership before either retry or completion.
+    pub(super) fn removal_survivors_live(&self, request: &Configuration) -> bool {
+        let Ok(current) = self.current_membership() else {
+            return false;
+        };
+        current.unit == request.unit
+            && current.service == request.service
+            && request
+                .replicas
+                .0
+                .iter()
+                .filter(|r| r.up && r.current_role.is_active())
+                .all(|r| {
+                    current.replicas.0.contains(r)
+                        && self.placements.iter().any(|p| {
+                            p.launch.node == r.node
+                                && p.replica == r.id
+                                && p.incarnation == r.instance
+                                && p.observed_unit.as_ref() == Some(&request.unit)
+                                && p.observed_replica.as_ref() == Some(r)
+                                && p.link_alive
+                                && !p.loss_reported
+                                && p.observed == Observed::Running
+                                && p.bootstrap == Bootstrap::Admitted
+                        })
+                })
+    }
+
     /// Match the exact member removal or the completed cancellation of a
     /// non-voting Idle at the unchanged survivor epoch.
     pub(crate) fn configured_restart_predecessor(&self, index: usize) -> Result<&AddInstance> {

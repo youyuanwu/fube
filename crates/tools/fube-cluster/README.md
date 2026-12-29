@@ -332,6 +332,9 @@ Use the saved predecessor to explicitly remove the down Secondary with
 If the [removal reply is lost](../../../docs/cluster/RustRaPort.md#r5ag-lost-explicit-removal-reply),
 keep driving the same removal operation. Two current members do not prove
 completion. Wait for FM to accept the replay before preparing restart.
+If [a survivor drops during removal](../../../docs/cluster/RustRaPort.md#r5ah-survivor-loss-during-explicit-removal),
+the operation becomes `unknown`. A delayed success reply cannot authorize
+rejoin, even if the survivor's Node is still connected.
 If SQLite still holds the earlier Idle epoch, keep that record intact.
 The supervisor verifies the intervening admission and removal before
 allowing the next rejoin.

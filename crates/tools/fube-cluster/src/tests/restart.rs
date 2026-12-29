@@ -944,6 +944,11 @@ async fn sqlite_ra_lost_removal_reply_blocks_rejoin_until_fm_accepts_replay() {
     lost_admission(AdmissionLoss::RemovalReply).await;
 }
 
+#[tokio::test]
+async fn sqlite_ra_survivor_loss_fences_an_in_flight_removal_replay() {
+    lost_admission(AdmissionLoss::SurvivorLoss).await;
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum AdmissionLoss {
     FirstDelivery,
@@ -952,6 +957,7 @@ enum AdmissionLoss {
     FailedFinalUpdate,
     DownReply,
     RemovalReply,
+    SurvivorLoss,
     FailedCatchupInstall,
     LateCatchupInstall,
     Catchup,
@@ -1013,7 +1019,9 @@ async fn lost_admission(phase: AdmissionLoss) {
         let mut paused = None;
         let held = if matches!(
             phase,
-            AdmissionLoss::FirstDelivery | AdmissionLoss::RemovalReply
+            AdmissionLoss::FirstDelivery
+                | AdmissionLoss::RemovalReply
+                | AdmissionLoss::SurvivorLoss
         ) || hold_cleanup
         {
             let built = hold_peer_loss_incoming(&mut cluster, 0, "AddReplicaReply", budget).await?;
@@ -1407,8 +1415,15 @@ async fn lost_admission(phase: AdmissionLoss) {
         cluster
             .reconfigure_partition("remove-again", &partition, lost.clone())
             .await?;
-        if phase == AdmissionLoss::RemovalReply {
-            replay_lost_removal(&mut cluster, &completed, &lost, budget).await?;
+        if matches!(
+            phase,
+            AdmissionLoss::RemovalReply | AdmissionLoss::SurvivorLoss
+        ) {
+            let lose_survivor = phase == AdmissionLoss::SurvivorLoss;
+            replay_lost_removal(&mut cluster, &completed, &lost, budget, lose_survivor).await?;
+            if lose_survivor {
+                return Ok(());
+            }
         }
         cluster.wait_operation("remove-again", budget).await?;
         let survivors = cluster.ledger.current_membership()?;
@@ -1460,6 +1475,7 @@ async fn lost_admission(phase: AdmissionLoss) {
                 | AdmissionLoss::FailedFinalUpdate
                 | AdmissionLoss::DownReply
                 | AdmissionLoss::RemovalReply
+                | AdmissionLoss::SurvivorLoss
                 | AdmissionLoss::FailedCatchupInstall
                 | AdmissionLoss::LateCatchupInstall
                 | AdmissionLoss::Catchup
@@ -1518,6 +1534,7 @@ async fn replay_lost_removal(
     admission: &ConfigurationReply,
     lost: &ReplicaRef,
     budget: Duration,
+    lose_survivor: bool,
 ) -> Result<()> {
     let request = cluster.ledger.swap.as_ref().unwrap().body.clone();
     assert_eq!(request.configuration.unit.previous, admission.unit.current);
@@ -1571,6 +1588,45 @@ async fn replay_lost_removal(
     let replay = replay_completed_configuration(cluster, held, &retry).await?;
     pending(cluster);
     assert!(cluster.prepare_ra_restart(3).await.is_err());
+    if lose_survivor {
+        // Lose the Secondary's app, not the Node session that reports its drop.
+        let pid = cluster.ledger.placements[1]
+            .profile
+            .as_ref()
+            .unwrap()
+            .app_pid;
+        quorum::PausedProcess::pause(pid).await?.kill()?;
+        until(cluster, |c| c.ledger.placements[1].loss_reported).await;
+        assert!(cluster.ledger.placements[1].link_alive);
+        let dropped = cluster.ledger.current_membership()?;
+        assert!(dropped
+            .replicas
+            .0
+            .iter()
+            .any(|r| r.node == cluster.children[1].launch.node
+                && !r.up
+                && r.state == NativeReplicaState::Dropped));
+        cluster.receive_message(0, replay).await?;
+        cluster.drive().await;
+        assert!(cluster.ledger.swap.as_ref().unwrap().reply.is_none());
+        assert_eq!(cluster.ledger.current_membership()?, dropped);
+        assert_eq!(cluster.ledger.result("remove-again")["state"], "unknown");
+        assert!(cluster
+            .ledger
+            .configuration_retry(now + Duration::from_secs(11))
+            .is_none());
+        assert!(
+            cluster
+                .ledger
+                .catalog
+                .replica(&removed.unit.id, &cluster.children[2].launch.node)
+                .unwrap()
+                .flags
+                .pending_remove
+        );
+        assert!(cluster.prepare_ra_restart(3).await.is_err());
+        return Ok(());
+    }
     cluster.receive_message(0, replay).await?;
     assert_eq!(
         cluster.ledger.swap.as_ref().unwrap().reply.as_ref(),
@@ -3179,6 +3235,85 @@ fn completed(body: &DoReconfiguration) -> ConfigurationReply {
         replica.previous_role = NativeReplicaRole::None;
     }
     reply
+}
+
+#[test]
+fn node_down_removal_stays_unknown_after_a_survivor_drops() {
+    for index in [0, 1] {
+        for node_down in [false, true] {
+            let mut ledger = configured_ledger(3, 2);
+            ledger.record_node_down(2, proof(&ledger, 2)).unwrap();
+            let request = ledger.reconfigure_node_down(2).unwrap().unwrap();
+            if node_down {
+                ledger
+                    .record_node_down(index, proof(&ledger, index))
+                    .unwrap();
+            } else {
+                let report = stateful_loss_report(&ledger.placements[index]);
+                assert!(ledger.report(index, &report).unwrap().is_some());
+                assert!(ledger.placements[index].link_alive);
+            }
+            let before = ledger.current_membership().unwrap();
+            assert!(ledger
+                .configuration_retry(Instant::now() + Duration::from_secs(11))
+                .is_none());
+            ledger.configuration_reply(0, completed(&request)).unwrap();
+            assert_eq!(ledger.configuration_status()["state"], "unknown");
+            assert!(ledger.swap.as_ref().unwrap().reply.is_none());
+            assert_eq!(ledger.current_membership().unwrap(), before);
+            assert!(ledger.configured_restart_predecessor(2).is_err());
+        }
+    }
+}
+
+#[test]
+fn node_down_removal_rejects_replaced_survivors_on_retry_and_completion() {
+    let mut ledger = configured_ledger(3, 2);
+    ledger.record_node_down(2, proof(&ledger, 2)).unwrap();
+    let request = ledger.reconfigure_node_down(2).unwrap().unwrap();
+    let reply = completed(&request);
+    for index in [0, 1] {
+        for case in 0..6 {
+            let mut stale = ledger.clone();
+            let placement = &mut stale.placements[index];
+            match case {
+                0 => placement.incarnation += 1,
+                1 => placement.replica += 100,
+                2 => placement.launch.node.instance += 1,
+                3 => {
+                    placement
+                        .observed_unit
+                        .as_mut()
+                        .unwrap()
+                        .current
+                        .configuration += 1
+                }
+                4 => placement
+                    .observed_replica
+                    .as_mut()
+                    .unwrap()
+                    .replication_endpoint
+                    .clear(),
+                _ => stale
+                    .catalog
+                    .edit_replica(&reply.unit.id, &placement.launch.node, |r| {
+                        r.description.instance += 1;
+                    })
+                    .unwrap(),
+            }
+            let before = stale.current_membership().unwrap();
+            assert!(
+                stale
+                    .configuration_retry(Instant::now() + Duration::from_secs(11))
+                    .is_none(),
+                "survivor {index}, case {case}"
+            );
+            stale.configuration_reply(0, reply.clone()).unwrap();
+            assert!(stale.swap.as_ref().unwrap().reply.is_none());
+            assert_eq!(stale.current_membership().unwrap(), before);
+            assert!(stale.configured_restart_predecessor(2).is_err());
+        }
+    }
 }
 
 #[test]

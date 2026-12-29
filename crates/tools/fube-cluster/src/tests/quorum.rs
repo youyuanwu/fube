@@ -69,6 +69,12 @@ impl PausedProcess {
     pub(super) fn reaped(mut self) {
         self.paused = false;
     }
+
+    pub(super) fn kill(mut self) -> Result<()> {
+        self.signal(libc::SIGKILL)?;
+        self.paused = false;
+        Ok(())
+    }
 }
 
 impl Drop for PausedProcess {

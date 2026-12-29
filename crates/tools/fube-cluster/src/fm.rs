@@ -876,19 +876,30 @@ impl Ledger {
             .is_some_and(|s| primary_failover_configuration(&s.body.configuration))
     }
 
-    fn primary_transition_live(&self) -> bool {
-        if self.node_reconfiguration.is_some_and(|epoch| {
+    fn is_node_reconfiguration(&self) -> bool {
+        self.node_reconfiguration.is_some_and(|epoch| {
             self.swap
                 .as_ref()
                 .is_some_and(|swap| swap.body.configuration.unit.current == epoch)
-        }) || self.placements[0]
-            .launch
-            .profile
-            .configured_sizes()
-            .is_some()
+        })
+    }
+
+    fn primary_transition_live(&self) -> bool {
+        let node_down = self.is_node_reconfiguration();
+        if node_down
+            || self.placements[0]
+                .launch
+                .profile
+                .configured_sizes()
+                .is_some()
         {
-            let planned = !self.primary_failover();
+            let failover = self.primary_failover();
             return self.swap.as_ref().is_some_and(|s| {
+                if node_down && !failover {
+                    return !s.unknown
+                        && s.reply.is_none()
+                        && self.removal_survivors_live(&s.body.configuration);
+                }
                 s.body
                     .configuration
                     .replicas
@@ -900,7 +911,8 @@ impl Ledger {
                             p.launch.node == r.node
                                 && p.link_alive
                                 && (!p.loss_reported
-                                    || (planned && r.current_role == NativeReplicaRole::Secondary))
+                                    || (!failover
+                                        && r.current_role == NativeReplicaRole::Secondary))
                         })
                     })
             });
@@ -2692,6 +2704,7 @@ impl Ledger {
         let failover = self.primary_failover();
         let old_failover_primary = self.failed_primary_index() == Some(index);
         let planned_secondary = !failover
+            && !self.is_node_reconfiguration()
             && self.swap.as_ref().is_some_and(|s| {
                 s.body.configuration.unit.target == 3
                     && s.body.configuration.unit.minimum == 2
@@ -6055,10 +6068,7 @@ impl Ledger {
     }
     fn swap_reply(&mut self, index: usize, body: ConfigurationReply) -> Result<()> {
         let failover = self.primary_failover();
-        let same_primary_node_down = !failover
-            && self.swap.as_ref().is_some_and(|swap| {
-                self.node_reconfiguration == Some(swap.body.configuration.unit.current)
-            });
+        let same_primary_node_down = !failover && self.is_node_reconfiguration();
         let live = self.primary_transition_live();
         let primary = self.transition_primary_index();
         let lost = self.failed_primary_index();
@@ -6115,6 +6125,7 @@ impl Ledger {
             };
             let mut actual = r.clone();
             let restarted = !failover
+                && !same_primary_node_down
                 && body.unit.target == 3
                 && body.unit.minimum == 2
                 && r.current_role == NativeReplicaRole::Secondary
