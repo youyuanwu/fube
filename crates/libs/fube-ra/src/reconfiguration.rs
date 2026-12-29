@@ -840,12 +840,38 @@ fn admission_drop(original: &Configuration, update: &Configuration) -> bool {
     expected == update.replicas
 }
 
+fn deactivation_shape(
+    body: &Configuration,
+    old: &EntityState,
+    primary: &NodeInstance,
+) -> Result<()> {
+    // The surviving S/S first learns of a Phase 2 drop via Deactivate.
+    // Validate the underlying admission without relaxing initial FM or Activate intake.
+    if let Some(index) = body.replicas.0.iter().position(|r| {
+        r.previous_role == NativeReplicaRole::Idle
+            && r.current_role == NativeReplicaRole::Secondary
+            && !r.up
+            && r.state == NativeReplicaState::Dropped
+    }) {
+        let mut original = body.clone();
+        original.replicas.0[index].up = true;
+        original.replicas.0[index].state = NativeReplicaState::Ready;
+        if admission_drop(&original, body) {
+            return shape(&original, old, primary);
+        }
+    }
+    shape(body, old, primary)
+}
+
 fn update_admission(
     current: &EntityState,
     config: &Reconfiguration,
     update: Configuration,
 ) -> Transition {
-    match config.stage {
+    let stage = match config.stage {
+        // Refresh both quorums. Only a matching Catchup completion can
+        // advance to Deactivate, not the overlapping refresh reply.
+        ConfigurationStage::Catchup => ConfigurationStage::Catchup,
         ConfigurationStage::Activate => {
             // Never synthesize an ActivateReply. The unchanged S/S still
             // owes its original activation before End can be issued.
@@ -855,23 +881,26 @@ fn update_admission(
             }) {
                 return Transition::ignored(Disposition::IgnoredPending);
             }
-            let mut state = current.clone();
-            state.configuration = Some(update.clone());
-            let active = state.reconfiguration.as_mut().expect("pending admission");
-            active.request = update;
-            active.stage = ConfigurationStage::End;
-            let effects = pending_effects(&state);
-            lifecycle::changed(state, effects, true)
+            ConfigurationStage::End
         }
         // Do not replace an in-flight final RAP operation or rewrite its
         // committed result when activation won the race with NodeDown.
-        ConfigurationStage::End | ConfigurationStage::Complete => Transition {
-            update: Update::None,
-            effects: pending_effects(current),
-            disposition: Disposition::Applied,
-        },
-        _ => Transition::ignored(Disposition::IgnoredPending),
-    }
+        ConfigurationStage::End | ConfigurationStage::Complete => {
+            return Transition {
+                update: Update::None,
+                effects: pending_effects(current),
+                disposition: Disposition::Applied,
+            };
+        }
+        _ => return Transition::ignored(Disposition::IgnoredPending),
+    };
+    let mut state = current.clone();
+    state.configuration = Some(update.clone());
+    let active = state.reconfiguration.as_mut().expect("pending admission");
+    active.request = update;
+    active.stage = stage;
+    let effects = pending_effects(&state);
+    lifecycle::changed(state, effects, true)
 }
 
 fn admitted(
@@ -1342,7 +1371,7 @@ pub(super) fn transition(
                 {
                     return Ok(Transition::ignored(Disposition::IgnoredNotReady));
                 }
-                shape(&body.configuration, current, source)?;
+                deactivation_shape(&body.configuration, current, source)?;
                 let expected = local(&body.configuration, &admission.local_node)?;
                 if body.force
                     || (current.fm_primary

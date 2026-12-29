@@ -9065,6 +9065,15 @@ async fn failover_survivor_get_lsn_and_ss_deactivate_wait_for_their_own_commits(
 
 #[tokio::test]
 async fn fenced_admission_drop_requires_the_surviving_activation_and_committed_end() {
+    fenced_admission_drop(false).await;
+}
+
+#[tokio::test]
+async fn fenced_admission_drop_during_catchup_requires_a_matching_quorum_completion() {
+    fenced_admission_drop(true).await;
+}
+
+async fn fenced_admission_drop(during_catchup: bool) {
     for veto in [true, false] {
         let (store, executor, hooks) = setup(WAIT).await;
         let mut removal = built_three_idles(&executor).await;
@@ -9126,26 +9135,14 @@ async fn fenced_admission_drop_requires_the_surviving_activation_and_committed_e
         repair.replicas.0.push(fresh);
         run(&executor, reconfigure(repair.clone())).await;
         let catchup = configured(&effects(&executor));
-        run(&executor, Command::CompleteConfiguration(Box::new(catchup))).await;
-        effects(&executor);
-        run(
-            &executor,
-            Command::DeactivateReply {
-                source: repair.replicas.0[1].node.clone(),
-                generation: generation.clone(),
-                body: Box::new(deactivation_reply(&repair)),
-            },
-        )
-        .await;
-        assert_eq!(effects(&executor).len(), 2);
         let mut down = repair.clone();
         down.replicas.0[2].up = false;
         down.replicas.0[2].state = NativeReplicaState::Dropped;
-        assert_eq!(
-            run(&executor, reconfigure(down.clone())).await,
-            Disposition::IgnoredPending
-        );
-        assert!(effects(&executor).is_empty());
+        let deactivated = || Command::DeactivateReply {
+            source: repair.replicas.0[1].node.clone(),
+            generation: generation.clone(),
+            body: Box::new(deactivation_reply(&repair)),
+        };
         let ack = |index: usize| {
             let mut unit = repair.unit.clone();
             unit.previous = Epoch::default();
@@ -9161,8 +9158,23 @@ async fn fenced_admission_drop_requires_the_surviving_activation_and_committed_e
                 }),
             }
         };
-        run(&executor, ack(1)).await;
-        effects(&executor);
+        if !during_catchup {
+            run(
+                &executor,
+                Command::CompleteConfiguration(Box::new(catchup.clone())),
+            )
+            .await;
+            effects(&executor);
+            run(&executor, deactivated()).await;
+            assert_eq!(effects(&executor).len(), 2);
+            assert_eq!(
+                run(&executor, reconfigure(down.clone())).await,
+                Disposition::IgnoredPending
+            );
+            assert!(effects(&executor).is_empty());
+            run(&executor, ack(1)).await;
+            effects(&executor);
+        }
         let before = state(&executor);
         let mut foreign = down.clone();
         foreign.replicas.0[2].instance += 1;
@@ -9186,6 +9198,39 @@ async fn fenced_admission_drop_requires_the_surviving_activation_and_committed_e
             continue;
         }
         ticket.wait(WAIT).await.unwrap();
+        if during_catchup {
+            let refresh = effects(&executor);
+            let updated = configured(&refresh);
+            assert_eq!(updated.flags, NativeProxyFlags::CATCH_UP);
+            assert_eq!(updated.replicas, down.replicas);
+            let mut membership_only = updated.clone();
+            membership_only.flags = NativeProxyFlags::NONE;
+            for stale in [catchup, membership_only] {
+                assert_eq!(
+                    run(&executor, Command::CompleteConfiguration(Box::new(stale))).await,
+                    Disposition::IgnoredStale
+                );
+            }
+            assert_eq!(
+                run(&executor, reconfigure(repair.clone())).await,
+                Disposition::IgnoredStale
+            );
+            assert_eq!(run(&executor, ack(1)).await, Disposition::IgnoredStale);
+            assert!(effects(&executor).is_empty());
+            run(&executor, reconfigure(down.clone())).await;
+            assert_eq!(effects(&executor), refresh);
+            run(&executor, Command::CompleteConfiguration(Box::new(updated))).await;
+            assert!(matches!(effects(&executor).as_slice(),
+                [Effect::PeerDeactivate { target, body }] if *target == repair.replicas.0[1].node
+                    && body.configuration == down));
+            run(&executor, deactivated()).await;
+            assert!(matches!(effects(&executor).as_slice(),
+                [Effect::PeerActivate { target, body }] if *target == repair.replicas.0[1].node
+                    && body.configuration == down));
+            assert_eq!(run(&executor, ack(2)).await, Disposition::IgnoredStale);
+            assert!(effects(&executor).is_empty());
+            run(&executor, ack(1)).await;
+        }
         let end = configured(&effects(&executor));
         assert_eq!(end.flags, NativeProxyFlags::END_RECONFIGURATION);
         assert_eq!(end.replicas, down.replicas);

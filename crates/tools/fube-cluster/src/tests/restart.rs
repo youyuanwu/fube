@@ -894,8 +894,14 @@ async fn sqlite_ra_lost_admission_before_activate_keeps_the_idle_epoch() {
     lost_admission(AdmissionLoss::BeforeActivate).await;
 }
 
+#[tokio::test]
+async fn sqlite_ra_lost_admission_during_catchup_refreshes_both_quorums() {
+    lost_admission(AdmissionLoss::Catchup).await;
+}
+
 #[derive(PartialEq)]
 enum AdmissionLoss {
+    Catchup,
     BeforeActivate,
     Activate,
     End,
@@ -905,7 +911,7 @@ enum AdmissionLoss {
 async fn lost_admission(phase: AdmissionLoss) {
     let activation_pending = matches!(
         phase,
-        AdmissionLoss::BeforeActivate | AdmissionLoss::Activate
+        AdmissionLoss::Catchup | AdmissionLoss::BeforeActivate | AdmissionLoss::Activate
     );
     let fixture = Fixture::new("sqlite-ra-lost-admission");
     let mut config = fixture.config();
@@ -954,10 +960,11 @@ async fn lost_admission(phase: AdmissionLoss) {
             None
         } else if phase != AdmissionLoss::Reply {
             let built = hold_peer_loss_incoming(&mut cluster, 0, "AddReplicaReply", budget).await?;
-            let (owner, barrier, stage) = if phase == AdmissionLoss::Activate {
-                (2, "local-secondary-role", "Activate")
-            } else {
-                (0, "local-current-configuration", "End")
+            let (owner, barrier, stage) = match phase {
+                AdmissionLoss::Catchup => (0, "local-catchup", "Catchup"),
+                AdmissionLoss::Activate => (2, "local-secondary-role", "Activate"),
+                AdmissionLoss::End => (0, "local-current-configuration", "End"),
+                _ => unreachable!(),
             };
             let work = cluster.ledger.placements[owner]
                 .profile
@@ -1038,9 +1045,34 @@ async fn lost_admission(phase: AdmissionLoss) {
                     let retry = cluster
                         .ledger
                         .configuration_retry(now)
-                        .ok_or("missing activation update")?;
+                        .ok_or("missing admission update")?;
                     assert_eq!(retry, down_request);
                     cluster.send_configuration(&retry).await?;
+                    if phase == AdmissionLoss::Catchup {
+                        let release = release.as_ref().unwrap();
+                        let refreshed = release.with_file_name("local-catchup.refreshed");
+                        let expected = serde_json::to_value(&retry.configuration).map_err(err)?;
+                        let survivor = replica_ref(&cluster.ledger, 1).replica;
+                        let voters = serde_json::json!({
+                            "current": [2, [survivor]], "previous": [2, [survivor]]
+                        });
+                        observe_without_fm_scan(&cluster, |c| {
+                            let status = c.status();
+                            let config = &status["nodes"][0]["retained_work"]["local_replica"]
+                                ["configuration"];
+                            config["stage"] == "Catchup"
+                                && config["request"] == expected
+                                && fs::read(&refreshed)
+                                    .ok()
+                                    .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                                    .as_ref()
+                                    == Some(&voters)
+                        })
+                        .await?;
+                        fs::remove_file(release.with_file_name("local-catchup.block"))
+                            .map_err(err)?;
+                        fs::write(release, b"finish catch-up").map_err(err)?;
+                    }
                 } else {
                     fs::write(release.as_ref().unwrap(), b"finish admission").map_err(err)?;
                 }
@@ -1197,7 +1229,7 @@ async fn lost_admission(phase: AdmissionLoss) {
         assert_eq!(
             slot.unit,
             match phase {
-                AdmissionLoss::BeforeActivate => base.unit.clone(),
+                AdmissionLoss::Catchup | AdmissionLoss::BeforeActivate => base.unit.clone(),
                 AdmissionLoss::Activate => admission.configuration.unit.clone(),
                 AdmissionLoss::End | AdmissionLoss::Reply => completed.unit.clone(),
             }

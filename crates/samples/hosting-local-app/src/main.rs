@@ -569,8 +569,28 @@ impl IPrimaryReplicator for ObservedReplicator {
         current: ReplicaSetConfig,
         previous: ReplicaSetConfig,
     ) -> Result<()> {
+        let refresh = self
+            .resource
+            .with_file_name("local-catchup.held")
+            .exists()
+            .then(|| {
+                let voters = |set: &ReplicaSetConfig| {
+                    (
+                        set.write_quorum,
+                        set.replicas.iter().map(|r| r.id).collect::<Vec<_>>(),
+                    )
+                };
+                serde_json::json!({"current": voters(&current), "previous": voters(&previous)})
+            });
         self.inner
-            .update_catch_up_replica_set_configuration(current, previous)
+            .update_catch_up_replica_set_configuration(current, previous)?;
+        if let Some(refresh) = refresh {
+            std::fs::write(
+                self.resource.with_file_name("local-catchup.refreshed"),
+                refresh.to_string(),
+            )?;
+        }
+        Ok(())
     }
     fn update_current_replica_set_configuration(&self, current: ReplicaSetConfig) -> Result<()> {
         if self
@@ -603,7 +623,24 @@ impl IPrimaryReplicator for ObservedReplicator {
         mode: ReplicaSetQuorumMode,
         cancel: Cancellation,
     ) -> ApiFuture<'_, ()> {
-        self.inner.wait_for_catch_up_quorum(mode, cancel)
+        Box::pin(async move {
+            if self.resource.with_file_name("local-catchup.block").exists() {
+                let release = self.resource.with_file_name("local-catchup.release");
+                std::fs::write(
+                    self.resource.with_file_name("local-catchup.held"),
+                    b"wait quorum",
+                )?;
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    while !release.exists() && !cancel.is_cancelled() {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                })
+                .await
+                .map_err(|_| Error::Protocol("bounded fixture catch-up barrier timed out"))?;
+                std::fs::remove_file(self.resource.with_file_name("local-catchup.held"))?;
+            }
+            self.inner.wait_for_catch_up_quorum(mode, cancel).await
+        })
     }
     fn build_replica(
         &self,
