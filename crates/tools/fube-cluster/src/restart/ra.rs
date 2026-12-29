@@ -218,6 +218,18 @@ impl Manager {
         index: usize,
         processes: &mut [Option<OwnedApp>],
     ) -> Result<()> {
+        self.check_bound_survivors(index, |i| self.verify_survivor(i, processes))
+    }
+
+    pub(crate) fn verify_bound_survivor_apps(&self, index: usize) -> Result<()> {
+        self.check_bound_survivors(index, |i| self.verify_survivor_app(i))
+    }
+
+    fn check_bound_survivors(
+        &self,
+        index: usize,
+        mut check: impl FnMut(usize) -> Result<()>,
+    ) -> Result<()> {
         for peer in &self.ledger.placements[index].launch.peers {
             let i = self
                 .ledger
@@ -230,17 +242,25 @@ impl Manager {
                         && p.incarnation == peer.incarnation
                 })
                 .ok_or("configured survivor does not match the restart binding")?;
-            self.verify_survivor(i, processes)?;
+            check(i)?;
         }
         Ok(())
     }
 
     fn verify_survivor(&self, i: usize, processes: &mut [Option<OwnedApp>]) -> Result<()> {
-        let child = &self.children[i];
         let process = processes
             .get_mut(i)
             .and_then(Option::as_mut)
             .ok_or("missing surviving Node owner")?;
+        if self.children[i].node_pid != process.pid() {
+            return Err("missing original live survivor session".into());
+        }
+        process.check_alive().map_err(err)?;
+        self.verify_survivor_app(i)
+    }
+
+    fn verify_survivor_app(&self, i: usize) -> Result<()> {
+        let child = &self.children[i];
         let placement = &self.ledger.placements[i];
         let node = self
             .ledger
@@ -248,8 +268,7 @@ impl Manager {
             .nodes
             .get(&crate::model::node_key(&child.launch.node))
             .ok_or("missing canonical survivor")?;
-        if child.node_pid != process.pid()
-            || child.launch.node != placement.launch.node
+        if child.launch.node != placement.launch.node
             || child.launch.session != placement.launch.session
             || child.launch.deployment != self.deployment
             || node.instance != child.launch.node
@@ -262,7 +281,6 @@ impl Manager {
         {
             return Err("missing original live survivor session".into());
         }
-        process.check_alive().map_err(err)?;
         let metadata = child.metadata.as_ref().ok_or("missing survivor metadata")?;
         self.validate_metadata(i, metadata, true)?;
         let profile = placement

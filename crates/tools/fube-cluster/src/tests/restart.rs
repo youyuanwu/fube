@@ -1110,15 +1110,43 @@ async fn lose_rebuilt_secondary(
 
 #[tokio::test]
 async fn sqlite_ra_primary_exit_during_idle_copy_fences_rebuild() {
-    survivor_exit_during_idle_copy(0).await;
+    survivor_exit_during_rebuild(0, IdleLoss::Copying).await;
 }
 
 #[tokio::test]
 async fn sqlite_ra_secondary_exit_during_idle_copy_fences_late_success() {
-    survivor_exit_during_idle_copy(1).await;
+    survivor_exit_during_rebuild(1, IdleLoss::Copying).await;
 }
 
-async fn survivor_exit_during_idle_copy(survivor: usize) {
+#[tokio::test]
+async fn sqlite_ra_primary_exit_before_build_reply_acceptance_fences_ready_idle() {
+    survivor_exit_during_rebuild(0, IdleLoss::ReplyHeld).await;
+}
+
+#[tokio::test]
+async fn sqlite_ra_secondary_exit_before_build_reply_acceptance_fences_ready_idle() {
+    survivor_exit_during_rebuild(1, IdleLoss::ReplyHeld).await;
+}
+
+async fn release_idle_copy(
+    cluster: &mut Cluster,
+    release: &std::path::Path,
+    build: &AddReplica,
+) -> Result<wire::Incoming> {
+    fs::write(release, b"release copy").map_err(err)?;
+    let incoming =
+        hold_peer_loss_incoming(cluster, 0, "AddReplicaReply", Duration::from_secs(15)).await?;
+    let (reply, _) = decode_add_replica_reply(&incoming.message).map_err(err)?;
+    assert_eq!(reply.error, 0);
+    assert_eq!(reply.unit, build.unit);
+    assert_eq!(reply.replica.node, build.replica.node);
+    assert_eq!(reply.replica.id, build.replica.id);
+    assert_eq!(reply.replica.instance, build.replica.instance);
+    assert_eq!(reply.replica.state, NativeReplicaState::Ready);
+    Ok(incoming)
+}
+
+async fn survivor_exit_during_rebuild(survivor: usize, phase: IdleLoss) {
     let fixture = Fixture::new("sqlite-ra-survivor-copy");
     let mut config = fixture.config();
     config.profile = ServiceProfile::Stateful {
@@ -1162,12 +1190,45 @@ async fn survivor_exit_during_idle_copy(survivor: usize) {
         assert_eq!(build.replica.current_role, NativeReplicaRole::Idle);
         assert_eq!(build.replica.state, NativeReplicaState::InBuild);
         assert!(!work.join("local-copy-state.retired").exists());
+        let held = if phase == IdleLoss::ReplyHeld {
+            Some(release_idle_copy(&mut cluster, &release, &build).await?)
+        } else {
+            None
+        };
 
-        // Keep the Node's drop report behind the supervisor's ownership scan.
+        // Withhold the drop report until after the rebuild has been fenced.
         let mut node = quorum::PausedProcess::pause(cluster.children[survivor].node_pid).await?;
         quorum::PausedProcess::pause(pid).await?.kill()?;
         observe_without_fm_scan(&cluster, |_| crate::restart::group_stopped(pid).unwrap()).await?;
-        cluster.drive().await;
+        if let Some(incoming) = held {
+            // Deliver the original success without another supervisor ownership scan.
+            assert_eq!(cluster.ledger.result("build"), pending);
+            cluster.receive_message(0, incoming).await?;
+            assert!(cluster
+                .ledger
+                .repair
+                .as_ref()
+                .unwrap()
+                .build
+                .reply
+                .is_none());
+            assert_eq!(
+                cluster.ledger.placements[2].observed_replica.as_ref(),
+                Some(&build.replica)
+            );
+            assert_eq!(
+                cluster
+                    .ledger
+                    .catalog
+                    .replica(&build.unit.id, &reserved)
+                    .unwrap()
+                    .description,
+                build.replica
+            );
+            cluster.advance_repair().await?;
+        } else {
+            cluster.drive().await;
+        }
         let lost = &cluster.ledger.placements[survivor];
         assert!(lost.link_alive && !lost.loss_reported);
         assert_eq!(lost.observed, Observed::Running);
@@ -1191,20 +1252,8 @@ async fn survivor_exit_during_idle_copy(survivor: usize) {
             .await
             .is_err());
 
-        if survivor == 1 {
-            fs::write(&release, b"release copy").map_err(err)?;
-            let incoming = hold_peer_loss_incoming(
-                &mut cluster,
-                0,
-                "AddReplicaReply",
-                Duration::from_secs(15),
-            )
-            .await?;
-            let (reply, _) = decode_add_replica_reply(&incoming.message).map_err(err)?;
-            assert_eq!(reply.error, 0);
-            assert_eq!(reply.replica.node, reserved);
-            assert_eq!(reply.replica.instance, build.replica.instance);
-            assert_eq!(reply.replica.state, NativeReplicaState::Ready);
+        if phase == IdleLoss::Copying && survivor == 1 {
+            let incoming = release_idle_copy(&mut cluster, &release, &build).await?;
             cluster.receive_message(0, incoming).await?;
             assert!(!cluster.ledger.placements[survivor].loss_reported);
             assert!(cluster

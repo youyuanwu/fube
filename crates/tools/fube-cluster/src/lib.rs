@@ -370,10 +370,7 @@ impl Cluster {
                 .verify_bound_survivors(index, &mut self.processes)
                 .is_err()
         {
-            // The app can exit before its Node reports the drop. Fence only the build.
-            let ledger = &mut self.manager.ledger;
-            ledger.repair.as_mut().expect("copying Idle").unknown = true;
-            ledger.refresh_scenario_operations();
+            self.manager.ledger.fence_restart_build();
         }
     }
 

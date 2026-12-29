@@ -873,6 +873,11 @@ impl Manager {
                 if owner != Owner::Fm || !self.profile.peer_replicas() {
                     return Err("AddReplicaReply requires the original peer-idle FM profile".into());
                 }
+                if let Some(destination) = next.copying_restart_idle() {
+                    if self.verify_bound_survivor_apps(destination).is_err() {
+                        next.fence_restart_build();
+                    }
+                }
                 next.idle_reply(index, body)?;
             }
             FmReport::RemoveReplicaReply(payload) => {

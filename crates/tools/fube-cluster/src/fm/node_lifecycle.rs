@@ -753,6 +753,12 @@ impl Ledger {
         .then_some(index)
     }
 
+    pub(crate) fn fence_restart_build(&mut self) {
+        // App loss can precede the Node's drop report. Fence only the build.
+        self.repair.as_mut().expect("copying Idle").unknown = true;
+        self.refresh_scenario_operations();
+    }
+
     pub(super) fn fenced_restart_idle(&self) -> Result<usize> {
         let repair = self.repair.as_ref().ok_or("no restart build")?;
         let index = self
