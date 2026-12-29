@@ -45,7 +45,9 @@ mod hosting_events;
 pub use hosting_events::*;
 #[path = "generation.rs"]
 mod generation;
-pub use generation::{FmSession, GenerationState, GenerationUpdateOutcome, LfumInventory};
+pub use generation::{
+    FmReplicaCheck, FmSession, GenerationState, GenerationUpdateOutcome, LfumInventory,
+};
 #[path = "replica_upload.rs"]
 mod replica_upload;
 pub use replica_upload::{
@@ -555,6 +557,7 @@ pub enum Command {
     },
 }
 enum Kind {
+    CheckFmReplica(generation::FmReplicaJob),
     GetLfum {
         upload: u64,
     },
@@ -1471,9 +1474,9 @@ impl Executor {
                 {
                     return self.submit_upload_reply(&mut view, *body, source, generation);
                 }
-                if body.last || body.from_fmm || body.replicas.0.len() + body.dropped.0.len() != 1 {
+                if body.last || body.replicas.0.len() + body.dropped.0.len() != 1 {
                     return Err(Failure::Unsupported(
-                        "only one-FT non-last FM ReplicaUpReply is enabled",
+                        "only one-FT non-last ReplicaUpReply is enabled",
                     ));
                 }
                 let info = body
@@ -1482,7 +1485,21 @@ impl Executor {
                     .first()
                     .or_else(|| body.dropped.0.first())
                     .unwrap();
-                if info.unit.id.guid.0 == FM_SERVICE_ID && self.shared.fmm_source.is_some() {
+                if body.from_fmm {
+                    if info.unit.id.guid.0 != FM_SERVICE_ID
+                        || view.uploads.get(Owner::Fmm).is_none()
+                    {
+                        return Err(Failure::Admission(
+                            "FMM reply requires the acknowledged FM service owner",
+                        ));
+                    }
+                    if self.shared.admit_reporting(&source, &generation, &view)?
+                        == FmAdmission::Stale
+                        || !view.entities.contains_key(&FM_SERVICE_ID)
+                    {
+                        return completed(&mut view, Disposition::IgnoredStale);
+                    }
+                } else if info.unit.id.guid.0 == FM_SERVICE_ID && self.shared.fmm_source.is_some() {
                     return Err(Failure::Admission("FM service replica requires FMM"));
                 }
                 return self.enqueue_locked(
@@ -1594,7 +1611,10 @@ impl Executor {
             | Kind::CreateReplica { .. }
             | Kind::OpenLocalStateful
             | Kind::OpenLocalPrimary => 2,
-            Kind::Retry | Kind::RetryReport | Kind::RetryServiceDescription => 1,
+            Kind::Retry
+            | Kind::RetryReport
+            | Kind::RetryServiceDescription
+            | Kind::CheckFmReplica(_) => 1,
             Kind::CompleteServiceDescription | Kind::GetLfum { .. } => 0,
             Kind::HostingRegistered | Kind::HostingRuntimeClosed | Kind::HostingHostClosed => 8,
             Kind::NodeDeactivate { .. } => 3,
@@ -1623,7 +1643,10 @@ impl Executor {
         }
         // Keep the reported closed lifetime stable until its metadata ACK
         // commits. Unrelated FTs and read-only generation snapshots can run.
-        if !node_work && !matches!(kind, Kind::GetLfum { .. }) && view.uploads.pending(&entity) {
+        if !node_work
+            && !matches!(kind, Kind::GetLfum { .. } | Kind::CheckFmReplica(_))
+            && view.uploads.pending(&entity)
+        {
             return Err(Failure::Capacity);
         }
         let new_entity = !node_work && !view.entities.contains_key(&entity);
@@ -2909,13 +2932,20 @@ async fn entity_worker(
             _ => Ok(true),
         };
         let bound = binding == Ok(true);
-        let mut outcome = if bound {
+        let mut outcome = if let Kind::CheckFmReplica(job) = &work.kind {
+            job.process(&shared, &work, committed.as_deref())
+        } else if bound {
             let view = lock(&shared.view);
             let mut effective_admission = admission.clone();
             effective_admission.fm_source = shared.fm_authority.source();
             effective_admission.node_activated = view.node.activation.activated;
             effective_admission.owner_ready |= view.uploads.get(Owner::Fm).is_some();
             effective_admission.generation = view.generations.receive.clone();
+            if work.entity == FM_SERVICE_ID
+                && matches!(work.kind, Kind::RetryReport | Kind::ReplicaUpReply { .. })
+            {
+                effective_admission.owner_ready = view.uploads.get(Owner::Fmm).is_some();
+            }
             match shared.admit_fm_work(&work.kind, &view) {
                 Err(error) => Err(error),
                 Ok(Some(FmAdmission::Stale)) => Ok(Transition::ignored(Disposition::IgnoredStale)),

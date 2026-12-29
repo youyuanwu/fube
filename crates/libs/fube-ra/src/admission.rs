@@ -79,7 +79,7 @@ impl Executor {
 }
 
 impl Shared {
-    pub(super) fn admit_startup(
+    pub(super) fn admit_reporting(
         &self,
         source: &NodeInstance,
         header: &GenerationHeader,
@@ -90,7 +90,7 @@ impl Shared {
         }
         self.fmm_source
             .as_ref()
-            .ok_or(Failure::Unsupported("FMM startup is gated"))?
+            .ok_or(Failure::Unsupported("FMM reporting is gated"))?
             .admit(source, header, FmMessage::Control, &view.fmm_generations)?;
         Ok(if header.number.older_than(&view.fmm_generations.receive) {
             FmAdmission::Stale
@@ -123,11 +123,9 @@ impl Shared {
     pub(super) fn admit_fm_work(&self, kind: &Kind, view: &View) -> Result<Option<FmAdmission>> {
         let (source, generation) = match kind {
             Kind::ReplicaUpReply {
-                source,
-                generation,
-                initial: true,
+                source, generation, ..
             } => {
-                return self.admit_startup(source, generation, view).map(Some);
+                return self.admit_reporting(source, generation, view).map(Some);
             }
             Kind::DoReconfiguration {
                 origin: ReconfigurationOrigin::Fm,
@@ -140,9 +138,6 @@ impl Shared {
             | Kind::RemoveReplica { source, generation }
             | Kind::Remove { source, generation }
             | Kind::DeleteReplica { source, generation }
-            | Kind::ReplicaUpReply {
-                source, generation, ..
-            }
             | Kind::EndpointReply { source, generation }
             | Kind::ServiceTypeStatusReply {
                 source, generation, ..

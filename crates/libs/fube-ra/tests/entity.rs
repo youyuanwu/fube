@@ -30,6 +30,8 @@ mod data_loss;
 mod deactivate;
 #[path = "entity/fault.rs"]
 mod fault;
+#[path = "entity/fm_epoch.rs"]
+mod fm_epoch;
 #[path = "entity/fmm_generation.rs"]
 mod fmm_generation;
 #[path = "entity/fmm_startup.rs"]

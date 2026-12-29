@@ -33,7 +33,7 @@ impl InitialDiscovery<'_> {
         if !view.accepting {
             return Err(Failure::Closed);
         }
-        if shared.admit_startup(&self.source, &self.header, &view)? != FmAdmission::Admitted {
+        if shared.admit_reporting(&self.source, &self.header, &view)? != FmAdmission::Admitted {
             return Err(Failure::Admission("stale initial registration"));
         }
         Ok(&self.registration)
@@ -74,7 +74,7 @@ impl InitialDiscovery<'_> {
         if !view.accepting {
             return Err(Failure::Closed);
         }
-        if shared.admit_startup(&self.source, &self.header, &view)? != FmAdmission::Admitted {
+        if shared.admit_reporting(&self.source, &self.header, &view)? != FmAdmission::Admitted {
             return Err(Failure::Admission("initial discovery generation changed"));
         }
         let upload = view
@@ -307,7 +307,7 @@ impl Executor {
             return Err(Failure::Closed);
         }
         let owner = header.owner();
-        if self.shared.admit_startup(source, header, &view)? != FmAdmission::Admitted
+        if self.shared.admit_reporting(source, header, &view)? != FmAdmission::Admitted
             || view.startup_started(owner)
         {
             return Err(Failure::Admission("stale or duplicate initial discovery"));
@@ -361,7 +361,7 @@ impl Executor {
             return Err(Failure::Closed);
         }
         let owner = header.owner();
-        if self.shared.admit_startup(source, header, &view)? == FmAdmission::Stale {
+        if self.shared.admit_reporting(source, header, &view)? == FmAdmission::Stale {
             return Ok(Disposition::IgnoredStale);
         }
         if !self.shared.node_open {
@@ -602,7 +602,7 @@ impl Executor {
             return Err(Failure::Admission("ReplicaUpReply owner mismatch"));
         }
         let owner = generation.owner();
-        let admission = self.shared.admit_startup(&source, &generation, view)?;
+        let admission = self.shared.admit_reporting(&source, &generation, view)?;
         let upload = view
             .uploads
             .slot_mut(owner)

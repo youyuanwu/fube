@@ -252,7 +252,9 @@ pub(super) fn dropped_replica(local: &Replica) -> Replica {
     }
 }
 pub(super) fn report(state: &EntityState) -> ReplicaUp {
-    dropped_report(&state.body)
+    let mut report = dropped_report(&state.body);
+    report.from_fmm = state.body.unit.id.guid.0 == FM_SERVICE_ID;
+    report
 }
 pub(super) fn dropped_report(body: &AddInstance) -> ReplicaUp {
     ReplicaUp {
@@ -1147,21 +1149,10 @@ pub(super) fn transition(
             let effects = vec![Effect::ReplicaUp(Box::new(report(&state)))];
             Ok(changed(state, effects, false))
         }
-        Kind::ReplicaUpReply {
-            source,
-            generation,
-            initial,
-        } => {
-            // Initial jobs belong to an acknowledged startup group. The worker
-            // rechecks that manager's source and generation under the view lock.
-            if !initial {
-                admit(source, generation, admission)?;
-                if generation.number.older_than(&admission.generation) {
-                    return Ok(Transition::ignored(Disposition::IgnoredStale));
-                }
-                if !admission.owner_ready {
-                    return Ok(Transition::ignored(Disposition::IgnoredNotReady));
-                }
+        Kind::ReplicaUpReply { initial, .. } => {
+            // The worker rechecks the sender and its receive generation under the view lock.
+            if !admission.owner_ready {
+                return Ok(Transition::ignored(Disposition::IgnoredNotReady));
             }
             let body: ReplicaUp = from_slice(&work.bytes).map_err(invalid)?;
             let dropped = !body.dropped.0.is_empty();
@@ -1174,6 +1165,15 @@ pub(super) fn transition(
             let Some(current) = current else {
                 return Ok(Transition::ignored(Disposition::IgnoredStale));
             };
+            if body.from_fmm
+                && !initial
+                && (current.phase != Phase::Closed
+                    || current.fm_stage != FmStage::ReplicaDropped
+                    || current.report_sequence == 0
+                    || report(current).dropped.0.first() != Some(info))
+            {
+                return Ok(Transition::ignored(Disposition::IgnoredStale));
+            }
             if info.replicas.0.len() != 1 {
                 return Err(Failure::Unsupported("one local replica per FT is enabled"));
             }
