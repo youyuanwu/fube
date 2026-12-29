@@ -9,7 +9,7 @@ pub struct FmSession {
     pub generation: GenerationNumber,
 }
 
-/// Session-only ordinary-FM generations; these do not restore runtime authority.
+/// Session-only generations for one manager; these do not restore runtime authority.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GenerationState {
     pub proposed: GenerationNumber,
@@ -31,6 +31,7 @@ pub enum GenerationUpdateOutcome {
 pub struct LfumInventory {
     /// Local upload ownership, not a native wire field or generation.
     pub upload: u64,
+    pub owner: Owner,
     pub source: NodeInstance,
     pub generation: GenerationNumber,
     pub units: ObjectArray<Vec<FailoverUnitInfo>>,
@@ -38,8 +39,10 @@ pub struct LfumInventory {
 }
 
 pub(super) struct LfumSnapshot {
+    owner: Owner,
     source: NodeInstance,
     generation: GenerationNumber,
+    any_replica_found: bool,
     entries: BTreeMap<EntityId, bool>,
     remaining: usize,
     units: BTreeMap<EntityId, FailoverUnitInfo>,
@@ -47,15 +50,33 @@ pub(super) struct LfumSnapshot {
 }
 
 impl LfumSnapshot {
-    fn new(
-        source: NodeInstance,
-        generation: GenerationNumber,
-        entries: impl Iterator<Item = EntityId>,
-    ) -> Self {
-        let entries: BTreeMap<_, _> = entries.map(|id| (id, false)).collect();
+    fn new(source: NodeInstance, header: &GenerationHeader, view: &View) -> Self {
+        let mut entries = BTreeMap::new();
+        if header.for_fm_replica {
+            if view.entities.contains_key(&FM_SERVICE_ID) {
+                entries.insert(FM_SERVICE_ID, false);
+            }
+        } else {
+            entries.extend(
+                view.entities
+                    .keys()
+                    .copied()
+                    .filter(|id| *id != FM_SERVICE_ID)
+                    .map(|id| (id, false)),
+            );
+        }
+        // AnyReplicaFound(!IsForFMReplica) counts the entire map for FMM,
+        // even though only the FM service FT is eligible for its upload.
+        let any_replica_found = if header.for_fm_replica {
+            !view.entities.is_empty()
+        } else {
+            !entries.is_empty()
+        };
         Self {
+            owner: header.owner(),
             source,
-            generation,
+            generation: header.number.clone(),
+            any_replica_found,
             remaining: entries.len(),
             entries,
             units: BTreeMap::new(),
@@ -76,10 +97,11 @@ impl LfumSnapshot {
     fn inventory(&self, upload: u64) -> Option<LfumInventory> {
         (self.remaining == 0).then(|| LfumInventory {
             upload,
+            owner: self.owner,
             source: self.source.clone(),
             generation: self.generation.clone(),
             units: ObjectArray(self.units.values().cloned().collect()),
-            any_replica_found: !self.entries.is_empty(),
+            any_replica_found: self.any_replica_found,
         })
     }
 }
@@ -214,6 +236,15 @@ impl GenerationState {
     }
 }
 
+impl View {
+    fn generations_mut(&mut self, owner: Owner) -> &mut GenerationState {
+        match owner {
+            Owner::Fm => &mut self.generations,
+            Owner::Fmm => &mut self.fmm_generations,
+        }
+    }
+}
+
 impl Executor {
     pub fn fm_session(&self) -> FmSession {
         let view = lock(&self.shared.view);
@@ -227,6 +258,11 @@ impl Executor {
         lock(&self.shared.view).generations.clone()
     }
 
+    pub fn fmm_generation_state(&self) -> Option<GenerationState> {
+        self.shared.fmm_source.as_ref()?;
+        Some(lock(&self.shared.view).fmm_generations.clone())
+    }
+
     fn admit_generation(
         &self,
         view: &View,
@@ -234,12 +270,18 @@ impl Executor {
         header: &GenerationHeader,
         message: FmMessage,
     ) -> Result<()> {
-        if header.for_fm_replica {
-            return Err(Failure::Unsupported("FMM generation negotiation is gated"));
+        match header.owner() {
+            Owner::Fm => self
+                .shared
+                .fm_authority
+                .admit(source, header, message, &view.generations),
+            Owner::Fmm => self
+                .shared
+                .fmm_source
+                .as_ref()
+                .ok_or(Failure::Unsupported("FMM generation negotiation is gated"))?
+                .admit(source, header, message, &view.fmm_generations),
         }
-        self.shared
-            .fm_authority
-            .admit(source, header, message, &view.generations)
     }
 
     /// Native common-layer request preprocessing bypasses receive-generation
@@ -255,12 +297,13 @@ impl Executor {
             return Err(Failure::Closed);
         }
         view.generations_touched = true;
-        if view.generations.proposed.older_than(&header.number) {
-            view.generations.proposed = header.number.clone();
+        let generations = view.generations_mut(header.owner());
+        if generations.proposed.older_than(&header.number) {
+            generations.proposed = header.number.clone();
         }
         Ok(GenerationProposalReply {
             proposed: header.number.clone(),
-            current: view.generations.proposed.clone(),
+            current: generations.proposed.clone(),
             error: if self.shared.node_open {
                 0
             } else {
@@ -269,8 +312,7 @@ impl Executor {
         })
     }
 
-    /// Native application-FT path only. The same lock gates entity admission;
-    /// already-running entity commits retain their original ownership.
+    /// Serialize with entity admission. Already-running commits retain their ownership.
     pub fn process_generation_update(
         &self,
         source: &NodeInstance,
@@ -286,54 +328,66 @@ impl Executor {
         if !self.shared.node_open {
             return Ok(GenerationUpdateOutcome::IgnoredNotReady);
         }
-        if header.number.older_than(&view.generations.receive) {
+        let generations = view.generations_mut(header.owner());
+        if header.number.older_than(&generations.receive) {
             return Ok(GenerationUpdateOutcome::IgnoredStale);
         }
-        if header.number != view.generations.proposed {
+        if header.number != generations.proposed {
             return Ok(GenerationUpdateOutcome::Rejected(
-                view.generations.proposed.clone(),
+                generations.proposed.clone(),
             ));
         }
-        // The FM-service epoch/ForceAbort branch requires the FMM owner.
-        if view.entities.contains_key(&FM_SERVICE_ID) {
+        // The dual-owner profile can skip the FM-service epoch job for a local FM.
+        if !header.for_fm_replica
+            && (self.shared.fmm_source.is_none() || source != &self.shared.local_node)
+            && view.entities.contains_key(&FM_SERVICE_ID)
+        {
             return Err(Failure::Unsupported(
-                "local FM-service generation update requires FMM support",
+                "generation update requires FM-service epoch handling",
             ));
         }
         if view.lfum.len() >= self.shared.settings.max_outstanding {
             return Err(Failure::Capacity);
         }
         let upload = view.lfum_sequence.checked_add(1).ok_or(Failure::Capacity)?;
-        let snapshot = LfumSnapshot::new(
-            source.clone(),
-            header.number.clone(),
-            view.entities.keys().copied(),
-        );
+        let snapshot = LfumSnapshot::new(source.clone(), header, &view);
         view.lfum.insert(upload, snapshot);
         view.lfum_sequence = upload;
-        view.generations.receive = header.number.clone();
-        view.generations.upload_pending = true;
-        self.shared.fm_authority.generation_updated(source, header);
+        let generations = view.generations_mut(header.owner());
+        generations.receive = header.number.clone();
+        generations.upload_pending = true;
+        if !header.for_fm_replica {
+            self.shared.fm_authority.generation_updated(source, header);
+        }
         Ok(GenerationUpdateOutcome::UploadRequired)
     }
 
-    /// Observe the newest update's inventory without claiming its upload.
+    /// Observe the newest ordinary FM inventory without claiming its upload.
     /// Read jobs wait behind admitted work, including private/uncertain commits.
     pub fn lfum_inventory(&self) -> Result<Option<LfumInventory>> {
+        self.lfum_inventory_for(Owner::Fm)
+    }
+
+    pub fn lfum_inventory_for(&self, owner: Owner) -> Result<Option<LfumInventory>> {
         let mut view = lock(&self.shared.view);
-        self.prepare_lfum(&mut view)?;
+        self.prepare_lfum(&mut view, owner)?;
         Ok(view
             .lfum
-            .last_key_value()
+            .iter()
+            .rfind(|(_, snapshot)| snapshot.owner == owner)
             .and_then(|(upload, snapshot)| snapshot.inventory(*upload)))
     }
 
     /// Transfer each completed update's inventory to one request/retry owner.
     pub fn take_lfum_inventory(&self) -> Result<Option<LfumInventory>> {
+        self.take_lfum_inventory_for(Owner::Fm)
+    }
+
+    pub fn take_lfum_inventory_for(&self, owner: Owner) -> Result<Option<LfumInventory>> {
         let mut view = lock(&self.shared.view);
-        self.prepare_lfum(&mut view)?;
+        self.prepare_lfum(&mut view, owner)?;
         for (upload, snapshot) in &mut view.lfum {
-            if !snapshot.claimed {
+            if snapshot.owner == owner && !snapshot.claimed {
                 if let Some(inventory) = snapshot.inventory(*upload) {
                     snapshot.claimed = true;
                     return Ok(Some(inventory));
@@ -347,12 +401,15 @@ impl Executor {
         lock(&self.shared.view).lfum.len()
     }
 
-    fn prepare_lfum(&self, view: &mut View) -> Result<()> {
+    fn prepare_lfum(&self, view: &mut View, owner: Owner) -> Result<()> {
         if !view.accepting {
             return Err(Failure::Closed);
         }
         loop {
             let next = view.lfum.iter().find_map(|(upload, snapshot)| {
+                if snapshot.owner != owner {
+                    return None;
+                }
                 snapshot
                     .entries
                     .iter()
@@ -408,10 +465,10 @@ impl Executor {
             !snapshot.claimed
                 || &snapshot.source != source
                 || snapshot.generation != header.number
-                || header.for_fm_replica
+                || snapshot.owner != header.owner()
         }) {
             return Err(Failure::Admission(
-                "LFUM reply requires its original source, generation and owned completed upload",
+                "LFUM reply requires its original owner, source, generation and completed upload",
             ));
         }
         let advanced = Self::acknowledge_lfum(&mut view, header);
@@ -420,11 +477,12 @@ impl Executor {
     }
 
     fn acknowledge_lfum(view: &mut View, header: &GenerationHeader) -> bool {
-        if header.number != view.generations.receive {
+        let generations = view.generations_mut(header.owner());
+        if header.number != generations.receive {
             return false;
         }
-        view.generations.send = header.number.clone();
-        view.generations.upload_pending = false;
+        generations.send = header.number.clone();
+        generations.upload_pending = false;
         true
     }
 }

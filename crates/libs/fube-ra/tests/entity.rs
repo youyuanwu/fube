@@ -30,6 +30,8 @@ mod data_loss;
 mod deactivate;
 #[path = "entity/fault.rs"]
 mod fault;
+#[path = "entity/fmm_generation.rs"]
+mod fmm_generation;
 #[path = "entity/get_lsn.rs"]
 mod get_lsn;
 mod standby;
@@ -692,9 +694,12 @@ async fn generation_update_does_not_publish_private_commits_and_queued_work_rech
     }
 }
 async fn wait_lfum(executor: &Executor) -> LfumInventory {
+    wait_lfum_for(executor, Owner::Fm).await
+}
+async fn wait_lfum_for(executor: &Executor, owner: Owner) -> LfumInventory {
     tokio::time::timeout(WAIT, async {
         loop {
-            if let Some(inventory) = executor.lfum_inventory().unwrap() {
+            if let Some(inventory) = executor.lfum_inventory_for(owner).unwrap() {
                 return inventory;
             }
             tokio::task::yield_now().await;

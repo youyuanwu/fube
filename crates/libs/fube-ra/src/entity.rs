@@ -989,6 +989,7 @@ pub struct Statistics {
 struct View {
     peers: Vec<NodeInstance>,
     generations: GenerationState,
+    fmm_generations: GenerationState,
     generations_touched: bool,
     lfum: BTreeMap<u64, generation::LfumSnapshot>,
     lfum_sequence: u64,
@@ -1021,6 +1022,7 @@ struct Shared {
     node_open: bool,
     fabric_upgrading: bool,
     fm_authority: Arc<dyn FmAuthority>,
+    fmm_source: Option<NodeInstance>,
     consumer_lifetime: ConsumerLifetime,
     view: Mutex<View>,
     settings: Settings,
@@ -1067,7 +1069,14 @@ impl Executor {
         notification_clock: Arc<dyn NotificationClock>,
     ) -> Result<Self> {
         let fm_authority = Arc::new(admission.fm_source.clone());
-        Self::new_with_extensions(store, admission, settings, notification_clock, fm_authority)
+        Self::new_with_extensions(
+            store,
+            admission,
+            settings,
+            notification_clock,
+            fm_authority,
+            None,
+        )
     }
 
     pub fn new_with_fm_authority(
@@ -1082,6 +1091,25 @@ impl Executor {
             settings,
             notification::native_clock(),
             fm_authority,
+            None,
+        )
+    }
+
+    /// Opt in to a fixed FMM generation session, not FMM replica control or Hosting.
+    pub fn new_with_fmm_session(
+        store: Arc<dyn KeyValueStore>,
+        admission: Admission,
+        settings: Settings,
+        fmm: FmSession,
+    ) -> Result<Self> {
+        let fm_authority = Arc::new(admission.fm_source.clone());
+        Self::new_with_extensions(
+            store,
+            admission,
+            settings,
+            notification::native_clock(),
+            fm_authority,
+            Some(fmm),
         )
     }
 
@@ -1091,6 +1119,7 @@ impl Executor {
         settings: Settings,
         notification_clock: Arc<dyn NotificationClock>,
         fm_authority: Arc<dyn FmAuthority>,
+        fmm: Option<FmSession>,
     ) -> Result<Self> {
         settings.validate()?;
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1104,6 +1133,7 @@ impl Executor {
             node_open: admission.node_open,
             fabric_upgrading: admission.fabric_upgrading,
             fm_authority,
+            fmm_source: fmm.as_ref().map(|session| session.source.clone()),
             consumer_lifetime: ConsumerLifetime {
                 accepting: Arc::new(AtomicBool::new(true)),
             },
@@ -1111,6 +1141,9 @@ impl Executor {
             notification_clock,
             view: Mutex::new(View {
                 generations: GenerationState::seeded(admission.generation.clone()),
+                fmm_generations: fmm.map_or_else(GenerationState::default, |session| {
+                    GenerationState::seeded(session.generation)
+                }),
                 statuses: Some(LocalStatusConsumer::new(
                     settings.max_service_types,
                     settings.max_command_bytes,

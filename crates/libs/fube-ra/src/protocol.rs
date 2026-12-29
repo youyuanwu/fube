@@ -480,6 +480,14 @@ pub enum Owner {
 }
 
 impl GenerationHeader {
+    pub fn owner(&self) -> Owner {
+        if self.for_fm_replica {
+            Owner::Fmm
+        } else {
+            Owner::Fm
+        }
+    }
+
     pub fn header(&self) -> Result<HeaderRecord> {
         HeaderRecord::native(HeaderId::new(GENERATION_HEADER)?, self)
     }
