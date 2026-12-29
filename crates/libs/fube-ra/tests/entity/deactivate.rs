@@ -20,8 +20,9 @@ pub(super) fn assert_identity_reply(
 
 pub(super) async fn assert_fenced_replay(executor: &Executor, command: Command) {
     let before = state(executor);
+    // The supervisor publishes the late result before finishing backend close.
     assert!(matches!(executor.submit(command).unwrap().wait(WAIT).await,
-        Err(Failure::Store(error)) if error.kind == ErrorKind::Closed));
+        Err(Failure::Store(error)) if matches!(error.kind, ErrorKind::Fenced | ErrorKind::Closed)));
     assert_eq!(state(executor), before);
     assert!(effects(executor).is_empty());
 }

@@ -164,30 +164,15 @@ pub(super) fn survivor_deactivate(
     source: &NodeInstance,
     body: Deactivate,
 ) -> Result<Transition> {
-    let active = reconfiguration::completed_configuration(current).ok_or(Failure::Unsupported(
-        "Primary return requires completed membership",
-    ))?;
     let next = &body.configuration;
-    let old = &active.unit;
     let history = &body.deactivation;
-    if !old.current.older_than(next.unit.current) {
+    if reconfiguration::completed_configuration(current)
+        .is_some_and(|active| !active.unit.current.older_than(next.unit.current))
+    {
         return Ok(Transition::ignored(Disposition::IgnoredStale));
     }
+    validate_survivor_membership(current, source, next)?;
     if body.force
-        || current
-            .reconfiguration
-            .as_ref()
-            .is_some_and(|c| c.stage != ConfigurationStage::Complete)
-        || !survivor_epoch(active, &next.unit)
-        || next.unit.id != old.id
-        || next.unit.consistency != old.consistency
-        || next.unit.target != old.target
-        || next.unit.minimum != old.minimum
-        || next.service != active.service
-        || next.replicas.0.len() != 3
-        || replica(active, source)?.current_role != NativeReplicaRole::Primary
-        || current.body.replica.current_role != NativeReplicaRole::Secondary
-        || !replica(next, &current.body.replica.node)?.up
         || history.catchup_lsn < 0
         || (history.epoch != next.unit.current && *history != deactivation(current)?)
         || current.progress_query.as_ref().is_some_and(|q| {
@@ -200,6 +185,45 @@ pub(super) fn survivor_deactivate(
         })
     {
         return Err(Failure::Admission("invalid returning Primary or progress"));
+    }
+    let mut state = current.clone();
+    state.swap = Some(new_transition(
+        body.configuration,
+        true,
+        SwapStage::Deactivated,
+    ));
+    state.primary_deactivation = Some((history.epoch, history.catchup_lsn));
+    state.progress_query = None;
+    apply(&mut state, &current.body.replica.node)?;
+    let out = effects(&state);
+    Ok(lifecycle::changed(state, out, true))
+}
+
+pub(super) fn validate_survivor_membership(
+    current: &EntityState,
+    source: &NodeInstance,
+    next: &Configuration,
+) -> Result<()> {
+    let active = reconfiguration::completed_configuration(current).ok_or(Failure::Unsupported(
+        "Primary return requires completed membership",
+    ))?;
+    let old = &active.unit;
+    if current
+        .reconfiguration
+        .as_ref()
+        .is_some_and(|c| c.stage != ConfigurationStage::Complete)
+        || !survivor_epoch(active, &next.unit)
+        || next.unit.id != old.id
+        || next.unit.consistency != old.consistency
+        || next.unit.target != old.target
+        || next.unit.minimum != old.minimum
+        || next.service != active.service
+        || next.replicas.0.len() != 3
+        || replica(active, source)?.current_role != NativeReplicaRole::Primary
+        || current.body.replica.current_role != NativeReplicaRole::Secondary
+        || !replica(next, &current.body.replica.node)?.up
+    {
+        return Err(Failure::Admission("invalid returning Primary membership"));
     }
     let members = active
         .replicas
@@ -225,17 +249,7 @@ pub(super) fn survivor_deactivate(
             ));
         }
     }
-    let mut state = current.clone();
-    state.swap = Some(new_transition(
-        body.configuration,
-        true,
-        SwapStage::Deactivated,
-    ));
-    state.primary_deactivation = Some((history.epoch, history.catchup_lsn));
-    state.progress_query = None;
-    apply(&mut state, &current.body.replica.node)?;
-    let out = effects(&state);
-    Ok(lifecycle::changed(state, out, true))
+    Ok(())
 }
 
 pub(super) fn complete(current: &EntityState, bytes: &[u8]) -> Result<Transition> {

@@ -14043,9 +14043,8 @@ fn catchup_replica(actions: &[Effect], node: &NodeInstance) -> Replica {
 }
 
 #[tokio::test]
-async fn planned_forced_deactivation_closes_exact_lifetime_before_reply_without_advancing_history()
-{
-    for former_primary in [false, true] {
+async fn forced_deactivation_closes_exact_lifetime_before_reply_without_advancing_history() {
+    for case in ["planned", "former-primary", "failover", "queried-failover"] {
         for (fail, unknown) in [(false, false), (true, false), (false, true)] {
             let (store, executor, hooks) = setup(if unknown {
                 Duration::from_millis(50)
@@ -14053,7 +14052,7 @@ async fn planned_forced_deactivation_closes_exact_lifetime_before_reply_without_
                 WAIT
             })
             .await;
-            if former_primary {
+            if case == "former-primary" {
                 let active = built_three_idles(&executor).await;
                 complete_primary_activation(&executor, &active).await;
             } else {
@@ -14082,7 +14081,35 @@ async fn planned_forced_deactivation_closes_exact_lifetime_before_reply_without_
                     NativeReplicaRole::Secondary
                 };
             }
-            if former_primary {
+            if case.ends_with("failover") {
+                intent = failover_configuration(&before, &candidate);
+                if case == "queried-failover" {
+                    run(
+                        &executor,
+                        Command::GetLsn {
+                            body: Box::new(AddInstance {
+                                unit: intent.unit.clone(),
+                                service: intent.service.clone(),
+                                replica: Replica {
+                                    node: admission().local_node,
+                                    id: before.body.replica.id,
+                                    instance: before.body.replica.instance,
+                                    ..Default::default()
+                                },
+                            }),
+                            source: candidate.clone(),
+                            generation: generation_header(7),
+                        },
+                    )
+                    .await;
+                    let status = status_completion(&effects(&executor));
+                    run(&executor, Command::CompleteStatus(Box::new(status))).await;
+                    assert!(matches!(
+                        effects(&executor).as_slice(),
+                        [Effect::PeerGetLsnReply { .. }]
+                    ));
+                }
+            } else if case == "former-primary" {
                 run(&executor, reconfigure(intent.clone())).await;
                 let mut demote = configured(&effects(&executor));
                 demote.local.service_endpoint.clear();

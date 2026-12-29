@@ -214,6 +214,41 @@ async fn cancelled_return_keeps_history_and_waits_for_the_up_secondary_before_en
 }
 
 #[tokio::test]
+async fn returning_primary_can_force_restart_the_unchanged_secondary_without_updating_history() {
+    let (store, executor, _) = setup(WAIT).await;
+    active_configured_survivor(&executor, 3, 2).await;
+    let before = state(&executor);
+    let active = before.configuration.clone().unwrap();
+    let (_, mut restore) = intents(active.clone(), &active.replicas.0[2].node);
+    for r in &mut restore.replicas.0 {
+        r.previous_role = NativeReplicaRole::None;
+    }
+    run(
+        &executor,
+        Command::Deactivate {
+            source: peer_source(),
+            generation: generation_header(7),
+            body: Box::new(Deactivate {
+                configuration: restore,
+                force: true,
+                deactivation: ReplicaDeactivationInfo::default(),
+            }),
+        },
+    )
+    .await;
+    assert_eq!(state(&executor).phase, Phase::Closing);
+    assert_eq!(
+        state(&executor).primary_deactivation,
+        before.primary_deactivation
+    );
+    assert!(matches!(
+        effects(&executor).as_slice(),
+        [Effect::Close { .. }]
+    ));
+    finish(&store, &executor).await;
+}
+
+#[tokio::test]
 async fn unchanged_secondary_accepts_return_only_from_its_primary_with_original_membership() {
     for queried in [false, true] {
         let (store, executor, _) = setup(WAIT).await;

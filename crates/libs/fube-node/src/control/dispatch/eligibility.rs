@@ -41,6 +41,7 @@ pub(super) fn peer_obsolete(node: &Node, reply: &ra::Dispatched) -> bool {
         ra::Effect::PeerContinueSwap { body, .. } => Some(&body.configuration.unit),
         ra::Effect::PeerGetLsn { body, .. } => Some(&body.unit),
         ra::Effect::PeerGetLsnReply { body, .. } => Some(&body.replica.unit),
+        ra::Effect::PeerDeactivate { body, .. } if body.force => Some(&body.configuration.unit),
         _ => None,
     };
     if let Some(unit) = swap_unit {
@@ -52,8 +53,11 @@ pub(super) fn peer_obsolete(node: &Node, reply: &ra::Dispatched) -> bool {
                 || matches!(&reply.effect, ra::Effect::PeerGetLsn { target, .. }
                 if s.swap.as_ref().is_none_or(|swap| {
                     swap.stage != ra::SwapStage::GetLsn
-                        || swap.remote_progress.iter().any(|p| p.replica.replica.node == *target
-                            && !(swap.failover && p.replica.error == fube_ra::protocol::GET_LSN_NOT_FOUND))
+                        || swap.remote_progress.iter().any(|p| p.replica.replica.node == *target)
+                }))
+                || matches!(&reply.effect, ra::Effect::PeerDeactivate { target, .. }
+                if s.swap.as_ref().is_none_or(|swap| {
+                    swap.intent.unit != *unit || !swap.restarting.contains(target)
                 }))
         }) {
             return true;
