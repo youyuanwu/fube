@@ -2038,6 +2038,17 @@ impl Manager {
     /// Returns the retained operation outcome, never transport-write success.
     /// `quit` is accepted here; the foreground then calls owned shutdown.
     pub async fn execute(&mut self, command: Command) -> Result<Value> {
+        self.execute_with_rebuild_guard(command, |_, _| {
+            Err("configured SQLite rebuild requires the original Node supervisor".into())
+        })
+        .await
+    }
+
+    pub(crate) async fn execute_with_rebuild_guard(
+        &mut self,
+        command: Command,
+        verify_survivors: impl FnOnce(&Self, usize) -> Result<()> + Send,
+    ) -> Result<Value> {
         if self.finished.is_some() {
             return Err("deployment already shut down".into());
         }
@@ -2093,15 +2104,19 @@ impl Manager {
                         Accepted::Reconfigure(body) => {
                             manager.configuration_action(ledger, body)?
                         }
-                        Accepted::Build => manager.idle_action(
-                            ledger,
-                            &ledger
-                                .repair
-                                .as_ref()
-                                .ok_or("missing repair owner")?
-                                .build
-                                .body,
-                        )?,
+                        Accepted::Build => {
+                            // Only a new build needs live owners. Replays use the retained outcome.
+                            if manager.profile.configured_inventory() {
+                                let destination = ledger
+                                    .repair_destination_index()
+                                    .ok_or("missing repair destination")?;
+                                if ledger.placements[destination].restart_inventory.is_some() {
+                                    verify_survivors(manager, destination)?;
+                                }
+                            }
+                            let repair = ledger.repair.as_ref().ok_or("missing repair owner")?;
+                            manager.idle_action(ledger, &repair.build.body)?
+                        }
                         Accepted::Cancel(body) => manager.removal_action(ledger, body)?,
                         _ => return Ok(Vec::new()),
                     };

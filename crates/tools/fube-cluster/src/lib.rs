@@ -319,7 +319,11 @@ impl Cluster {
             }
             Ok(outcome)
         } else {
-            self.manager.execute(command).await
+            self.manager
+                .execute_with_rebuild_guard(command, |manager, index| {
+                    manager.verify_bound_survivors(index, &mut self.processes)
+                })
+                .await
         }
     }
 

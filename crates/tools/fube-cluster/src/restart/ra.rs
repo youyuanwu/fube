@@ -205,13 +205,20 @@ impl Manager {
         index: usize,
         processes: &mut [Option<OwnedApp>],
     ) -> Result<()> {
-        let replacement = &self.ledger.placements[index];
-        replacement
+        self.ledger.placements[index]
             .restart_inventory
             .as_ref()
             .ok_or("missing configured restart inventory")?
             .check_pending_binding(&self.ledger.catalog)?;
-        for peer in &replacement.launch.peers {
+        self.verify_bound_survivors(index, processes)
+    }
+
+    pub(crate) fn verify_bound_survivors(
+        &self,
+        index: usize,
+        processes: &mut [Option<OwnedApp>],
+    ) -> Result<()> {
+        for peer in &self.ledger.placements[index].launch.peers {
             let i = self
                 .ledger
                 .placements
@@ -222,7 +229,7 @@ impl Manager {
                         && p.replica == peer.replica
                         && p.incarnation == peer.incarnation
                 })
-                .ok_or("configured survivor changed during recovered startup")?;
+                .ok_or("configured survivor does not match the restart binding")?;
             self.verify_survivor(i, processes)?;
         }
         Ok(())

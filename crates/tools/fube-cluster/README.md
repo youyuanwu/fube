@@ -311,6 +311,12 @@ Do not resend an update or start a rebuild. The restart stays `unknown`: neither
 `node_down` nor `refence_ra_restart` can complete this interrupted rejoin
 with a missing survivor.
 
+If [a survivor app exits after rejoin](../../../docs/cluster/RustRaPort.md#r5ap-survivor-loss-before-explicit-rebuild),
+the completed restart stays `complete`, but `rebuild_replica` is refused
+even if FM still shows both survivors as `Running`. The rejoined Node
+stays live without a replica. No build was admitted, so there is no
+operation to cancel or restart attempt to re-fence.
+
 If the [rejoined Node exits before rebuild](../../../docs/cluster/RustRaPort.md#r5o-loss-after-rejoin-before-rebuild),
 call `node_down` for that incarnation, then repeat step 2 with a new
 operation ID. Do not repeat `reconfigure_partition` or use

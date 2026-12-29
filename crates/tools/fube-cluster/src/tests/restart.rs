@@ -669,6 +669,92 @@ async fn survivor_exit_before_handoff(admitted: bool) {
     assert_eq!(cleanup["clean"], true, "{cleanup}");
 }
 
+#[tokio::test]
+async fn sqlite_ra_survivor_exit_after_rejoin_blocks_explicit_rebuild() {
+    for survivor in [0, 1] {
+        let fixture = Fixture::new("sqlite-ra-survivor-rebuild");
+        let mut config = fixture.config();
+        config.profile = ServiceProfile::Stateful {
+            target: 3,
+            minimum: 2,
+        };
+        config.app = support::binary("hosting-local-app", "FUBE_CLUSTER_STATEFUL_APP");
+        let mut cluster = Cluster::new(config).unwrap();
+        cluster.start_with_ra_store().await.unwrap();
+        let result = peer_idle_catch(async {
+            let (reserved, predecessor) = prepare_secondary_restart(&mut cluster).await?;
+            let restart = || command("rejoin", "restart-node", Some(3));
+            let completed = cluster.execute(restart()).await?;
+            assert_eq!(completed["state"], "complete");
+            let partition = cluster.children[2].launch.partition.clone();
+            let membership = cluster.ledger.current_membership()?;
+            let replacement = cluster.children[2].metadata.clone().unwrap();
+            let pid = cluster.ledger.placements[survivor]
+                .profile
+                .as_ref()
+                .unwrap()
+                .app_pid;
+            quorum::PausedProcess::pause(pid).await?.kill()?;
+            observe_without_fm_scan(&cluster, |_| crate::restart::group_stopped(pid).unwrap())
+                .await?;
+            assert_eq!(
+                cluster.ledger.placements[survivor].observed,
+                Observed::Running
+            );
+            assert!(cluster.ledger.placements[survivor].link_alive);
+
+            let error = cluster
+                .rebuild_replica("build", &partition, predecessor.clone(), 3)
+                .await
+                .unwrap_err();
+            assert!(error.contains("survivor app"), "{error}");
+            let request = CommandRequest {
+                op: "build".into(),
+                action: CommandAction::RebuildReplica {
+                    partition,
+                    predecessor,
+                    node: 3,
+                },
+            };
+            assert_eq!(
+                cluster.execute_request(request.clone()).await.unwrap_err(),
+                error
+            );
+            assert_eq!(cluster.execute(restart()).await?, completed);
+            assert_eq!(cluster.ledger.current_membership()?, membership);
+            assert!(
+                cluster
+                    .ledger
+                    .catalog
+                    .replica(&membership.unit.id, &reserved)
+                    .unwrap()
+                    .flags
+                    .deleted
+            );
+            assert!(cluster.ledger.repair.is_none());
+            assert_eq!(cluster.ledger.result("build")["state"], "rejected");
+            let slot = &cluster.ledger.placements[2];
+            assert_eq!(slot.observed, Observed::Absent);
+            assert!(!slot.created && slot.endpoint.is_none());
+            assert!(cluster.refence_ra_restart(3, &reserved).await.is_err());
+            until(&mut cluster, |c| {
+                c.ledger.placements[survivor].loss_reported
+            })
+            .await;
+            assert!(cluster.execute_request(request).await.is_err());
+            assert_eq!(cluster.execute(restart()).await?, completed);
+            assert!(cluster.ledger.repair.is_none());
+            assert_eq!(cluster.children[2].metadata.as_ref(), Some(&replacement));
+            replacement.profile.unwrap().observe_live(replacement.pid)?;
+            Ok::<(), String>(())
+        })
+        .await;
+        let cleanup = cluster.shutdown().await;
+        result.unwrap().unwrap();
+        assert_eq!(cleanup["clean"], true, "{cleanup}");
+    }
+}
+
 async fn configured_ra_rejoin(lost: usize) {
     let node = (lost + 1) as u8;
     let surviving = || (0..3).filter(|&i| i != lost);
@@ -829,7 +915,15 @@ async fn configured_ra_rejoin(lost: usize) {
         let mut stale = predecessor.clone();
         stale.incarnation += 1;
         assert!(cluster.rebuild_replica("stale", &partition, stale, node).await.is_err());
-        cluster.rebuild_replica("restore", &partition, predecessor.clone(), node).await?;
+        let rebuild = || Command::new("restore", CommandAction::RebuildReplica {
+            partition: partition.clone(),
+            predecessor: predecessor.clone(),
+            node,
+        });
+        // Without the supervisor the manager can replay a build, not authorize one.
+        assert!(cluster.manager.execute(rebuild()).await.unwrap_err().contains("supervisor"));
+        let pending = cluster.rebuild_replica("restore", &partition, predecessor.clone(), node).await?;
+        assert_eq!(cluster.manager.execute(rebuild()).await?, pending);
         cluster.wait_operation("restore", Duration::from_secs(30)).await?;
         let restored = cluster.manager.ledger.current_membership()?;
         assert_eq!(restored.replicas.0.len(), 3);
