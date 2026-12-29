@@ -32,6 +32,8 @@ mod deactivate;
 mod fault;
 #[path = "entity/fmm_generation.rs"]
 mod fmm_generation;
+#[path = "entity/fmm_startup.rs"]
+mod fmm_startup;
 #[path = "entity/get_lsn.rs"]
 mod get_lsn;
 mod standby;
@@ -165,6 +167,17 @@ async fn setup_with_authority(
     timeout: Duration,
     authority: Arc<dyn FmAuthority>,
 ) -> (Store, Executor, Arc<Hooks>) {
+    let (store, hooks) = controlled_store(timeout).await;
+    let executor = Executor::new_with_fm_authority(
+        Arc::new(store.clone()),
+        admission(),
+        Settings::default(),
+        authority,
+    )
+    .unwrap();
+    (store, executor, hooks)
+}
+async fn controlled_store(timeout: Duration) -> (Store, Arc<Hooks>) {
     let hooks = Arc::new(Hooks::default());
     let store = Store::new(
         Controlled {
@@ -178,14 +191,7 @@ async fn setup_with_authority(
     )
     .await
     .unwrap();
-    let executor = Executor::new_with_fm_authority(
-        Arc::new(store.clone()),
-        admission(),
-        Settings::default(),
-        authority,
-    )
-    .unwrap();
-    (store, executor, hooks)
+    (store, hooks)
 }
 async fn finish(store: &Store, executor: &Executor) {
     let stats = executor.close(WAIT).await.unwrap();
@@ -16021,7 +16027,11 @@ fn startup(executor: &Executor) -> Result<Disposition> {
 }
 
 async fn closed_for_upload(executor: &Executor, id: u8) {
-    let request = body(id);
+    close_for_upload(executor, body(id)).await;
+}
+
+async fn close_for_upload(executor: &Executor, request: AddInstance) {
+    let id = request.unit.id.guid.0;
     make_ready(executor, &request).await;
     run(
         executor,
@@ -16033,7 +16043,7 @@ async fn closed_for_upload(executor: &Executor, id: u8) {
     .await;
     effects(executor);
     assert_eq!(
-        executor.snapshot([id; 16]).committed.unwrap().phase,
+        executor.snapshot(id).committed.unwrap().phase,
         Phase::Closed
     );
 }

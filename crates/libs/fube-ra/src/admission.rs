@@ -79,6 +79,26 @@ impl Executor {
 }
 
 impl Shared {
+    pub(super) fn admit_startup(
+        &self,
+        source: &NodeInstance,
+        header: &GenerationHeader,
+        view: &View,
+    ) -> Result<FmAdmission> {
+        if !header.for_fm_replica {
+            return self.admit_fm(source, header, &view.generations);
+        }
+        self.fmm_source
+            .as_ref()
+            .ok_or(Failure::Unsupported("FMM startup is gated"))?
+            .admit(source, header, FmMessage::Control, &view.fmm_generations)?;
+        Ok(if header.number.older_than(&view.fmm_generations.receive) {
+            FmAdmission::Stale
+        } else {
+            FmAdmission::Admitted
+        })
+    }
+
     pub(super) fn admit_fm(
         &self,
         source: &NodeInstance,
@@ -102,6 +122,13 @@ impl Shared {
 
     pub(super) fn admit_fm_work(&self, kind: &Kind, view: &View) -> Result<Option<FmAdmission>> {
         let (source, generation) = match kind {
+            Kind::ReplicaUpReply {
+                source,
+                generation,
+                initial: true,
+            } => {
+                return self.admit_startup(source, generation, view).map(Some);
+            }
             Kind::DoReconfiguration {
                 origin: ReconfigurationOrigin::Fm,
                 source,

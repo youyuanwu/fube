@@ -1000,7 +1000,7 @@ struct View {
     reserved_effects: usize,
     accepting: bool,
     activation_seeded: bool,
-    initial_upload: Option<replica_upload::PendingUpload>,
+    uploads: replica_upload::InitialUploads,
     notification: notification::Coordinator,
     node: node_coordination::Coordinator,
 }
@@ -1095,7 +1095,7 @@ impl Executor {
         )
     }
 
-    /// Opt in to a fixed FMM generation session, not FMM replica control or Hosting.
+    /// Opt in to a fixed FMM generation and startup session, not live FMM control or Hosting.
     pub fn new_with_fmm_session(
         store: Arc<dyn KeyValueStore>,
         admission: Admission,
@@ -1461,9 +1461,12 @@ impl Executor {
                 generation,
             } => {
                 let mut view = lock(&self.shared.view);
+                if body.from_fmm != generation.for_fm_replica {
+                    return Err(Failure::Admission("ReplicaUpReply owner mismatch"));
+                }
                 if view
-                    .initial_upload
-                    .as_ref()
+                    .uploads
+                    .get(generation.owner())
                     .is_some_and(|upload| upload.handles(&body))
                 {
                     return self.submit_upload_reply(&mut view, *body, source, generation);
@@ -1479,6 +1482,9 @@ impl Executor {
                     .first()
                     .or_else(|| body.dropped.0.first())
                     .unwrap();
+                if info.unit.id.guid.0 == FM_SERVICE_ID && self.shared.fmm_source.is_some() {
+                    return Err(Failure::Admission("FM service replica requires FMM"));
+                }
                 return self.enqueue_locked(
                     info.unit.id.guid.0,
                     Kind::ReplicaUpReply {
@@ -1562,8 +1568,8 @@ impl Executor {
                 .and_then(|s| s.committed.as_ref())
                 .is_some_and(|s| s.recovered_secondary.is_some())
             && view
-                .initial_upload
-                .as_ref()
+                .uploads
+                .get(Owner::Fm)
                 .is_none_or(|upload| upload.status() != ReplicaUploadStatus::Complete)
         {
             return Err(Failure::Admission("Secondary inventory is not reconciled"));
@@ -1617,13 +1623,7 @@ impl Executor {
         }
         // Keep the reported closed lifetime stable until its metadata ACK
         // commits. Unrelated FTs and read-only generation snapshots can run.
-        if !node_work
-            && !matches!(kind, Kind::GetLfum { .. })
-            && view
-                .initial_upload
-                .as_ref()
-                .is_some_and(|upload| upload.pending(&entity))
-        {
+        if !node_work && !matches!(kind, Kind::GetLfum { .. }) && view.uploads.pending(&entity) {
             return Err(Failure::Capacity);
         }
         let new_entity = !node_work && !view.entities.contains_key(&entity);
@@ -1697,6 +1697,10 @@ impl Executor {
     pub fn node_activation(&self) -> NodeActivationInfo {
         lock(&self.shared.view).node.activation
     }
+    pub fn fmm_node_activation(&self) -> Option<NodeActivationInfo> {
+        self.shared.fmm_source.as_ref()?;
+        Some(lock(&self.shared.view).node.fmm_activation)
+    }
     pub fn pending_node_deactivation(&self) -> Option<i64> {
         lock(&self.shared.view).node.pending_deactivation()
     }
@@ -1711,6 +1715,7 @@ impl Executor {
         if !view.accepting
             || !view.entities.is_empty()
             || view.activation_seeded
+            || view.uploads.get(Owner::Fmm).is_some()
             || view.generations_touched
             || view.stats.accepted != 0
         {
@@ -1835,7 +1840,7 @@ fn finish_node(shared: &Shared, work: Submission, admission: &Admission) {
     let mut admission = admission.clone();
     admission.fm_source = shared.fm_authority.source();
     admission.generation = view.generations.receive.clone();
-    admission.owner_ready |= view.initial_upload.is_some();
+    admission.owner_ready |= view.uploads.get(Owner::Fm).is_some();
     let admission = &admission;
     // Work/byte/effect admission is already reserved. A fallible clock/counter/
     // codec preparation never publishes a partially advanced coordinator.
@@ -2909,7 +2914,7 @@ async fn entity_worker(
             let mut effective_admission = admission.clone();
             effective_admission.fm_source = shared.fm_authority.source();
             effective_admission.node_activated = view.node.activation.activated;
-            effective_admission.owner_ready |= view.initial_upload.is_some();
+            effective_admission.owner_ready |= view.uploads.get(Owner::Fm).is_some();
             effective_admission.generation = view.generations.receive.clone();
             match shared.admit_fm_work(&work.kind, &view) {
                 Err(error) => Err(error),
@@ -3079,9 +3084,18 @@ async fn entity_worker(
         view.stats.queued_bytes -= work.charge;
         view.reserved_effects -= work.reserved_effects;
         view.stats.effects = view.effects.len();
-        if let Kind::ReplicaUpReply { initial: true, .. } = work.kind {
+        if let Kind::ReplicaUpReply {
+            initial: true,
+            generation,
+            ..
+        } = &work.kind
+        {
             let open = view.accepting;
-            let upload = view.initial_upload.as_mut().expect("accepted upload reply");
+            let upload = view
+                .uploads
+                .slot_mut(generation.owner())
+                .as_mut()
+                .expect("accepted upload reply");
             if let Some(joined) = upload.finish(work.entity, result, open) {
                 work.result.send_replace(Status::Complete(joined));
             }

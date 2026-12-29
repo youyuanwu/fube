@@ -1,4 +1,4 @@
-//! Ordinary-FM initial discovery and per-replica report scheduling.
+//! Per-manager initial discovery and per-replica report scheduling.
 //! This is independent of live generation/LFUM uploads and terminal FM stages.
 use super::*;
 use std::collections::BTreeSet;
@@ -18,7 +18,7 @@ pub enum ReplicaUploadStatus {
 }
 
 /// Exclusive pre-Hosting exchange. The native registration and all reports
-/// belong to the same executor, ordinary FM and configured generation.
+/// belong to the same executor, manager and configured generation.
 pub struct InitialDiscovery<'a> {
     executor: &'a mut Executor,
     source: NodeInstance,
@@ -28,7 +28,12 @@ pub struct InitialDiscovery<'a> {
 
 impl InitialDiscovery<'_> {
     pub fn registration(&self) -> Result<&NodeUp> {
-        if self.executor.admit_fm(&self.source, &self.header)? != FmAdmission::Admitted {
+        let shared = &self.executor.shared;
+        let view = lock(&shared.view);
+        if !view.accepting {
+            return Err(Failure::Closed);
+        }
+        if shared.admit_startup(&self.source, &self.header, &view)? != FmAdmission::Admitted {
             return Err(Failure::Admission("stale initial registration"));
         }
         Ok(&self.registration)
@@ -57,9 +62,6 @@ impl InitialDiscovery<'_> {
             ));
         }
         let mut view = lock(&self.executor.shared.view);
-        if view.initial_upload.is_none() {
-            return Err(Failure::Admission("ReplicaUpReply before NodeUpAck"));
-        }
         self.executor
             .submit_upload_reply(&mut view, body, self.source.clone(), header)
     }
@@ -72,13 +74,12 @@ impl InitialDiscovery<'_> {
         if !view.accepting {
             return Err(Failure::Closed);
         }
-        if shared.admit_fm(&self.source, &self.header, &view.generations)? != FmAdmission::Admitted
-        {
+        if shared.admit_startup(&self.source, &self.header, &view)? != FmAdmission::Admitted {
             return Err(Failure::Admission("initial discovery generation changed"));
         }
         let upload = view
-            .initial_upload
-            .as_ref()
+            .uploads
+            .get(self.header.owner())
             .ok_or(Failure::Admission("missing NodeUpAck"))?;
         if upload.reply.is_some() {
             return Err(Failure::Capacity);
@@ -94,7 +95,8 @@ impl InitialDiscovery<'_> {
     }
 
     pub fn take_report(&self, max_bytes: usize) -> Result<Option<ReplicaUp>> {
-        self.executor.take_initial_replica_up_bounded(max_bytes)
+        self.executor
+            .take_initial_replica_up_bounded(self.header.owner(), max_bytes)
     }
 
     /// A processed-list ACK can commit a separate Remove/Delete reply.
@@ -124,7 +126,58 @@ struct ReplyGroup {
     outcome: Result<Disposition>,
 }
 
+#[derive(Default)]
+pub(super) struct InitialUploads {
+    fm: Option<PendingUpload>,
+    fmm: Option<PendingUpload>,
+}
+
+impl InitialUploads {
+    pub(super) fn get(&self, owner: Owner) -> Option<&PendingUpload> {
+        match owner {
+            Owner::Fm => self.fm.as_ref(),
+            Owner::Fmm => self.fmm.as_ref(),
+        }
+    }
+
+    pub(super) fn slot_mut(&mut self, owner: Owner) -> &mut Option<PendingUpload> {
+        match owner {
+            Owner::Fm => &mut self.fm,
+            Owner::Fmm => &mut self.fmm,
+        }
+    }
+
+    pub(super) fn pending(&self, entity: &EntityId) -> bool {
+        let owner = if *entity == FM_SERVICE_ID {
+            Owner::Fmm
+        } else {
+            Owner::Fm
+        };
+        self.get(owner).is_some_and(|upload| upload.pending(entity))
+    }
+
+    fn other_reply_jobs(&self, owner: Owner) -> usize {
+        let other = match owner {
+            Owner::Fm => Owner::Fmm,
+            Owner::Fmm => Owner::Fm,
+        };
+        self.get(other)
+            .and_then(|upload| upload.reply.as_ref())
+            .map_or(0, |group| group.remaining)
+    }
+}
+
+impl View {
+    fn startup_started(&self, owner: Owner) -> bool {
+        match owner {
+            Owner::Fm => self.activation_seeded || self.node.activation.sequence >= 0,
+            Owner::Fmm => self.uploads.fmm.is_some(),
+        }
+    }
+}
+
 pub(super) struct PendingUpload {
+    owner: Owner,
     source: NodeInstance,
     // A deferred reopen is pending without a report. Conversely, an Up
     // report can remain outstanding after the initial Down was acknowledged.
@@ -138,8 +191,9 @@ pub(super) struct PendingUpload {
 }
 
 impl PendingUpload {
-    fn new(source: NodeInstance, pending: BTreeSet<EntityId>, now: i64) -> Self {
+    fn new(owner: Owner, source: NodeInstance, pending: BTreeSet<EntityId>, now: i64) -> Self {
         Self {
+            owner,
             source,
             pending,
             sent: BTreeMap::new(),
@@ -252,19 +306,22 @@ impl Executor {
         if !view.accepting || !self.shared.node_open {
             return Err(Failure::Closed);
         }
-        if self.shared.admit_fm(source, header, &view.generations)? != FmAdmission::Admitted
-            || view.activation_seeded
-            || view.node.activation.sequence >= 0
+        let owner = header.owner();
+        if self.shared.admit_startup(source, header, &view)? != FmAdmission::Admitted
+            || view.startup_started(owner)
         {
             return Err(Failure::Admission("stale or duplicate initial discovery"));
         }
-        self.startup_entities(&view)?;
+        // This exclusive exchange drains effects, including any Delete replies.
+        if view.stats.outstanding != 0 {
+            return Err(Failure::Capacity);
+        }
+        self.startup_entities(&view, owner)?;
         // NodeUpOperationFactory::AddClosedFailoverUnitFromLfumLoad marks
         // presence even for deleted records, but adds no open package.
-        let any_replica_found = view
-            .entities
-            .values()
-            .any(|entry| entry.committed.is_some());
+        let any_replica_found = view.entities.iter().any(|(id, entry)| {
+            entry.committed.is_some() && (owner == Owner::Fmm || *id != FM_SERVICE_ID)
+        });
         drop(view);
         Ok(InitialDiscovery {
             executor: self,
@@ -279,13 +336,17 @@ impl Executor {
     }
 
     pub fn replica_upload_status(&self) -> ReplicaUploadStatus {
-        lock(&self.shared.view).initial_upload.as_ref().map_or(
+        self.replica_upload_status_for(Owner::Fm)
+    }
+
+    pub fn replica_upload_status_for(&self, owner: Owner) -> ReplicaUploadStatus {
+        lock(&self.shared.view).uploads.get(owner).map_or(
             ReplicaUploadStatus::AwaitingNodeUpAck,
             PendingUpload::status,
         )
     }
 
-    /// Process the initial ordinary-FM acknowledgment. Closed FTs need only
+    /// Process the selected manager's acknowledgment. Closed FTs need only
     /// in-memory upload registration, so one quiescent publication suffices.
     /// Retry Capacity after accepted FT work drains. This does not reload a store.
     pub fn process_node_up_ack(
@@ -299,32 +360,43 @@ impl Executor {
         if !view.accepting {
             return Err(Failure::Closed);
         }
-        if self.shared.admit_fm(source, header, &view.generations)? == FmAdmission::Stale {
+        let owner = header.owner();
+        if self.shared.admit_startup(source, header, &view)? == FmAdmission::Stale {
             return Ok(Disposition::IgnoredStale);
         }
         if !self.shared.node_open {
             return Ok(Disposition::IgnoredNotReady);
         }
-        if view.activation_seeded || view.node.activation.sequence >= 0 {
+        if view.startup_started(owner) {
             return Ok(Disposition::IgnoredStale);
         }
-        if body.activation_sequence < 0 || &body.version != version || !body.upgrades.0.is_empty() {
+        if body.activation_sequence < 0
+            || (owner == Owner::Fm && &body.version != version)
+            || !body.upgrades.0.is_empty()
+        {
             return Err(Failure::Unsupported(
                 "NodeUpAck version, upgrade or sequence",
             ));
         }
-        let pending = self.startup_entities(&view)?;
-        view.generations.receive = header.number.clone();
-        view.generations.send = header.number.clone();
-        if view.generations.proposed.older_than(&header.number) {
-            view.generations.proposed = header.number.clone();
+        let pending = self.startup_entities(&view, owner)?;
+        let generations = view.generations_mut(owner);
+        generations.receive = header.number.clone();
+        generations.send = header.number.clone();
+        if generations.proposed.older_than(&header.number) {
+            generations.proposed = header.number.clone();
         }
-        view.node.activation = NodeActivationInfo {
-            activated: body.activated,
-            sequence: body.activation_sequence,
-        };
-        view.activation_seeded = true;
+        view.node.node_up_ack(
+            owner,
+            NodeActivationInfo {
+                activated: body.activated,
+                sequence: body.activation_sequence,
+            },
+        );
+        if owner == Owner::Fm {
+            view.activation_seeded = true;
+        }
         let mut upload = PendingUpload::new(
+            owner,
             source.clone(),
             pending,
             self.shared.notification_clock.now_ticks(),
@@ -332,18 +404,23 @@ impl Executor {
         upload
             .sent
             .extend(upload.pending.iter().map(|&id| (id, None)));
-        view.initial_upload = Some(upload);
+        *view.uploads.slot_mut(owner) = Some(upload);
         Ok(Disposition::Applied)
     }
 
-    fn startup_entities(&self, view: &View) -> Result<BTreeSet<EntityId>> {
+    fn startup_entities(&self, view: &View, owner: Owner) -> Result<BTreeSet<EntityId>> {
         if self.shared.fabric_upgrading {
             return Err(Failure::Unsupported("startup during fabric upgrade"));
         }
-        if view.stats.outstanding != 0
+        // Only the other manager's validated initial reply jobs are known
+        // to touch a disjoint set of closed FTs. Never skip private creation.
+        if view.stats.outstanding != view.uploads.other_reply_jobs(owner)
             || !view.effects.is_empty()
-            || !view.lfum.is_empty()
-            || view.generations.upload_pending
+            || view.lfum.values().any(|snapshot| snapshot.owner == owner)
+            || match owner {
+                Owner::Fm => view.generations.upload_pending,
+                Owner::Fmm => view.fmm_generations.upload_pending,
+            }
         {
             return Err(Failure::Capacity);
         }
@@ -352,14 +429,17 @@ impl Executor {
             let Some(state) = &snapshot.committed else {
                 continue;
             };
+            if id == FM_SERVICE_ID && self.shared.fmm_source.is_none() {
+                return Err(Failure::Unsupported(
+                    "FM-service startup requires FMM support",
+                ));
+            }
+            if (id == FM_SERVICE_ID) != (owner == Owner::Fmm) {
+                continue;
+            }
             if state.phase != Phase::Closed || state.body.service.persisted {
                 return Err(Failure::Unsupported(
                     "startup requires closed volatile replicas",
-                ));
-            }
-            if id == FM_SERVICE_ID {
-                return Err(Failure::Unsupported(
-                    "FM-service startup requires FMM support",
                 ));
             }
             if !state.local_deleted {
@@ -379,26 +459,32 @@ impl Executor {
     /// Take one due initial report. The caller owns delivery, not completion:
     /// a lost report remains eligible for retry until a committed reply.
     pub fn take_initial_replica_up(&self) -> Result<Option<ReplicaUp>> {
-        self.take_initial_replica_up_bounded(self.shared.settings.max_command_bytes)
+        self.take_initial_replica_up_for(Owner::Fm)
     }
 
-    fn take_initial_replica_up_bounded(&self, max_bytes: usize) -> Result<Option<ReplicaUp>> {
+    pub fn take_initial_replica_up_for(&self, owner: Owner) -> Result<Option<ReplicaUp>> {
+        self.take_initial_replica_up_bounded(owner, self.shared.settings.max_command_bytes)
+    }
+
+    fn take_initial_replica_up_bounded(
+        &self,
+        owner: Owner,
+        max_bytes: usize,
+    ) -> Result<Option<ReplicaUp>> {
         let mut view = lock(&self.shared.view);
         if !view.accepting {
             return Err(Failure::Closed);
         }
         let View {
-            initial_upload,
-            entities,
-            ..
+            uploads, entities, ..
         } = &mut *view;
-        let Some(upload) = initial_upload else {
+        let Some(upload) = uploads.slot_mut(owner) else {
             return Ok(None);
         };
         if upload.complete || upload.reply.is_some() {
             return Ok(None);
         }
-        if self.shared.fm_authority.source() != upload.source {
+        if owner == Owner::Fm && self.shared.fm_authority.source() != upload.source {
             return Err(Failure::Admission("initial upload owner changed"));
         }
         upload.take_report(
@@ -424,7 +510,10 @@ impl PendingUpload {
             return Ok(None);
         }
         let due = |then, property| now.saturating_sub(then) >= config.node(property).max(1);
-        let mut body = ReplicaUp::default();
+        let mut body = ReplicaUp {
+            from_fmm: self.owner == Owner::Fmm,
+            ..ReplicaUp::default()
+        };
         let waiting = self.delay(now, config) != 0;
         // The last-upload timer is independent of per-replica retry. A late
         // Down ACK can empty the initial set while a newer Up is waiting.
@@ -462,6 +551,7 @@ impl PendingUpload {
             let mut wire_bound = 0;
             for (&id, _) in ready.into_iter().take(limit) {
                 let mut single = compose(id);
+                single.from_fmm = body.from_fmm;
                 // Budget a full echoed reply as individual serialized FT jobs.
                 // The sum of single-entry messages bounds the combined body.
                 wire_bound += encoded(&single)?.len();
@@ -508,13 +598,16 @@ impl Executor {
         if !view.accepting {
             return Err(Failure::Closed);
         }
-        if body.from_fmm {
-            return Err(Failure::Unsupported("FMM replica upload is gated"));
+        if body.from_fmm != generation.for_fm_replica {
+            return Err(Failure::Admission("ReplicaUpReply owner mismatch"));
         }
-        let admission = self
-            .shared
-            .admit_fm(&source, &generation, &view.generations)?;
-        let upload = view.initial_upload.as_mut().unwrap();
+        let owner = generation.owner();
+        let admission = self.shared.admit_startup(&source, &generation, view)?;
+        let upload = view
+            .uploads
+            .slot_mut(owner)
+            .as_mut()
+            .ok_or(Failure::Admission("ReplicaUpReply before NodeUpAck"))?;
         if source != upload.source {
             return Err(Failure::Admission("initial upload owner changed"));
         }
@@ -536,6 +629,11 @@ impl Executor {
         for (dropped, entries) in [(false, body.replicas.0), (true, body.dropped.0)] {
             for info in entries {
                 let id = info.unit.id.guid.0;
+                if (id == FM_SERVICE_ID) != body.from_fmm {
+                    return Err(Failure::Admission(
+                        "ReplicaUpReply contains another manager's FT",
+                    ));
+                }
                 if !seen.insert(id) {
                     return Err(Failure::Admission("duplicate FT in ReplicaUpReply"));
                 }
@@ -563,7 +661,10 @@ impl Executor {
                 {
                     continue;
                 }
-                let mut single = ReplicaUp::default();
+                let mut single = ReplicaUp {
+                    from_fmm: body.from_fmm,
+                    ..ReplicaUp::default()
+                };
                 if dropped {
                     single.dropped.0.push(info);
                 } else {
@@ -577,7 +678,7 @@ impl Executor {
         if jobs.is_empty() {
             if body.last && upload.final_sent && upload.pending.is_empty() && seen.is_empty() {
                 let ticket = completed(view, Disposition::Applied)?;
-                view.initial_upload.as_mut().unwrap().complete = true;
+                view.uploads.slot_mut(owner).as_mut().unwrap().complete = true;
                 return Ok(ticket);
             }
             return completed(view, Disposition::IgnoredStale);

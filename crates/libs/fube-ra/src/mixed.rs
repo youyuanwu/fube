@@ -48,7 +48,7 @@ impl StandbyDiscovery {
         )?;
         let shared = &closed.executor.shared;
         let view = lock(&shared.view);
-        let volatile = closed.executor.startup_entities(&view)?;
+        let volatile = closed.executor.startup_entities(&view, Owner::Fm)?;
         if self.units.len() + view.entities.len() > self.settings.max_entities {
             return Err(Failure::Capacity);
         }
@@ -183,7 +183,7 @@ impl MixedDiscovery<'_> {
         let mut view = lock(&self.closed.executor.shared.view);
         let body = self.standby.take_combined_report(now, &view.entities)?;
         if let Some(report) = &body {
-            let closed = view.initial_upload.as_mut().unwrap();
+            let closed = view.uploads.fm.as_mut().unwrap();
             for info in &report.dropped.0 {
                 let id = info.unit.id.guid.0;
                 if self.volatile.contains(&id) {
@@ -257,7 +257,7 @@ impl MixedDiscovery<'_> {
         let group = self.group.take().unwrap();
         let upload = self.standby.upload.as_mut().unwrap();
         let mut view = lock(&self.closed.executor.shared.view);
-        let closed = view.initial_upload.as_mut().unwrap();
+        let closed = view.uploads.fm.as_mut().unwrap();
         self.volatile.retain(|id| {
             if closed.pending.contains(id) {
                 true

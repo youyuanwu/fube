@@ -1,13 +1,13 @@
 use super::*;
 
-fn fmm_header(number: i64) -> GenerationHeader {
+pub(super) fn fmm_header(number: i64) -> GenerationHeader {
     GenerationHeader {
         for_fm_replica: true,
         ..generation_header(number)
     }
 }
 
-async fn dual(initial: Admission, master: NodeInstance) -> (Store, Executor) {
+pub(super) async fn dual(initial: Admission, master: NodeInstance) -> (Store, Executor) {
     let store = Store::new(MemoryBackend::new(), StoreSettings::default())
         .await
         .unwrap();

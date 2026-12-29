@@ -39,7 +39,7 @@ pub struct LfumInventory {
 }
 
 pub(super) struct LfumSnapshot {
-    owner: Owner,
+    pub(super) owner: Owner,
     source: NodeInstance,
     generation: GenerationNumber,
     any_replica_found: bool,
@@ -237,7 +237,7 @@ impl GenerationState {
 }
 
 impl View {
-    fn generations_mut(&mut self, owner: Owner) -> &mut GenerationState {
+    pub(super) fn generations_mut(&mut self, owner: Owner) -> &mut GenerationState {
         match owner {
             Owner::Fm => &mut self.generations,
             Owner::Fmm => &mut self.fmm_generations,

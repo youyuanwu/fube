@@ -1152,12 +1152,16 @@ pub(super) fn transition(
             generation,
             initial,
         } => {
-            admit(source, generation, admission)?;
-            if generation.number.older_than(&admission.generation) {
-                return Ok(Transition::ignored(Disposition::IgnoredStale));
-            }
-            if !admission.owner_ready {
-                return Ok(Transition::ignored(Disposition::IgnoredNotReady));
+            // Initial jobs belong to an acknowledged startup group. The worker
+            // rechecks that manager's source and generation under the view lock.
+            if !initial {
+                admit(source, generation, admission)?;
+                if generation.number.older_than(&admission.generation) {
+                    return Ok(Transition::ignored(Disposition::IgnoredStale));
+                }
+                if !admission.owner_ready {
+                    return Ok(Transition::ignored(Disposition::IgnoredNotReady));
+                }
             }
             let body: ReplicaUp = from_slice(&work.bytes).map_err(invalid)?;
             let dropped = !body.dropped.0.is_empty();
