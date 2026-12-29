@@ -302,6 +302,15 @@ Node. This requires both survivors and a known pending rebuild. A Ready
 Idle does not vote. Once FM starts `DoReconfiguration`, this cancellation
 path no longer applies.
 
+If the [destination dies after activation during step 3](../../../docs/cluster/RustRaPort.md#r5v-destination-loss-after-activation),
+call `node_down` and save that incarnation's predecessor. Keep calling
+`drive()` until `configuration.reply` contains the Primary's successful
+reply for the pending admission epoch. The original rebuild stays
+`unknown`: the reply confirms membership history, not a live replica.
+Use the saved predecessor to explicitly remove the down Secondary with
+`reconfigure_partition`, wait for completion, then repeat steps 2 and 3.
+Without the matching reply, removal and restart stay blocked.
+
 If the [rebuilt Secondary fails after step 3 completes](../../../docs/cluster/RustRaPort.md#r5p-loss-of-a-rebuilt-secondary),
 call `node_down` and repeat all three steps with new operation IDs. Save
 the **new** predecessor for this failure. The previous replica no longer

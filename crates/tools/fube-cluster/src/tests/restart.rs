@@ -875,6 +875,267 @@ async fn lost_rebuild_idle(phase: IdleLoss) {
 }
 
 #[tokio::test]
+async fn sqlite_ra_lost_admission_replays_completion_without_reviving_the_destination() {
+    lost_admission(false).await;
+}
+
+#[tokio::test]
+async fn sqlite_ra_lost_admission_waits_for_final_primary_configuration() {
+    lost_admission(true).await;
+}
+
+async fn lost_admission(hold_final_rap: bool) {
+    let fixture = Fixture::new("sqlite-ra-lost-admission");
+    let mut config = fixture.config();
+    config.profile = ServiceProfile::Stateful {
+        target: 3,
+        minimum: 2,
+    };
+    config.app = support::binary("hosting-local-app", "FUBE_CLUSTER_STATEFUL_APP");
+    let mut cluster = Cluster::new(config).unwrap();
+    cluster.start_with_ra_store().await.unwrap();
+    let mut release = None;
+    let result = peer_idle_catch(Box::pin(async {
+        let partition = cluster.children[0].launch.partition.clone();
+        let budget = Duration::from_secs(30);
+        cluster.create_partition("create", &partition, 1).await?;
+        cluster.wait_operation("create", budget).await?;
+        let writer = cluster.ledger.placements[0].endpoint.clone().unwrap();
+        until(&mut cluster, |_| {
+            data_contact(&writer, b"read\n").starts_with("OK ")
+        })
+        .await;
+        assert!(data_contact(&writer, b"write\n").contains("committed=1"));
+        let original = replica_ref(&cluster.ledger, 2);
+        cluster.kill_node("kill", 3).await?;
+        cluster.node_down(3).await?;
+        cluster
+            .reconfigure_partition("remove", &partition, original.clone())
+            .await?;
+        cluster.wait_operation("remove", budget).await?;
+        let base = cluster.ledger.current_membership()?;
+        cluster.prepare_ra_restart(3).await?;
+        cluster.restart_node_infrastructure(3).await?;
+        cluster
+            .rebuild_replica("build", &partition, original.clone(), 3)
+            .await?;
+        let held = if hold_final_rap {
+            let built = hold_peer_loss_incoming(&mut cluster, 0, "AddReplicaReply", budget).await?;
+            let work = cluster.ledger.placements[0]
+                .profile
+                .as_ref()
+                .unwrap()
+                .runtime_root
+                .join("deployment/HostingLocalStatefulApp_App1/work");
+            fs::write(
+                work.join("local-current-configuration.block"),
+                b"hold admission",
+            )
+            .map_err(err)?;
+            release = Some(work.join("local-current-configuration.release"));
+            cluster.receive_message(0, built).await?;
+            until(&mut cluster, |c| {
+                work.join("local-current-configuration.held").exists()
+                    && c.status()["nodes"][0]["retained_work"]["local_replica"]["configuration"]
+                        ["stage"]
+                        == "End"
+            })
+            .await;
+            None
+        } else {
+            Some(hold_peer_loss_incoming(&mut cluster, 0, "DoReconfigurationReply", budget).await?)
+        };
+        let admission = cluster
+            .ledger
+            .repair
+            .as_ref()
+            .unwrap()
+            .configuration
+            .as_ref()
+            .unwrap()
+            .body
+            .clone();
+        assert_eq!(admission.configuration.unit.previous, base.unit.current);
+        let lost = replica_ref(&cluster.ledger, 2);
+        let failed = cluster.children[2].launch.node.clone();
+        cluster.kill_node("kill-admitting", 3).await?;
+        cluster.node_down(3).await?;
+        assert!(cluster.cancel_rebuild("cancel", "build").await.is_err());
+        assert!(cluster.prepare_ra_restart(3).await.is_err());
+        assert!(cluster
+            .reconfigure_partition("early", &partition, lost.clone())
+            .await
+            .is_err());
+        let record = cluster
+            .ledger
+            .catalog
+            .replica(&base.unit.id, &failed)
+            .unwrap();
+        assert!(!record.description.up && record.flags.pending_remove);
+        assert_eq!(record.description.state, NativeReplicaState::Dropped);
+        let held = match held {
+            Some(held) => held,
+            None => {
+                assert!(cluster
+                    .ledger
+                    .repair
+                    .as_ref()
+                    .unwrap()
+                    .configuration
+                    .as_ref()
+                    .unwrap()
+                    .reply
+                    .is_none());
+                fs::write(release.as_ref().unwrap(), b"finish admission").map_err(err)?;
+                hold_peer_loss_incoming(&mut cluster, 0, "DoReconfigurationReply", budget).await?
+            }
+        };
+        let (completed, _) = decode_do_reconfiguration_reply(&held.message).map_err(err)?;
+        assert_eq!(
+            completed.unit.current.configuration,
+            base.unit.current.configuration + 1
+        );
+        let now = Instant::now() + Duration::from_secs(11);
+        for case in 0..4 {
+            let mut missing = cluster.ledger.clone();
+            match case {
+                0 => missing.placements[1].link_alive = false,
+                1 => missing.placements[1].incarnation += 1,
+                2 => missing.placements[2].node_down = None,
+                _ => missing
+                    .catalog
+                    .edit_replica(&base.unit.id, &failed, |r| r.flags.pending_remove = false)?,
+            }
+            assert!(missing.configuration_retry(now).is_none());
+            missing.configuration_reply(0, completed.clone())?;
+            assert!(missing
+                .repair
+                .unwrap()
+                .configuration
+                .unwrap()
+                .reply
+                .is_none());
+        }
+        cluster.ledger.configuration_reply(1, completed.clone())?;
+        let mut stale = completed.clone();
+        stale
+            .replicas
+            .0
+            .iter_mut()
+            .find(|r| r.node == failed)
+            .unwrap()
+            .instance -= 1;
+        cluster.ledger.configuration_reply(0, stale)?;
+        if hold_final_rap {
+            cluster.receive_message(0, held).await?;
+        } else {
+            drop(held);
+            let retry = cluster
+                .ledger
+                .configuration_retry(now)
+                .ok_or("missing admission replay")?;
+            assert_eq!(retry, admission);
+            cluster.send_configuration(&retry).await?;
+        }
+        until(&mut cluster, |c| {
+            c.ledger
+                .repair
+                .as_ref()
+                .unwrap()
+                .configuration
+                .as_ref()
+                .unwrap()
+                .reply
+                .is_some()
+        })
+        .await;
+        assert_eq!(cluster.ledger.result("build")["state"], "unknown");
+        assert_eq!(cluster.ledger.placements[2].observed, Observed::Down);
+        let current = cluster.ledger.current_membership()?;
+        assert_eq!(current.unit, completed.unit);
+        assert_eq!(current.replicas.0.len(), 3);
+        let down = current
+            .replicas
+            .0
+            .iter()
+            .find(|r| r.node == failed)
+            .unwrap();
+        assert!(!down.up && down.current_role == NativeReplicaRole::Secondary);
+        assert_eq!(down.state, NativeReplicaState::Dropped);
+        assert!(cluster
+            .ledger
+            .configuration_retry(now + Duration::from_secs(11))
+            .is_none());
+        cluster.ledger.configuration_reply(0, completed.clone())?;
+        assert_eq!(cluster.ledger.current_membership()?, current);
+        assert!(
+            cluster
+                .ledger
+                .catalog
+                .replica(&base.unit.id, &failed)
+                .unwrap()
+                .flags
+                .pending_remove
+        );
+        assert!(cluster.prepare_ra_restart(3).await.is_err());
+        assert!(cluster
+            .reconfigure_partition("stale", &partition, original)
+            .await
+            .is_err());
+        cluster
+            .reconfigure_partition("remove-again", &partition, lost.clone())
+            .await?;
+        cluster.wait_operation("remove-again", budget).await?;
+        let survivors = cluster.ledger.current_membership()?;
+        assert!(
+            !cluster
+                .ledger
+                .catalog
+                .replica(&base.unit.id, &failed)
+                .unwrap()
+                .flags
+                .pending_remove
+        );
+        assert_eq!(
+            survivors.unit.current.configuration,
+            completed.unit.current.configuration + 1
+        );
+        assert_eq!(
+            survivors.unit.current.data_loss,
+            base.unit.current.data_loss
+        );
+        assert_eq!(survivors.replicas.0.len(), 2);
+        assert!(data_contact(&writer, b"write 2\n").contains("committed=2"));
+        let model = cluster.prepare_ra_restart(3).await?;
+        let (slot, deleted) = model.inspect_volatile_tombstone().map_err(err)?.unwrap();
+        assert_eq!(slot.unit, completed.unit);
+        assert!(!deleted && slot.replica.id == lost.replica);
+        cluster.restart_node_infrastructure(3).await?;
+        assert_eq!(cluster.ledger.current_membership()?, survivors);
+        cluster
+            .rebuild_replica("again", &partition, lost, 3)
+            .await?;
+        cluster.wait_operation("again", budget).await?;
+        assert_eq!(cluster.ledger.result("build")["state"], "unknown");
+        assert!(data_contact(&writer, b"write 3\n").contains("committed=3"));
+        until(&mut cluster, |c| {
+            c.status()["nodes"][2]["retained_work"]["app_observation"]["idle_data"]["provider"]
+                ["last"]
+                == 3
+        })
+        .await;
+        Ok::<(), String>(())
+    }))
+    .await;
+    if let Some(path) = release {
+        let _ = fs::write(path, b"release");
+    }
+    let cleanup = cluster.shutdown().await;
+    result.unwrap().unwrap();
+    assert_eq!(cleanup["clean"], true, "{cleanup}");
+}
+
+#[tokio::test]
 async fn sqlite_ra_rejoined_node_can_fail_again_before_explicit_rebuild() {
     for lost in [0, 2] {
         let node = (lost + 1) as u8;

@@ -161,6 +161,34 @@ impl ReplicaRepair {
             && self.idle_description() == Some(&body.replica)
     }
 
+    fn pending_admission(&self, idle: &AddInstance) -> Option<&Configuration> {
+        let config = self.configuration.as_ref()?;
+        let request = &config.body.configuration;
+        let mut unit = idle.unit.clone();
+        unit.previous = unit.current;
+        unit.current.configuration = unit.current.configuration.checked_add(1)?;
+        let mut expected = idle.replica.clone();
+        expected.previous_role = NativeReplicaRole::Idle;
+        expected.current_role = NativeReplicaRole::Secondary;
+        if config.unknown
+            || config.reply.is_some()
+            || self.build.cancelled
+            || self.base.as_ref()?.reply.as_ref()?.unit != idle.unit
+            || self.build.body.unit != idle.unit
+            || self.build.body.service != idle.service
+            || self.idle_description()? != &idle.replica
+            || idle.replica.current_role != NativeReplicaRole::Idle
+            || idle.replica.state != NativeReplicaState::Ready
+            || request.service != idle.service
+            || request.unit != unit
+            || request.replicas.0.len() != 3
+            || !request.replicas.0.contains(&expected)
+        {
+            return None;
+        }
+        Some(request)
+    }
+
     fn has_current_idle(&self, catalog: &crate::model::Catalog) -> bool {
         let Some(expected) = self.idle_description() else {
             return false;
@@ -4929,6 +4957,7 @@ impl Ledger {
 
     fn repair_configuration_reply(&mut self, index: usize, body: ConfigurationReply) -> Result<()> {
         let live = self.repair_members_live();
+        let loss = self.fenced_admission_loss();
         let primary = self.primary_index();
         let repair = self.repair.as_mut().expect("repair");
         let config = repair.configuration.as_mut().expect("repair configuration");
@@ -4939,8 +4968,7 @@ impl Ledger {
             r.previous_role = NativeReplicaRole::None;
         }
         if index != primary
-            || !live
-            || repair.unknown
+            || ((!live || repair.unknown) && loss.is_none())
             || config.reply.is_some()
             || body.error != 0
             || body.unit != expected.unit
@@ -4948,7 +4976,29 @@ impl Ledger {
         {
             return Ok(());
         }
+        if let Some(failure) = loss {
+            // The exact final reply establishes the member's historical role
+            // and epoch. NodeDown still owns its present availability.
+            let failure = &mut self.node_failures[failure];
+            let replica = expected
+                .replicas
+                .0
+                .iter_mut()
+                .find(|r| r.node == failure.receipt.node)
+                .ok_or("missing interrupted admission destination")?;
+            failure.body = Some(AddInstance {
+                unit: expected.unit.clone(),
+                service: expected.service.clone(),
+                replica: replica.clone(),
+            });
+            replica.up = false;
+            replica.state = NativeReplicaState::Dropped;
+            self.placements[failure.index].restart_inventory = None;
+        }
         for p in &mut self.placements {
+            if loss.is_some() && p.launch.node == repair.build.body.replica.node {
+                continue;
+            }
             if !body.replicas.0.iter().any(|r| r.node == p.launch.node) {
                 continue;
             }
@@ -4971,11 +5021,7 @@ impl Ledger {
                 p.restart_inventory = None;
             }
         }
-        self.catalog.apply_configuration(&Configuration {
-            unit: body.unit.clone(),
-            service: expected.service.clone(),
-            replicas: body.replicas.clone(),
-        })?;
+        self.catalog.apply_configuration(&expected)?;
         config.reply = Some(body);
         if self.placements.iter().all(|p| !p.loss_reported)
             && expected.replicas.0.len() == self.placements.len()
@@ -5675,10 +5721,13 @@ impl Ledger {
         Ok(())
     }
     pub fn configuration_retry(&mut self, now: Instant) -> Option<DoReconfiguration> {
+        if self.repair.as_ref().is_some_and(|r| r.unknown) && self.fenced_admission_loss().is_none()
+        {
+            return None;
+        }
         if let Some(repair) = &mut self.repair {
             let config = repair.configuration.as_mut().or(repair.removal.as_mut())?;
-            if repair.unknown
-                || config.unknown
+            if config.unknown
                 || config.reply.is_some()
                 || !action_retry_due(config.started, config.last, now)
             {
@@ -6080,6 +6129,18 @@ impl Ledger {
             service: swap.body.configuration.service.clone(),
             replicas: body.replicas.clone(),
         })?;
+        if same_primary_node_down {
+            for removed in swap.body.configuration.replicas.0.iter().filter(|r| {
+                !r.up
+                    && r.previous_role == NativeReplicaRole::Secondary
+                    && r.current_role == NativeReplicaRole::None
+            }) {
+                self.catalog
+                    .edit_replica(&body.unit.id, &removed.node, |r| {
+                        r.flags.pending_remove = false;
+                    })?;
+            }
+        }
         swap.reply = Some(body);
         Ok(())
     }

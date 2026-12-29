@@ -596,6 +596,30 @@ impl Ledger {
                     record.flags.to_be_dropped_by_fm = true;
                 })?;
         }
+        // After admission starts the destination belongs to the proposed CC,
+        // not the Idle cancellation path. Keep its role until the Primary
+        // confirms the configuration, but never count it as up again.
+        if let Some(body) = failure.body.as_ref().filter(|body| {
+            placement.restart_inventory.is_some()
+                && affects_membership == Some(true)
+                && self.repair.as_ref().is_some_and(|repair| {
+                    !repair.unknown
+                        && repair.pending_admission(body).is_some_and(|request| {
+                            self.catalog
+                                .replica(&body.unit.id, &body.replica.node)
+                                .is_some_and(|record| {
+                                    request.replicas.0.contains(&record.description)
+                                })
+                        })
+                })
+        }) {
+            self.catalog
+                .edit_replica(&body.unit.id, &body.replica.node, |record| {
+                    record.description.up = false;
+                    record.description.state = NativeReplicaState::Dropped;
+                    record.flags.pending_remove = true;
+                })?;
+        }
         self.node_failures.push(failure);
         for operation in operations.into_iter().flatten() {
             self.complete(
@@ -620,6 +644,67 @@ impl Ledger {
             repair.unknown = true;
         }
         Ok(None)
+    }
+
+    // The failed build operation stays unknown. Only the original admission
+    // can still complete, with the exact two surviving sessions.
+    pub(super) fn fenced_admission_loss(&self) -> Option<usize> {
+        let repair = self.repair.as_ref()?;
+        let index = self.repair_destination_index()?;
+        let target = &self.placements[index];
+        let inventory = target.restart_inventory.as_ref()?;
+        let survivors = inventory.survivors.as_deref()?;
+        let receipt = target.node_down.as_ref()?;
+        let failure = self
+            .node_failures
+            .iter()
+            .rposition(|f| f.index == index && &f.receipt == receipt && f.replacement.is_none())?;
+        let idle = self.node_failures[failure].body.as_ref()?;
+        let request = repair.pending_admission(idle)?;
+        let current = self.current_membership().ok()?;
+        let record = self.catalog.replica(&idle.unit.id, &receipt.node)?;
+        let mut dropped = request
+            .replicas
+            .0
+            .iter()
+            .find(|r| r.node == receipt.node)?
+            .clone();
+        dropped.up = false;
+        dropped.state = NativeReplicaState::Dropped;
+        if !target.launch.profile.configured_inventory()
+            || !inventory.peers_bound
+            || inventory.catalog_node != receipt.node
+            || receipt.node != idle.replica.node
+            || target.link_alive
+            || target.observed != Observed::Down
+            || repair.profile.as_ref()? != target.profile.as_ref()?
+            || self.generation_pending()
+            || survivors.unit != idle.unit
+            || survivors.service != idle.service
+            || !self.healthy_transfer_members(&survivors.replicas.0)
+            || current.unit != request.unit
+            || current.service != request.service
+            || current.replicas.0.len() != 3
+            || !record.flags.pending_remove
+            || record.flags.deleted
+            || record.description != dropped
+            || survivors.replicas.0.iter().any(|member| {
+                let mut expected = member.clone();
+                expected.previous_role = member.current_role;
+                !request.replicas.0.contains(&expected)
+                    || !current.replicas.0.contains(&expected)
+                    || !self.placements.iter().any(|p| {
+                        p.launch.node == member.node
+                            && p.replica == member.id
+                            && p.incarnation == member.instance
+                            && p.observed_unit.as_ref() == Some(&survivors.unit)
+                            && p.observed_replica.as_ref() == Some(member)
+                    })
+            })
+        {
+            return None;
+        }
+        Some(failure)
     }
 
     pub(super) fn fenced_restart_idle(&self) -> Result<usize> {
