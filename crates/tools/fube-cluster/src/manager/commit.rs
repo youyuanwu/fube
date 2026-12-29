@@ -25,6 +25,7 @@ type UpdateWork<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 enum ActionOutcome {
     Complete,
     ReplyRetired,
+    AdmissionFenced,
 }
 
 pub(crate) struct Action {
@@ -50,6 +51,17 @@ impl Action {
             started: false,
             lose_link_on_error: true,
         })
+    }
+
+    pub(super) fn guard_admission(mut self, live: impl FnOnce() -> bool + Send + 'static) -> Self {
+        let send = self.work;
+        self.work = Box::pin(async move {
+            if !live() {
+                return Ok(ActionOutcome::AdmissionFenced);
+            }
+            send.await
+        });
+        self
     }
 
     pub(super) fn owned(
@@ -160,6 +172,8 @@ pub(super) struct CommitQueue {
     pub(super) store_failed: bool,
     pub(super) reply_failed: bool,
     #[cfg(test)]
+    interrupt_before_send: bool,
+    #[cfg(test)]
     lost_restart_acks: Option<(
         usize,
         VecDeque<Bootstrap>,
@@ -184,6 +198,8 @@ impl CommitQueue {
             error: None,
             store_failed: false,
             reply_failed: false,
+            #[cfg(test)]
+            interrupt_before_send: false,
             #[cfg(test)]
             lost_restart_acks: None,
         }
@@ -361,6 +377,10 @@ impl CommitQueue {
         }
         while let Some(action) = self.actions.front_mut() {
             #[cfg(test)]
+            if std::mem::take(&mut self.interrupt_before_send) {
+                return Err("interrupted after commit before send".into());
+            }
+            #[cfg(test)]
             if let Some((index, phases, observed)) = &mut self.lost_restart_acks {
                 let phase = &ledger.placements[action.index].bootstrap;
                 if action.index == *index && phases.front() == Some(phase) {
@@ -376,6 +396,10 @@ impl CommitQueue {
             let index = action.index;
             let lose_link = action.lose_link_on_error;
             self.actions.pop_front();
+            if matches!(result, Ok(ActionOutcome::AdmissionFenced)) {
+                ledger.fence_restart_build();
+                continue;
+            }
             if matches!(result, Ok(ActionOutcome::ReplyRetired)) {
                 let error = format!(
                     "FM Node {} original reply invocation retired after commit",
@@ -527,6 +551,12 @@ async fn stage<T: StoreData + Clone + PartialEq>(
 }
 
 impl Manager {
+    #[cfg(test)]
+    pub(crate) fn interrupt_before_send(&mut self) {
+        assert!(!self.commits.busy());
+        self.commits.interrupt_before_send = true;
+    }
+
     #[cfg(test)]
     pub(crate) fn lose_restart_acks(
         &mut self,

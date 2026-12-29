@@ -326,6 +326,12 @@ Idle and its replication endpoint, but the Idle is not a voter. Do not
 report the destination down or cancel the build on the basis of a
 survivor loss.
 
+If a survivor app exits [after FM commits admission but before it sends
+`DoReconfiguration`](../../../docs/cluster/RustRaPort.md#r5at-survivor-loss-before-admission-send),
+FM keeps the committed epoch but withholds the queued request. Both the
+configuration and rebuild are `unknown`. The catalog's proposed Secondary
+role is not proof that the destination left its Ready Idle role.
+
 If the [rejoined Node exits before rebuild](../../../docs/cluster/RustRaPort.md#r5o-loss-after-rejoin-before-rebuild),
 call `node_down` for that incarnation, then repeat step 2 with a new
 operation ID. Do not repeat `reconfigure_partition` or use

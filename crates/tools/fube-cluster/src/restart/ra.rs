@@ -225,6 +225,32 @@ impl Manager {
         self.check_bound_survivors(index, |i| self.verify_survivor_app(i))
     }
 
+    pub(crate) fn admission_survivors_live(
+        &self,
+        index: usize,
+    ) -> impl FnOnce() -> bool + Send + 'static {
+        // FM serializes changes to the bindings, but links and apps can exit during commit.
+        let mut owners = Vec::with_capacity(2);
+        let bound = self.check_bound_survivors(index, |i| {
+            self.verify_survivor_app(i)?;
+            let child = &self.children[i];
+            let link = child.link.clone().ok_or("missing survivor link")?;
+            let profile = self.ledger.placements[i]
+                .profile
+                .clone()
+                .ok_or("missing survivor profile")?;
+            owners.push((link, child.node_pid, profile));
+            Ok(())
+        });
+        move || {
+            bound.is_ok()
+                && owners.len() == 2
+                && owners.iter().all(|(link, pid, profile)| {
+                    link.is_live() && profile.observe_live(*pid).is_ok()
+                })
+        }
+    }
+
     fn check_bound_survivors(
         &self,
         index: usize,

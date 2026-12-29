@@ -1909,11 +1909,15 @@ impl Manager {
             .get(index)
             .ok_or("missing original Primary owner")?;
         let link = child.link.as_ref().ok_or("missing original Primary link")?;
-        Action::send(
+        let send = Action::send(
             index,
             link,
             NodeRequest::do_reconfiguration(body, &child.generation())?,
-        )
+        )?;
+        Ok(match ledger.restart_admission_target(body) {
+            Some(destination) => send.guard_admission(self.admission_survivors_live(destination)),
+            None => send,
+        })
     }
     pub(crate) async fn send_configuration(&mut self, body: &DoReconfiguration) -> Result<()> {
         self.update(

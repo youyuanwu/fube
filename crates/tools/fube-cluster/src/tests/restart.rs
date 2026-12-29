@@ -1319,6 +1319,126 @@ async fn survivor_exit_during_rebuild(survivor: usize, phase: IdleLoss) {
 }
 
 #[tokio::test]
+async fn sqlite_ra_primary_exit_after_admission_commit_blocks_first_send() {
+    survivor_exit_before_admission_send(0).await;
+}
+
+#[tokio::test]
+async fn sqlite_ra_secondary_exit_after_admission_commit_blocks_first_send() {
+    survivor_exit_before_admission_send(1).await;
+}
+
+async fn survivor_exit_before_admission_send(survivor: usize) {
+    let fixture = Fixture::new("sqlite-ra-admission-send");
+    let mut config = fixture.config();
+    config.profile = ServiceProfile::Stateful {
+        target: 3,
+        minimum: 2,
+    };
+    config.app = support::binary("hosting-local-app", "FUBE_CLUSTER_STATEFUL_APP");
+    let mut cluster = Cluster::new(config).unwrap();
+    cluster.start_with_ra_store().await.unwrap();
+    let result = peer_idle_catch(Box::pin(async {
+        let (reserved, predecessor) = prepare_secondary_restart(&mut cluster).await?;
+        let partition = cluster.children[0].launch.partition.clone();
+        let restart = || command("rejoin", "restart-node", Some(3));
+        let completed_restart = cluster.execute(restart()).await?;
+        let previous = cluster.ledger.current_membership()?;
+        cluster
+            .rebuild_replica("build", &partition, predecessor.clone(), 3)
+            .await?;
+        let incoming =
+            hold_peer_loss_incoming(&mut cluster, 0, "AddReplicaReply", Duration::from_secs(15))
+                .await?;
+        cluster.receive_message(0, incoming).await?;
+        let ready = cluster
+            .ledger
+            .repair
+            .as_ref()
+            .unwrap()
+            .build
+            .reply
+            .clone()
+            .unwrap();
+        assert_eq!(ready.replica.node, reserved);
+        cluster.manager.interrupt_before_send();
+        assert_eq!(
+            cluster.advance_repair().await.unwrap_err(),
+            "interrupted after commit before send"
+        );
+        assert!(cluster.manager.check_update_admission().is_err());
+        let admission = cluster
+            .ledger
+            .repair
+            .as_ref()
+            .unwrap()
+            .configuration
+            .as_ref()
+            .unwrap()
+            .body
+            .clone();
+        let committed = cluster.ledger.current_membership()?;
+        assert_eq!(committed, admission.configuration);
+        assert_eq!(committed.unit.previous, previous.unit.current);
+        assert_eq!(
+            committed.unit.current.configuration,
+            previous.unit.current.configuration + 1
+        );
+
+        let pid = cluster.ledger.placements[survivor]
+            .profile
+            .as_ref()
+            .unwrap()
+            .app_pid;
+        let mut node = quorum::PausedProcess::pause(cluster.children[survivor].node_pid).await?;
+        quorum::PausedProcess::pause(pid).await?.kill()?;
+        observe_without_fm_scan(&cluster, |_| crate::restart::group_stopped(pid).unwrap()).await?;
+        until(&mut cluster, |c| c.manager.check_update_admission().is_ok()).await;
+        let lost = &cluster.ledger.placements[survivor];
+        assert!(lost.link_alive && !lost.loss_reported);
+        assert_eq!(lost.observed, Observed::Running);
+        let unknown = cluster.ledger.result("build");
+        assert_eq!(unknown["state"], "unknown", "{unknown}");
+        assert_eq!(cluster.ledger.configuration_status()["state"], "unknown");
+        assert!(cluster
+            .ledger
+            .configuration_retry(Instant::now() + Duration::from_secs(11))
+            .is_none());
+        cluster
+            .ledger
+            .configuration_reply(0, completed(&admission))?;
+        assert_eq!(cluster.ledger.current_membership()?, committed);
+        let repair = cluster.ledger.repair.as_ref().unwrap();
+        assert_eq!(repair.build.reply.as_ref(), Some(&ready));
+        assert!(repair.configuration.as_ref().unwrap().reply.is_none());
+        assert_eq!(
+            cluster.ledger.placements[2].observed_replica.as_ref(),
+            Some(&ready.replica)
+        );
+        assert_eq!(
+            cluster
+                .rebuild_replica("build", &partition, predecessor, 3)
+                .await?,
+            unknown
+        );
+        assert!(cluster.cancel_rebuild("cancel", "build").await.is_err());
+        node.resume()?;
+        until(&mut cluster, |c| {
+            c.ledger.placements[survivor].loss_reported
+        })
+        .await;
+        assert_eq!(cluster.ledger.result("build"), unknown);
+        assert_eq!(cluster.execute(restart()).await?, completed_restart);
+        assert_eq!(cluster.ledger.current_membership()?.unit, committed.unit);
+        Ok::<(), String>(())
+    }))
+    .await;
+    let cleanup = cluster.shutdown().await;
+    result.unwrap().unwrap();
+    assert_eq!(cleanup["clean"], true, "{cleanup}");
+}
+
+#[tokio::test]
 async fn sqlite_ra_lost_idle_requires_primary_removal_before_another_copy() {
     lost_rebuild_idle(IdleLoss::Copying).await;
 }

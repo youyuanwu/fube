@@ -745,6 +745,18 @@ impl Ledger {
         {
             return None;
         }
+        self.restart_repair_destination()
+    }
+
+    pub(crate) fn restart_admission_target(&self, body: &DoReconfiguration) -> Option<usize> {
+        let admission = self.repair.as_ref()?.configuration.as_ref()?;
+        if admission.reply.is_some() || &admission.body != body {
+            return None;
+        }
+        self.restart_repair_destination()
+    }
+
+    fn restart_repair_destination(&self) -> Option<usize> {
         let index = self.repair_destination_index()?;
         let target = &self.placements[index];
         (target.launch.profile.configured_inventory()
@@ -755,10 +767,11 @@ impl Ledger {
 
     pub(crate) fn fence_restart_build(&mut self) {
         // App loss can precede the Node's drop report. Fence only the build.
-        self.repair
-            .as_mut()
-            .expect("unadmitted restart Idle")
-            .unknown = true;
+        let repair = self.repair.as_mut().expect("restart build");
+        repair.unknown = true;
+        if let Some(admission) = &mut repair.configuration {
+            admission.unknown = true;
+        }
         self.refresh_scenario_operations();
     }
 
