@@ -173,7 +173,8 @@ advances the epoch through ordinary DoReconfiguration, real GetLSN and RAP
 in that declared-data-loss Catchup stage; it is not an FM approval or a
 pre-declaration `DatalossReport`. The scenario manager receives
 [RA reports](RustRaPort.md#r4b-phase-1-data-loss-reporting) without replying
-or starting recovery.
+or starting recovery. [Multi-survivor recovery after a report](RustRaPort.md#r4d-multiple-survivors-after-declared-loss)
+is qualified separately in the RA model, not enabled by this control.
 
 Successful callback/reconciliation is distinct from restored write quorum.
 Minimums above one still deny writes with only the survivor. Explicit Node

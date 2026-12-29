@@ -3590,13 +3590,21 @@ async fn open_peer_request(
     peers: Vec<NodeInstance>,
     request: CreateReplica,
 ) -> CreateReplica {
+    open_peer_request_at(executor, peers, request, "127.0.0.1:12345").await
+}
+async fn open_peer_request_at(
+    executor: &Executor,
+    peers: Vec<NodeInstance>,
+    request: CreateReplica,
+    endpoint: &str,
+) -> CreateReplica {
     executor.bind_peers(peers).unwrap();
     run(executor, peer_create(request.clone())).await;
     effects(executor);
     registered(executor, &request.replica.0, state(executor).open_token).await;
     let mut completion = complete(&state(executor).body, 0);
     completion.replica.service_endpoint.clear();
-    completion.replica.replication_endpoint = "127.0.0.1:12345".into();
+    completion.replica.replication_endpoint = endpoint.into();
     run(executor, Command::CompleteOpen(Box::new(completion))).await;
     assert!(matches!(
         effects(executor).as_slice(),
@@ -7662,6 +7670,16 @@ async fn configured_survivor_activation(
     minimum: i32,
     nodes: i32,
 ) -> Activate {
+    configured_survivor_with_history(executor, target, minimum, nodes, 0).await
+}
+
+async fn configured_survivor_with_history(
+    executor: &Executor,
+    target: i32,
+    minimum: i32,
+    nodes: i32,
+    catchup_lsn: i64,
+) -> Activate {
     let peers: Vec<_> = std::iter::once(peer_source())
         .chain((0..nodes - 2).map(|i| NodeInstance {
             id: [20 + i as u8; 16],
@@ -7669,6 +7687,7 @@ async fn configured_survivor_activation(
         }))
         .collect();
     let mut request = peer_request();
+    request.deactivation.catchup_lsn = catchup_lsn;
     request.replica.0.service.target = target;
     request.replica.0.service.minimum = minimum;
     request.replica.0.unit.target = target;

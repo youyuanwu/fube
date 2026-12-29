@@ -1,6 +1,9 @@
 //! FailoverUnit.cpp:2968-3089,3470-3484,3774,4138-4151.
 use super::*;
 
+#[path = "data_loss/survivors.rs"]
+mod survivors;
+
 fn resolved(intent: &Configuration, closed: bool) -> Command {
     let member = &intent.replicas.0[2];
     let mut reply = GetLsnReply::default();

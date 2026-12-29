@@ -170,7 +170,7 @@ fn forced_deactivation(
         {
             return Err(Failure::Admission("not a failover Secondary"));
         }
-        validate_failover(&intent, current)?;
+        data_loss::validate_peer(&intent, current, source)?;
     } else {
         validate(&intent, current)?;
     }
@@ -606,6 +606,9 @@ fn progress_query(
                 || request.unit.target != membership.unit.target
                 || request.unit.minimum != membership.unit.minimum
                 || !(failover_epoch(&request.unit, membership, retain_pc, false)
+                    || (!retain_pc
+                        && !returning
+                        && data_loss::refresh_query(current, membership, source, &request))
                     || (membership.replicas.0.len() == membership.service.target as usize
                         && membership.service.minimum < membership.service.target
                         && failover_epoch(&request.unit, membership, retain_pc, true)))
@@ -830,7 +833,7 @@ fn progress_query(
             {
                 return Ok(Some(Transition::ignored(Disposition::IgnoredStale)));
             }
-            validate_failover(&body.configuration, current)?;
+            data_loss::validate_peer(&body.configuration, current, source)?;
             if body.force
                 || body.configuration.unit != query.request.unit
                 || *source != query.source
@@ -1399,17 +1402,19 @@ fn advance_get_lsn(state: &mut EntityState, config: &NativeConfig) -> Result<()>
         }
         data_loss::Quorum::Ready => {}
     }
-    let Some(latest) = progress
+    let latest = progress
         .iter()
         .filter(|(r, h)| r.last_lsn >= h.catchup_lsn)
-        .map(|(_, h)| (h.epoch.data_loss, h.epoch.configuration & !0xffff_ffff))
-        .max()
-    else {
+        .map(|(_, h)| h.epoch.primary())
+        .max_by_key(|epoch| (epoch.data_loss, epoch.configuration));
+    if latest.is_none() && swap.body.unit.current.data_loss == swap.body.unit.previous.data_loss {
         return Ok(());
-    };
+    }
+    // After declared loss, no survivor may have completed its old catch-up.
+    // In that case compare all known LSNs rather than waiting forever.
     let eligible: Vec<_> = progress
         .iter()
-        .filter(|(_, h)| (h.epoch.data_loss, h.epoch.configuration & !0xffff_ffff) >= latest)
+        .filter(|(_, h)| latest.is_none_or(|epoch| !h.epoch.primary().older_than(epoch)))
         .collect();
     let highest = eligible
         .iter()
@@ -2018,7 +2023,8 @@ pub(super) fn transition(
                 return stale();
             }
             let changed = body.error == STATE_CHANGED_ON_DATA_LOSS
-                && cold_data_loss(&swap.intent)
+                && swap.failover
+                && swap.intent.unit.current.data_loss > swap.intent.unit.previous.data_loss
                 && swap.stage == SwapStage::Catchup;
             state.swap.as_mut().expect("swap").error = if changed { 0 } else { body.error };
             if body.error != 0 && !changed {
@@ -2065,6 +2071,23 @@ pub(super) fn transition(
                         state.primary_deactivation = Some((body.unit.current, body.local.last_lsn));
                     }
                     let s = state.swap.as_mut().expect("swap");
+                    if changed {
+                        // OnDataLoss replaced the Primary's state. Even a
+                        // caught-up Secondary now needs a fresh build.
+                        s.restarting = s
+                            .body
+                            .replicas
+                            .0
+                            .iter()
+                            .filter(|r| {
+                                r.node != admission.local_node
+                                    && r.up
+                                    && r.state == NativeReplicaState::Ready
+                                    && (r.previous_role.is_active() || r.current_role.is_active())
+                            })
+                            .map(|r| r.node.clone())
+                            .collect();
+                    }
                     if swap.failover || cancelled_return {
                         s.stage = SwapStage::Deactivate;
                         finish_deactivation(s);
