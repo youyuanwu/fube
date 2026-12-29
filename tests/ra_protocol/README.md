@@ -36,7 +36,13 @@ not the complete production C++ RA classes, KTL/PAL qualification, a native
 handler trace test, or interoperability with the SF 11.8.121.4 qualification
 binaries. Neither runtime nor Federation compatibility follows from it.
 
-The C++ producer independently constructs expected values and emits 182 inputs.
+The C++ producer independently constructs expected values and emits 213 inputs.
+The R6 gate adds 13 action headers, two bodyless messages (`ServiceBusy`
+and FMM `GenerationUpdate`) and default/rich values for eight bodies.
+Application and Fabric cancellations reuse their respective request and
+reply shapes. The native reader rejects eight additional truncated bodies.
+The client fault pair is not counted as RA-FM traffic. The partition
+notification comparison does not imply that native FM handles the message.
 `DatalossReport` adds a native action header and source-extracted priority
 and actor checks. Both owners reuse the default and rich
 `ConfigurationMessageBody` fixtures; Rust rejects cross-action decoding
@@ -58,8 +64,8 @@ Healthy three-member admission adds three-element-vector cases for
 DoReconfiguration, Activate and DoReconfigurationReply. A separately initialized
 third descriptor is appended to the rich native/Rust bodies; these are synthetic
 codec fixtures, not a native handler trace or live membership proof.
-The maintained gate covers 85 types/257 fields, 186 bundle files and 57 actual
-native truncation rejections, retaining the prior 179-case and 173-case failover gates,
+The maintained gate covers 93 types/280 fields, 217 bundle files and 65 actual
+native truncation rejections, retaining the prior 182-case, 179-case and 173-case failover gates,
 172-case three-member gate
 and all prior 169 LFUM cases.
 Live-session LFUM adds empty/rich/deleted-only metadata bodies, a bodyless
@@ -355,8 +361,8 @@ execute native generation algorithms.
 GenerationUpdate contains exactly one Epoch object, whose wire field order is
 **configuration, data loss**, opposite its native constructor arguments.
 Initialized default and distinct `INT64_MIN+17`/`INT64_MAX-29` fields are checked.
-The ordinary-FM body is mandatory; the native FMM bodyless branch is rejected,
-including an attempted full-body FMM update. It is not a successful stub.
+The ordinary-FM body is mandatory. The ordinary decoder rejects FMM, and the
+dedicated FMM decoder requires a bodyless update. It rejects a full epoch body.
 GenerationUpdateReject directly serializes GenerationNumber, without a wrapper
 or GenerationHeader. Its selected destination is ordinary FM=11; native
 `GenerationStateManager.cpp:272–282` uses SendToFMM/Actor=10 for the excluded
@@ -550,7 +556,7 @@ rejects an unbound/stale executable:
 : "${TMPDIR:?explicit owned scratch root required}"
 : "${RA_BUNDLE:?fresh owned bundle path required}"
 FUBE_RA_SOURCE_DIGEST=$(python3 -c 'from tests.ra_protocol.producer import source_digest; print(source_digest()[0])') \
-  cargo build --locked -p fube-ra --example ra_conformance
+  cargo rustc --locked -p fube-ra --example ra_conformance -- -C strip=debuginfo
 python3 -m tests.ra_protocol.producer \
   --native /path/to/clean/service-fabric \
   --out "$RA_BUNDLE" --cxx /path/to/clang++ \
@@ -575,8 +581,8 @@ env PATH=/nonexistent /usr/bin/python3 -m tests.ra_protocol.consumer \
   --expected-head COMMIT --expected-source SOURCE_DIGEST
 ```
 
-The bundle has exactly 182 `native/*.bin`, `schema.h`, `native-oracle`,
-`ra-conformance` and `manifest.json` (186 files total). No other files are
+The bundle has exactly 213 `native/*.bin`, `schema.h`, `native-oracle`,
+`ra-conformance` and `manifest.json` (217 files total). No other files are
 accepted. The consumer verifies exact coverage/type/member counts, regular files, hashes,
 provenance and both compiled source identities **before** execution. Missing,
 modified, wrong-source and symlink inputs fail; it imports no producer and

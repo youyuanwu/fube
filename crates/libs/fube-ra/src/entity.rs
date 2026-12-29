@@ -37,6 +37,15 @@ pub use config::*;
 #[path = "node_coordination.rs"]
 mod node_coordination;
 pub use node_coordination::NodeActivationInfo;
+#[path = "upgrade.rs"]
+mod upgrade;
+pub use upgrade::*;
+#[path = "operations.rs"]
+mod operations;
+pub use operations::*;
+#[path = "reporting.rs"]
+mod reporting;
+pub use reporting::*;
 #[path = "endpoint_publish.rs"]
 mod endpoint_publish;
 pub use endpoint_publish::EndpointPublishState;
@@ -417,6 +426,11 @@ pub enum Command {
         generation: GenerationHeader,
     },
     CompleteConfiguration(Box<ConfigurationCompletion>),
+    CompleteRole {
+        body: Box<ConfigurationCompletion>,
+        cancel: bool,
+        interface: NativeInterfaceName,
+    },
     RetryConfiguration(PartitionId),
     HostingServiceTypeStatus {
         service_type: ServiceType,
@@ -564,7 +578,16 @@ pub enum Command {
         generation: GenerationHeader,
     },
 }
+#[derive(Serialize, Deserialize)]
+struct HostingTypeStatus {
+    id: ServiceType,
+    sequence: u64,
+    enabled: bool,
+}
+
 enum Kind {
+    ClientFault(Arc<std::sync::OnceLock<ClientReportFaultReply>>),
+    UpgradeReplica,
     CheckFmReplica(generation::FmReplicaJob),
     GetLfum {
         upload: u64,
@@ -582,7 +605,7 @@ enum Kind {
         generation: GenerationHeader,
     },
     CompleteStatus,
-    CompleteCancelCatchup,
+    CompleteCancelCatchup(NativeInterfaceName),
     ProxyEndpoint,
     EndpointReply {
         source: NodeInstance,
@@ -609,7 +632,7 @@ enum Kind {
         source: NodeInstance,
         generation: GenerationHeader,
     },
-    CompleteConfiguration,
+    CompleteConfiguration(NativeInterfaceName),
     RetryConfiguration,
     RemoveReplica {
         source: NodeInstance,
@@ -772,6 +795,8 @@ pub struct EntityState {
     /// Volatile retry bookkeeping; not a native disk record or durable outbox.
     pub retry_attempts: u64,
     pub open_failures: u64,
+    pub role_failures: u64,
+    pub role_error: Option<i64>,
     /// Separately owned package usage, retained across opening host crashes.
     pub usage: Option<u64>,
     pub last_retry_error: i64,
@@ -998,6 +1023,8 @@ pub struct Statistics {
 }
 #[derive(Default)]
 struct View {
+    upgrades: upgrade::Table,
+    reporting: reporting::Reports,
     peers: Vec<NodeInstance>,
     generations: GenerationState,
     fmm_generations: GenerationState,
@@ -1030,6 +1057,7 @@ fn completed(view: &mut View, disposition: Disposition) -> Result<Ticket> {
 
 struct Shared {
     local_node: NodeInstance,
+    initially_ready: bool,
     node_open: bool,
     fabric_upgrading: bool,
     fm_authority: Arc<dyn FmAuthority>,
@@ -1141,6 +1169,7 @@ impl Executor {
         let (done, closed) = watch::channel(None);
         let shared = Arc::new(Shared {
             local_node: admission.local_node.clone(),
+            initially_ready: admission.owner_ready,
             node_open: admission.node_open,
             fabric_upgrading: admission.fabric_upgrading,
             fm_authority,
@@ -1149,8 +1178,9 @@ impl Executor {
                 accepting: Arc::new(AtomicBool::new(true)),
             },
             config: Arc::new(NativeConfig::new(&settings)),
-            notification_clock,
+            notification_clock: notification_clock.clone(),
             view: Mutex::new(View {
+                reporting: reporting::Reports::new(notification_clock.now_ticks()),
                 generations: GenerationState::seeded(admission.generation.clone()),
                 fmm_generations: fmm.map_or_else(GenerationState::default, |session| {
                     GenerationState::seeded(session.generation)
@@ -1209,7 +1239,11 @@ impl Executor {
             } => (
                 [0; 16],
                 Kind::HostingServiceTypeStatus,
-                to_vec(&(service_type, sequence, enabled)),
+                to_vec(&HostingTypeStatus {
+                    id: service_type,
+                    sequence,
+                    enabled,
+                }),
             ),
             Command::CaptureServiceTypeStatus => {
                 ([0; 16], Kind::CaptureServiceTypeStatus, to_vec(&0u64))
@@ -1316,7 +1350,7 @@ impl Executor {
             }
             Command::CompleteCancelCatchup(body) => (
                 body.unit.id.guid.0,
-                Kind::CompleteCancelCatchup,
+                Kind::CompleteCancelCatchup(NativeInterfaceName::Invalid),
                 to_vec(&body),
             ),
             Command::ProxyEndpoint(body) => {
@@ -1383,7 +1417,20 @@ impl Executor {
             ),
             Command::CompleteConfiguration(body) => (
                 body.unit.id.guid.0,
-                Kind::CompleteConfiguration,
+                Kind::CompleteConfiguration(NativeInterfaceName::Invalid),
+                to_vec(&body),
+            ),
+            Command::CompleteRole {
+                body,
+                cancel,
+                interface,
+            } => (
+                body.unit.id.guid.0,
+                if cancel {
+                    Kind::CompleteCancelCatchup(interface)
+                } else {
+                    Kind::CompleteConfiguration(interface)
+                },
                 to_vec(&body),
             ),
             Command::RetryConfiguration(unit) => {
@@ -1521,7 +1568,16 @@ impl Executor {
                     &mut view,
                 );
             }
-            Command::Registered(body) => (body.unit.guid.0, Kind::Registered, to_vec(&body)),
+            Command::Registered(mut body) => {
+                let mut view = lock(&self.shared.view);
+                view.upgrades.check_registration(&mut body);
+                return self.enqueue_locked(
+                    body.unit.guid.0,
+                    Kind::Registered,
+                    to_vec(&body),
+                    &mut view,
+                );
+            }
             Command::CompleteClose(body) => {
                 (body.unit.id.guid.0, Kind::CompleteClose, to_vec(&body))
             }
@@ -1628,7 +1684,7 @@ impl Executor {
             Kind::NodeDeactivate { .. } => 3,
             Kind::CheckNodeDeactivation => self.shared.settings.max_entities + 1,
             Kind::DoReconfiguration { .. }
-            | Kind::CompleteConfiguration
+            | Kind::CompleteConfiguration(_)
             | Kind::ActivateReply { .. }
             | Kind::DeactivateReply { .. }
             | Kind::CompleteStatus
@@ -1662,7 +1718,7 @@ impl Executor {
             && matches!(
                 kind,
                 Kind::ReportFault
-                    | Kind::CompleteCancelCatchup
+                    | Kind::CompleteCancelCatchup(_)
                     | Kind::GetLsnReply { .. }
                     | Kind::Activate { .. }
                     | Kind::ActivateReply { .. }
@@ -1906,24 +1962,30 @@ fn finish_node(shared: &Shared, work: Submission, admission: &Admission) {
                 disposition = reply.disposition;
                 reply.effects
             }),
-            Kind::HostingServiceTypeStatus => from_slice::<(ServiceType, u64, bool)>(&work.bytes)
+            Kind::HostingServiceTypeStatus => from_slice::<HostingTypeStatus>(&work.bytes)
                 .map_err(|_| Failure::Admission("invalid Hosting type status"))
-                .and_then(|(id, sequence, enabled)| {
-                    let previous = statuses.message_sequence();
-                    let result = statuses.consume(
-                        id,
-                        sequence,
-                        enabled,
-                        admission.owner_ready,
-                        shared.notification_clock.now_ticks(),
-                    )?;
-                    disposition = result;
-                    Ok(if statuses.message_sequence() != previous {
-                        vec![Effect::ServiceTypeStatusWork]
-                    } else {
-                        vec![]
-                    })
-                }),
+                .and_then(
+                    |HostingTypeStatus {
+                         id,
+                         sequence,
+                         enabled,
+                     }| {
+                        let previous = statuses.message_sequence();
+                        let result = statuses.consume(
+                            id,
+                            sequence,
+                            enabled,
+                            admission.owner_ready,
+                            shared.notification_clock.now_ticks(),
+                        )?;
+                        disposition = result;
+                        Ok(if statuses.message_sequence() != previous {
+                            vec![Effect::ServiceTypeStatusWork]
+                        } else {
+                            vec![]
+                        })
+                    },
+                ),
             Kind::CaptureServiceTypeStatus => statuses.capture().map(|body| {
                 body.map_or_else(Vec::new, |(enabled, body)| {
                     vec![Effect::ServiceTypeStatus {
@@ -2242,6 +2304,8 @@ fn transition(
         return swap::transition(work, state, admission, config, peers);
     }
     match &work.kind {
+        Kind::ClientFault(reply) => operations::client_fault(work, state, reply),
+        Kind::UpgradeReplica => upgrade::transition(work, state),
         Kind::GetLfum { .. } => Ok(Transition::ignored(Disposition::Applied)),
         #[cfg(feature = "qualification")]
         Kind::QualificationTerminate => panic!("explicit qualification worker termination"),
@@ -2254,7 +2318,7 @@ fn transition(
         | Kind::EndpointReply { .. }
         | Kind::Activate { .. }
         | Kind::ActivateReply { .. }
-        | Kind::CompleteConfiguration
+        | Kind::CompleteConfiguration(_)
         | Kind::RetryConfiguration => {
             reconfiguration::transition(work, state, admission, peers, peer)
         }
@@ -2657,6 +2721,8 @@ fn transition(
                     open_token: work.id,
                     retry_attempts: 0,
                     open_failures: 0,
+                    role_failures: 0,
+                    role_error: None,
                     usage: None,
                     last_retry_error: 0,
                     runtime: None,
@@ -2945,6 +3011,7 @@ async fn entity_worker(
         } else if bound {
             let view = lock(&shared.view);
             let mut effective_admission = admission.clone();
+            effective_admission.fabric_upgrading |= view.upgrades.fabric_closing();
             effective_admission.fm_source = shared.fm_authority.source();
             effective_admission.node_activated = view.node.activation.activated;
             effective_admission.owner_ready |= view.uploads.get(Owner::Fm).is_some();
@@ -2963,11 +3030,20 @@ async fn entity_worker(
                     &effective_admission,
                     &shared.config,
                     &view.peers,
-                ),
+                )
+                .map(|mut proposal| {
+                    view.upgrades.select_creation_version(&mut proposal);
+                    proposal
+                }),
             }
         } else {
             binding.map(|_| Transition::ignored(Disposition::IgnoredStale))
         };
+        if let Ok(proposal) = &mut outcome {
+            if let Err(error) = reporting::role_transition(&work, proposal, &shared.config) {
+                outcome = Err(error);
+            }
+        }
         let service_changed = matches!(work.kind, Kind::UpdateServiceForNode { .. })
             && outcome
                 .as_ref()
@@ -3057,6 +3133,11 @@ async fn entity_worker(
                             }
                         }
                         assert!(effects.len() <= work.reserved_effects);
+                        view.reporting.publish(
+                            &state,
+                            &effects,
+                            shared.notification_clock.now_ticks(),
+                        );
                         committed = Some(Arc::new(state));
                         view.entities.get_mut(&work.entity).unwrap().committed = committed.clone();
                     }

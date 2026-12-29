@@ -8,6 +8,7 @@ use fube_ra::{
 use fube_ra_store::Store;
 
 mod managers;
+mod operations;
 
 const WAIT: Duration = Duration::from_secs(3);
 

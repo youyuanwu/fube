@@ -1733,7 +1733,7 @@ pub(super) fn transition(
                 true,
             ))
         }
-        Kind::CompleteConfiguration => {
+        Kind::CompleteConfiguration(_) => {
             let body: ConfigurationCompletion = from_slice(&work.bytes)
                 .map_err(|_| Failure::Admission("invalid RAP configuration completion"))?;
             let Some(config) = &current.reconfiguration else {

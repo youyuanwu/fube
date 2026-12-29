@@ -12,6 +12,7 @@ pub enum RetryState {
     Deleting,
     RegistrationAtDrop,
     Reopening,
+    ChangeRole,
 }
 #[derive(Debug, Clone, Copy)]
 #[repr(usize)]
@@ -46,13 +47,20 @@ pub enum NodeProperty {
     PerNodeMinimumIntervalBetweenMessageToFmTicks,
     MaxNumberOfReplicasInMessageToFm,
     ReopenSuccessWaitIntervalTicks,
+    UpgradeProgressCheckIntervalTicks,
+    FabricDownloadRetryTicks,
+    FabricValidateRetryTicks,
+    FabricApplyRetryTicks,
+    UpgradeCloseTimeoutTicks,
+    ReconfigurationHealthThresholdTicks,
+    ResourceTracingIntervalTicks,
 }
 
 pub struct NativeConfig {
     pub(super) allow_active_replica_delete: bool,
-    thresholds: [[AtomicI32; 4]; 6],
+    thresholds: [[AtomicI32; 4]; 7],
     notification: [AtomicI64; 4],
-    node: [AtomicI64; 14],
+    node: [AtomicI64; 21],
 }
 impl NativeConfig {
     pub(super) fn new(settings: &Settings) -> Self {
@@ -85,6 +93,11 @@ impl NativeConfig {
                 drop: 40320,
                 ..RetryPolicy::registration()
             },
+            RetryPolicy {
+                error: 2,
+                restart: 10,
+                ..RetryPolicy::registration()
+            },
         ];
         Self {
             allow_active_replica_delete: settings.allow_active_replica_delete,
@@ -114,6 +127,13 @@ impl NativeConfig {
                 ticks(20),
                 32,
                 ticks(300_000),
+                ticks(10_000),
+                ticks(60_000),
+                ticks(15_000),
+                ticks(90_000),
+                ticks(900_000),
+                ticks(300_000),
+                ticks(3_600_000),
             ]
             .map(AtomicI64::new),
         }

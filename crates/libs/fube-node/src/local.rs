@@ -166,7 +166,10 @@ enum Work {
     GetLsn(Arc<GetLsn>, NodeInstance, GenerationHeader),
     GetLsnReply(Arc<GetLsnReply>, NodeInstance, GenerationHeader),
     ReplicaStatus(ra::ConfigurationCompletion),
-    CancelledCatchup(ra::ConfigurationCompletion),
+    CancelledCatchup(
+        ra::ConfigurationCompletion,
+        fube_ra::protocol::NativeInterfaceName,
+    ),
     Endpoint(Arc<AddInstance>),
     EndpointAck(Arc<AddInstanceReply>, NodeInstance, GenerationHeader),
     Reconfigure(
@@ -179,7 +182,10 @@ enum Work {
     Deactivated(Arc<DeactivateReply>, NodeInstance, GenerationHeader),
     Activate(Arc<Activate>, NodeInstance, GenerationHeader),
     Activated(Arc<ActivateReply>, NodeInstance, GenerationHeader),
-    Configured(ra::ConfigurationCompletion),
+    Configured(
+        ra::ConfigurationCompletion,
+        fube_ra::protocol::NativeInterfaceName,
+    ),
     RetryConfiguration(PartitionId),
     BuildIdle(PartitionId),
     Built(ra::BuildCompletion),
@@ -2321,8 +2327,12 @@ impl Node {
                 generation: generation.clone(),
             },
             Work::ReplicaStatus(body) => ra::Command::CompleteStatus(Box::new(body.clone())),
-            Work::CancelledCatchup(body) => {
-                ra::Command::CompleteCancelCatchup(Box::new(body.clone()))
+            Work::CancelledCatchup(body, interface) | Work::Configured(body, interface) => {
+                ra::Command::CompleteRole {
+                    body: Box::new(body.clone()),
+                    cancel: matches!(work, Work::CancelledCatchup(..)),
+                    interface: *interface,
+                }
             }
             Work::Endpoint(body) => ra::Command::ProxyEndpoint(Box::new((**body).clone())),
             Work::EndpointAck(body, source, generation) => ra::Command::EndpointReply {
@@ -2356,7 +2366,6 @@ impl Node {
                 source: source.clone(),
                 generation: generation.clone(),
             },
-            Work::Configured(body) => ra::Command::CompleteConfiguration(Box::new(body.clone())),
             Work::RetryConfiguration(unit) => ra::Command::RetryConfiguration(unit.clone()),
             Work::BuildIdle(unit) => ra::Command::BuildRemoteIdle(unit.clone()),
             Work::Built(event) => ra::Command::CompleteBuild(Box::new(event.clone())),

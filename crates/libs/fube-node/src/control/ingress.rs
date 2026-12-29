@@ -287,6 +287,14 @@ impl Ingress {
         stopping: bool,
     ) -> Result<Admission> {
         let prepared = incoming.prepared_on(link)?;
+        if prepared.action == "ServiceBusy" {
+            incoming.process_ra_operation(
+                link,
+                node.executor(),
+                &FabricVersionInstance::default(),
+            )?;
+            return Ok(Admission::Submitted(None));
+        }
         let wire::OneWayCall::Fm(call) = &prepared.call else {
             return Err("original typed invocation is not FM control".into());
         };

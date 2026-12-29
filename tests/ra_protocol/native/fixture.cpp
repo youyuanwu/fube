@@ -609,6 +609,31 @@ int main(int argc,char** argv) {
             std::string ascii; for(const auto ch:std::u16string(name)) ascii.push_back(char(ch));
             run(mode,dir,"action-"+ascii,action);
         }
+        auto operation = [&](const std::string& root, auto value) {
+            run(mode,dir,"default-"+root,value);
+            int counter = 0;
+            rich(value,counter);
+            run(mode,dir,"rich-"+root,value);
+            reject_truncated(value);
+        };
+        operation("application-upgrade", UpgradeDescription{});
+        operation("application-upgrade-reply", NodeUpgradeReplyMessageBody{});
+        operation("fabric-upgrade", FabricUpgradeSpecification{});
+        operation("fabric-upgrade-reply", NodeFabricUpgradeReplyMessageBody{});
+        operation("partitions", PartitionNotificationMessageBody{});
+        operation("partitions-reply", ServiceTypeUpdateReplyMessageBody{});
+        operation("client-fault", ReportFaultRequestMessageBody{});
+        operation("client-fault-reply", ReportFaultReplyMessageBody{});
+        bodyless(mode,dir,"empty-service-busy");
+        bodyless(mode,dir,"empty-fmm-update");
+        for(auto name:{u"NodeUpgradeRequest",u"NodeUpgradeReply",u"CancelApplicationUpgradeRequest",
+                      u"CancelApplicationUpgradeReply",u"NodeFabricUpgradeRequest",u"NodeFabricUpgradeReply",
+                      u"CancelFabricUpgradeRequest",u"CancelFabricUpgradeReply",u"PartitionNotification",
+                      u"PartitionNotificationReply",u"ServiceBusy",u"ClientReportFaultRequest",u"ClientReportFaultReply"}) {
+            action.action_=text(name);
+            std::string ascii; for(const auto ch:std::u16string(name)) ascii.push_back(char(ch));
+            run(mode,dir,"action-"+ascii,action);
+        }
         // Native rejection is executed, not inferred from Rust behavior.
         auto bad=encode(request); bad.resize(bad.size()/2);
         ReplicaMessageBody rejected_request;
@@ -654,7 +679,7 @@ int main(int argc,char** argv) {
         PToPHeader rejected_ptop;
         if(decode(bad,rejected_ptop)) throw std::runtime_error("native accepted truncated PToP");
         ++native_truncation_rejections;
-        if(native_truncation_rejections!=57)
+        if(native_truncation_rejections!=65)
             throw std::runtime_error("native truncation coverage mismatch");
         std::cout << "native rejects " << native_truncation_rejections << " truncations OK\n";
         return 0;

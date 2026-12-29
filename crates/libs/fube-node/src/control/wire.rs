@@ -19,6 +19,8 @@ mod fm_intake;
 mod fm_server;
 mod node_client;
 mod one_way;
+mod operations;
+pub use operations::{ManagerReport, OperationResult};
 mod peer_client;
 mod peer_intake;
 mod session;
@@ -116,7 +118,7 @@ struct PToP {
 }
 const PTOP: u16 = 0x8013;
 
-fn bounded(message: &Message) -> furpc::Result<()> {
+pub(super) fn bounded(message: &Message) -> furpc::Result<()> {
     bounded_parts(message.headers(), message.body())
 }
 fn bounded_parts(headers: &Headers, body: &Body) -> furpc::Result<()> {
@@ -173,6 +175,11 @@ fn fm_profile(role: Role, props: &Properties) -> furpc::Result<()> {
                 | "ServiceTypeDisabled"
                 | "ReportLoad"
                 | "GenerationUpdateReject"
+                | "NodeUpgradeReply"
+                | "CancelApplicationUpgradeReply"
+                | "NodeFabricUpgradeReply"
+                | "CancelFabricUpgradeReply"
+                | "PartitionNotification"
         )
         || props.expects_reply != matches!(props.action.as_str(), "NodeUp" | "LFUMUpload")
         || props.high_priority
@@ -191,6 +198,8 @@ fn fm_profile(role: Role, props: &Properties) -> furpc::Result<()> {
                     | "RemoveInstanceReply"
                     | "DeleteReplicaReply"
                     | "GenerationUpdateReject"
+                    | "NodeFabricUpgradeReply"
+                    | "CancelFabricUpgradeReply"
             )
     {
         return Err(furpc::Error::Protocol("unsupported FM ingress"));
@@ -202,7 +211,7 @@ fn node_profile(role: Role, props: &Properties) -> furpc::Result<()> {
         || (role.is_master()
             && !matches!(
                 props.action.as_str(),
-                "ReplicaUpReply" | "GenerationProposal" | "GenerationUpdate"
+                "ReplicaUpReply" | "GenerationProposal" | "GenerationUpdate" | "ServiceBusy"
             ))
         || props.expects_reply != (props.action == "GenerationProposal")
         || props.uncorrelated_reply
@@ -220,6 +229,9 @@ fn node_profile(role: Role, props: &Properties) -> furpc::Result<()> {
                     | "ReplicaUpReply"
                     | "GenerationProposal"
                     | "GenerationUpdate"
+                    | "NodeFabricUpgradeRequest"
+                    | "CancelFabricUpgradeRequest"
+                    | "ServiceBusy"
             )
         || !matches!(
             props.action.as_str(),
@@ -241,6 +253,12 @@ fn node_profile(role: Role, props: &Properties) -> furpc::Result<()> {
                 | "ServiceTypeDisabledReply"
                 | "GenerationProposal"
                 | "GenerationUpdate"
+                | "ServiceBusy"
+                | "PartitionNotificationReply"
+                | "NodeUpgradeRequest"
+                | "CancelApplicationUpgradeRequest"
+                | "NodeFabricUpgradeRequest"
+                | "CancelFabricUpgradeRequest"
         )
     {
         return Err(furpc::Error::Protocol("unsupported node ingress"));

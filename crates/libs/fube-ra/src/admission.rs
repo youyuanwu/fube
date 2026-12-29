@@ -79,6 +79,14 @@ impl Executor {
 }
 
 impl Shared {
+    pub(super) fn fm_ready(&self, view: &View) -> bool {
+        self.node_open && (self.initially_ready || view.uploads.get(Owner::Fm).is_some())
+    }
+
+    pub(super) fn ready(&self, view: &View) -> bool {
+        self.fm_ready(view) && (self.fmm_source.is_none() || view.uploads.get(Owner::Fmm).is_some())
+    }
+
     pub(super) fn admit_reporting(
         &self,
         source: &NodeInstance,

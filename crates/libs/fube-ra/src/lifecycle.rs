@@ -220,6 +220,8 @@ pub(super) fn closed_state(body: AddInstance, deleted: bool) -> EntityState {
         open_token: 0,
         retry_attempts: 0,
         open_failures: 0,
+        role_failures: 0,
+        role_error: None,
         usage: None,
         last_retry_error: 0,
         runtime: None,
@@ -301,6 +303,8 @@ fn finish_close(state: &mut EntityState, effects: &mut Vec<Effect>) {
     state.close_mode = None;
     state.close_failures = 0;
     state.open_failures = 0;
+    state.role_failures = 0;
+    state.role_error = None;
     state.registration_failures = 0;
     state.close_warning = false;
     state.registration_warning = false;

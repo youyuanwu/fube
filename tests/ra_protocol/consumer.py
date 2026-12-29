@@ -102,8 +102,24 @@ CONFIGURATION_CASES = {
     "closed-get-lsn-reply", "missing-get-lsn-reply",
 }
 CASES |= CONFIGURATION_CASES
-SCHEMA_TYPES = 85
-SCHEMA_FIELDS = 257
+OPERATION_FACTORIES = {
+    action: {"actor": actor, "high_priority": priority}
+    for actor, priority, actions in [
+        (12, False, ["NodeUpgradeRequest", "CancelApplicationUpgradeRequest", "PartitionNotificationReply"]),
+        (11, False, ["NodeUpgradeReply", "CancelApplicationUpgradeReply", "PartitionNotification"]),
+        (12, True, ["NodeFabricUpgradeRequest", "CancelFabricUpgradeRequest", "ServiceBusy", "ClientReportFaultRequest"]),
+        (11, True, ["NodeFabricUpgradeReply", "CancelFabricUpgradeReply"]),
+        (13, True, ["ClientReportFaultReply"]),
+    ] for action in actions
+}
+OPERATION_CASES = {
+    f"{profile}-{root}" for profile in ["default", "rich"]
+    for root in ["application-upgrade", "application-upgrade-reply", "fabric-upgrade",
+                 "fabric-upgrade-reply", "partitions", "partitions-reply", "client-fault", "client-fault-reply"]
+} | {f"action-{action}" for action in OPERATION_FACTORIES} | {"empty-service-busy", "empty-fmm-update"}
+CASES |= OPERATION_CASES
+SCHEMA_TYPES = 93
+SCHEMA_FIELDS = 280
 
 
 def validate(bundle, expected_head, expected_source):
@@ -130,6 +146,7 @@ def validate(bundle, expected_head, expected_source):
             or manifest.get("peer_factories") != PEER_FACTORIES
             or manifest.get("replica_factories") != REPLICA_FACTORIES
             or manifest.get("configuration_factories") != CONFIGURATION_FACTORIES
+            or manifest.get("operation_factories") != OPERATION_FACTORIES
             or not manifest.get("native_sources")):
         raise ValueError("source/schema manifest mismatch")
     expected_files = {"schema.h", "native-oracle", "ra-conformance"} | {

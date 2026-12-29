@@ -38,9 +38,13 @@ mod fmm_generation;
 mod fmm_startup;
 #[path = "entity/get_lsn.rs"]
 mod get_lsn;
+#[path = "entity/operations.rs"]
+mod operations_tests;
 mod standby;
 #[path = "entity/storage_load.rs"]
 mod storage_load;
+#[path = "entity/upgrade.rs"]
+mod upgrade_tests;
 
 struct Gate {
     entered: oneshot::Sender<()>,

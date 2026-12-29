@@ -191,6 +191,10 @@ struct History {
 pub struct LocalStatusConsumer {
     history: Vec<History>,
     pending: Vec<PendingStatus>,
+    partition_history: BTreeMap<EntityId, (u64, i64)>,
+    disabled: std::collections::BTreeSet<EntityId>,
+    partition_pending: bool,
+    partition_sent: Option<u64>,
     message_sequence: u64,
     now: i64,
     next_cleanup: i64,
@@ -207,6 +211,10 @@ impl LocalStatusConsumer {
         Ok(Self {
             history: Vec::new(),
             pending: Vec::new(),
+            partition_history: BTreeMap::new(),
+            disabled: Default::default(),
+            partition_pending: false,
+            partition_sent: None,
             message_sequence: 0,
             now: 0,
             next_cleanup: 36_000_000_000,
@@ -243,6 +251,8 @@ impl LocalStatusConsumer {
             .ok_or(Failure::Capacity)?;
         self.history
             .retain(|h| now.saturating_sub(h.updated) < self.history_ttl);
+        self.partition_history
+            .retain(|_, (_, updated)| now.saturating_sub(*updated) < self.history_ttl);
         self.next_cleanup = next;
         self.now = now;
         Ok(())
@@ -331,6 +341,84 @@ impl LocalStatusConsumer {
         *self = next;
         Ok(Disposition::HostingStatusProcessed)
     }
+    pub fn partition_status(
+        &mut self,
+        id: EntityId,
+        sequence: u64,
+        enabled: bool,
+        now: i64,
+    ) -> Result<Disposition> {
+        let mut next = self.clone();
+        next.tick(now)?;
+        if next
+            .partition_history
+            .get(&id)
+            .is_some_and(|(previous, _)| *previous >= sequence)
+        {
+            return Ok(Disposition::IgnoredStale);
+        }
+        next.partition_history.insert(id, (sequence, now));
+        let changed = if enabled {
+            next.disabled.remove(&id)
+        } else {
+            next.disabled.insert(id)
+        };
+        if next.partition_history.len() > self.max_types
+            || next.disabled.len() > self.max_types
+            || next.partition_history.len() * 64 + next.disabled.len() * 32 > self.max_bytes
+        {
+            return Err(Failure::Capacity);
+        }
+        if changed {
+            next.partition_pending = true;
+            next.partition_sent = None;
+            if next.pending.is_empty() {
+                next.message_sequence = next
+                    .message_sequence
+                    .checked_add(1)
+                    .ok_or(Failure::Capacity)?;
+            }
+        }
+        *self = next;
+        Ok(Disposition::HostingStatusProcessed)
+    }
+
+    pub fn capture_partitions(&mut self) -> Result<Option<PartitionNotification>> {
+        if !self.pending.is_empty() || !self.partition_pending {
+            return Ok(None);
+        }
+        let sequence = self
+            .message_sequence
+            .checked_add(1)
+            .ok_or(Failure::Capacity)?;
+        let body = PartitionNotification {
+            disabled: fubst::serde::ObjectArray(
+                self.disabled
+                    .iter()
+                    .map(|&id| PartitionId {
+                        guid: fubst::serde::Guid(id),
+                    })
+                    .collect(),
+            ),
+            sequence,
+        };
+        if to_vec(&body).map_err(|_| Failure::Capacity)?.len() > self.max_bytes {
+            return Err(Failure::Capacity);
+        }
+        self.partition_sent = Some(sequence);
+        self.message_sequence = sequence;
+        Ok(Some(body))
+    }
+
+    pub fn acknowledge_partitions(&mut self, sequence: u64) -> bool {
+        if self.partition_sent != Some(sequence) || self.message_sequence != sequence {
+            return false;
+        }
+        self.partition_sent = None;
+        self.partition_pending = false;
+        true
+    }
+
     pub fn pending(&self) -> &[PendingStatus] {
         &self.pending
     }
@@ -376,7 +464,7 @@ impl LocalStatusConsumer {
         Ok(Some((enabled, body)))
     }
     pub fn acknowledge(&mut self, enabled: bool, sequence: u64) -> bool {
-        if sequence != self.message_sequence {
+        if sequence != self.message_sequence || self.partition_sent == Some(sequence) {
             return false;
         }
         self.pending.retain(|entry| entry.enabled != enabled);

@@ -5,6 +5,7 @@
 //! compositions retain original furpc sessions and process ownership. The adapter
 //! owns physical attempts; the dispatch core owns native work and ACKs.
 
+pub mod client;
 pub mod controlled;
 pub mod dispatch;
 pub mod ingress;

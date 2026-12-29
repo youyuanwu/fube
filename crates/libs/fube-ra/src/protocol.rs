@@ -4,9 +4,9 @@
 //! Scalar enums and ErrorCode values are LONG64; unknown values are retained.
 //! ErrorCode diagnostic strings are not serialized. No Federation routing.
 pub use fube_core::protocol::{
-    NativeApi, NativeApiDescription, NativeApiName, NativeFaultType, NativeInterfaceName,
-    NativeMoveCost, NativePartitionKind, NativePlacementPolicyType, NativeProxyFlags,
-    NativeReplicaRole, NativeReplicaState, NativeReplicatorOperation,
+    NativeActivityType, NativeApi, NativeApiDescription, NativeApiName, NativeFaultType,
+    NativeInterfaceName, NativeMoveCost, NativePartitionKind, NativePlacementPolicyType,
+    NativeProxyFlags, NativeReplicaRole, NativeReplicaState, NativeReplicatorOperation,
     NativeServiceCorrelationScheme, NativeServiceLoadMetricWeight, NativeServiceOperation,
     NativeServicePackageActivationMode, NativeUpgradeType, NativeUriHostType, NativeUriType,
 };
@@ -61,7 +61,10 @@ pub mod generation;
 pub use generation::*;
 pub mod node_control;
 pub use node_control::*;
+pub mod operations;
+pub use operations::*;
 pub mod peer;
+pub mod query;
 pub use peer::*;
 pub mod configuration;
 pub use configuration::*;

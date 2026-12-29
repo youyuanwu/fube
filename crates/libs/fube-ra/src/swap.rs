@@ -904,7 +904,7 @@ pub(super) fn handles(work: &Submission, state: Option<&EntityState>) -> Result<
             }
             Kind::ActivateReply { .. }
             | Kind::DeactivateReply { .. }
-            | Kind::CompleteConfiguration
+            | Kind::CompleteConfiguration(_)
             | Kind::RetryConfiguration => s
                 .reconfiguration
                 .as_ref()
@@ -922,7 +922,7 @@ pub(super) fn handles(work: &Submission, state: Option<&EntityState>) -> Result<
         Kind::GetLsn { .. }
         | Kind::GetLsnReply { .. }
         | Kind::CompleteStatus
-        | Kind::CompleteCancelCatchup
+        | Kind::CompleteCancelCatchup(_)
         | Kind::ProxyEndpoint
         | Kind::EndpointReply { .. } => true,
         Kind::DoReconfiguration { .. } => {
@@ -948,7 +948,7 @@ pub(super) fn handles(work: &Submission, state: Option<&EntityState>) -> Result<
         Kind::Deactivate { .. }
         | Kind::DeactivateReply { .. }
         | Kind::ActivateReply { .. }
-        | Kind::CompleteConfiguration
+        | Kind::CompleteConfiguration(_)
         | Kind::RetryConfiguration => {
             state.is_some_and(|s| s.swap.is_some() || s.progress_query.is_some())
         }
@@ -1530,7 +1530,7 @@ pub(super) fn transition(
     if !ready(current, admission) {
         return Ok(Transition::ignored(Disposition::IgnoredNotReady));
     }
-    if matches!(work.kind, Kind::CompleteCancelCatchup) {
+    if matches!(work.kind, Kind::CompleteCancelCatchup(_)) {
         return abort_demote::complete(current, &work.bytes);
     }
     if let Some(result) = progress_query(work, current, admission, peers)? {
@@ -1897,7 +1897,7 @@ pub(super) fn transition(
             progress.push(body);
             advance_get_lsn(&mut state, config)?;
         }
-        Kind::CompleteConfiguration => {
+        Kind::CompleteConfiguration(_) => {
             let body: ConfigurationCompletion = from_slice(&work.bytes)
                 .map_err(|_| Failure::Admission("invalid swap completion"))?;
             let Some(swap) = &current.swap else {

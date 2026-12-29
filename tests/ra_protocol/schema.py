@@ -99,9 +99,18 @@ MODELS = [
     ("LoadMetricStats", "Reliability/LoadBalancing/LoadMetricStats.h", ""),
     ("LoadOrMoveCostDescription", "Reliability/LoadBalancing/LoadOrMoveCostDescription.h", ""),
     ("ReportLoadMessageBody", COMMON + "ReportLoadMessageBody.h", ""),
+    ("FabricUpgradeSpecification", MODEL + "FabricUpgradeSpecification.h", ""),
+    ("NodeFabricUpgradeReplyMessageBody", COMMON + "NodeFabricUpgradeReplyMessageBody.h", ""),
+    ("NodeUpgradeReplyMessageBody", COMMON + "NodeUpgradeReplyMessageBody.h", ""),
+    ("PartitionNotificationMessageBody", COMMON + "PartitionNotificationMessageBody.h", ""),
+    ("ActivityId", "Common/ActivityId.h", ""),
+    ("ActivityDescription", "Common/ActivityDescription.h", ""),
+    ("ReportFaultRequestMessageBody", "client/ClientServerTransport/ReportFaultRequestMessageBody.h", ""),
+    ("ReportFaultReplyMessageBody", "client/ClientServerTransport/ReportFaultReplymessageBody.h", ""),
 ]
 
 EXTRA_NATIVE_INPUTS = [
+    FAILOVER + "PartitionId.h",
     "Common/FabricVersionConstants.cpp", "Federation/PToPActor.h",
     "Transport/MessageHeaderId.h", "Transport/Actor.h",
     COMMON + "RSMessage.cpp", COMMON + "RSMessage.h",
@@ -138,6 +147,7 @@ EXTRA_NATIVE_INPUTS = [
 ]
 
 ENUMS = {
+    "Common::ActivityType::Enum", "FaultType::Enum",
     "ErrorCodeValue::Enum", "FABRIC_SERVICE_PARTITION_KIND", "ReplicaRole::Enum",
     "ReplicaStates::Enum", "Reliability::ReplicaRole::Enum", "FABRIC_SERVICE_CORRELATION_SCHEME",
     "FABRIC_SERVICE_LOAD_METRIC_WEIGHT", "FABRIC_PLACEMENT_POLICY_TYPE",
@@ -146,6 +156,7 @@ ENUMS = {
     "UriType::Enum", "UriHostType::Enum", "UpgradeType::Enum", "PToPActor::Enum",
 }
 SCALARS = {
+    "PartitionId": "FailoverUnitId",
     "Common::Guid": "GuidValue", "Guid": "GuidValue", "GUID": "GUID",
     "int64": "LONG64", "__int64": "LONG64", "FABRIC_SEQUENCE_NUMBER": "LONG64", "uint64": "ULONG64", "int32": "LONG", "int": "LONG", "uint32": "ULONG",
     "ULONG": "ULONG", "uint": "ULONG", "bool": "bool", "double": "double",
@@ -329,10 +340,46 @@ def configuration_factories(native):
     return result
 
 
+def operation_factories(native):
+    root = native / "src/prod/src" / COMMON
+    text = (root / "RSMessage.cpp").read_text()
+    header = (root / "RSMessage.h").read_text()
+    aliases = (native / "src/prod/src" / FAILOVER / "PartitionId.h").read_text()
+    if not re.search(r"typedef\s+FailoverUnitId\s+PartitionId\s*;", aliases):
+        raise ValueError("native PartitionId changed")
+    result = {}
+    for action, factory, actor in [
+        ("NodeUpgradeRequest", "CreateFMToRAMessage", 12),
+        ("NodeUpgradeReply", "CreateRAToFMMessage", 11),
+        ("CancelApplicationUpgradeRequest", "CreateFMToRAMessage", 12),
+        ("CancelApplicationUpgradeReply", "CreateRAToFMMessage", 11),
+        ("NodeFabricUpgradeRequest", "CreateFMToRAMessage", 12),
+        ("NodeFabricUpgradeReply", "CreateRAToFMMessage", 11),
+        ("CancelFabricUpgradeRequest", "CreateFMToRAMessage", 12),
+        ("CancelFabricUpgradeReply", "CreateRAToFMMessage", 11),
+        ("PartitionNotification", "CreateRAToFMMessage", 11),
+        ("PartitionNotificationReply", "CreateFMToRAMessage", 12),
+        ("ServiceBusy", "CreateFMToRAMessage", 12),
+        ("ClientReportFaultRequest", "CreateCommonToRAMessage", 12),
+        ("ClientReportFaultReply", "CreateRAToCommonMessage", 13),
+    ]:
+        symbol = action.removeprefix("Client")
+        calls = re.findall(
+            rf'RSMessage::{symbol}\s*=\s*(\w+)\(L"([^"]+)"(?:,\s*(true|false))?\);', text)
+        if len(calls) != 1 or calls[0][:2] != (factory, action):
+            raise ValueError(f"native operation factory changed: {action}")
+        default = re.findall(rf'{factory}\([^)]*isDefaultHighPriority\s*=\s*(true|false)\)', header)
+        if len(default) != 1:
+            raise ValueError(f"missing native priority default: {factory}")
+        result[action] = {"actor": actor, "high_priority": (calls[0][2] or default[0]) == "true"}
+    return result
+
+
 def generate(native, destination):
     models = extract(native)
     constants = native_constants(native)
     factories = generation_factories(native) | peer_factories(native) | replica_factories(native) | configuration_factories(native)
+    factories.update(operation_factories(native))
     output = [
         "// Generated from pinned native headers; source macro/member provenance below.",
         "#pragma once", "#include <Serialization.h>", "#include <FabricSerializationHelper.h>",
@@ -362,7 +409,7 @@ def generate(native, destination):
     for action, factory in factories.items():
         output += [
             f"constexpr LONG {action}Actor = {factory['actor']};",
-            f"constexpr bool {action}Priority = true;",
+            f"constexpr bool {action}Priority = {str(factory['high_priority']).lower()};",
         ]
     for name, path, base, macro, fields in models:
         inheritance = "" if base is None else f" : {base or 'Serialization::FabricSerializable'}"

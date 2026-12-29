@@ -1851,7 +1851,7 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 | R5. Interrupted rebuild | [R5s](#r5s-node-loss-during-idle-copy) retires a failed copy before retry. [R5t](#r5t-node-loss-before-build-reply-acceptance) fences late build success. [R5u](#r5u-ready-idle-loss-before-admission) retires a Ready Idle before admission. [R5v](#r5v-destination-loss-after-activation) reconciles a delayed or lost final reply after activation. [R5w](#r5w-destination-loss-during-activation) handles loss during the Secondary role callback. [R5x](#r5x-destination-loss-before-activate-commits) reconciles the earlier Idle epoch. [R5y](#r5y-destination-loss-during-admission-catch-up) refreshes both quorums during catch-up. [R5z](#r5z-destination-loss-during-deactivation) preserves the survivor's deactivation barrier. [R5aa](#r5aa-destination-loss-before-first-admission-delivery) retires an Idle when the down retry arrives first. [R5ab](#r5ab-destination-loss-before-catch-up-installation) covers failed and late catch-up installation. [R5ac](#r5ac-idle-cleanup-after-survivor-activation) separates delayed cleanup from final runtime completion. [R5ad](#r5ad-failed-idle-cleanup-after-survivor-activation) retries failed cleanup without replaying activation. [R5ae](#r5ae-failed-final-update-after-idle-cleanup) retries only the failed final update. [R5af](#r5af-lost-final-down-admission-reply) replays a committed down admission. [R5ag](#r5ag-lost-explicit-removal-reply) gates rejoin on FM acceptance of the removal replay. | Require explicit removal before rejoining a failed member. |
 | R5. Survivor loss during rejoin | [R5ah](#r5ah-survivor-loss-during-explicit-removal) rejects removal after survivor loss or replacement. [R5ai](#r5ai-survivor-loss-before-restart-handoff) checks live survivor apps before handoff. [R5aj](#r5aj-survivor-loss-before-recovered-hosting-release) rechecks survivors before Hosting preparation and app launch. [R5ak](#r5ak-survivor-loss-before-recovered-profile-publication) withholds profile publication after app launch. [R5al](#r5al-survivor-loss-before-recovered-profile-admission) blocks admission of an already published profile. [R5am](#r5am-survivor-loss-before-peer-updates) checks both survivors before each peer update. [R5an](#r5an-survivor-loss-before-peer-receipt-acceptance) keeps sent updates pending on survivor loss. [R5ao](#r5ao-survivor-loss-during-peer-connection-confirmation) blocks connection confirmation after survivor loss. | Both survivors must remain live through peer binding. |
 | R5. Survivor loss during rebuild | [R5ap](#r5ap-survivor-loss-before-explicit-rebuild) rejects a new rebuild without undoing rejoin. [R5aq](#r5aq-survivor-loss-during-idle-copy) stops build retries and rejects late copy success. [R5ar](#r5ar-survivor-loss-before-build-reply-acceptance) rechecks both apps before accepting the Ready Idle. [R5as](#r5as-survivor-loss-after-ready-idle-acceptance) preserves the Ready Idle without starting membership admission. [R5at](#r5at-survivor-loss-before-admission-send) withholds the queued send without rolling back the committed epoch. [R5au](#r5au-survivor-loss-during-admission-catch-up) and [R5av](#r5av-survivor-loss-during-admission-deactivation) cover catch-up and deactivation. [R5aw](#r5aw-survivor-loss-during-admission-activation) and [R5ax](#r5ax-survivor-loss-during-the-final-runtime-update) cover activation and the final runtime update. [R5ay](#r5ay-survivor-loss-before-admission-reply-acceptance) checks live owners at FM reply acceptance. | Complete for the embedded volatile profile. Both survivors must remain live through FM acceptance. |
-| R6. Remaining RA dependencies | [R6a](#r6a-independent-fm-and-fmm-generations) separates generation negotiation and LFUM uploads. [R6b](#r6b-independent-node-registration-and-initial-uploads) separates startup readiness and initial replica reporting. [R6c](#r6c-remote-fm-service-epoch-check) serializes the remote FM epoch decision with the FM service replica. [R6d](#r6d-live-manager-routing) carries startup and generation exchanges over separate links. | Next: application upgrade and cancellation decisions with Hosting. Fabric upgrades, partition notifications, queries/faults, health and resource reporting remain separate. Test each RA endpoint against its own contract, not an FM implementation. |
+| R6. Remaining RA dependencies | [R6a](#r6a-independent-fm-and-fmm-generations) separates generations and LFUM uploads. [R6b](#r6b-independent-node-registration-and-initial-uploads) separates startup readiness. [R6c](#r6c-remote-fm-service-epoch-check) checks remote FM epochs. [R6d](#r6d-live-manager-routing) binds live manager links. [R6e](#r6e-application-and-fabric-upgrades) covers upgrades and cancellation, [R6f](#r6f-partition-notifications-and-servicebusy) partition status, [R6g](#r6g-client-queries-and-faults) client operations and [R6h](#r6h-health-and-resource-reporting) reporting. | Complete for the bounded RA endpoints. Deployment adapters, persisted service execution and native handler/interoperability qualification are separate gates. |
 
 For each increment, port native state-machine cases with the same starting
 state, inputs, timers, committed state and outgoing actions. Use a scripted
@@ -2435,19 +2435,107 @@ channel. A retry cannot switch managers or pick up a changed Node description.
 This is Rust transport evidence, not a native FM/FMM deployment. The
 existing launchers and `ControlledNode` still use the ordinary FM profile.
 
+#### R6e. Application and Fabric upgrades
+
+The [upgrade coordinator](../../crates/libs/fube-ra/src/upgrade.rs) follows
+`Upgrade.UpgradeMessageProcessor.cpp`, `Upgrade.ApplicationUpgrade.cpp`,
+`Upgrade.FabricUpgrade.cpp` and `Upgrade.FabricUpgradeStalenessChecker.cpp`.
+It orders requests per application or Fabric instance. Stale requests and
+duplicates in progress do not start work. A completed duplicate replays its
+reply. An equal-instance cancel is acknowledged without cancelling the
+current upgrade. A newer cancel can interrupt download, analysis or validation,
+but cannot acknowledge cancellation while the upgrade can still close replicas.
+A newer application upgrade waits for already-issued version jobs. Fabric
+rollback during close requires an FM retry.
+
+Admission captures the committed FT set and the package versions under one
+lock. A later create uses the higher requested or accepted package instance.
+Hosting downloads just the affected packages. Its analysis identifies which
+runtimes to close. Each version update and any close intent share the FT's
+commit; a failed write is retryable and an uncertain one retains its ticket.
+Application apply waits for required closes, deleted types and outstanding
+`ReplicaDown` acknowledgements. A delete-only upgrade needs no download.
+
+For Fabric, Hosting validation decides whether replicas must close. The
+executor blocks creates before closing them. Downgrades to code without
+deactivation support clear that history after close. Completion requires the
+observed Fabric version, not just a successful call. An upgrade originating
+from ordinary `NodeUpAck` requests registration again rather than sending a
+node upgrade reply. FMM cannot initiate it.
+
+The [transport](../../crates/libs/fube-node/src/control/wire/operations.rs)
+hands an original `Incoming` to `process_ra_operation`. Pass each returned
+`HostingUpgrade` to the host and call `complete_hosting_upgrade` with the
+same attempt and its actual result. The host must honor `is_cancelled`.
+Poll `Waiting` with `poll_upgrade`, process `TerminateHosts` against the
+listed registrations, and send only a terminal reply via `upgrade_reply`.
+The [tests](../../crates/libs/fube-ra/tests/entity/upgrade.rs) script these
+dependencies. The RA does not install Fabric binaries, deploy packages,
+restart the machine or reopen persisted replicas.
+
+#### R6f. Partition notifications and ServiceBusy
+
+`hosting_partition_status` accepts increasing Hosting sequences per partition.
+The [pending lists](../../crates/libs/fube-ra/src/hosting_events.rs) share
+one outgoing sequence. Disabled service types precede enabled types, then
+partitions. Each `capture_partition_notification` returns the complete
+disabled set, including an empty set after the last enable. Retry with a
+new sequence until the matching `PartitionNotificationReply` clears the
+pending flag, **not** the set. The pinned native FM has no evidenced
+counterpart. The [TCP cases](../../crates/libs/fube-node/src/control/wire/targets/tests/startup/operations.rs)
+drive that endpoint independently. `ServiceBusy` is a bodyless notification
+with no semantic reply or command progress.
+
+#### R6g. Client queries and faults
+
+The [client adapter](../../crates/libs/fube-node/src/control/client.rs)
+accepts internal single-node queries, not the gateway's name-based request
+or a forwarded/parallel query. The [executor](../../crates/libs/fube-ra/src/operations.rs)
+filters committed records by application, optional manifest and partition.
+Closed, nondeleted records remain visible as Dropped. Detail work captures
+the original FT and runtime acquisition. The caller must query that RAP host;
+`detail_reply` rejects a changed owner or a result for another replica.
+Host PID, public activation ID and reconfiguration wall time are not
+invented when unavailable in the local profile.
+
+`ClientReportFaultRequest` is separate from one-way `RAReportFault`.
+It rejects force on a transient fault or ad-hoc service, transient faults
+on volatile replicas, wrong replica IDs and invalid non-force states.
+Permanent faults use Abort and forced removal uses Obliterate. Retain the
+correlated request context and resolve its original ticket before replying.
+The response acknowledges the committed decision, not physical disposal.
+
+#### R6h. Health and resource reporting
+
+The [reporting adapter](../../crates/libs/fube-ra/src/reporting.rs) publishes
+health only after commit, with distinct stateful replica and stateless
+instance identities. `take_health_reports` transfers coalesced properties
+to the health sink. Clears have a five-minute TTL. Stuck reconfiguration
+reports suppress unchanged progress and clear on phase change. Only an
+actual RAP user API failure counts toward role-transition error and restart
+thresholds; volatile restart escalation drops the replica.
+
+`report_resources` accepts Resource Monitor samples for exclusive processes
+only. It reports memory in MB and CPU rounded up to millionths of a core.
+Secondary and stateless loads include the node-specific projection.
+The existing `ReportLoad` path validates runtime ownership. Raw samples
+are available separately through `take_resource_traces` at the configured
+trace interval. The [behavior cases](../../crates/libs/fube-ra/tests/entity/operations.rs)
+cover status ordering, request failures, stale detail work, health transitions
+and resource accounting. No external Health Manager or Resource Monitor
+service is implemented here.
+
 #### Action inventory and ownership
 
 The [catalog](NativeRaProtocol.md) counts 66 distinct boundary actions and
 67 directions (`DoReconfiguration` also travels peer-to-peer). The
-[registry](NativeRaRegistry.csv) marks 49 selected: 41 of 58 FM/common and
-all eight peer actions. Rust has factories for **50 distinct actions** because
+[registry](NativeRaRegistry.csv) marks 60 selected: 52 of 58 FM/common and
+all eight peer actions. Rust has factories for **61 distinct actions** because
 `ChangeConfigurationReply` also has a codec but is deprecated and rejected
 by native RA. These counts measure neither handler coverage nor parity.
 
 | Without a Rust factory | RA obligation |
 |---|---|
-| Upgrade/cancel requests and replies (8), `PartitionNotification` pair (2) | Implement the RA paths in R6. Test partition notification send/reply independently; the pinned catalog has no evidenced FM counterpart. |
-| `ServiceBusy` (1) | Preserve the native no-op (`MessageHandler.cpp:316–319`), not a successful command reply. |
 | Legacy `ReplicaDown` and `ReplicaDropped` pairs (4) | Preserve the absence of current RA senders and reply dispatch. Use `ReplicaUp` for current reporting. |
 | `GFUMTransfer` (1) | Former FMM/common saved state to the new FMM. Retain the catalog entry; no RA handler or FM rebuild implementation. |
 

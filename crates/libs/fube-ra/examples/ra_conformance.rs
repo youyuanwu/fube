@@ -82,6 +82,7 @@ rich_fields!(NodeLoads: node, loads);
 rich_fields!(ReportLoad: legacy, reports, time);
 rich_fields!(ReplicaDeactivationInfo: epoch, catchup_lsn);
 rich_fields!(LfumUpload: generation, node, units, any_replica_found);
+rich_fields!(PartitionNotification: disabled, sequence);
 
 impl Rich for NodeDescription {
     fn rich(&mut self, c: &mut i32) {
@@ -1574,6 +1575,264 @@ fn lfum_contracts(input: &Path, output: &Path) {
     fs::write(output.join("empty-lfum-upload-reply.bin"), []).unwrap();
 }
 
+fn operation_contracts(input: &Path, output: &Path) {
+    let header = support::rich_generation(false);
+    for (profile, rich) in [("default", false), ("rich", true)] {
+        let name = |root: &str| format!("{profile}-{root}");
+        let app = if rich {
+            rich_upgrade(&mut 0)
+        } else {
+            UpgradeDescription {
+                specification: ApplicationUpgradeSpecification {
+                    upgrade_type: NativeUpgradeType::Invalid,
+                    ..Default::default()
+                },
+            }
+        };
+        let c = &mut 0;
+        let reply = NodeUpgradeReply {
+            application: if rich {
+                filled(c)
+            } else {
+                ApplicationId::default()
+            },
+            instance: if rich { filled(c) } else { 0 },
+            replicas: if rich {
+                filled(c)
+            } else {
+                ReplicaUp::default()
+            },
+        };
+        check_incoming(
+            input,
+            output,
+            &name("application-upgrade"),
+            "NodeUpgradeRequest",
+            app.clone(),
+            node_upgrade_request_message,
+            decode_node_upgrade_request,
+        );
+        check_fm_outgoing(
+            input,
+            output,
+            &name("application-upgrade-reply"),
+            "NodeUpgradeReply",
+            reply.clone(),
+            node_upgrade_reply_message,
+            decode_node_upgrade_reply,
+        );
+        let cancel = stage_two_envelope(
+            input,
+            &name("application-upgrade"),
+            "CancelApplicationUpgradeRequest",
+            "actor-12",
+            Some(false),
+        );
+        factory_contract(
+            &cancel,
+            &cancel_application_upgrade_request_message(&app, &header).unwrap(),
+        );
+        assert_eq!(
+            decode_cancel_application_upgrade_request(&cancel).unwrap(),
+            (app, header.clone())
+        );
+        let cancelled = stage_two_envelope(
+            input,
+            &name("application-upgrade-reply"),
+            "CancelApplicationUpgradeReply",
+            "actor-11",
+            None,
+        );
+        factory_contract(
+            &cancelled,
+            &cancel_application_upgrade_reply_message(&reply).unwrap(),
+        );
+        assert_eq!(
+            decode_cancel_application_upgrade_reply(&cancelled).unwrap(),
+            reply
+        );
+
+        let c = &mut 0;
+        let spec = FabricUpgradeSpecification {
+            version: if rich {
+                filled(c)
+            } else {
+                FabricVersion::default()
+            },
+            instance: if rich { filled(c) } else { 0 },
+            upgrade_type: if rich {
+                enumeration(c).into()
+            } else {
+                NativeUpgradeType::Invalid
+            },
+            monitored: rich && filled(c),
+            manual: rich && filled(c),
+        };
+        let reply = NodeFabricUpgradeReply {
+            version: if rich {
+                filled(&mut 0)
+            } else {
+                FabricVersionInstance::default()
+            },
+        };
+        check(input, output, &name("fabric-upgrade"), spec.clone());
+        check(input, output, &name("fabric-upgrade-reply"), reply.clone());
+        reject_prefixes::<FabricUpgradeSpecification>(input, &name("fabric-upgrade"));
+        reject_prefixes::<NodeFabricUpgradeReply>(input, &name("fabric-upgrade-reply"));
+        for cancel in [false, true] {
+            let request = generation_envelope(
+                input,
+                &name("fabric-upgrade"),
+                if cancel {
+                    "CancelFabricUpgradeRequest"
+                } else {
+                    "NodeFabricUpgradeRequest"
+                },
+                true,
+                false,
+            );
+            let response = generation_envelope(
+                input,
+                &name("fabric-upgrade-reply"),
+                if cancel {
+                    "CancelFabricUpgradeReply"
+                } else {
+                    "NodeFabricUpgradeReply"
+                },
+                false,
+                false,
+            );
+            if cancel {
+                factory_contract(
+                    &request,
+                    &cancel_fabric_upgrade_request_message(&spec, &header).unwrap(),
+                );
+                factory_contract(
+                    &response,
+                    &cancel_fabric_upgrade_reply_message(&reply).unwrap(),
+                );
+                assert_eq!(
+                    decode_cancel_fabric_upgrade_request(&request).unwrap(),
+                    (spec.clone(), header.clone())
+                );
+                assert_eq!(
+                    decode_cancel_fabric_upgrade_reply(&response).unwrap(),
+                    reply
+                );
+            } else {
+                factory_contract(
+                    &request,
+                    &node_fabric_upgrade_request_message(&spec, &header).unwrap(),
+                );
+                factory_contract(
+                    &response,
+                    &node_fabric_upgrade_reply_message(&reply).unwrap(),
+                );
+                assert_eq!(
+                    decode_node_fabric_upgrade_request(&request).unwrap(),
+                    (spec.clone(), header.clone())
+                );
+                assert_eq!(decode_node_fabric_upgrade_reply(&response).unwrap(), reply);
+            }
+        }
+        check_fm_outgoing(
+            input,
+            output,
+            &name("partitions"),
+            "PartitionNotification",
+            if rich {
+                filled(&mut 0)
+            } else {
+                PartitionNotification::default()
+            },
+            partition_notification_message,
+            decode_partition_notification,
+        );
+        check_incoming(
+            input,
+            output,
+            &name("partitions-reply"),
+            "PartitionNotificationReply",
+            if rich {
+                filled(&mut 0)
+            } else {
+                ServiceTypeUpdateReply::default()
+            },
+            partition_notification_reply_message,
+            decode_partition_notification_reply,
+        );
+
+        let c = &mut 0;
+        let fault = ClientReportFaultRequest {
+            node_name: if rich { filled(c) } else { String::new() },
+            fault: if rich {
+                enumeration(c).into()
+            } else {
+                NativeFaultType::Invalid
+            },
+            replica: if rich { filled(c) } else { 0 },
+            partition: if rich { filled(c) } else { Default::default() },
+            force: rich && filled(c),
+            activity: ActivityDescription {
+                id: ActivityId {
+                    guid: if rich { filled(c) } else { Default::default() },
+                    index: if rich { filled(c) } else { 0 },
+                },
+                kind: if rich {
+                    enumeration(c).into()
+                } else {
+                    NativeActivityType::Unknown
+                },
+            },
+        };
+        let c = &mut 0;
+        let result = ClientReportFaultReply {
+            error: if rich { enumeration(c) } else { 0 },
+            message: if rich { filled(c) } else { String::new() },
+        };
+        check(input, output, &name("client-fault"), fault.clone());
+        check(input, output, &name("client-fault-reply"), result.clone());
+        reject_prefixes::<ClientReportFaultRequest>(input, &name("client-fault"));
+        reject_prefixes::<ClientReportFaultReply>(input, &name("client-fault-reply"));
+        let client = |root, action, actor| {
+            let mut msg = stage_two_envelope(input, &name(root), action, actor, None);
+            edit_headers(&mut msg, |values| {
+                values[2].value = fs::read(input.join("priority.bin")).unwrap()
+            })
+            .unwrap();
+            msg
+        };
+        let request = client("client-fault", "ClientReportFaultRequest", "actor-12");
+        let response = client("client-fault-reply", "ClientReportFaultReply", "actor-13");
+        factory_contract(
+            &request,
+            &client_report_fault_request_message(&fault).unwrap(),
+        );
+        factory_contract(
+            &response,
+            &client_report_fault_reply_message(&result).unwrap(),
+        );
+        assert_eq!(decode_client_report_fault_request(&request).unwrap(), fault);
+        assert_eq!(decode_client_report_fault_reply(&response).unwrap(), result);
+    }
+    for (name, action, master) in [
+        ("empty-service-busy", "ServiceBusy", false),
+        ("empty-fmm-update", "GenerationUpdate", true),
+    ] {
+        let msg = generation_envelope(input, name, action, true, master);
+        let header = support::rich_generation(master);
+        let made = if master {
+            assert_eq!(decode_fmm_generation_update(&msg).unwrap(), header);
+            fmm_generation_update_message(&header).unwrap()
+        } else {
+            assert_eq!(decode_service_busy(&msg).unwrap(), header);
+            service_busy_message(&header).unwrap()
+        };
+        factory_contract(&msg, &made);
+        fs::write(output.join(format!("{name}.bin")), bytes(&made)).unwrap();
+    }
+}
+
 fn main() {
     let args = Arguments::parse();
     if args.identity {
@@ -1592,6 +1851,7 @@ fn main() {
         .as_deref()
         .expect("clap requires Rust output");
     assert!(input.is_dir() && output.is_dir());
+    operation_contracts(input, output);
     lfum_contracts(input, output);
     peer_contracts(input, output);
     configuration_contracts(input, output);
@@ -1874,6 +2134,19 @@ fn main() {
         "GenerationUpdateReject",
         "LFUMUpload",
         "LFUMUploadReply",
+        "NodeUpgradeRequest",
+        "NodeUpgradeReply",
+        "CancelApplicationUpgradeRequest",
+        "CancelApplicationUpgradeReply",
+        "NodeFabricUpgradeRequest",
+        "NodeFabricUpgradeReply",
+        "CancelFabricUpgradeRequest",
+        "CancelFabricUpgradeReply",
+        "PartitionNotification",
+        "PartitionNotificationReply",
+        "ServiceBusy",
+        "ClientReportFaultRequest",
+        "ClientReportFaultReply",
     ] {
         check(
             input,
@@ -1977,7 +2250,7 @@ fn main() {
     }
     stage_two(input, output);
     generation_handshake(input, output);
-    println!("116 cases verified; all selected-body proper prefixes rejected");
+    println!("213 cases verified; all selected-body proper prefixes rejected");
 }
 
 #[cfg(test)]

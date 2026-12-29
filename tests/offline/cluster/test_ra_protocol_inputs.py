@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from tests.ra_protocol.consumer import (
     CASES, GENERATION_FACTORIES, PEER_FACTORIES, REPLICA_FACTORIES, CONFIGURATION_FACTORIES,
-    REVISION, consume, validate,
+    OPERATION_FACTORIES, REVISION, consume, validate,
 )
 from tests.ra_protocol import producer, schema
 
@@ -32,11 +32,12 @@ class InputTests(unittest.TestCase):
             "format": 1, "native_revision": REVISION, "head": "a" * 40,
             "source_digest": self.source, "source_inputs": self.inputs,
             "native_sources": {"model-only": "not-execution"},
-            "schema_types": 85, "schema_fields": 257, "target": "Linux-x86_64-short-wchar",
+            "schema_types": 93, "schema_fields": 280, "target": "Linux-x86_64-short-wchar",
             "generation_factories": GENERATION_FACTORIES,
             "peer_factories": PEER_FACTORIES,
             "replica_factories": REPLICA_FACTORIES,
             "configuration_factories": CONFIGURATION_FACTORIES,
+            "operation_factories": OPERATION_FACTORIES,
             "native_constants": {"PToP": 0x8013, "PToPDirect": 0},
             "evidence": "source-baseline-native-stream-with-schema-adapters",
             "cases": sorted(CASES),
@@ -74,8 +75,17 @@ class InputTests(unittest.TestCase):
 
     def test_inventory_model_is_valid_not_an_execution_claim(self):
         manifest = validate(self.bundle, "a" * 40, self.source)
-        self.assertEqual(len(manifest["cases"]), 182)
-        self.assertEqual(len(manifest["files"]) + 1, 186)
+        self.assertEqual(len(manifest["cases"]), 213)
+        self.assertEqual(len(manifest["files"]) + 1, 217)
+
+    def test_operation_factory_metadata_cannot_substitute_an_administrative_actor(self):
+        self.manifest["operation_factories"] = {
+            **OPERATION_FACTORIES,
+            "NodeUpgradeRequest": {"actor": 11, "high_priority": False},
+        }
+        self.save()
+        with self.assertRaisesRegex(ValueError, "source/schema manifest mismatch"):
+            validate(self.bundle, "a" * 40, self.source)
 
     def test_exact_schema_counts_and_extra_files_are_rejected(self):
         for key in ["schema_types", "schema_fields"]:

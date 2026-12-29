@@ -201,6 +201,8 @@ pub(super) fn decode_message<T>(message: &Message, decode: Decode<T>) -> Result<
 
 #[derive(Clone)]
 pub(in crate::control) enum Call {
+    Operation(Box<super::operations::Operation>),
+    ManagerReport(Box<super::ManagerReport>),
     Fm(fm_intake::Incoming),
     Report(FmReport),
     Peer(peer_intake::Incoming),
@@ -220,6 +222,13 @@ fn node(headers: &Headers, src: &mut DecodeBuf<'_>) -> std::result::Result<Call,
         .map_err(CodecError::invalid_payload)?
         .action;
     match action.as_str() {
+        "NodeUpgradeRequest"
+        | "CancelApplicationUpgradeRequest"
+        | "NodeFabricUpgradeRequest"
+        | "CancelFabricUpgradeRequest"
+        | "PartitionNotificationReply"
+        | "ServiceBusy" => super::operations::operation(headers, src, &action)
+            .map(|op| Call::Operation(Box::new(op))),
         "GenerationUpdate" => peer_intake::Payload::decode_parts(headers, src, "GenerationUpdate")
             .map(Call::GenerationUpdate),
         "ChangeConfigurationReply" => {
@@ -253,6 +262,20 @@ fn peer(headers: &Headers, src: &mut DecodeBuf<'_>) -> std::result::Result<Call,
 }
 
 fn fm(headers: &Headers, src: &mut DecodeBuf<'_>) -> std::result::Result<Call, CodecError> {
+    let action = Properties::from_headers(headers)
+        .map_err(CodecError::invalid_payload)?
+        .action;
+    if matches!(
+        action.as_str(),
+        "NodeUpgradeReply"
+            | "CancelApplicationUpgradeReply"
+            | "NodeFabricUpgradeReply"
+            | "CancelFabricUpgradeReply"
+            | "PartitionNotification"
+    ) {
+        return super::operations::report(headers, src, &action)
+            .map(|op| Call::ManagerReport(Box::new(op)));
+    }
     FmReport::decode_parts(headers, src).map(Call::Report)
 }
 
@@ -396,6 +419,15 @@ pub(super) fn discard(
         "GenerationUpdateReject" => body!(GenerationNumber),
         "NodeUp" => body!(NodeUp),
         "NodeUpAck" => body!(NodeUpAck),
+        "NodeUpgradeRequest" | "CancelApplicationUpgradeRequest" => body!(UpgradeDescription),
+        "NodeUpgradeReply" | "CancelApplicationUpgradeReply" => body!(NodeUpgradeReply),
+        "NodeFabricUpgradeRequest" | "CancelFabricUpgradeRequest" => {
+            body!(FabricUpgradeSpecification)
+        }
+        "NodeFabricUpgradeReply" | "CancelFabricUpgradeReply" => body!(NodeFabricUpgradeReply),
+        "PartitionNotification" => body!(PartitionNotification),
+        "PartitionNotificationReply" => body!(ServiceTypeUpdateReply),
+        "ServiceBusy" if src.is_empty() => Ok(()),
         "CreateReplica" => body!(CreateReplica),
         "RemoveInstance" | "DeleteReplica" => body!(RemoveInstance),
         "ReplicaUp" | "ReplicaUpReply" => body!(ReplicaUp),

@@ -149,8 +149,8 @@ impl ProxyInput {
                 };
                 match kind {
                     Kind::Status => Work::ReplicaStatus(event),
-                    Kind::CancelCatchup => Work::CancelledCatchup(event),
-                    _ => Work::Configured(event),
+                    Kind::CancelCatchup => Work::CancelledCatchup(event, body.error.api.interface),
+                    _ => Work::Configured(event, body.error.api.interface),
                 }
             }
             Kind::Built | Kind::Removed => {
@@ -238,8 +238,8 @@ mod tests {
                 }
                 ("ReplicaCloseReply", Work::Closed(event)) => assert_eq!(event.error, -1),
                 ("ReplicatorUpdateEpochAndGetStatusReply", Work::ReplicaStatus(event))
-                | ("CancelCatchupReplicaSetReply", Work::CancelledCatchup(event))
-                | ("UpdateConfigurationReply", Work::Configured(event)) => {
+                | ("CancelCatchupReplicaSetReply", Work::CancelledCatchup(event, _))
+                | ("UpdateConfigurationReply", Work::Configured(event, _)) => {
                     assert_eq!(event.error, -1);
                     assert_eq!(event.flags.bits(), flags);
                     assert_eq!(event.replicas.0.len(), remotes);
