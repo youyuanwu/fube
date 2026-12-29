@@ -1320,16 +1320,31 @@ async fn survivor_exit_during_rebuild(survivor: usize, phase: IdleLoss) {
 
 #[tokio::test]
 async fn sqlite_ra_primary_exit_after_admission_commit_blocks_first_send() {
-    survivor_exit_before_admission_send(0).await;
+    survivor_exit_during_admission(0, SurvivorLossPhase::BeforeSend).await;
 }
 
 #[tokio::test]
 async fn sqlite_ra_secondary_exit_after_admission_commit_blocks_first_send() {
-    survivor_exit_before_admission_send(1).await;
+    survivor_exit_during_admission(1, SurvivorLossPhase::BeforeSend).await;
 }
 
-async fn survivor_exit_before_admission_send(survivor: usize) {
-    let fixture = Fixture::new("sqlite-ra-admission-send");
+#[tokio::test]
+async fn sqlite_ra_primary_exit_during_admission_catchup_fences_rebuild() {
+    survivor_exit_during_admission(0, SurvivorLossPhase::Catchup).await;
+}
+
+#[tokio::test]
+async fn sqlite_ra_secondary_exit_during_admission_catchup_fences_rebuild() {
+    survivor_exit_during_admission(1, SurvivorLossPhase::Catchup).await;
+}
+
+enum SurvivorLossPhase {
+    BeforeSend,
+    Catchup,
+}
+
+async fn survivor_exit_during_admission(survivor: usize, phase: SurvivorLossPhase) {
+    let fixture = Fixture::new("sqlite-ra-admission-survivor");
     let mut config = fixture.config();
     config.profile = ServiceProfile::Stateful {
         target: 3,
@@ -1338,6 +1353,7 @@ async fn survivor_exit_before_admission_send(survivor: usize) {
     config.app = support::binary("hosting-local-app", "FUBE_CLUSTER_STATEFUL_APP");
     let mut cluster = Cluster::new(config).unwrap();
     cluster.start_with_ra_store().await.unwrap();
+    let mut release = None;
     let result = peer_idle_catch(Box::pin(async {
         let (reserved, predecessor) = prepare_secondary_restart(&mut cluster).await?;
         let partition = cluster.children[0].launch.partition.clone();
@@ -1361,12 +1377,27 @@ async fn survivor_exit_before_admission_send(survivor: usize) {
             .clone()
             .unwrap();
         assert_eq!(ready.replica.node, reserved);
-        cluster.manager.interrupt_before_send();
-        assert_eq!(
-            cluster.advance_repair().await.unwrap_err(),
-            "interrupted after commit before send"
-        );
-        assert!(cluster.manager.check_update_admission().is_err());
+        match phase {
+            SurvivorLossPhase::BeforeSend => {
+                cluster.manager.interrupt_before_send();
+                assert_eq!(
+                    cluster.advance_repair().await.unwrap_err(),
+                    "interrupted after commit before send"
+                );
+                assert!(cluster.manager.check_update_admission().is_err());
+            }
+            SurvivorLossPhase::Catchup => {
+                let work = cluster.ledger.placements[0]
+                    .profile
+                    .as_ref()
+                    .unwrap()
+                    .runtime_root
+                    .join("deployment/HostingLocalStatefulApp_App1/work");
+                fs::write(work.join("local-catchup.block"), b"hold catch-up").map_err(err)?;
+                release = Some(work.join("local-catchup.release"));
+                cluster.advance_repair().await?;
+            }
+        }
         let admission = cluster
             .ledger
             .repair
@@ -1384,6 +1415,17 @@ async fn survivor_exit_before_admission_send(survivor: usize) {
             committed.unit.current.configuration,
             previous.unit.current.configuration + 1
         );
+        if let Some(path) = &release {
+            let expected = serde_json::to_value(&committed).map_err(err)?;
+            observe_without_fm_scan(&cluster, |c| {
+                let status = c.status();
+                let config = &status["nodes"][0]["retained_work"]["local_replica"]["configuration"];
+                path.with_extension("held").exists()
+                    && config["stage"] == "Catchup"
+                    && config["request"] == expected
+            })
+            .await?;
+        }
 
         let pid = cluster.ledger.placements[survivor]
             .profile
@@ -1422,6 +1464,13 @@ async fn survivor_exit_before_admission_send(survivor: usize) {
             unknown
         );
         assert!(cluster.cancel_rebuild("cancel", "build").await.is_err());
+        if let Some(path) = &release {
+            if survivor == 1 {
+                fs::write(path, b"finish catch-up").map_err(err)?;
+                observe_without_fm_scan(&cluster, |_| !path.with_extension("held").exists())
+                    .await?;
+            }
+        }
         node.resume()?;
         until(&mut cluster, |c| {
             c.ledger.placements[survivor].loss_reported
@@ -1430,9 +1479,14 @@ async fn survivor_exit_before_admission_send(survivor: usize) {
         assert_eq!(cluster.ledger.result("build"), unknown);
         assert_eq!(cluster.execute(restart()).await?, completed_restart);
         assert_eq!(cluster.ledger.current_membership()?.unit, committed.unit);
+        assert!(!cluster.ledger.repair_view().ready);
+        assert!(cluster.ledger.placements[2].node_down.is_none());
         Ok::<(), String>(())
     }))
     .await;
+    if let Some(path) = release {
+        let _ = fs::write(path, b"release catch-up");
+    }
     let cleanup = cluster.shutdown().await;
     result.unwrap().unwrap();
     assert_eq!(cleanup["clean"], true, "{cleanup}");

@@ -332,6 +332,12 @@ FM keeps the committed epoch but withholds the queued request. Both the
 configuration and rebuild are `unknown`. The catalog's proposed Secondary
 role is not proof that the destination left its Ready Idle role.
 
+If a survivor app exits [during admission catch-up](../../../docs/cluster/RustRaPort.md#r5au-survivor-loss-during-admission-catch-up),
+the Primary already has `DoReconfiguration`. The supervisor marks the
+rebuild and configuration `unknown` without rolling back the epoch.
+This does not cancel work already running on the Primary. Do not use the
+destination-down retry path: it requires both original survivors.
+
 If the [rejoined Node exits before rebuild](../../../docs/cluster/RustRaPort.md#r5o-loss-after-rejoin-before-rebuild),
 call `node_down` for that incarnation, then repeat step 2 with a new
 operation ID. Do not repeat `reconfigure_partition` or use
