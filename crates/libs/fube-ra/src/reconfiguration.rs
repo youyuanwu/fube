@@ -748,7 +748,40 @@ pub(super) fn deactivate_reply(state: &EntityState) -> Effect {
         }),
     }
 }
-fn pending_effects(state: &EntityState) -> Vec<Effect> {
+pub(super) fn pending_admission_removal(state: &EntityState) -> Option<&RemoteRemoval> {
+    let config = state.reconfiguration.as_ref()?;
+    state
+        .remote_idles
+        .iter()
+        .filter_map(|r| r.removal.as_ref())
+        .find(|removal| {
+            removal.result != Some(0)
+                && removal.fm_request.is_none()
+                && removal.body.unit == config.request.unit
+                && removal.replica.previous_role == NativeReplicaRole::Idle
+                && removal.replica.current_role == NativeReplicaRole::Secondary
+                && config.request.replicas.0.contains(&removal.replica)
+        })
+}
+
+pub(super) fn pending_effects(state: &EntityState) -> Vec<Effect> {
+    let Some(removal) = pending_admission_removal(state) else {
+        return phase_effects(state);
+    };
+    // The first catch-up may never adopt this Idle. Retire its RAP session
+    // independently of the survivor exchange, before granting final access.
+    let mut effects = vec![Effect::RemoveIdle {
+        body: removal.body.clone(),
+        replica: Box::new(removal.replica.clone()),
+        registration: state.runtime.clone().expect("open runtime"),
+    }];
+    if state.reconfiguration.as_ref().expect("admission").stage != ConfigurationStage::End {
+        effects.extend(phase_effects(state));
+    }
+    effects
+}
+
+fn phase_effects(state: &EntityState) -> Vec<Effect> {
     let config = state.reconfiguration.as_ref().expect("owned configuration");
     let effect = match config.stage {
         ConfigurationStage::Catchup => configuration_effect(state, NativeProxyFlags::CATCH_UP),
@@ -842,27 +875,61 @@ fn admission_drop(original: &Configuration, update: &Configuration) -> bool {
     expected == update.replicas
 }
 
-fn deactivation_shape(
-    body: &Configuration,
-    old: &EntityState,
-    primary: &NodeInstance,
-) -> Result<()> {
-    // The surviving S/S can first learn of a drop via Deactivate.
-    // Validate the underlying admission without relaxing initial FM or Activate intake.
-    if let Some(index) = body.replicas.0.iter().position(|r| {
+// Validate the underlying Ready admission, never install it in place of the drop.
+fn ready_admission(body: &Configuration) -> Option<Configuration> {
+    let index = body.replicas.0.iter().position(|r| {
         r.previous_role == NativeReplicaRole::Idle
             && r.current_role == NativeReplicaRole::Secondary
             && !r.up
             && r.state == NativeReplicaState::Dropped
-    }) {
-        let mut original = body.clone();
-        original.replicas.0[index].up = true;
-        original.replicas.0[index].state = NativeReplicaState::Ready;
-        if admission_drop(&original, body) {
-            return shape(&original, old, primary);
-        }
+    })?;
+    let mut original = body.clone();
+    original.replicas.0[index].up = true;
+    original.replicas.0[index].state = NativeReplicaState::Ready;
+    admission_drop(&original, body).then_some(original)
+}
+
+fn start_admission_removal(state: &mut EntityState, body: &Configuration) -> Result<()> {
+    let target = body
+        .replicas
+        .0
+        .iter()
+        .find(|r| r.previous_role == NativeReplicaRole::Idle)
+        .expect("validated I/S admission");
+    let remote = state
+        .remote_idles
+        .iter_mut()
+        .find(|r| r.target == target.node)
+        .ok_or(Failure::Admission("missing dropped admission build"))?;
+    let built = remote
+        .add_reply()
+        .filter(|r| r.error == 0 && r.unit == state.body.unit)
+        .ok_or(Failure::Admission(
+            "dropped admission requires the current Ready Idle",
+        ))?;
+    let mut expected = built.replica;
+    expected.previous_role = NativeReplicaRole::Idle;
+    expected.current_role = NativeReplicaRole::Secondary;
+    expected.up = false;
+    expected.state = NativeReplicaState::Dropped;
+    if *target != expected {
+        return Err(Failure::Admission(
+            "dropped admission changed the built Idle",
+        ));
     }
-    shape(body, old, primary)
+    remote.ready = false;
+    remote.removal = Some(RemoteRemoval {
+        body: Arc::new(AddInstance {
+            unit: body.unit.clone(),
+            service: body.service.clone(),
+            replica: local(body, &state.body.replica.node)?.clone(),
+        }),
+        replica: target.clone(),
+        fm_request: None,
+        result: None,
+        detail: ProxyErrorDetail::default(),
+    });
+    Ok(())
 }
 
 fn matches_deactivated(
@@ -1021,7 +1088,13 @@ pub(super) fn transition(
             if !admission.owner_ready || !admission.node_open || !admission.node_activated {
                 return Ok(Transition::ignored(Disposition::IgnoredNotReady));
             }
-            shape(&body.configuration, current, &admission.local_node)?;
+            let ready = ready_admission(&body.configuration);
+            let requested = ready.as_ref().unwrap_or(&body.configuration);
+            shape(requested, current, &admission.local_node)?;
+            let mut state = current.clone();
+            if ready.is_some() {
+                start_admission_removal(&mut state, &body.configuration)?;
+            }
             if secondary_loss {
                 if local(&body.configuration, &admission.local_node)?.id != current.body.replica.id
                     || local(&body.configuration, &admission.local_node)?.instance
@@ -1050,7 +1123,7 @@ pub(super) fn transition(
                             "Secondary repair requires one fresh Ready Idle",
                         ));
                     };
-                    let actual = local(&body.configuration, &fresh.target)?;
+                    let actual = local(requested, &fresh.target)?;
                     let mut expected = fresh.reply.as_ref().expect("Ready Idle").replica.clone();
                     expected.previous_role = NativeReplicaRole::Idle;
                     expected.current_role = NativeReplicaRole::Secondary;
@@ -1061,7 +1134,6 @@ pub(super) fn transition(
                         ));
                     }
                 }
-                let mut state = current.clone();
                 apply_body(&mut state, &body.configuration, &admission.local_node)?;
                 state.reconfiguration = Some(Reconfiguration {
                     request: body.configuration,
@@ -1160,7 +1232,6 @@ pub(super) fn transition(
                     "configuration omitted a remote build owner",
                 ));
             }
-            let mut state = current.clone();
             let mut effects = vec![];
             description::update(&mut state, &body.configuration.service, &mut effects);
             apply_body(&mut state, &body.configuration, &admission.local_node)?;
@@ -1389,7 +1460,12 @@ pub(super) fn transition(
                 {
                     return Ok(Transition::ignored(Disposition::IgnoredNotReady));
                 }
-                deactivation_shape(&body.configuration, current, source)?;
+                let ready = ready_admission(&body.configuration);
+                shape(
+                    ready.as_ref().unwrap_or(&body.configuration),
+                    current,
+                    source,
+                )?;
                 let expected = local(&body.configuration, &admission.local_node)?;
                 if body.force
                     || (current.fm_primary
@@ -1653,7 +1729,9 @@ pub(super) fn transition(
             };
             let flags = match config.stage {
                 ConfigurationStage::Catchup => NativeProxyFlags::CATCH_UP,
-                ConfigurationStage::End => NativeProxyFlags::END_RECONFIGURATION,
+                ConfigurationStage::End if pending_admission_removal(current).is_none() => {
+                    NativeProxyFlags::END_RECONFIGURATION
+                }
                 ConfigurationStage::Secondary => NativeProxyFlags::NONE,
                 _ => return Ok(Transition::ignored(Disposition::IgnoredStale)),
             };

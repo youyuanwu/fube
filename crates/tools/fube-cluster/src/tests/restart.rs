@@ -904,8 +904,14 @@ async fn sqlite_ra_lost_admission_during_deactivation_waits_for_the_survivor() {
     lost_admission(AdmissionLoss::Deactivate).await;
 }
 
+#[tokio::test]
+async fn sqlite_ra_lost_admission_first_delivery_already_has_the_destination_down() {
+    lost_admission(AdmissionLoss::FirstDelivery).await;
+}
+
 #[derive(PartialEq)]
 enum AdmissionLoss {
+    FirstDelivery,
     Catchup,
     Deactivate,
     BeforeActivate,
@@ -951,7 +957,20 @@ async fn lost_admission(phase: AdmissionLoss) {
             .rebuild_replica("build", &partition, original.clone(), 3)
             .await?;
         let mut paused = None;
-        let held = if matches!(
+        let held = if phase == AdmissionLoss::FirstDelivery {
+            let built = hold_peer_loss_incoming(&mut cluster, 0, "AddReplicaReply", budget).await?;
+            cluster.receive_message(0, built).await?;
+            // Commit the FM admission but lose its first outbound message.
+            cluster
+                .manager
+                .update(
+                    |ledger| ledger.start_repair_configuration(Instant::now()),
+                    |_, _, _| Ok(vec![]),
+                )
+                .await?
+                .ok_or("missing first admission")?;
+            None
+        } else if matches!(
             phase,
             AdmissionLoss::Deactivate | AdmissionLoss::BeforeActivate
         ) {
@@ -1083,6 +1102,9 @@ async fn lost_admission(phase: AdmissionLoss) {
                         .ok_or("missing admission update")?;
                     assert_eq!(retry, down_request);
                     cluster.send_configuration(&retry).await?;
+                    if phase == AdmissionLoss::FirstDelivery {
+                        cluster.send_configuration(&admission).await?;
+                    }
                     if let Some(ready) = pending_fence {
                         let expected = serde_json::to_value(&retry.configuration).map_err(err)?;
                         observe_without_fm_scan(&cluster, |c| {
@@ -1277,7 +1299,8 @@ async fn lost_admission(phase: AdmissionLoss) {
         assert_eq!(
             slot.unit,
             match phase {
-                AdmissionLoss::Catchup
+                AdmissionLoss::FirstDelivery
+                | AdmissionLoss::Catchup
                 | AdmissionLoss::Deactivate
                 | AdmissionLoss::BeforeActivate => base.unit.clone(),
                 AdmissionLoss::Activate => admission.configuration.unit.clone(),

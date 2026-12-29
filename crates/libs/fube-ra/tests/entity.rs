@@ -9078,66 +9078,215 @@ async fn fenced_admission_drop_during_deactivation_preserves_the_pending_survivo
     fenced_admission_drop(ConfigurationStage::Deactivate).await;
 }
 
-async fn fenced_admission_drop(stage: ConfigurationStage) {
+async fn ready_repair_admission() -> (Store, Executor, Arc<Hooks>, Configuration) {
+    let (store, executor, hooks) = setup(WAIT).await;
+    let mut removal = built_three_idles(&executor).await;
+    complete_primary_activation(&executor, &removal).await;
+    removal.unit.previous = removal.unit.current;
+    removal.unit.current.configuration += 1;
+    for r in &mut removal.replicas.0 {
+        r.previous_role = r.current_role;
+    }
+    let lost = &mut removal.replicas.0[2];
+    lost.current_role = NativeReplicaRole::None;
+    lost.up = false;
+    lost.state = NativeReplicaState::Dropped;
+    finish_same_primary_restoration(&executor, &hooks, removal).await;
+    let primary = state(&executor);
+    let mut build = fm_idle_request(&primary);
+    build.replica.id += 100;
+    build.replica.instance += 100;
+    run(&executor, fm_add_idle(build.clone())).await;
+    effects(&executor);
+    let mut fresh = build.replica;
+    fresh.replication_endpoint = "127.0.0.1:12400".into();
+    let generation = generation_header(admission().generation.generation);
+    run(
+        &executor,
+        Command::CreateReplicaReply {
+            source: fresh.node.clone(),
+            generation: generation.clone(),
+            body: Box::new(CreateReplicaReply {
+                unit: build.unit.clone(),
+                replica: fresh.clone(),
+                error: 0,
+            }),
+        },
+    )
+    .await;
+    effects(&executor);
+    run(
+        &executor,
+        Command::CompleteBuild(Box::new(BuildCompletion {
+            unit: build.unit,
+            local: primary.body.replica.clone(),
+            remote: fresh.clone(),
+            error: 0,
+            detail: ProxyErrorDetail::default(),
+        })),
+    )
+    .await;
+    effects(&executor);
+    let mut repair = primary.configuration.clone().unwrap();
+    repair.unit.previous = repair.unit.current;
+    repair.unit.current.configuration += 1;
+    for r in &mut repair.replicas.0 {
+        r.previous_role = r.current_role;
+    }
+    fresh.previous_role = NativeReplicaRole::Idle;
+    fresh.current_role = NativeReplicaRole::Secondary;
+    fresh.state = NativeReplicaState::Ready;
+    repair.replicas.0.push(fresh);
+    (store, executor, hooks, repair)
+}
+
+#[tokio::test]
+async fn fenced_admission_drop_on_first_delivery_retires_idle_without_removing_membership() {
     for veto in [true, false] {
-        let (store, executor, hooks) = setup(WAIT).await;
-        let mut removal = built_three_idles(&executor).await;
-        complete_primary_activation(&executor, &removal).await;
-        removal.unit.previous = removal.unit.current;
-        removal.unit.current.configuration += 1;
-        for r in &mut removal.replicas.0 {
-            r.previous_role = r.current_role;
+        let (store, executor, hooks, repair) = ready_repair_admission().await;
+        let before = state(&executor);
+        let mut down = repair.clone();
+        down.replicas.0[2].up = false;
+        down.replicas.0[2].state = NativeReplicaState::Dropped;
+        for case in 0..5 {
+            let mut bad = down.clone();
+            match case {
+                0 => bad.replicas.0[2].instance += 1,
+                1 => bad.replicas.0[2].replication_endpoint = "127.0.0.1:12401".into(),
+                2 => bad.replicas.0[2].state = NativeReplicaState::Ready,
+                3 => bad.replicas.0[1].up = false,
+                _ => bad.unit.current.configuration += 1,
+            }
+            assert!(executor
+                .submit(reconfigure(bad))
+                .unwrap()
+                .wait(WAIT)
+                .await
+                .is_err());
         }
-        let lost = &mut removal.replicas.0[2];
-        lost.current_role = NativeReplicaRole::None;
-        lost.up = false;
-        lost.state = NativeReplicaState::Dropped;
-        finish_same_primary_restoration(&executor, &hooks, removal).await;
-        let primary = state(&executor);
-        let mut build = fm_idle_request(&primary);
-        build.replica.id += 100;
-        build.replica.instance += 100;
-        run(&executor, fm_add_idle(build.clone())).await;
-        effects(&executor);
-        let mut fresh = build.replica;
-        fresh.replication_endpoint = "127.0.0.1:12400".into();
+        let (entered, release) = hooks.pause(veto);
+        let ticket = executor.submit(reconfigure(down.clone())).unwrap();
+        tokio::time::timeout(WAIT, entered).await.unwrap().unwrap();
+        assert_eq!(state(&executor), before);
+        assert!(effects(&executor).is_empty());
+        release.send(()).unwrap();
+        if veto {
+            assert!(matches!(ticket.wait(WAIT).await, Err(Failure::Store(_))));
+            assert_eq!(state(&executor), before);
+            assert!(effects(&executor).is_empty());
+            finish(&store, &executor).await;
+            continue;
+        }
+        ticket.wait(WAIT).await.unwrap();
+        let actions = effects(&executor);
+        let catchup = configured(&actions);
+        assert_eq!(catchup.flags, NativeProxyFlags::CATCH_UP);
+        assert_eq!(catchup.replicas, down.replicas);
+        let removed = RemovalCompletion {
+            unit: down.unit.clone(),
+            local: catchup.local.clone(),
+            remote: down.replicas.0[2].clone(),
+            error: 0,
+            detail: ProxyErrorDetail::default(),
+        };
+        assert!(matches!(actions.as_slice(),
+            [Effect::RemoveIdle { body, replica, .. }, Effect::UpdateConfiguration { .. }]
+            if body.unit == removed.unit && body.replica == removed.local && **replica == removed.remote));
+        assert_eq!(
+            run(&executor, reconfigure(repair.clone())).await,
+            Disposition::IgnoredStale
+        );
+        let mut stale = removed.clone();
+        stale.unit = before.body.unit.clone();
+        assert_eq!(
+            run(&executor, Command::CompleteRemoval(Box::new(stale))).await,
+            Disposition::IgnoredStale
+        );
+        let mut failed = removed.clone();
+        failed.error = -1;
+        run(&executor, Command::CompleteRemoval(Box::new(failed))).await;
+        assert!(effects(&executor).is_empty());
+        run(&executor, reconfigure(down.clone())).await;
+        assert_eq!(effects(&executor), actions);
+
+        let mut end = catchup.clone();
+        end.flags = NativeProxyFlags::END_RECONFIGURATION;
+        run(&executor, Command::CompleteConfiguration(Box::new(catchup))).await;
+        assert!(matches!(
+            effects(&executor).as_slice(),
+            [Effect::RemoveIdle { .. }, Effect::PeerDeactivate { .. }]
+        ));
+        let survivor = &down.replicas.0[1];
         let generation = generation_header(admission().generation.generation);
         run(
             &executor,
-            Command::CreateReplicaReply {
-                source: fresh.node.clone(),
+            Command::DeactivateReply {
+                source: survivor.node.clone(),
                 generation: generation.clone(),
-                body: Box::new(CreateReplicaReply {
-                    unit: build.unit.clone(),
-                    replica: fresh.clone(),
+                body: Box::new(deactivation_reply(&down)),
+            },
+        )
+        .await;
+        assert!(matches!(
+            effects(&executor).as_slice(),
+            [Effect::RemoveIdle { .. }, Effect::PeerActivate { .. }]
+        ));
+        let mut unit = down.unit.clone();
+        unit.previous = Epoch::default();
+        let mut replica = survivor.clone();
+        replica.previous_role = NativeReplicaRole::None;
+        run(
+            &executor,
+            Command::ActivateReply {
+                source: survivor.node.clone(),
+                generation,
+                body: Box::new(ActivateReply {
+                    unit,
+                    replica,
                     error: 0,
                 }),
             },
         )
         .await;
-        effects(&executor);
+        assert!(matches!(
+            effects(&executor).as_slice(),
+            [Effect::RemoveIdle { .. }]
+        ));
+        assert_eq!(
+            run(&executor, Command::CompleteConfiguration(Box::new(end))).await,
+            Disposition::IgnoredStale
+        );
         run(
             &executor,
-            Command::CompleteBuild(Box::new(BuildCompletion {
-                unit: build.unit,
-                local: primary.body.replica.clone(),
-                remote: fresh.clone(),
-                error: 0,
-                detail: ProxyErrorDetail::default(),
-            })),
+            Command::CompleteRemoval(Box::new(removed.clone())),
         )
         .await;
-        effects(&executor);
-        let mut repair = primary.configuration.clone().unwrap();
-        repair.unit.previous = repair.unit.current;
-        repair.unit.current.configuration += 1;
-        for r in &mut repair.replicas.0 {
-            r.previous_role = r.current_role;
-        }
-        fresh.previous_role = NativeReplicaRole::Idle;
-        fresh.current_role = NativeReplicaRole::Secondary;
-        fresh.state = NativeReplicaState::Ready;
-        repair.replicas.0.push(fresh);
+        let actions = effects(&executor);
+        assert!(matches!(
+            actions.as_slice(),
+            [Effect::UpdateConfiguration { .. }]
+        ));
+        let end = configured(&actions);
+        assert_eq!(end.flags, NativeProxyFlags::END_RECONFIGURATION);
+        assert_eq!(end.replicas, down.replicas);
+        capture_committed_lfum(&executor, &down, down.unit.current, true).await;
+        assert_eq!(
+            run(&executor, Command::CompleteRemoval(Box::new(removed))).await,
+            Disposition::IgnoredStale
+        );
+        run(&executor, Command::CompleteConfiguration(Box::new(end))).await;
+        assert!(
+            matches!(effects(&executor).as_slice(), [Effect::DoReconfigurationReply(reply)]
+            if !reply.replicas.0[2].up && reply.replicas.0[2].state == NativeReplicaState::Dropped)
+        );
+        finish(&store, &executor).await;
+    }
+}
+
+async fn fenced_admission_drop(stage: ConfigurationStage) {
+    for veto in [true, false] {
+        let (store, executor, hooks, repair) = ready_repair_admission().await;
+        let generation = generation_header(admission().generation.generation);
         run(&executor, reconfigure(repair.clone())).await;
         let catchup = configured(&effects(&executor));
         let mut down = repair.clone();

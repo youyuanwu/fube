@@ -1411,6 +1411,22 @@ pub(super) fn complete_removal(
         .expect("checked removal");
     removal.result = Some(event.error);
     removal.detail = event.detail;
+    if reconfiguration::pending_admission_removal(current)
+        .is_some_and(|r| r.replica == event.remote)
+    {
+        // RAP has retired the Idle session, not the down member of CC.
+        let effects = if event.error == 0
+            && state
+                .reconfiguration
+                .as_ref()
+                .is_some_and(|c| c.stage == ConfigurationStage::End)
+        {
+            reconfiguration::pending_effects(&state)
+        } else {
+            vec![]
+        };
+        return Ok(lifecycle::changed(state, effects, false));
+    }
     if event.error == 0 {
         state.remove_remote_configuration(&event.remote.node);
     }
