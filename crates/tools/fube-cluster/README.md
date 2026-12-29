@@ -329,7 +329,9 @@ and the Primary must finish its runtime update. The original rebuild stays
 `unknown`: the reply confirms membership history, not a live replica.
 Use the saved predecessor to explicitly remove the down Secondary with
 `reconfigure_partition`, wait for completion, then repeat steps 2 and 3.
-Without the matching reply, removal and restart stay blocked.
+If the [removal reply is lost](../../../docs/cluster/RustRaPort.md#r5ag-lost-explicit-removal-reply),
+keep driving the same removal operation. Two current members do not prove
+completion. Wait for FM to accept the replay before preparing restart.
 If SQLite still holds the earlier Idle epoch, keep that record intact.
 The supervisor verifies the intervening admission and removal before
 allowing the next rejoin.

@@ -939,6 +939,11 @@ async fn sqlite_ra_lost_admission_replays_down_reply_without_runtime_or_survivor
     lost_admission(AdmissionLoss::DownReply).await;
 }
 
+#[tokio::test]
+async fn sqlite_ra_lost_removal_reply_blocks_rejoin_until_fm_accepts_replay() {
+    lost_admission(AdmissionLoss::RemovalReply).await;
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum AdmissionLoss {
     FirstDelivery,
@@ -946,6 +951,7 @@ enum AdmissionLoss {
     FailedRemoval,
     FailedFinalUpdate,
     DownReply,
+    RemovalReply,
     FailedCatchupInstall,
     LateCatchupInstall,
     Catchup,
@@ -1005,7 +1011,11 @@ async fn lost_admission(phase: AdmissionLoss) {
             .rebuild_replica("build", &partition, original.clone(), 3)
             .await?;
         let mut paused = None;
-        let held = if phase == AdmissionLoss::FirstDelivery || hold_cleanup {
+        let held = if matches!(
+            phase,
+            AdmissionLoss::FirstDelivery | AdmissionLoss::RemovalReply
+        ) || hold_cleanup
+        {
             let built = hold_peer_loss_incoming(&mut cluster, 0, "AddReplicaReply", budget).await?;
             cluster.receive_message(0, built).await?;
             // Commit the FM admission but lose its first outbound message.
@@ -1344,7 +1354,7 @@ async fn lost_admission(phase: AdmissionLoss) {
                 .configuration_retry(now)
                 .ok_or("missing admission replay")?;
             assert_eq!(retry, down_request);
-            replay_completed_admission(&mut cluster, held, &retry).await?
+            replay_completed_configuration(&mut cluster, held, &retry).await?
         } else {
             held
         };
@@ -1397,6 +1407,9 @@ async fn lost_admission(phase: AdmissionLoss) {
         cluster
             .reconfigure_partition("remove-again", &partition, lost.clone())
             .await?;
+        if phase == AdmissionLoss::RemovalReply {
+            replay_lost_removal(&mut cluster, &completed, &lost, budget).await?;
+        }
         cluster.wait_operation("remove-again", budget).await?;
         let survivors = cluster.ledger.current_membership()?;
         assert!(
@@ -1446,6 +1459,7 @@ async fn lost_admission(phase: AdmissionLoss) {
                 | AdmissionLoss::FailedRemoval
                 | AdmissionLoss::FailedFinalUpdate
                 | AdmissionLoss::DownReply
+                | AdmissionLoss::RemovalReply
                 | AdmissionLoss::FailedCatchupInstall
                 | AdmissionLoss::LateCatchupInstall
                 | AdmissionLoss::Catchup
@@ -1499,7 +1513,77 @@ async fn lost_admission(phase: AdmissionLoss) {
     assert_eq!(cleanup["clean"], true, "{cleanup}");
 }
 
-async fn replay_completed_admission(
+async fn replay_lost_removal(
+    cluster: &mut Cluster,
+    admission: &ConfigurationReply,
+    lost: &ReplicaRef,
+    budget: Duration,
+) -> Result<()> {
+    let request = cluster.ledger.swap.as_ref().unwrap().body.clone();
+    assert_eq!(request.configuration.unit.previous, admission.unit.current);
+    let held = hold_peer_loss_incoming(cluster, 0, "DoReconfigurationReply", budget).await?;
+    let (removed, owner) = decode_do_reconfiguration_reply(&held.message).map_err(err)?;
+    assert_eq!(owner, Owner::Fm);
+    assert_eq!(removed.unit.current, request.configuration.unit.current);
+    assert_eq!(removed.replicas.0.len(), 2);
+    assert!(removed.replicas.0.iter().all(|r| r.id != lost.replica));
+    let expected = serde_json::to_value(&request.configuration).map_err(err)?;
+    observe_without_fm_scan(cluster, |c| {
+        let status = c.status();
+        let config = &status["nodes"][0]["retained_work"]["local_replica"]["configuration"];
+        config["stage"] == "Complete" && config["request"] == expected
+    })
+    .await?;
+
+    let pending = |c: &Cluster| {
+        assert!(c.ledger.swap.as_ref().unwrap().reply.is_none());
+        assert_eq!(c.ledger.result("remove-again")["state"], "pending");
+        assert!(
+            c.ledger
+                .catalog
+                .replica(&removed.unit.id, &c.children[2].launch.node)
+                .unwrap()
+                .flags
+                .pending_remove
+        );
+        assert!(c.ledger.configured_restart_predecessor(2).is_err());
+    };
+    pending(cluster);
+    cluster.ledger.configuration_reply(0, admission.clone())?;
+    cluster.ledger.configuration_reply(1, removed.clone())?;
+    let mut stale = removed.clone();
+    stale
+        .replicas
+        .0
+        .iter_mut()
+        .find(|r| r.current_role == NativeReplicaRole::Secondary)
+        .unwrap()
+        .instance += 1;
+    cluster.ledger.configuration_reply(0, stale)?;
+    pending(cluster);
+    assert!(cluster.prepare_ra_restart(3).await.is_err());
+    let now = Instant::now() + Duration::from_secs(11);
+    let retry = cluster
+        .ledger
+        .configuration_retry(now)
+        .ok_or("missing removal replay")?;
+    assert_eq!(retry, request);
+    let replay = replay_completed_configuration(cluster, held, &retry).await?;
+    pending(cluster);
+    assert!(cluster.prepare_ra_restart(3).await.is_err());
+    cluster.receive_message(0, replay).await?;
+    assert_eq!(
+        cluster.ledger.swap.as_ref().unwrap().reply.as_ref(),
+        Some(&removed)
+    );
+    assert!(cluster
+        .ledger
+        .configuration_retry(now + Duration::from_secs(11))
+        .is_none());
+    Ok(())
+}
+
+async fn replay_completed_configuration(
     cluster: &mut Cluster,
     lost: wire::Incoming,
     retry: &DoReconfiguration,
@@ -3081,20 +3165,45 @@ fn completed(body: &DoReconfiguration) -> ConfigurationReply {
     reply.unit.previous = Epoch::default();
     reply.replicas.0.retain(|r| r.current_role.is_active());
     for replica in &mut reply.replicas.0 {
-        replica.previous_role = NativeReplicaRole::None;
         if body.configuration.unit.current.configuration & !0xffff_ffff
             != body.configuration.unit.previous.configuration & !0xffff_ffff
         {
             replica.first_lsn = 0;
             replica.last_lsn = 0;
         }
-        replica.service_endpoint = if replica.current_role == NativeReplicaRole::Primary {
-            "127.0.0.1:23459".into()
-        } else {
-            String::new()
-        };
+        if replica.current_role != NativeReplicaRole::Primary {
+            replica.service_endpoint.clear();
+        } else if replica.previous_role != NativeReplicaRole::Primary {
+            replica.service_endpoint = "127.0.0.1:23459".into();
+        }
+        replica.previous_role = NativeReplicaRole::None;
     }
     reply
+}
+
+#[test]
+fn node_down_removal_replay_cannot_change_the_surviving_primary_endpoint() {
+    let mut ledger = configured_ledger(3, 2);
+    ledger.record_node_down(2, proof(&ledger, 2)).unwrap();
+    let request = ledger.reconfigure_node_down(2).unwrap().unwrap();
+    let reply = completed(&request);
+    let mut foreign = reply.clone();
+    let primary = foreign
+        .replicas
+        .0
+        .iter_mut()
+        .find(|r| r.current_role == NativeReplicaRole::Primary)
+        .unwrap();
+    primary.service_endpoint = "127.0.0.1:1".into();
+    ledger.configuration_reply(0, foreign).unwrap();
+    assert!(ledger.swap.as_ref().unwrap().reply.is_none());
+    assert!(ledger.configured_restart_predecessor(2).is_err());
+    assert_eq!(
+        ledger.configuration_retry(Instant::now() + Duration::from_secs(11)),
+        Some(request)
+    );
+    ledger.configuration_reply(0, reply).unwrap();
+    ledger.configured_restart_predecessor(2).unwrap();
 }
 
 #[test]

@@ -6134,7 +6134,10 @@ impl Ledger {
             actual.previous_role = expected.previous_role;
             actual.first_lsn = expected.first_lsn;
             actual.last_lsn = expected.last_lsn;
-            actual.service_endpoint = expected.service_endpoint.clone();
+            // A same-Primary removal cannot publish a replacement endpoint.
+            if !same_primary_node_down {
+                actual.service_endpoint = expected.service_endpoint.clone();
+            }
             if actual != *expected
                 || r.previous_role != NativeReplicaRole::None
                 || (r.up
