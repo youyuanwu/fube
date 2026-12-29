@@ -317,6 +317,12 @@ even if FM still shows both survivors as `Running`. The rejoined Node
 stays live without a replica. No build was admitted, so there is no
 operation to cancel or restart attempt to re-fence.
 
+If [a survivor app exits during Idle copy](../../../docs/cluster/RustRaPort.md#r5aq-survivor-loss-during-idle-copy),
+the admitted rebuild becomes `unknown` when the supervisor observes the
+loss. The completed restart stays `complete`. A late copy success cannot
+make the Idle a voter. Do not report the destination down or cancel the
+build on the basis of a survivor loss.
+
 If the [rejoined Node exits before rebuild](../../../docs/cluster/RustRaPort.md#r5o-loss-after-rejoin-before-rebuild),
 call `node_down` for that incarnation, then repeat step 2 with a new
 operation ID. Do not repeat `reconfigure_partition` or use

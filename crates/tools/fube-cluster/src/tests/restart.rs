@@ -1109,6 +1109,144 @@ async fn lose_rebuilt_secondary(
 }
 
 #[tokio::test]
+async fn sqlite_ra_primary_exit_during_idle_copy_fences_rebuild() {
+    survivor_exit_during_idle_copy(0).await;
+}
+
+#[tokio::test]
+async fn sqlite_ra_secondary_exit_during_idle_copy_fences_late_success() {
+    survivor_exit_during_idle_copy(1).await;
+}
+
+async fn survivor_exit_during_idle_copy(survivor: usize) {
+    let fixture = Fixture::new("sqlite-ra-survivor-copy");
+    let mut config = fixture.config();
+    config.profile = ServiceProfile::Stateful {
+        target: 3,
+        minimum: 2,
+    };
+    config.app = support::binary("hosting-local-app", "FUBE_CLUSTER_STATEFUL_APP");
+    let mut cluster = Cluster::new(config).unwrap();
+    cluster.start_with_ra_store().await.unwrap();
+    let work = cluster.ledger.placements[0]
+        .profile
+        .as_ref()
+        .unwrap()
+        .runtime_root
+        .join("deployment/HostingLocalStatefulApp_App1/work");
+    let release = work.join("local-copy-state.release");
+    let result = peer_idle_catch(Box::pin(async {
+        let (reserved, predecessor) = prepare_secondary_restart(&mut cluster).await?;
+        let partition = cluster.children[0].launch.partition.clone();
+        let writer = cluster.ledger.placements[0].endpoint.clone().unwrap();
+        assert!(data_contact(&writer, b"write\n").contains("committed=1"));
+        let restart = || command("rejoin", "restart-node", Some(3));
+        let completed = cluster.execute(restart()).await?;
+        let survivors = cluster.ledger.current_membership()?;
+        let pid = cluster.ledger.placements[survivor]
+            .profile
+            .as_ref()
+            .unwrap()
+            .app_pid;
+        fs::write(work.join("local-copy-state.block"), b"hold copy").map_err(err)?;
+        let pending = cluster
+            .rebuild_replica("build", &partition, predecessor.clone(), 3)
+            .await?;
+        assert_eq!(pending["phase"], "building");
+        until(&mut cluster, |_| {
+            work.join("local-copy-state.held").exists()
+        })
+        .await;
+        let build = cluster.ledger.repair.as_ref().unwrap().build.body.clone();
+        assert_eq!(build.replica.node, reserved);
+        assert_eq!(build.replica.current_role, NativeReplicaRole::Idle);
+        assert_eq!(build.replica.state, NativeReplicaState::InBuild);
+        assert!(!work.join("local-copy-state.retired").exists());
+
+        // Keep the Node's drop report behind the supervisor's ownership scan.
+        let mut node = quorum::PausedProcess::pause(cluster.children[survivor].node_pid).await?;
+        quorum::PausedProcess::pause(pid).await?.kill()?;
+        observe_without_fm_scan(&cluster, |_| crate::restart::group_stopped(pid).unwrap()).await?;
+        cluster.drive().await;
+        let lost = &cluster.ledger.placements[survivor];
+        assert!(lost.link_alive && !lost.loss_reported);
+        assert_eq!(lost.observed, Observed::Running);
+        let unknown = cluster.ledger.result("build");
+        assert_eq!(unknown["state"], "unknown", "{unknown}");
+        assert_eq!(unknown["incarnation"], pending["incarnation"]);
+        assert_eq!(cluster.ledger.current_membership()?, survivors);
+        assert!(cluster
+            .ledger
+            .idle_retry(0, Instant::now() + Duration::from_secs(11))
+            .is_none());
+        assert_eq!(
+            cluster
+                .rebuild_replica("build", &partition, predecessor.clone(), 3)
+                .await?,
+            unknown
+        );
+        assert!(cluster.cancel_rebuild("cancel", "build").await.is_err());
+        assert!(cluster
+            .rebuild_replica("retry", &partition, predecessor, 3)
+            .await
+            .is_err());
+
+        if survivor == 1 {
+            fs::write(&release, b"release copy").map_err(err)?;
+            let incoming = hold_peer_loss_incoming(
+                &mut cluster,
+                0,
+                "AddReplicaReply",
+                Duration::from_secs(15),
+            )
+            .await?;
+            let (reply, _) = decode_add_replica_reply(&incoming.message).map_err(err)?;
+            assert_eq!(reply.error, 0);
+            assert_eq!(reply.replica.node, reserved);
+            assert_eq!(reply.replica.instance, build.replica.instance);
+            assert_eq!(reply.replica.state, NativeReplicaState::Ready);
+            cluster.receive_message(0, incoming).await?;
+            assert!(!cluster.ledger.placements[survivor].loss_reported);
+            assert!(cluster
+                .ledger
+                .repair
+                .as_ref()
+                .unwrap()
+                .build
+                .reply
+                .is_none());
+            assert_eq!(cluster.ledger.current_membership()?, survivors);
+        }
+        node.resume()?;
+        until(&mut cluster, |c| {
+            c.ledger.placements[survivor].loss_reported
+        })
+        .await;
+        assert_eq!(cluster.ledger.result("build"), unknown);
+        assert_eq!(cluster.execute(restart()).await?, completed);
+        let repair = cluster.ledger.repair.as_ref().unwrap();
+        assert!(repair.unknown && repair.build.reply.is_none() && repair.configuration.is_none());
+        assert_eq!(
+            cluster
+                .ledger
+                .catalog
+                .replica(&build.unit.id, &reserved)
+                .unwrap()
+                .description,
+            build.replica
+        );
+        assert_eq!(cluster.ledger.current_membership()?.unit, survivors.unit);
+        assert!(cluster.ledger.placements[2].node_down.is_none());
+        Ok::<(), String>(())
+    }))
+    .await;
+    let _ = fs::write(&release, b"release copy");
+    let cleanup = cluster.shutdown().await;
+    result.unwrap().unwrap();
+    assert_eq!(cleanup["clean"], true, "{cleanup}");
+}
+
+#[tokio::test]
 async fn sqlite_ra_lost_idle_requires_primary_removal_before_another_copy() {
     lost_rebuild_idle(IdleLoss::Copying).await;
 }

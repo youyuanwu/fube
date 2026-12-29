@@ -735,6 +735,24 @@ impl Ledger {
         Some(failure)
     }
 
+    pub(crate) fn copying_restart_idle(&self) -> Option<usize> {
+        let repair = self.repair.as_ref()?;
+        if repair.unknown
+            || repair.build.cancelled
+            || repair.build.reply.is_some()
+            || repair.configuration.is_some()
+            || !repair.has_current_idle(&self.catalog)
+        {
+            return None;
+        }
+        let index = self.repair_destination_index()?;
+        let target = &self.placements[index];
+        (target.launch.profile.configured_inventory()
+            && target.restart_inventory.is_some()
+            && target.node_down.is_none())
+        .then_some(index)
+    }
+
     pub(super) fn fenced_restart_idle(&self) -> Result<usize> {
         let repair = self.repair.as_ref().ok_or("no restart build")?;
         let index = self

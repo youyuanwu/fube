@@ -361,6 +361,20 @@ impl Cluster {
                 }
             }
         }
+        let Some(index) = self.manager.ledger.copying_restart_idle() else {
+            return;
+        };
+        if self.manager.check_update_admission().is_ok()
+            && self
+                .manager
+                .verify_bound_survivors(index, &mut self.processes)
+                .is_err()
+        {
+            // The app can exit before its Node reports the drop. Fence only the build.
+            let ledger = &mut self.manager.ledger;
+            ledger.repair.as_mut().expect("copying Idle").unknown = true;
+            ledger.refresh_scenario_operations();
+        }
     }
 
     pub async fn update_service(&mut self, index: usize, service: Service) -> Result<()> {
