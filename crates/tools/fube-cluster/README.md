@@ -317,12 +317,14 @@ even if FM still shows both survivors as `Running`. The rejoined Node
 stays live without a replica. No build was admitted, so there is no
 operation to cancel or restart attempt to re-fence.
 
-If a survivor app exits [during Idle copy](../../../docs/cluster/RustRaPort.md#r5aq-survivor-loss-during-idle-copy)
-or [before FM accepts the build reply](../../../docs/cluster/RustRaPort.md#r5ar-survivor-loss-before-build-reply-acceptance),
+If a survivor app exits [during Idle copy](../../../docs/cluster/RustRaPort.md#r5aq-survivor-loss-during-idle-copy),
+[before FM accepts the build reply](../../../docs/cluster/RustRaPort.md#r5ar-survivor-loss-before-build-reply-acceptance)
+or [after acceptance but before membership admission](../../../docs/cluster/RustRaPort.md#r5as-survivor-loss-after-ready-idle-acceptance),
 the admitted rebuild becomes `unknown` when the loss is observed. The
-completed restart stays `complete`. Even a successful copy reply cannot
-make the Idle a voter. Do not report the destination down or cancel the
-build on the basis of a survivor loss.
+completed restart stays `complete`. FM retains an already accepted Ready
+Idle and its replication endpoint, but the Idle is not a voter. Do not
+report the destination down or cancel the build on the basis of a
+survivor loss.
 
 If the [rejoined Node exits before rebuild](../../../docs/cluster/RustRaPort.md#r5o-loss-after-rejoin-before-rebuild),
 call `node_down` for that incarnation, then repeat step 2 with a new

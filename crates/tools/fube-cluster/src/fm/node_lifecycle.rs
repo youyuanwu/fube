@@ -735,12 +735,12 @@ impl Ledger {
         Some(failure)
     }
 
-    pub(crate) fn copying_restart_idle(&self) -> Option<usize> {
+    pub(crate) fn restart_idle_in_state(&self, state: NativeReplicaState) -> Option<usize> {
         let repair = self.repair.as_ref()?;
         if repair.unknown
             || repair.build.cancelled
-            || repair.build.reply.is_some()
             || repair.configuration.is_some()
+            || repair.idle_description()?.state != state
             || !repair.has_current_idle(&self.catalog)
         {
             return None;
@@ -755,7 +755,10 @@ impl Ledger {
 
     pub(crate) fn fence_restart_build(&mut self) {
         // App loss can precede the Node's drop report. Fence only the build.
-        self.repair.as_mut().expect("copying Idle").unknown = true;
+        self.repair
+            .as_mut()
+            .expect("unadmitted restart Idle")
+            .unknown = true;
         self.refresh_scenario_operations();
     }
 

@@ -1128,6 +1128,16 @@ async fn sqlite_ra_secondary_exit_before_build_reply_acceptance_fences_ready_idl
     survivor_exit_during_rebuild(1, IdleLoss::ReplyHeld).await;
 }
 
+#[tokio::test]
+async fn sqlite_ra_primary_exit_after_ready_idle_blocks_admission() {
+    survivor_exit_during_rebuild(0, IdleLoss::ReplyAccepted).await;
+}
+
+#[tokio::test]
+async fn sqlite_ra_secondary_exit_after_ready_idle_blocks_admission() {
+    survivor_exit_during_rebuild(1, IdleLoss::ReplyAccepted).await;
+}
+
 async fn release_idle_copy(
     cluster: &mut Cluster,
     release: &std::path::Path,
@@ -1190,45 +1200,57 @@ async fn survivor_exit_during_rebuild(survivor: usize, phase: IdleLoss) {
         assert_eq!(build.replica.current_role, NativeReplicaRole::Idle);
         assert_eq!(build.replica.state, NativeReplicaState::InBuild);
         assert!(!work.join("local-copy-state.retired").exists());
-        let held = if phase == IdleLoss::ReplyHeld {
-            Some(release_idle_copy(&mut cluster, &release, &build).await?)
-        } else {
-            None
+        let (held, accepted) = match phase {
+            IdleLoss::Copying => (None, None),
+            IdleLoss::ReplyHeld => (
+                Some(release_idle_copy(&mut cluster, &release, &build).await?),
+                None,
+            ),
+            IdleLoss::ReplyAccepted => {
+                let incoming = release_idle_copy(&mut cluster, &release, &build).await?;
+                cluster.receive_message(0, incoming).await?;
+                let repair = cluster.ledger.repair.as_ref().unwrap();
+                assert!(repair.configuration.is_none());
+                let ready = repair.build.reply.clone().unwrap();
+                assert!(!ready.replica.replication_endpoint.is_empty());
+                assert_eq!(cluster.ledger.current_membership()?, survivors);
+                (None, Some(ready))
+            }
         };
 
         // Withhold the drop report until after the rebuild has been fenced.
         let mut node = quorum::PausedProcess::pause(cluster.children[survivor].node_pid).await?;
         quorum::PausedProcess::pause(pid).await?.kill()?;
         observe_without_fm_scan(&cluster, |_| crate::restart::group_stopped(pid).unwrap()).await?;
-        if let Some(incoming) = held {
-            // Deliver the original success without another supervisor ownership scan.
-            assert_eq!(cluster.ledger.result("build"), pending);
-            cluster.receive_message(0, incoming).await?;
-            assert!(cluster
-                .ledger
-                .repair
-                .as_ref()
-                .unwrap()
-                .build
-                .reply
-                .is_none());
-            assert_eq!(
-                cluster.ledger.placements[2].observed_replica.as_ref(),
-                Some(&build.replica)
-            );
-            assert_eq!(
-                cluster
-                    .ledger
-                    .catalog
-                    .replica(&build.unit.id, &reserved)
-                    .unwrap()
-                    .description,
-                build.replica
-            );
-            cluster.advance_repair().await?;
-        } else {
+        if phase == IdleLoss::Copying {
             cluster.drive().await;
+        } else {
+            // Run FM reply/admission processing without another supervisor ownership scan.
+            if let Some(incoming) = held {
+                assert_eq!(cluster.ledger.result("build"), pending);
+                cluster.receive_message(0, incoming).await?;
+            }
+            cluster.advance_repair().await?;
         }
+        let repair = cluster.ledger.repair.as_ref().unwrap();
+        assert!(repair.configuration.is_none());
+        assert_eq!(repair.build.reply, accepted);
+        let expected = accepted
+            .as_ref()
+            .map_or(&build.replica, |reply| &reply.replica);
+        assert_eq!(
+            cluster.ledger.placements[2].observed_replica.as_ref(),
+            Some(expected)
+        );
+        assert_eq!(
+            &cluster
+                .ledger
+                .catalog
+                .replica(&build.unit.id, &reserved)
+                .unwrap()
+                .description,
+            expected
+        );
         let lost = &cluster.ledger.placements[survivor];
         assert!(lost.link_alive && !lost.loss_reported);
         assert_eq!(lost.observed, Observed::Running);
@@ -1274,15 +1296,16 @@ async fn survivor_exit_during_rebuild(survivor: usize, phase: IdleLoss) {
         assert_eq!(cluster.ledger.result("build"), unknown);
         assert_eq!(cluster.execute(restart()).await?, completed);
         let repair = cluster.ledger.repair.as_ref().unwrap();
-        assert!(repair.unknown && repair.build.reply.is_none() && repair.configuration.is_none());
+        assert!(repair.unknown && repair.configuration.is_none());
+        assert_eq!(repair.build.reply, accepted);
         assert_eq!(
-            cluster
+            &cluster
                 .ledger
                 .catalog
                 .replica(&build.unit.id, &reserved)
                 .unwrap()
                 .description,
-            build.replica
+            expected
         );
         assert_eq!(cluster.ledger.current_membership()?.unit, survivors.unit);
         assert!(cluster.ledger.placements[2].node_down.is_none());

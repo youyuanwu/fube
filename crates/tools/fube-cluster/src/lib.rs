@@ -361,7 +361,11 @@ impl Cluster {
                 }
             }
         }
-        let Some(index) = self.manager.ledger.copying_restart_idle() else {
+        let Some(index) = self
+            .manager
+            .ledger
+            .restart_idle_in_state(NativeReplicaState::InBuild)
+        else {
             return;
         };
         if self.manager.check_update_admission().is_ok()

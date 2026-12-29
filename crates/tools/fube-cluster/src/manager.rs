@@ -873,7 +873,7 @@ impl Manager {
                 if owner != Owner::Fm || !self.profile.peer_replicas() {
                     return Err("AddReplicaReply requires the original peer-idle FM profile".into());
                 }
-                if let Some(destination) = next.copying_restart_idle() {
+                if let Some(destination) = next.restart_idle_in_state(NativeReplicaState::InBuild) {
                     if self.verify_bound_survivor_apps(destination).is_err() {
                         next.fence_restart_build();
                     }
@@ -1286,8 +1286,18 @@ impl Manager {
             self.request_repair_build().await?;
         }
         self.read_repair_host().await?;
+        let lost_survivor = self
+            .ledger
+            .restart_idle_in_state(NativeReplicaState::Ready)
+            .is_some_and(|destination| self.verify_bound_survivor_apps(destination).is_err());
         self.update(
-            |ledger| ledger.start_repair_configuration(Instant::now()),
+            |ledger| {
+                if lost_survivor {
+                    ledger.fence_restart_build();
+                    return Ok(None);
+                }
+                ledger.start_repair_configuration(Instant::now())
+            },
             |manager, ledger, body| {
                 body.as_ref()
                     .map(|body| manager.configuration_action(ledger, body))
