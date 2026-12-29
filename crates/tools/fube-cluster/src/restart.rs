@@ -794,6 +794,13 @@ async fn rebind_node_peers(
             fencing: prior.clone(),
         };
         let name = format!("peer-update-{slot}-{}", replacement.node.instance);
+        if recovered {
+            #[cfg(test)]
+            manager
+                .pause_hosting(crate::manager::HostingGate::BindPeer(survivor))
+                .await?;
+            Cluster::guard_rejoin_survivors(manager, processes, index)?;
+        }
         write_json(&local.directory.join(format!("{name}.json")), &update)?;
         if let Some(inventory) = &mut manager.ledger.placements[index].restart_inventory {
             inventory.pending_peer = Some(survivor);

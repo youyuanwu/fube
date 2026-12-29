@@ -44,6 +44,7 @@ pub(crate) enum HostingGate {
     Launch,
     Publish,
     Admit,
+    BindPeer(usize),
 }
 
 #[cfg(test)]
@@ -287,7 +288,7 @@ impl Manager {
     }
 
     #[cfg(test)]
-    async fn pause_hosting(&mut self, gate: HostingGate) -> Result<()> {
+    pub(crate) async fn pause_hosting(&mut self, gate: HostingGate) -> Result<()> {
         if let Some(pause) = self.hosting_pause.take_if(|p| p.gate == gate) {
             let _ = pause.reached.send(());
             pause.resume.await.map_err(err)?;

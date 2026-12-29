@@ -300,6 +300,13 @@ both process groups must stop before `refence_ra_restart` can fence that
 attempt. Re-fencing does not replace the missing survivor or authorize
 another restart.
 
+After profile admission the supervisor checks both survivor apps
+[before each peer update](../../../docs/cluster/RustRaPort.md#r5am-survivor-loss-before-peer-updates).
+If either app has exited, the replacement stops. An earlier route change
+can remain installed. The restart stays `unknown`: neither `node_down`
+nor `refence_ra_restart` can complete this interrupted rejoin with a
+missing survivor. Do not start a rebuild.
+
 If the [rejoined Node exits before rebuild](../../../docs/cluster/RustRaPort.md#r5o-loss-after-rejoin-before-rebuild),
 call `node_down` for that incarnation, then repeat step 2 with a new
 operation ID. Do not repeat `reconfigure_partition` or use

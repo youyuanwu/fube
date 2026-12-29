@@ -200,7 +200,7 @@ impl Manager {
         Ok(())
     }
 
-    pub(crate) fn verify_hosting_survivors(
+    pub(crate) fn verify_rejoin_survivors(
         &self,
         index: usize,
         processes: &mut [Option<OwnedApp>],

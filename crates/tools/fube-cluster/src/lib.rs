@@ -648,6 +648,21 @@ impl Cluster {
         .await
     }
 
+    fn guard_rejoin_survivors(
+        manager: &Manager,
+        processes: &mut [Option<OwnedApp>],
+        index: usize,
+    ) -> Result<()> {
+        if let Err(error) = manager.verify_rejoin_survivors(index, processes) {
+            let child = processes[index]
+                .as_mut()
+                .ok_or("missing replacement Node")?;
+            process_control::send(child, &manager.children[index].launch, NodeControl::Stop {})?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
     async fn spawn_owned(
         manager: &mut Manager,
         processes: &mut [Option<OwnedApp>],
@@ -732,16 +747,7 @@ impl Cluster {
                             }
                             let command = match step {
                                 RecoveryStep::CheckSurvivors(owner) => {
-                                    let result = owner.verify_hosting_survivors(index, processes);
-                                    if result.is_err() {
-                                        let child = processes[index].as_mut().expect("stored Node");
-                                        process_control::send(
-                                            child,
-                                            &launch,
-                                            NodeControl::Stop {},
-                                        )?;
-                                    }
-                                    return result;
+                                    return Self::guard_rejoin_survivors(owner, processes, index);
                                 }
                                 #[cfg(test)]
                                 RecoveryStep::LostRemovalReply => {
