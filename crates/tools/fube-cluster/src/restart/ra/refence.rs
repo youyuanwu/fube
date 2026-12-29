@@ -27,24 +27,8 @@ impl RecoveredHost {
         Ok(profile)
     }
 
-    // A file alone is not a process capability. Observe the registered app
-    // while it is still the original Node's child and its own group leader.
     pub(crate) fn observe_live(&self, launch: &Launch) -> Result<()> {
-        let profile = self.profile(launch)?;
-        let path = PathBuf::from(format!("/proc/{}", profile.app_pid));
-        let stat = fs::read_to_string(path.join("stat")).map_err(err)?;
-        let (_, fields) = stat.rsplit_once(')').ok_or("invalid app observation")?;
-        let mut fields = fields.split_whitespace();
-        if matches!(fields.next(), None | Some("Z" | "X"))
-            || fields.next().and_then(|s| s.parse().ok()) != Some(self.metadata.pid)
-            || fields.next().and_then(|s| s.parse().ok()) != Some(profile.app_pid)
-            || !fs::read_link(path.join("exe"))
-                .map_err(err)?
-                .starts_with(&profile.runtime_root)
-        {
-            return Err("recovered app does not belong to the live Node".into());
-        }
-        Ok(())
+        self.profile(launch)?.observe_live(self.metadata.pid)
     }
 }
 

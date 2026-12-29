@@ -227,7 +227,18 @@ impl Manager {
         {
             return Err("missing original live survivor session".into());
         }
-        process.check_alive().map_err(err)
+        process.check_alive().map_err(err)?;
+        let metadata = child.metadata.as_ref().ok_or("missing survivor metadata")?;
+        self.validate_metadata(i, metadata, true)?;
+        let profile = placement
+            .profile
+            .as_ref()
+            .filter(|profile| metadata.profile.as_ref() == Some(*profile))
+            .ok_or("missing or changed survivor app profile")?;
+        profile.validate(&child.launch)?;
+        profile
+            .observe_live(child.node_pid)
+            .map_err(|error| format!("survivor app is not live under its Node: {error}"))
     }
 }
 

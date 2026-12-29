@@ -283,6 +283,12 @@ The promoted Primary stays in charge. Rebuilding the former Primary does
 not transfer the writer back. The combined `restart_node` shortcut and
 spare destinations are not supported by this SQLite path.
 
+If [a survivor app exits after preparation](../../../docs/cluster/RustRaPort.md#r5ai-survivor-loss-before-restart-handoff),
+its live Node session is not enough to permit handoff. Before transfer
+admission, `abandon_ra_restart` can retire the exact unpublished reservation.
+After admission, a failed command stays `unknown` and the reservation
+cannot be reused, even if the replacement never launched.
+
 If the [rejoined Node exits before rebuild](../../../docs/cluster/RustRaPort.md#r5o-loss-after-rejoin-before-rebuild),
 call `node_down` for that incarnation, then repeat step 2 with a new
 operation ID. Do not repeat `reconfigure_partition` or use

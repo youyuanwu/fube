@@ -228,6 +228,131 @@ async fn sqlite_ra_failed_primary_rejoins_only_as_a_rebuilt_secondary() {
     configured_ra_rejoin(0).await;
 }
 
+#[tokio::test]
+async fn sqlite_ra_prepared_restart_rechecks_survivor_apps_before_transfer() {
+    survivor_exit_before_handoff(false).await;
+}
+
+#[tokio::test]
+async fn sqlite_ra_admitted_restart_rechecks_survivor_apps_before_launch() {
+    survivor_exit_before_handoff(true).await;
+}
+
+async fn survivor_exit_before_handoff(admitted: bool) {
+    let fixture = Fixture::new("sqlite-ra-survivor-exit");
+    let mut config = fixture.config();
+    config.profile = ServiceProfile::Stateful {
+        target: 3,
+        minimum: 2,
+    };
+    config.app = support::binary("hosting-local-app", "FUBE_CLUSTER_STATEFUL_APP");
+    let mut cluster = Cluster::new(config).unwrap();
+    cluster.start_with_ra_store().await.unwrap();
+    let result = peer_idle_catch(async {
+        let budget = Duration::from_secs(30);
+        let partition = cluster.children[0].launch.partition.clone();
+        cluster.create_partition("create", &partition, 1).await?;
+        cluster.wait_operation("create", budget).await?;
+        let old = cluster.children[2].launch.node.clone();
+        let predecessor = replica_ref(&cluster.ledger, 2);
+        cluster.kill_node("kill", 3).await?;
+        cluster.node_down(3).await?;
+        cluster
+            .reconfigure_partition("remove", &partition, predecessor)
+            .await?;
+        cluster.wait_operation("remove", budget).await?;
+        let reserved = cluster.prepare_ra_restart(3).await?.local_node().clone();
+        let survivor = if admitted { 0 } else { 1 };
+        let pid = cluster.ledger.placements[survivor]
+            .profile
+            .as_ref()
+            .unwrap()
+            .app_pid;
+        let restart = || command("rejoin", "restart-node", Some(3));
+        if admitted {
+            tokio::select! {
+                biased;
+                result = cluster.execute(restart()) => panic!("expected pending grant: {result:?}"),
+                _ = std::future::ready(()) => {}
+            }
+            assert!(cluster.ra_restart.is_some());
+        } else {
+            let other_pid = cluster.ledger.placements[0]
+                .profile
+                .as_ref()
+                .unwrap()
+                .app_pid;
+            let set_owner = |c: &mut Cluster, app_pid| {
+                c.children[survivor]
+                    .metadata
+                    .as_mut()
+                    .unwrap()
+                    .profile
+                    .as_mut()
+                    .unwrap()
+                    .app_pid = app_pid;
+                c.ledger.placements[survivor]
+                    .profile
+                    .as_mut()
+                    .unwrap()
+                    .app_pid = app_pid;
+            };
+            set_owner(&mut cluster, other_pid);
+            assert!(cluster.restart_node_infrastructure(3).await.is_err());
+            set_owner(&mut cluster, pid);
+            assert_eq!(cluster.prepare_ra_restart(3).await?.local_node(), &reserved);
+        }
+        // The Node may retain a zombie until FM processes the drop.
+        quorum::PausedProcess::pause(pid).await?.kill()?;
+        observe_without_fm_scan(&cluster, |_| crate::restart::group_stopped(pid).unwrap()).await?;
+        if admitted {
+            let attempt = cluster.execute(restart()).await?;
+            assert_eq!(attempt["state"], "unknown", "{attempt}");
+            assert!(
+                attempt["error"].as_str().unwrap().contains("survivor app"),
+                "{attempt}"
+            );
+            assert_eq!(cluster.execute(restart()).await?, attempt);
+            assert!(cluster.abandon_ra_restart(3, &reserved).await.is_err());
+        } else {
+            cluster.ledger.configured_restart_predecessor(2)?;
+            assert!(cluster.prepare_ra_restart(3).await.is_err());
+            assert!(cluster
+                .execute(restart())
+                .await
+                .unwrap_err()
+                .contains("survivor app"));
+            cluster.abandon_ra_restart(3, &reserved).await?;
+        }
+        assert!(cluster.ra_restart.is_none());
+        assert_eq!(cluster.children[2].launch.node, old);
+        assert_eq!(cluster.ledger.placements[2].observed, Observed::Down);
+        assert!(cluster
+            .ledger
+            .node_failures
+            .last()
+            .unwrap()
+            .replacement
+            .is_none());
+        assert_eq!(
+            cluster.ledger.placements[survivor].observed,
+            Observed::Running
+        );
+        assert!(cluster.ledger.placements[survivor].link_alive);
+        until(&mut cluster, |c| {
+            c.ledger.placements[survivor].loss_reported
+        })
+        .await;
+        assert!(cluster.prepare_ra_restart(3).await.is_err());
+        assert!(cluster.restart_node_infrastructure(3).await.is_err());
+        Ok::<(), String>(())
+    })
+    .await;
+    let cleanup = cluster.shutdown().await;
+    result.unwrap().unwrap();
+    assert_eq!(cleanup["clean"], true, "{cleanup}");
+}
+
 async fn configured_ra_rejoin(lost: usize) {
     let node = (lost + 1) as u8;
     let surviving = || (0..3).filter(|&i| i != lost);
