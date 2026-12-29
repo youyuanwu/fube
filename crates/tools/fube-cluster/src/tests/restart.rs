@@ -929,11 +929,17 @@ async fn sqlite_ra_lost_admission_retries_failed_idle_cleanup_after_survivor_act
     lost_admission(AdmissionLoss::FailedRemoval).await;
 }
 
-#[derive(PartialEq)]
+#[tokio::test]
+async fn sqlite_ra_lost_admission_retries_only_the_failed_final_update_after_idle_cleanup() {
+    lost_admission(AdmissionLoss::FailedFinalUpdate).await;
+}
+
+#[derive(Clone, Copy, PartialEq)]
 enum AdmissionLoss {
     FirstDelivery,
     HeldRemoval,
     FailedRemoval,
+    FailedFinalUpdate,
     FailedCatchupInstall,
     LateCatchupInstall,
     Catchup,
@@ -948,7 +954,9 @@ async fn lost_admission(phase: AdmissionLoss) {
     let activation_pending = !matches!(phase, AdmissionLoss::End | AdmissionLoss::Reply);
     let hold_cleanup = matches!(
         phase,
-        AdmissionLoss::HeldRemoval | AdmissionLoss::FailedRemoval
+        AdmissionLoss::HeldRemoval
+            | AdmissionLoss::FailedRemoval
+            | AdmissionLoss::FailedFinalUpdate
     );
     let installing = matches!(
         phase,
@@ -1168,14 +1176,7 @@ async fn lost_admission(phase: AdmissionLoss) {
                     }
                     cluster.send_configuration(&retry).await?;
                     if let Some(work) = &cleanup_work {
-                        held_admission_cleanup(
-                            &mut cluster,
-                            work,
-                            &retry,
-                            &lost,
-                            phase == AdmissionLoss::FailedRemoval,
-                        )
-                        .await?;
+                        held_admission_cleanup(&mut cluster, work, &retry, &lost, phase).await?;
                     }
                     if phase == AdmissionLoss::FirstDelivery {
                         cluster.send_configuration(&admission).await?;
@@ -1406,6 +1407,7 @@ async fn lost_admission(phase: AdmissionLoss) {
                 AdmissionLoss::FirstDelivery
                 | AdmissionLoss::HeldRemoval
                 | AdmissionLoss::FailedRemoval
+                | AdmissionLoss::FailedFinalUpdate
                 | AdmissionLoss::FailedCatchupInstall
                 | AdmissionLoss::LateCatchupInstall
                 | AdmissionLoss::Catchup
@@ -1449,9 +1451,10 @@ async fn lost_admission(phase: AdmissionLoss) {
         let _ = fs::write(path, b"release");
     }
     if let Some(work) = cleanup_work {
-        let _ = fs::write(work.join("local-idle-removal.release"), b"release");
-        let _ = fs::write(work.join("local-idle-removal-retry.release"), b"release");
-        let _ = fs::write(work.join("local-current-configuration.release"), b"release");
+        for name in ["local-idle-removal", "local-current-configuration"] {
+            let _ = fs::write(work.join(format!("{name}.release")), b"release");
+            let _ = fs::write(work.join(format!("{name}-retry.release")), b"release");
+        }
     }
     let cleanup = cluster.shutdown().await;
     result.unwrap().unwrap();
@@ -1463,7 +1466,7 @@ async fn held_admission_cleanup(
     work: &Path,
     retry: &DoReconfiguration,
     lost: &ReplicaRef,
-    fail_first: bool,
+    phase: AdmissionLoss,
 ) -> Result<()> {
     let removal = work.join("local-idle-removal.held");
     let removed = work.join("local-catchup.removed");
@@ -1530,13 +1533,13 @@ async fn held_admission_cleanup(
             })
     };
     let second = work.join("local-idle-removal-retry.held");
-    if fail_first {
+    if phase == AdmissionLoss::FailedRemoval {
         fs::write(removal.with_extension("fail"), b"fail before removal").map_err(err)?;
         fs::write(second.with_extension("block"), b"hold retry").map_err(err)?;
     }
     fs::remove_file(removal.with_extension("block")).map_err(err)?;
     fs::write(removal.with_extension("release"), b"finish cleanup").map_err(err)?;
-    if fail_first {
+    if phase == AdmissionLoss::FailedRemoval {
         until(cluster, |c| cleanup_result(c, 0x80004005u32 as i32 as i64)).await;
         assert!(survivors_done(cluster));
         assert!(!removed.exists() && !final_update.exists());
@@ -1560,13 +1563,46 @@ async fn held_admission_cleanup(
     }
     until(cluster, |c| final_update.exists() && cleanup_result(c, 0)).await;
     assert_eq!(
-        fs::read_to_string(removed).map_err(err)?,
+        fs::read_to_string(&removed).map_err(err)?,
         lost.replica.to_string()
     );
     pending(cluster);
     assert!(cluster.prepare_ra_restart(3).await.is_err());
+    let retried = work.join("local-current-configuration-retry.held");
+    if phase == AdmissionLoss::FailedFinalUpdate {
+        fs::remove_file(&removed).map_err(err)?;
+        fs::write(final_update.with_extension("fail"), b"fail after cleanup").map_err(err)?;
+        fs::write(retried.with_extension("block"), b"hold final retry").map_err(err)?;
+    }
     fs::remove_file(final_update.with_extension("block")).map_err(err)?;
     fs::write(final_update.with_extension("release"), b"finish admission").map_err(err)?;
+    if phase == AdmissionLoss::FailedFinalUpdate {
+        until(cluster, |c| {
+            c.status()["nodes"][0]["retained_work"]["local_replica"]["configuration"]["error"]
+                == 0x80004005u32 as i32 as i64
+        })
+        .await;
+        assert!(survivors_done(cluster) && cleanup_result(cluster, 0));
+        pending(cluster);
+        assert!(cluster.prepare_ra_restart(3).await.is_err());
+        assert!(cluster
+            .reconfigure_partition("failed-final", &partition, lost.clone())
+            .await
+            .is_err());
+
+        let voters = json!([2, [replica_ref(&cluster.ledger, 1).replica]]).to_string();
+        assert_eq!(fs::read_to_string(final_update).map_err(err)?, voters);
+        cluster.send_configuration(retry).await?;
+        until(cluster, |_| {
+            fs::read_to_string(&retried).is_ok_and(|body| body == voters)
+        })
+        .await;
+        assert!(!removed.exists());
+        assert!(survivors_done(cluster) && cleanup_result(cluster, 0));
+        pending(cluster);
+        fs::remove_file(retried.with_extension("block")).map_err(err)?;
+        fs::write(retried.with_extension("release"), b"finish final retry").map_err(err)?;
+    }
     Ok(())
 }
 

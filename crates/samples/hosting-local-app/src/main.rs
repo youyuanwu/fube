@@ -561,7 +561,14 @@ impl IReplicator for ObservedReplicator {
     }
 }
 impl ObservedReplicator {
-    fn configuration_barrier(&self, name: &str, message: &[u8]) -> Result<bool> {
+    fn voters(set: &ReplicaSetConfig) -> (u32, Vec<i64>) {
+        (
+            set.write_quorum,
+            set.replicas.iter().map(|r| r.id).collect(),
+        )
+    }
+
+    fn configuration_barrier(&self, name: &str, message: impl FnOnce() -> String) -> Result<bool> {
         if !self
             .resource
             .with_file_name(format!("{name}.block"))
@@ -572,7 +579,7 @@ impl ObservedReplicator {
         let release = self.resource.with_file_name(format!("{name}.release"));
         std::fs::write(
             self.resource.with_file_name(format!("{name}.held")),
-            message,
+            message(),
         )?;
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         while !release.exists() {
@@ -585,6 +592,29 @@ impl ObservedReplicator {
         }
         Ok(true)
     }
+
+    fn retryable_barrier(
+        &self,
+        name: &str,
+        message: impl Fn() -> String,
+        failure: &str,
+    ) -> Result<()> {
+        if self.configuration_barrier(name, &message)? {
+            if self
+                .resource
+                .with_file_name(format!("{name}.fail"))
+                .exists()
+            {
+                return Err(Error::Remote {
+                    code: 0x80004005u32 as i32 as i64,
+                    message: failure.into(),
+                });
+            }
+        } else {
+            self.configuration_barrier(&format!("{name}-retry"), message)?;
+        }
+        Ok(())
+    }
 }
 impl IPrimaryReplicator for ObservedReplicator {
     fn on_data_loss(&self, cancel: Cancellation) -> ApiFuture<'_, bool> {
@@ -595,7 +625,8 @@ impl IPrimaryReplicator for ObservedReplicator {
         current: ReplicaSetConfig,
         previous: ReplicaSetConfig,
     ) -> Result<()> {
-        let held = self.configuration_barrier("local-catchup-install", b"before installation")?;
+        let held =
+            self.configuration_barrier("local-catchup-install", || "before installation".into())?;
         if held
             && self
                 .resource
@@ -612,13 +643,7 @@ impl IPrimaryReplicator for ObservedReplicator {
             .with_file_name("local-catchup.held")
             .exists()
             .then(|| {
-                let voters = |set: &ReplicaSetConfig| {
-                    (
-                        set.write_quorum,
-                        set.replicas.iter().map(|r| r.id).collect::<Vec<_>>(),
-                    )
-                };
-                serde_json::json!({"current": voters(&current), "previous": voters(&previous)})
+                serde_json::json!({"current": Self::voters(&current), "previous": Self::voters(&previous)})
             });
         self.inner
             .update_catch_up_replica_set_configuration(current, previous)?;
@@ -638,9 +663,10 @@ impl IPrimaryReplicator for ObservedReplicator {
         Ok(())
     }
     fn update_current_replica_set_configuration(&self, current: ReplicaSetConfig) -> Result<()> {
-        self.configuration_barrier(
+        self.retryable_barrier(
             "local-current-configuration",
-            b"original current configuration",
+            || serde_json::json!(Self::voters(&current)).to_string(),
+            "fixture current configuration failed",
         )?;
         self.inner.update_current_replica_set_configuration(current)
     }
@@ -677,28 +703,21 @@ impl IPrimaryReplicator for ObservedReplicator {
         self.inner.build_replica(replica, cancel)
     }
     fn remove_replica(&self, replica: i64) -> Result<()> {
-        let id = replica.to_string();
-        if self.configuration_barrier("local-idle-removal", id.as_bytes())? {
-            if self
-                .resource
-                .with_file_name("local-idle-removal.fail")
-                .exists()
-            {
-                return Err(Error::Remote {
-                    code: 0x80004005u32 as i32 as i64,
-                    message: "fixture Idle removal failed".into(),
-                });
-            }
-        } else {
-            self.configuration_barrier("local-idle-removal-retry", id.as_bytes())?;
-        }
+        self.retryable_barrier(
+            "local-idle-removal",
+            || replica.to_string(),
+            "fixture Idle removal failed",
+        )?;
         self.inner.remove_replica(replica)?;
         if self
             .resource
             .with_file_name("local-catchup.track-removal")
             .exists()
         {
-            std::fs::write(self.resource.with_file_name("local-catchup.removed"), id)?;
+            std::fs::write(
+                self.resource.with_file_name("local-catchup.removed"),
+                replica.to_string(),
+            )?;
         }
         Ok(())
     }

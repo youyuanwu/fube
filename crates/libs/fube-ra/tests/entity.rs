@@ -9303,6 +9303,18 @@ async fn fenced_admission_drop_on_first_delivery_retires_idle_without_removing_m
         let end = configured(&actions);
         assert_eq!(end.flags, NativeProxyFlags::END_RECONFIGURATION);
         assert_eq!(end.replicas, down.replicas);
+        let mut failed_end = end.clone();
+        failed_end.error = -3;
+        run(
+            &executor,
+            Command::CompleteConfiguration(Box::new(failed_end.clone())),
+        )
+        .await;
+        let waiting = state(&executor);
+        let config = waiting.reconfiguration.as_ref().unwrap();
+        assert_eq!(config.stage, ConfigurationStage::End);
+        assert_eq!(config.error, failed_end.error);
+        assert_eq!(config.activated, std::slice::from_ref(&survivor.node));
         capture_committed_lfum(&executor, &down, down.unit.current, true).await;
         for late in [failed, removed] {
             assert_eq!(
@@ -9310,14 +9322,44 @@ async fn fenced_admission_drop_on_first_delivery_retires_idle_without_removing_m
                 Disposition::IgnoredStale
             );
         }
+        let mut stale = end.clone();
+        stale.replicas = repair.replicas;
+        assert_eq!(
+            run(&executor, Command::CompleteConfiguration(Box::new(stale))).await,
+            Disposition::IgnoredStale
+        );
+        assert_eq!(state(&executor), waiting);
         assert!(effects(&executor).is_empty());
-        run(&executor, reconfigure(down.clone())).await;
-        assert_eq!(effects(&executor), actions);
-        run(&executor, Command::CompleteConfiguration(Box::new(end))).await;
+        for retry in [
+            Command::RetryConfiguration(down.unit.id.clone()),
+            reconfigure(down.clone()),
+        ] {
+            run(&executor, retry).await;
+            assert_eq!(effects(&executor), actions);
+        }
+        let (entered, release) = hooks.pause(false);
+        let ticket = executor
+            .submit(Command::CompleteConfiguration(Box::new(end)))
+            .unwrap();
+        tokio::time::timeout(WAIT, entered).await.unwrap().unwrap();
+        assert_eq!(state(&executor), waiting);
+        assert!(effects(&executor).is_empty());
+        release.send(()).unwrap();
+        ticket.wait(WAIT).await.unwrap();
         assert!(
             matches!(effects(&executor).as_slice(), [Effect::DoReconfigurationReply(reply)]
             if !reply.replicas.0[2].up && reply.replicas.0[2].state == NativeReplicaState::Dropped)
         );
+        assert_eq!(
+            run(
+                &executor,
+                Command::CompleteConfiguration(Box::new(failed_end))
+            )
+            .await,
+            Disposition::IgnoredStale
+        );
+        assert_eq!(state(&executor).reconfiguration.as_ref().unwrap().error, 0);
+        assert!(effects(&executor).is_empty());
         finish(&store, &executor).await;
     }
 }

@@ -317,6 +317,9 @@ the Primary also requests cleanup of any unadopted Idle session.
 For a [failed cleanup](../../../docs/cluster/RustRaPort.md#r5ad-failed-idle-cleanup-after-survivor-activation),
 check the matching `retained_work.remote_idles[].removal` on the Primary.
 A nonzero `result` is the last failed attempt; keep driving the same admission.
+If cleanup succeeded but the [final update failed](../../../docs/cluster/RustRaPort.md#r5ae-failed-final-update-after-idle-cleanup),
+`retained_work.local_replica.configuration` stays in `End` with a nonzero
+`error`. The Primary retries only that update.
 Wait for the final reply; cleanup does not remove the down member from FM.
 During catch-up, both quorums still require both survivors.
 The surviving Secondary must still acknowledge deactivation and activation,
