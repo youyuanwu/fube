@@ -159,6 +159,8 @@ fn secondary_transition(body: &Configuration, old: &EntityState) -> bool {
         || old.reconfiguration.as_ref().is_some_and(|c| {
             c.secondary_loss
                 && (c.request == *body
+                    || (c.stage == ConfigurationStage::Deactivated
+                        && admission_drop(&c.request, body))
                     || (c.stage == ConfigurationStage::Complete
                         && c.request.unit.current == old.body.unit.current
                         && body.service == old.body.service
@@ -845,7 +847,7 @@ fn deactivation_shape(
     old: &EntityState,
     primary: &NodeInstance,
 ) -> Result<()> {
-    // The surviving S/S first learns of a Phase 2 drop via Deactivate.
+    // The surviving S/S can first learn of a drop via Deactivate.
     // Validate the underlying admission without relaxing initial FM or Activate intake.
     if let Some(index) = body.replicas.0.iter().position(|r| {
         r.previous_role == NativeReplicaRole::Idle
@@ -863,6 +865,24 @@ fn deactivation_shape(
     shape(body, old, primary)
 }
 
+fn matches_deactivated(
+    state: &EntityState,
+    source: &NodeInstance,
+    configuration: &Configuration,
+    deactivation: &ReplicaDeactivationInfo,
+) -> bool {
+    state.reconfiguration.as_ref().is_some_and(|c| {
+        c.stage == ConfigurationStage::Deactivated
+            && (c.request == *configuration || admission_drop(&c.request, configuration))
+            && local_primary(state) == *source
+            && (state.primary_deactivation == Some((deactivation.epoch, deactivation.catchup_lsn))
+                || state
+                    .peer_creation
+                    .as_ref()
+                    .is_some_and(|p| p.deactivation == *deactivation))
+    })
+}
+
 fn update_admission(
     current: &EntityState,
     config: &Reconfiguration,
@@ -872,6 +892,7 @@ fn update_admission(
         // Refresh both quorums. Only a matching Catchup completion can
         // advance to Deactivate, not the overlapping refresh reply.
         ConfigurationStage::Catchup => ConfigurationStage::Catchup,
+        ConfigurationStage::Deactivate => ConfigurationStage::Deactivate,
         ConfigurationStage::Activate => {
             // Never synthesize an ActivateReply. The unchanged S/S still
             // owes its original activation before End can be issued.
@@ -899,7 +920,11 @@ fn update_admission(
     let active = state.reconfiguration.as_mut().expect("pending admission");
     active.request = update;
     active.stage = stage;
-    let effects = pending_effects(&state);
+    let mut effects = pending_effects(&state);
+    if stage == ConfigurationStage::Deactivate {
+        // Refresh RAP without ending reconfiguration or satisfying the S/S reply.
+        effects.push(configuration_effect(&state, NativeProxyFlags::NONE));
+    }
     lifecycle::changed(state, effects, true)
 }
 
@@ -1223,24 +1248,16 @@ pub(super) fn transition(
                     "Activate requires the original built Idle source",
                 ));
             }
-            let deactivated = current.reconfiguration.as_ref().is_some_and(|c| {
-                c.stage == ConfigurationStage::Deactivated
-                    && c.request == body.configuration
-                    && local_primary(current) == *source
-                    && (current.primary_deactivation
-                        == Some((body.deactivation.epoch, body.deactivation.catchup_lsn))
-                        || current
-                            .peer_creation
-                            .as_ref()
-                            .is_some_and(|p| p.deactivation == body.deactivation))
-            });
+            let deactivated =
+                matches_deactivated(current, source, &body.configuration, &body.deactivation);
             if let Some(config) = &current.reconfiguration {
-                if config.request != body.configuration {
-                    if body
-                        .configuration
-                        .unit
-                        .current
-                        .older_than(config.request.unit.current)
+                if !deactivated && config.request != body.configuration {
+                    if admission_drop(&body.configuration, &config.request)
+                        || body
+                            .configuration
+                            .unit
+                            .current
+                            .older_than(config.request.unit.current)
                     {
                         return Ok(Transition::ignored(Disposition::IgnoredStale));
                     }
@@ -1329,6 +1346,13 @@ pub(super) fn transition(
             }
             let body: Deactivate =
                 from_slice(&work.bytes).map_err(|_| Failure::Admission("invalid Deactivate"))?;
+            if current
+                .reconfiguration
+                .as_ref()
+                .is_some_and(|c| admission_drop(&body.configuration, &c.request))
+            {
+                return Ok(Transition::ignored(Disposition::IgnoredStale));
+            }
             let secondary_loss = secondary_transition(&body.configuration, current);
             if (completed_configuration(current).is_some() || secondary_loss)
                 && valid_stateful_sizes(&body.configuration.service)
@@ -1337,16 +1361,10 @@ pub(super) fn transition(
                 && body.configuration.unit.current.configuration & !0xffff_ffff
                     == current.body.unit.current.configuration & !0xffff_ffff
             {
-                if current.reconfiguration.as_ref().is_some_and(|c| {
-                    c.stage == ConfigurationStage::Deactivated && c.request == body.configuration
-                }) && !body.force
-                    && local_primary(current) == *source
-                    && (current.primary_deactivation
-                        == Some((body.deactivation.epoch, body.deactivation.catchup_lsn))
-                        || current
-                            .peer_creation
-                            .as_ref()
-                            .is_some_and(|p| p.deactivation == body.deactivation))
+                // A same-epoch retry replays the acknowledgement without rewriting
+                // the survivor's intermediate configuration. Activate installs the drop.
+                if !body.force
+                    && matches_deactivated(current, source, &body.configuration, &body.deactivation)
                 {
                     return Ok(Transition {
                         update: Update::None,

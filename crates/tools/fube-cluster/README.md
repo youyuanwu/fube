@@ -303,6 +303,7 @@ Idle does not vote. Once FM starts `DoReconfiguration`, this cancellation
 path no longer applies.
 
 If the destination dies [during catch-up](../../../docs/cluster/RustRaPort.md#r5y-destination-loss-during-admission-catch-up),
+[during deactivation](../../../docs/cluster/RustRaPort.md#r5z-destination-loss-during-deactivation),
 [before committing Activate](../../../docs/cluster/RustRaPort.md#r5x-destination-loss-before-activate-commits),
 [while applying Activate](../../../docs/cluster/RustRaPort.md#r5w-destination-loss-during-activation)
 or [after activation during step 3](../../../docs/cluster/RustRaPort.md#r5v-destination-loss-after-activation),
@@ -310,7 +311,7 @@ call `node_down` and save that incarnation's predecessor. Keep calling
 `drive()` until `configuration.reply` contains the Primary's successful
 reply for the pending admission epoch. The retry marks only the failed
 destination down. During catch-up, both quorums still require both survivors.
-The surviving Secondary must still acknowledge activation,
+The surviving Secondary must still acknowledge deactivation and activation,
 and the Primary must finish its runtime update. The original rebuild stays
 `unknown`: the reply confirms membership history, not a live replica.
 Use the saved predecessor to explicitly remove the down Secondary with

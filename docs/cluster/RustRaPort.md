@@ -1201,6 +1201,35 @@ holds the Primary's quorum wait, kills the destination and checks both
 voter sets before releasing the wait. [RA tests](../../crates/libs/fube-ra/tests/entity.rs)
 cover commit failure, stale completions and survivor-only messages.
 
+### R5z. Destination loss during deactivation
+
+OpenSF `ra/FailoverUnit.cpp::CheckPhase3DeactivateProgress` still waits
+for an up member of the previous configuration. The new I/S destination
+was not a voter in that configuration. Losing it cannot stand in for the
+surviving Secondary's `DeactivateReply`.
+
+After the exact 3/2 admission retry marks the destination down, the
+[Primary RA](../../crates/libs/fube-ra/src/reconfiguration.rs) commits
+the drop, resends `Deactivate` to the survivor and refreshes RAP without
+`END_RECONFIGURATION`. That refresh cannot advance the phase. Only the
+survivor's reply permits `Activate`, and only the survivor is activated.
+
+The original `Deactivate` may have committed before the down retry.
+As in OpenSF `ReconfigurationAgent.cpp::DeactivateMessageProcessor`,
+the survivor can replay its acknowledgement at the same epoch without
+rewriting its intermediate configuration. `Activate` installs the drop
+and clears the intermediate configuration even if it arrives before the
+retry. The Primary, deactivation history and all replica identities must
+still match. An older up description cannot reverse the drop.
+
+The [process case](../../crates/tools/fube-cluster/src/tests/restart.rs)
+pauses the survivor, interrupts the route-fencing wait after FM records
+`node_down`, and verifies that the Primary remains in `Deactivate` with
+the down request. Resuming the survivor completes the fence and admission
+before [explicit removal and rebuild](#r5x-destination-loss-before-activate-commits).
+[RA tests](../../crates/libs/fube-ra/tests/entity.rs) check both delivery
+orders, LFUM snapshots, stale replies and commit failure.
+
 ## 9. Port sequence and evidence gates
 
 These define delivery gates. P1's implementation/evidence is described in the
@@ -1259,7 +1288,7 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 | R2. [RAP faults](#r2-rap-faults) | One-way `RAReportFault` reaches the live RA from the owned application session. Stateless and volatile Primary callbacks exercise Drop and Abort. | Persisted transient faults require Restart, not Drop. Keep persisted execution gated until Hosting/RAP reopen is qualified. |
 | R3. Replica lifecycle | [R3a](#r3a-missing-and-closed-getlsn) handles missing and closed `GetLSN` targets. [R3b](#r3b-closed-deactivate-and-replacement) and [R3c](#r3c-closed-activate-and-createreplica-retries) cover closed peer configuration and volatile Idle replacement races. [R3d](#r3d-primary-changes-during-creation-and-activation) covers volatile Idle Drop and pending I/S redirection. | Qualify persisted rebuild and broader in-flight membership changes separately. |
 | R4. Reconfiguration | Live swaps, failover, [R4a phase-0 abort](#r4a-phase-0-demotion-abort) and [R4b phase-1 data-loss reporting](#r4b-phase-1-data-loss-reporting). | General supersession, forced restart of unknown failover members and multi-survivor recovery after declared loss remain separate. |
-| R5. [Durable restart](#8-restart-protocol-and-safety-boundary) | [R5a](#r5a-local-store-load-and-fixups) loads committed entities. [R5b](#r5b-bound-restart-and-node-incarnation) reserves the incarnation. [R5c](#r5c-supervisor-fenced-startup-preparation) fences the old owners. [R5d](#r5d-reserved-stateless-rejoin) reconciles embedded stateless inventory. [R5e](#r5e-interrupted-stateless-handoff) retains ownership across cancelled waits. [R5f](#r5f-re-fencing-a-failed-replacement-child) re-fences failed pre-Hosting children. [R5g](#r5g-loss-after-hosting-release) covers a live-observed registered app. [R5h](#r5h-loss-before-live-app-observation) distinguishes withheld from issued launch permission. [R5i](#r5i-volatile-singleton-inventory) reconciles a lost volatile singleton. [R5j](#r5j-configured-secondary-inventory) qualifies 3/2 Secondary preparation. [R5k](#r5k-configured-secondary-rejoin-and-rebuild) rejoins and explicitly rebuilds it. [R5l](#r5l-interrupted-secondary-peer-rebinding) re-fences interrupted peer updates. [R5m](#r5m-configured-primary-loss) rebuilds a failed Primary as a Secondary after promotion. [R5n](#r5n-interrupted-former-primary-rejoin) preserves promotion across interrupted uploads and peer binding. [R5o](#r5o-loss-after-rejoin-before-rebuild) handles repeated loss before rebuild. [R5p](#r5p-loss-of-a-rebuilt-secondary) handles a second loss after admission. [R5q](#r5q-primary-loss-after-rebuild) qualifies a rebuilt Secondary as candidate or voter after Primary loss. [R5r](#r5r-repeated-primary-loss) repeats promotion after restoration. [R5s](#r5s-node-loss-during-idle-copy) retires a failed copy before retry. [R5t](#r5t-node-loss-before-build-reply-acceptance) fences late build success. [R5u](#r5u-ready-idle-loss-before-admission) retires a Ready Idle before admission. [R5v](#r5v-destination-loss-after-activation) reconciles a delayed or lost final reply after activation. [R5w](#r5w-destination-loss-during-activation) handles loss during the Secondary role callback. [R5x](#r5x-destination-loss-before-activate-commits) reconciles the earlier Idle epoch. [R5y](#r5y-destination-loss-during-admission-catch-up) refreshes both quorums during catch-up. | Next: qualify destination loss while the Primary awaits the surviving Secondary's `DeactivateReply`. Separate FM and persisted RAP reopen remain separate. Never restore saved access or adopt an old host. |
+| R5. [Durable restart](#8-restart-protocol-and-safety-boundary) | [R5a](#r5a-local-store-load-and-fixups) loads committed entities. [R5b](#r5b-bound-restart-and-node-incarnation) reserves the incarnation. [R5c](#r5c-supervisor-fenced-startup-preparation) fences the old owners. [R5d](#r5d-reserved-stateless-rejoin) reconciles embedded stateless inventory. [R5e](#r5e-interrupted-stateless-handoff) retains ownership across cancelled waits. [R5f](#r5f-re-fencing-a-failed-replacement-child) re-fences failed pre-Hosting children. [R5g](#r5g-loss-after-hosting-release) covers a live-observed registered app. [R5h](#r5h-loss-before-live-app-observation) distinguishes withheld from issued launch permission. [R5i](#r5i-volatile-singleton-inventory) reconciles a lost volatile singleton. [R5j](#r5j-configured-secondary-inventory) qualifies 3/2 Secondary preparation. [R5k](#r5k-configured-secondary-rejoin-and-rebuild) rejoins and explicitly rebuilds it. [R5l](#r5l-interrupted-secondary-peer-rebinding) re-fences interrupted peer updates. [R5m](#r5m-configured-primary-loss) rebuilds a failed Primary as a Secondary after promotion. [R5n](#r5n-interrupted-former-primary-rejoin) preserves promotion across interrupted uploads and peer binding. [R5o](#r5o-loss-after-rejoin-before-rebuild) handles repeated loss before rebuild. [R5p](#r5p-loss-of-a-rebuilt-secondary) handles a second loss after admission. [R5q](#r5q-primary-loss-after-rebuild) qualifies a rebuilt Secondary as candidate or voter after Primary loss. [R5r](#r5r-repeated-primary-loss) repeats promotion after restoration. [R5s](#r5s-node-loss-during-idle-copy) retires a failed copy before retry. [R5t](#r5t-node-loss-before-build-reply-acceptance) fences late build success. [R5u](#r5u-ready-idle-loss-before-admission) retires a Ready Idle before admission. [R5v](#r5v-destination-loss-after-activation) reconciles a delayed or lost final reply after activation. [R5w](#r5w-destination-loss-during-activation) handles loss during the Secondary role callback. [R5x](#r5x-destination-loss-before-activate-commits) reconciles the earlier Idle epoch. [R5y](#r5y-destination-loss-during-admission-catch-up) refreshes both quorums during catch-up. [R5z](#r5z-destination-loss-during-deactivation) preserves the survivor's deactivation barrier. | Next: qualify destination loss after FM starts admission but before the Primary receives the first `DoReconfiguration`. Separate FM and persisted RAP reopen remain separate. Never restore saved access or adopt an old host. |
 | R6. Remaining RA dependencies | [Generation admission](../../crates/libs/fube-ra/src/generation.rs) excludes FMM. Upgrade, notification and operational handlers remain incomplete. | Qualify independent owner readiness, generations and uploads; application/fabric upgrade and cancellation with Hosting; partition notifications; client queries/faults, health and resource reporting. Test each RA endpoint against its own contract, not an FM implementation. |
 
 For each increment, port native state-machine cases with the same starting

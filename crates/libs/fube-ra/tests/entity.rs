@@ -9065,15 +9065,20 @@ async fn failover_survivor_get_lsn_and_ss_deactivate_wait_for_their_own_commits(
 
 #[tokio::test]
 async fn fenced_admission_drop_requires_the_surviving_activation_and_committed_end() {
-    fenced_admission_drop(false).await;
+    fenced_admission_drop(ConfigurationStage::Activate).await;
 }
 
 #[tokio::test]
 async fn fenced_admission_drop_during_catchup_requires_a_matching_quorum_completion() {
-    fenced_admission_drop(true).await;
+    fenced_admission_drop(ConfigurationStage::Catchup).await;
 }
 
-async fn fenced_admission_drop(during_catchup: bool) {
+#[tokio::test]
+async fn fenced_admission_drop_during_deactivation_preserves_the_pending_survivor() {
+    fenced_admission_drop(ConfigurationStage::Deactivate).await;
+}
+
+async fn fenced_admission_drop(stage: ConfigurationStage) {
     for veto in [true, false] {
         let (store, executor, hooks) = setup(WAIT).await;
         let mut removal = built_three_idles(&executor).await;
@@ -9158,13 +9163,16 @@ async fn fenced_admission_drop(during_catchup: bool) {
                 }),
             }
         };
-        if !during_catchup {
+        if stage != ConfigurationStage::Catchup {
             run(
                 &executor,
                 Command::CompleteConfiguration(Box::new(catchup.clone())),
             )
             .await;
-            effects(&executor);
+            assert!(matches!(effects(&executor).as_slice(),
+                [Effect::PeerDeactivate { body, .. }] if body.configuration == repair));
+        }
+        if stage == ConfigurationStage::Activate {
             run(&executor, deactivated()).await;
             assert_eq!(effects(&executor).len(), 2);
             assert_eq!(
@@ -9176,6 +9184,7 @@ async fn fenced_admission_drop(during_catchup: bool) {
             effects(&executor);
         }
         let before = state(&executor);
+        assert_eq!(before.reconfiguration.as_ref().unwrap().stage, stage);
         let mut foreign = down.clone();
         foreign.replicas.0[2].instance += 1;
         assert!(executor
@@ -9198,7 +9207,7 @@ async fn fenced_admission_drop(during_catchup: bool) {
             continue;
         }
         ticket.wait(WAIT).await.unwrap();
-        if during_catchup {
+        if stage == ConfigurationStage::Catchup {
             let refresh = effects(&executor);
             let updated = configured(&refresh);
             assert_eq!(updated.flags, NativeProxyFlags::CATCH_UP);
@@ -9220,6 +9229,29 @@ async fn fenced_admission_drop(during_catchup: bool) {
             run(&executor, reconfigure(down.clone())).await;
             assert_eq!(effects(&executor), refresh);
             run(&executor, Command::CompleteConfiguration(Box::new(updated))).await;
+        }
+        if stage == ConfigurationStage::Deactivate {
+            let refresh = effects(&executor);
+            assert!(matches!(refresh.as_slice(),
+                [Effect::PeerDeactivate { target, body }, Effect::UpdateConfiguration { .. }]
+                if *target == repair.replicas.0[1].node && body.configuration == down));
+            let update = configured(&refresh);
+            assert_eq!(update.flags, NativeProxyFlags::NONE);
+            assert_eq!(update.replicas, down.replicas);
+            assert_eq!(
+                run(&executor, Command::CompleteConfiguration(Box::new(update))).await,
+                Disposition::IgnoredStale
+            );
+            assert_eq!(run(&executor, ack(1)).await, Disposition::IgnoredStale);
+            assert_eq!(
+                run(&executor, reconfigure(repair.clone())).await,
+                Disposition::IgnoredStale
+            );
+            assert!(effects(&executor).is_empty());
+            capture_committed_lfum(&executor, &down, down.unit.current, true).await;
+            run(&executor, reconfigure(down.clone())).await;
+        }
+        if stage != ConfigurationStage::Activate {
             assert!(matches!(effects(&executor).as_slice(),
                 [Effect::PeerDeactivate { target, body }] if *target == repair.replicas.0[1].node
                     && body.configuration == down));
@@ -9258,6 +9290,115 @@ async fn fenced_admission_drop(during_catchup: bool) {
         );
         run(&executor, reconfigure(down)).await;
         assert_eq!(effects(&executor), reply);
+        finish(&store, &executor).await;
+    }
+}
+
+#[tokio::test]
+async fn fenced_admission_drop_survivor_keeps_ic_until_activate_with_or_without_retry() {
+    for retry in [false, true] {
+        let (store, executor, _) = setup(WAIT).await;
+        active_configured_survivor(&executor, 3, 2).await;
+        let original = state(&executor);
+        let history = original
+            .peer_creation
+            .as_ref()
+            .unwrap()
+            .deactivation
+            .clone();
+        let deactivate = |configuration| Command::Deactivate {
+            source: peer_source(),
+            generation: generation_header(admission().generation.generation),
+            body: Box::new(Deactivate {
+                configuration,
+                force: false,
+                deactivation: history.clone(),
+            }),
+        };
+        let activate = |configuration| Command::Activate {
+            source: peer_source(),
+            generation: generation_header(admission().generation.generation),
+            body: Box::new(Activate {
+                configuration,
+                deactivation: history.clone(),
+            }),
+        };
+        let mut removal = original.configuration.clone().unwrap();
+        removal.unit.previous = removal.unit.current;
+        removal.unit.current.configuration += 1;
+        for r in &mut removal.replicas.0 {
+            r.previous_role = r.current_role;
+        }
+        let lost = &mut removal.replicas.0[2];
+        lost.current_role = NativeReplicaRole::None;
+        lost.state = NativeReplicaState::Dropped;
+        lost.up = false;
+        run(&executor, deactivate(removal.clone())).await;
+        effects(&executor);
+        run(&executor, activate(removal.clone())).await;
+        let completion = configured(&effects(&executor));
+        run(
+            &executor,
+            Command::CompleteConfiguration(Box::new(completion)),
+        )
+        .await;
+        effects(&executor);
+
+        let mut repair = removal;
+        repair.unit.previous = repair.unit.current;
+        repair.unit.current.configuration += 1;
+        let fresh = &mut repair.replicas.0[2];
+        fresh.id += 100;
+        fresh.instance += 100;
+        fresh.previous_role = NativeReplicaRole::Idle;
+        fresh.current_role = NativeReplicaRole::Secondary;
+        fresh.state = NativeReplicaState::Ready;
+        fresh.up = true;
+        run(&executor, deactivate(repair.clone())).await;
+        let reply = effects(&executor);
+        assert!(matches!(
+            reply.as_slice(),
+            [Effect::PeerDeactivateReply { .. }]
+        ));
+        let before = state(&executor);
+        let mut down = repair.clone();
+        down.replicas.0[2].up = false;
+        down.replicas.0[2].state = NativeReplicaState::Dropped;
+        let mut foreign = down.clone();
+        foreign.replicas.0[2].instance += 1;
+        for bad in [deactivate(foreign.clone()), activate(foreign)] {
+            assert!(executor.submit(bad).unwrap().wait(WAIT).await.is_err());
+        }
+        assert!(effects(&executor).is_empty());
+        if retry {
+            run(&executor, deactivate(down.clone())).await;
+            assert_eq!(effects(&executor), reply);
+        }
+        assert_eq!(state(&executor), before);
+        capture_committed_lfum(&executor, &repair, repair.unit.current, false).await;
+        run(&executor, activate(down.clone())).await;
+        let completion = configured(&effects(&executor));
+        assert_eq!(completion.replicas, down.replicas);
+        capture_committed_lfum(&executor, &down, Epoch::default(), false).await;
+        let mut stale = completion.clone();
+        stale.replicas = repair.replicas.clone();
+        for late in [
+            deactivate(repair.clone()),
+            activate(repair),
+            Command::CompleteConfiguration(Box::new(stale)),
+        ] {
+            assert_eq!(run(&executor, late).await, Disposition::IgnoredStale);
+        }
+        assert!(effects(&executor).is_empty());
+        run(
+            &executor,
+            Command::CompleteConfiguration(Box::new(completion)),
+        )
+        .await;
+        assert!(matches!(
+            effects(&executor).as_slice(),
+            [Effect::PeerActivateReply { .. }]
+        ));
         finish(&store, &executor).await;
     }
 }

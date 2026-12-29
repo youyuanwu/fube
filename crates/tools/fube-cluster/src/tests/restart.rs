@@ -899,9 +899,15 @@ async fn sqlite_ra_lost_admission_during_catchup_refreshes_both_quorums() {
     lost_admission(AdmissionLoss::Catchup).await;
 }
 
+#[tokio::test]
+async fn sqlite_ra_lost_admission_during_deactivation_waits_for_the_survivor() {
+    lost_admission(AdmissionLoss::Deactivate).await;
+}
+
 #[derive(PartialEq)]
 enum AdmissionLoss {
     Catchup,
+    Deactivate,
     BeforeActivate,
     Activate,
     End,
@@ -909,10 +915,7 @@ enum AdmissionLoss {
 }
 
 async fn lost_admission(phase: AdmissionLoss) {
-    let activation_pending = matches!(
-        phase,
-        AdmissionLoss::Catchup | AdmissionLoss::BeforeActivate | AdmissionLoss::Activate
-    );
+    let activation_pending = !matches!(phase, AdmissionLoss::End | AdmissionLoss::Reply);
     let fixture = Fixture::new("sqlite-ra-lost-admission");
     let mut config = fixture.config();
     config.profile = ServiceProfile::Stateful {
@@ -948,13 +951,21 @@ async fn lost_admission(phase: AdmissionLoss) {
             .rebuild_replica("build", &partition, original.clone(), 3)
             .await?;
         let mut paused = None;
-        let held = if phase == AdmissionLoss::BeforeActivate {
+        let held = if matches!(
+            phase,
+            AdmissionLoss::Deactivate | AdmissionLoss::BeforeActivate
+        ) {
             let built = hold_peer_loss_incoming(&mut cluster, 0, "AddReplicaReply", budget).await?;
-            paused = Some(quorum::PausedProcess::pause(cluster.children[2].node_pid).await?);
+            let (index, stage) = if phase == AdmissionLoss::Deactivate {
+                (1, "Deactivate")
+            } else {
+                (2, "Activate")
+            };
+            paused = Some(quorum::PausedProcess::pause(cluster.children[index].node_pid).await?);
             cluster.receive_message(0, built).await?;
             until(&mut cluster, |c| {
                 c.status()["nodes"][0]["retained_work"]["local_replica"]["configuration"]["stage"]
-                    == "Activate"
+                    == stage
             })
             .await;
             None
@@ -1000,10 +1011,34 @@ async fn lost_admission(phase: AdmissionLoss) {
         let lost = replica_ref(&cluster.ledger, 2);
         let failed = cluster.children[2].launch.node.clone();
         cluster.kill_node("kill-admitting", 3).await?;
-        if let Some(process) = paused {
-            process.reaped();
+        if phase == AdmissionLoss::BeforeActivate {
+            paused.take().unwrap().reaped();
         }
-        cluster.node_down(3).await?;
+        let pending_fence = if phase == AdmissionLoss::Deactivate {
+            // FM has recorded NodeDown when the survivor is asked to fence
+            // the route. Its process cannot return the receipt until resumed.
+            let survivor = &cluster.children[1].launch;
+            let slot = survivor
+                .peers
+                .iter()
+                .position(|p| p.node == failed)
+                .unwrap();
+            let name = format!("peer-down-{slot}-{}", failed.instance);
+            let request = survivor.directory.join(format!("{name}.json"));
+            let survivor_fence = survivor.directory.join(format!("{name}-ready.json"));
+            tokio::select! {
+                result = cluster.node_down(3) => panic!("expected pending route fence: {result:?}"),
+                _ = async {
+                    while !request.exists() {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                } => {}
+            }
+            Some(survivor_fence)
+        } else {
+            cluster.node_down(3).await?;
+            None
+        };
         assert!(cluster.cancel_rebuild("cancel", "build").await.is_err());
         assert!(cluster.prepare_ra_restart(3).await.is_err());
         assert!(cluster
@@ -1048,6 +1083,19 @@ async fn lost_admission(phase: AdmissionLoss) {
                         .ok_or("missing admission update")?;
                     assert_eq!(retry, down_request);
                     cluster.send_configuration(&retry).await?;
+                    if let Some(ready) = pending_fence {
+                        let expected = serde_json::to_value(&retry.configuration).map_err(err)?;
+                        observe_without_fm_scan(&cluster, |c| {
+                            let status = c.status();
+                            let config = &status["nodes"][0]["retained_work"]["local_replica"]
+                                ["configuration"];
+                            config["stage"] == "Deactivate" && config["request"] == expected
+                        })
+                        .await?;
+                        paused.as_mut().unwrap().resume()?;
+                        observe_without_fm_scan(&cluster, |_| ready.exists()).await?;
+                        assert_eq!(cluster.node_down(3).await?["duplicate"], true);
+                    }
                     if phase == AdmissionLoss::Catchup {
                         let release = release.as_ref().unwrap();
                         let refreshed = release.with_file_name("local-catchup.refreshed");
@@ -1229,7 +1277,9 @@ async fn lost_admission(phase: AdmissionLoss) {
         assert_eq!(
             slot.unit,
             match phase {
-                AdmissionLoss::Catchup | AdmissionLoss::BeforeActivate => base.unit.clone(),
+                AdmissionLoss::Catchup
+                | AdmissionLoss::Deactivate
+                | AdmissionLoss::BeforeActivate => base.unit.clone(),
                 AdmissionLoss::Activate => admission.configuration.unit.clone(),
                 AdmissionLoss::End | AdmissionLoss::Reply => completed.unit.clone(),
             }

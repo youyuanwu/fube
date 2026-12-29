@@ -58,7 +58,7 @@ impl PausedProcess {
         Ok(())
     }
 
-    fn resume(&mut self) -> Result<()> {
+    pub(super) fn resume(&mut self) -> Result<()> {
         if self.paused {
             self.signal(libc::SIGCONT)?;
             self.paused = false;
