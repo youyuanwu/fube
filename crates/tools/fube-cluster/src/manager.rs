@@ -46,6 +46,7 @@ pub(crate) enum HostingGate {
     Admit,
     BindPeer(usize),
     AcceptPeer(usize),
+    ConfirmPeer(usize),
 }
 
 #[cfg(test)]

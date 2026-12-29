@@ -301,11 +301,13 @@ attempt. Re-fencing does not replace the missing survivor or authorize
 another restart.
 
 After profile admission the supervisor checks both survivor apps
-[before each peer update](../../../docs/cluster/RustRaPort.md#r5am-survivor-loss-before-peer-updates)
-and [before accepting its receipt](../../../docs/cluster/RustRaPort.md#r5an-survivor-loss-before-peer-receipt-acceptance).
-If either app has exited, the replacement stops. A sent update can
-remain pending even when the survivor has installed its listener. Do not
-resend it or start a rebuild. The restart stays `unknown`: neither
+[before each peer update](../../../docs/cluster/RustRaPort.md#r5am-survivor-loss-before-peer-updates),
+[before accepting its receipt](../../../docs/cluster/RustRaPort.md#r5an-survivor-loss-before-peer-receipt-acceptance)
+and [while confirming the connection](../../../docs/cluster/RustRaPort.md#r5ao-survivor-loss-during-peer-connection-confirmation).
+If either app has exited, the replacement stops. An update can remain
+pending even when the survivor has installed its listener. After
+`DialPeer`, even two connection receipts do not prove a successful rejoin.
+Do not resend an update or start a rebuild. The restart stays `unknown`: neither
 `node_down` nor `refence_ra_restart` can complete this interrupted rejoin
 with a missing survivor.
 

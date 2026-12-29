@@ -864,10 +864,15 @@ async fn rebind_node_peers(
             },
         )?;
         if recovered {
+            #[cfg(test)]
+            manager
+                .pause_hosting(crate::manager::HostingGate::ConfirmPeer(survivor))
+                .await?;
             let path = replacement
                 .directory
                 .join(format!("peer-connected-{outgoing}.json"));
             while !path.try_exists().map_err(err)? {
+                Cluster::guard_rejoin_survivors(manager, processes, index)?;
                 processes[index]
                     .as_mut()
                     .ok_or("missing restarted Node")?
@@ -888,6 +893,7 @@ async fn rebind_node_peers(
             {
                 return Err("foreign Secondary peer connection receipt".into());
             }
+            Cluster::guard_rejoin_survivors(manager, processes, index)?;
             #[cfg(test)]
             if manager.crash_ra_at == Some(crate::manager::RaCrash::PeerConnected(survivor)) {
                 manager.crash_ra_at = None;

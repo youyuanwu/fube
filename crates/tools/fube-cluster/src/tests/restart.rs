@@ -279,6 +279,16 @@ async fn sqlite_ra_bound_survivor_exit_blocks_second_peer_receipt() {
     survivor_exit_during_hosting(HostingGate::AcceptPeer(1)).await;
 }
 
+#[tokio::test]
+async fn sqlite_ra_survivor_exit_while_first_connection_receipt_is_withheld() {
+    survivor_exit_during_hosting(HostingGate::ConfirmPeer(0)).await;
+}
+
+#[tokio::test]
+async fn sqlite_ra_survivor_exit_blocks_final_connection_confirmation() {
+    survivor_exit_during_hosting(HostingGate::ConfirmPeer(1)).await;
+}
+
 async fn prepare_secondary_restart(cluster: &mut Cluster) -> Result<(NodeInstance, ReplicaRef)> {
     let budget = Duration::from_secs(30);
     let partition = cluster.children[0].launch.partition.clone();
@@ -304,9 +314,10 @@ fn check_interrupted_peer_routes(
     predecessor: &ReplicaRef,
 ) -> Result<()> {
     let replacement = &cluster.children[2].launch;
-    let (confirmed, pending) = match gate {
+    let (installed, pending) = match gate {
         HostingGate::BindPeer(i) => (i, None),
         HostingGate::AcceptPeer(i) => (i, Some(i)),
+        HostingGate::ConfirmPeer(i) => (i + 1, None),
         _ => (0, None),
     };
     let inventory = cluster.ledger.placements[2]
@@ -332,13 +343,17 @@ fn check_interrupted_peer_routes(
         let connection = replacement
             .directory
             .join(format!("peer-connected-{outgoing}.json"));
-        if i < confirmed {
+        if i < installed {
             assert_eq!(peer.node, listener.node);
             assert_eq!(peer.session, listener.session);
             assert!(update.exists());
             let connected: PeerDialReceipt = read_json(&connection)?;
+            let receipt: PeerUpdateReceipt =
+                read_json(&child.launch.directory.join(format!("{name}-ready.json")))?;
             assert_eq!(connected.peer, child.launch.node);
             assert_eq!(connected.session, listener.session);
+            assert_eq!(connected.node_pid, listener.pid);
+            assert_eq!(connected.address, receipt.address);
         } else {
             assert_eq!(peer.node.instance, predecessor.node_instance);
             assert!(!connection.exists());
@@ -369,14 +384,27 @@ async fn survivor_exit_during_hosting(gate: HostingGate) {
     let result = peer_idle_catch(async {
         let (reserved, predecessor) = prepare_secondary_restart(&mut cluster).await?;
         let prepared = gate != HostingGate::Prepare;
-        let directory = cluster
+        let launch = cluster
             .ledger
-            .prepare_restart_at(2, Some(reserved.instance))?
-            .directory;
-        let admitted = matches!(gate, HostingGate::BindPeer(_) | HostingGate::AcceptPeer(_));
+            .prepare_restart_at(2, Some(reserved.instance))?;
+        let directory = launch.directory;
+        let confirmation = if let HostingGate::ConfirmPeer(i) = gate {
+            let outgoing = launch
+                .peers
+                .iter()
+                .position(|peer| peer.node == cluster.children[i].launch.node)
+                .unwrap();
+            Some(directory.join(format!("peer-connected-{outgoing}.json")))
+        } else {
+            None
+        };
+        let admitted = matches!(
+            gate,
+            HostingGate::BindPeer(_) | HostingGate::AcceptPeer(_) | HostingGate::ConfirmPeer(_)
+        );
         let survivor = match gate {
             HostingGate::Prepare | HostingGate::Publish => 0,
-            HostingGate::Launch | HostingGate::Admit => 1,
+            HostingGate::Launch | HostingGate::Admit | HostingGate::ConfirmPeer(_) => 1,
             // Lose the survivor other than the intended update recipient.
             HostingGate::BindPeer(next) => 1 - next,
             // The Primary owns the first receipt and is already connected at the second.
@@ -422,6 +450,12 @@ async fn survivor_exit_during_hosting(gate: HostingGate) {
         } else {
             None
         };
+        if let Some(path) = &confirmation {
+            observe_without_fm_scan(&cluster, |_| path.exists()).await?;
+            if gate == HostingGate::ConfirmPeer(0) {
+                fs::rename(path, path.with_extension("held")).map_err(err)?;
+            }
+        }
         quorum::PausedProcess::pause(pid).await?.kill()?;
         observe_without_fm_scan(&cluster, |_| crate::restart::group_stopped(pid).unwrap()).await?;
         release.send(()).unwrap();
@@ -431,12 +465,19 @@ async fn survivor_exit_during_hosting(gate: HostingGate) {
             attempt["error"].as_str().unwrap().contains("survivor app"),
             "{attempt}"
         );
+        if gate == HostingGate::ConfirmPeer(0) {
+            // Deliver the original receipt late, before replaying the restart.
+            let path = confirmation.unwrap();
+            assert!(!path.exists());
+            fs::rename(path.with_extension("held"), path).map_err(err)?;
+        }
         assert_eq!(cluster.execute(restart()).await?, attempt);
         assert_eq!(cluster.children[2].node_pid, listener.pid);
         let slot = &cluster.ledger.placements[2];
         assert!(!slot.created && slot.endpoint.is_none());
         let inventory = slot.restart_inventory.as_ref().unwrap();
         if admitted {
+            inventory.check_pending_binding(&cluster.ledger.catalog)?;
             let owner = &report.as_ref().unwrap().metadata;
             assert_eq!(cluster.children[2].metadata.as_ref(), Some(owner));
             assert_eq!(slot.bootstrap, Bootstrap::Admitted);
