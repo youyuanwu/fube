@@ -313,7 +313,8 @@ call `node_down` and save that incarnation's predecessor. Keep calling
 reply for the pending admission epoch. The retry marks only the failed
 destination down. If it arrives first or [during catch-up installation](../../../docs/cluster/RustRaPort.md#r5ab-destination-loss-before-catch-up-installation),
 the Primary also requests cleanup of any unadopted Idle session.
-This does not remove the down member from FM.
+[Cleanup can still be pending after survivor activation](../../../docs/cluster/RustRaPort.md#r5ac-idle-cleanup-after-survivor-activation).
+Wait for the final reply; cleanup does not remove the down member from FM.
 During catch-up, both quorums still require both survivors.
 The surviving Secondary must still acknowledge deactivation and activation,
 and the Primary must finish its runtime update. The original rebuild stays

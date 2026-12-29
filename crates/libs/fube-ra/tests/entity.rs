@@ -9248,14 +9248,27 @@ async fn fenced_admission_drop_on_first_delivery_retires_idle_without_removing_m
             },
         )
         .await;
-        assert!(matches!(
-            effects(&executor).as_slice(),
-            [Effect::RemoveIdle { .. }]
-        ));
+        let cleanup = effects(&executor);
+        assert_eq!(cleanup, actions[..1]);
         assert_eq!(
             run(&executor, Command::CompleteConfiguration(Box::new(end))).await,
             Disposition::IgnoredStale
         );
+        let mut foreign = removed.clone();
+        foreign.remote.replication_endpoint.clear();
+        assert_eq!(
+            run(&executor, Command::CompleteRemoval(Box::new(foreign))).await,
+            Disposition::IgnoredStale
+        );
+        assert!(effects(&executor).is_empty());
+        capture_committed_lfum(&executor, &down, down.unit.current, true).await;
+        for retry in [
+            reconfigure(down.clone()),
+            Command::RetryConfiguration(down.unit.id.clone()),
+        ] {
+            run(&executor, retry).await;
+            assert_eq!(effects(&executor), cleanup);
+        }
         run(
             &executor,
             Command::CompleteRemoval(Box::new(removed.clone())),

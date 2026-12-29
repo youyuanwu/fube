@@ -919,9 +919,15 @@ async fn sqlite_ra_lost_admission_first_delivery_already_has_the_destination_dow
     lost_admission(AdmissionLoss::FirstDelivery).await;
 }
 
+#[tokio::test]
+async fn sqlite_ra_lost_admission_waits_for_idle_cleanup_after_survivor_activation() {
+    lost_admission(AdmissionLoss::HeldRemoval).await;
+}
+
 #[derive(PartialEq)]
 enum AdmissionLoss {
     FirstDelivery,
+    HeldRemoval,
     FailedCatchupInstall,
     LateCatchupInstall,
     Catchup,
@@ -948,6 +954,7 @@ async fn lost_admission(phase: AdmissionLoss) {
     let mut cluster = Cluster::new(config).unwrap();
     cluster.start_with_ra_store().await.unwrap();
     let mut release = None;
+    let mut cleanup_work = None;
     let result = peer_idle_catch(Box::pin(async {
         let partition = cluster.children[0].launch.partition.clone();
         let budget = Duration::from_secs(30);
@@ -973,7 +980,10 @@ async fn lost_admission(phase: AdmissionLoss) {
             .rebuild_replica("build", &partition, original.clone(), 3)
             .await?;
         let mut paused = None;
-        let held = if phase == AdmissionLoss::FirstDelivery {
+        let held = if matches!(
+            phase,
+            AdmissionLoss::FirstDelivery | AdmissionLoss::HeldRemoval
+        ) {
             let built = hold_peer_loss_incoming(&mut cluster, 0, "AddReplicaReply", budget).await?;
             cluster.receive_message(0, built).await?;
             // Commit the FM admission but lose its first outbound message.
@@ -1131,7 +1141,28 @@ async fn lost_admission(phase: AdmissionLoss) {
                         .configuration_retry(now)
                         .ok_or("missing admission update")?;
                     assert_eq!(retry, down_request);
+                    if phase == AdmissionLoss::HeldRemoval {
+                        let work = cluster.ledger.placements[0]
+                            .profile
+                            .as_ref()
+                            .unwrap()
+                            .runtime_root
+                            .join("deployment/HostingLocalStatefulApp_App1/work");
+                        fs::write(work.join("local-idle-removal.block"), b"hold cleanup")
+                            .map_err(err)?;
+                        fs::write(
+                            work.join("local-current-configuration.block"),
+                            b"hold final update",
+                        )
+                        .map_err(err)?;
+                        fs::write(work.join("local-catchup.track-removal"), b"observe cleanup")
+                            .map_err(err)?;
+                        cleanup_work = Some(work);
+                    }
                     cluster.send_configuration(&retry).await?;
+                    if let Some(work) = &cleanup_work {
+                        held_admission_cleanup(&mut cluster, work, &retry, &lost).await?;
+                    }
                     if phase == AdmissionLoss::FirstDelivery {
                         cluster.send_configuration(&admission).await?;
                     }
@@ -1359,6 +1390,7 @@ async fn lost_admission(phase: AdmissionLoss) {
             slot.unit,
             match phase {
                 AdmissionLoss::FirstDelivery
+                | AdmissionLoss::HeldRemoval
                 | AdmissionLoss::FailedCatchupInstall
                 | AdmissionLoss::LateCatchupInstall
                 | AdmissionLoss::Catchup
@@ -1401,9 +1433,78 @@ async fn lost_admission(phase: AdmissionLoss) {
     if let Some(path) = release {
         let _ = fs::write(path, b"release");
     }
+    if let Some(work) = cleanup_work {
+        let _ = fs::write(work.join("local-idle-removal.release"), b"release");
+        let _ = fs::write(work.join("local-current-configuration.release"), b"release");
+    }
     let cleanup = cluster.shutdown().await;
     result.unwrap().unwrap();
     assert_eq!(cleanup["clean"], true, "{cleanup}");
+}
+
+async fn held_admission_cleanup(
+    cluster: &mut Cluster,
+    work: &Path,
+    retry: &DoReconfiguration,
+    lost: &ReplicaRef,
+) -> Result<()> {
+    let removal = work.join("local-idle-removal.held");
+    let removed = work.join("local-catchup.removed");
+    let final_update = work.join("local-current-configuration.held");
+    let expected = serde_json::to_value(&retry.configuration).map_err(err)?;
+    until(cluster, |c| {
+        let status = c.status();
+        let configuration = |index: usize| {
+            &status["nodes"][index]["retained_work"]["local_replica"]["configuration"]
+        };
+        removal.exists()
+            && configuration(0)["stage"] == "End"
+            && configuration(0)["request"] == expected
+            && configuration(1)["stage"] == "Complete"
+            && configuration(1)["request"] == expected
+    })
+    .await;
+    assert_eq!(
+        fs::read_to_string(&removal).map_err(err)?,
+        lost.replica.to_string()
+    );
+    assert!(!removed.exists() && !final_update.exists());
+    let pending = |cluster: &Cluster| {
+        let repair = cluster.ledger.repair.as_ref().unwrap();
+        assert!(repair.configuration.as_ref().unwrap().reply.is_none());
+        assert_eq!(cluster.ledger.result("build")["state"], "unknown");
+        assert!(
+            cluster
+                .ledger
+                .catalog
+                .replica(
+                    &retry.configuration.unit.id,
+                    &cluster.children[2].launch.node
+                )
+                .unwrap()
+                .flags
+                .pending_remove
+        );
+    };
+    pending(cluster);
+    assert!(cluster.prepare_ra_restart(3).await.is_err());
+    let partition = cluster.children[0].launch.partition.clone();
+    assert!(cluster
+        .reconfigure_partition("while-cleaning", &partition, lost.clone())
+        .await
+        .is_err());
+    fs::remove_file(removal.with_extension("block")).map_err(err)?;
+    fs::write(removal.with_extension("release"), b"finish cleanup").map_err(err)?;
+    until(cluster, |_| final_update.exists()).await;
+    assert_eq!(
+        fs::read_to_string(removed).map_err(err)?,
+        lost.replica.to_string()
+    );
+    pending(cluster);
+    assert!(cluster.prepare_ra_restart(3).await.is_err());
+    fs::remove_file(final_update.with_extension("block")).map_err(err)?;
+    fs::write(final_update.with_extension("release"), b"finish admission").map_err(err)?;
+    Ok(())
 }
 
 #[tokio::test]

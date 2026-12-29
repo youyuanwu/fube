@@ -677,6 +677,7 @@ impl IPrimaryReplicator for ObservedReplicator {
         self.inner.build_replica(replica, cancel)
     }
     fn remove_replica(&self, replica: i64) -> Result<()> {
+        self.configuration_barrier("local-idle-removal", replica.to_string().as_bytes())?;
         self.inner.remove_replica(replica)?;
         if self
             .resource
