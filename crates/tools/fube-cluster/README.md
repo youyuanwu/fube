@@ -292,10 +292,13 @@ cannot be reused, even if the replacement never launched.
 If [a survivor exits during recovered startup](../../../docs/cluster/RustRaPort.md#r5aj-survivor-loss-before-recovered-hosting-release),
 the supervisor checks both survivors before preparing Hosting, launching
 the replacement app and [publishing its profile](../../../docs/cluster/RustRaPort.md#r5ak-survivor-loss-before-recovered-profile-publication).
-A failed check stops the waiting Node. After launch, the supervisor must
-have observed the live replacement app and both process groups must stop
-before `refence_ra_restart` can fence that attempt. Re-fencing does not
-replace the missing survivor or authorize another restart.
+It checks again [before FM admits the published profile](../../../docs/cluster/RustRaPort.md#r5al-survivor-loss-before-recovered-profile-admission).
+A failed check stops the replacement Node. `profile.json` can remain on
+disk even though no peer routes changed and rebuild is blocked. After
+launch, the supervisor must have observed the live replacement app and
+both process groups must stop before `refence_ra_restart` can fence that
+attempt. Re-fencing does not replace the missing survivor or authorize
+another restart.
 
 If the [rejoined Node exits before rebuild](../../../docs/cluster/RustRaPort.md#r5o-loss-after-rejoin-before-rebuild),
 call `node_down` for that incarnation, then repeat step 2 with a new

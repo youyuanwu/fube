@@ -43,6 +43,7 @@ pub(crate) enum HostingGate {
     Prepare,
     Launch,
     Publish,
+    Admit,
 }
 
 #[cfg(test)]
@@ -409,11 +410,16 @@ impl Manager {
                 let metadata: Metadata = read_json(&launch.directory.join("profile.json"))?;
                 self.validate_metadata(index, &metadata, true)?;
                 if resuming {
+                    #[cfg(test)]
+                    self.pause_hosting(HostingGate::Admit).await?;
                     let host = self.recovered_host(index)?;
                     if host.metadata != metadata {
                         return Err("profile changed after recovered host observation".into());
                     }
                     host.observe_live(&launch)?;
+                    if launch.profile.configured_inventory() {
+                        recovered(RecoveryStep::CheckSurvivors(self))?;
+                    }
                 }
                 self.ledger.placements[index]
                     .admit_profile(metadata.profile.clone().ok_or("missing actual profile")?)?;

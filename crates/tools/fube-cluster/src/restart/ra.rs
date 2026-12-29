@@ -222,7 +222,7 @@ impl Manager {
                         && p.replica == peer.replica
                         && p.incarnation == peer.incarnation
                 })
-                .ok_or("configured survivor changed before Hosting release")?;
+                .ok_or("configured survivor changed during recovered startup")?;
             self.verify_survivor(i, processes)?;
         }
         Ok(())
