@@ -396,14 +396,22 @@ impl Cluster {
                 &mut self.processes,
                 &self.fenced_nodes,
             )?;
-            let mut expected = previous.clone();
-            expected.replica = dropped_replica(&previous.replica);
-            expected.replica.node = model.local_node().clone();
             let deleted = self.manager.ledger.placements[index]
                 .restart_inventory
                 .as_ref()
                 .is_some_and(|inventory| inventory.locally_deleted());
-            if model.inspect_volatile_tombstone().map_err(err)? != Some((&expected, deleted)) {
+            if !model
+                .inspect_volatile_tombstone()
+                .map_err(err)?
+                .is_some_and(|(fixed, removed)| {
+                    removed == deleted
+                        && crate::fm::RestartInventory::matches_drop(
+                            previous,
+                            fixed,
+                            model.local_node(),
+                        )
+                })
+            {
                 return Err("recovered FT does not match the fenced replica".into());
             }
         }

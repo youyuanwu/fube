@@ -809,6 +809,71 @@ fn pending_effects(state: &EntityState) -> Vec<Effect> {
     };
     vec![effect]
 }
+
+// UpdateRemoteReplicaStates: a repeated FM request may mark the fresh I/S
+// down without changing the admission epoch, roles or replica lifetimes.
+fn admission_drop(original: &Configuration, update: &Configuration) -> bool {
+    if (original.unit.target, original.unit.minimum) != (3, 2)
+        || original.service.persisted
+        || original.replicas.0.len() != 3
+        || original.unit != update.unit
+        || original.service != update.service
+        || !original.replicas.0.iter().any(|r| {
+            r.previous_role == NativeReplicaRole::Secondary
+                && r.current_role == NativeReplicaRole::Secondary
+                && r.up
+        })
+    {
+        return false;
+    }
+    let Some(index) = original.replicas.0.iter().position(|r| {
+        r.previous_role == NativeReplicaRole::Idle
+            && r.current_role == NativeReplicaRole::Secondary
+            && r.up
+            && r.state == NativeReplicaState::Ready
+    }) else {
+        return false;
+    };
+    let mut expected = original.replicas.clone();
+    expected.0[index].up = false;
+    expected.0[index].state = NativeReplicaState::Dropped;
+    expected == update.replicas
+}
+
+fn update_admission(
+    current: &EntityState,
+    config: &Reconfiguration,
+    update: Configuration,
+) -> Transition {
+    match config.stage {
+        ConfigurationStage::Activate => {
+            // Never synthesize an ActivateReply. The unchanged S/S still
+            // owes its original activation before End can be issued.
+            if update.replicas.0.iter().any(|r| {
+                r.up && r.current_role == NativeReplicaRole::Secondary
+                    && !config.activated.contains(&r.node)
+            }) {
+                return Transition::ignored(Disposition::IgnoredPending);
+            }
+            let mut state = current.clone();
+            state.configuration = Some(update.clone());
+            let active = state.reconfiguration.as_mut().expect("pending admission");
+            active.request = update;
+            active.stage = ConfigurationStage::End;
+            let effects = pending_effects(&state);
+            lifecycle::changed(state, effects, true)
+        }
+        // Do not replace an in-flight final RAP operation or rewrite its
+        // committed result when activation won the race with NodeDown.
+        ConfigurationStage::End | ConfigurationStage::Complete => Transition {
+            update: Update::None,
+            effects: pending_effects(current),
+            disposition: Disposition::Applied,
+        },
+        _ => Transition::ignored(Disposition::IgnoredPending),
+    }
+}
+
 fn admitted(
     source: &NodeInstance,
     generation: &GenerationHeader,
@@ -861,6 +926,18 @@ pub(super) fn transition(
             }
             if let Some(config) = &current.reconfiguration {
                 if body.configuration != config.request {
+                    if admission_drop(&config.request, &body.configuration) {
+                        if !admission.owner_ready
+                            || !admission.node_open
+                            || !admission.node_activated
+                        {
+                            return Ok(Transition::ignored(Disposition::IgnoredNotReady));
+                        }
+                        return Ok(update_admission(current, config, body.configuration));
+                    }
+                    if admission_drop(&body.configuration, &config.request) {
+                        return Ok(Transition::ignored(Disposition::IgnoredStale));
+                    }
                     if body
                         .configuration
                         .unit

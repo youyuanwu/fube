@@ -29,6 +29,28 @@ pub(crate) struct RestartInventory {
 }
 
 impl RestartInventory {
+    pub(crate) fn matches_drop(
+        previous: &AddInstance,
+        fixed: &AddInstance,
+        successor: &NodeInstance,
+    ) -> bool {
+        let mut expected = previous.clone();
+        // A destination that committed Activate but never replied can retain
+        // the admission PC. Do not replace its historical FT with FM's CC.
+        if previous.replica.current_role == NativeReplicaRole::Secondary
+            && !previous.replica.up
+            && previous.replica.state == NativeReplicaState::Dropped
+            && (previous.unit.target, previous.unit.minimum) == (3, 2)
+            && fixed.unit.previous != Epoch::default()
+            && node_down_epoch(fixed.unit.previous, false).ok() == Some(previous.unit.current)
+        {
+            expected.unit.previous = fixed.unit.previous;
+        }
+        expected.replica = dropped_replica(&previous.replica);
+        expected.replica.node = successor.clone();
+        &expected == fixed
+    }
+
     pub(crate) fn new(
         failure: &NodeFailure,
         prior: Option<&Self>,
@@ -67,16 +89,13 @@ impl RestartInventory {
                 profile
                     .validate_slot(previous)
                     .map_err(crate::profile::err)?;
-                let mut expected = previous.clone();
-                expected.replica = dropped_replica(&previous.replica);
-                expected.replica.node = successor.clone();
                 if previous.replica.node != failure.receipt.node
-                    || &expected != fixed
+                    || !Self::matches_drop(previous, fixed, successor)
                     || deleted != expected_deleted
                 {
                     return Err("recovered FT does not match the fenced volatile lifetime".into());
                 }
-                Some(Box::new(expected))
+                Some(Box::new(fixed.clone()))
             }
             _ => return Err("recovered FT presence differs from the fenced placement".into()),
         };
@@ -140,6 +159,7 @@ impl RestartInventory {
             .as_deref()
             .ok_or("missing configured replica drop")?;
         let mut expected = slot.unit.clone();
+        expected.previous = Epoch::default();
         expected.current = launch.survivor_epoch.ok_or("missing survivor epoch")?;
         if current.unit != expected
             || current.service != slot.service
@@ -932,6 +952,34 @@ impl Ledger {
         };
         let old = origin.body.as_ref().ok_or("no failed configured replica")?;
         let idle = old.replica.current_role == NativeReplicaRole::Idle;
+        // An admission completed with the I/S already down is not evidence
+        // that it ever acknowledged activation. Require its exact FM history.
+        let dropped_admission = !old.replica.up
+            && old.replica.current_role == NativeReplicaRole::Secondary
+            && old.replica.state == NativeReplicaState::Dropped
+            && self.repair_history.last().is_some_and(|repair| {
+                let Some(config) = &repair.configuration else {
+                    return false;
+                };
+                let mut admitted = old.replica.clone();
+                admitted.previous_role = NativeReplicaRole::Idle;
+                admitted.up = true;
+                admitted.state = NativeReplicaState::Ready;
+                repair.unknown
+                    && !config.unknown
+                    && config.body.configuration.unit.current == old.unit.current
+                    && config.body.configuration.unit.previous == repair.build.body.unit.current
+                    && repair.build.body.replica.node == old.replica.node
+                    && repair.build.body.replica.id == old.replica.id
+                    && repair.build.body.replica.instance == old.replica.instance
+                    && config.body.configuration.service == old.service
+                    && config.body.configuration.replicas.0.contains(&admitted)
+                    && config.reply.as_ref().is_some_and(|reply| {
+                        reply.error == 0
+                            && reply.unit == old.unit
+                            && reply.replicas.0.contains(&old.replica)
+                    })
+            });
         let valid_loss = if idle {
             origin.desired == Desired::Absent
                 && matches!(
@@ -941,7 +989,7 @@ impl Ledger {
         } else {
             origin.desired == Desired::Running
                 && old.replica.current_role.is_active()
-                && old.replica.state == NativeReplicaState::Ready
+                && (old.replica.state == NativeReplicaState::Ready || dropped_admission)
         };
         if self.placements.len() != 3
             || !placement.launch.profile.configured_inventory()
@@ -953,7 +1001,7 @@ impl Ledger {
             || !valid_loss
             || old.replica.node != origin.receipt.node
             || old.replica.previous_role != NativeReplicaRole::None
-            || !old.replica.up
+            || (!old.replica.up && !dropped_admission)
             || !old.service.stateful
             || old.service.persisted
             || old.service.group

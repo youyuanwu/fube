@@ -173,6 +173,7 @@ impl EntityState {
             return false;
         };
         let mut unit = self.body.unit.clone();
+        unit.previous = Epoch::default();
         unit.current = owner.survivor_epoch;
         self.phase == Phase::Closed
             && self.local_deleted

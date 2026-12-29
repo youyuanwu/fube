@@ -876,15 +876,27 @@ async fn lost_rebuild_idle(phase: IdleLoss) {
 
 #[tokio::test]
 async fn sqlite_ra_lost_admission_replays_completion_without_reviving_the_destination() {
-    lost_admission(false).await;
+    lost_admission(AdmissionLoss::Reply).await;
 }
 
 #[tokio::test]
 async fn sqlite_ra_lost_admission_waits_for_final_primary_configuration() {
-    lost_admission(true).await;
+    lost_admission(AdmissionLoss::End).await;
 }
 
-async fn lost_admission(hold_final_rap: bool) {
+#[tokio::test]
+async fn sqlite_ra_lost_admission_while_waiting_for_activation() {
+    lost_admission(AdmissionLoss::Activate).await;
+}
+
+#[derive(PartialEq)]
+enum AdmissionLoss {
+    Activate,
+    End,
+    Reply,
+}
+
+async fn lost_admission(phase: AdmissionLoss) {
     let fixture = Fixture::new("sqlite-ra-lost-admission");
     let mut config = fixture.config();
     config.profile = ServiceProfile::Stateful {
@@ -919,26 +931,27 @@ async fn lost_admission(hold_final_rap: bool) {
         cluster
             .rebuild_replica("build", &partition, original.clone(), 3)
             .await?;
-        let held = if hold_final_rap {
+        let held = if phase != AdmissionLoss::Reply {
             let built = hold_peer_loss_incoming(&mut cluster, 0, "AddReplicaReply", budget).await?;
-            let work = cluster.ledger.placements[0]
+            let (owner, barrier, stage) = if phase == AdmissionLoss::Activate {
+                (2, "local-secondary-role", "Activate")
+            } else {
+                (0, "local-current-configuration", "End")
+            };
+            let work = cluster.ledger.placements[owner]
                 .profile
                 .as_ref()
                 .unwrap()
                 .runtime_root
                 .join("deployment/HostingLocalStatefulApp_App1/work");
-            fs::write(
-                work.join("local-current-configuration.block"),
-                b"hold admission",
-            )
-            .map_err(err)?;
-            release = Some(work.join("local-current-configuration.release"));
+            fs::write(work.join(format!("{barrier}.block")), b"hold admission").map_err(err)?;
+            release = Some(work.join(format!("{barrier}.release")));
             cluster.receive_message(0, built).await?;
             until(&mut cluster, |c| {
-                work.join("local-current-configuration.held").exists()
+                work.join(format!("{barrier}.held")).exists()
                     && c.status()["nodes"][0]["retained_work"]["local_replica"]["configuration"]
                         ["stage"]
-                        == "End"
+                        == stage
             })
             .await;
             None
@@ -973,6 +986,17 @@ async fn lost_admission(hold_final_rap: bool) {
             .unwrap();
         assert!(!record.description.up && record.flags.pending_remove);
         assert_eq!(record.description.state, NativeReplicaState::Dropped);
+        let mut down_request = admission.clone();
+        let target = down_request
+            .configuration
+            .replicas
+            .0
+            .iter_mut()
+            .find(|r| r.node == failed)
+            .unwrap();
+        target.up = false;
+        target.state = NativeReplicaState::Dropped;
+        let now = Instant::now() + Duration::from_secs(11);
         let held = match held {
             Some(held) => held,
             None => {
@@ -986,7 +1010,16 @@ async fn lost_admission(hold_final_rap: bool) {
                     .unwrap()
                     .reply
                     .is_none());
-                fs::write(release.as_ref().unwrap(), b"finish admission").map_err(err)?;
+                if phase == AdmissionLoss::Activate {
+                    let retry = cluster
+                        .ledger
+                        .configuration_retry(now)
+                        .ok_or("missing activation update")?;
+                    assert_eq!(retry, down_request);
+                    cluster.send_configuration(&retry).await?;
+                } else {
+                    fs::write(release.as_ref().unwrap(), b"finish admission").map_err(err)?;
+                }
                 hold_peer_loss_incoming(&mut cluster, 0, "DoReconfigurationReply", budget).await?
             }
         };
@@ -995,7 +1028,16 @@ async fn lost_admission(hold_final_rap: bool) {
             completed.unit.current.configuration,
             base.unit.current.configuration + 1
         );
-        let now = Instant::now() + Duration::from_secs(11);
+        let target = completed
+            .replicas
+            .0
+            .iter()
+            .find(|r| r.node == failed)
+            .unwrap();
+        assert_eq!(target.up, phase != AdmissionLoss::Activate);
+        if phase == AdmissionLoss::Activate {
+            assert_eq!(target.state, NativeReplicaState::Dropped);
+        }
         for case in 0..4 {
             let mut missing = cluster.ledger.clone();
             match case {
@@ -1006,7 +1048,9 @@ async fn lost_admission(hold_final_rap: bool) {
                     .catalog
                     .edit_replica(&base.unit.id, &failed, |r| r.flags.pending_remove = false)?,
             }
-            assert!(missing.configuration_retry(now).is_none());
+            assert!(missing
+                .configuration_retry(now + Duration::from_secs(11))
+                .is_none());
             missing.configuration_reply(0, completed.clone())?;
             assert!(missing
                 .repair
@@ -1026,7 +1070,7 @@ async fn lost_admission(hold_final_rap: bool) {
             .unwrap()
             .instance -= 1;
         cluster.ledger.configuration_reply(0, stale)?;
-        if hold_final_rap {
+        if phase != AdmissionLoss::Reply {
             cluster.receive_message(0, held).await?;
         } else {
             drop(held);
@@ -1034,7 +1078,7 @@ async fn lost_admission(hold_final_rap: bool) {
                 .ledger
                 .configuration_retry(now)
                 .ok_or("missing admission replay")?;
-            assert_eq!(retry, admission);
+            assert_eq!(retry, down_request);
             cluster.send_configuration(&retry).await?;
         }
         until(&mut cluster, |c| {
@@ -1105,10 +1149,22 @@ async fn lost_admission(hold_final_rap: bool) {
             base.unit.current.data_loss
         );
         assert_eq!(survivors.replicas.0.len(), 2);
+        if phase == AdmissionLoss::Activate {
+            let mut unproved = cluster.ledger.clone();
+            unproved.repair_history.pop();
+            assert!(unproved.configured_restart_predecessor(2).is_err());
+        }
         assert!(data_contact(&writer, b"write 2\n").contains("committed=2"));
         let model = cluster.prepare_ra_restart(3).await?;
         let (slot, deleted) = model.inspect_volatile_tombstone().map_err(err)?.unwrap();
-        assert_eq!(slot.unit, completed.unit);
+        assert_eq!(
+            slot.unit,
+            if phase == AdmissionLoss::Activate {
+                admission.configuration.unit.clone()
+            } else {
+                completed.unit.clone()
+            }
+        );
         assert!(!deleted && slot.replica.id == lost.replica);
         cluster.restart_node_infrastructure(3).await?;
         assert_eq!(cluster.ledger.current_membership()?, survivors);

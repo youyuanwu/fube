@@ -108,12 +108,19 @@ impl RestartProfile {
                     .survivor_epoch
                     .configuration
                     .checked_sub(body.unit.current.configuration);
+                let interrupted_activation = delta == Some(1)
+                    && body.replica.current_role == NativeReplicaRole::None
+                    && body.replica.state == NativeReplicaState::Dropped
+                    && !body.replica.up
+                    && body.unit.previous.primary() == body.unit.current.primary()
+                    && body.unit.previous.configuration.checked_add(1)
+                        == Some(body.unit.current.configuration);
                 body.service.stateful
                     && body.service.partitions == 1
                     && (body.service.target, body.service.minimum) == (3, 2)
                     && (body.unit.target, body.unit.minimum) == (3, 2)
                     && body.unit.consistency.kind == NativePartitionKind::Singleton
-                    && body.unit.previous == Epoch::default()
+                    && (body.unit.previous == Epoch::default() || interrupted_activation)
                     && owner.survivor_epoch.data_loss == body.unit.current.data_loss
                     && matches!(
                         (body.replica.current_role, delta),

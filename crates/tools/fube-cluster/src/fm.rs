@@ -4967,12 +4967,24 @@ impl Ledger {
         for r in &mut expected.replicas.0 {
             r.previous_role = NativeReplicaRole::None;
         }
+        let original = body.replicas == expected.replicas;
+        if let Some(failure) = loss {
+            let node = &self.node_failures[failure].receipt.node;
+            let replica = expected
+                .replicas
+                .0
+                .iter_mut()
+                .find(|r| &r.node == node)
+                .ok_or("missing interrupted admission destination")?;
+            replica.up = false;
+            replica.state = NativeReplicaState::Dropped;
+        }
         if index != primary
             || ((!live || repair.unknown) && loss.is_none())
             || config.reply.is_some()
             || body.error != 0
             || body.unit != expected.unit
-            || body.replicas != expected.replicas
+            || (!original && body.replicas != expected.replicas)
         {
             return Ok(());
         }
@@ -4980,10 +4992,10 @@ impl Ledger {
             // The exact final reply establishes the member's historical role
             // and epoch. NodeDown still owns its present availability.
             let failure = &mut self.node_failures[failure];
-            let replica = expected
+            let replica = body
                 .replicas
                 .0
-                .iter_mut()
+                .iter()
                 .find(|r| r.node == failure.receipt.node)
                 .ok_or("missing interrupted admission destination")?;
             failure.body = Some(AddInstance {
@@ -4991,8 +5003,6 @@ impl Ledger {
                 service: expected.service.clone(),
                 replica: replica.clone(),
             });
-            replica.up = false;
-            replica.state = NativeReplicaState::Dropped;
             self.placements[failure.index].restart_inventory = None;
         }
         for p in &mut self.placements {
@@ -5721,10 +5731,15 @@ impl Ledger {
         Ok(())
     }
     pub fn configuration_retry(&mut self, now: Instant) -> Option<DoReconfiguration> {
-        if self.repair.as_ref().is_some_and(|r| r.unknown) && self.fenced_admission_loss().is_none()
-        {
-            return None;
-        }
+        let failed = if self.repair.as_ref().is_some_and(|r| r.unknown) {
+            Some(
+                &self.node_failures[self.fenced_admission_loss()?]
+                    .receipt
+                    .node,
+            )
+        } else {
+            None
+        };
         if let Some(repair) = &mut self.repair {
             let config = repair.configuration.as_mut().or(repair.removal.as_mut())?;
             if config.unknown
@@ -5734,7 +5749,18 @@ impl Ledger {
                 return None;
             }
             config.last = now;
-            return Some(config.body.clone());
+            let mut retry = config.body.clone();
+            if let Some(node) = failed {
+                let replica = retry
+                    .configuration
+                    .replicas
+                    .0
+                    .iter_mut()
+                    .find(|r| &r.node == node)?;
+                replica.up = false;
+                replica.state = NativeReplicaState::Dropped;
+            }
+            return Some(retry);
         }
         let live = self.primary_transition_live();
         if let Some(swap) = &mut self.swap {
