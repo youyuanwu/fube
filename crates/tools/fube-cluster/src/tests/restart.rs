@@ -1348,10 +1348,78 @@ async fn sqlite_ra_secondary_exit_during_admission_deactivation_fences_rebuild()
     survivor_exit_during_admission(1, SurvivorLossPhase::Deactivate).await;
 }
 
+#[tokio::test]
+async fn sqlite_ra_primary_exit_before_admission_activation_fences_rebuild() {
+    survivor_exit_during_admission(0, SurvivorLossPhase::BeforeActivate).await;
+}
+
+#[tokio::test]
+async fn sqlite_ra_secondary_exit_before_admission_activation_fences_rebuild() {
+    survivor_exit_during_admission(1, SurvivorLossPhase::BeforeActivate).await;
+}
+
+#[tokio::test]
+async fn sqlite_ra_primary_exit_during_admission_activation_fences_rebuild() {
+    survivor_exit_during_admission(0, SurvivorLossPhase::Activate).await;
+}
+
+#[tokio::test]
+async fn sqlite_ra_secondary_exit_during_admission_activation_fences_rebuild() {
+    survivor_exit_during_admission(1, SurvivorLossPhase::Activate).await;
+}
+
+#[tokio::test]
+async fn sqlite_ra_primary_exit_during_admission_final_update_fences_rebuild() {
+    survivor_exit_during_admission(0, SurvivorLossPhase::End).await;
+}
+
+#[tokio::test]
+async fn sqlite_ra_secondary_exit_during_admission_final_update_fences_rebuild() {
+    survivor_exit_during_admission(1, SurvivorLossPhase::End).await;
+}
+
+#[tokio::test]
+async fn sqlite_ra_primary_exit_before_admission_reply_acceptance_fences_rebuild() {
+    survivor_exit_during_admission(0, SurvivorLossPhase::Reply).await;
+}
+
+#[tokio::test]
+async fn sqlite_ra_secondary_exit_before_admission_reply_acceptance_fences_rebuild() {
+    survivor_exit_during_admission(1, SurvivorLossPhase::Reply).await;
+}
+
+#[derive(Clone, Copy, PartialEq)]
 enum SurvivorLossPhase {
     BeforeSend,
     Catchup,
     Deactivate,
+    BeforeActivate,
+    Activate,
+    End,
+    Reply,
+}
+
+impl SurvivorLossPhase {
+    fn at_barrier(self, status: &Value, expected: &Value) -> bool {
+        let local = |i: usize| &status["nodes"][i]["retained_work"]["local_replica"];
+        let at = |i, stage: &str| {
+            let config = &local(i)["configuration"];
+            config["stage"] == stage && config["request"] == *expected
+        };
+        let idle = || {
+            local(2)["open"] == true
+                && local(2)["replica"]["current_role"] == json!(NativeReplicaRole::Idle)
+        };
+        match self {
+            Self::BeforeSend => unreachable!(),
+            Self::Catchup => at(0, "Catchup"),
+            Self::Deactivate => at(0, "Deactivate") && idle(),
+            Self::BeforeActivate => at(0, "Activate") && at(1, "Complete") && idle(),
+            Self::Activate => at(0, "Activate") && at(1, "Complete") && at(2, "Secondary"),
+            Self::End => at(0, "End") && at(1, "Complete") && at(2, "Complete"),
+            Self::Reply => (0..3).all(|i| at(i, "Complete")),
+        }
+    }
 }
 
 async fn survivor_exit_during_admission(survivor: usize, phase: SurvivorLossPhase) {
@@ -1389,6 +1457,8 @@ async fn survivor_exit_during_admission(survivor: usize, phase: SurvivorLossPhas
             .unwrap();
         assert_eq!(ready.replica.node, reserved);
         let mut secondary = None;
+        let mut destination = None;
+        let mut held_reply = None;
         match phase {
             SurvivorLossPhase::BeforeSend => {
                 cluster.manager.interrupt_before_send();
@@ -1398,20 +1468,43 @@ async fn survivor_exit_during_admission(survivor: usize, phase: SurvivorLossPhas
                 );
                 assert!(cluster.manager.check_update_admission().is_err());
             }
-            SurvivorLossPhase::Catchup => {
-                let work = cluster.ledger.placements[0]
+            SurvivorLossPhase::Catchup | SurvivorLossPhase::Activate | SurvivorLossPhase::End => {
+                let (owner, barrier) = match phase {
+                    SurvivorLossPhase::Catchup => (0, "local-catchup"),
+                    SurvivorLossPhase::Activate => (2, "local-secondary-role"),
+                    SurvivorLossPhase::End => (0, "local-current-configuration"),
+                    _ => unreachable!(),
+                };
+                let work = cluster.ledger.placements[owner]
                     .profile
                     .as_ref()
                     .unwrap()
                     .runtime_root
                     .join("deployment/HostingLocalStatefulApp_App1/work");
-                fs::write(work.join("local-catchup.block"), b"hold catch-up").map_err(err)?;
-                release = Some(work.join("local-catchup.release"));
+                fs::write(work.join(format!("{barrier}.block")), b"hold admission").map_err(err)?;
+                release = Some(work.join(format!("{barrier}.release")));
                 cluster.advance_repair().await?;
             }
             SurvivorLossPhase::Deactivate => {
                 secondary = Some(quorum::PausedProcess::pause(cluster.children[1].node_pid).await?);
                 cluster.advance_repair().await?;
+            }
+            SurvivorLossPhase::BeforeActivate => {
+                destination =
+                    Some(quorum::PausedProcess::pause(cluster.children[2].node_pid).await?);
+                cluster.advance_repair().await?;
+            }
+            SurvivorLossPhase::Reply => {
+                cluster.advance_repair().await?;
+                held_reply = Some(
+                    hold_peer_loss_incoming(
+                        &mut cluster,
+                        0,
+                        "DoReconfigurationReply",
+                        Duration::from_secs(15),
+                    )
+                    .await?,
+                );
             }
         }
         let admission = cluster
@@ -1432,28 +1525,18 @@ async fn survivor_exit_during_admission(survivor: usize, phase: SurvivorLossPhas
             previous.unit.current.configuration + 1
         );
         let expected = serde_json::to_value(&committed).map_err(err)?;
-        let awaiting_deactivation = |c: &Cluster| {
+        let at_barrier = |c: &Cluster| {
             let status = c.status();
-            let config = &status["nodes"][0]["retained_work"]["local_replica"]["configuration"];
-            let idle = &status["nodes"][2]["retained_work"]["local_replica"];
-            config["stage"] == "Deactivate"
-                && config["request"] == expected
-                && idle["open"] == true
-                && idle["replica"]["id"] == ready.replica.id
-                && idle["replica"]["instance"] == ready.replica.instance
-                && idle["replica"]["current_role"] == json!(NativeReplicaRole::Idle)
+            let replica = &status["nodes"][2]["retained_work"]["local_replica"]["replica"];
+            replica["id"] == ready.replica.id
+                && replica["instance"] == ready.replica.instance
+                && release
+                    .as_ref()
+                    .is_none_or(|path| path.with_extension("held").exists())
+                && phase.at_barrier(&status, &expected)
         };
-        if let Some(path) = &release {
-            observe_without_fm_scan(&cluster, |c| {
-                let status = c.status();
-                let config = &status["nodes"][0]["retained_work"]["local_replica"]["configuration"];
-                path.with_extension("held").exists()
-                    && config["stage"] == "Catchup"
-                    && config["request"] == expected
-            })
-            .await?;
-        } else if secondary.is_some() {
-            observe_without_fm_scan(&cluster, awaiting_deactivation).await?;
+        if phase != SurvivorLossPhase::BeforeSend {
+            observe_without_fm_scan(&cluster, at_barrier).await?;
         }
 
         let pid = cluster.ledger.placements[survivor]
@@ -1467,7 +1550,17 @@ async fn survivor_exit_during_admission(survivor: usize, phase: SurvivorLossPhas
         };
         quorum::PausedProcess::pause(pid).await?.kill()?;
         observe_without_fm_scan(&cluster, |_| crate::restart::group_stopped(pid).unwrap()).await?;
-        until(&mut cluster, |c| c.manager.check_update_admission().is_ok()).await;
+        if let Some(incoming) = held_reply {
+            // Deliver the exact success before another supervisor scan or Node drop report.
+            let (reply, owner) = decode_do_reconfiguration_reply(&incoming.message).map_err(err)?;
+            assert_eq!(owner, Owner::Fm);
+            assert_eq!(reply, completed(&admission));
+            assert!(!cluster.ledger.repair.as_ref().unwrap().unknown);
+            cluster.receive_message(0, incoming).await?;
+            assert!(!cluster.ledger.configuration_view().ready);
+        } else {
+            until(&mut cluster, |c| c.manager.check_update_admission().is_ok()).await;
+        }
         let lost = &cluster.ledger.placements[survivor];
         assert!(lost.link_alive && !lost.loss_reported);
         assert_eq!(lost.observed, Observed::Running);
@@ -1489,6 +1582,7 @@ async fn survivor_exit_during_admission(survivor: usize, phase: SurvivorLossPhas
             cluster.ledger.placements[2].observed_replica.as_ref(),
             Some(&ready.replica)
         );
+        assert!(cluster.ledger.placements[2].restart_inventory.is_some());
         assert_eq!(
             cluster
                 .rebuild_replica("build", &partition, predecessor, 3)
@@ -1496,8 +1590,8 @@ async fn survivor_exit_during_admission(survivor: usize, phase: SurvivorLossPhas
             unknown
         );
         assert!(cluster.cancel_rebuild("cancel", "build").await.is_err());
-        if matches!(phase, SurvivorLossPhase::Deactivate) {
-            assert!(awaiting_deactivation(&cluster));
+        if phase != SurvivorLossPhase::BeforeSend {
+            assert!(at_barrier(&cluster));
         }
         if let Some(mut secondary) = secondary {
             // Let the Secondary commit deactivation while the Primary Node is paused.
@@ -1509,12 +1603,58 @@ async fn survivor_exit_during_admission(survivor: usize, phase: SurvivorLossPhas
             })
             .await?;
         }
+        if let Some(mut destination) = destination {
+            destination.resume()?;
+        }
         if let Some(path) = &release {
-            if survivor == 1 {
-                fs::write(path, b"finish catch-up").map_err(err)?;
+            if survivor == 1 || phase == SurvivorLossPhase::Activate {
+                fs::write(path, b"finish admission").map_err(err)?;
+            }
+            if survivor == 1 && phase == SurvivorLossPhase::Catchup {
                 observe_without_fm_scan(&cluster, |_| !path.with_extension("held").exists())
                     .await?;
             }
+        }
+        if matches!(
+            phase,
+            SurvivorLossPhase::BeforeActivate | SurvivorLossPhase::Activate
+        ) {
+            observe_without_fm_scan(&cluster, |c| {
+                let status = c.status();
+                let config = &status["nodes"][2]["retained_work"]["local_replica"]["configuration"];
+                config["stage"] == "Complete" && config["request"] == expected
+            })
+            .await?;
+        }
+        if survivor == 1
+            && matches!(
+                phase,
+                SurvivorLossPhase::BeforeActivate
+                    | SurvivorLossPhase::Activate
+                    | SurvivorLossPhase::End
+            )
+        {
+            // Both peers can finish activation even though the original Secondary app exited.
+            let late = hold_peer_loss_incoming(
+                &mut cluster,
+                0,
+                "DoReconfigurationReply",
+                Duration::from_secs(15),
+            )
+            .await?;
+            assert_eq!(
+                decode_do_reconfiguration_reply(&late.message)
+                    .map_err(err)?
+                    .0,
+                completed(&admission)
+            );
+            cluster.receive_message(0, late).await?;
+            assert_eq!(cluster.ledger.result("build"), unknown);
+            assert_eq!(cluster.ledger.current_membership()?, committed);
+            assert_eq!(
+                cluster.ledger.placements[2].observed_replica.as_ref(),
+                Some(&ready.replica)
+            );
         }
         node.resume()?;
         until(&mut cluster, |c| {
@@ -1530,7 +1670,7 @@ async fn survivor_exit_during_admission(survivor: usize, phase: SurvivorLossPhas
     }))
     .await;
     if let Some(path) = release {
-        let _ = fs::write(path, b"release catch-up");
+        let _ = fs::write(path, b"release admission");
     }
     let cleanup = cluster.shutdown().await;
     result.unwrap().unwrap();

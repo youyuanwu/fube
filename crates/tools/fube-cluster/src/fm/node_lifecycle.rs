@@ -749,10 +749,13 @@ impl Ledger {
     }
 
     pub(crate) fn restart_build_to_observe(&self) -> Option<usize> {
+        self.restart_admission_to_observe()
+            .or_else(|| self.restart_idle_in_state(NativeReplicaState::InBuild))
+    }
+
+    pub(crate) fn restart_admission_to_observe(&self) -> Option<usize> {
         let repair = self.repair.as_ref()?;
-        let Some(admission) = &repair.configuration else {
-            return self.restart_idle_in_state(NativeReplicaState::InBuild);
-        };
+        let admission = repair.configuration.as_ref()?;
         // After commit the catalog proposes a Secondary, but the Ready Idle
         // has not completed admission and still depends on both survivors.
         if repair.unknown || admission.unknown || admission.reply.is_some() {

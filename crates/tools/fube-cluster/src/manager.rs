@@ -768,6 +768,11 @@ impl Manager {
                 if owner != Owner::Fm {
                     return Err("FMM configuration reply is gated".into());
                 }
+                if let Some(destination) = next.restart_admission_to_observe() {
+                    if self.verify_bound_survivor_apps(destination).is_err() {
+                        next.fence_restart_build();
+                    }
+                }
                 next.configuration_reply(index, body)?;
             }
             FmReport::ChangeConfiguration(payload) => {

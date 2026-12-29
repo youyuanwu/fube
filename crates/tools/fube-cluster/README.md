@@ -332,13 +332,17 @@ FM keeps the committed epoch but withholds the queued request. Both the
 configuration and rebuild are `unknown`. The catalog's proposed Secondary
 role is not proof that the destination left its Ready Idle role.
 
-If a survivor app exits [during admission catch-up](../../../docs/cluster/RustRaPort.md#r5au-survivor-loss-during-admission-catch-up)
-or [while waiting for deactivation](../../../docs/cluster/RustRaPort.md#r5av-survivor-loss-during-admission-deactivation),
-the Primary already has `DoReconfiguration`. The supervisor marks the
-rebuild and configuration `unknown` without rolling back the epoch.
-This does not cancel work already running on the Primary. A late
-deactivation acknowledgement does not complete admission. Do not use
-the destination-down retry path: it requires both original survivors.
+After the Primary receives `DoReconfiguration`, both original survivor
+apps must remain live through [catch-up](../../../docs/cluster/RustRaPort.md#r5au-survivor-loss-during-admission-catch-up),
+[deactivation](../../../docs/cluster/RustRaPort.md#r5av-survivor-loss-during-admission-deactivation),
+[activation](../../../docs/cluster/RustRaPort.md#r5aw-survivor-loss-during-admission-activation),
+the [final runtime update](../../../docs/cluster/RustRaPort.md#r5ax-survivor-loss-during-the-final-runtime-update)
+and [FM reply acceptance](../../../docs/cluster/RustRaPort.md#r5ay-survivor-loss-before-admission-reply-acceptance).
+If either exits, the rebuild and configuration become `unknown` without
+rolling back the epoch or cancelling work already running on the Nodes.
+The destination may show local `Complete` while FM still records a Ready
+Idle. Even a successful late reply cannot admit it. Do not use the
+destination-down retry path: it requires both original survivors.
 
 If the [rejoined Node exits before rebuild](../../../docs/cluster/RustRaPort.md#r5o-loss-after-rejoin-before-rebuild),
 call `node_down` for that incarnation, then repeat step 2 with a new
