@@ -1,6 +1,7 @@
 use super::*;
 use fube_ra::protocol::NativeReplicaRole;
 use fube_ra::protocol::NativeReplicaState;
+use manager::HostingGate;
 
 #[tokio::test]
 async fn sqlite_ra_restart_requires_owned_exit_and_confirmed_down_before_loading() {
@@ -240,15 +241,20 @@ async fn sqlite_ra_admitted_restart_rechecks_survivor_apps_before_launch() {
 
 #[tokio::test]
 async fn sqlite_ra_survivor_exit_blocks_recovered_hosting_preparation() {
-    survivor_exit_before_hosting(false).await;
+    survivor_exit_during_hosting(HostingGate::Prepare).await;
 }
 
 #[tokio::test]
 async fn sqlite_ra_survivor_exit_blocks_recovered_app_permission() {
-    survivor_exit_before_hosting(true).await;
+    survivor_exit_during_hosting(HostingGate::Launch).await;
 }
 
-async fn prepare_secondary_restart(cluster: &mut Cluster) -> Result<NodeInstance> {
+#[tokio::test]
+async fn sqlite_ra_survivor_exit_blocks_recovered_profile_publication() {
+    survivor_exit_during_hosting(HostingGate::Publish).await;
+}
+
+async fn prepare_secondary_restart(cluster: &mut Cluster) -> Result<(NodeInstance, ReplicaRef)> {
     let budget = Duration::from_secs(30);
     let partition = cluster.children[0].launch.partition.clone();
     cluster.create_partition("create", &partition, 1).await?;
@@ -257,13 +263,16 @@ async fn prepare_secondary_restart(cluster: &mut Cluster) -> Result<NodeInstance
     cluster.kill_node("kill", 3).await?;
     cluster.node_down(3).await?;
     cluster
-        .reconfigure_partition("remove", &partition, predecessor)
+        .reconfigure_partition("remove", &partition, predecessor.clone())
         .await?;
     cluster.wait_operation("remove", budget).await?;
-    Ok(cluster.prepare_ra_restart(3).await?.local_node().clone())
+    Ok((
+        cluster.prepare_ra_restart(3).await?.local_node().clone(),
+        predecessor,
+    ))
 }
 
-async fn survivor_exit_before_hosting(prepared: bool) {
+async fn survivor_exit_during_hosting(gate: HostingGate) {
     let fixture = Fixture::new("sqlite-ra-survivor-hosting");
     let mut config = fixture.config();
     config.profile = ServiceProfile::Stateful {
@@ -274,12 +283,13 @@ async fn survivor_exit_before_hosting(prepared: bool) {
     let mut cluster = Cluster::new(config).unwrap();
     cluster.start_with_ra_store().await.unwrap();
     let result = peer_idle_catch(async {
-        let reserved = prepare_secondary_restart(&mut cluster).await?;
+        let (reserved, predecessor) = prepare_secondary_restart(&mut cluster).await?;
+        let prepared = gate != HostingGate::Prepare;
         let directory = cluster
             .ledger
             .prepare_restart_at(2, Some(reserved.instance))?
             .directory;
-        let survivor = usize::from(prepared);
+        let survivor = usize::from(gate == HostingGate::Launch);
         let pid = cluster.ledger.placements[survivor]
             .profile
             .as_ref()
@@ -288,7 +298,7 @@ async fn survivor_exit_before_hosting(prepared: bool) {
         let (reached, waiting) = tokio::sync::oneshot::channel();
         let (release, resume) = tokio::sync::oneshot::channel();
         cluster.manager.hosting_pause = Some(manager::HostingPause {
-            prepared,
+            gate,
             reached,
             resume,
         });
@@ -303,6 +313,17 @@ async fn survivor_exit_before_hosting(prepared: bool) {
             observe_without_fm_scan(&cluster, |_| directory.join("app-request.json").exists())
                 .await?;
         }
+        let report = if gate == HostingGate::Publish {
+            let path = directory.join("recovered-host.json");
+            observe_without_fm_scan(&cluster, |_| path.exists()).await?;
+            let host: RecoveredHost = read_json(&path)?;
+            assert_eq!(host.metadata.pid, listener.pid);
+            assert_eq!(host.metadata.node, reserved);
+            assert!(!directory.join("profile.json").exists());
+            Some(host)
+        } else {
+            None
+        };
         quorum::PausedProcess::pause(pid).await?.kill()?;
         observe_without_fm_scan(&cluster, |_| crate::restart::group_stopped(pid).unwrap()).await?;
         release.send(()).unwrap();
@@ -318,17 +339,29 @@ async fn survivor_exit_before_hosting(prepared: bool) {
         assert_eq!(slot.bootstrap, Bootstrap::Metadata);
         assert!(slot.profile.is_none() && !slot.created);
         let inventory = slot.restart_inventory.as_ref().unwrap();
-        assert!(
-            matches!(&inventory.app_launch, fm::AppLaunch::Withheld(owner) if **owner == listener)
-        );
-        assert!(inventory.host.is_none());
+        let profile = if let Some(report) = report {
+            assert!(matches!(inventory.app_launch, fm::AppLaunch::Issued));
+            let retained = inventory.host.as_ref().unwrap();
+            assert_eq!(retained.metadata, report.metadata);
+            assert_eq!(retained.host_id, report.host_id);
+            assert_eq!(retained.runtime_id, report.runtime_id);
+            Some(report.metadata.profile.unwrap())
+        } else {
+            assert!(
+                matches!(&inventory.app_launch, fm::AppLaunch::Withheld(owner) if **owner == listener)
+            );
+            assert!(inventory.host.is_none());
+            assert!(!directory.join("recovered-host.json").exists());
+            None
+        };
         assert_eq!(
             directory.join("activation-acquired.json").exists(),
             prepared
         );
         assert_eq!(directory.join("app-request.json").exists(), prepared);
-        assert!(!directory.join("recovered-host.json").exists());
         assert!(!directory.join("profile.json").exists());
+        let partition = slot.launch.partition.clone();
+        assert!(cluster.rebuild_replica("rebuild", &partition, predecessor, 3).await.is_err());
         assert!(cluster.abandon_ra_restart(3, &reserved).await.is_err());
         assert!(cluster.restart_node_infrastructure(3).await.is_err());
         assert_eq!(
@@ -338,13 +371,21 @@ async fn survivor_exit_before_hosting(prepared: bool) {
         observe_without_fm_scan(&cluster, |_| directory.join("cleanup.json").exists()).await?;
         let receipt: CleanupReceipt = read_json(&directory.join("cleanup.json"))?;
         assert_eq!(receipt.activation_acquired, prepared);
-        assert!(receipt.app_pid.is_none());
+        assert_eq!(receipt.node_pid, listener.pid);
+        assert_eq!(receipt.session, listener.session);
+        assert_eq!(receipt.app_pid, profile.as_ref().map(|p| p.app_pid));
+        if let Some(profile) = &profile {
+            assert_eq!(receipt.runtime_root.as_ref(), Some(&profile.runtime_root));
+            assert!(receipt.original_activation_cleaned);
+            assert!(crate::restart::group_stopped(profile.app_pid)?);
+        }
         observe_without_fm_scan(&cluster, |_| {
             crate::restart::group_stopped(listener.pid).unwrap()
         })
         .await?;
         cluster.refence_ra_restart(3, &reserved).await?;
-        assert!(cluster.fenced_nodes.last().unwrap().profile.is_none());
+        assert_eq!(cluster.fenced_nodes.last().unwrap().profile, profile);
+        assert_eq!(cluster.execute(restart()).await?, attempt);
         assert!(cluster.prepare_ra_restart(3).await.is_err());
         until(&mut cluster, |c| {
             c.ledger.placements[survivor].loss_reported
@@ -371,7 +412,7 @@ async fn survivor_exit_before_handoff(admitted: bool) {
     cluster.start_with_ra_store().await.unwrap();
     let result = peer_idle_catch(async {
         let old = cluster.children[2].launch.node.clone();
-        let reserved = prepare_secondary_restart(&mut cluster).await?;
+        let (reserved, _) = prepare_secondary_restart(&mut cluster).await?;
         let survivor = if admitted { 0 } else { 1 };
         let pid = cluster.ledger.placements[survivor]
             .profile

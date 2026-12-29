@@ -38,8 +38,16 @@ pub(crate) enum RaCrash {
 }
 
 #[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostingGate {
+    Prepare,
+    Launch,
+    Publish,
+}
+
+#[cfg(test)]
 pub(crate) struct HostingPause {
-    pub(crate) prepared: bool,
+    pub(crate) gate: HostingGate,
     pub(crate) reached: tokio::sync::oneshot::Sender<()>,
     pub(crate) resume: tokio::sync::oneshot::Receiver<()>,
 }
@@ -278,8 +286,8 @@ impl Manager {
     }
 
     #[cfg(test)]
-    async fn pause_hosting(&mut self, prepared: bool) -> Result<()> {
-        if let Some(pause) = self.hosting_pause.take_if(|p| p.prepared == prepared) {
+    async fn pause_hosting(&mut self, gate: HostingGate) -> Result<()> {
+        if let Some(pause) = self.hosting_pause.take_if(|p| p.gate == gate) {
             let _ = pause.reached.send(());
             pause.resume.await.map_err(err)?;
         }
@@ -377,7 +385,7 @@ impl Manager {
                     }
                     inventory.app_launch = AppLaunch::Withheld(Box::new(metadata.clone()));
                     #[cfg(test)]
-                    self.pause_hosting(false).await?;
+                    self.pause_hosting(HostingGate::Prepare).await?;
                     if launch.profile.configured_inventory() {
                         recovered(RecoveryStep::CheckSurvivors(self))?;
                     }
@@ -385,11 +393,11 @@ impl Manager {
                 recovered(RecoveryStep::Phase(&phase))?;
                 #[cfg(test)]
                 if phase == Bootstrap::Metadata {
-                    self.pause_hosting(true).await?;
+                    self.pause_hosting(HostingGate::Launch).await?;
                 }
             }
             if resuming && phase == Bootstrap::Metadata {
-                self.advance_recovered_app(index, &mut recovered)?;
+                self.advance_recovered_app(index, &mut recovered).await?;
             }
             if self.ledger.placements[index].bootstrap == Bootstrap::Metadata
                 && launch
@@ -400,11 +408,8 @@ impl Manager {
             {
                 let metadata: Metadata = read_json(&launch.directory.join("profile.json"))?;
                 self.validate_metadata(index, &metadata, true)?;
-                if let Some(inventory) = &self.ledger.placements[index].restart_inventory {
-                    let host = inventory
-                        .host
-                        .as_ref()
-                        .ok_or("missing recovered host owner")?;
+                if resuming {
+                    let host = self.recovered_host(index)?;
                     if host.metadata != metadata {
                         return Err("profile changed after recovered host observation".into());
                     }
@@ -422,7 +427,15 @@ impl Manager {
         }
     }
 
-    fn advance_recovered_app(
+    fn recovered_host(&self, index: usize) -> Result<&RecoveredHost> {
+        self.ledger.placements[index]
+            .restart_inventory
+            .as_ref()
+            .and_then(|inventory| inventory.host.as_deref())
+            .ok_or_else(|| "missing recovered host owner".into())
+    }
+
+    async fn advance_recovered_app(
         &mut self,
         index: usize,
         recovered: &mut impl FnMut(RecoveryStep<'_>) -> Result<()>,
@@ -454,7 +467,10 @@ impl Manager {
                     .as_mut()
                     .expect("withheld launch")
                     .app_launch = AppLaunch::Issued;
-                return recovered(RecoveryStep::Launch);
+                recovered(RecoveryStep::Launch)?;
+                #[cfg(test)]
+                self.pause_hosting(HostingGate::Publish).await?;
+                return Ok(());
             }
             AppLaunch::Issued => {}
         }
@@ -466,9 +482,12 @@ impl Manager {
         let host: RecoveredHost = read_json(&path)?;
         Self::check_metadata(owner, &host.metadata, true)?;
         host.observe_live(&owner.launch)?;
-        recovered(RecoveryStep::Registered(
-            inventory.host.insert(Box::new(host)),
-        ))
+        // Re-fencing needs the live app owner even if publication is refused.
+        inventory.host = Some(Box::new(host));
+        if owner.launch.profile.configured_inventory() {
+            recovered(RecoveryStep::CheckSurvivors(self))?;
+        }
+        recovered(RecoveryStep::Registered(self.recovered_host(index)?))
     }
 
     pub(crate) fn validate_metadata(

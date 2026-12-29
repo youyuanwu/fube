@@ -734,7 +734,7 @@ impl Cluster {
                                 RecoveryStep::CheckSurvivors(owner) => {
                                     let result = owner.verify_hosting_survivors(index, processes);
                                     if result.is_err() {
-                                        // The child is waiting for permission, with no app to retire.
+                                        // Stop the child instead of granting its next permission.
                                         let child = processes[index].as_mut().expect("stored Node");
                                         process_control::send(
                                             child,
