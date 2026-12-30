@@ -4398,22 +4398,14 @@ mod ingress_tests {
         config
     }
 
-    #[tokio::test]
-    async fn data_loss_report_retries_over_the_link_but_a_new_version_retires_queued_work() {
-        let (sender, fm) = links(false).await;
-        let header = sender.generation();
-        let (mut node, store) = control_node(header.number.clone()).await;
-        let mut config = pending_secondary(
-            &node,
-            &header,
-            &NodeInstance {
-                id: [7; 16],
-                instance: 70,
-            },
-        )
-        .await;
+    async fn failover_intent(
+        node: &Node,
+        header: &GenerationHeader,
+        target: &NodeInstance,
+    ) -> Configuration {
+        let mut config = pending_secondary(node, header, target).await;
         submit_control(
-            &node,
+            node,
             ra::Command::CompleteConfiguration(Box::new(ra::ConfigurationCompletion {
                 unit: config.unit.clone(),
                 local: config.replicas.0[1].clone(),
@@ -4427,15 +4419,16 @@ mod ingress_tests {
         config.unit.current.configuration += 0x1_0000_0001;
         for r in &mut config.replicas.0 {
             r.previous_role = r.current_role;
-            if r.node == NodeInstance::default() {
-                r.current_role = NativeReplicaRole::Primary;
-            } else {
-                r.up = false;
-                r.current_role = NativeReplicaRole::None;
-                r.state = NativeReplicaState::Dropped;
-            }
         }
-        let fm_request = |configuration| ra::Command::DoReconfiguration {
+        config.replicas.0[0].up = false;
+        config.replicas.0[0].state = NativeReplicaState::Dropped;
+        config.replicas.0[0].current_role = NativeReplicaRole::None;
+        config.replicas.0[1].current_role = NativeReplicaRole::Primary;
+        config
+    }
+
+    fn failover_request(header: &GenerationHeader, configuration: Configuration) -> ra::Command {
+        ra::Command::DoReconfiguration {
             source: NodeInstance::default(),
             generation: header.clone(),
             origin: ra::ReconfigurationOrigin::Fm,
@@ -4443,8 +4436,79 @@ mod ingress_tests {
                 configuration,
                 phase0_duration: i64::MAX,
             }),
-        };
-        let actions = submit_control(&node, fm_request(config.clone())).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn same_epoch_secondary_loss_retires_queued_get_lsn_before_peer_send() {
+        let (sender, peer) = links(true).await;
+        let header = sender.generation();
+        let target = sender.remote().clone();
+        let (mut node, store) = control_node(header.number.clone()).await;
+        let mut config = failover_intent(&node, &header, &target).await;
+        let actions = submit_control(&node, failover_request(&header, config.clone())).await;
+        assert!(
+            matches!(&actions[1].effect, ra::Effect::PeerGetLsn { target: t, .. } if *t == target)
+        );
+        let mut adapter = Adapter::default();
+        node.receipts
+            .push_back(local_response(1, actions[1].effect.clone()));
+        node.receipts.push_back(local_response(
+            2,
+            ra::Effect::PeerCreateReplicaReply {
+                target: target.clone(),
+                body: Box::new(CreateReplicaReply {
+                    error: -1,
+                    ..Default::default()
+                }),
+            },
+        ));
+        adapter.capture(&mut node);
+        config.replicas.0[2].up = false;
+        let refreshed = submit_control(&node, failover_request(&header, config)).await;
+        assert!(matches!(
+            refreshed.as_slice(),
+            [ra::Dispatched {
+                effect: ra::Effect::QueryReplicaStatus { .. },
+                ..
+            }]
+        ));
+        for _ in 0..2 {
+            adapter
+                .advance_with_peer(&mut node, None, Some(&sender), Some(&target))
+                .await
+                .unwrap();
+        }
+        let frame = peer
+            .receive(crate::control::wire::deadline())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame.action().unwrap(), "CreateReplicaReply");
+        assert!(adapter.peer_replies().is_empty());
+        sender.close().await.unwrap();
+        peer.close().await.unwrap();
+        close_control_node(node, store).await;
+    }
+
+    #[tokio::test]
+    async fn data_loss_report_retries_over_the_link_but_a_new_version_retires_queued_work() {
+        let (sender, fm) = links(false).await;
+        let header = sender.generation();
+        let (mut node, store) = control_node(header.number.clone()).await;
+        let mut config = failover_intent(
+            &node,
+            &header,
+            &NodeInstance {
+                id: [7; 16],
+                instance: 70,
+            },
+        )
+        .await;
+        config.replicas.0[2].up = false;
+        config.replicas.0[2].current_role = NativeReplicaRole::None;
+        config.replicas.0[2].state = NativeReplicaState::Dropped;
+        let actions = submit_control(&node, failover_request(&header, config.clone())).await;
         let ra::Effect::QueryReplicaStatus { body, .. } = &actions[0].effect else {
             panic!("expected phase 1")
         };
@@ -4470,7 +4534,8 @@ mod ingress_tests {
             adapter.capture(&mut node);
             if attempt == 2 {
                 config.unit.current.data_loss += 1;
-                let resumed = submit_control(&node, fm_request(config.clone())).await;
+                let resumed =
+                    submit_control(&node, failover_request(&header, config.clone())).await;
                 assert!(matches!(
                     resumed[0].effect,
                     ra::Effect::QueryReplicaStatus { .. }

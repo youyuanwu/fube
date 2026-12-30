@@ -28,6 +28,8 @@ mod create_replica;
 mod data_loss;
 #[path = "entity/deactivate.rs"]
 mod deactivate;
+#[path = "entity/failover_update.rs"]
+mod failover_update;
 #[path = "entity/fault.rs"]
 mod fault;
 #[path = "entity/fm_epoch.rs"]

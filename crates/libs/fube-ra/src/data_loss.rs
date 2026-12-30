@@ -195,7 +195,15 @@ pub(super) fn reconfigure(
         return Err(Failure::Admission("only FM can declare data loss"));
     }
     let next = incoming.configuration;
-    if next == swap.intent {
+    if next == swap.intent
+        || (swap.stage == SwapStage::DataLoss
+            && failover_update::losses(&swap.intent, &next).is_ok_and(|losses| {
+                losses.iter().all(|r| {
+                    replica(&swap.body, &r.node)
+                        .is_ok_and(|actual| !actual.up && actual.state == r.state)
+                })
+            }))
+    {
         return Ok(Transition {
             update: Update::None,
             effects: effects(current),

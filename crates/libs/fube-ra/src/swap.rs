@@ -8,6 +8,8 @@ use std::time::Instant;
 mod abort_demote;
 #[path = "data_loss.rs"]
 mod data_loss;
+#[path = "failover_update.rs"]
+mod failover_update;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SwapStage {
@@ -56,6 +58,7 @@ pub struct PrimarySwap {
     pub endpoint_available: bool,
     started: Instant,
     rap: Configuration,
+    refresh_pending: bool,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProgressQuery {
@@ -839,6 +842,7 @@ fn progress_query(
                 || *source != query.source
                 || query.reply.is_none()
                 || replica(&body.configuration, source)?.current_role != NativeReplicaRole::Primary
+                || !replica(&body.configuration, &admission.local_node)?.up
                 || replica(&body.configuration, &admission.local_node)?.current_role
                     != NativeReplicaRole::Secondary
                 || body.deactivation.epoch != body.configuration.unit.current
@@ -891,6 +895,7 @@ fn new_transition(body: Configuration, failover: bool, stage: SwapStage) -> Prim
         endpoint: EndpointPublishState::default(),
         endpoint_available: false,
         started: Instant::now(),
+        refresh_pending: false,
     }
 }
 fn elapsed(swap: &PrimarySwap) -> i64 {
@@ -1364,6 +1369,9 @@ fn effects(state: &EntityState) -> Vec<Effect> {
             });
         }
     }
+    if swap.refresh_pending {
+        result.push(configuration_effect(state, NativeProxyFlags::NONE));
+    }
     if swap.endpoint_available {
         result.push(Effect::ReplicaEndpointUpdated(Box::new(
             (*state.body).clone(),
@@ -1421,10 +1429,11 @@ fn advance_get_lsn(state: &mut EntityState, config: &NativeConfig) -> Result<()>
         .map(|(r, _)| r.last_lsn)
         .max()
         .expect("eligible history");
-    let mut candidate = eligible
-        .iter()
-        .find(|(r, _)| r.last_lsn == highest)
-        .expect("highest");
+    // A completed GetLSN still counts after a replica goes Down. If only
+    // Down replicas have the highest progress, wait rather than lose data.
+    let Some(mut candidate) = eligible.iter().find(|(r, _)| r.up && r.last_lsn == highest) else {
+        return Ok(());
+    };
     if swap.failover && candidate.0.node == local.node {
         let lowest = eligible
             .iter()
@@ -1433,7 +1442,8 @@ fn advance_get_lsn(state: &mut EntityState, config: &NativeConfig) -> Result<()>
             .expect("eligible");
         if lowest < highest && (local.first_lsn == 0 || local.first_lsn > lowest + 1) {
             for other in &eligible {
-                if other.0.last_lsn == highest
+                if other.0.up
+                    && other.0.last_lsn == highest
                     && other.0.first_lsn > 0
                     && (candidate.0.first_lsn == 0 || other.0.first_lsn < candidate.0.first_lsn)
                 {
@@ -1483,15 +1493,8 @@ fn advance_get_lsn(state: &mut EntityState, config: &NativeConfig) -> Result<()>
             service: active.service.clone(),
         });
     } else {
-        swap.rap = swap.body.clone();
         swap.restarting = secondary_restarts(swap);
-        // Keep both quorum memberships, but don't give RAP an up voter
-        // until the remote lifetime has been resolved.
-        for r in &mut swap.rap.replicas.0 {
-            if swap.restarting.contains(&r.node) {
-                r.up = false;
-            }
-        }
+        swap.project_rap();
         swap.stage = SwapStage::Catchup;
     }
     Ok(())
@@ -1548,34 +1551,6 @@ fn finish_deactivation(swap: &mut PrimarySwap) {
     }
 }
 
-// An absent FT cannot answer forced Deactivate. FM can instead confirm
-// Dropped at the same epoch, without changing either membership or lifetime.
-fn confirmed_drops<'a>(
-    original: &Configuration,
-    incoming: &'a Configuration,
-) -> Result<Vec<&'a NodeInstance>> {
-    if original.unit != incoming.unit
-        || original.service != incoming.service
-        || original.replicas.0.len() != incoming.replicas.0.len()
-    {
-        return Err(Failure::Unsupported("swap supersession is gated"));
-    }
-    let mut drops = vec![];
-    for (old, next) in original.replicas.0.iter().zip(&incoming.replicas.0) {
-        if old == next {
-            continue;
-        }
-        let mut expected = old.clone();
-        expected.up = false;
-        expected.state = NativeReplicaState::Dropped;
-        if !old.up || old.current_role != NativeReplicaRole::Secondary || *next != expected {
-            return Err(Failure::Unsupported("swap supersession is gated"));
-        }
-        drops.push(&next.node);
-    }
-    Ok(drops)
-}
-
 fn finish_restart(swap: &mut PrimarySwap, node: &NodeInstance) -> Result<()> {
     let mut dropped = replica(&swap.body, node)?.clone();
     dropped.up = false;
@@ -1601,6 +1576,7 @@ fn finish_activation(swap: &mut PrimarySwap) {
             .all(|r| swap.activated.contains(&r.node))
     {
         swap.stage = SwapStage::End;
+        swap.refresh_pending = false;
         swap.rap = swap.body.clone();
     }
 }
@@ -1747,15 +1723,7 @@ pub(super) fn transition(
                     if !from_fm || !swap.failover || body.phase0_duration != i64::MAX {
                         return Err(Failure::Unsupported("swap supersession is gated"));
                     }
-                    let s = state.swap.as_mut().expect("swap");
-                    for node in confirmed_drops(expected, &body.configuration)? {
-                        if s.restarting.contains(node) {
-                            finish_restart(s, node)?;
-                        } else if replica(&s.body, node)?.state != NativeReplicaState::Dropped {
-                            return Err(Failure::Unsupported("not a pending restart"));
-                        }
-                    }
-                    if s != swap {
+                    if failover_update::apply_losses(&mut state, &body.configuration, config)? {
                         apply(&mut state, &admission.local_node)?;
                         let out = effects(&state);
                         return Ok(lifecycle::changed(state, out, true));
@@ -2010,6 +1978,9 @@ pub(super) fn transition(
             };
             let flags = match swap.stage {
                 SwapStage::Demote | SwapStage::Catchup => NativeProxyFlags::CATCH_UP,
+                SwapStage::Deactivate | SwapStage::Activate if swap.refresh_pending => {
+                    NativeProxyFlags::NONE
+                }
                 SwapStage::Secondary => NativeProxyFlags::NONE,
                 SwapStage::End => NativeProxyFlags::END_RECONFIGURATION,
                 _ => return stale(),
@@ -2028,6 +1999,10 @@ pub(super) fn transition(
                 && swap.stage == SwapStage::Catchup;
             state.swap.as_mut().expect("swap").error = if changed { 0 } else { body.error };
             if body.error != 0 && !changed {
+                return Ok(lifecycle::changed(state, vec![], false));
+            }
+            if swap.refresh_pending {
+                state.swap.as_mut().expect("swap").refresh_pending = false;
                 return Ok(lifecycle::changed(state, vec![], false));
             }
             let cancelled_return = swap.is_primary_return() && !swap.failover;
@@ -2143,9 +2118,8 @@ pub(super) fn transition(
             for r in &body.configuration.replicas.0 {
                 let expected = replica(&swap.rap, &r.node)?;
                 let mut actual = r.clone();
-                if !r.up
-                    && r.state == NativeReplicaState::Dropped
-                    && r.current_role == NativeReplicaRole::Secondary
+                if failover_update::is_loss(expected, r)
+                    && (swap.failover || r.state == NativeReplicaState::Dropped)
                     && r.node != admission.local_node
                 {
                     actual.up = expected.up;
@@ -2202,8 +2176,8 @@ pub(super) fn transition(
             };
             if body.force
                 || replica(&swap.intent, source)?.current_role != NativeReplicaRole::Primary
-                || !confirmed_drops(&swap.intent, &body.configuration)
-                    .is_ok_and(|drops| !drops.contains(&&admission.local_node))
+                || !failover_update::losses(&swap.intent, &body.configuration)
+                    .is_ok_and(|losses| losses.iter().all(|r| r.node != admission.local_node))
                 || deactivation(current)? != body.deactivation
             {
                 return stale();

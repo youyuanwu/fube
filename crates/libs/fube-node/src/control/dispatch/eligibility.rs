@@ -53,6 +53,7 @@ pub(super) fn peer_obsolete(node: &Node, reply: &ra::Dispatched) -> bool {
                 || matches!(&reply.effect, ra::Effect::PeerGetLsn { target, .. }
                 if s.swap.as_ref().is_none_or(|swap| {
                     swap.stage != ra::SwapStage::GetLsn
+                        || !swap.body.replicas.0.iter().any(|r| r.node == *target && r.up)
                         || swap.remote_progress.iter().any(|p| p.replica.replica.node == *target)
                 }))
                 || matches!(&reply.effect, ra::Effect::PeerDeactivate { target, .. }
@@ -61,6 +62,34 @@ pub(super) fn peer_obsolete(node: &Node, reply: &ra::Dispatched) -> bool {
                 }))
         }) {
             return true;
+        }
+    }
+    let phase_request = match &reply.effect {
+        ra::Effect::PeerDeactivate { target, body } if !body.force => {
+            Some((target, &body.configuration, ra::SwapStage::Deactivate))
+        }
+        ra::Effect::PeerActivate { target, body } => {
+            Some((target, &body.configuration, ra::SwapStage::Activate))
+        }
+        _ => None,
+    };
+    if let Some((target, request, stage)) = phase_request {
+        let snapshot = node.snapshot(reply.entity);
+        if let Some(swap) = snapshot
+            .committed
+            .as_ref()
+            .and_then(|s| s.swap.as_ref())
+            .filter(|s| s.failover && s.intent.unit == request.unit)
+        {
+            return snapshot.fenced
+                || swap.stage != stage
+                || swap.body != *request
+                || !swap
+                    .body
+                    .replicas
+                    .0
+                    .iter()
+                    .any(|r| r.node == *target && r.up);
         }
     }
     if let ra::Effect::PeerDeactivateReply { body, .. }

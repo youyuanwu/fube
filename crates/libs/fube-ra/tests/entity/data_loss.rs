@@ -181,7 +181,7 @@ async fn unknown_store_outcome_cannot_publish_a_data_loss_report_early() {
     finish(&store, &executor).await;
 }
 
-fn identity_reply(intent: &Configuration, member: &Replica) -> AddInstanceReply {
+pub(super) fn identity_reply(intent: &Configuration, member: &Replica) -> AddInstanceReply {
     AddInstanceReply {
         unit: intent.unit.clone(),
         replica: Replica {
@@ -194,7 +194,7 @@ fn identity_reply(intent: &Configuration, member: &Replica) -> AddInstanceReply 
     }
 }
 
-fn deactivate_ack(reply: DeactivateReply) -> Command {
+pub(super) fn deactivate_ack(reply: DeactivateReply) -> Command {
     Command::DeactivateReply {
         source: reply.replica.node.clone(),
         generation: generation_header(7),
