@@ -42,6 +42,14 @@ pub(super) struct State {
 }
 
 impl State {
+    pub(super) fn redirect_candidate(&self) -> Option<(&Replica, &Replica)> {
+        let Stage::Progress(reply) = &self.stage else {
+            return None;
+        };
+        let peer = self.primary.as_ref()?;
+        (peer.current_role == Primary && !self.writing()).then_some((peer, &reply.replica.replica))
+    }
+
     pub(super) fn recovered(primary: Replica, history: ReplicaDeactivationInfo) -> Box<Self> {
         Box::new(Self {
             primary: Some(primary),
@@ -222,7 +230,16 @@ impl StandbyDiscovery {
         request: &GetLsn,
     ) -> Result<Disposition> {
         let limit = self.settings.max_command_bytes;
-        let Some(ft) = self.rebuild_target(request.unit.id.guid.0, source, header)? else {
+        let id = request.unit.id.guid.0;
+        if let Some(ft) = self.units.get(&id) {
+            if ft.primary.writing() || request.unit.current.older_than(ft.body.unit.current) {
+                return Ok(Disposition::IgnoredStale);
+            }
+            if ft.primary.redirect_peer().is_some() {
+                return self.redirect_get_lsn(source, header, request);
+            }
+        }
+        let Some(ft) = self.rebuild_target(id, source, header)? else {
             return Ok(Disposition::IgnoredNotReady);
         };
         let state = ft.rebuild.as_mut().unwrap();
@@ -238,7 +255,7 @@ impl StandbyDiscovery {
             return Ok(Disposition::IgnoredStale);
         }
         let mut body = ft.body.clone();
-        body.unit = membership::recovery_unit(&body)?;
+        body.unit = membership::recovery_unit(&body, false)?;
         if *request != membership::query(&body, &body.replica) {
             return Err(Failure::Admission("unexpected recovered progress query"));
         }
@@ -248,6 +265,49 @@ impl StandbyDiscovery {
         member.remote.state = InBuild;
         member.check_size(&body, limit)?;
         state.propose(Stage::Status, body, state.history.clone(), Some(member));
+        Ok(Disposition::Applied)
+    }
+
+    fn redirect_get_lsn(
+        &mut self,
+        source: &NodeInstance,
+        header: &GenerationHeader,
+        request: &GetLsn,
+    ) -> Result<Disposition> {
+        if header.for_fm_replica || header.number != self.owner.generation {
+            return Err(Failure::Admission("foreign redirect generation"));
+        }
+        if !self.activation().is_some_and(|a| a.activated) {
+            return Ok(Disposition::IgnoredNotReady);
+        }
+        let ft = self
+            .units
+            .get_mut(&request.unit.id.guid.0)
+            .expect("redirect FT");
+        let peer = ft.primary.redirect_peer().expect("committed redirect");
+        if ft.restarting
+            || ft.delete.started()
+            || !ft.registration.held()
+            || !matches!(ft.reopen, Reopen::Open)
+        {
+            return Ok(Disposition::IgnoredNotReady);
+        }
+        if peer.node != *source || peer.current_role != Secondary {
+            return Err(Failure::Admission("unexpected redirect candidate"));
+        }
+        // CopyCCToPC preserves an existing PC. GetLSN changes the epoch,
+        // not the former Primary's roles or its deactivation history.
+        let mut body = ft.body.clone();
+        body.unit = membership::recovery_unit(&body, true)?;
+        if *request != membership::query(&body, &body.replica) {
+            return Err(Failure::Admission("unexpected redirected progress query"));
+        }
+        let member = ft.membership.clone().expect("recovered pair");
+        member.check_size(&body, self.settings.max_command_bytes)?;
+        let mut state = State::recovered(peer.clone(), member.history.clone());
+        state.propose(Stage::Status, body, member.history.clone(), Some(member));
+        ft.primary = primary::State::default();
+        ft.rebuild = Some(state);
         Ok(Disposition::Applied)
     }
 
@@ -270,8 +330,8 @@ impl StandbyDiscovery {
             || reply.unit != ft.body.unit
             || !same_owner(r, local)
             || !r.up
-            || r.previous_role != Secondary
-            || r.current_role != Secondary
+            || r.previous_role != local.previous_role
+            || r.current_role != local.current_role
         {
             return Ok(Disposition::IgnoredStale);
         }
@@ -280,7 +340,7 @@ impl StandbyDiscovery {
                 || r.last_lsn < state.history.catchup_lsn
                 || !matches!(r.state, NativeReplicaState::StandBy | Ready)
             {
-                return Err(Failure::Admission("invalid recovered Secondary status"));
+                return Err(Failure::Admission("invalid recovered peer status"));
             }
             let mut replica = local.clone();
             replica.first_lsn = r.first_lsn;
@@ -323,10 +383,13 @@ impl StandbyDiscovery {
             || unit.current.older_than(unit.previous)
             || !member.up
             || member.state != InBuild
-            || !matches!(
+            || !(matches!(
                 (member.previous_role, member.current_role),
                 (NativeReplicaRole::None, Idle | Secondary) | (Secondary, Secondary)
-            )
+            ) || (member.previous_role == Primary
+                && member.current_role == Secondary
+                && local.previous_role == Primary
+                && ft.membership.is_some()))
             || !valid_history(&request.deactivation, unit.current)
             || to_vec(request).map_err(|_| Failure::Capacity)?.len() > limit
         {
@@ -349,7 +412,7 @@ impl StandbyDiscovery {
             }
             Stage::Progress(progress)
                 if unit == &ft.body.unit
-                    && member.previous_role == Secondary
+                    && member.previous_role == local.previous_role
                     && request.deactivation.epoch == unit.current
                     && request.deactivation.catchup_lsn >= progress.replica.replica.last_lsn => {}
             Stage::StandBy if ft.membership.is_none() => {}
@@ -538,15 +601,20 @@ impl StandbyDiscovery {
             _ => return Ok(Disposition::IgnoredStale),
         }
         let member = validate_config(&ft.body, state, config, Some(&request.deactivation), limit)?;
-        if member.previous_role != Secondary
+        let previous = if ft.membership.is_some() {
+            ft.body.replica.previous_role
+        } else {
+            Secondary
+        };
+        if member.previous_role != previous
             || config.unit.current != ft.body.unit.current
             || config.unit.previous == Epoch::default()
         {
-            return Err(Failure::Admission("expected S/S build confirmation"));
+            return Err(Failure::Admission("unexpected build confirmation"));
         }
         let mut body = ft.body.clone();
         body.unit = config.unit.clone();
-        body.replica.previous_role = Secondary;
+        body.replica.previous_role = previous;
         body.replica.state = Ready;
         let mut membership = ft.membership.clone();
         if let Some(pair) = &mut membership {
@@ -566,7 +634,7 @@ impl StandbyDiscovery {
             pair.intermediate = body.unit.current;
             pair.check_size(&body, limit)?;
         }
-        // S/S/I stays Idle until Activate actually changes the runtime role.
+        // S/S/I or P/S/I stays Idle until Activate changes the runtime role.
         state.propose(
             Stage::Deactivated(Box::new(request.clone())),
             body,
@@ -808,7 +876,7 @@ fn validate_config<'a>(
                 && p.up
                 && p.state == Ready
                 && p.current_role == Primary
-                && (history.is_none() || p.previous_role == Primary)
+                && (history.is_none() || p.previous_role == primary.current_role)
                 // Recovery bound a StandBy. Its authenticated Primary may
                 // publish a new endpoint at catch-up, before Deactivate.
                 && if primary.state == NativeReplicaState::StandBy && history.is_some() {

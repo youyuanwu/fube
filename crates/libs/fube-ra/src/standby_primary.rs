@@ -29,7 +29,10 @@ enum Stage {
         first: i64,
         last: i64,
     },
-    Redirect,
+    Redirect {
+        first: i64,
+        last: i64,
+    },
     Catchup,
     Create,
     Build,
@@ -64,6 +67,14 @@ pub(super) struct State {
 }
 
 impl State {
+    pub(super) fn redirect_peer(&self) -> Option<&Replica> {
+        if matches!(self.stage, Stage::Redirect { .. }) && !self.writing() {
+            self.peer.as_deref()
+        } else {
+            None
+        }
+    }
+
     pub(super) fn complete(&self) -> bool {
         self.stage == Stage::Complete && !self.writing()
     }
@@ -111,7 +122,10 @@ impl StandbyDiscovery {
         {
             return Ok(Disposition::IgnoredNotReady);
         }
-        if ft.primary.writing() || ft.build.as_ref().is_some_and(|build| build.writing()) {
+        if ft.primary.writing()
+            || ft.build.as_ref().is_some_and(|build| build.writing())
+            || ft.rebuild.as_ref().is_some_and(|state| state.writing())
+        {
             return Ok(Disposition::IgnoredPending);
         }
         if ft.primary.intent.as_deref() == Some(request) {
@@ -199,7 +213,7 @@ impl StandbyDiscovery {
             Stage::StandBy => return None,
             Stage::Status => StandbyPrimaryAction::GetStatus(Box::new(body.clone())),
             Stage::GetLsn { .. }
-            | Stage::Redirect
+            | Stage::Redirect { .. }
             | Stage::Create
             | Stage::Build
             | Stage::Deactivate => recovery::action(
@@ -250,12 +264,12 @@ impl StandbyDiscovery {
             || !r.up
             || r.version != local.version
             || r.current_role != NativeReplicaRole::Primary
-            || r.previous_role != NativeReplicaRole::Primary
+            || r.previous_role != local.previous_role
         {
             return Ok(Disposition::IgnoredStale);
         }
         if let Some(member) = &ft.membership {
-            if member.remote.previous_role == NativeReplicaRole::Secondary
+            if ft.primary.peer.is_some()
                 && matches!(ft.primary.stage, Stage::Status | Stage::Catchup)
             {
                 return recovery::completion(ft, reply, self.settings.max_command_bytes);
@@ -277,8 +291,7 @@ impl StandbyDiscovery {
             if r.state != NativeReplicaState::Ready
                 || r.service_endpoint != local.service_endpoint
                 || r.replication_endpoint != local.replication_endpoint
-                || (member.remote.previous_role == NativeReplicaRole::Secondary
-                    && r.last_lsn != local.last_lsn)
+                || (ft.primary.peer.is_some() && r.last_lsn != local.last_lsn)
             {
                 return Err(Failure::Admission(
                     "membership update changed Primary progress, endpoint or state",

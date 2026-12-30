@@ -1,5 +1,5 @@
-//! Both configured replicas have reopened. Only the original P/P candidate
-//! can start this round; a better S/S candidate is reported back to FM.
+//! Both configured replicas have reopened. FM chooses the P/P candidate
+//! and can redirect once to S/P, with fresh status on both replicas.
 use super::*;
 use NativeReplicaRole::{Idle, Primary, Secondary};
 use NativeReplicaState::{InBuild, Ready, StandBy as StandByState};
@@ -52,20 +52,30 @@ impl StandbyDiscovery {
     }
 }
 
-fn in_build(replica: &Replica) -> Replica {
+fn in_build(replica: &Replica, role: NativeReplicaRole) -> Replica {
     let mut result = replica.clone();
     result.previous_role = result.current_role;
+    result.current_role = role;
     result.state = InBuild;
     result
 }
 
-fn matches_intent(config: &Configuration, owner: &Replica) -> bool {
-    let mut expected = in_build(owner);
-    if config.replicas.0.contains(&expected) {
-        return true;
+fn matches_intent(config: &Configuration, mut expected: Replica, echo: Option<&Replica>) -> bool {
+    let Some(actual) = config.replicas.0.iter().find(|r| r.node == expected.node) else {
+        return false;
+    };
+    if actual.replication_endpoint.is_empty() {
+        expected.replication_endpoint.clear();
     }
-    expected.replication_endpoint.clear();
-    config.replicas.0.contains(&expected)
+    // ChangeConfigurationProcessor can retain the selected LSNs. They
+    // identify the old answer, never the progress for this new epoch.
+    if let Some(previous) = echo {
+        if (actual.first_lsn, actual.last_lsn) != (-1, -1) {
+            expected.first_lsn = previous.first_lsn;
+            expected.last_lsn = previous.last_lsn;
+        }
+    }
+    *actual == expected
 }
 
 pub(super) fn start(
@@ -74,27 +84,40 @@ pub(super) fn start(
     limit: usize,
 ) -> Result<Disposition> {
     let config = &request.configuration;
-    let peer = ft
-        .primary
-        .peer
-        .as_ref()
-        .ok_or(Failure::Admission("unbound recovery peer"))?;
+    let (peer, echo) = match ft.body.replica.current_role {
+        Primary => (ft.primary.peer.as_deref(), None),
+        Secondary => {
+            let (peer, progress) = ft
+                .rebuild
+                .as_ref()
+                .and_then(|state| state.redirect_candidate())
+                .ok_or(Failure::Admission("no completed recovery progress query"))?;
+            (Some(peer), Some(progress))
+        }
+        _ => return Err(Failure::Admission("not a recovered candidate")),
+    };
+    let peer = peer.ok_or(Failure::Admission("unbound recovery peer"))?;
+    let remote = in_build(peer, Secondary);
     if ft.primary.stage != Stage::StandBy
-        || ft.body.replica.current_role != Primary
         || request.phase0_duration != i64::MAX
-        || config.unit != membership::recovery_unit(&ft.body)?
+        || config.unit != membership::recovery_unit(&ft.body, echo.is_some())?
         || config.service != ft.body.service
-        || !matches_intent(config, &ft.body.replica)
-        || !matches_intent(config, peer)
+        || !matches_intent(config, in_build(&ft.body.replica, Primary), echo)
+        || !matches_intent(config, remote.clone(), None)
     {
-        return Err(Failure::Admission("expected P/P and S/S StandBy recovery"));
+        return Err(Failure::Admission("unexpected StandBy recovery membership"));
     }
     let mut body = ft.body.clone();
     body.unit = config.unit.clone();
-    body.replica.previous_role = Primary;
+    body.replica.previous_role = body.replica.current_role;
+    body.replica.current_role = Primary;
     let mut member = ft.membership.clone().expect("recovered pair");
-    member.remote = in_build(peer);
+    member.remote = remote;
     member.check_size(&body, limit)?;
+    if echo.is_some() {
+        ft.primary.peer = Some(Box::new(peer.clone()));
+        ft.rebuild = None;
+    }
     ft.primary.intent = Some(Box::new(request.clone()));
     ft.primary.propose(Stage::Status, body, Some(member));
     Ok(Disposition::Applied)
@@ -112,7 +135,19 @@ pub(super) fn action(
             remote.node.clone(),
             Box::new(membership::query(body, remote)),
         ),
-        Stage::Redirect => Work::ChangeConfiguration(Box::new(configuration())),
+        Stage::Redirect { first, last } => {
+            // The local row reverted to PC; FM needs the attempted CC.
+            let mut config = configuration();
+            let members = &mut config.replicas.0;
+            members[0].current_role = Primary;
+            members[1].current_role = Secondary;
+            members[1].first_lsn = first;
+            members[1].last_lsn = last;
+            for replica in members {
+                replica.previous_role = NativeReplicaRole::None;
+            }
+            Work::ChangeConfiguration(Box::new(config))
+        }
         Stage::Create => Work::CreateReplica(Box::new(CreateReplica::new(
             AddInstance {
                 unit: body.unit.clone(),
@@ -238,8 +273,8 @@ impl StandbyDiscovery {
         {
             return Ok(Disposition::IgnoredStale);
         }
-        let mut expected = ft.primary.peer.as_deref().expect("bound Secondary").clone();
-        expected.previous_role = Secondary;
+        let mut expected = ft.primary.peer.as_deref().expect("bound peer").clone();
+        expected.previous_role = expected.current_role;
         expected.first_lsn = result.replica.first_lsn;
         expected.last_lsn = result.replica.last_lsn;
         let mut member = ft.membership.clone().expect("recovered pair");
@@ -254,10 +289,12 @@ impl StandbyDiscovery {
         }
         let mut body = ft.body.clone();
         let stage = if expected.last_lsn > last {
-            // Only the chosen candidate's LSN is visible to FM.
-            member.remote.first_lsn = expected.first_lsn;
-            member.remote.last_lsn = expected.last_lsn;
-            Stage::Redirect
+            body.replica.current_role = body.replica.previous_role;
+            member.remote.current_role = member.remote.previous_role;
+            Stage::Redirect {
+                first: expected.first_lsn,
+                last: expected.last_lsn,
+            }
         } else {
             body.replica.state = InBuild;
             body.replica.first_lsn = first;

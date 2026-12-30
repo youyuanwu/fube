@@ -3,6 +3,8 @@ use super::*;
 use NativeReplicaRole::{Idle, Primary, Secondary};
 use NativeReplicaState::{InBuild, Ready, StandBy};
 
+const PRIMARY_STEP: i64 = 0x1_0000_0001;
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Membership {
     pub(super) remote: Replica,
@@ -15,17 +17,12 @@ impl Membership {
         let local = &body.replica;
         let remote = &self.remote;
         let unit = &body.unit;
-        let (primary, secondary) = match (local.current_role, remote.current_role) {
-            (Primary, Secondary) => (local, remote),
-            (Secondary | Idle, Primary) => (remote, local),
-            _ => {
-                return Err(Failure::Admission(
-                    "expected persisted Primary and Secondary",
-                ))
-            }
-        };
         let stable = unit.previous == Epoch::default();
-        let recovery = !stable && secondary.previous_role == Secondary;
+        let recovery = !stable
+            && matches!(
+                (local.previous_role, remote.previous_role),
+                (Primary, Secondary) | (Secondary, Primary)
+            );
         let roles = if recovery {
             let intermediate = self.intermediate == unit.current;
             let promoted = self.history.epoch == unit.current;
@@ -45,31 +42,39 @@ impl Membership {
                     | (Idle, StandBy | Ready, Ready, true, true)
                     | (Secondary, StandBy | Ready, Ready, true, false)
             );
-            primary.previous_role == Primary
+            let round = self.valid_recovery_roles(body, promoted);
+            round
                 && unit.previous.data_loss == unit.current.data_loss
-                && unit.previous.configuration.checked_add(0x1_0000_0001)
-                    == Some(unit.current.configuration)
                 && (self.intermediate == Epoch::default() || intermediate)
                 && (promoted || !unit.previous.older_than(self.history.epoch))
                 && phase
-        } else if stable {
-            primary.previous_role == NativeReplicaRole::None
-                && secondary.previous_role == NativeReplicaRole::None
-                && self.intermediate == Epoch::default()
         } else {
-            primary.previous_role == Primary
-                && secondary.previous_role == Idle
-                && unit.previous.data_loss == unit.current.data_loss
-                && unit.previous.configuration.checked_add(1) == Some(unit.current.configuration)
-                && unit.previous.primary() == unit.current.primary()
-                && (self.intermediate == Epoch::default()
-                    || (local.current_role == Primary && self.intermediate == unit.current))
+            let (primary, secondary) = match (local.current_role, remote.current_role) {
+                (Primary, Secondary) => (local, remote),
+                (Secondary, Primary) => (remote, local),
+                _ => {
+                    return Err(Failure::Admission(
+                        "expected persisted Primary and Secondary",
+                    ))
+                }
+            };
+            if stable {
+                primary.previous_role == NativeReplicaRole::None
+                    && secondary.previous_role == NativeReplicaRole::None
+                    && self.intermediate == Epoch::default()
+            } else {
+                primary.previous_role == Primary
+                    && secondary.previous_role == Idle
+                    && unit.previous.data_loss == unit.current.data_loss
+                    && unit.previous.configuration.checked_add(1)
+                        == Some(unit.current.configuration)
+                    && unit.previous.primary() == unit.current.primary()
+                    && (self.intermediate == Epoch::default()
+                        || (local.current_role == Primary && self.intermediate == unit.current))
+            }
         };
         if !roles
-            || (!recovery
-                && (local.current_role == Idle
-                    || !matches!(local.state, StandBy | Ready)
-                    || remote.state != Ready))
+            || (!recovery && (!matches!(local.state, StandBy | Ready) || remote.state != Ready))
             || unit.target != 2
             || unit.minimum != 1
             || body.service.target != 2
@@ -80,12 +85,46 @@ impl Membership {
             || remote.id == local.id
             || remote.instance < 0
             || !remote.up
-            || !secondary.service_endpoint.is_empty()
+            || [local, remote]
+                .iter()
+                .any(|r| r.current_role != Primary && !r.service_endpoint.is_empty())
             || !rebuild::valid_history(&self.history, unit.current)
         {
             return Err(Failure::Admission("invalid persisted membership"));
         }
         Ok(())
+    }
+
+    fn valid_recovery_roles(&self, body: &AddInstance, promoted: bool) -> bool {
+        let unit = &body.unit;
+        let local = &body.replica;
+        let roles = (
+            local.previous_role,
+            local.current_role,
+            self.remote.current_role,
+        );
+        if is_first_round(unit) {
+            return matches!(
+                roles,
+                (Primary, Primary, Secondary) | (Secondary, Secondary | Idle, Primary)
+            );
+        }
+        if unit.previous.configuration.checked_add(2 * PRIMARY_STEP)
+            != Some(unit.current.configuration)
+        {
+            return false;
+        }
+        match roles {
+            (Secondary, Primary, Secondary) => true,
+            // GetLSN and a second redirect retain or revert to the original CC.
+            (Primary, Primary, Secondary) | (Secondary, Secondary, Primary) => {
+                !promoted && local.state == StandBy
+            }
+            // CreateReplica changes only the local role until Deactivate.
+            (Primary, Idle, Secondary) => !promoted,
+            (Primary, Idle | Secondary, Primary) => promoted,
+            _ => false,
+        }
     }
 
     pub(super) fn check_size(&self, body: &AddInstance, limit: usize) -> Result<()> {
@@ -140,18 +179,25 @@ impl Membership {
     }
 }
 
-pub(super) fn recovery_unit(body: &AddInstance) -> Result<FailoverUnit> {
+fn is_first_round(unit: &FailoverUnit) -> bool {
+    unit.previous.configuration.checked_add(PRIMARY_STEP) == Some(unit.current.configuration)
+}
+
+pub(super) fn recovery_unit(body: &AddInstance, redirect: bool) -> Result<FailoverUnit> {
     let mut unit = body.unit.clone();
-    if unit.previous != Epoch::default() || body.replica.state != StandBy {
-        return Err(Failure::Admission(
-            "recovery requires a stable StandBy pair",
-        ));
+    if body.replica.state != StandBy
+        || (redirect && (unit.previous == Epoch::default() || !is_first_round(&unit)))
+        || (!redirect && unit.previous != Epoch::default())
+    {
+        return Err(Failure::Admission("unexpected StandBy recovery round"));
     }
-    unit.previous = unit.current;
+    if !redirect {
+        unit.previous = unit.current;
+    }
     unit.current.configuration = unit
         .current
         .configuration
-        .checked_add(0x1_0000_0001)
+        .checked_add(PRIMARY_STEP)
         .ok_or(Failure::Capacity)?;
     Ok(unit)
 }

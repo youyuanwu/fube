@@ -1,6 +1,9 @@
 //! Reopen a real committed pair, not a fabricated configuration or a saved binding.
 use super::*;
 use std::path::Path;
+
+#[path = "redirect.rs"]
+mod redirect;
 use NativeReplicaState::{InBuild, Ready, StandBy};
 
 async fn admit(primary: &mut StandbyDiscovery, peer: &mut StandbyDiscovery) -> ConfigurationReply {
@@ -99,17 +102,23 @@ fn bind(
 async fn progress(
     primary: &mut StandbyDiscovery,
     peer: &mut StandbyDiscovery,
+    local_last: i64,
     last: i64,
 ) -> GetLsnReply {
     let status = lifecycle::advance(primary).await;
     let mut result = lifecycle::completion(&status);
-    result.local.last_lsn = 12;
+    assert_eq!(result.local.current_role, Primary);
+    let Action::GetStatus(local) = status else {
+        panic!("missing local status")
+    };
+    assert_eq!((local.replica.first_lsn, local.replica.last_lsn), (-1, -1));
+    result.local.last_lsn = local_last;
     primary.primary_completion(&result).unwrap();
     let Action::GetLsn(target, query) = primary.primary_action(ID).unwrap() else {
         panic!("missing GetLSN")
     };
     assert_eq!(&target, peer.local_node());
-    let source = primary.local_node();
+    let source = &primary.local_node().clone();
     let header = generation_header(7);
     let mut wrong = *query.clone();
     wrong.replica.instance -= 1;
@@ -138,7 +147,7 @@ async fn progress(
         .primary_get_lsn_reply(&target, &header, &stale)
         .is_err());
     assert_eq!(
-        primary.primary_get_lsn_reply(&peer_source(), &header, &reply),
+        primary.primary_get_lsn_reply(source, &header, &reply),
         Ok(Disposition::IgnoredStale)
     );
     assert!(primary
@@ -168,18 +177,21 @@ async fn rebuild_pair(
     assert_eq!(rap.flags, NativeProxyFlags::CATCH_UP);
     assert!(rap.replicas.0.iter().all(|r| r.state == InBuild));
     assert!(primary.primary_completion(&rap).is_err());
-    rap.local.last_lsn = 12;
+    rap.local.last_lsn = rap.replicas.0[0].last_lsn;
     rap.local.replication_endpoint = "tcp://new-primary".into();
     primary.primary_completion(&rap).unwrap();
     let Action::CreateReplica(create) = lifecycle::advance(primary).await else {
-        panic!("missing S/S create")
+        panic!("missing Secondary create")
     };
     assert_eq!(create.deactivation.epoch, rap.unit.current);
-    assert_eq!(create.deactivation.catchup_lsn, 12);
+    assert_eq!(create.deactivation.catchup_lsn, rap.local.last_lsn);
     peer.create_replica(&p, &header, &create).unwrap();
     let open = rebuild::commit_action(peer).await;
     let completion = rebuild::completion(&open);
-    assert_eq!(completion.replica.previous_role, Secondary);
+    assert_eq!(
+        completion.replica.previous_role,
+        progress.replica.replica.previous_role
+    );
     assert_eq!(completion.replica.current_role, Idle);
     peer.rebuild_open_reply(&completion).unwrap();
     let Peer::CreateReplicaReply(_, opened) = rebuild::commit_action(peer).await else {
@@ -246,7 +258,7 @@ async fn finish_pair(primary: &mut StandbyDiscovery, peer: &mut StandbyDiscovery
     let end = lifecycle::advance(primary).await;
     let mut rap = lifecycle::completion(&end);
     assert_eq!(rap.flags, NativeProxyFlags::END_RECONFIGURATION);
-    rap.local.last_lsn = 12;
+    rap.local.last_lsn = rap.replicas.0[0].last_lsn;
     primary.primary_completion(&rap).unwrap();
     let Action::Reply(result) = lifecycle::advance(primary).await else {
         panic!("missing FM reply")
@@ -283,7 +295,7 @@ async fn uncertain_progress_selection_blocks_catchup_and_restart_until_resolutio
     release.send(()).unwrap();
     assert!(write.wait().await.is_err());
     assert!(matches!(primary.poll_primary(ID), Err(Failure::Store(_))));
-    let progress = progress(&mut primary, &mut peer, 12).await;
+    let progress = progress(&mut primary, &mut peer, 12, 12).await;
     let (entered, release) = hooks.pause(false);
     let write = primary.submit_stored_primary(ID).unwrap();
     entered.await.unwrap();
@@ -341,7 +353,7 @@ async fn sqlite_recovery_redirects_or_rebuilds_and_only_reports_committed_roles(
         let local = reopen(&mut primary, 0).await;
         let remote = reopen(&mut peer, 0).await;
         let request = bind(&mut primary, &mut peer, &local, &remote);
-        let progress = progress(&mut primary, &mut peer, if step == 0 { 13 } else { 10 }).await;
+        let progress = progress(&mut primary, &mut peer, 12, if step == 0 { 13 } else { 10 }).await;
         if step == 0 {
             let Action::ChangeConfiguration(change) = lifecycle::advance(&mut primary).await else {
                 panic!("missing redirect")
