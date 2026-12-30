@@ -11,13 +11,14 @@ use super::{
     wire::{self, Incoming, Link, Role},
     Attempt, AttemptWrite, LfumUploadState, Result, Write,
 };
-use crate::local::Node;
+use crate::local::{self, Node, ReplicaHostReplacement};
 use bindings::{Binding, Handover};
 pub use bindings::{BindingId, PeerReplacementError, RebindPermit};
 use fube_ra::{entity as ra, protocol::*};
 use std::{
     collections::VecDeque,
     future::{poll_fn, Future},
+    path::Path,
     pin::Pin,
     time::Duration,
 };
@@ -56,7 +57,43 @@ pub enum ControlEvent {
     Upload(u64),
 }
 
-#[derive(Debug)]
+/// Borrowed Hosting observations, not replica readiness or proof of cleanup.
+#[non_exhaustive]
+pub struct LocalStatus<'a> {
+    pub runtime_root: Option<&'a Path>,
+    pub package_registered: bool,
+    pub host_replacement_count: usize,
+    /// Bounded suffix of the lifetime count, oldest first.
+    pub host_replacements: &'a [ReplicaHostReplacement],
+    /// Excludes completed command receipts and dispatch obligations.
+    pub pending_commands: usize,
+}
+
+/// One collected FM response. Equality is not eligibility or proof of delivery.
+pub struct FmReplyRef<'a> {
+    id: ActionId,
+    dispatch: &'a ra::Dispatched,
+}
+
+impl FmReplyRef<'_> {
+    pub fn action(&self) -> PendingAction {
+        PendingAction::describe(self.id, self.dispatch).expect("classified FM response")
+    }
+
+    pub fn entity(&self) -> ra::EntityId {
+        self.dispatch.entity
+    }
+
+    pub fn matches_add_replica(&self, expected: &AddReplicaReply) -> bool {
+        matches!(&self.dispatch.effect, ra::Effect::AddReplicaReply(body) if body == expected)
+    }
+
+    pub fn matches_reconfiguration(&self, expected: &ConfigurationReply) -> bool {
+        matches!(&self.dispatch.effect, ra::Effect::DoReconfigurationReply(body) if body == expected)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub struct PendingWork {
     pub actions: Vec<PendingAction>,
     pub command_receipts: usize,
@@ -173,6 +210,14 @@ impl ControlledNode {
     pub fn collect(&mut self, now: Instant) -> Result<()> {
         self.core.capture(&mut self.node, &self.retired, now);
         self.core.commands(&mut self.node, now)
+    }
+
+    /// FIFO including deferred, in-flight and uncertain responses. Check `pending`
+    /// separately for uncollected receipts and delivery state by action ID.
+    pub fn pending_fm_replies(&self) -> impl Iterator<Item = FmReplyRef<'_>> {
+        self.core
+            .fm_replies()
+            .map(|(id, dispatch)| FmReplyRef { id, dispatch })
     }
 
     pub fn pending(&self) -> PendingWork {
@@ -394,6 +439,15 @@ impl ControlledNode {
     pub fn snapshot(&self) -> ra::Snapshot {
         self.node.snapshot(self.ingress.partition.guid.0)
     }
+    pub fn local_status(&self) -> LocalStatus<'_> {
+        LocalStatus {
+            runtime_root: self.node.activation().root(),
+            package_registered: self.node.package_registration().registered,
+            host_replacement_count: self.node.host_replacement_count(),
+            host_replacements: self.node.host_replacements(),
+            pending_commands: self.node.pending_commands(),
+        }
+    }
     pub fn process_status(&self) -> Option<fube_hosting::local::ProcessStatus> {
         self.node.activation().process_status()
     }
@@ -412,7 +466,7 @@ impl ControlledNode {
     }
     pub fn start(
         &mut self,
-        package: &std::path::Path,
+        package: &Path,
         application: &str,
         parameters: &[(String, String)],
     ) -> Result<()> {
@@ -422,6 +476,11 @@ impl ControlledNode {
     }
     pub fn begin_shutdown(&mut self, until: Instant) {
         self.shutdown = Some(self.shutdown.map_or(until, |prior| prior.min(until)));
+    }
+    /// Irreversibly withdraw local activation authority, including queued
+    /// replacements. The host must stop new input and dispatch and drive cleanup.
+    pub fn fence_failure(&mut self) {
+        self.node.fence_failure();
     }
     pub fn close(&mut self, mode: ra::CloseMode) -> Result<u64> {
         self.node
@@ -438,5 +497,13 @@ impl ControlledNode {
     }
     pub async fn close_executor(&self, budget: Duration) -> Result<()> {
         self.node.close_executor(budget).await.map_err(err)
+    }
+    /// Only a refusal before RA close starts is retryable. Success covers
+    /// the executor alone, not the store, links or outstanding FM work.
+    pub async fn try_close_executor(&mut self, budget: Duration) -> Result<bool> {
+        match self.node.close_executor(budget).await {
+            Err(local::Error::Busy) => Ok(false),
+            result => result.map(|()| true).map_err(err),
+        }
     }
 }

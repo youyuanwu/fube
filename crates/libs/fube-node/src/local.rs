@@ -475,6 +475,7 @@ pub struct Node {
     authority: Arc<dyn ra::FmAuthority>,
     admission: ra::Admission,
     live: Arc<AtomicBool>,
+    failure_fenced: bool,
     pending: VecDeque<Pending>,
     commands: VecDeque<CommandReceipt>,
     effects: VecDeque<ra::Dispatched>,
@@ -592,6 +593,7 @@ impl Node {
             authority,
             admission,
             live,
+            failure_fenced: false,
             pending: VecDeque::new(),
             commands: VecDeque::new(),
             effects: VecDeque::new(),
@@ -657,6 +659,13 @@ impl Node {
     pub fn host_replacement_count(&self) -> usize {
         self.host_replacement_count
     }
+    fn record_host_replacement(&mut self, receipt: ReplicaHostReplacement) {
+        if self.host_replacements.len() == MAX_HOST_REPLACEMENT_HISTORY {
+            self.host_replacements.remove(0);
+        }
+        self.host_replacements.push(receipt);
+        self.host_replacement_count += 1;
+    }
     pub fn retire_lost_primary_host(&mut self) -> Result<bool> {
         self.retire_lost_replica_host()
     }
@@ -694,6 +703,9 @@ impl Node {
 
     /// Install a new, unstarted host only after exact old-owner physical cleanup.
     pub fn replace_lost_replica_host(&mut self, mut activation: Activation) -> Result<()> {
+        if self.failure_fenced {
+            return Err(Error::OwnerLost);
+        }
         if !self.retire_lost_replica_host()?
             || !self.activation.producers_stopped()
             || !self.activation.deliveries_drained()
@@ -1157,7 +1169,8 @@ impl Node {
                 && state.body.replica.instance == base.replica.instance
                 && state.body.unit == base.unit
         });
-        if (!self.peer_profile() && !(self.fm_primary_profile() && (lost_host || activating)))
+        if self.failure_fenced
+            || (!self.peer_profile() && !(self.fm_primary_profile() && (lost_host || activating)))
             || !self.ra.is_peer(source)
             || generation.for_fm_replica
             || (!self.live.load(Ordering::SeqCst) && !retired_original && !activating)
@@ -2927,10 +2940,9 @@ impl Node {
         if self.activation.observe_process_exit()?.is_none() {
             return Err(Error::Unsupported);
         }
-        let replacement_count = self
-            .host_replacement_count
-            .checked_add(1)
-            .ok_or(Error::Capacity)?;
+        if self.host_replacement_count == usize::MAX {
+            return Err(Error::Capacity);
+        }
         self.stop_admission();
         let cleaned = match self.activation.terminate() {
             Ok(cleaned) => cleaned,
@@ -2978,10 +2990,7 @@ impl Node {
         let plan = self.activation_plan.as_ref().ok_or(Error::Unsupported)?;
         self.activation
             .start(&plan.package, &plan.application, &plan.parameters)?;
-        if self.host_replacements.len() == MAX_HOST_REPLACEMENT_HISTORY {
-            self.host_replacements.remove(0);
-        }
-        self.host_replacements.push(ReplicaHostReplacement {
+        self.record_host_replacement(ReplicaHostReplacement {
             predecessor: (*predecessor).clone(),
             old_host,
             old_app_pid,
@@ -2999,7 +3008,6 @@ impl Node {
             app_pid: self.activation.process_status().ok_or(Error::Protocol)?.pid,
             runtime_root: self.activation.root().ok_or(Error::Protocol)?.to_owned(),
         });
-        self.host_replacement_count = replacement_count;
         Ok(true)
     }
     fn lookup(
@@ -3030,7 +3038,9 @@ impl Node {
                             .get(&lookup)
                             .is_some_and(|(issued, _)| *issued == token)
                 });
-        if retired_lookup {
+        // A queued lookup can otherwise replace the revoked gate and launch
+        // a successor during cleanup. Settle the exact lookup through RA.
+        if self.failure_fenced || retired_lookup {
             self.enqueue(Work::Registered(ra::RegistrationCompletion {
                 unit: body.unit.id.clone(),
                 token,
@@ -3589,6 +3599,10 @@ impl Node {
             lease.revoke();
         }
     }
+    pub(crate) fn fence_failure(&mut self) {
+        self.failure_fenced = true;
+        self.stop_admission();
+    }
     /// Explicit physical cleanup, not implied by service Close. Busy/error
     /// retains this owner; drive HostClosed/exact release and retry.
     pub fn terminate(&mut self) -> Result<bool> {
@@ -3950,6 +3964,28 @@ mod ingress_tests {
                 effect,
             },
             disposition: LocalDisposition::LocalResponse,
+        }
+    }
+
+    impl Node {
+        pub(crate) fn queue_test_response(&mut self, operation: u64, effect: ra::Effect) {
+            self.receipts.push_back(local_response(operation, effect));
+        }
+
+        pub(crate) fn record_test_replacement(&mut self, pid: u32) {
+            self.record_host_replacement(ReplicaHostReplacement {
+                predecessor: AddInstance::default(),
+                old_host: (pid - 1).to_string(),
+                new_host: pid.to_string(),
+                old_app_pid: pid - 1,
+                old_runtime_root: PathBuf::from((pid - 1).to_string()),
+                old_app_reaped: true,
+                old_group_drained: true,
+                old_root_removed: true,
+                old_cleanup_forced: false,
+                app_pid: pid,
+                runtime_root: PathBuf::from(pid.to_string()),
+            });
         }
     }
 

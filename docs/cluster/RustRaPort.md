@@ -134,6 +134,15 @@ There is no second data-replication engine in RA or FM. Continue using
 `Engine::bind_partition`, real copy/catch-up and the existing application access
 gate; see [the data profile](../runtime/FubeData.md).
 
+[Controlled Node supervision](ExternalRaDispatch.md#local-supervision-after-attachment)
+belongs to `fube-node`, not the RA state machine. As in OpenSF
+`ra/ServiceTypeRegistrationWrapper.cpp::TryGetAndAddServiceTypeRegistration`
+and `Hosting2/FabricRuntimeManager.cpp::FindServiceTypeRegistration`, RA
+owns registration outcomes and retry policy; Hosting controls activation.
+Withdrawing local launch permission must not manufacture a replica transition.
+[Reply observations](ExternalRaDispatch.md#recovery-evidence) do not change
+FM acceptance, generation, retry or acknowledgment rules.
+
 ### Native reliability-message preservation
 
 Account for **all RA–FM and RA–RA exchanges**, not just the messages

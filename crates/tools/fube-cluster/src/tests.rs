@@ -7049,6 +7049,26 @@ async fn controlled_node_refuses_takeover_at_end_and_with_a_late_configuration_r
     controlled_node_case(node::report_tests::controlled::Interruption::End).await;
 }
 
+#[tokio::test]
+async fn controlled_node_owns_partial_and_registered_startup_after_attachment() {
+    controlled_node_case(node::report_tests::controlled::Interruption::Startup).await;
+}
+
+#[tokio::test]
+async fn controlled_node_fences_serving_primary_before_cleanup() {
+    controlled_node_case(node::report_tests::controlled::Interruption::Serving).await;
+}
+
+#[tokio::test]
+async fn controlled_node_fences_already_accepted_host_replacement() {
+    controlled_node_case(node::report_tests::controlled::Interruption::FencedReplacement).await;
+}
+
+#[tokio::test]
+async fn controlled_node_replaces_lost_host_without_terminal_fence() {
+    controlled_node_case(node::report_tests::controlled::Interruption::Replacement).await;
+}
+
 async fn controlled_node_case(interruption: node::report_tests::controlled::Interruption) {
     let fixture = Fixture::new("controlled-node");
     let mut config = fixture.config();

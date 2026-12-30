@@ -547,10 +547,21 @@ belong to the swap rather than the earlier admission. Do not require the
 host to reconstruct this distinction from private stages. Missing history
 is not evidence of success.
 
-Provide bounded diagnostic snapshots of outstanding replies, including
-operation, scope, action kind, delivery state and matching native result.
-Include deferred and uncertain items, not just eligible offers.
-Observations are not authority to retire a reply.
+`ControlledNode::pending_fm_replies()` borrows the collected ordinary FM
+response FIFO, including deferred, in-flight and uncertain entries. It does
+not collect, revalidate or schedule work. Peer responses, external escrow
+and uncollected Node receipts are separate. `FmReplyRef::action()` gives
+the existing ID, operation, payload scope and kind; `entity()` gives the
+original dispatch entity. Look up the ID in `pending().in_flight` and
+`pending().uncertain` for current delivery state, not attempt history.
+
+`matches_add_replica` and `matches_reconfiguration` compare the effect
+variant and entire typed result, including replica order. A remove result
+can have the same body type as an add result. Neither `ChangeConfiguration`
+nor `DataLossReport` is a successful configuration reply. These checks
+are evidence only, not native replay, FM acceptance or authority to retire
+a reply. A sole visible result can hide later receipts: collection waits
+for **both** response queues to empty before transferring another batch.
 
 A drain is not proof of origin. `Dispatched` does not identify an FM
 session, and `fm_session()` at collection time cannot identify who caused
@@ -603,6 +614,33 @@ diagnostic strings. Only `Busy` permits retry within the original deadline.
 | `InvalidPlacement(reason)` | Correct the predecessor or replacement placement. |
 | `NotActive` | Reassess shutdown, FM handover or failed link closure before proceeding. |
 | `Rejected(failure)` | Inspect the original non-capacity RA refusal. Do not retry as a capacity wait. |
+
+### Local supervision after attachment
+
+Attach after fresh bootstrap and before ordinary work. The owner can
+`start` the application after attachment. `local_status()` borrows the
+actual runtime root (absent before acquisition), package registration,
+the lifetime replacement count and the last 32 physical replacement
+records, oldest first. Copy a needed path before cleanup. `pending_commands`
+counts local commands, not completed command receipts or dispatch work.
+Neither registration nor a PID establishes replica readiness.
+
+Normal shutdown uses `begin_shutdown`, replica `close` while the host is
+live, then `terminate` and `try_close_executor` with the remaining budget.
+Only a pre-close refusal (producers still running, local work or retained
+Hosting usage) returns `Ok(false)`. Drive releases, collect and retry.
+Once executor close starts, a timeout or failure is an error. `Ok(true)`
+does not settle FM work, join links, close the shared store or prove
+physical cleanup. Check those independently.
+
+On terminal local failure, stop new input and dispatch and call
+`fence_failure()` before waiting. This idempotent Node-lifetime fence
+withdraws the current lease and forbids successor activation, even from
+previously accepted work. It is **not** FM revocation, an RA store fence,
+replica deletion or proof of process exit. Keep driving owned completions,
+releases, termination and joins; report unresolved cleanup at the deadline.
+Ordinary host replacement only retires the old host gate. Never apply the
+terminal fence to normal graceful close or a recoverable link loss.
 
 ## Implementation and acceptance
 
@@ -667,6 +705,15 @@ the peer completion still held, then repeats preparation and negotiation.
 Loopback and adapter cases cover cancelled permits, grant revocation,
 absolute send deadlines, rejected encoding and native notification ACKs.
 
+**D7: local supervision and FM evidence.** Loopback cases cover exact
+typed comparisons, FIFO backlog, cancellation, uncertainty, bounded
+replacement history and executor timeout. Process cases attach before
+startup, fence during registration and serving, and compare a lost
+Secondary's accepted replacement with and without the terminal fence.
+Only the unfenced owner launches a successor. The fenced owner can finish
+physical cleanup without claiming semantic completion of the pending Open.
+These are upstream checks, not qualification of a downstream owner switch.
+
 ### Native core acceptance cases
 
 Exercise the core without Kubernetes or physical `Link` objects. These
@@ -721,6 +768,16 @@ native behavior needs separate Fube qualification, not a host override.
 Downstream process and KinD scenarios should preserve exact completed-build
 replay, activation replay ordering and refusal of active-copy and late-reply
 takeover. Revoking a grant during a wait must prevent successor dispatch.
+
+The [adoption proposal](https://github.com/youyuanwu/kuberic/pull/240)
+requires qualification against the exact Fube candidate with **only**
+`ControlledNode` after attachment. Adapter results are not switch evidence.
+Revoke a lost FM binding before advancing, and negotiate through `admit_fm`
+on the authorized candidate link. A proposal does not change the source;
+the accepted update changes receive authority, and the matching LFUM reply
+advances send generation. Suppress offline diagnostics if either receipt
+count is nonzero at observation or publication, or delivery was attempted.
+Never reconstruct provenance from a later sample.
 
 [sf-actions]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/ra/Infrastructure.SendMessageActions.h#L14-L88
 [sf-generation]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/ra/GenerationStateManager.cpp#L23-L41

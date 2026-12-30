@@ -182,6 +182,10 @@ impl Core {
         &self.replies
     }
 
+    pub fn fm_replies(&self) -> impl Iterator<Item = (ActionId, &ra::Dispatched)> {
+        self.replies.entries()
+    }
+
     /// Retained outbound actions in original Node handoff order, not send eligibility.
     pub fn pending_actions(&self) -> Vec<PendingAction> {
         let mut actions: Vec<_> = self

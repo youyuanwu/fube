@@ -37,11 +37,19 @@ impl Fixture {
     }
 
     async fn with_options(authority: Option<Arc<dyn ra::FmAuthority>>, options: Options) -> Self {
+        Self::with_store(authority, options, |store| store).await
+    }
+
+    async fn with_store(
+        authority: Option<Arc<dyn ra::FmAuthority>>,
+        options: Options,
+        executor_store: impl FnOnce(Arc<Store>) -> Arc<dyn fube_ra_store::KeyValueStore>,
+    ) -> Self {
         let (local, fm) = links(false).await;
         let store = Arc::new(Store::memory(Settings::default()).await.unwrap());
         let node = Node::new_with_fm_authority(
             Activation::new(options).unwrap(),
-            store.clone(),
+            executor_store(store.clone()),
             ra::Admission {
                 local_node: fm.remote().clone(),
                 fm_source: local.remote().clone(),
@@ -143,6 +151,181 @@ async fn event(owner: &mut ControlledNode) -> ControlEvent {
         .await
         .unwrap()
         .unwrap()
+}
+
+#[tokio::test]
+async fn local_status_retains_lifetime_count_after_history_rollover() {
+    let mut f = Fixture::new().await;
+    for pid in 2..=35 {
+        f.owner.node.record_test_replacement(pid);
+    }
+    let status = f.owner.local_status();
+    assert_eq!(status.host_replacement_count, 34);
+    assert!(status
+        .host_replacements
+        .iter()
+        .map(|r| r.app_pid)
+        .eq(4..=35));
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn executor_timeout_after_shutdown_is_not_a_retryable_refusal() {
+    use fube_ra_store as store;
+    use std::sync::{mpsc, Mutex};
+
+    // Hold the executor's final store reference until the close wait has expired.
+    struct HoldRelease(Arc<Store>, Mutex<mpsc::Receiver<()>>);
+    impl store::KeyValueStore for HoldRelease {
+        fn submit(&self, request: store::Request) -> store::Result<store::Operation> {
+            self.0.submit(request)
+        }
+        fn stats(&self) -> store::Stats {
+            self.0.stats()
+        }
+        fn close(&self) -> store::StoreFuture<'_, store::CloseReport> {
+            store::KeyValueStore::close(self.0.as_ref())
+        }
+    }
+    impl Drop for HoldRelease {
+        fn drop(&mut self) {
+            let _ = self
+                .1
+                .get_mut()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5));
+        }
+    }
+    let (release, wait) = mpsc::channel();
+    let mut f = Fixture::with_store(None, Options::new(std::env::temp_dir()), |store| {
+        Arc::new(HoldRelease(store, Mutex::new(wait)))
+    })
+    .await;
+    assert!(f.owner.terminate().unwrap());
+    assert!(f.owner.try_close_executor(Duration::ZERO).await.is_err());
+    assert!(!f.owner.node.executor().consumer_lifetime().is_accepting());
+    release.send(()).unwrap();
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn collected_fm_evidence_preserves_fifo_and_compares_entire_typed_results() {
+    use ra::Effect;
+    let mut f = Fixture::new().await;
+    let mut build = AddReplicaReply::default();
+    build.replica.instance = 13;
+    let mut config = ConfigurationReply::default();
+    config.replicas.0 = vec![Replica::default(), build.replica.clone()];
+    for (i, effect) in [
+        Effect::ChangeConfiguration(Box::default()),
+        Effect::AddReplicaReply(build.clone()),
+        Effect::RemoveReplicaReply(build.clone()),
+        Effect::DataLossReport(Box::default()),
+        Effect::DoReconfigurationReply(config.clone()),
+        Effect::AddReplicaReply(build.clone()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        f.owner.node.queue_test_response(i as u64, effect);
+    }
+    assert_eq!(f.owner.pending_fm_replies().count(), 0);
+    f.owner.collect(Instant::now()).unwrap();
+    let before = f.owner.pending();
+    let replies: Vec<_> = f.owner.pending_fm_replies().collect();
+    assert_eq!(replies.len(), 6);
+    for (i, reply) in replies.iter().enumerate() {
+        assert_eq!(reply.action(), before.actions[i]);
+        assert_eq!(reply.action().operation, i as u64);
+        assert_eq!(reply.entity(), [1; 16]);
+        assert_eq!(reply.matches_add_replica(&build), matches!(i, 1 | 5));
+        assert_eq!(reply.matches_reconfiguration(&config), i == 4);
+    }
+    build.replica.instance += 1;
+    assert!(!replies.iter().any(|r| r.matches_add_replica(&build)));
+    for change in [
+        |c: &mut ConfigurationReply| c.error = -1,
+        |c: &mut ConfigurationReply| c.unit.current.configuration += 1,
+        |c: &mut ConfigurationReply| c.replicas.0[1].instance += 1,
+        |c: &mut ConfigurationReply| c.replicas.0[1].current_role = NativeReplicaRole::Secondary,
+        |c: &mut ConfigurationReply| c.replicas.0.swap(0, 1),
+        |c: &mut ConfigurationReply| c.replicas.0[1].service_endpoint.push('x'),
+        |c: &mut ConfigurationReply| c.replicas.0[1].last_lsn += 1,
+    ] {
+        let mut changed = config.clone();
+        change(&mut changed);
+        assert!(!replies.iter().any(|r| r.matches_reconfiguration(&changed)));
+    }
+    assert_eq!(f.owner.pending(), before);
+    f.owner.advance(Instant::now()).unwrap();
+    assert_eq!(
+        f.owner.pending_fm_replies().next().unwrap().action(),
+        before.actions[1]
+    );
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn revoked_fm_preserves_obsolete_head_until_native_revalidation_is_allowed() {
+    let mut f = Fixture::new().await;
+    f.owner
+        .node
+        .queue_test_response(1, ra::Effect::ChangeConfiguration(Box::default()));
+    f.owner.collect(Instant::now()).unwrap();
+    f.owner.revoke_fm(f.id, deadline()).unwrap();
+    let before = f.owner.pending();
+    f.owner.advance(Instant::now()).unwrap();
+    assert_eq!(
+        f.owner.pending_fm_replies().next().unwrap().action(),
+        before.actions[0]
+    );
+    assert_eq!(f.owner.pending(), before);
+    assert_eq!(event(&mut f.owner).await, ControlEvent::Closed(f.id));
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn held_fm_head_does_not_hide_buffered_receipt_counts() {
+    let mut f = Fixture::new().await;
+    let first = f.queue_reply().await;
+    let next = f.request(43).await;
+    assert!(matches!(
+        f.owner.admit_fm(f.id, next).unwrap(),
+        Admission::Accepted
+    ));
+    assert_eq!(f.owner.local_status().pending_commands, 1);
+    assert!(!f
+        .owner
+        .try_close_executor(Duration::from_secs(1))
+        .await
+        .unwrap());
+    let until = deadline();
+    while f.owner.pending().executing {
+        assert!(Instant::now() < until);
+        f.owner.drive().unwrap();
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(f.owner.local_status().pending_commands, 0);
+    assert_eq!(f.owner.pending().command_receipts, 1);
+    f.owner.collect(Instant::now()).unwrap();
+    assert_eq!(f.owner.pending().effect_receipts, 1);
+    let ids = |owner: &ControlledNode| {
+        owner
+            .pending_fm_replies()
+            .map(|r| r.action().id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&f.owner), [first]);
+    f.owner.start_send(first, f.id, until).unwrap();
+    assert_eq!(event(&mut f.owner).await, ControlEvent::Written(first));
+    assert!(ids(&f.owner).is_empty());
+    f.owner.collect(Instant::now()).unwrap();
+    let [second] = ids(&f.owner)[..] else {
+        panic!("expected one deferred reply")
+    };
+    assert_ne!(first, second);
+    assert_eq!(f.owner.pending().effect_receipts, 0);
+    f.finish().await;
 }
 
 #[tokio::test]
@@ -336,6 +519,7 @@ async fn failed_fm_write_cannot_be_reoffered_or_rebound() {
         matches!(event(&mut f.owner).await, ControlEvent::WriteFailed { action, .. } if action == id)
     );
     assert_eq!(f.owner.pending().uncertain, [id]);
+    assert_eq!(f.owner.pending_fm_replies().next().unwrap().action().id, id);
     assert!(f.owner.offers().is_empty());
     f.owner.revoke_fm(f.id, deadline()).unwrap();
     assert_eq!(event(&mut f.owner).await, ControlEvent::Closed(f.id));
@@ -512,7 +696,12 @@ async fn drain_sends_only_the_original_reply_and_waiter_cancellation_preserves_i
         _ = std::future::ready(()) => {}
     }
     assert_eq!(f.owner.pending().in_flight, Some(action));
+    assert_eq!(
+        f.owner.pending_fm_replies().next().unwrap().action().id,
+        action
+    );
     assert_eq!(event(&mut f.owner).await, ControlEvent::Written(action));
+    assert!(f.owner.pending_fm_replies().next().is_none());
     let reply = f.fm.receive(deadline()).await.unwrap().unwrap();
     assert_eq!(
         decode_node_activate_reply(&reply.message)

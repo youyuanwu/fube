@@ -229,11 +229,13 @@ impl Queue {
         }
     }
 
+    fn entries(&self) -> impl Iterator<Item = (ActionId, &ra::Dispatched)> {
+        self.ids.iter().copied().zip(&self.payloads)
+    }
+
     pub(super) fn pending(&self) -> impl Iterator<Item = PendingAction> + '_ {
-        self.ids
-            .iter()
-            .zip(&self.payloads)
-            .filter_map(|(&id, dispatch)| PendingAction::describe(id, dispatch))
+        self.entries()
+            .filter_map(|(id, dispatch)| PendingAction::describe(id, dispatch))
     }
 }
 
