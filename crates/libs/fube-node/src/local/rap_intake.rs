@@ -1,4 +1,5 @@
 use super::{decode, ipc, ra, rap, rap_client::RapClient, Error, Result, Work};
+use fube_hosting::local::Profile;
 use fube_ra::protocol::{AddInstance, FailoverUnit, Replica, ReportLoad, Service};
 use fube_ra::protocol::{NativeFaultType, NativeProxyFlags};
 use serde::Deserialize;
@@ -39,21 +40,21 @@ impl Incoming {
     pub(super) fn decode(
         client: &RapClient,
         reply: &ipc::LifecycleReply,
-        persisted: bool,
+        profile: Profile,
     ) -> Result<Self> {
         if !client.owns(reply) {
             return Err(Error::Protocol);
         }
         let action = reply.action().map_err(|_| Error::Protocol)?;
-        Self::decode_profile(&action, reply.body(), persisted)
+        Self::decode_profile(&action, reply.body(), profile)
     }
 
     #[cfg(test)]
     fn decode_action(action: &str, bytes: &[u8]) -> Result<Self> {
-        Self::decode_profile(action, bytes, false)
+        Self::decode_profile(action, bytes, Profile::Stateless)
     }
 
-    fn decode_profile(action: &str, bytes: &[u8], persisted: bool) -> Result<Self> {
+    fn decode_profile(action: &str, bytes: &[u8], profile: Profile) -> Result<Self> {
         match action {
             "RAReportFault" => Ok(Self::Proxy(ProxyInput::Fault(decode(bytes)?))),
             "RAPReportLoad" => {
@@ -98,14 +99,16 @@ impl Incoming {
                 let body: rap::Reply = decode(bytes)?;
                 let valid = match kind {
                     Kind::StandbyStatus => {
-                        persisted && body.remote.0.is_empty() && body.flags.is_empty()
+                        profile.persisted() && body.remote.0.is_empty() && body.flags.is_empty()
                     }
                     Kind::CancelCatchup => body.remote.0.is_empty() && body.flags.is_empty(),
                     Kind::Built | Kind::Removed => {
                         body.remote.0.len() == 1 && body.flags.is_empty()
                     }
-                    Kind::Configuration if persisted => {
-                        body.remote.0.len() == 1
+                    Kind::Configuration if profile.persisted() => {
+                        (body.remote.0.len() == 1
+                            || (profile == Profile::PersistedStatefulPair
+                                && body.remote.0.len() == 2))
                             && matches!(
                                 body.flags,
                                 NativeProxyFlags::NONE

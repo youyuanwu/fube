@@ -321,14 +321,37 @@ pub(super) fn standby_replica(state: &EntityState) -> Replica {
     replica
 }
 
+// Retain committed PC/IC/CC, but never carry live addresses or progress into
+// another runtime lifetime. Unconfigured remote Idles have no membership.
+fn retire_persisted_runtime(state: &mut EntityState) {
+    state.reconfiguration = None;
+    if state.phase == Phase::Closed || state.persisted_membership().is_none() {
+        state.configuration = None;
+        state.intermediate_configuration = None;
+        return;
+    }
+    for config in state
+        .configuration
+        .iter_mut()
+        .chain(&mut state.intermediate_configuration)
+    {
+        for replica in &mut config.replicas.0 {
+            if replica.node == state.body.replica.node {
+                *replica = state.body.replica.clone();
+            } else {
+                replica.first_lsn = -1;
+                replica.last_lsn = -1;
+                replica.service_endpoint.clear();
+                replica.replication_endpoint.clear();
+            }
+        }
+    }
+}
+
 fn finish_close(state: &mut EntityState, effects: &mut Vec<Effect>) {
     let mode = state.close_mode.expect("pending close mode");
     let health = state.phase != Phase::Closed && state.body.replica.up;
     state.phase = Phase::Closed;
-    if state.body.service.persisted {
-        state.reconfiguration = None;
-        state.configuration = None;
-    }
     state.service_description_pending = false;
     state.close_mode = None;
     state.close_failures = 0;
@@ -353,6 +376,9 @@ fn finish_close(state: &mut EntityState, effects: &mut Vec<Effect>) {
         canonical(state, true)
     };
     mutate_body(state, |body| body.replica = replica);
+    if state.body.service.persisted {
+        retire_persisted_runtime(state);
+    }
     if let Some(registration) = state.runtime.take() {
         effects.push(Effect::ReleaseRegistration(registration));
     }
@@ -725,7 +751,6 @@ pub(super) fn restart(current: &EntityState, token: u64) -> Result<Transition> {
     state.close_mode = Some(CloseMode::Restart);
     state.remote_idles.clear();
     state.reconfiguration = None;
-    state.configuration = None;
     state.role_failures = 0;
     state.role_error = None;
     state.close_token = token;
@@ -758,13 +783,17 @@ fn reopen(
         .instance
         .checked_add(1)
         .ok_or(Failure::Capacity)?;
+    let paired = state.persisted_membership().is_some();
     mutate_body(&mut state, |body| {
-        body.unit.previous = Epoch::default();
-        body.replica.previous_role = NativeReplicaRole::None;
+        if !paired {
+            body.unit.previous = Epoch::default();
+            body.replica.previous_role = NativeReplicaRole::None;
+        }
         body.replica.instance = next;
         body.replica.up = true;
     });
     state.phase = Phase::Opening;
+    retire_persisted_runtime(&mut state);
     state.open_token = token;
     state.close_token = 0;
     state.close_mode = None;

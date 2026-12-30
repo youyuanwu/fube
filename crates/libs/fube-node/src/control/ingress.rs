@@ -547,6 +547,17 @@ impl Ingress {
             wire::PeerIncoming::Activate(payload) => {
                 let (body, generation) = payload.into_parts()?;
                 self.description(&body.configuration.unit, &body.configuration.service)?;
+                if node.activation().profile()
+                    == fube_hosting::local::Profile::PersistedStatefulPair
+                    && !body.configuration.replicas.0.iter().any(|r| {
+                        r.node == peer.node
+                            && r.id == peer.replica
+                            && r.instance == peer.incarnation
+                            && r.current_role == NativeReplicaRole::Primary
+                    })
+                {
+                    return Err("Activate requires the bound persisted Primary".into());
+                }
                 node.activate_replica_from_peer(body, source, &generation)
             }
             wire::PeerIncoming::ActivateReply(payload) => {

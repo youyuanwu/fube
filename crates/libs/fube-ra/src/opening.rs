@@ -416,6 +416,10 @@ pub(super) fn complete(
     if state.fm_primary {
         state.primary_deactivation = Some((state.body.unit.current, 0));
     }
-    effects.push(peer::creation_reply(&state, &state.body, 0));
+    effects.push(if reopen {
+        reply(&state.body, 0, false)
+    } else {
+        peer::creation_reply(&state, &state.body, 0)
+    });
     Ok(lifecycle::changed(state, effects, true))
 }

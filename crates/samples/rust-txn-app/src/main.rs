@@ -209,6 +209,9 @@ impl IStatefulServiceReplica for Replica {
                 "ROLE node={} role={role:?} endpoint={}",
                 self.node, route.base
             );
+            if route.local_restart && role == ReplicaRole::ActiveSecondary {
+                return Ok(String::new());
+            }
             Ok(format!("{}/service", route.base))
         })
     }

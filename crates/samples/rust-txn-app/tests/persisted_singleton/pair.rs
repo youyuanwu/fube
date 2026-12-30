@@ -22,12 +22,162 @@ async fn promoted_primary_copies_persisted_data_to_a_non_voting_idle() {
     singleton(Scenario::Build).await;
 }
 
+#[tokio::test]
+async fn admitted_secondary_receives_new_commits_without_serving_writes() {
+    singleton(Scenario::Activate).await;
+}
+
+async fn activate(
+    primary: &mut Node,
+    destination: &mut Node,
+    ingress: [&Ingress; 2],
+    header: &GenerationHeader,
+    ready: AddReplicaReply,
+    diagnostics: &str,
+) {
+    let [from_fm, from_primary] = ingress;
+    let id = ready.unit.id.guid.0;
+    let source = primary.snapshot(id).committed.unwrap();
+    let mut request_body = DoReconfiguration::default();
+    let config = &mut request_body.configuration;
+    config.service = source.body.service.clone();
+    config.unit = ready.unit;
+    config.unit.previous = config.unit.current;
+    config.unit.current.configuration += 1;
+    let mut p = source.body.replica.clone();
+    p.previous_role = NativeReplicaRole::Primary;
+    let mut s = ready.replica;
+    s.previous_role = NativeReplicaRole::Idle;
+    s.current_role = NativeReplicaRole::Secondary;
+    config.replicas.0 = vec![p, s];
+    for member in &mut config.replicas.0 {
+        member.first_lsn = -1;
+        member.last_lsn = -1;
+        member.service_endpoint.clear();
+        member.replication_endpoint.clear();
+    }
+    let fm = do_reconfiguration_message(&request_body, header).unwrap();
+    let mut result = None;
+    for replay in [false, true] {
+        assert!(matches!(
+            from_fm.fm(primary, &fm, false).unwrap(),
+            Admission::Submitted(None)
+        ));
+        let until = Instant::now() + WAIT;
+        let mut steps = vec![];
+        let reply = loop {
+            for node in [&mut *primary, &mut *destination] {
+                node.drive()
+                    .unwrap_or_else(|e| panic!("{e:?}: {:?}", node.activation().logs()));
+                for command in node.take_command_receipts() {
+                    command.result.unwrap();
+                }
+            }
+            let mut completed = None;
+            for receipt in primary.take_effect_receipts() {
+                match receipt.dispatch.effect {
+                    ra::Effect::UpdateConfiguration { flags, .. } => steps.push(flags),
+                    ra::Effect::PeerActivate { target, body } => {
+                        assert!(!replay);
+                        assert_eq!(target, idle().node);
+                        assert_eq!(
+                            Some((body.deactivation.epoch, body.deactivation.catchup_lsn)),
+                            source.primary_deactivation
+                        );
+                        let frame = activate_message(&body, header).unwrap();
+                        from_primary
+                            .peer(destination, &source.body.replica.node, &frame, false)
+                            .unwrap()
+                            .unwrap();
+                    }
+                    ra::Effect::DoReconfigurationReply(reply) => completed = Some(reply),
+                    ra::Effect::QueryReplicaStatus { .. } | ra::Effect::BuildIdle { .. } => {
+                        panic!("unexpected new status or build")
+                    }
+                    _ => {}
+                }
+            }
+            for receipt in destination.take_effect_receipts() {
+                match receipt.dispatch.effect {
+                    ra::Effect::UpdateConfiguration { flags, .. } => steps.push(flags),
+                    ra::Effect::PeerActivateReply { target, body } => {
+                        assert_eq!(target, source.body.replica.node);
+                        assert_eq!(body.unit.previous, Epoch::default());
+                        assert_eq!(body.replica.current_role, NativeReplicaRole::Secondary);
+                        let frame = activate_reply_message(&body, header).unwrap();
+                        from_fm
+                            .peer(primary, &idle().node, &frame, false)
+                            .unwrap()
+                            .unwrap();
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(reply) = completed {
+                break reply;
+            }
+            assert!(
+                Instant::now() < until,
+                "activation stalled: {:?} {:?} {:?} {:?}",
+                primary.snapshot(id).committed,
+                destination.snapshot(id).committed,
+                primary.activation().logs(),
+                destination.activation().logs()
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        };
+        if replay {
+            assert_eq!(result.as_ref(), Some(&reply));
+            assert!(steps.is_empty());
+        } else {
+            assert_eq!(
+                steps,
+                [
+                    NativeProxyFlags::CATCH_UP,
+                    NativeProxyFlags::NONE,
+                    NativeProxyFlags::END_RECONFIGURATION
+                ]
+            );
+            assert_eq!(reply.error, 0);
+            assert_eq!(reply.unit.previous, Epoch::default());
+            assert_eq!(reply.replicas.0.len(), 2);
+            assert_eq!(
+                reply.replicas.0[1].current_role,
+                NativeReplicaRole::Secondary
+            );
+            assert_eq!(
+                reply.replicas.0[0].service_endpoint,
+                source.body.replica.service_endpoint
+            );
+            result = Some(reply);
+        }
+    }
+    let written = request(&source.body.replica.service_endpoint, "POST", "large/9").await;
+    let commit = written["commit"].as_i64().unwrap();
+    let until = Instant::now() + WAIT;
+    loop {
+        let info = request(diagnostics, "GET", "diagnostics").await;
+        assert_eq!(info["role"], "ActiveSecondary");
+        assert_eq!(info["writable"], false);
+        if info["provider"]["rows"]["9"] == commit {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "new write not visible on Secondary: {info}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    response(diagnostics, "POST", "large/10", 503).await;
+}
+
 pub(super) async fn build(
     primary: &mut Node,
     admission: &ra::Admission,
     header: &GenerationHeader,
     id: ra::EntityId,
     gate: &RefuseOnce,
+    admit: bool,
 ) {
     let fixture = Fixture::new(2);
     let work = fixture.0.join("data");
@@ -205,11 +355,30 @@ pub(super) async fn build(
     }
     response(diagnostics, "POST", "large/9", 503).await;
     response(diagnostics, "GET", "service", 503).await;
+    if admit {
+        activate(
+            primary,
+            &mut destination,
+            [&from_fm, &from_primary],
+            header,
+            ready.unwrap(),
+            diagnostics,
+        )
+        .await;
+    }
     destination.close(partition, ra::CloseMode::Close).unwrap();
     drive_until(&mut destination, |n| {
         n.execution_quiescent() && n.snapshot(id).committed.is_some_and(|s| s.down_standby())
     })
     .await;
+    if admit {
+        let down = destination.snapshot(id).committed.unwrap();
+        let members = &down.persisted_membership().unwrap().replicas.0;
+        assert!(members[0].service_endpoint.is_empty());
+        assert!(members[0].replication_endpoint.is_empty());
+        assert_eq!((members[0].first_lsn, members[0].last_lsn), (-1, -1));
+        assert_eq!(members[1], down.body.replica);
+    }
     assert!(!destination.terminate().unwrap());
     drive_until(&mut destination, Node::quiescent).await;
     assert!(destination.terminate().unwrap());
@@ -221,7 +390,7 @@ pub(super) async fn build(
     let mut store = Store::open_existing(&db, identity, Default::default())
         .await
         .unwrap();
-    let loaded = ra::StandbyDiscovery::load(
+    let mut loaded = ra::StandbyDiscovery::load(
         &NodeInstance {
             instance: 22,
             ..idle().node
@@ -239,6 +408,32 @@ pub(super) async fn build(
         Some((history.epoch, history.catchup_lsn)),
         source.primary_deactivation
     );
+    if admit {
+        loaded
+            .node_up_ack(
+                &admission.fm_source,
+                header,
+                &NodeUpAck {
+                    activated: false,
+                    activation_sequence: 1,
+                    ..Default::default()
+                },
+                0,
+            )
+            .unwrap();
+        let report = loaded.take_report(0).unwrap().unwrap();
+        let members = &report.replicas.0[0].replicas.0;
+        assert_eq!(members.len(), 2);
+        assert_eq!(
+            members[0].description.current_role,
+            NativeReplicaRole::Secondary
+        );
+        assert_eq!(members[1].description.node, admission.local_node);
+        assert_eq!(
+            members[1].description.current_role,
+            NativeReplicaRole::Primary
+        );
+    }
     drop(loaded);
     assert!(store.close().await.unwrap().is_clean());
 }

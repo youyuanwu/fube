@@ -1,4 +1,4 @@
-//! Singleton StandBy promotion. FM supplies intent; only RAP supplies progress and endpoints.
+//! Persisted StandBy promotion and Idle admission. FM supplies intent, not progress or endpoints.
 use super::*;
 use ConfigurationStage::{Catchup, Complete, End, Status};
 
@@ -75,6 +75,25 @@ pub(super) fn apply_result(
 }
 
 impl EntityState {
+    pub fn persisted_membership(&self) -> Option<&Configuration> {
+        self.configuration.as_ref().filter(|c| {
+            self.body.service.persisted
+                && c.replicas.0.len() == 2
+                && c.replicas.0.iter().all(|r| r.current_role.is_active())
+        })
+    }
+
+    fn idle_admission(&self, request: &DoReconfiguration) -> Option<(AddInstance, Replica)> {
+        if !self.persisted_build_primary() {
+            return None;
+        }
+        let [slot] = self.remote_idles.as_slice() else {
+            return None;
+        };
+        let idle = slot.add_reply().filter(|reply| reply.error == 0)?.replica;
+        replica_upload::admit_idle(&self.body, &idle, request).ok()
+    }
+
     pub fn accepts_persisted_promotion(&self, request: &DoReconfiguration) -> bool {
         let body = &self.body;
         self.phase == Phase::Ready
@@ -86,9 +105,13 @@ impl EntityState {
             && body.replica.current_role == NativeReplicaRole::Primary
             && request.phase0_duration == i64::MAX
             && match &self.reconfiguration {
-                Some(active) => active.request == request.configuration,
+                Some(active) => {
+                    active.request == request.configuration
+                        || self.idle_admission(request).is_some()
+                }
                 None => {
-                    body.replica.state == NativeReplicaState::StandBy
+                    self.persisted_membership().is_none()
+                        && body.replica.state == NativeReplicaState::StandBy
                         && validate_intent(body, request).is_ok()
                 }
             }
@@ -150,6 +173,20 @@ pub(super) fn transition(
         }
         let request: DoReconfiguration =
             from_slice(&work.bytes).map_err(|_| Failure::Admission("invalid DoReconfiguration"))?;
+        if let Some((local, remote)) = current.idle_admission(&request) {
+            let mut state = current.clone();
+            let mut configuration = request.configuration.clone();
+            configuration.replicas.0 = vec![local.replica.clone(), remote];
+            state.body = Arc::new(local);
+            state.configuration = Some(configuration);
+            state.remote_idles.clear();
+            let active = state.reconfiguration.as_mut().expect("promoted Primary");
+            active.request = request.configuration;
+            active.stage = Catchup;
+            active.error = 0;
+            let effects = reconfiguration::pending_effects(&state);
+            return Ok(lifecycle::changed(state, effects, true));
+        }
         if !current.accepts_persisted_promotion(&request) {
             return stale();
         }

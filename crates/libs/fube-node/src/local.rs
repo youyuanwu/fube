@@ -1933,7 +1933,25 @@ impl Node {
         source: &NodeInstance,
         generation: &GenerationHeader,
     ) -> Result<u64> {
-        self.admit_peer_configuration(&body.configuration, source, generation, &body)?;
+        if self.persisted_pair() {
+            self.admit_configuration(&body.configuration)?;
+            let snapshot = self.ra.snapshot(body.configuration.unit.id.guid.0);
+            if generation.for_fm_replica
+                || generation.number != self.generation_state().receive
+                || !self.ra.is_peer(source)
+                || snapshot.fenced
+                || snapshot.committed.is_none_or(|s| {
+                    s.peer_creation
+                        .as_ref()
+                        .is_none_or(|p| p.source != *source || p.deactivation != body.deactivation)
+                })
+                || to_vec(&body).map_err(|_| Error::Protocol)?.len() > ADD_BODY
+            {
+                return Err(Error::Unsupported);
+            }
+        } else {
+            self.admit_peer_configuration(&body.configuration, source, generation, &body)?;
+        }
         self.enqueue(Work::Activate(
             Arc::new(body),
             source.clone(),
@@ -2022,17 +2040,20 @@ impl Node {
         source: &NodeInstance,
         generation: &GenerationHeader,
     ) -> Result<u64> {
-        let swapping = self
-            .ra
-            .snapshot(body.unit.id.guid.0)
-            .committed
-            .is_some_and(|s| s.swap.is_some());
-        if (!swapping
-            && !self.fm_primary_profile()
-            && !self.active_stateful_configuration(body.unit.id.guid.0))
-            || !self.ra.is_peer(source)
-            || generation.for_fm_replica
-        {
+        let snapshot = self.ra.snapshot(body.unit.id.guid.0);
+        let authorized = if self.persisted_pair() {
+            generation.number == self.generation_state().receive
+                && !snapshot.fenced
+                && snapshot.committed.is_some_and(|s| {
+                    s.persisted_membership().is_some()
+                        && s.body.replica.current_role == NativeReplicaRole::Primary
+                })
+        } else {
+            snapshot.committed.is_some_and(|s| s.swap.is_some())
+                || self.fm_primary_profile()
+                || self.active_stateful_configuration(body.unit.id.guid.0)
+        };
+        if !authorized || !self.ra.is_peer(source) || generation.for_fm_replica {
             return Err(Error::Unsupported);
         }
         self.enqueue(Work::Activated(
@@ -2666,7 +2687,9 @@ impl Node {
                         Work::Configured(..) | Work::Reconfigure(..) => {
                             self.activation.profile().persisted()
                         }
-                        Work::AddReplica(..)
+                        Work::Activate(..)
+                        | Work::Activated(..)
+                        | Work::AddReplica(..)
                         | Work::PeerCreate(..)
                         | Work::PeerReply(..)
                         | Work::Built(..)
@@ -3545,15 +3568,14 @@ impl Node {
         let Some(reply) = &self.held_reply else {
             return Ok(());
         };
-        let proxy =
-            match Incoming::decode(&route.client, reply, self.activation.profile().persisted())? {
-                Incoming::Command(work) => {
-                    self.enqueue(work)?;
-                    self.held_reply = None;
-                    return Ok(());
-                }
-                Incoming::Proxy(proxy) => proxy,
-            };
+        let proxy = match Incoming::decode(&route.client, reply, self.activation.profile())? {
+            Incoming::Command(work) => {
+                self.enqueue(work)?;
+                self.held_reply = None;
+                return Ok(());
+            }
+            Incoming::Proxy(proxy) => proxy,
+        };
         let Some(state) = self.ra.snapshot(proxy.unit().id.guid.0).committed else {
             self.held_reply = None;
             return Ok(());

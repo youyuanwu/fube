@@ -2364,6 +2364,17 @@ fn transition(
         return Ok(Transition::ignored(Disposition::IgnoredStale));
     }
     if let Some(current) = state.filter(|s| s.body.service.persisted) {
+        if matches!(
+            work.kind,
+            Kind::Activate { .. } | Kind::ActivateReply { .. }
+        ) || (current.persisted_membership().is_some()
+            && matches!(
+                work.kind,
+                Kind::CompleteConfiguration(_) | Kind::RetryConfiguration
+            ))
+        {
+            return reconfiguration::transition(work, state, admission, peers, peer);
+        }
         if matches!(work.kind, Kind::CompleteStatus) {
             return Ok(Transition::ignored(Disposition::IgnoredStale));
         }

@@ -576,7 +576,10 @@ pub(super) fn redirect_activation(
 
 fn rap_configuration(state: &EntityState) -> &Configuration {
     if state.body.service.persisted {
-        return state.configuration.as_ref().expect("committed singleton");
+        return state
+            .configuration
+            .as_ref()
+            .expect("committed persisted configuration");
     }
     let config = state.reconfiguration.as_ref().expect("owned configuration");
     if config.stage == ConfigurationStage::Secondary {
@@ -823,8 +826,8 @@ fn phase_effects(state: &EntityState) -> Vec<Effect> {
         }
         ConfigurationStage::Activate => {
             let (epoch, catchup_lsn) = state.primary_deactivation.expect("Primary deactivation");
-            return config
-                .request
+            let configuration = rap_configuration(state);
+            return configuration
                 .replicas
                 .0
                 .iter()
@@ -836,7 +839,7 @@ fn phase_effects(state: &EntityState) -> Vec<Effect> {
                 .map(|target| Effect::PeerActivate {
                     target: target.node.clone(),
                     body: Box::new(Activate {
-                        configuration: config.request.clone(),
+                        configuration: configuration.clone(),
                         deactivation: ReplicaDeactivationInfo { epoch, catchup_lsn },
                     }),
                 })
@@ -1006,6 +1009,79 @@ fn update_admission(
         // Refresh RAP without ending reconfiguration or satisfying the S/S reply.
         effects.push(configuration_effect(&state, NativeProxyFlags::NONE));
     }
+    Ok(lifecycle::changed(state, effects, true))
+}
+
+fn activate_persisted(
+    current: &EntityState,
+    admission: &Admission,
+    source: &NodeInstance,
+    generation: &GenerationHeader,
+    body: Activate,
+) -> Result<Transition> {
+    let stale = || Ok(Transition::ignored(Disposition::IgnoredStale));
+    if !admission.owner_ready
+        || !admission.node_open
+        || !admission.node_activated
+        || admission.fabric_upgrading
+    {
+        return Ok(Transition::ignored(Disposition::IgnoredNotReady));
+    }
+    if generation.number != admission.generation
+        || !current.body.replica.up
+        || current.usage.is_none()
+        || current.peer_creation.as_ref().is_none_or(|origin| {
+            origin.source != *source || origin.deactivation != body.deactivation
+        })
+    {
+        return stale();
+    }
+    let config = body.configuration;
+    if let Some(active) = &current.reconfiguration {
+        if active.request != config
+            || !matches!(
+                active.stage,
+                ConfigurationStage::Secondary | ConfigurationStage::Complete
+            )
+        {
+            return stale();
+        }
+        return Ok(Transition {
+            update: Update::None,
+            effects: pending_effects(current),
+            disposition: Disposition::Applied,
+        });
+    }
+    let old = &current.body.replica;
+    if current.body.unit.target != 2
+        || old.current_role != NativeReplicaRole::Idle
+        || old.state != NativeReplicaState::InBuild
+        || config.service != current.body.service
+        || config.replicas.0.len() != 2
+    {
+        return stale();
+    }
+    shape(&config, current, source)?;
+    let primary = local(&config, source)?;
+    let mut secondary = old.clone();
+    secondary.previous_role = NativeReplicaRole::Idle;
+    secondary.current_role = NativeReplicaRole::Secondary;
+    secondary.state = NativeReplicaState::Ready;
+    if local(&config, &admission.local_node)? != &secondary || primary.service_endpoint.is_empty() {
+        return stale();
+    }
+    let mut state = current.clone();
+    apply_body(&mut state, &config, &admission.local_node)?;
+    state.reconfiguration = Some(Reconfiguration {
+        request: config,
+        stage: ConfigurationStage::Secondary,
+        error: 0,
+        secondary_loss: false,
+        history: vec![],
+        activated: vec![],
+        deactivated: vec![],
+    });
+    let effects = pending_effects(&state);
     Ok(lifecycle::changed(state, effects, true))
 }
 
@@ -1276,6 +1352,9 @@ pub(super) fn transition(
             }
             let body: Activate =
                 from_slice(&work.bytes).map_err(|_| Failure::Admission("invalid Activate"))?;
+            if current.body.service.persisted {
+                return activate_persisted(current, admission, source, generation, body);
+            }
             if current
                 .reconfiguration
                 .as_ref()
@@ -1697,18 +1776,22 @@ pub(super) fn transition(
             let Some(config) = &current.reconfiguration else {
                 return Ok(Transition::ignored(Disposition::IgnoredStale));
             };
-            if !current.fm_primary
+            let persisted = current.persisted_membership().is_some();
+            if !(current.fm_primary
+                || (persisted
+                    && current.body.replica.current_role == NativeReplicaRole::Primary
+                    && generation.number == admission.generation))
                 || config.stage != ConfigurationStage::Activate
                 || body.error != 0
             {
                 return Ok(Transition::ignored(Disposition::IgnoredStale));
             }
-            let stable = stable(&config.request);
+            let stable = stable(rap_configuration(current));
             let expected = local(&stable, source)?;
             if !expected.up
                 || expected.current_role != NativeReplicaRole::Secondary
                 || expected.state != NativeReplicaState::Ready
-                || (!matches_identity_reply(&body, &stable.unit, expected)
+                || ((persisted || !matches_identity_reply(&body, &stable.unit, expected))
                     && (body.unit != stable.unit || body.replica != *expected))
             {
                 return Ok(Transition::ignored(Disposition::IgnoredStale));
@@ -1806,7 +1889,11 @@ pub(super) fn transition(
                 };
                 state.intermediate_configuration = state.configuration.clone();
             } else {
-                let stable = stable(&config.request);
+                let stable = stable(if current.body.service.persisted {
+                    rap
+                } else {
+                    &config.request
+                });
                 apply_body(&mut state, &stable, &admission.local_node)?;
                 state
                     .configuration

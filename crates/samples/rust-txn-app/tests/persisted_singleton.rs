@@ -198,6 +198,7 @@ enum Scenario {
     Restart,
     Promote,
     Build,
+    Activate,
 }
 
 async fn promote(
@@ -340,7 +341,7 @@ async fn promote(
 
 async fn singleton(scenario: Scenario) {
     let restart = scenario != Scenario::Fresh;
-    let pair = scenario == Scenario::Build;
+    let pair = matches!(scenario, Scenario::Build | Scenario::Activate);
     let fixture = Fixture::new(if pair { 2 } else { 1 });
     let work = fixture.0.join("data");
     let db = fixture.0.join("ra.sqlite");
@@ -520,7 +521,15 @@ async fn singleton(scenario: Scenario) {
             .await;
         }
         if pair {
-            pair::build(&mut node, &admission, &header, id, &store_gate).await;
+            pair::build(
+                &mut node,
+                &admission,
+                &header,
+                id,
+                &store_gate,
+                scenario == Scenario::Activate,
+            )
+            .await;
         }
     }
 
@@ -540,6 +549,11 @@ async fn singleton(scenario: Scenario) {
             && down.body.replica.replication_endpoint.is_empty()
     );
     assert!(down.runtime.is_none() && down.usage == state.usage && !down.local_deleted);
+    if scenario == Scenario::Activate {
+        let members = &down.persisted_membership().unwrap().replicas.0;
+        assert_eq!(members[0], down.body.replica);
+        assert!(members[1].replication_endpoint.is_empty());
+    }
     assert_eq!(node.retained_usage(), 1);
     assert!(node.open_stateful_primary(body).is_err());
     assert!(!node.terminate().unwrap());
@@ -608,6 +622,15 @@ async fn singleton(scenario: Scenario) {
     assert!(report.dropped.0.is_empty());
     assert_eq!(report.replicas.0.len(), 1);
     assert_eq!(report.replicas.0[0].unit.id.guid.0, id);
+    if scenario == Scenario::Activate {
+        let members = &report.replicas.0[0].replicas.0;
+        assert_eq!(members.len(), 2);
+        assert_eq!(members[1].description.node, pair::idle().node);
+        assert_eq!(
+            members[1].description.current_role,
+            NativeReplicaRole::Secondary
+        );
+    }
     let replica = &report.replicas.0[0].replicas.0[0].description;
     assert_eq!(replica.state, NativeReplicaState::StandBy);
     assert!(!replica.up);

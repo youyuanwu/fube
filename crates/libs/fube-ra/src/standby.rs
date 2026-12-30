@@ -20,6 +20,7 @@ mod primary;
 pub use primary::StandbyPrimaryAction;
 #[path = "standby_membership.rs"]
 mod membership;
+pub(in crate::entity) use membership::admit_idle;
 use membership::Membership;
 #[path = "standby_build.rs"]
 mod build;

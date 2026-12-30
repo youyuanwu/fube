@@ -76,6 +76,25 @@ pub(super) fn peer_obsolete(node: &Node, reply: &ra::Dispatched) -> bool {
             return true;
         }
     }
+    if let ra::Effect::PeerActivate { target, body } = &reply.effect {
+        if body.configuration.service.persisted {
+            let snapshot = node.snapshot(reply.entity);
+            return snapshot.fenced
+                || snapshot.committed.is_none_or(|state| {
+                    state.phase != ra::Phase::Ready
+                        || state
+                            .reconfiguration
+                            .as_ref()
+                            .is_none_or(|c| c.stage != ra::ConfigurationStage::Activate)
+                        || state.persisted_membership() != Some(&body.configuration)
+                        || state.primary_deactivation
+                            != Some((body.deactivation.epoch, body.deactivation.catchup_lsn))
+                        || !body.configuration.replicas.0.iter().any(|r| {
+                            r.node == *target && r.current_role == NativeReplicaRole::Secondary
+                        })
+                });
+        }
+    }
     let phase_request = match &reply.effect {
         ra::Effect::PeerDeactivate { target, body } if !body.force => {
             Some((target, &body.configuration, ra::SwapStage::Deactivate))

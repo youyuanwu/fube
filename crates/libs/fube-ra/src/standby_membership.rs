@@ -404,7 +404,6 @@ pub(super) fn admission(
     request: &DoReconfiguration,
     limit: usize,
 ) -> Result<(AddInstance, Membership)> {
-    let config = &request.configuration;
     let build = ft
         .build
         .as_ref()
@@ -412,36 +411,12 @@ pub(super) fn admission(
     let idle = build.ready_idle().ok_or(Failure::Admission(
         "admission requires committed Ready Idle",
     ))?;
-    let mut expected = ft.body.unit.clone();
-    expected.previous = expected.current;
-    expected.current.configuration = expected
-        .current
-        .configuration
-        .checked_add(1)
-        .ok_or(Failure::Capacity)?;
-    if !ft.primary.complete()
-        || ft.membership.is_some()
-        || request.phase0_duration != i64::MAX
-        || config.unit != expected
-        || config.service != ft.body.service
-        || config.replicas.0.len() != 2
-        || !config
-            .replicas
-            .0
-            .iter()
-            .any(|r| matches_owner(r, &ft.body.replica))
-        || !config.replicas.0.iter().any(|r| matches_owner(r, idle))
-    {
+    if !ft.primary.complete() || ft.membership.is_some() {
         return Err(Failure::Admission(
-            "admission changed the epoch, service or replica owners",
+            "admission requires a sole promoted Primary",
         ));
     }
-    let mut local = ft.body.clone();
-    local.unit = expected;
-    local.replica.previous_role = Primary;
-    let mut remote = idle.clone();
-    remote.previous_role = Idle;
-    remote.current_role = Secondary;
+    let (local, remote) = admit_idle(&ft.body, idle, request)?;
     // Reserve space for the largest row before accepting the FM intent:
     // the intermediate epoch is populated only after catch-up commits.
     let mut membership = Membership {
@@ -454,4 +429,42 @@ pub(super) fn admission(
     membership.intermediate = Epoch::default();
     membership.check_size(&local, limit)?;
     Ok((local, membership))
+}
+
+pub(in crate::entity) fn admit_idle(
+    primary: &AddInstance,
+    idle: &Replica,
+    request: &DoReconfiguration,
+) -> Result<(AddInstance, Replica)> {
+    let config = &request.configuration;
+    let mut expected = primary.unit.clone();
+    expected.previous = expected.current;
+    expected.current.configuration = expected
+        .current
+        .configuration
+        .checked_add(1)
+        .ok_or(Failure::Capacity)?;
+    if request.phase0_duration != i64::MAX
+        || config.unit != expected
+        || expected.previous.primary() != expected.current.primary()
+        || config.service != primary.service
+        || config.replicas.0.len() != 2
+        || !config
+            .replicas
+            .0
+            .iter()
+            .any(|r| matches_owner(r, &primary.replica))
+        || !config.replicas.0.iter().any(|r| matches_owner(r, idle))
+    {
+        return Err(Failure::Admission(
+            "admission changed the epoch, service or replica owners",
+        ));
+    }
+    let mut local = primary.clone();
+    local.unit = expected;
+    local.replica.previous_role = Primary;
+    let mut remote = idle.clone();
+    remote.previous_role = Idle;
+    remote.current_role = Secondary;
+    Ok((local, remote))
 }

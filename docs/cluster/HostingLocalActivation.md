@@ -284,8 +284,11 @@ resizing. The destination opens only on an admitted peer `CreateReplica`.
 [FM-directed copy](RustRaPort.md#r8d-live-persisted-idle-build) uses the
 application replicators, not the control channel. A Ready Idle reported
 by the Primary remains an InBuild Idle at the destination until explicit
-membership admission. This profile does not enable live removal, replacement
-or automatic recovery.
+[membership admission](RustRaPort.md#r8e-live-secondary-admission). The
+same owned runtime changes role to ActiveSecondary without another Open or
+copy. The fixture checks the replicated value through local diagnostics;
+the Secondary publishes no service endpoint and cannot accept writes.
+This profile does not enable live removal, replacement or automatic recovery.
 
 ### FM-authorized fresh Primary
 
