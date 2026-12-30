@@ -265,7 +265,13 @@ pub struct RestartBinding {
     pub fm: FmSession,
 }
 
-/// Only closed, single-slot volatile inventories can resume live dispatch.
+/// A single fixed, bound SQLite inventory awaiting activation by its ordinary FM.
+pub struct PersistedReopen {
+    discovery: StandbyDiscovery,
+    id: EntityId,
+}
+
+/// Profiles for the separate volatile handoff protocol.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RestartProfile {
     Stateless,
@@ -817,10 +823,10 @@ pub enum Phase {
 pub struct EntityState {
     pub body: Arc<AddInstance>,
     /// Admitted creation package, distinct from Hosting's selected version.
-    /// Session-only: no restart/adoption loader is provided.
+    /// Reconstructed from the fixed service version on persisted reopen.
     pub requested_version: VersionInstance,
     /// Original reply responsibility survives async registration/Open and retries.
-    /// Session-only: there is no recovery/adoption loader.
+    /// Session-only: persisted reopen does not restore reply responsibility.
     pub fm_primary: bool,
     /// A closed inventory slot, never a live peer creation or Primary.
     pub recovered_secondary: Option<SecondaryRestart>,
@@ -1913,6 +1919,10 @@ impl Executor {
         view.stats.effects = view.effects.len();
         effects
     }
+    pub fn closed_cleanly(&self) -> bool {
+        matches!(&*self.closed.borrow(), Some(Ok(_)))
+    }
+
     /// Close only this executor, not the caller-owned shared store.
     pub async fn close(&self, budget: Duration) -> Result<Statistics> {
         self.stop_admission();
@@ -2967,6 +2977,21 @@ struct Stored<T> {
     close_token: u64,
     fm_stage: i64,
 }
+fn encode_entity(state: &EntityState) -> Result<Vec<u8>> {
+    to_vec(&Stored {
+        format: ENTITY_FORMAT,
+        body: state.body.as_ref(),
+        phase: state.phase as i64,
+        open_token: state.open_token,
+        deleted: state.local_deleted,
+        cleanup_pending: state.cleanup_pending,
+        close_mode: state.close_mode.map_or(0, |mode| mode as i64),
+        close_token: state.close_token,
+        fm_stage: state.fm_stage as i64,
+    })
+    .map_err(|_| Failure::Capacity)
+}
+
 fn entity_key(entity: EntityId) -> RecordId {
     RecordId::new(
         ENTITY_RECORD_TYPE,
@@ -2992,18 +3017,7 @@ async fn persist(
     let value = if state.body.service.persisted && state.body.unit.target == 2 {
         replica_upload::encode_live_pair(state)?
     } else {
-        to_vec(&Stored {
-            format: ENTITY_FORMAT,
-            body: state.body.as_ref(),
-            phase: state.phase as i64,
-            open_token: state.open_token,
-            deleted: state.local_deleted,
-            cleanup_pending: state.cleanup_pending,
-            close_mode: state.close_mode.map_or(0, |mode| mode as i64),
-            close_token: state.close_token,
-            fm_stage: state.fm_stage as i64,
-        })
-        .map_err(|_| Failure::Capacity)?
+        encode_entity(state)?
     };
     let record = Record {
         key: entity_key(work.entity),

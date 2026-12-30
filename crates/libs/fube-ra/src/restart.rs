@@ -31,6 +31,47 @@ impl SavedNode {
 }
 
 impl RestartBinding {
+    /// The predecessor's committed Down StandBy is a fence, not a source of
+    /// authority. Accept only its exact fixed record on the new incarnation.
+    pub async fn open_persisted_singleton(
+        &self,
+        path: impl AsRef<Path>,
+        previous: &EntityState,
+        now_ticks: u64,
+        node: NodeDescription,
+        settings: Settings,
+    ) -> Result<(store::Store, PersistedReopen)> {
+        if !settings.persisted_local_primary
+            || settings.persisted_pair
+            || settings.max_entities != 1
+            || !previous.down_standby()
+            || previous.usage.is_some()
+            || !valid_persisted_primary(&previous.body)
+            || previous.body.replica.node != self.local
+            || previous.body.replica.previous_role != NativeReplicaRole::None
+        {
+            return Err(Failure::Unsupported(
+                "expected a retired persisted singleton",
+            ));
+        }
+        let id = previous.body.unit.id.guid.0;
+        let expected = Record {
+            key: entity_key(id),
+            value: encode_entity(previous)?,
+        };
+        let (store, discovery) = self
+            .open_inventory(
+                path,
+                Default::default(),
+                now_ticks,
+                node,
+                settings,
+                Some(expected),
+            )
+            .await?;
+        Ok((store, PersistedReopen { discovery, id }))
+    }
+
     fn identity(&self) -> Result<store::Identity> {
         if self.local.instance == 0
             || self.fm.source.instance == 0
@@ -40,12 +81,91 @@ impl RestartBinding {
         {
             return Err(Failure::Admission("invalid restart binding"));
         }
+
         Ok(store::Identity {
             deployment: self.deployment.clone(),
             node: format!("{:032x}", u128::from_be_bytes(self.local.id)),
         })
     }
+}
 
+impl PersistedReopen {
+    pub fn local_node(&self) -> &NodeInstance {
+        self.discovery.local_node()
+    }
+
+    pub fn registration(&self) -> &NodeUp {
+        self.discovery.registration()
+    }
+
+    pub fn accept_node_up_ack(
+        &mut self,
+        source: &NodeInstance,
+        header: &GenerationHeader,
+        ack: &NodeUpAck,
+    ) -> Result<()> {
+        if !ack.activated || self.discovery.node_up_ack(source, header, ack, 0)? != [self.id] {
+            return Err(Failure::Admission("expected activated singleton NodeUpAck"));
+        }
+        Ok(())
+    }
+
+    /// Cancellation leaves the original write with the startup owner. Only a
+    /// definite rejection allows another submission for this activation.
+    pub async fn commit_reopen(&mut self) -> Result<()> {
+        let model = &mut self.discovery;
+        let operation = match &model.units[&self.id].reopen {
+            Reopen::Writing(operation) => operation.clone(),
+            Reopen::Opening => return Ok(()),
+            Reopen::Fenced => return Err(Failure::Unknown),
+            _ => model.submit_stored_reopen(self.id)?,
+        };
+        // poll_reopen accounts for the definitive result, including vetoes.
+        let _ = operation.wait().await;
+        if model.poll_reopen(self.id, 0)? != Disposition::Applied {
+            return Err(Failure::Unknown);
+        }
+        Ok(())
+    }
+
+    /// Only the committed instance may reach a registration lookup. Startup
+    /// does not restore a service role, registration, usage or FM reply.
+    pub fn into_executor(self) -> Result<(Executor, Admission, AddInstance)> {
+        let model = self.discovery;
+        let body = model
+            .reopening()
+            .next()
+            .ok_or(Failure::Admission("missing committed reopen"))?
+            .clone();
+        let activation = model.activation().ok_or(Failure::Unknown)?;
+        let admission = Admission {
+            local_node: model.local,
+            fm_source: model.owner.source,
+            generation: model.owner.generation,
+            owner_ready: true,
+            node_open: true,
+            node_activated: activation.activated,
+            fabric_upgrading: false,
+        };
+        let executor = Executor::new(model.store, admission.clone(), model.settings)?;
+        executor.seed_fresh_node_activation(activation)?;
+        let mut state = lifecycle::closed_state(body.clone(), false);
+        state.phase = Phase::Opening;
+        state.open_token = admission.local_node.instance;
+        state.fm_primary = false;
+        state.primary_deactivation = None;
+        lock(&executor.shared.view).entities.insert(
+            self.id,
+            Snapshot {
+                committed: Some(Arc::new(state)),
+                fenced: false,
+            },
+        );
+        Ok((executor, admission, body))
+    }
+}
+
+impl RestartBinding {
     /// Provision once, before admitting the initial incarnation. Never adopt
     /// an existing database, even if it contains no FTs.
     pub async fn create_new(
@@ -466,6 +586,19 @@ impl RestartBinding {
         node: NodeDescription,
         settings: Settings,
     ) -> Result<(store::Store, StandbyDiscovery)> {
+        self.open_inventory(path, limits, now_ticks, node, settings, None)
+            .await
+    }
+
+    async fn open_inventory(
+        &self,
+        path: impl AsRef<Path>,
+        limits: store::Settings,
+        now_ticks: u64,
+        node: NodeDescription,
+        settings: Settings,
+        expected: Option<Record>,
+    ) -> Result<(store::Store, StandbyDiscovery)> {
         let mut store = store::Store::open_existing(path, self.identity()?, limits)
             .await
             .map_err(store_error)?;
@@ -476,6 +609,7 @@ impl RestartBinding {
             &mut store,
             settings,
             Some(now_ticks),
+            expected,
         )
         .await
         {

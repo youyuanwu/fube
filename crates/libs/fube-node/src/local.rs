@@ -36,7 +36,7 @@ mod rap_intake;
 mod restart;
 use rap_client::RapClient;
 use rap_intake::Incoming;
-pub use restart::{VolatileStartup, VolatileStartup as StatelessStartup};
+pub use restart::{PersistedStartup, VolatileStartup, VolatileStartup as StatelessStartup};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
@@ -554,6 +554,7 @@ impl Node {
     ) -> Result<Self> {
         if activation.profile() == h::local::Profile::VolatileStatefulRegistration
             || activation.identity().is_some()
+            || activation.is_persisted_successor()
             || !admission.owner_ready
             || !admission.node_open
             || !admission.node_activated
@@ -2414,7 +2415,10 @@ impl Node {
     }
     /// Explicit local retry uses current committed RA policy/identity.
     pub fn retry(&mut self, unit: PartitionId) -> Result<u64> {
-        if !self.live.load(Ordering::SeqCst) || !self.ra.consumer_lifetime().is_accepting() {
+        if !self.live.load(Ordering::SeqCst)
+            || !self.ra.consumer_lifetime().is_accepting()
+            || (self.activation.is_persisted_successor() && self.activation.identity().is_none())
+        {
             return Err(Error::Busy);
         }
         let state = self
@@ -2981,6 +2985,7 @@ impl Node {
         }
         if self.live.load(Ordering::SeqCst)
             && self.pending.is_empty()
+            && (!self.activation.is_persisted_successor() || self.activation.identity().is_some())
             && Instant::now() >= self.retry_at
         {
             self.retry_at = Instant::now() + RETRY;

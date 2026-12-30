@@ -513,7 +513,7 @@ impl StandbyDiscovery {
         store: &mut store::Store,
         settings: Settings,
     ) -> Result<Self> {
-        Self::load_inventory(local, owner, node, store, settings, None).await
+        Self::load_inventory(local, owner, node, store, settings, None, None).await
     }
 
     async fn load_inventory(
@@ -523,6 +523,7 @@ impl StandbyDiscovery {
         store: &mut store::Store,
         settings: Settings,
         now_ticks: Option<u64>,
+        expected: Option<Record>,
     ) -> Result<Self> {
         settings.validate()?;
         let stats = store.stats();
@@ -540,6 +541,9 @@ impl StandbyDiscovery {
         let Output::Snapshot(records) = &*snapshot else {
             return Err(Failure::Admission("expected LFUM snapshot"));
         };
+        if expected.is_some_and(|row| records.as_slice() != [row]) {
+            return Err(Failure::Admission("persisted predecessor mismatch"));
+        }
         if records.len() > settings.max_entities {
             return Err(Failure::Capacity);
         }

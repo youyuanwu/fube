@@ -37,13 +37,13 @@ impl Profile {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Endpoint {
     pub name: String,
     pub port: u16,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Package {
     pub profile: Profile,
     pub application_type: String,

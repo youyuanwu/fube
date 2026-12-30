@@ -1,4 +1,6 @@
 //! Persisted local RA lifecycle using the same transactional ExeHost as onebox.
+#[path = "persisted_singleton/crash.rs"]
+mod crash;
 #[path = "persisted_singleton/pair.rs"]
 mod pair;
 use fube_hosting::local::{Activation, Options, Profile};
@@ -207,7 +209,7 @@ async fn promote(
     header: &GenerationHeader,
     commit: i64,
     diagnostics: &str,
-    gate: &RefuseOnce,
+    gate: Option<&RefuseOnce>,
 ) {
     use fube_node::control::ingress::{self, Admission, Ingress, Placement};
     let fm = node.fm_session().source;
@@ -263,28 +265,30 @@ async fn promote(
             for receipt in node.take_command_receipts() {
                 receipt.result.unwrap();
             }
-            if !armed
-                && node.snapshot(id).committed.is_some_and(|s| {
-                    s.reconfiguration
-                        .as_ref()
-                        .is_some_and(|c| c.stage == ra::ConfigurationStage::Catchup)
-                })
-            {
-                // Reject the transition that would release END, after RAP promotes.
-                gate.armed.store(true, Ordering::SeqCst);
-                armed = true;
-            }
-            if armed && !observed_veto && !gate.armed.load(Ordering::SeqCst) {
-                let pending = node.snapshot(id).committed.unwrap();
-                assert_eq!(
-                    pending.reconfiguration.as_ref().unwrap().stage,
-                    ra::ConfigurationStage::Catchup
-                );
-                assert!(pending.body.replica.service_endpoint.is_empty());
-                let info = request(diagnostics, "GET", "diagnostics").await;
-                assert_eq!(info["access"][1], "ReconfigurationPending");
-                response(diagnostics, "POST", "large/8", 503).await;
-                observed_veto = true;
+            if let Some(gate) = gate {
+                if !armed
+                    && node.snapshot(id).committed.is_some_and(|s| {
+                        s.reconfiguration
+                            .as_ref()
+                            .is_some_and(|c| c.stage == ra::ConfigurationStage::Catchup)
+                    })
+                {
+                    // Reject the transition that would release END, after RAP promotes.
+                    gate.armed.store(true, Ordering::SeqCst);
+                    armed = true;
+                }
+                if armed && !observed_veto && !gate.armed.load(Ordering::SeqCst) {
+                    let pending = node.snapshot(id).committed.unwrap();
+                    assert_eq!(
+                        pending.reconfiguration.as_ref().unwrap().stage,
+                        ra::ConfigurationStage::Catchup
+                    );
+                    assert!(pending.body.replica.service_endpoint.is_empty());
+                    let info = request(diagnostics, "GET", "diagnostics").await;
+                    assert_eq!(info["access"][1], "ReconfigurationPending");
+                    response(diagnostics, "POST", "large/8", 503).await;
+                    observed_veto = true;
+                }
             }
             let mut reply = None;
             for receipt in node.take_effect_receipts() {
@@ -311,7 +315,7 @@ async fn promote(
             continue;
         }
         let stable = node.snapshot(id).committed.unwrap();
-        assert!(observed_veto);
+        assert_eq!(observed_veto, gate.is_some());
         assert_eq!(reply.error, 0);
         assert_eq!(reply.unit.current, intent.configuration.unit.current);
         assert_eq!(reply.unit.previous, Epoch::default());
@@ -516,7 +520,7 @@ async fn singleton(scenario: Scenario) {
                 &header,
                 commit,
                 diagnostics,
-                &store_gate,
+                Some(&store_gate),
             )
             .await;
         }

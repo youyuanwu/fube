@@ -68,6 +68,9 @@ a fresh local persisted singleton Open and shutdown, and
 transient Restart, not deployed startup. [R8c](RustRaPort.md#r8c-live-singleton-promotion)
 uses the ordinary FM `DoReconfiguration` and reply codecs to promote
 that reopened singleton without a peer election.
+[R8f](RustRaPort.md#r8f-singleton-app-host-crash) reuses the ordinary
+`NodeUpAck` and `StatefulServiceReopen` boundaries for a fenced singleton
+app-host replacement. It does not enable deployed persisted startup.
 The [same-Primary configuration increment](MinimalFmCluster.md#same-primary-active-configuration-stage-5-increment)
 adds DoReconfiguration/Reply and peer Activate/Reply, including inherited
 configuration bodies, exact actors/generation/priority and action dispatch.

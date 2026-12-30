@@ -272,6 +272,27 @@ the singleton catch-up and final `UpdateConfiguration` calls to the same
 registered runtime. The ordinary volatile and peer profiles do not gain
 singleton promotion or persisted admission.
 
+### Persisted singleton host replacement
+
+For [R8f](RustRaPort.md#r8f-singleton-app-host-crash), create the original
+SQLite store with `RestartBinding::create_new`. Retain the owning Node
+after app-host loss. Drive the committed Down StandBy and explicit teardown
+as above, drain receipts and close the executor and store. Then call
+`Node::prepare_persisted_restart` with the original binding and current FM
+generation. It returns `PersistedStartup` and the reopened store.
+
+Hosting transfers the locked directory handle once, only after physical
+cleanup and delivery drain. Replacing the pathname, changing the package
+manifest, or passing the directory to a fresh `Activation` cannot authorize
+recovery. Keep the source package and caller-owned storage immutable during
+handoff. Loss of the supervising process is not covered.
+
+Use `local_node` and `registration` for the new NodeUp. After
+`accept_node_up_ack`, await `commit_reopen` on the same owner (including
+after cancellation). Only then call `into_node` and `start` with the same
+package. The package version stays fixed; the host, IPC session, registration
+and usage acquisition are new. Successful reopen grants no client access.
+
 ### Persisted pair build
 
 `Profile::PersistedStatefulPair` requires explicit `HasPersistedState="true"`,
