@@ -1,4 +1,5 @@
 use super::*;
+use fube_node::control::ingress::{Ingress, Placement};
 
 fn kill_host(node: &Node) {
     let pid = node.activation().process_status().unwrap().pid;
@@ -392,6 +393,8 @@ pub(super) async fn recover_pair(
     redirect: bool,
 ) {
     let previous = primary.0.snapshot(id).committed.unwrap();
+    let p_db = primary.2 .0.join("ra.sqlite");
+    let s_db = secondary.2 .0.join("ra.sqlite");
     let history = previous.primary_deactivation.unwrap();
     kill_host(primary.0);
     kill_host(secondary.0);
@@ -448,7 +451,7 @@ pub(super) async fn recover_pair(
         response(address, "GET", "service", 503).await;
         response(address, "POST", "large/10", 503).await;
     }
-    progress(&mut p, &mut s, promotion, &header, commit, redirect).await;
+    let build = progress(&mut p, &mut s, promotion, &header, commit, redirect).await;
     if !redirect {
         drive_until(&mut p, |n| {
             n.activation()
@@ -468,8 +471,19 @@ pub(super) async fn recover_pair(
         },
         "{info}"
     );
-    for (node, store, address) in [(&mut p, p_store, p_address), (&mut s, s_store, s_address)] {
+    if let Some((from_s, from_p, create)) = build {
+        rebuild(&mut p, &mut s, &from_s, &from_p, &header, create).await;
+        let info = request(&s_address, "GET", "diagnostics").await;
+        assert_eq!(info["role"], "IdleSecondary");
+        assert_eq!(info["provider"]["open"], "Existing");
+        assert_eq!(info["writable"], false);
+    }
+    for (node, store, address, db) in [
+        (&mut p, p_store, p_address, p_db),
+        (&mut s, s_store, s_address, s_db),
+    ] {
         response(&address, "POST", "large/10", 503).await;
+        let before = node.snapshot(id).committed.unwrap();
         node.close(previous.body.unit.id.clone(), ra::CloseMode::Close)
             .unwrap();
         // The first Close cancels an outstanding RAP catch-up. Retry after
@@ -484,6 +498,199 @@ pub(super) async fn recover_pair(
             }
         }
         retire(node, &store).await;
+        if !redirect {
+            let binding = ra::RestartBinding {
+                deployment: "local".into(),
+                local: before.body.replica.node.clone(),
+                fm: node.fm_session(),
+            };
+            let (store, mut loaded) = binding
+                .open_existing(
+                    &db,
+                    Default::default(),
+                    binding.local.instance + 1,
+                    Default::default(),
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+            loaded
+                .node_up_ack(
+                    &binding.fm.source,
+                    &header,
+                    &NodeUpAck {
+                        activated: false,
+                        activation_sequence: 2,
+                        ..Default::default()
+                    },
+                    0,
+                )
+                .unwrap();
+            let report = loaded.take_report(0).unwrap().unwrap();
+            let unit = &report.replicas.0[0];
+            assert_eq!(unit.unit, before.body.unit);
+            assert_eq!(unit.intermediate, unit.unit.current);
+            let local = &unit.replicas.0[0];
+            assert_eq!(local.description.state, NativeReplicaState::StandBy);
+            assert!(!local.description.up);
+            assert_eq!(
+                local.description.current_role,
+                before.body.replica.current_role
+            );
+            assert_eq!(local.intermediate_role, before.body.replica.previous_role);
+            assert!(unit
+                .replicas
+                .0
+                .iter()
+                .all(|r| r.description.replication_endpoint.is_empty()
+                    && r.description.service_endpoint.is_empty()));
+            drop(loaded);
+            assert!(store.close().await.unwrap().is_clean());
+        }
+    }
+}
+
+async fn rebuild(
+    p: &mut Node,
+    s: &mut Node,
+    from_s: &Ingress,
+    from_p: &Ingress,
+    header: &GenerationHeader,
+    create: Box<CreateReplica>,
+) {
+    let unit = &create.replica.0.unit;
+    let id = unit.id.guid.0;
+    let candidate = p.snapshot(id).committed.unwrap();
+    let standby = s.snapshot(id).committed.unwrap();
+    let p_node = &candidate.body.replica.node;
+    let s_node = &standby.body.replica.node;
+    let mut wrong = (*create).clone();
+    wrong.deactivation.catchup_lsn += 1;
+    assert!(s.create_replica_from_peer(wrong, p_node, header).is_err());
+    let frame = create_replica_message(&create, header).unwrap();
+    from_p.peer(s, p_node, &frame, false).unwrap().unwrap();
+    let mut opened = None;
+    let mut confirmation = None;
+    let mut confirmed = None;
+    let until = Instant::now() + WAIT;
+    let mut steps = Vec::new();
+    loop {
+        for node in [&mut *p, &mut *s] {
+            node.drive()
+                .unwrap_or_else(|e| panic!("{steps:?}: {e:?}: {:?}", node.activation().logs()));
+            for receipt in node.take_command_receipts() {
+                receipt.result.unwrap();
+            }
+        }
+        for receipt in s.take_effect_receipts() {
+            match receipt.dispatch.effect {
+                ra::Effect::RuntimeOpen { body, .. } => {
+                    assert_eq!(body.replica.current_role, NativeReplicaRole::Idle);
+                    assert_eq!(body.replica.previous_role, NativeReplicaRole::Secondary);
+                    steps.push("open");
+                }
+                ra::Effect::PeerCreateReplicaReply { target, body } => {
+                    assert_eq!(&target, p_node);
+                    let state = s.snapshot(id).committed.unwrap();
+                    assert_eq!(state.runtime, standby.runtime);
+                    assert_eq!(state.usage, standby.usage);
+                    assert_eq!(body.replica, state.body.replica);
+                    assert_eq!(body.replica.state, NativeReplicaState::InBuild);
+                    if opened.is_none() {
+                        opened = Some(body);
+                        from_p.peer(s, p_node, &frame, false).unwrap().unwrap();
+                        continue;
+                    }
+                    assert_eq!(opened.as_ref(), Some(&body));
+                    steps.push("opened");
+                    let reply = create_replica_reply_message(&body, header).unwrap();
+                    from_s.peer(p, s_node, &reply, false).unwrap().unwrap();
+                }
+                ra::Effect::PeerDeactivateReply { target, body } => {
+                    assert_eq!(&target, p_node);
+                    assert_eq!(body.replica.current_role, NativeReplicaRole::None);
+                    let state = s.snapshot(id).committed.unwrap();
+                    assert_eq!(state.body.replica.current_role, NativeReplicaRole::Idle);
+                    assert_eq!(state.primary_deactivation, standby.primary_deactivation);
+                    assert!(state.intermediate_configuration.is_some());
+                    if confirmed.is_none() {
+                        confirmed = Some(body);
+                        from_p
+                            .peer(s, p_node, confirmation.as_ref().unwrap(), false)
+                            .unwrap()
+                            .unwrap();
+                        continue;
+                    }
+                    assert_eq!(confirmed.as_ref(), Some(&body));
+                    steps.push("confirmed");
+                    let reply = deactivate_reply_message(&body, header).unwrap();
+                    from_s.peer(p, s_node, &reply, false).unwrap().unwrap();
+                }
+                _ => {}
+            }
+        }
+        for receipt in p.take_effect_receipts() {
+            match receipt.dispatch.effect {
+                ra::Effect::BuildIdle { replica, .. } => {
+                    assert_eq!(replica.instance, standby.body.replica.instance);
+                    assert!(!replica.replication_endpoint.is_empty());
+                    steps.push("build");
+                }
+                ra::Effect::PeerDeactivate { target, body } => {
+                    assert_eq!(&target, s_node);
+                    let state = p.snapshot(id).committed.unwrap();
+                    assert!(!body.force);
+                    if body.deactivation.epoch == unit.current {
+                        assert_eq!(
+                            steps,
+                            ["open", "opened", "build", "confirm", "confirmed", "refresh"]
+                        );
+                        assert_eq!(
+                            body.deactivation.catchup_lsn,
+                            candidate.body.replica.last_lsn
+                        );
+                        assert_eq!(
+                            state.unconfirmed_peer_history.as_ref(),
+                            Some(&create.deactivation)
+                        );
+                        assert_eq!(state.body.replica.state, NativeReplicaState::Ready);
+                        assert!(state.intermediate_configuration.is_some());
+                        return;
+                    }
+                    assert_eq!(create.deactivation, body.deactivation);
+                    assert_eq!(
+                        state.persisted_membership().unwrap().replicas.0[1].state,
+                        NativeReplicaState::InBuild
+                    );
+                    assert_eq!(
+                        body.configuration.replicas.0[1].state,
+                        NativeReplicaState::Ready
+                    );
+                    steps.push("confirm");
+                    let frame = deactivate_message(&body, header).unwrap();
+                    from_p.peer(s, p_node, &frame, false).unwrap().unwrap();
+                    confirmation = Some(frame);
+                }
+                ra::Effect::UpdateConfiguration { flags, body, .. } => {
+                    assert_eq!(flags, NativeProxyFlags::NONE);
+                    assert_eq!(body.replicas.0[1].state, NativeReplicaState::Ready);
+                    steps.push("refresh");
+                }
+                ra::Effect::PeerActivate { .. } | ra::Effect::DoReconfigurationReply(_) => {
+                    panic!("premature completion")
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            Instant::now() < until,
+            "stalled {steps:?}: {:?} {:?} {:?} {:?}",
+            p.snapshot(id).committed.unwrap().pair_recovery_stage(),
+            s.snapshot(id).committed.unwrap().pair_recovery_stage(),
+            p.activation().logs(),
+            s.activation().logs()
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
     }
 }
 
@@ -494,8 +701,7 @@ async fn progress(
     header: &GenerationHeader,
     commit: i64,
     redirect: bool,
-) {
-    use fube_node::control::ingress::{Ingress, Placement};
+) -> Option<(Ingress, Ingress, Box<CreateReplica>)> {
     let config = &mut request.configuration;
     let id = config.unit.id.guid.0;
     let mut secondary = s.snapshot(id).committed.unwrap().body.replica.clone();
@@ -596,7 +802,7 @@ async fn progress(
                     );
                     assert!(state.intermediate_configuration.is_none());
                     assert!(state.body.replica.service_endpoint.is_empty());
-                    return;
+                    return Some((from_s, from_p, body));
                 }
                 ra::Effect::ChangeConfiguration(body) => {
                     assert!(redirect);
@@ -615,7 +821,7 @@ async fn progress(
                         .all(|r| r.previous_role == NativeReplicaRole::None));
                     if let Some(original) = change {
                         assert_eq!(original, body);
-                        return;
+                        return None;
                     }
                     change = Some(body);
                     // A previously delayed progress reply cannot revive Phase 1.

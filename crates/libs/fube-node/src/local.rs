@@ -1139,6 +1139,34 @@ impl Node {
             Work::BuildIdle(unit)
         })
     }
+    fn recovery_peer_state(
+        &self,
+        unit: &PartitionId,
+        source: &NodeInstance,
+        generation: &GenerationHeader,
+    ) -> Result<Arc<ra::EntityState>> {
+        let snapshot = self.snapshot(unit.guid.0);
+        if !self.persisted_pair()
+            || !self.activation.is_persisted_successor()
+            || !self.live.load(Ordering::SeqCst)
+            || !self.ra.consumer_lifetime().is_accepting()
+            || generation.for_fm_replica
+            || generation.number != self.generation_state().receive
+            || !self.ra.is_peer(source)
+            || snapshot.fenced
+        {
+            return Err(Error::Unsupported);
+        }
+        snapshot
+            .committed
+            .filter(|s| {
+                s.phase == ra::Phase::Ready
+                    && s.body.replica.up
+                    && s.persisted_membership().is_some()
+            })
+            .ok_or(Error::Unsupported)
+    }
+
     pub fn create_replica_from_peer(
         &mut self,
         body: CreateReplica,
@@ -1146,6 +1174,17 @@ impl Node {
         generation: &GenerationHeader,
     ) -> Result<u64> {
         let base = &body.replica.0;
+        if self.activation.is_persisted_successor() {
+            let state = self.recovery_peer_state(&base.unit.id, source, generation)?;
+            if !state.accepts_recovery_create(&body) {
+                return Err(Error::Unsupported);
+            }
+            return self.enqueue(Work::PeerCreate(
+                Arc::new(body),
+                source.clone(),
+                generation.clone(),
+            ));
+        }
         let snapshot = self.ra.snapshot(base.unit.id.guid.0);
         let current = snapshot.committed;
         if self.persisted_pair()
@@ -1288,7 +1327,12 @@ impl Node {
         source: &NodeInstance,
         generation: &GenerationHeader,
     ) -> Result<u64> {
-        if (self.persisted_pair() && generation.number != self.generation_state().receive)
+        if self.activation.is_persisted_successor() {
+            let state = self.recovery_peer_state(&body.unit.id, source, generation)?;
+            if !state.owns_pair_progress(&generation.number) {
+                return Err(Error::Unsupported);
+            }
+        } else if (self.persisted_pair() && generation.number != self.generation_state().receive)
             || (!self.fm_primary_profile()
                 && !self
                     .ra
@@ -1987,7 +2031,19 @@ impl Node {
         source: &NodeInstance,
         generation: &GenerationHeader,
     ) -> Result<u64> {
-        self.admit_peer_configuration(&body.configuration, source, generation, &body)?;
+        if self.activation.is_persisted_successor() {
+            let state =
+                self.recovery_peer_state(&body.configuration.unit.id, source, generation)?;
+            if body.force
+                || state.body.replica.current_role != NativeReplicaRole::Idle
+                || body.configuration.replicas.0.len() != 2
+                || to_vec(&body).map_err(|_| Error::Protocol)?.len() > ADD_BODY
+            {
+                return Err(Error::Unsupported);
+            }
+        } else {
+            self.admit_peer_configuration(&body.configuration, source, generation, &body)?;
+        }
         self.enqueue(Work::Deactivate(
             Arc::new(body),
             source.clone(),
@@ -2035,7 +2091,12 @@ impl Node {
         source: &NodeInstance,
         generation: &GenerationHeader,
     ) -> Result<u64> {
-        if (!self.fm_primary_profile()
+        if self.activation.is_persisted_successor() {
+            let state = self.recovery_peer_state(&body.unit.id, source, generation)?;
+            if !state.owns_pair_progress(&generation.number) {
+                return Err(Error::Unsupported);
+            }
+        } else if (!self.fm_primary_profile()
             && !self.active_stateful_configuration(body.unit.id.guid.0)
             && !self
                 .ra
@@ -2715,6 +2776,8 @@ impl Node {
                         }
                         Work::GetLsn(..)
                         | Work::GetLsnReply(..)
+                        | Work::Deactivate(..)
+                        | Work::Deactivated(..)
                         | Work::Activate(..)
                         | Work::Activated(..)
                         | Work::AddReplica(..)

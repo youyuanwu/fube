@@ -79,7 +79,13 @@ impl EntityState {
         self.configuration.as_ref().filter(|c| {
             self.body.service.persisted
                 && c.replicas.0.len() == 2
-                && c.replicas.0.iter().all(|r| r.current_role.is_active())
+                && c.replicas.0.iter().all(|r| {
+                    r.current_role.is_active()
+                        || (r.node == self.body.replica.node
+                            && c.unit.previous != Epoch::default()
+                            && r.previous_role == NativeReplicaRole::Secondary
+                            && r.current_role == NativeReplicaRole::Idle)
+                })
         })
     }
 

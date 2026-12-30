@@ -12,6 +12,9 @@ pub(super) fn peer_obsolete(node: &Node, reply: &ra::Dispatched) -> bool {
             ra::Effect::PeerGetLsn { .. }
                 | ra::Effect::PeerGetLsnReply { .. }
                 | ra::Effect::PeerCreateReplica { .. }
+                | ra::Effect::PeerCreateReplicaReply { .. }
+                | ra::Effect::PeerDeactivate { .. }
+                | ra::Effect::PeerDeactivateReply { .. }
         )
     {
         return recovery_obsolete(node, reply);

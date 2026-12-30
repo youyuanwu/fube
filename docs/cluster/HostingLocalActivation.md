@@ -332,6 +332,13 @@ selected, RAP can change its role while writes remain
 `ReconfigurationPending`: the peer still needs a rebuild for quorum.
 The local role callback is not a successful FM reply.
 
+[R8i](RustRaPort.md#r8i-live-rebuild-during-catch-up) resumes Idle on
+the reopened Secondary through `ReplicaOpen`, without another service
+Open, registration or usage acquisition. Keep driving both Nodes while
+the candidate's RAP catch-up waits. The Phase 2 `DeactivateReply` permits
+a no-flags configuration refresh, not activation. Neither that refresh
+nor the eventual catch-up completion alone grants client writes.
+
 ### FM-authorized fresh Primary
 
 `Profile::VolatileStatefulFmPrimary` separately admits the same strict volatile

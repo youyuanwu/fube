@@ -209,6 +209,7 @@ pub(super) fn closed_state(body: AddInstance, deleted: bool) -> EntityState {
         fm_primary: body.service.stateful,
         recovered_secondary: None,
         primary_deactivation: body.service.stateful.then_some((Epoch::default(), -2)),
+        unconfirmed_peer_history: None,
         pair_recovery: None,
         body: Arc::new(body),
         peer_creation: None,
@@ -339,7 +340,9 @@ fn retire_persisted_runtime(state: &mut EntityState) {
     {
         for replica in &mut config.replicas.0 {
             if replica.node == state.body.replica.node {
+                let role = replica.current_role;
                 *replica = state.body.replica.clone();
+                replica.current_role = role;
             } else {
                 replica.first_lsn = -1;
                 replica.last_lsn = -1;

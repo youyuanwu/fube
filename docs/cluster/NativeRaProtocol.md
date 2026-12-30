@@ -79,6 +79,10 @@ message or deployed persisted startup.
 `ReplicatorGetStatus` contracts. The committed decision emits either
 `ChangeConfiguration` or concurrent Phase 2 catch-up and `CreateReplica`,
 not a final `DoReconfigurationReply`.
+[R8i](RustRaPort.md#r8i-live-rebuild-during-catch-up) distinguishes the
+Phase 2 `Deactivate` carrying prior history after copy from the Phase 3
+`Deactivate` carrying the new catch-up history. The identity-only peer
+reply is not a RAP refresh or `CATCH_UP` completion.
 The [same-Primary configuration increment](MinimalFmCluster.md#same-primary-active-configuration-stage-5-increment)
 adds DoReconfiguration/Reply and peer Activate/Reply, including inherited
 configuration bodies, exact actors/generation/priority and action dispatch.

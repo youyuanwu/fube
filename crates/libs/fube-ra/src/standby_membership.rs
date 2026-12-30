@@ -30,7 +30,10 @@ impl Membership {
             if !recovery
                 || local.current_role != Primary
                 || remote.current_role != Secondary
-                || remote.state != InBuild
+                || !(remote.state == InBuild
+                    || (remote.state == Ready
+                        && self.history.epoch == unit.current
+                        && self.intermediate == unit.current))
                 || recovery_round(unit.previous, self.history.epoch) == 0
                 || !rebuild::valid_history(old, self.history.epoch)
                 || (unit.previous.older_than(old.epoch)
@@ -60,6 +63,15 @@ impl Membership {
                     | (Idle, StandBy | Ready, Ready, true, true)
                     | (Secondary, StandBy | Ready, Ready, true, false)
             );
+            // First-round Phase 2 Deactivate records IC on the destination
+            // before the candidate refreshes its quorum, both on old history.
+            let confirming = !promoted
+                && recovery_round(unit.previous, unit.current) == 1
+                && matches!(
+                    (local.current_role, local.state, remote.state, intermediate),
+                    (Idle, StandBy | Ready, InBuild, true)
+                        | (Primary, StandBy | InBuild, Ready, false)
+                );
             let prior_catchup = recovery_round(unit.previous, self.history.epoch) > 0
                 && recovery_round(self.history.epoch, unit.current) > 0;
             // A new DoReconfiguration clears the Primary's IC. A GetLSN
@@ -70,7 +82,7 @@ impl Membership {
             self.valid_recovery_roles(body, promoted)
                 && (self.intermediate == Epoch::default() || intermediate || retained_ic)
                 && (promoted || prior_catchup || !unit.previous.older_than(self.history.epoch))
-                && phase
+                && (phase || confirming)
         } else {
             let (primary, secondary) = match (local.current_role, remote.current_role) {
                 (Primary, Secondary) => (local, remote),

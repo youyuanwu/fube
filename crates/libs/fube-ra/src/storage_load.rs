@@ -211,7 +211,7 @@ pub(super) fn live_membership(state: &EntityState) -> Result<Membership> {
             .as_ref()
             .map_or(Epoch::default(), |ic| ic.unit.current),
         history,
-        unconfirmed_peer: None,
+        unconfirmed_peer: state.unconfirmed_peer_history.clone(),
     })
 }
 

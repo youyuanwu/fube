@@ -5,6 +5,9 @@ use primary::{recovery, Stage};
 use NativeReplicaRole::{Primary, Secondary};
 use StandbyPrimaryAction as Action;
 
+#[path = "live_rebuild.rs"]
+mod live_rebuild;
+
 pub(in crate::entity) struct PairBinding {
     pub(super) local_instance: i64,
     pub(super) peer: Replica,
@@ -21,6 +24,35 @@ pub(in crate::entity) struct PairRecovery {
 enum Round {
     Candidate(Box<DoReconfiguration>, Stage),
     Destination(Option<Box<GetLsnReply>>),
+    Opening(Box<IdleBuild>),
+    Idle(Box<IdleBuild>),
+    Confirmed(Box<Deactivate>),
+    Refresh(Box<Refresh>),
+    Phase3(Box<DoReconfiguration>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct IdleBuild {
+    request: CreateReplica,
+    last_lsn: i64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Refresh {
+    intent: Box<DoReconfiguration>,
+    original: Configuration,
+    refreshed: bool,
+    caught_up: Option<Replica>,
+}
+
+impl Round {
+    fn intent(&self) -> Option<&DoReconfiguration> {
+        match self {
+            Self::Candidate(request, _) | Self::Phase3(request) => Some(request),
+            Self::Refresh(refresh) => Some(&refresh.intent),
+            _ => None,
+        }
+    }
 }
 
 impl PairBinding {
@@ -84,8 +116,7 @@ impl Executor {
         };
         match state.pair_recovery.as_ref().map(|r| &r.work) {
             None => binding.start(state, request).is_ok(),
-            Some(Round::Candidate(original, _)) => original.as_ref() == request,
-            _ => false,
+            Some(round) => round.intent() == Some(request),
         }
     }
 }
@@ -101,6 +132,15 @@ impl View {
 }
 
 impl EntityState {
+    fn pair_update(&self, flags: NativeProxyFlags) -> Effect {
+        Effect::UpdateConfiguration {
+            body: Box::new(self.configuration.clone().expect("paired membership")),
+            local: Box::new(self.body.replica.clone()),
+            flags,
+            registration: self.runtime.clone().expect("open pair member"),
+        }
+    }
+
     /// The same committed actions drive retries and dispatch revalidation.
     pub fn pair_recovery_actions(&self, generation: &GenerationNumber) -> Option<Vec<Effect>> {
         let round = self.pair_recovery.as_ref()?;
@@ -130,25 +170,21 @@ impl EntityState {
                     unreachable!()
                 };
                 return Some(vec![
-                    Effect::UpdateConfiguration {
-                        body: Box::new(config.clone()),
-                        local: Box::new(self.body.replica.clone()),
-                        flags: NativeProxyFlags::CATCH_UP,
-                        registration: registration.clone(),
-                    },
+                    self.pair_update(NativeProxyFlags::CATCH_UP),
                     Effect::PeerCreateReplica {
                         target: member.remote.node,
                         body,
                     },
                 ]);
             }
-            Round::Candidate(_, stage) => {
+            Round::Candidate(_, stage @ (Stage::GetLsn { .. } | Stage::Redirect { .. })) => {
                 match recovery::action(*stage, &self.body, &member, || config.clone()) {
                     Action::GetLsn(target, body) => Effect::PeerGetLsn { target, body },
                     Action::ChangeConfiguration(body) => Effect::ChangeConfiguration(body),
                     _ => unreachable!("unsupported live recovery phase"),
                 }
             }
+            _ => self.rebuild_effect(&round.work, &member, config, registration),
         };
         Some(vec![effect])
     }
@@ -160,6 +196,11 @@ impl EntityState {
             }
             Round::Candidate(_, Stage::GetLsn { .. }) => Some(PairRecoveryStage::GetLsn),
             Round::Candidate(_, Stage::Catchup) => Some(PairRecoveryStage::Catchup),
+            Round::Opening(_) => Some(PairRecoveryStage::OpenIdle),
+            Round::Candidate(_, Stage::Build) => Some(PairRecoveryStage::Build),
+            Round::Candidate(_, Stage::Deactivate) => Some(PairRecoveryStage::ConfirmBuild),
+            Round::Refresh(_) => Some(PairRecoveryStage::Refresh),
+            Round::Phase3(_) => Some(PairRecoveryStage::Deactivate),
             // Completed answers replay only on a matching request.
             _ => None,
         }
@@ -168,9 +209,9 @@ impl EntityState {
     /// A late peer reply still belongs to this round. The serialized handler
     /// ignores it after selection rather than failing the bound peer channel.
     pub fn owns_pair_progress(&self, generation: &GenerationNumber) -> bool {
-        self.pair_recovery.as_ref().is_some_and(|round| {
-            round.generation == *generation && matches!(round.work, Round::Candidate(..))
-        })
+        self.pair_recovery
+            .as_ref()
+            .is_some_and(|round| round.generation == *generation && round.work.intent().is_some())
     }
 
     fn advance_pair(
@@ -189,8 +230,15 @@ impl EntityState {
             ..Default::default()
         };
         config.replicas.0 = vec![body.replica.clone(), member.remote];
-        if body.replica.current_role == Secondary {
+        if body.replica.current_role != Primary {
             config.replicas.0.swap(0, 1);
+        }
+        state.primary_deactivation = Some((member.history.epoch, member.history.catchup_lsn));
+        state.unconfirmed_peer_history = member.unconfirmed_peer;
+        if member.intermediate == body.unit.current {
+            let mut intermediate = config.clone();
+            intermediate.replicas.0[1].current_role = Secondary;
+            state.intermediate_configuration = Some(intermediate);
         }
         state.body = Arc::new(body);
         state.configuration = Some(config);
@@ -216,6 +264,12 @@ impl EntityState {
             Kind::DoReconfiguration { .. }
                 | Kind::GetLsn { .. }
                 | Kind::GetLsnReply { .. }
+                | Kind::CreateReplica { .. }
+                | Kind::CreateReplicaReply { .. }
+                | Kind::Complete
+                | Kind::CompleteBuild
+                | Kind::Deactivate { .. }
+                | Kind::DeactivateReply { .. }
                 | Kind::CompleteStandbyStatus
                 | Kind::CompleteConfiguration(_)
                 | Kind::RetryConfiguration
@@ -243,15 +297,25 @@ impl EntityState {
         let stale = || Ok(Transition::ignored(Disposition::IgnoredStale));
         let invalid = |_| Failure::Admission("invalid persisted recovery payload");
         let generation = &admission.generation;
-        let replay = || match self.pair_recovery_actions(generation) {
-            Some(effects) => Ok(Transition {
+        let active = self.pair_recovery.as_ref().map(|r| &r.work);
+        let replay = || {
+            let Some(mut effects) = self.pair_recovery_actions(generation) else {
+                return stale();
+            };
+            // A Create reply can arrive even if RAP missed the original
+            // promotion. Retry both obligations until the peer is confirmed.
+            if matches!(
+                active,
+                Some(Round::Candidate(_, Stage::Build | Stage::Deactivate))
+            ) {
+                effects.insert(0, self.pair_update(NativeProxyFlags::CATCH_UP));
+            }
+            Ok(Transition {
                 update: Update::None,
                 effects,
                 disposition: Disposition::Applied,
-            }),
-            None => stale(),
+            })
         };
-        let active = self.pair_recovery.as_ref().map(|r| &r.work);
         let local = &self.body.replica;
         let peer_message = |source: &NodeInstance, header: &GenerationHeader| {
             *source == binding.peer.node && !header.for_fm_replica && header.number == *generation
@@ -271,8 +335,7 @@ impl EntityState {
                 }
                 let request: DoReconfiguration = from_slice(&work.bytes).map_err(invalid)?;
                 if let Some(round) = active {
-                    return if matches!(round, Round::Candidate(original, _) if **original == request)
-                    {
+                    return if round.intent() == Some(&request) {
                         replay()
                     } else {
                         stale()
@@ -299,7 +362,9 @@ impl EntityState {
                 }
                 let request: GetLsn = from_slice(&work.bytes).map_err(invalid)?;
                 if active.is_some() {
-                    return if request == membership::query(&self.body, local) {
+                    return if matches!(active, Some(Round::Destination(_)))
+                        && request == membership::query(&self.body, local)
+                    {
                         replay()
                     } else {
                         stale()
@@ -353,10 +418,18 @@ impl EntityState {
                     return stale();
                 }
                 if matches!(work.kind, Kind::CompleteConfiguration(_)) {
+                    if let Some(Round::Refresh(refresh)) = active {
+                        return self.finish_refresh(refresh, &reply, generation);
+                    }
                     // The InBuild peer cannot vote. Only a failure can settle
                     // a role attempt before the peer is rebuilt and refreshed.
-                    return if matches!(active, Some(Round::Candidate(_, Stage::Catchup)))
-                        && reply.error != 0
+                    return if matches!(
+                        active,
+                        Some(Round::Candidate(
+                            _,
+                            Stage::Catchup | Stage::Build | Stage::Deactivate
+                        ))
+                    ) && reply.error != 0
                         && reply.flags == NativeProxyFlags::CATCH_UP
                         && self
                             .configuration
@@ -384,11 +457,29 @@ impl EntityState {
                 self.advance_pair((*self.body).clone(), member, next, generation, false)
             }
             Kind::ProxyEndpoint => {
-                let Some(Round::Candidate(_, Stage::Catchup)) = active else {
+                if !matches!(
+                    active,
+                    Some(
+                        Round::Candidate(_, Stage::Catchup | Stage::Build | Stage::Deactivate)
+                            | Round::Refresh(_)
+                            | Round::Phase3(_)
+                    )
+                ) {
                     return stale();
-                };
-                persisted_primary::acknowledge_endpoint(work, self, &self.body.unit, true)
+                }
+                persisted_primary::acknowledge_endpoint(
+                    work,
+                    self,
+                    &self.body.unit,
+                    !matches!(active, Some(Round::Phase3(_))),
+                )
             }
+            Kind::CreateReplica { .. }
+            | Kind::CreateReplicaReply { .. }
+            | Kind::Complete
+            | Kind::CompleteBuild
+            | Kind::Deactivate { .. }
+            | Kind::DeactivateReply { .. } => self.rebuild_step(work, binding, generation),
             Kind::RetryConfiguration if self.pair_recovery_stage().is_some() => replay(),
             Kind::RetryConfiguration => stale(),
             _ => unreachable!(),

@@ -824,6 +824,11 @@ pub enum PairRecoveryStage {
     Status,
     GetLsn,
     Catchup,
+    OpenIdle,
+    Build,
+    ConfirmBuild,
+    Refresh,
+    Deactivate,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct EntityState {
@@ -838,6 +843,8 @@ pub struct EntityState {
     pub recovered_secondary: Option<SecondaryRestart>,
     /// Native FM Primary deactivation info, including the dropped tombstone sentinel.
     pub primary_deactivation: Option<(Epoch, i64)>,
+    /// The peer still owns the old history until it confirms Phase 3.
+    pub unconfirmed_peer_history: Option<ReplicaDeactivationInfo>,
     pair_recovery: Option<Box<replica_upload::PairRecovery>>,
     /// Session-only original peer responsibility; never restored by metadata.
     pub peer_creation: Option<PeerCreation>,
@@ -2866,6 +2873,7 @@ fn transition(
                     primary_deactivation: (fm_primary
                         || (config.persisted_pair && peer_creation.is_none()))
                     .then_some((body.unit.current, 0)),
+                    unconfirmed_peer_history: None,
                     pair_recovery: None,
                     peer_creation,
                     remote_idles: vec![],
