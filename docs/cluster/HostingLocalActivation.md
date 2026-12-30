@@ -339,6 +339,13 @@ the candidate's RAP catch-up waits. The Phase 2 `DeactivateReply` permits
 a no-flags configuration refresh, not activation. Neither that refresh
 nor the eventual catch-up completion alone grants client writes.
 
+[R8j](RustRaPort.md#r8j-recovered-pair-activation) uses the same resumed
+runtime for the Idle-to-ActiveSecondary role change. The original Primary
+waits for the committed `ActivateReply` before issuing RAP End. RAP controls
+write access; the RA commits stable membership before replying to FM.
+An exact activation retry does not open the service or repeat a completed
+role change.
+
 ### FM-authorized fresh Primary
 
 `Profile::VolatileStatefulFmPrimary` separately admits the same strict volatile

@@ -2000,7 +2000,15 @@ impl Node {
         source: &NodeInstance,
         generation: &GenerationHeader,
     ) -> Result<u64> {
-        if self.persisted_pair() {
+        if self.activation.is_persisted_successor() {
+            let state =
+                self.recovery_peer_state(&body.configuration.unit.id, source, generation)?;
+            if !state.accepts_recovery_activation(&body)
+                || to_vec(&body).map_err(|_| Error::Protocol)?.len() > ADD_BODY
+            {
+                return Err(Error::Unsupported);
+            }
+        } else if self.persisted_pair() {
             self.admit_configuration(&body.configuration)?;
             let snapshot = self.ra.snapshot(body.configuration.unit.id.guid.0);
             if generation.for_fm_replica
@@ -2034,8 +2042,13 @@ impl Node {
         if self.activation.is_persisted_successor() {
             let state =
                 self.recovery_peer_state(&body.configuration.unit.id, source, generation)?;
+            // A delayed Phase 3 message can arrive after Activate. Let the
+            // serialized RA retire it as stale on the same owned channel.
+            let late = state.body.replica.current_role == NativeReplicaRole::Secondary
+                && state.body.replica.state == NativeReplicaState::Ready
+                && body.configuration.unit.current == state.body.unit.current;
             if body.force
-                || state.body.replica.current_role != NativeReplicaRole::Idle
+                || (state.body.replica.current_role != NativeReplicaRole::Idle && !late)
                 || body.configuration.replicas.0.len() != 2
                 || to_vec(&body).map_err(|_| Error::Protocol)?.len() > ADD_BODY
             {
@@ -2125,7 +2138,10 @@ impl Node {
         generation: &GenerationHeader,
     ) -> Result<u64> {
         let snapshot = self.ra.snapshot(body.unit.id.guid.0);
-        let authorized = if self.persisted_pair() {
+        let authorized = if self.activation.is_persisted_successor() {
+            self.recovery_peer_state(&body.unit.id, source, generation)?
+                .owns_pair_progress(&generation.number)
+        } else if self.persisted_pair() {
             generation.number == self.generation_state().receive
                 && !snapshot.fenced
                 && snapshot.committed.is_some_and(|s| {

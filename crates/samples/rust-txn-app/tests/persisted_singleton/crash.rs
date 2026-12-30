@@ -1,6 +1,9 @@
 use super::*;
 use fube_node::control::ingress::{Ingress, Placement};
 
+#[path = "activation.rs"]
+mod activation;
+
 fn kill_host(node: &Node) {
     let pid = node.activation().process_status().unwrap().pid;
     assert!(std::process::Command::new("kill")
@@ -390,8 +393,10 @@ pub(super) async fn recover_pair(
     secondary: Member<'_>,
     id: ra::EntityId,
     commit: i64,
-    redirect: bool,
+    recovery: Recovery,
 ) {
+    let redirect = recovery == Recovery::Redirect;
+    let complete = matches!(recovery, Recovery::Complete | Recovery::DelayedPhase2Reply);
     let previous = primary.0.snapshot(id).committed.unwrap();
     let p_db = primary.2 .0.join("ra.sqlite");
     let s_db = secondary.2 .0.join("ra.sqlite");
@@ -451,7 +456,7 @@ pub(super) async fn recover_pair(
         response(address, "GET", "service", 503).await;
         response(address, "POST", "large/10", 503).await;
     }
-    let build = progress(&mut p, &mut s, promotion, &header, commit, redirect).await;
+    let build = progress(&mut p, &mut s, &mut promotion, &header, commit, redirect).await;
     if !redirect {
         drive_until(&mut p, |n| {
             n.activation()
@@ -472,18 +477,34 @@ pub(super) async fn recover_pair(
         "{info}"
     );
     if let Some((from_s, from_p, create)) = build {
-        rebuild(&mut p, &mut s, &from_s, &from_p, &header, create).await;
+        let (phase3, earlier) = rebuild(&mut p, &mut s, &from_s, &from_p, &header, create).await;
         let info = request(&s_address, "GET", "diagnostics").await;
         assert_eq!(info["role"], "IdleSecondary");
         assert_eq!(info["provider"]["open"], "Existing");
         assert_eq!(info["writable"], false);
+        if complete {
+            let reply = activation::finish(
+                &mut p,
+                &mut s,
+                [&from_s, &from_p],
+                &header,
+                &promotion,
+                &phase3,
+                (recovery == Recovery::DelayedPhase2Reply).then_some(earlier),
+            )
+            .await;
+            assert_eq!(reply.replicas.0[0].service_endpoint, p_address);
+            activation::replicate(&p_address, &s_address, commit).await;
+        }
     }
     for (node, store, address, db) in [
         (&mut p, p_store, p_address, p_db),
         (&mut s, s_store, s_address, s_db),
     ] {
-        response(&address, "POST", "large/10", 503).await;
         let before = node.snapshot(id).committed.unwrap();
+        if !complete || before.body.replica.current_role != NativeReplicaRole::Primary {
+            response(&address, "POST", "large/10", 503).await;
+        }
         node.close(previous.body.unit.id.clone(), ra::CloseMode::Close)
             .unwrap();
         // The first Close cancels an outstanding RAP catch-up. Retry after
@@ -529,7 +550,31 @@ pub(super) async fn recover_pair(
             let report = loaded.take_report(0).unwrap().unwrap();
             let unit = &report.replicas.0[0];
             assert_eq!(unit.unit, before.body.unit);
-            assert_eq!(unit.intermediate, unit.unit.current);
+            assert_eq!(
+                unit.intermediate,
+                if complete {
+                    Epoch::default()
+                } else {
+                    unit.unit.current
+                }
+            );
+            if complete {
+                assert_eq!(unit.unit.previous, Epoch::default());
+                assert!(unit
+                    .replicas
+                    .0
+                    .iter()
+                    .all(|r| r.description.previous_role == NativeReplicaRole::None
+                        && r.intermediate_role == NativeReplicaRole::None));
+                assert_eq!(
+                    unit.replicas.0[0].description.current_role,
+                    if before.body.replica.node == p_node {
+                        NativeReplicaRole::Primary
+                    } else {
+                        NativeReplicaRole::Secondary
+                    }
+                );
+            }
             let local = &unit.replicas.0[0];
             assert_eq!(local.description.state, NativeReplicaState::StandBy);
             assert!(!local.description.up);
@@ -557,7 +602,7 @@ async fn rebuild(
     from_p: &Ingress,
     header: &GenerationHeader,
     create: Box<CreateReplica>,
-) {
+) -> (Box<Deactivate>, Box<DeactivateReply>) {
     let unit = &create.replica.0.unit;
     let id = unit.id.guid.0;
     let candidate = p.snapshot(id).committed.unwrap();
@@ -655,7 +700,7 @@ async fn rebuild(
                         );
                         assert_eq!(state.body.replica.state, NativeReplicaState::Ready);
                         assert!(state.intermediate_configuration.is_some());
-                        return;
+                        return (body, confirmed.unwrap());
                     }
                     assert_eq!(create.deactivation, body.deactivation);
                     assert_eq!(
@@ -697,7 +742,7 @@ async fn rebuild(
 async fn progress(
     p: &mut Node,
     s: &mut Node,
-    mut request: DoReconfiguration,
+    request: &mut DoReconfiguration,
     header: &GenerationHeader,
     commit: i64,
     redirect: bool,
@@ -738,7 +783,7 @@ async fn progress(
     let mut stale = request.clone();
     stale.configuration.replicas.0[1].instance -= 1;
     assert!(p.reconfigure_from_fm(stale, &fm, header).is_err());
-    let message = do_reconfiguration_message(&request, header).unwrap();
+    let message = do_reconfiguration_message(request, header).unwrap();
     from_s.fm(p, &message, false).unwrap();
     let until = Instant::now() + WAIT;
     let mut steps = vec![];

@@ -15,6 +15,8 @@ pub(super) fn peer_obsolete(node: &Node, reply: &ra::Dispatched) -> bool {
                 | ra::Effect::PeerCreateReplicaReply { .. }
                 | ra::Effect::PeerDeactivate { .. }
                 | ra::Effect::PeerDeactivateReply { .. }
+                | ra::Effect::PeerActivate { .. }
+                | ra::Effect::PeerActivateReply { .. }
         )
     {
         return recovery_obsolete(node, reply);
@@ -257,6 +259,9 @@ pub(super) fn fm_obsolete(node: &Node, reply: &ra::Dispatched) -> bool {
         }
     }
     if let ra::Effect::DoReconfigurationReply(body) = &reply.effect {
+        if node.activation().is_persisted_successor() && body.unit.target == 2 {
+            return recovery_obsolete(node, reply);
+        }
         let snapshot = node.snapshot(reply.entity);
         if snapshot.fenced
             || snapshot.committed.is_none_or(|state| {

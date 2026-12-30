@@ -29,12 +29,22 @@ async fn admitted_secondary_receives_new_commits_without_serving_writes() {
 
 #[tokio::test]
 async fn killed_pair_recovers_both_stores_without_restoring_peer_authority() {
-    singleton(Scenario::RecoverPair { redirect: false }).await;
+    singleton(Scenario::RecoverPair(Recovery::AfterCatchup)).await;
 }
 
 #[tokio::test]
 async fn recovered_pair_redirects_on_scripted_higher_secondary_progress() {
-    singleton(Scenario::RecoverPair { redirect: true }).await;
+    singleton(Scenario::RecoverPair(Recovery::Redirect)).await;
+}
+
+#[tokio::test]
+async fn recovered_pair_requires_activation_and_end_before_replicating_new_writes() {
+    singleton(Scenario::RecoverPair(Recovery::Complete)).await;
+}
+
+#[tokio::test]
+async fn delayed_phase2_identity_reply_cannot_bypass_recovered_secondary_activation() {
+    singleton(Scenario::RecoverPair(Recovery::DelayedPhase2Reply)).await;
 }
 
 async fn activate(
@@ -199,7 +209,7 @@ pub(super) async fn build(
         deployment: "local".into(),
         node: "node2".into(),
     };
-    let store = Arc::new(if matches!(scenario, Scenario::RecoverPair { .. }) {
+    let store = Arc::new(if matches!(scenario, Scenario::RecoverPair(_)) {
         ra::RestartBinding {
             deployment: identity.deployment.clone(),
             local: idle().node,
@@ -387,13 +397,13 @@ pub(super) async fn build(
             diagnostics,
         )
         .await;
-        if let Scenario::RecoverPair { redirect } = scenario {
+        if let Scenario::RecoverPair(recovery) = scenario {
             crash::recover_pair(
                 (primary, &gate.inner, primary_fixture),
                 (&mut destination, &store, &fixture),
                 id,
                 commit,
-                *redirect,
+                *recovery,
             )
             .await;
             return;

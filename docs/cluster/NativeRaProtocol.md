@@ -83,6 +83,10 @@ not a final `DoReconfigurationReply`.
 Phase 2 `Deactivate` carrying prior history after copy from the Phase 3
 `Deactivate` carrying the new catch-up history. The identity-only peer
 reply is not a RAP refresh or `CATCH_UP` completion.
+[R8j](RustRaPort.md#r8j-recovered-pair-activation) retains that same
+`DeactivateReply` schema. `Activate` carries the new history even if the
+earlier reply was delayed. The stable `ActivateReply` and successful RAP
+End are separate prerequisites for the final FM reply.
 The [same-Primary configuration increment](MinimalFmCluster.md#same-primary-active-configuration-stage-5-increment)
 adds DoReconfiguration/Reply and peer Activate/Reply, including inherited
 configuration bodies, exact actors/generation/priority and action dispatch.

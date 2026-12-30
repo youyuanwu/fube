@@ -829,6 +829,9 @@ pub enum PairRecoveryStage {
     ConfirmBuild,
     Refresh,
     Deactivate,
+    Activate,
+    Secondary,
+    End,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct EntityState {

@@ -5,6 +5,8 @@ use primary::{recovery, Stage};
 use NativeReplicaRole::{Primary, Secondary};
 use StandbyPrimaryAction as Action;
 
+#[path = "live_activation.rs"]
+mod live_activation;
 #[path = "live_rebuild.rs"]
 mod live_rebuild;
 
@@ -29,6 +31,8 @@ enum Round {
     Confirmed(Box<Deactivate>),
     Refresh(Box<Refresh>),
     Phase3(Box<DoReconfiguration>),
+    Activating(Box<Activate>),
+    Active(Box<Activate>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -96,7 +100,13 @@ impl Executor {
         let Some((binding, state)) = view.active_pair(request.unit.id.guid.0) else {
             return false;
         };
-        if state.body.replica.current_role != Secondary || binding.peer.current_role != Primary {
+        if state.body.replica.current_role != Secondary
+            || binding.peer.current_role != Primary
+            || state
+                .pair_recovery
+                .as_ref()
+                .is_some_and(|r| !matches!(r.work, Round::Destination(_)))
+        {
             return false;
         }
         let mut body = (*state.body).clone();
@@ -161,6 +171,32 @@ impl EntityState {
                 target: member.remote.node,
                 body: body.clone(),
             },
+            Round::Candidate(_, Stage::Activate) => Effect::PeerActivate {
+                target: member.remote.node,
+                body: Box::new(Activate {
+                    configuration: config.clone(),
+                    deactivation: member.history,
+                }),
+            },
+            Round::Activating(_) => self.pair_update(NativeProxyFlags::NONE),
+            Round::Active(_) => Effect::PeerActivateReply {
+                target: member.remote.node,
+                body: Box::new(ActivateReply {
+                    unit: self.body.unit.clone(),
+                    replica: self.body.replica.clone(),
+                    error: 0,
+                }),
+            },
+            Round::Candidate(_, Stage::End) => {
+                self.pair_update(NativeProxyFlags::END_RECONFIGURATION)
+            }
+            Round::Candidate(_, Stage::Complete) => {
+                Effect::DoReconfigurationReply(ConfigurationReply {
+                    unit: config.unit.clone(),
+                    replicas: config.replicas.clone(),
+                    error: 0,
+                })
+            }
             Round::Candidate(_, Stage::Catchup) => {
                 // FailoverUnit::ProcessReplicaMessageResend and ProcessPhaseMessageResends:
                 // an InBuild S/S cannot supply the second vote until rebuilt.
@@ -201,6 +237,9 @@ impl EntityState {
             Round::Candidate(_, Stage::Deactivate) => Some(PairRecoveryStage::ConfirmBuild),
             Round::Refresh(_) => Some(PairRecoveryStage::Refresh),
             Round::Phase3(_) => Some(PairRecoveryStage::Deactivate),
+            Round::Candidate(_, Stage::Activate) => Some(PairRecoveryStage::Activate),
+            Round::Activating(_) => Some(PairRecoveryStage::Secondary),
+            Round::Candidate(_, Stage::End) => Some(PairRecoveryStage::End),
             // Completed answers replay only on a matching request.
             _ => None,
         }
@@ -235,11 +274,11 @@ impl EntityState {
         }
         state.primary_deactivation = Some((member.history.epoch, member.history.catchup_lsn));
         state.unconfirmed_peer_history = member.unconfirmed_peer;
-        if member.intermediate == body.unit.current {
+        state.intermediate_configuration = (member.intermediate == body.unit.current).then(|| {
             let mut intermediate = config.clone();
             intermediate.replicas.0[1].current_role = Secondary;
-            state.intermediate_configuration = Some(intermediate);
-        }
+            intermediate
+        });
         state.body = Arc::new(body);
         state.configuration = Some(config);
         state.pair_recovery = Some(Box::new(PairRecovery {
@@ -270,6 +309,8 @@ impl EntityState {
                 | Kind::CompleteBuild
                 | Kind::Deactivate { .. }
                 | Kind::DeactivateReply { .. }
+                | Kind::Activate { .. }
+                | Kind::ActivateReply { .. }
                 | Kind::CompleteStandbyStatus
                 | Kind::CompleteConfiguration(_)
                 | Kind::RetryConfiguration
@@ -421,6 +462,11 @@ impl EntityState {
                     if let Some(Round::Refresh(refresh)) = active {
                         return self.finish_refresh(refresh, &reply, generation);
                     }
+                    if let Some(round @ (Round::Activating(_) | Round::Candidate(_, Stage::End))) =
+                        active
+                    {
+                        return self.finish_activation(round, &reply, generation);
+                    }
                     // The InBuild peer cannot vote. Only a failure can settle
                     // a role attempt before the peer is rebuilt and refreshed.
                     return if matches!(
@@ -463,6 +509,7 @@ impl EntityState {
                         Round::Candidate(_, Stage::Catchup | Stage::Build | Stage::Deactivate)
                             | Round::Refresh(_)
                             | Round::Phase3(_)
+                            | Round::Candidate(_, Stage::Activate | Stage::End | Stage::Complete)
                     )
                 ) {
                     return stale();
@@ -471,8 +518,17 @@ impl EntityState {
                     work,
                     self,
                     &self.body.unit,
-                    !matches!(active, Some(Round::Phase3(_))),
+                    matches!(
+                        active,
+                        Some(
+                            Round::Candidate(_, Stage::Catchup | Stage::Build | Stage::Deactivate)
+                                | Round::Refresh(_)
+                        )
+                    ),
                 )
+            }
+            Kind::Activate { .. } | Kind::ActivateReply { .. } => {
+                self.activation_step(work, binding, generation)
             }
             Kind::CreateReplica { .. }
             | Kind::CreateReplicaReply { .. }

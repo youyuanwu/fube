@@ -201,7 +201,15 @@ enum Scenario {
     Promote,
     Build,
     Activate,
-    RecoverPair { redirect: bool },
+    RecoverPair(Recovery),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Recovery {
+    Redirect,
+    AfterCatchup,
+    Complete,
+    DelayedPhase2Reply,
 }
 
 async fn promote(
@@ -348,7 +356,7 @@ async fn singleton(scenario: Scenario) {
     let restart = scenario != Scenario::Fresh;
     let pair = matches!(
         scenario,
-        Scenario::Build | Scenario::Activate | Scenario::RecoverPair { .. }
+        Scenario::Build | Scenario::Activate | Scenario::RecoverPair(_)
     );
     let fixture = Fixture::new(if pair { 2 } else { 1 });
     let work = fixture.0.join("data");
@@ -389,7 +397,7 @@ async fn singleton(scenario: Scenario) {
         node_activated: true,
         fabric_upgrading: false,
     };
-    let store = Arc::new(if matches!(scenario, Scenario::RecoverPair { .. }) {
+    let store = Arc::new(if matches!(scenario, Scenario::RecoverPair(_)) {
         ra::RestartBinding {
             deployment: identity.deployment.clone(),
             local: local.clone(),
@@ -548,7 +556,7 @@ async fn singleton(scenario: Scenario) {
                 &fixture,
             )
             .await;
-            if matches!(scenario, Scenario::RecoverPair { .. }) {
+            if matches!(scenario, Scenario::RecoverPair(_)) {
                 return;
             }
         }

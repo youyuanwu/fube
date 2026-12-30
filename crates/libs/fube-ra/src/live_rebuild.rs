@@ -180,7 +180,22 @@ impl EntityState {
             }
             (Kind::Deactivate { .. }, Round::Confirmed(old)) => {
                 let request: Deactivate = from_slice(&work.bytes).map_err(invalid)?;
-                return if **old == request { replay() } else { stale() };
+                if **old == request {
+                    return replay();
+                }
+                if request.force
+                    || request.deactivation.epoch == old.deactivation.epoch
+                    || !Self::matches_new_history(
+                        old,
+                        &request.configuration,
+                        &request.deactivation,
+                    )
+                {
+                    return stale();
+                }
+                member.remote = request.configuration.replicas.0[0].clone();
+                member.history = request.deactivation.clone();
+                Round::Confirmed(Box::new(request))
             }
             (Kind::Deactivate { .. }, Round::Idle(build)) => {
                 let request: Deactivate = from_slice(&work.bytes).map_err(invalid)?;
@@ -212,13 +227,27 @@ impl EntityState {
                 member.intermediate = body.unit.current;
                 Round::Confirmed(Box::new(request))
             }
-            (Kind::DeactivateReply { .. }, Round::Candidate(intent, Stage::Deactivate)) => {
+            (
+                Kind::DeactivateReply { .. },
+                Round::Candidate(intent, Stage::Deactivate) | Round::Phase3(intent),
+            ) => {
                 let reply: DeactivateReply = from_slice(&work.bytes).map_err(invalid)?;
                 if reply.unit != body.unit
                     || reply.error != 0
                     || reply.replica != membership::identity(&member.remote)
                 {
                     return stale();
+                }
+                if matches!(active, Round::Phase3(_)) {
+                    // Both Deactivate replies carry only identity. Keep the old
+                    // history until the stable ActivateReply confirms the peer.
+                    return self.advance_pair(
+                        body,
+                        member,
+                        Round::Candidate(intent.clone(), Stage::Activate),
+                        generation,
+                        true,
+                    );
                 }
                 member.remote.state = Ready;
                 Round::Refresh(Box::new(Refresh {
