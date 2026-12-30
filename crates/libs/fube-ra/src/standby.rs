@@ -14,6 +14,11 @@ pub use delete::{StandbyDelete, StandbyDeleteStage};
 mod registration;
 use registration::Registration;
 pub use registration::StandbyRegistration;
+#[path = "standby_primary.rs"]
+mod primary;
+pub use primary::StandbyPrimaryAction;
+#[path = "standby_restart.rs"]
+mod restart;
 
 /// Local state after load fixup. InDrop uses a Dropped description, but is
 /// still an open FT and must retain its package and replica identity.
@@ -49,6 +54,8 @@ struct Standby {
     health: Option<OpeningHealthReport>,
     down_sent: bool,
     delete: delete::State,
+    restarting: bool,
+    primary: primary::State,
 }
 
 impl Standby {
@@ -63,6 +70,8 @@ impl Standby {
             health: None,
             down_sent: false,
             delete,
+            restarting: false,
+            primary: primary::State::default(),
         }
     }
 
@@ -395,6 +404,14 @@ impl StandbyDiscovery {
         }
         unit.body = unit.proposal();
         unit.reopen = Reopen::Opening;
+        if std::mem::take(&mut unit.restarting) {
+            unit.delete.reset_close_retry();
+            self.upload
+                .as_mut()
+                .expect("registered node")
+                .sent
+                .insert(id, None);
+        }
         self.try_start_upload(now);
         Ok(Disposition::Applied)
     }
@@ -590,6 +607,9 @@ impl StandbyDiscovery {
                 {
                     self.deferred_since = None;
                     for &id in &upload.pending {
+                        if self.units.get(&id).is_some_and(|u| u.restarting) {
+                            continue;
+                        }
                         upload.sent.entry(id).or_insert(None);
                     }
                 }

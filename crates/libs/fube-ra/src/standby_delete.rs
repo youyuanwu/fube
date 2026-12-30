@@ -119,6 +119,13 @@ impl State {
         });
     }
 
+    pub(super) fn reset_close_retry(&mut self) {
+        self.failures = 0;
+        if std::mem::take(&mut self.clear_on_commit) {
+            self.health = Some((HealthEvent::ClearCloseWarning, 0));
+        }
+    }
+
     pub(super) fn started(&self) -> bool {
         self.committed.is_some() || self.proposed.is_some()
     }
@@ -136,6 +143,17 @@ impl State {
 }
 
 impl Standby {
+    pub(super) fn close_body(&self) -> AddInstance {
+        let mut body = self.body.clone();
+        body.replica = Replica {
+            node: body.replica.node,
+            id: body.replica.id,
+            instance: body.replica.instance,
+            ..Replica::default()
+        };
+        body
+    }
+
     fn delete_update(&self) -> Option<StandbyDelete> {
         let stage = self.delete.proposed?;
         let mut body = if self.delete.activating() {
@@ -189,7 +207,7 @@ impl StandbyDiscovery {
             if info.service != unit.body.service {
                 return Err(Failure::Unsupported("StandBy service updates are gated"));
             }
-            if unit.delete.proposed.is_some() {
+            if unit.delete.proposed.is_some() || unit.restarting || unit.primary.busy() {
                 return Err(Failure::Capacity);
             }
             let sent = matches!(upload.sent.get(&id), Some(Some(_)));
@@ -336,10 +354,8 @@ impl StandbyDiscovery {
             unit.body = update.body;
             unit.delete.committed = Some(update.stage);
             unit.delete.proposed = None;
-            unit.delete.failures = 0;
-            if std::mem::take(&mut unit.delete.clear_on_commit) {
-                unit.delete.health = Some((HealthEvent::ClearCloseWarning, 0));
-            }
+            unit.delete.reset_close_retry();
+            unit.primary = primary::State::default();
             if !update.stage.closing() {
                 unit.registration.lost();
             }
@@ -422,19 +438,12 @@ impl StandbyDiscovery {
                 unit.delete.closing() && unit.registration.held() && unit.delete.proposed.is_none()
             })
             .map(|unit| {
-                let mut body = unit.body.clone();
-                body.replica = Replica {
-                    node: body.replica.node,
-                    id: body.replica.id,
-                    instance: body.replica.instance,
-                    ..Replica::default()
-                };
                 let flags = if unit.delete.committed == Some(StandbyDeleteStage::Drop) {
                     NativeProxyFlags::DROP
                 } else {
                     NativeProxyFlags::ABORT
                 };
-                (body, flags)
+                (unit.close_body(), flags)
             })
     }
 
@@ -443,11 +452,24 @@ impl StandbyDiscovery {
     }
 
     pub fn delete_close_reply(&mut self, reply: &CloseCompletion) -> Result<Disposition> {
+        self.close_reply(reply, false)
+    }
+
+    pub(super) fn close_reply(
+        &mut self,
+        reply: &CloseCompletion,
+        restart: bool,
+    ) -> Result<Disposition> {
         let Some(unit) = self.units.get_mut(&reply.unit.id.guid.0) else {
             return Ok(Disposition::IgnoredStale);
         };
         let local = &unit.body.replica;
-        if !unit.delete.closing()
+        let closing = if restart {
+            unit.restarting && matches!(unit.reopen, Reopen::Open)
+        } else {
+            unit.delete.closing()
+        };
+        if !closing
             || !unit.registration.held()
             || unit.delete.proposed.is_some()
             || reply.unit != unit.body.unit
@@ -465,12 +487,19 @@ impl StandbyDiscovery {
         });
         if reply.error == 0 {
             close.clear_on_commit = policy.clear(close.failures);
-            close.finish();
+            if restart {
+                unit.propose_restart();
+            } else {
+                close.finish();
+            }
             return Ok(Disposition::Applied);
         }
         let mut failures = close.failures;
         let action = policy.failure(&mut failures)?;
         close.failures = failures;
+        if matches!(action, Action::Drop) {
+            unit.restarting = false;
+        }
         if reply.error == APPLICATION_HOST_CRASH {
             unit.registration.lost();
         }

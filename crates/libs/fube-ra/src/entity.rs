@@ -61,7 +61,7 @@ pub use generation::{
 mod replica_upload;
 pub use replica_upload::{
     ActivationWork, InitialDiscovery, MixedDiscovery, ReplicaUploadStatus, StandbyDelete,
-    StandbyDeleteStage, StandbyDiscovery, StandbyLoad, StandbyRegistration,
+    StandbyDeleteStage, StandbyDiscovery, StandbyLoad, StandbyPrimaryAction, StandbyRegistration,
 };
 #[path = "admission.rs"]
 mod admission;

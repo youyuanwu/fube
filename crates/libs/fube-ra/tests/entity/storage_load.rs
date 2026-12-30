@@ -78,6 +78,10 @@ fn record(saved: StoredAggregate) -> Record {
     }
 }
 
+pub(super) async fn insert_persisted(store: &Store, id: u8) {
+    insert(store, record(persisted(id))).await;
+}
+
 async fn insert(store: &Store, row: Record) {
     store
         .submit(Request::Insert(row))

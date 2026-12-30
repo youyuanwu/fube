@@ -3,6 +3,7 @@ use super::*;
 use fube_ra_store::{Record, RecordId};
 
 mod delete;
+mod lifecycle;
 mod recovery;
 
 const TIMER: i64 = 150_000_000;

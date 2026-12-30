@@ -35,7 +35,7 @@ async fn write(store: &dyn KeyValueStore, request: Request) -> Result<()> {
     Ok(())
 }
 
-fn encode(
+pub(super) fn encode(
     body: &AddInstance,
     phase: Phase,
     mode: Option<CloseMode>,
@@ -172,6 +172,16 @@ fn fixup(
         ));
     }
     replica.up = false;
+    // A singleton interrupted during P/P promotion has no remote PC members.
+    // Keep the epoch fence, not the unfinished role transition.
+    if replica.previous_role == NativeReplicaRole::Primary
+        && replica.current_role == NativeReplicaRole::Primary
+        && body.unit.previous.data_loss == body.unit.current.data_loss
+        && body.unit.previous.configuration.checked_add(0x1_0000_0001)
+            == Some(body.unit.current.configuration)
+    {
+        replica.previous_role = NativeReplicaRole::None;
+    }
     replica.first_lsn = -1;
     replica.last_lsn = -1;
     replica.service_endpoint.clear();
