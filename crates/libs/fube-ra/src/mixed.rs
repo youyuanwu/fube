@@ -31,7 +31,12 @@ impl StandbyDiscovery {
     /// Attach before registration. The closed executor must have the same
     /// local incarnation and FM, with disjoint FT identities and store keys.
     pub fn with_volatile(self, executor: &mut Executor) -> Result<MixedDiscovery<'_>> {
-        if self.activation.is_some() || self.units.values().any(|u| u.rebuild.is_some()) {
+        if self.activation.is_some()
+            || self
+                .units
+                .values()
+                .any(|u| u.rebuild.is_some() || u.build.is_some())
+        {
             return Err(Failure::Admission(
                 "mixed startup requires unregistered singleton inventory",
             ));

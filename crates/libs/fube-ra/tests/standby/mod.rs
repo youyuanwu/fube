@@ -2,6 +2,7 @@
 use super::*;
 use fube_ra_store::{Record, RecordId};
 
+mod build;
 mod delete;
 mod lifecycle;
 mod rebuild;
@@ -288,6 +289,14 @@ async fn post_fixup(
     units: impl IntoIterator<Item = (AddInstance, StandbyLoad)>,
     timeout: Duration,
 ) -> (StandbyDiscovery, Store, Arc<Hooks>) {
+    post_fixup_at(&admission().local_node, units, timeout).await
+}
+
+async fn post_fixup_at(
+    local: &NodeInstance,
+    units: impl IntoIterator<Item = (AddInstance, StandbyLoad)>,
+    timeout: Duration,
+) -> (StandbyDiscovery, Store, Arc<Hooks>) {
     let hooks = Arc::new(Hooks::default());
     let store = Store::new(
         Controlled {
@@ -317,7 +326,7 @@ async fn post_fixup(
         records.push((key, unit, load));
     }
     let model = StandbyDiscovery::from_post_fixup(
-        &admission().local_node,
+        local,
         FmSession {
             source: admission().fm_source,
             generation: admission().generation,

@@ -1439,7 +1439,7 @@ pub(super) fn complete_removal(
     Ok(lifecycle::changed(state, effects, false))
 }
 
-fn matches_local(body: &AddInstance, event: &BuildCompletion) -> bool {
+pub(super) fn matches_local(body: &AddInstance, event: &BuildCompletion) -> bool {
     let mut local = event.local.clone();
     // RAP may refresh progress while retaining this exact invocation identity.
     local.first_lsn = body.replica.first_lsn;

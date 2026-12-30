@@ -55,7 +55,7 @@ impl State {
     }
 }
 
-fn valid_history(info: &ReplicaDeactivationInfo, current: Epoch) -> bool {
+pub(super) fn valid_history(info: &ReplicaDeactivationInfo, current: Epoch) -> bool {
     info.catchup_lsn >= 0
         && info.epoch != Epoch::default()
         && info.epoch.data_loss >= 0
@@ -69,7 +69,7 @@ pub(super) fn restore(body: &AddInstance, load: StandbyLoad) -> Result<Option<Bo
         && body.service.minimum == 1
         && local.current_role == Primary
         && local.previous_role == NativeReplicaRole::None
-        && !matches!(load, StandbyLoad::Rebuild { .. })
+        && matches!(load, StandbyLoad::StandBy | StandbyLoad::InDrop { .. })
     {
         return Ok(None);
     }
@@ -98,7 +98,9 @@ pub(super) fn restore(body: &AddInstance, load: StandbyLoad) -> Result<Option<Bo
             ReplicaDeactivationInfo { epoch, catchup_lsn }
         }
         StandbyLoad::InDrop { .. } => return Ok(None),
-        StandbyLoad::StandBy => return Err(Failure::Admission("missing rebuild history")),
+        StandbyLoad::StandBy | StandbyLoad::BuildPrimary { .. } => {
+            return Err(Failure::Admission("missing rebuild history"))
+        }
     };
     if !valid_history(&history, body.unit.current) {
         return Err(Failure::Admission("invalid persisted deactivation history"));

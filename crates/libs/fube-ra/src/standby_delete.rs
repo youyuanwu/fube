@@ -74,7 +74,9 @@ impl State {
     pub(super) fn restore(load: StandbyLoad) -> Self {
         Self {
             committed: match load {
-                StandbyLoad::StandBy | StandbyLoad::Rebuild { .. } => None,
+                StandbyLoad::StandBy
+                | StandbyLoad::Rebuild { .. }
+                | StandbyLoad::BuildPrimary { .. } => None,
                 StandbyLoad::InDrop {
                     local_deleted: true,
                 } => Some(StandbyDeleteStage::QueuedDelete),
@@ -212,6 +214,7 @@ impl StandbyDiscovery {
             if unit.delete.proposed.is_some()
                 || unit.restarting
                 || unit.primary.busy()
+                || unit.build.as_ref().is_some_and(|b| b.writing())
                 || unit.rebuild.as_ref().is_some_and(|r| r.writing())
             {
                 return Err(Failure::Capacity);
@@ -364,6 +367,7 @@ impl StandbyDiscovery {
             unit.delete.proposed = None;
             unit.delete.reset_close_retry();
             unit.primary = primary::State::default();
+            unit.build = None;
             unit.rebuild = None;
             if !update.stage.closing() {
                 unit.registration.lost();

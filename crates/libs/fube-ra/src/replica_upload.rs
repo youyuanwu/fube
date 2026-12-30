@@ -6,8 +6,8 @@ use std::collections::BTreeSet;
 #[path = "standby.rs"]
 mod standby;
 pub use standby::{
-    ActivationWork, MixedDiscovery, StandbyDelete, StandbyDeleteStage, StandbyDiscovery,
-    StandbyLoad, StandbyPrimaryAction, StandbyRebuildAction, StandbyRegistration,
+    ActivationWork, MixedDiscovery, StandbyBuildAction, StandbyDelete, StandbyDeleteStage,
+    StandbyDiscovery, StandbyLoad, StandbyPrimaryAction, StandbyRebuildAction, StandbyRegistration,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

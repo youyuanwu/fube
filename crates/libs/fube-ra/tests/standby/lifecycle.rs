@@ -193,7 +193,7 @@ async fn host_loss_and_uncertain_restart_do_not_publish_an_early_down_or_reopen(
     store.close().await.unwrap();
 }
 
-fn intent(open: &AddInstance) -> DoReconfiguration {
+pub(super) fn intent(open: &AddInstance) -> DoReconfiguration {
     let mut config = Configuration {
         unit: open.unit.clone(),
         service: open.service.clone(),
@@ -211,11 +211,14 @@ fn intent(open: &AddInstance) -> DoReconfiguration {
     }
 }
 
-fn promote(model: &mut StandbyDiscovery, request: &DoReconfiguration) -> Result<Disposition> {
+pub(super) fn promote(
+    model: &mut StandbyDiscovery,
+    request: &DoReconfiguration,
+) -> Result<Disposition> {
     model.reconfigure_primary(&admission().fm_source, &generation_header(7), request)
 }
 
-async fn advance(model: &mut StandbyDiscovery) -> StandbyPrimaryAction {
+pub(super) async fn advance(model: &mut StandbyDiscovery) -> StandbyPrimaryAction {
     assert!(model.primary_action(ID).is_none());
     assert_eq!(model.primary_updates().collect::<Vec<_>>(), [ID]);
     model
@@ -228,7 +231,7 @@ async fn advance(model: &mut StandbyDiscovery) -> StandbyPrimaryAction {
     model.primary_action(ID).unwrap()
 }
 
-fn completion(action: &StandbyPrimaryAction) -> ConfigurationCompletion {
+pub(super) fn completion(action: &StandbyPrimaryAction) -> ConfigurationCompletion {
     let (unit, local, replicas, flags) = match action {
         GetStatus(body) => (
             body.unit.clone(),

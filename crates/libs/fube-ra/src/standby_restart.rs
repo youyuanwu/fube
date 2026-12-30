@@ -47,6 +47,7 @@ impl StandbyDiscovery {
             return Ok(Disposition::IgnoredPending);
         }
         if unit.primary.writing()
+            || unit.build.as_ref().is_some_and(|b| b.writing())
             || unit.rebuild.as_ref().is_some_and(|r| r.writing())
             || local.instance == i64::MAX
         {
@@ -55,6 +56,9 @@ impl StandbyDiscovery {
         // StartClose(Restart) is memory-only: no InDrop or deleted marker.
         unit.restarting = true;
         unit.primary = primary::State::default();
+        if let Some(build) = &mut unit.build {
+            build.restart();
+        }
         if let Some(rebuild) = &mut unit.rebuild {
             rebuild.restart();
         }

@@ -1,4 +1,4 @@
-//! Persisted singleton P/P promotion: Test.StateMachine.Reconfiguration.cpp:131-145
+//! Persisted single-member P/P promotion: Test.StateMachine.Reconfiguration.cpp:131-145
 //! and FailoverUnit::UpdateLocalStateOnPhase2Catchup.
 use super::*;
 use fubst::serde::ObjectArray;
@@ -28,6 +28,15 @@ struct Proposal {
     write: PendingWrite,
 }
 
+impl Proposal {
+    fn history(&self) -> Option<ReplicaDeactivationInfo> {
+        (self.stage == Stage::End).then_some(ReplicaDeactivationInfo {
+            epoch: self.body.unit.current,
+            catchup_lsn: self.body.replica.last_lsn,
+        })
+    }
+}
+
 #[derive(Default)]
 pub(super) struct State {
     stage: Stage,
@@ -36,6 +45,10 @@ pub(super) struct State {
 }
 
 impl State {
+    pub(super) fn complete(&self) -> bool {
+        self.stage == Stage::Complete
+    }
+
     pub(super) fn busy(&self) -> bool {
         self.writing() || !matches!(self.stage, Stage::StandBy | Stage::Complete)
     }
@@ -105,7 +118,7 @@ impl StandbyDiscovery {
         if ft.primary.stage != Stage::StandBy
             || request.phase0_duration != i64::MAX
             || config.unit != expected
-            || config.unit.target != 1
+            || (config.unit.target != 1 && ft.build.is_none())
             || config.unit.minimum != 1
             || config.unit.consistency.kind != NativePartitionKind::Singleton
             || config.service.partitions != 1
@@ -254,7 +267,16 @@ impl StandbyDiscovery {
             .ok_or(Failure::Admission("no pending Primary update"))?;
         let record = Record {
             key: ft.key.clone(),
-            value: storage_load::encode(&update.body, Phase::Ready, None, false)?,
+            value: if let Some(build) = &ft.build {
+                storage_load::encode_build(
+                    &update.body,
+                    Phase::Ready,
+                    update.history().as_ref().unwrap_or(&build.history),
+                    None,
+                )?
+            } else {
+                storage_load::encode(&update.body, Phase::Ready, None, false)?
+            },
         };
         update.write.submit(&*self.store, record)
     }
@@ -272,6 +294,9 @@ impl StandbyDiscovery {
             other => return Ok(other),
         }
         let update = ft.primary.pending.take().unwrap();
+        if let (Some(build), Some(history)) = (&mut ft.build, update.history()) {
+            build.history = history;
+        }
         ft.body = update.body;
         ft.primary.stage = update.stage;
         if update.stage == Stage::Status {

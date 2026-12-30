@@ -368,7 +368,10 @@ fn completion(action: &Work) -> OpenCompletion {
     result
 }
 
-async fn built(model: &mut StandbyDiscovery, request: &CreateReplica) -> CreateReplicaReply {
+pub(super) async fn built(
+    model: &mut StandbyDiscovery,
+    request: &CreateReplica,
+) -> CreateReplicaReply {
     assert_eq!(submit(model, request), Ok(Disposition::Applied));
     let change = commit_action(model).await;
     let result = completion(&change);

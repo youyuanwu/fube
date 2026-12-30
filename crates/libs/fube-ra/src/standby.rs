@@ -17,6 +17,9 @@ pub use registration::StandbyRegistration;
 #[path = "standby_primary.rs"]
 mod primary;
 pub use primary::StandbyPrimaryAction;
+#[path = "standby_build.rs"]
+mod build;
+pub use build::StandbyBuildAction;
 #[path = "standby_rebuild.rs"]
 mod rebuild;
 #[path = "standby_restart.rs"]
@@ -28,6 +31,11 @@ pub use rebuild::StandbyRebuildAction;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StandbyLoad {
     StandBy,
+    /// Sole active member of a persisted 2/1 service, before an Idle build.
+    BuildPrimary {
+        epoch: Epoch,
+        catchup_lsn: i64,
+    },
     /// Local 2/1 Idle or Secondary. No peer session is restored.
     Rebuild {
         epoch: Epoch,
@@ -118,6 +126,7 @@ struct Standby {
     delete: delete::State,
     restarting: bool,
     primary: primary::State,
+    build: Option<Box<build::State>>,
     rebuild: Option<Box<rebuild::State>>,
 }
 
@@ -135,6 +144,7 @@ impl Standby {
             delete,
             restarting: false,
             primary: primary::State::default(),
+            build: None,
             rebuild: None,
         }
     }
@@ -237,11 +247,12 @@ impl StandbyDiscovery {
                 return Err(Failure::Capacity);
             }
             let expected = match load {
-                StandbyLoad::StandBy | StandbyLoad::Rebuild { .. } => NativeReplicaState::StandBy,
+                StandbyLoad::StandBy
+                | StandbyLoad::Rebuild { .. }
+                | StandbyLoad::BuildPrimary { .. } => NativeReplicaState::StandBy,
                 StandbyLoad::InDrop { .. } => NativeReplicaState::Dropped,
             };
             let id = body.unit.id.guid.0;
-            let rebuild = rebuild::restore(&body, load)?;
             let replica = &mut body.replica;
             if id == FM_SERVICE_ID
                 || body.unit.id != body.unit.consistency.id
@@ -292,7 +303,13 @@ impl StandbyDiscovery {
                 });
             }
             let mut ft = Standby::restored(key, body, delete::State::restore(load));
-            ft.rebuild = rebuild;
+            if ft.body.service.target == 2
+                && ft.body.replica.current_role == NativeReplicaRole::Primary
+            {
+                ft.build = build::restore(&ft.body, load)?;
+            } else {
+                ft.rebuild = rebuild::restore(&ft.body, load)?;
+            }
             units.insert(id, ft);
         }
         registration.any_replica_found = !units.is_empty();

@@ -1,7 +1,7 @@
 //! LocalStorageInitializer and UpdateStateOnLFUMLoad for Fube's local
 //! aggregate, not a native database importer or a live executor restart.
 use super::*;
-use fubst::serde::{from_slice_with_budget, Inline};
+use fubst::serde::{from_slice_with_budget, Inline, ObjectArray};
 
 #[path = "restart.rs"]
 mod restart;
@@ -12,11 +12,42 @@ enum Fixed {
 }
 
 const REBUILD_FORMAT: u32 = 3;
+const BUILD_FORMAT: u32 = 4;
 
 #[derive(Serialize, Deserialize)]
 struct RebuildRecord<T> {
     base: Inline<Stored<T>>,
     history: ReplicaDeactivationInfo,
+}
+
+#[derive(Serialize, Deserialize)]
+struct BuildRecord<T> {
+    base: Inline<Stored<T>>,
+    history: ReplicaDeactivationInfo,
+    idles: ObjectArray<Vec<Replica>>,
+}
+
+fn build_record(
+    mut base: Stored<&AddInstance>,
+    history: &ReplicaDeactivationInfo,
+    idle: Option<&Replica>,
+) -> Result<Vec<u8>> {
+    base.format = BUILD_FORMAT;
+    to_vec(&BuildRecord {
+        base: Inline(base),
+        history: history.clone(),
+        idles: ObjectArray(idle.into_iter().cloned().collect()),
+    })
+    .map_err(|_| Failure::Capacity)
+}
+
+pub(super) fn encode_build(
+    body: &AddInstance,
+    phase: Phase,
+    history: &ReplicaDeactivationInfo,
+    idle: Option<&Replica>,
+) -> Result<Vec<u8>> {
+    build_record(stored(body, phase, None, false), history, idle)
 }
 
 fn stored(
@@ -91,6 +122,9 @@ pub(super) fn encode(
     let base = stored(body, phase, mode, deleted);
     if phase == Phase::Closing && body.service.persisted && body.unit.target == 2 {
         // A committed InDrop can only resume disposal, never rebuild.
+        if body.replica.current_role == NativeReplicaRole::Primary {
+            return build_record(base, &ReplicaDeactivationInfo::default(), None);
+        }
         return rebuild_record(base, ReplicaDeactivationInfo::default());
     }
     to_vec(&base).map_err(|_| Failure::Capacity)
@@ -129,6 +163,32 @@ fn fixup(
         REBUILD_FORMAT => {
             let decoded: RebuildRecord<AddInstance> =
                 from_slice_with_budget(&record.value, &mut charge).map_err(invalid)?;
+            if decoded.base.0.body.replica.current_role == NativeReplicaRole::Primary {
+                return Err(Failure::Admission("Primary in destination record"));
+            }
+            let canonical = to_vec(&decoded);
+            (decoded.base.0, Some(decoded.history), canonical)
+        }
+        BUILD_FORMAT => {
+            let decoded: BuildRecord<AddInstance> =
+                from_slice_with_budget(&record.value, &mut charge).map_err(invalid)?;
+            let base = &decoded.base.0;
+            if base.body.replica.current_role != NativeReplicaRole::Primary
+                || decoded.idles.0.len() > 1
+                || decoded.idles.0.iter().any(|idle| {
+                    base.phase != Phase::Ready as i64
+                        || base.body.replica.state != NativeReplicaState::Ready
+                        || !base.body.replica.up
+                        || base.body.replica.previous_role != NativeReplicaRole::None
+                        || !build::valid_idle(&base.body, idle)
+                        || (idle.state != NativeReplicaState::InBuild
+                            && idle.replication_endpoint.is_empty())
+                })
+            {
+                return Err(Failure::Admission("invalid persisted Primary or Idle"));
+            }
+            // UpdateStateOnLocalReplicaDown clears remote Idles. Never
+            // recreate a RAP session or a reply from a prior Node's row.
             let canonical = to_vec(&decoded);
             (decoded.base.0, Some(decoded.history), canonical)
         }
@@ -202,7 +262,7 @@ fn fixup(
     if !valid {
         return Err(Failure::Admission("inconsistent stored lifecycle"));
     }
-    if saved.format == REBUILD_FORMAT
+    if saved.format != ENTITY_FORMAT
         && (!body.service.persisted
             || body.service.target != 2
             || phase == Phase::Closed
@@ -230,8 +290,7 @@ fn fixup(
             },
         ));
     }
-    let peer = saved.format == REBUILD_FORMAT;
-    let target = if peer { 2 } else { 1 };
+    let target = if saved.format == ENTITY_FORMAT { 1 } else { 2 };
     if body.unit.target != target
         || body.service.target != target
         || body.unit.minimum != 1
@@ -245,8 +304,7 @@ fn fixup(
     replica.up = false;
     // A singleton interrupted during P/P promotion has no remote PC members.
     // Keep the epoch fence, not the unfinished role transition.
-    if !peer
-        && replica.previous_role == NativeReplicaRole::Primary
+    if replica.previous_role == NativeReplicaRole::Primary
         && replica.current_role == NativeReplicaRole::Primary
         && body.unit.previous.data_loss == body.unit.current.data_loss
         && body.unit.previous.configuration.checked_add(0x1_0000_0001)
@@ -275,7 +333,13 @@ fn fixup(
         }
         _ => {
             replica.state = NativeReplicaState::StandBy;
-            if let Some(history) = history {
+            if saved.format == BUILD_FORMAT {
+                let history = history.expect("build history");
+                StandbyLoad::BuildPrimary {
+                    epoch: history.epoch,
+                    catchup_lsn: history.catchup_lsn,
+                }
+            } else if let Some(history) = history {
                 StandbyLoad::Rebuild {
                     epoch: history.epoch,
                     catchup_lsn: history.catchup_lsn,
@@ -357,6 +421,12 @@ impl StandbyDiscovery {
             let value = match load {
                 Fixed::Closed { deleted } => encode(&body, Phase::Closed, None, deleted)?,
                 Fixed::Open(StandbyLoad::StandBy) => encode(&body, Phase::Ready, None, false)?,
+                Fixed::Open(StandbyLoad::BuildPrimary { epoch, catchup_lsn }) => encode_build(
+                    &body,
+                    Phase::Ready,
+                    &ReplicaDeactivationInfo { epoch, catchup_lsn },
+                    None,
+                )?,
                 Fixed::Open(StandbyLoad::Rebuild { epoch, catchup_lsn }) => encode_rebuild(
                     &body,
                     Phase::Ready,
@@ -411,6 +481,12 @@ impl StandbyDiscovery {
 
     /// Persist the next instance in the same aggregate format as `load`.
     pub fn submit_stored_reopen(&mut self, id: EntityId) -> Result<store::Operation> {
+        if let Some(build) = self.units.get(&id).and_then(|ft| ft.build.as_ref()) {
+            let history = build.history.clone();
+            return self.submit_reopen(id, |body| {
+                encode_build(body, Phase::Opening, &history, None)
+            });
+        }
         let history = self.rebuild_history(id).cloned();
         self.submit_reopen(id, |body| match history {
             Some(info) => encode_rebuild(body, Phase::Opening, &info),
