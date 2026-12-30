@@ -5,6 +5,115 @@ use NativeReplicaRole::{Idle, Primary, Secondary};
 use NativeReplicaState::{InBuild, Ready, StandBy as StandByState};
 use StandbyPrimaryAction as Work;
 
+fn valid_recovery_peer(saved: &Replica, peer: &Replica) -> bool {
+    peer.node.id == saved.node.id
+        && peer.node.instance >= saved.node.instance
+        && peer.id == saved.id
+        && peer.instance > saved.instance
+        && peer.version == saved.version
+        && peer.up
+        && peer.state == StandByState
+        && peer.service_endpoint.is_empty()
+        && !peer.replication_endpoint.is_empty()
+        && (peer.first_lsn, peer.last_lsn) == (-1, -1)
+}
+
+fn recovered_member(view: &View) -> Result<&EntityState> {
+    if !view.accepting
+        || !view.node.activation.activated
+        || !view.activation_seeded
+        || !view.peers.is_empty()
+        || view.stats.outstanding != 0
+        || view.entities.len() != 1
+    {
+        return Err(Failure::Admission("expected an unbound recovered owner"));
+    }
+    view.entities
+        .values()
+        .next()
+        .filter(|s| !s.fenced)
+        .and_then(|s| s.committed.as_deref())
+        .filter(|s| {
+            s.phase == Phase::Ready
+                && s.runtime.is_some()
+                && s.usage.is_some()
+                && s.body.unit.previous == Epoch::default()
+                && s.primary_deactivation.is_some()
+                && s.peer_creation.is_none()
+                && s.reconfiguration.is_none()
+                && s.intermediate_configuration.is_none()
+        })
+        .ok_or(Failure::Admission("expected a reopened configured replica"))
+}
+
+fn matches_recovered_member(saved: &Replica, peer: &Replica) -> bool {
+    saved.up
+        && saved.node.instance != 0
+        && saved.instance >= 0
+        && saved.state == Ready
+        && saved.previous_role == NativeReplicaRole::None
+        && saved.service_endpoint.is_empty()
+        && saved.replication_endpoint.is_empty()
+        && (saved.first_lsn, saved.last_lsn) == (-1, -1)
+        && peer.node.instance > saved.node.instance
+        && peer.previous_role == NativeReplicaRole::None
+        && peer.current_role == saved.current_role
+        && valid_recovery_peer(saved, peer)
+}
+
+impl Executor {
+    /// Trusted composition supplies the authenticated source separately from
+    /// its ordinary-FM inventory. This binds only the local Node route, never
+    /// the peer's endpoint, progress, or a new configuration.
+    pub fn bind_persisted_recovery_peer(
+        &self,
+        source: &NodeInstance,
+        inventory: &LfumInventory,
+    ) -> Result<()> {
+        let mut view = lock(&self.shared.view);
+        let state = recovered_member(&view)?;
+        let local = &state.body.replica;
+        let saved = state
+            .persisted_membership()
+            .and_then(|c| c.replicas.0.iter().find(|r| r.node != local.node))
+            .ok_or(Failure::Admission("missing stable persisted membership"))?;
+        let [unit] = inventory.units.0.as_slice() else {
+            return Err(Failure::Admission("expected one recovered FT"));
+        };
+        let [a, b] = unit.replicas.0.as_slice() else {
+            return Err(Failure::Admission("expected a paired StandBy report"));
+        };
+        let (peer, old_local) = if a.description.node == *source {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        if !self.shared.settings.persisted_pair
+            || inventory.owner != Owner::Fm
+            || inventory.source != self.shared.fm_authority.source()
+            || inventory.source.id == source.id
+            || inventory.generation != view.generations.receive
+            || !inventory.any_replica_found
+            || unit.report_from_primary
+            || unit.local_deleted
+            || unit.unit != state.body.unit
+            || unit.service != state.body.service
+            || unit.intermediate != Epoch::default()
+            || peer.intermediate_role != NativeReplicaRole::None
+            || old_local.intermediate_role != NativeReplicaRole::None
+            || peer.description.node != *source
+            || !matches_recovered_member(saved, &peer.description)
+            || !matches_recovered_member(&old_local.description, local)
+            || to_vec(unit).map_err(|_| Failure::Capacity)?.len()
+                > self.shared.settings.max_command_bytes
+        {
+            return Err(Failure::Admission("inconsistent persisted recovery pair"));
+        }
+        view.peers.push(source.clone());
+        Ok(())
+    }
+}
+
 impl StandbyDiscovery {
     /// Bind an independently authenticated peer's fresh StandBy description.
     /// Never use the remote description in a saved ReplicaUp as a route.
@@ -48,16 +157,7 @@ impl StandbyDiscovery {
             || ft.primary.peer.is_some()
             || ft.rebuild.is_some()
             || ft.body.replica.state != StandByState
-            || peer.node.id != saved.node.id
-            || peer.node.instance < saved.node.instance
-            || peer.id != saved.id
-            || peer.instance <= saved.instance
-            || peer.version != saved.version
-            || !peer.up
-            || peer.state != StandByState
-            || !peer.service_endpoint.is_empty()
-            || peer.replication_endpoint.is_empty()
-            || (peer.first_lsn, peer.last_lsn) != (-1, -1)
+            || !valid_recovery_peer(saved, &peer)
             || to_vec(&peer).map_err(|_| Failure::Capacity)?.len() > self.settings.max_command_bytes
         {
             return Err(Failure::Admission("invalid recovered peer lifetime"));

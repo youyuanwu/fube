@@ -410,6 +410,11 @@ impl Executor {
         if !view.accepting {
             return Err(Failure::Closed);
         }
+        if self.shared.settings.persisted_pair {
+            return Err(Failure::Unsupported(
+                "persisted recovery requires both owners",
+            ));
+        }
         if replacement.id != previous.id || replacement.instance <= previous.instance {
             return Err(Failure::Admission(
                 "peer replacement must advance the exact Node incarnation",

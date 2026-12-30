@@ -544,7 +544,7 @@ impl Activation {
         self.predecessor_package.is_some()
     }
     pub fn check_persisted_retirement(&self) -> LocalResult<()> {
-        if self.profile() != Profile::PersistedStatefulPrimaryLifecycle || !self.retired() {
+        if !self.profile().persisted() || !self.retired() {
             return Err(LocalError::Busy);
         }
         self.persisted_work

@@ -27,6 +27,11 @@ async fn admitted_secondary_receives_new_commits_without_serving_writes() {
     singleton(Scenario::Activate).await;
 }
 
+#[tokio::test]
+async fn killed_pair_recovers_both_stores_without_restoring_peer_authority() {
+    singleton(Scenario::RecoverPair).await;
+}
+
 async fn activate(
     primary: &mut Node,
     destination: &mut Node,
@@ -34,7 +39,7 @@ async fn activate(
     header: &GenerationHeader,
     ready: AddReplicaReply,
     diagnostics: &str,
-) {
+) -> i64 {
     let [from_fm, from_primary] = ingress;
     let id = ready.unit.id.guid.0;
     let source = primary.snapshot(id).committed.unwrap();
@@ -169,6 +174,7 @@ async fn activate(
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     response(diagnostics, "POST", "large/10", 503).await;
+    commit
 }
 
 pub(super) async fn build(
@@ -177,8 +183,10 @@ pub(super) async fn build(
     header: &GenerationHeader,
     id: ra::EntityId,
     gate: &RefuseOnce,
-    admit: bool,
+    scenario: &Scenario,
+    primary_fixture: &Fixture,
 ) {
+    let admit = *scenario != Scenario::Build;
     let fixture = Fixture::new(2);
     let work = fixture.0.join("data");
     let db = fixture.0.join("ra.sqlite");
@@ -186,11 +194,20 @@ pub(super) async fn build(
         deployment: "local".into(),
         node: "node2".into(),
     };
-    let store = Arc::new(
+    let store = Arc::new(if *scenario == Scenario::RecoverPair {
+        ra::RestartBinding {
+            deployment: identity.deployment.clone(),
+            local: idle().node,
+            fm: primary.fm_session(),
+        }
+        .create_new(&db, Default::default())
+        .await
+        .unwrap()
+    } else {
         Store::create_new(&db, identity.clone(), Default::default())
             .await
-            .unwrap(),
-    );
+            .unwrap()
+    });
     let mut options = Options::new(fixture.0.clone());
     options.profile = Profile::PersistedStatefulPair;
     options.service_package_version_instance = Some(1);
@@ -356,7 +373,7 @@ pub(super) async fn build(
     response(diagnostics, "POST", "large/9", 503).await;
     response(diagnostics, "GET", "service", 503).await;
     if admit {
-        activate(
+        let commit = activate(
             primary,
             &mut destination,
             [&from_fm, &from_primary],
@@ -365,6 +382,16 @@ pub(super) async fn build(
             diagnostics,
         )
         .await;
+        if *scenario == Scenario::RecoverPair {
+            crash::recover_pair(
+                (primary, &gate.inner, primary_fixture),
+                (&mut destination, &store, &fixture),
+                id,
+                commit,
+            )
+            .await;
+            return;
+        }
     }
     destination.close(partition, ra::CloseMode::Close).unwrap();
     drive_until(&mut destination, |n| {

@@ -201,6 +201,7 @@ enum Scenario {
     Promote,
     Build,
     Activate,
+    RecoverPair,
 }
 
 async fn promote(
@@ -345,7 +346,10 @@ async fn promote(
 
 async fn singleton(scenario: Scenario) {
     let restart = scenario != Scenario::Fresh;
-    let pair = matches!(scenario, Scenario::Build | Scenario::Activate);
+    let pair = matches!(
+        scenario,
+        Scenario::Build | Scenario::Activate | Scenario::RecoverPair
+    );
     let fixture = Fixture::new(if pair { 2 } else { 1 });
     let work = fixture.0.join("data");
     let db = fixture.0.join("ra.sqlite");
@@ -353,11 +357,6 @@ async fn singleton(scenario: Scenario) {
         deployment: "local".into(),
         node: "node1".into(),
     };
-    let store = Arc::new(
-        Store::create_new(&db, identity.clone(), Default::default())
-            .await
-            .unwrap(),
-    );
     let mut options = Options::new(fixture.0.clone());
     if pair {
         options.profile = Profile::PersistedStatefulPair;
@@ -390,6 +389,20 @@ async fn singleton(scenario: Scenario) {
         node_activated: true,
         fabric_upgrading: false,
     };
+    let store = Arc::new(if scenario == Scenario::RecoverPair {
+        ra::RestartBinding {
+            deployment: identity.deployment.clone(),
+            local: local.clone(),
+            fm: fm.clone(),
+        }
+        .create_new(&db, Default::default())
+        .await
+        .unwrap()
+    } else {
+        Store::create_new(&db, identity.clone(), Default::default())
+            .await
+            .unwrap()
+    });
     let store_gate = Arc::new(RefuseOnce {
         inner: store.clone(),
         armed: AtomicBool::new(false),
@@ -531,9 +544,13 @@ async fn singleton(scenario: Scenario) {
                 &header,
                 id,
                 &store_gate,
-                scenario == Scenario::Activate,
+                &scenario,
+                &fixture,
             )
             .await;
+            if scenario == Scenario::RecoverPair {
+                return;
+            }
         }
     }
 

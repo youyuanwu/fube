@@ -404,6 +404,17 @@ pub(super) fn complete(
         body.replica.service_endpoint = event.replica.service_endpoint;
         body.replica.replication_endpoint = event.replica.replication_endpoint;
     });
+    if reopen && state.persisted_membership().is_some() {
+        let local = &state.body.replica;
+        let configuration = state.configuration.as_mut().expect("paired reopen");
+        let member = configuration
+            .replicas
+            .0
+            .iter_mut()
+            .find(|r| r.node == local.node)
+            .ok_or(Failure::Admission("missing local persisted member"))?;
+        *member = local.clone();
+    }
     if retry.clear(state.open_failures) {
         effects.push(health(
             HealthEvent::ClearOpenWarning,

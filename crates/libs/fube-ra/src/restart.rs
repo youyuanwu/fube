@@ -31,8 +31,6 @@ impl SavedNode {
 }
 
 impl RestartBinding {
-    /// The predecessor's committed Down StandBy is a fence, not a source of
-    /// authority. Accept only its exact fixed record on the new incarnation.
     pub async fn open_persisted_singleton(
         &self,
         path: impl AsRef<Path>,
@@ -41,23 +39,50 @@ impl RestartBinding {
         node: NodeDescription,
         settings: Settings,
     ) -> Result<(store::Store, PersistedReopen)> {
-        if !settings.persisted_local_primary
-            || settings.persisted_pair
-            || settings.max_entities != 1
-            || !previous.down_standby()
-            || previous.usage.is_some()
-            || !valid_persisted_primary(&previous.body)
-            || previous.body.replica.node != self.local
-            || previous.body.replica.previous_role != NativeReplicaRole::None
-        {
+        if !settings.persisted_local_primary || settings.persisted_pair {
             return Err(Failure::Unsupported(
                 "expected a retired persisted singleton",
             ));
         }
+        self.open_persisted_replica(path, previous, now_ticks, node, settings)
+            .await
+    }
+
+    /// The predecessor's committed Down StandBy is a fence, not a source of
+    /// authority. Accept only its exact fixed record on the new incarnation.
+    pub async fn open_persisted_replica(
+        &self,
+        path: impl AsRef<Path>,
+        previous: &EntityState,
+        now_ticks: u64,
+        node: NodeDescription,
+        settings: Settings,
+    ) -> Result<(store::Store, PersistedReopen)> {
+        if settings.max_entities != 1
+            || !previous.down_standby()
+            || previous.usage.is_some()
+            || previous.body.replica.node != self.local
+            || previous.body.replica.previous_role != NativeReplicaRole::None
+        {
+            return Err(Failure::Unsupported("expected a retired persisted replica"));
+        }
+        let value = if settings.persisted_local_primary && valid_persisted_primary(&previous.body) {
+            encode_entity(previous)?
+        } else if settings.persisted_pair
+            && valid_persisted_open(&previous.body, 2)
+            && previous.persisted_membership().is_some()
+            && previous.intermediate_configuration.is_none()
+        {
+            encode_live_pair(previous)?
+        } else {
+            return Err(Failure::Unsupported(
+                "expected a singleton or stable persisted pair",
+            ));
+        };
         let id = previous.body.unit.id.guid.0;
         let expected = Record {
             key: entity_key(id),
-            value: encode_entity(previous)?,
+            value,
         };
         let (store, discovery) = self
             .open_inventory(
@@ -105,7 +130,7 @@ impl PersistedReopen {
         ack: &NodeUpAck,
     ) -> Result<()> {
         if !ack.activated || self.discovery.node_up_ack(source, header, ack, 0)? != [self.id] {
-            return Err(Failure::Admission("expected activated singleton NodeUpAck"));
+            return Err(Failure::Admission("expected activated persisted NodeUpAck"));
         }
         Ok(())
     }
@@ -154,6 +179,20 @@ impl PersistedReopen {
         state.open_token = admission.local_node.instance;
         state.fm_primary = false;
         state.primary_deactivation = None;
+        if let Some(member) = &model.units[&self.id].membership {
+            // The saved peer is configuration history, never a live creation
+            // owner. Both members retain the last Primary's catch-up history.
+            let mut replicas = vec![body.replica.clone(), member.remote.clone()];
+            if body.replica.current_role == NativeReplicaRole::Secondary {
+                replicas.swap(0, 1);
+            }
+            state.configuration = Some(Configuration {
+                unit: body.unit.clone(),
+                service: body.service.clone(),
+                replicas: ObjectArray(replicas),
+            });
+            state.primary_deactivation = Some((member.history.epoch, member.history.catchup_lsn));
+        }
         lock(&executor.shared.view).entities.insert(
             self.id,
             Snapshot {

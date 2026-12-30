@@ -10,6 +10,27 @@ pub struct PersistedStartup {
 }
 
 impl Node {
+    /// The caller authenticates the peer and its fresh inventory independently.
+    /// Binding does not promote, rebuild, or change the persisted CC.
+    pub fn bind_persisted_recovery_peer(
+        &mut self,
+        source: &NodeInstance,
+        inventory: &ra::LfumInventory,
+    ) -> Result<()> {
+        if !self.persisted_pair() || !self.activation.is_persisted_successor() {
+            return Err(Error::Unsupported);
+        }
+        if !self.live.load(Ordering::SeqCst)
+            || !self.execution_quiescent()
+            || self.last_error.is_some()
+            || !self.activation.poll_registration()?
+        {
+            return Err(Error::Busy);
+        }
+        self.ra.bind_persisted_recovery_peer(source, inventory)?;
+        Ok(())
+    }
+
     /// After explicit Hosting teardown, executor shutdown and store close,
     /// reserve the next incarnation for the same service and surviving FM.
     pub async fn prepare_persisted_restart(
@@ -20,7 +41,7 @@ impl Node {
         description: NodeDescription,
         mut settings: ra::Settings,
     ) -> Result<(PersistedStartup, Store)> {
-        if self.activation.profile() != h::local::Profile::PersistedStatefulPrimaryLifecycle
+        if !self.activation.profile().persisted()
             || binding.local != self.admission.local_node
             || binding.fm.source != self.fm_session().source
             || binding
@@ -49,7 +70,7 @@ impl Node {
             .ok_or(Error::Busy)?;
         Self::limit_settings(&mut settings, self.activation.profile());
         let (store, reopen) = binding
-            .open_persisted_singleton(path, &down, now_ticks, description, settings)
+            .open_persisted_replica(path, &down, now_ticks, description, settings)
             .await?;
         let activation = match self
             .activation

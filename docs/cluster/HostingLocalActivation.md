@@ -309,7 +309,21 @@ by the Primary remains an InBuild Idle at the destination until explicit
 same owned runtime changes role to ActiveSecondary without another Open or
 copy. The fixture checks the replicated value through local diagnostics;
 the Secondary publishes no service endpoint and cannot accept writes.
-This profile does not enable live removal, replacement or automatic recovery.
+This profile does not enable live removal or automatic recovery.
+
+### Persisted pair host replacement
+
+After stable P/S admission, [R8g](RustRaPort.md#r8g-configured-pair-app-host-crashes)
+uses the [singleton teardown and restart sequence](#persisted-singleton-host-replacement)
+independently on each Node. Both original stores must have been created
+with their own `RestartBinding`. A replacement opens only its own directory,
+as StandBy, with no peer binding. Do not call `bind_peer` with saved metadata.
+
+After both reopens, call `Node::bind_persisted_recovery_peer` on each side
+with the other Node's independently verified incarnation and matching
+ordinary-FM inventory. This checks the local host registration and binds
+one route. It does not restore an IPC session, promote a Primary or resume
+replication. The supervising processes must survive both app-host losses.
 
 ### FM-authorized fresh Primary
 

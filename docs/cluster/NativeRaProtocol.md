@@ -70,7 +70,10 @@ uses the ordinary FM `DoReconfiguration` and reply codecs to promote
 that reopened singleton without a peer election.
 [R8f](RustRaPort.md#r8f-singleton-app-host-crash) reuses the ordinary
 `NodeUpAck` and `StatefulServiceReopen` boundaries for a fenced singleton
-app-host replacement. It does not enable deployed persisted startup.
+app-host replacement. [R8g](RustRaPort.md#r8g-configured-pair-app-host-crashes)
+applies this separately to both members of a stable 2/1 pair. The fixture
+uses ordinary-FM LFUM evidence for local peer binding, not a new peer
+message or deployed persisted startup.
 The [same-Primary configuration increment](MinimalFmCluster.md#same-primary-active-configuration-stage-5-increment)
 adds DoReconfiguration/Reply and peer Activate/Reply, including inherited
 configuration bodies, exact actors/generation/priority and action dispatch.
