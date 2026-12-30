@@ -206,17 +206,30 @@ enum Scenario {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Recovery {
-    InterruptedProgress,
-    InterruptedIdle,
-    InterruptedCopy,
-    InterruptedCopyRedirectBack,
-    InterruptedConfirm,
-    InterruptedConfirmThenProgress,
-    Redirect,
-    RedirectBack,
+    Rounds(&'static [Stop]),
+    AdmissionEnd,
     AfterCatchup,
     Complete,
     DelayedPhase2Reply,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Stop {
+    Redirect,
+    Progress,
+    Opening,
+    Idle,
+    Build,
+    Copy,
+    Confirm,
+    Refresh,
+    Phase3,
+    Deactivated,
+    Activate,
+    Secondary,
+    Activated,
+    End,
+    Completed,
 }
 
 async fn promote(

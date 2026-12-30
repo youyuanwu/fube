@@ -72,7 +72,7 @@ impl RestartBinding {
             encode_entity(previous)?
         } else if settings.persisted_pair
             && valid_persisted_replica(&previous.body, 2)
-            && previous.reopenable_peer().is_some()
+            && previous.reopenable_membership().is_some()
         {
             encode_live_pair(previous)?
         } else {

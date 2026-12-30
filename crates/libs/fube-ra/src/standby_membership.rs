@@ -10,7 +10,7 @@ pub(super) struct Membership {
     pub(super) remote: Replica,
     pub(super) intermediate: Epoch,
     pub(super) history: ReplicaDeactivationInfo,
-    // Kept separately in format 6 until the peer acknowledges Deactivate.
+    // Kept separately in format 6 until the peer's history is confirmed.
     #[serde(skip)]
     pub(super) unconfirmed_peer: Option<ReplicaDeactivationInfo>,
 }
@@ -66,7 +66,6 @@ impl Membership {
             // Phase 2 Deactivate records IC on the destination
             // before the candidate refreshes its quorum, both on old history.
             let confirming = !promoted
-                && !unit.previous.older_than(self.history.epoch)
                 && matches!(
                     (
                         local.current_role,
@@ -85,7 +84,7 @@ impl Membership {
             let retained_ic = (prior_catchup
                 && local.current_role == Idle
                 && self.intermediate == self.history.epoch)
-                || (!unit.previous.older_than(self.history.epoch)
+                || (self.history.epoch.older_than(self.intermediate)
                     && phase2_vote(unit, self.intermediate, local, remote));
             self.valid_recovery_roles(body, promoted)
                 && (self.intermediate == Epoch::default() || intermediate || retained_ic)
@@ -158,8 +157,9 @@ impl Membership {
             // CreateReplica changes only the local role until Deactivate.
             (Primary, Idle, Secondary) => round >= 2 && !promoted,
             // Live Phase 2 can confirm the former Primary before catch-up.
-            (Primary, Idle, Primary) if !promoted && self.intermediate == unit.current => {
-                round >= 2 && self.remote.state == InBuild
+            (Primary, Idle, Primary) if !promoted && self.remote.state == InBuild => {
+                phase2_vote(unit, self.intermediate, local, &self.remote)
+                    || recovery_round(unit.previous, self.history.epoch) >= 2
             }
             (Primary, Idle | Secondary, Primary) => {
                 recovery_round(unit.previous, self.history.epoch) >= 2
@@ -240,28 +240,22 @@ fn recovery_round(pc: Epoch, cc: Epoch) -> i64 {
 
 // A live Phase 2 Deactivate can precede catch-up. A later GetLSN advances
 // CC but leaves the original intermediate vote at its own epoch.
-pub(super) fn phase2_vote(
+fn phase2_vote(
     unit: &FailoverUnit,
     intermediate: Epoch,
     local: &Replica,
     remote: &Replica,
 ) -> bool {
-    local.previous_role == Secondary
-        && local.current_role == Idle
-        && remote.previous_role == Primary
+    let first_build = match (local.previous_role, remote.previous_role) {
+        (Secondary, Primary) => 1,
+        (Primary, Secondary) => 2,
+        _ => return false,
+    };
+    local.current_role == Idle
         && remote.current_role == Primary
         && remote.state == InBuild
-        && recovery_round(unit.previous, intermediate) > 0
+        && recovery_round(unit.previous, intermediate) >= first_build
         && (intermediate == unit.current || recovery_round(intermediate, unit.current) > 0)
-}
-
-// Before Phase 2 Deactivate the destination reports S/I, while the
-// candidate still lists it as S/S. Only the PC vote survives the crash.
-pub(super) fn recovery_role(replica: &Replica) -> NativeReplicaRole {
-    match (replica.previous_role, replica.current_role) {
-        (Secondary, Idle) => Secondary,
-        (_, role) => role,
-    }
 }
 
 pub(super) fn reopened_from(local: &Replica, saved: &Replica) -> bool {
@@ -286,6 +280,14 @@ pub(super) enum PairHistory {
 }
 
 pub(super) fn interrupted_pair(p: &FailoverUnitInfo, s: &FailoverUnitInfo) -> Option<PairHistory> {
+    compare_reports(p, s, false)
+}
+
+pub(super) fn live_pair(p: &FailoverUnitInfo, s: &FailoverUnitInfo) -> Option<PairHistory> {
+    compare_reports(p, s, true)
+}
+
+fn compare_reports(p: &FailoverUnitInfo, s: &FailoverUnitInfo, live: bool) -> Option<PairHistory> {
     use PairHistory::{PrimaryAdvanced, Shared};
     let ([primary, old_s], [secondary, old_p]) = (p.replicas.0.as_slice(), s.replicas.0.as_slice())
     else {
@@ -337,16 +339,30 @@ pub(super) fn interrupted_pair(p: &FailoverUnitInfo, s: &FailoverUnitInfo) -> Op
         && old_p.intermediate_role == Primary;
     let prior_view = destination == (pc.1, pc.0)
         || (destination == (Idle, pc.0)
-            && (p.intermediate == p.unit.current || round > first_build))
+            && (live || p.intermediate == p.unit.current || round > first_build))
         || (pc.0 == Secondary && round >= 3 && matches!(destination, (Idle | Secondary, Primary)));
     let querying = same_pc
         && old_s.description.state == InBuild
         && old_p.description.state == InBuild
         && (retained_ic || (no_secondary_ic && prior_view));
+    // Live copy precedes catch-up. The destination votes first; only its
+    // acknowledgment lets the candidate list a Ready voter. Neither proves
+    // that the new Primary history has reached the destination.
+    let phase2 = live
+        && same_pc
+        && s.intermediate == s.unit.current
+        && secondary.intermediate_role == Secondary
+        && old_p.intermediate_role == Primary
+        && phase2_vote(
+            &s.unit,
+            s.intermediate,
+            &secondary.description,
+            &old_p.description,
+        );
     if p.intermediate == Epoch::default() {
         // Neither side passed catch-up. The unfinished CC is an epoch fence,
         // not an activated configuration that can replace the original PC.
-        return (querying
+        return ((querying || (phase2 && matches!(old_s.description.state, InBuild | Ready)))
             && [primary, old_s]
                 .iter()
                 .all(|r| r.intermediate_role == NativeReplicaRole::None))
@@ -359,7 +375,14 @@ pub(super) fn interrupted_pair(p: &FailoverUnitInfo, s: &FailoverUnitInfo) -> Op
     {
         return None;
     }
-    if querying {
+    if live {
+        if old_s.description.state != Ready {
+            return None;
+        }
+        if phase2 {
+            return Some(PrimaryAdvanced);
+        }
+    } else if querying {
         return Some(PrimaryAdvanced);
     }
     if old_p.description.state != Ready || old_p.description.current_role != Primary {
@@ -385,7 +408,8 @@ pub(super) fn interrupted_pair(p: &FailoverUnitInfo, s: &FailoverUnitInfo) -> Op
     // The Secondary cleared PC on activation while the Primary still
     // reports IC. Only their shared CC can now be the next FM baseline.
     let admission = pc == (Primary, Idle)
-        && p.unit.previous.configuration.checked_add(1) == Some(p.unit.current.configuration);
+        && p.unit.previous.configuration.checked_add(1) == Some(p.unit.current.configuration)
+        && p.unit.previous.primary() == p.unit.current.primary();
     ((admission || recovery)
         && s.unit.previous == Epoch::default()
         && secondary.description.previous_role == NativeReplicaRole::None

@@ -367,6 +367,15 @@ intermediate Secondary vote if the destination committed deactivation
 before host loss. The replacement still opens as StandBy. Neither the
 vote nor the previous copy restores an active runtime role.
 
+[R8o](RustRaPort.md#r8o-interrupted-ready-refresh) through
+[R8s](RustRaPort.md#r8s-repeated-and-redirected-interruptions) repeat the
+same fenced handoff before Ready refresh, during history transfer, and
+through Secondary activation and Primary End. A committed RA action does
+not prove RAP ran it. Even a previously activated Secondary reopens as
+StandBy. Both new hosts need fresh control and runtime work before the
+Primary can serve and replicate a new write. [R8 qualification](RustRaPort.md#r8t-live-qualification)
+requires surviving supervisors, not independent Node process recovery.
+
 ### FM-authorized fresh Primary
 
 `Profile::VolatileStatefulFmPrimary` separately admits the same strict volatile

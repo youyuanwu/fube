@@ -1,6 +1,7 @@
 //! Both configured replicas have reopened. Each FM selection requires
 //! fresh status on both replicas, even when returning to an earlier candidate.
 use super::*;
+use live_recovery::LiveHistory;
 use NativeReplicaRole::{Idle, Primary, Secondary};
 use NativeReplicaState::{InBuild, Ready, StandBy as StandByState};
 use StandbyPrimaryAction as Work;
@@ -45,25 +46,107 @@ fn recovered_member(view: &View) -> Result<&EntityState> {
         .ok_or(Failure::Admission("expected a reopened configured replica"))
 }
 
-fn matches_recovered_member(saved: &Replica, peer: &Replica, interrupted: bool) -> bool {
-    saved.instance >= 0
-        && peer.node.instance > saved.node.instance
-        && peer.previous_role == saved.previous_role
-        && membership::recovery_role(peer) == saved.current_role
-        && valid_recovery_peer(saved, peer)
-        && if interrupted {
-            saved.state == InBuild
-                && saved.previous_role == saved.current_role
-                && membership::reopened_from(peer, saved)
-        } else {
-            saved.up
-                && saved.node.instance != 0
-                && saved.state == Ready
-                && saved.previous_role == NativeReplicaRole::None
-                && saved.service_endpoint.is_empty()
-                && saved.replication_endpoint.is_empty()
-                && (saved.first_lsn, saved.last_lsn) == (-1, -1)
+fn stable_member(saved: &Replica, peer: &Replica) -> bool {
+    peer.previous_role == NativeReplicaRole::None
+        && peer.current_role == saved.current_role
+        && saved.up
+        && saved.node.instance != 0
+        && saved.state == Ready
+        && saved.previous_role == NativeReplicaRole::None
+        && saved.service_endpoint.is_empty()
+        && saved.replication_endpoint.is_empty()
+        && (saved.first_lsn, saved.last_lsn) == (-1, -1)
+}
+
+fn live_assignment(
+    state: &EntityState,
+    report: &FailoverUnitInfo,
+    source: &NodeInstance,
+) -> Option<(Replica, bool, LiveHistory)> {
+    let local = &state.body.replica;
+    let member = state.reopenable_membership()?;
+    let saved = &member.remote;
+    let mut other = report.clone();
+    // LFUM uses configuration order, whereas membership comparisons use
+    // the reporting owner first. A saved peer is never the reporter.
+    if other.replicas.0.first()?.description.node != *source {
+        other.replicas.0.reverse();
+    }
+    let [peer, old_local] = other.replicas.0.as_slice() else {
+        return None;
+    };
+    let peer = &peer.description;
+    let old = &old_local.description;
+    if peer.node != *source
+        || saved.instance < 0
+        || old.instance < 0
+        || peer.node.instance <= saved.node.instance
+        || local.node.instance <= old.node.instance
+        || !valid_recovery_peer(saved, peer)
+        || !valid_recovery_peer(old, local)
+    {
+        return None;
+    }
+    if state.body.unit.previous == Epoch::default() && report.unit.previous == Epoch::default() {
+        return (report.unit == state.body.unit
+            && report.intermediate == Epoch::default()
+            && report
+                .replicas
+                .0
+                .iter()
+                .all(|r| r.intermediate_role == NativeReplicaRole::None)
+            && stable_member(saved, peer)
+            && stable_member(old, local))
+        .then(|| {
+            (
+                peer.clone(),
+                local.current_role == Primary,
+                LiveHistory::Shared,
+            )
+        });
+    }
+    let mut own = FailoverUnitInfo {
+        unit: state.body.unit.clone(),
+        service: state.body.service.clone(),
+        replicas: ObjectArray(vec![ReplicaInfo {
+            description: local.clone(),
+            intermediate_role: NativeReplicaRole::None,
+        }]),
+        ..Default::default()
+    };
+    member.append_report(&mut own);
+    let (candidate, history) = match (
+        membership::live_pair(&own, &other),
+        membership::live_pair(&other, &own),
+    ) {
+        (Some(history), None) => (true, history),
+        (None, Some(history)) => (false, history),
+        _ => return None,
+    };
+    let s = if candidate { &other } else { &own };
+    if candidate {
+        if own.intermediate == own.unit.current && saved.previous_role != Idle {
+            // Only a stable ActivateReply can retire format 6 before End.
+            if member.unconfirmed_peer.is_none() && s.unit.previous != Epoch::default() {
+                return None;
+            }
+        } else if member.unconfirmed_peer.is_some()
+            && s.intermediate != s.unit.current
+            && s.intermediate != member.history.epoch
+        {
+            return None;
         }
+    }
+    let history = match history {
+        membership::PairHistory::PrimaryAdvanced => LiveHistory::PrimaryAdvanced,
+        membership::PairHistory::Shared
+            if s.intermediate != Epoch::default() && s.intermediate != s.unit.current =>
+        {
+            LiveHistory::RetainedVote
+        }
+        membership::PairHistory::Shared => LiveHistory::Shared,
+    };
+    Some((peer.clone(), candidate, history))
 }
 
 impl Executor {
@@ -78,33 +161,8 @@ impl Executor {
         let mut view = lock(&self.shared.view);
         let state = recovered_member(&view)?;
         let local = &state.body.replica;
-        let saved = state
-            .reopenable_peer()
-            .ok_or(Failure::Admission("missing persisted membership"))?;
-        let interrupted = state.body.unit.previous != Epoch::default();
         let [unit] = inventory.units.0.as_slice() else {
             return Err(Failure::Admission("expected one recovered FT"));
-        };
-        let [a, b] = unit.replicas.0.as_slice() else {
-            return Err(Failure::Admission("expected a paired StandBy report"));
-        };
-        let (peer, old_local) = if a.description.node == *source {
-            (a, b)
-        } else {
-            (b, a)
-        };
-        let valid_ic = if unit.intermediate == Epoch::default() {
-            peer.intermediate_role == NativeReplicaRole::None
-                && old_local.intermediate_role == NativeReplicaRole::None
-        } else {
-            peer.intermediate_role == Secondary
-                && old_local.intermediate_role == Primary
-                && membership::phase2_vote(
-                    &unit.unit,
-                    unit.intermediate,
-                    &peer.description,
-                    &old_local.description,
-                )
         };
         if !self.shared.settings.persisted_pair
             || inventory.owner != Owner::Fm
@@ -114,20 +172,20 @@ impl Executor {
             || !inventory.any_replica_found
             || unit.report_from_primary
             || unit.local_deleted
-            || unit.unit != state.body.unit
             || unit.service != state.body.service
-            || !valid_ic
-            || peer.description.node != *source
-            || !matches_recovered_member(saved, &peer.description, interrupted)
-            || !matches_recovered_member(&old_local.description, local, interrupted)
             || to_vec(unit).map_err(|_| Failure::Capacity)?.len()
                 > self.shared.settings.max_command_bytes
         {
             return Err(Failure::Admission("inconsistent persisted recovery pair"));
         }
+        let (peer, candidate, history) = live_assignment(state, unit, source).ok_or(
+            Failure::Admission("inconsistent persisted recovery reports"),
+        )?;
         view.recovery_peer = Some(PairBinding {
             local_instance: local.instance,
-            peer: peer.description.clone(),
+            peer,
+            candidate,
+            history,
             generation: inventory.generation.clone(),
         });
         view.peers.push(source.clone());

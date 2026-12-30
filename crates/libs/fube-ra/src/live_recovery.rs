@@ -1,4 +1,4 @@
-//! Recovery rounds for a stable persisted pair. The model and live
+//! Recovery rounds for a configured persisted pair. The model and live
 //! executor share the progress decisions; only the executor dispatches RAP.
 use super::*;
 use primary::{recovery, Stage};
@@ -14,6 +14,17 @@ pub(in crate::entity) struct PairBinding {
     pub(super) local_instance: i64,
     pub(super) peer: Replica,
     pub(super) generation: GenerationNumber,
+    pub(super) candidate: bool,
+    pub(super) history: LiveHistory,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LiveHistory {
+    Shared,
+    PrimaryAdvanced,
+    // A second interruption cleared the candidate IC. Only its own row
+    // knows whether it completed catch-up at the destination's retained IC.
+    RetainedVote,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -26,7 +37,7 @@ pub(in crate::entity) struct PairRecovery {
 enum Round {
     Selecting(Box<DoReconfiguration>, NativeReplicaRole, Stage),
     Candidate(Box<DoReconfiguration>, Stage),
-    Destination(Option<Box<GetLsnReply>>),
+    Destination(Option<Box<GetLsnReply>>, LiveHistory),
     Opening(Box<IdleBuild>),
     Idle(Box<IdleBuild>),
     Confirmed(Box<Deactivate>),
@@ -73,25 +84,26 @@ impl PairBinding {
             && state.persisted_membership().is_some()
     }
 
-    fn roles(&self, state: &EntityState) -> (NativeReplicaRole, NativeReplicaRole) {
-        (
-            membership::recovery_role(&state.body.replica),
-            membership::recovery_role(&self.peer),
-        )
-    }
-
     fn start(
         &self,
         state: &EntityState,
         request: &DoReconfiguration,
     ) -> Result<(AddInstance, Membership, NativeReplicaRole)> {
         let echo = match state.pair_recovery.as_ref().map(|r| &r.work) {
-            None if self.roles(state) == (Primary, Secondary) => None,
-            Some(Round::Destination(Some(answer))) => Some(&answer.replica.replica),
+            None if self.candidate => None,
+            Some(Round::Destination(Some(answer), history))
+                if *history != LiveHistory::PrimaryAdvanced =>
+            {
+                Some(&answer.replica.replica)
+            }
             _ => return Err(Failure::Admission("unexpected recovery candidate")),
         };
         let mut body = (*state.body).clone();
         let mut member = storage_load::live_membership(state)?;
+        // A committed peer vote can confirm history even if its reply was lost.
+        if self.history == LiveHistory::Shared {
+            member.unconfirmed_peer = None;
+        }
         // GetLSN must match the reopened role (possibly S/I), or the
         // reverted PC role after redirect, not the proposed S/S vector.
         let mut peer = self.peer.clone();
@@ -105,9 +117,9 @@ impl PairBinding {
         request: &GetLsn,
     ) -> Result<Option<(AddInstance, Membership)>> {
         match state.pair_recovery.as_ref().map(|r| &r.work) {
-            None if self.roles(state) == (Secondary, Primary) => {}
+            None if !self.candidate => {}
             Some(Round::Candidate(_, Stage::Redirect { .. })) => {}
-            Some(Round::Destination(_))
+            Some(Round::Destination(..))
                 if *request == membership::query(&state.body, &state.body.replica) =>
             {
                 // Replay the pending status or frozen answer without advancing CC.
@@ -175,33 +187,26 @@ impl EntityState {
         self.configuration = Some(config);
     }
 
-    pub(super) fn reopenable_peer(&self) -> Option<&Replica> {
-        if self.unconfirmed_peer_history.is_some() {
-            return None;
-        }
-        let pc = self.body.unit.previous;
+    pub(super) fn reopenable_membership(&self) -> Option<Membership> {
         let local = &self.body.replica;
-        let remote = self
-            .persisted_membership()?
-            .replicas
-            .0
-            .iter()
-            .find(|r| r.node != local.node)?;
-        if let Some(ic) = &self.intermediate_configuration {
-            if !membership::phase2_vote(&self.body.unit, ic.unit.current, local, remote) {
-                return None;
-            }
+        // Local validation is necessary but not sufficient. Only the two
+        // fresh reports together can establish the next candidate and PC.
+        let member = storage_load::live_membership(self).ok()?;
+        member.validate(&self.body).ok()?;
+        if self.body.unit.previous == Epoch::default() {
+            return Some(member);
         }
-        if pc == Epoch::default() {
-            return (local.previous_role == NativeReplicaRole::None).then_some(remote);
+        if member.remote.previous_role == NativeReplicaRole::Idle {
+            // Interrupted admission is recoverable only with the candidate's
+            // IC and the other owner's stable activation report.
+            return (local.current_role == Primary && self.intermediate_configuration.is_some())
+                .then_some(member);
         }
-        // Phase 2 confirmation does not replace PC or advance history.
         (local.previous_role.is_active()
-            && local.previous_role == membership::recovery_role(local)
-            && remote.previous_role == remote.current_role
-            && remote.state == NativeReplicaState::InBuild
-            && !pc.older_than(self.primary_deactivation?.0))
-        .then_some(remote)
+            && member.remote.previous_role.is_active()
+            && (member.history.epoch != self.body.unit.current
+                || member.remote.state == NativeReplicaState::Ready))
+            .then_some(member)
     }
 
     fn pair_update(&self, flags: NativeProxyFlags) -> Effect {
@@ -223,13 +228,13 @@ impl EntityState {
         let member = storage_load::live_membership(self).ok()?;
         let config = self.configuration.as_ref()?;
         let effect = match &round.work {
-            Round::Destination(None) | Round::Selecting(_, _, Stage::Status) => {
+            Round::Destination(None, _) | Round::Selecting(_, _, Stage::Status) => {
                 Effect::QueryReplicaStatus {
                     body: self.body.clone(),
                     registration: registration.clone(),
                 }
             }
-            Round::Destination(Some(body)) => Effect::PeerGetLsnReply {
+            Round::Destination(Some(body), _) => Effect::PeerGetLsnReply {
                 target: member.remote.node,
                 body: body.clone(),
             },
@@ -290,7 +295,7 @@ impl EntityState {
 
     pub fn pair_recovery_stage(&self) -> Option<PairRecoveryStage> {
         match &self.pair_recovery.as_ref()?.work {
-            Round::Destination(None) | Round::Selecting(_, _, Stage::Status) => {
+            Round::Destination(None, _) | Round::Selecting(_, _, Stage::Status) => {
                 Some(PairRecoveryStage::Status)
             }
             Round::Selecting(_, _, Stage::GetLsn { .. }) => Some(PairRecoveryStage::GetLsn),
@@ -455,7 +460,13 @@ impl EntityState {
                     Err(Failure::Admission(_)) => return stale(),
                     Err(e) => return Err(e),
                 };
-                self.advance_pair(body, member, Round::Destination(None), generation, true)
+                self.advance_pair(
+                    body,
+                    member,
+                    Round::Destination(None, binding.history),
+                    generation,
+                    true,
+                )
             }
             Kind::GetLsnReply {
                 source,
@@ -536,9 +547,10 @@ impl EntityState {
                 }
                 let member = storage_load::live_membership(self)?;
                 let next = match active {
-                    Some(Round::Destination(None)) => Round::Destination(Some(
-                        rebuild::progress_reply(&self.body, &member.history, r)?,
-                    )),
+                    Some(Round::Destination(None, history)) => Round::Destination(
+                        Some(rebuild::progress_reply(&self.body, &member.history, r)?),
+                        *history,
+                    ),
                     Some(Round::Selecting(request, peer_role, Stage::Status)) => {
                         Round::Selecting(request.clone(), *peer_role, recovery::status(&member, r)?)
                     }

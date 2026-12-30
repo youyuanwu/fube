@@ -17,6 +17,12 @@ pub(super) async fn ignored(node: &mut Node, token: u64) {
     }
 }
 
+pub(super) enum Mode {
+    Complete,
+    Delayed(Box<DeactivateReply>),
+    Interrupt(Stop),
+}
+
 pub(super) async fn finish(
     p: &mut Node,
     s: &mut Node,
@@ -24,8 +30,8 @@ pub(super) async fn finish(
     header: &GenerationHeader,
     intent: &DoReconfiguration,
     phase3: &Deactivate,
-    delayed: Option<Box<DeactivateReply>>,
-) -> ConfigurationReply {
+    mode: Mode,
+) -> Result<ConfigurationReply, Withheld> {
     let config = &phase3.configuration;
     let id = config.unit.id.guid.0;
     let [primary, secondary] = config.replicas.0.as_slice() else {
@@ -36,11 +42,11 @@ pub(super) async fn finish(
     let fm = do_reconfiguration_message(intent, header).unwrap();
     let deactivate = deactivate_message(phase3, header).unwrap();
     let mut steps = vec![];
-    let overtaken = delayed.is_some();
-    if let Some(earlier) = delayed {
+    let overtaken = matches!(mode, Mode::Delayed(_));
+    if let Mode::Delayed(ref earlier) = mode {
         // The old identity-only reply is wire-identical. Withhold Phase 3
         // so the destination must check and install history from Activate.
-        let frame = deactivate_reply_message(&earlier, header).unwrap();
+        let frame = deactivate_reply_message(earlier, header).unwrap();
         from_s.peer(p, s_node, &frame, false).unwrap().unwrap();
     } else {
         from_p.peer(s, p_node, &deactivate, false).unwrap().unwrap();
@@ -67,6 +73,9 @@ pub(super) async fn finish(
                         state.primary_deactivation,
                         Some((config.unit.current, primary.last_lsn))
                     );
+                    if matches!(mode, Mode::Interrupt(Stop::Deactivated)) {
+                        return Err(Withheld::Confirmed(body));
+                    }
                     let frame = deactivate_reply_message(&body, header).unwrap();
                     from_s.peer(p, s_node, &frame, false).unwrap().unwrap();
                 }
@@ -86,6 +95,9 @@ pub(super) async fn finish(
                     assert_eq!(body.replica, state.body.replica);
                     assert_eq!(body.replica.current_role, NativeReplicaRole::Secondary);
                     assert!(state.intermediate_configuration.is_none());
+                    if matches!(mode, Mode::Interrupt(Stop::Activated)) {
+                        return Err(Withheld::Activated(body));
+                    }
                     if answer.is_none() {
                         // Lose the reply, then replay the exact request. Do not
                         // repeat the role callback or complete the Primary early.
@@ -110,6 +122,9 @@ pub(super) async fn finish(
                     assert_eq!(answer.as_ref(), Some(&body));
                     let reply = activate_reply_message(&body, header).unwrap();
                     from_s.peer(p, s_node, &reply, false).unwrap().unwrap();
+                    if matches!(mode, Mode::Interrupt(Stop::End)) {
+                        return Err(before_dispatch(p, id, ra::PairRecoveryStage::End).await);
+                    }
                     steps.push("activated");
                 }
                 _ => {}
@@ -135,8 +150,14 @@ pub(super) async fn finish(
                     let mut wrong = (*body).clone();
                     wrong.deactivation.catchup_lsn += 1;
                     assert!(s.activate_replica_from_peer(wrong, p_node, header).is_err());
+                    if matches!(mode, Mode::Interrupt(Stop::Activate)) {
+                        return Err(Withheld::Activate(body));
+                    }
                     let frame = activate_message(&body, header).unwrap();
                     from_p.peer(s, p_node, &frame, false).unwrap().unwrap();
+                    if matches!(mode, Mode::Interrupt(Stop::Secondary)) {
+                        return Err(before_dispatch(s, id, ra::PairRecoveryStage::Secondary).await);
+                    }
                     activation = Some(frame);
                     steps.push("activate");
                 }
@@ -163,9 +184,12 @@ pub(super) async fn finish(
                     );
                     assert_eq!(reply.replicas.0[1], answer.as_ref().unwrap().replica);
                     assert!(state.intermediate_configuration.is_none());
+                    if matches!(mode, Mode::Interrupt(Stop::Completed)) {
+                        return Err(Withheld::FmReply);
+                    }
                     if let Some(original) = result {
                         assert_eq!(original, reply);
-                        return reply;
+                        return Ok(reply);
                     }
                     result = Some(reply);
                     from_s.fm(p, &fm, false).unwrap();

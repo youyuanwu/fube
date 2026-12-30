@@ -60,13 +60,27 @@ impl EntityState {
     pub fn accepts_recovery_create(&self, request: &CreateReplica) -> bool {
         match self.pair_recovery.as_ref().map(|r| &r.work) {
             Some(Round::Opening(old) | Round::Idle(old)) => old.request == *request,
-            Some(Round::Destination(Some(_))) => {
+            Some(Round::Destination(Some(progress), history)) => {
                 let mut expected = (*self.body).clone();
                 expected.replica.current_role = Secondary;
                 expected.replica.state = InBuild;
-                request.replica.0 == expected
-                    && self.primary_deactivation
-                        == Some((request.deactivation.epoch, request.deactivation.catchup_lsn))
+                if request.replica.0 != expected {
+                    return false;
+                }
+                let old = &progress.deactivation;
+                let incoming = &request.deactivation;
+                if incoming == old {
+                    return *history != LiveHistory::PrimaryAdvanced;
+                }
+                // Create advertises the candidate's prior catch-up, not
+                // progress for the new CC. Deactivate must confirm it after copy.
+                *history != LiveHistory::Shared
+                    && self
+                        .intermediate_configuration
+                        .as_ref()
+                        .is_some_and(|ic| ic.unit.current == incoming.epoch)
+                    && old.epoch.primary().older_than(incoming.epoch.primary())
+                    && incoming.catchup_lsn >= old.catchup_lsn
             }
             _ => false,
         }
@@ -126,7 +140,7 @@ impl EntityState {
                 if !self.accepts_recovery_create(&request) {
                     return stale();
                 }
-                let Round::Destination(Some(progress)) = active else {
+                let Round::Destination(Some(progress), _) = active else {
                     return replay();
                 };
                 body.replica.current_role = Idle;
@@ -134,7 +148,11 @@ impl EntityState {
                 body.replica.replication_endpoint.clear();
                 Round::Opening(Box::new(IdleBuild {
                     request,
-                    last_lsn: progress.replica.replica.last_lsn,
+                    last_lsn: if deactivation == &member.history {
+                        progress.replica.replica.last_lsn
+                    } else {
+                        deactivation.catchup_lsn
+                    },
                 }))
             }
             (Kind::Complete, Round::Opening(build)) => {
@@ -214,7 +232,7 @@ impl EntityState {
                 local.current_role = Secondary;
                 local.state = Ready;
                 if request.force
-                    || request.deactivation != member.history
+                    || request.deactivation != build.request.deactivation
                     || config.unit != body.unit
                     || config.service != body.service
                     || *primary != expected
@@ -226,6 +244,7 @@ impl EntityState {
                 }
                 body.replica.state = Ready;
                 member.remote = primary.clone();
+                member.history = request.deactivation.clone();
                 member.intermediate = body.unit.current;
                 Round::Confirmed(Box::new(request))
             }
@@ -252,6 +271,7 @@ impl EntityState {
                     );
                 }
                 member.remote.state = Ready;
+                member.unconfirmed_peer = None;
                 Round::Refresh(Box::new(Refresh {
                     original: self
                         .configuration

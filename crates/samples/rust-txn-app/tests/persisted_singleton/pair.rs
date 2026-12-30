@@ -33,46 +33,137 @@ async fn killed_pair_recovers_both_stores_without_restoring_peer_authority() {
 }
 
 #[tokio::test]
+async fn interrupted_admission_uses_the_activated_cc_before_end() {
+    singleton(Scenario::RecoverPair(Recovery::AdmissionEnd)).await;
+}
+
+#[tokio::test]
 async fn interrupted_progress_reopens_both_hosts_and_fences_the_unfinished_epoch() {
-    singleton(Scenario::RecoverPair(Recovery::InterruptedProgress)).await;
+    rounds(&[Stop::Progress]).await;
+}
+
+async fn rounds(stops: &'static [Stop]) {
+    singleton(Scenario::RecoverPair(Recovery::Rounds(stops))).await;
 }
 
 #[tokio::test]
 async fn reopened_idle_requires_a_new_build_after_losing_the_create_reply() {
-    singleton(Scenario::RecoverPair(Recovery::InterruptedIdle)).await;
+    rounds(&[Stop::Idle]).await;
+}
+
+#[tokio::test]
+async fn pending_open_and_build_do_not_survive_host_replacement() {
+    rounds(&[Stop::Opening, Stop::Build]).await;
 }
 
 #[tokio::test]
 async fn copied_idle_requires_a_new_build_before_phase2_deactivation() {
-    singleton(Scenario::RecoverPair(Recovery::InterruptedCopy)).await;
+    rounds(&[Stop::Copy]).await;
 }
 
 #[tokio::test]
 async fn interrupted_copy_redirect_back_queries_the_reverted_secondary() {
-    singleton(Scenario::RecoverPair(Recovery::InterruptedCopyRedirectBack)).await;
+    rounds(&[Stop::Copy, Stop::Redirect, Stop::Redirect]).await;
 }
 
 #[tokio::test]
 async fn lost_phase2_deactivate_reply_preserves_the_vote_but_requires_a_fresh_build() {
-    singleton(Scenario::RecoverPair(Recovery::InterruptedConfirm)).await;
+    rounds(&[Stop::Confirm]).await;
 }
 
 #[tokio::test]
 async fn phase2_vote_survives_another_crash_during_the_next_progress_round() {
-    singleton(Scenario::RecoverPair(
-        Recovery::InterruptedConfirmThenProgress,
-    ))
-    .await;
+    rounds(&[Stop::Confirm, Stop::Progress]).await;
+}
+
+#[tokio::test]
+async fn ready_peer_before_refresh_does_not_prove_catchup() {
+    rounds(&[Stop::Refresh]).await;
+}
+
+#[tokio::test]
+async fn lost_phase3_requires_progress_against_the_older_peer_history() {
+    rounds(&[Stop::Phase3]).await;
+}
+
+#[tokio::test]
+async fn lost_phase3_reply_uses_the_new_shared_history() {
+    rounds(&[Stop::Deactivated]).await;
+}
+
+#[tokio::test]
+async fn lost_activate_requires_another_build() {
+    rounds(&[Stop::Activate]).await;
+}
+
+#[tokio::test]
+async fn pending_secondary_role_change_does_not_replace_pc() {
+    rounds(&[Stop::Secondary]).await;
+}
+
+#[tokio::test]
+async fn lost_activate_reply_uses_the_activated_cc_as_pc() {
+    rounds(&[Stop::Activated]).await;
+}
+
+#[tokio::test]
+async fn pending_end_restarts_from_the_activated_cc() {
+    rounds(&[Stop::End]).await;
+}
+
+#[tokio::test]
+async fn lost_final_fm_reply_reopens_a_stable_pair_without_replaying_the_result() {
+    rounds(&[Stop::Completed]).await;
+}
+
+#[tokio::test]
+async fn redirected_progress_keeps_the_candidate_when_both_report_primary() {
+    rounds(&[Stop::Redirect, Stop::Progress]).await;
+}
+
+#[tokio::test]
+async fn redirected_idle_and_copy_reopen_the_former_primary() {
+    rounds(&[Stop::Redirect, Stop::Idle, Stop::Copy]).await;
+}
+
+#[tokio::test]
+async fn redirected_phase2_vote_survives_a_lost_reply_and_another_refresh() {
+    rounds(&[Stop::Redirect, Stop::Confirm, Stop::Refresh]).await;
+}
+
+#[tokio::test]
+async fn repeated_catchup_advances_peer_history_only_after_deactivation() {
+    rounds(&[Stop::Phase3, Stop::Progress, Stop::Refresh, Stop::Phase3]).await;
+}
+
+#[tokio::test]
+async fn lost_phase2_reply_confirms_prior_catchup_after_unequal_histories() {
+    rounds(&[Stop::Phase3, Stop::Copy, Stop::Confirm]).await;
+}
+
+#[tokio::test]
+async fn redirected_catchup_can_restart_before_and_after_phase3_confirmation() {
+    rounds(&[Stop::Redirect, Stop::Phase3, Stop::Deactivated]).await;
+}
+
+#[tokio::test]
+async fn redirected_secondary_can_restart_during_activation_and_before_end() {
+    rounds(&[Stop::Redirect, Stop::Secondary, Stop::End]).await;
+}
+
+#[tokio::test]
+async fn shared_phase3_history_can_redirect_back_after_host_loss() {
+    rounds(&[Stop::Redirect, Stop::Deactivated, Stop::Redirect]).await;
 }
 
 #[tokio::test]
 async fn recovered_pair_redirects_and_rebuilds_the_former_primary() {
-    singleton(Scenario::RecoverPair(Recovery::Redirect)).await;
+    rounds(&[Stop::Redirect]).await;
 }
 
 #[tokio::test]
 async fn recovered_pair_redirects_back_only_after_another_progress_round() {
-    singleton(Scenario::RecoverPair(Recovery::RedirectBack)).await;
+    rounds(&[Stop::Redirect, Stop::Redirect]).await;
 }
 
 #[tokio::test]
@@ -92,6 +183,7 @@ async fn activate(
     header: &GenerationHeader,
     ready: AddReplicaReply,
     diagnostics: &str,
+    admission_commit: Option<i64>,
 ) -> i64 {
     let [from_fm, from_primary] = ingress;
     let id = ready.unit.id.guid.0;
@@ -167,6 +259,16 @@ async fn activate(
                             .peer(primary, &idle().node, &frame, false)
                             .unwrap()
                             .unwrap();
+                        if let Some(commit) = admission_commit {
+                            crash::wait_committed(primary, id, |state| {
+                                state
+                                    .reconfiguration
+                                    .as_ref()
+                                    .is_some_and(|r| r.stage == ra::ConfigurationStage::End)
+                            })
+                            .await;
+                            return commit;
+                        }
                     }
                     _ => {}
                 }
@@ -281,6 +383,16 @@ pub(super) async fn build(
         .unwrap();
     drive_until(&mut destination, |n| n.package_registration().registered).await;
     let source = primary.snapshot(id).committed.unwrap();
+    let admission_commit = if *scenario == Scenario::RecoverPair(Recovery::AdmissionEnd) {
+        // No writes during admission. Copy the marker with the initial Idle.
+        Some(
+            request(&source.body.replica.service_endpoint, "POST", "large/9").await["commit"]
+                .as_i64()
+                .unwrap(),
+        )
+    } else {
+        None
+    };
     let owner = Placement {
         node: admission.local_node.clone(),
         replica: source.body.replica.id,
@@ -433,6 +545,7 @@ pub(super) async fn build(
             header,
             ready.unwrap(),
             diagnostics,
+            admission_commit,
         )
         .await;
         if let Scenario::RecoverPair(recovery) = scenario {

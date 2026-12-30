@@ -103,6 +103,14 @@ not substitute for the next round's build and `DeactivateReply`.
 destination's S/S/I report when the Phase 2 reply is lost. Its IC can
 precede CC after another `GetLSN`; it does not prove that the candidate
 processed the reply or completed catch-up.
+[R8o](RustRaPort.md#r8o-interrupted-ready-refresh) through
+[R8s](RustRaPort.md#r8s-repeated-and-redirected-interruptions) reconcile
+the two fresh LFUM views without adding a wire action or history field.
+`GetLSNReply` must match the peer's confirmed history. `CreateReplica`
+and Phase 2 `Deactivate` carry the candidate's prior history; Phase 3
+carries the newly completed catch-up. Only the Secondary's stable report
+permits using the activated CC as PC after host loss before End.
+
 The [same-Primary configuration increment](MinimalFmCluster.md#same-primary-active-configuration-stage-5-increment)
 adds DoReconfiguration/Reply and peer Activate/Reply, including inherited
 configuration bodies, exact actors/generation/priority and action dispatch.
