@@ -65,6 +65,10 @@ pub(crate) enum Interruption {
     Activation,
     ActivationPeerLoss,
     End,
+    FencedReplacement,
+    Replacement,
+    Startup,
+    Serving,
 }
 
 struct Host {
@@ -79,6 +83,7 @@ struct Host {
     peer_id: BindingId,
     traffic: Traffic,
     creates: usize,
+    failed: bool,
 }
 
 impl Host {
@@ -118,6 +123,7 @@ impl Host {
             peer_id,
             traffic: Traffic::default(),
             creates: 0,
+            failed: false,
         })
     }
 
@@ -177,6 +183,7 @@ impl Host {
     }
 
     async fn negotiate(&mut self, permit: RebindPermit) -> Result<()> {
+        let previous = self.owner.fm_session();
         let next = successor(&self.launch);
         self.launch.fm = next.source.clone();
         self.launch.generation.number = next.generation.clone();
@@ -196,8 +203,21 @@ impl Host {
             Ok(())
         });
         result?;
-        if reply?.current != next.generation {
+        if reply?.current != next.generation
+            || self.owner.fm_session() != previous
+            || self.owner.generation_state().send != previous.generation
+        {
             return Err("wrong proposed generation".into());
+        }
+        let mut wrong = header.clone();
+        wrong.number.generation += 1;
+        if self
+            .command(generation_update_message(&GenerationUpdate::default(), &wrong).map_err(err)?)
+            .await
+            .is_ok()
+            || self.owner.fm_session() != previous
+        {
+            return Err("candidate changed round before update".into());
         }
         self.command(
             generation_update_message(&GenerationUpdate::default(), &header).map_err(err)?,
@@ -320,12 +340,14 @@ impl Host {
 
     async fn cleanup(&mut self) -> Result<()> {
         let until = Instant::now() + Duration::from_secs(12);
+        let root = self.owner.local_status().runtime_root.map(Path::to_owned);
         self.owner.begin_shutdown(until);
-        if self
-            .owner
-            .snapshot()
-            .committed
-            .is_some_and(|s| !matches!(s.phase, ra::Phase::Closed | ra::Phase::Closing))
+        if !self.failed
+            && self
+                .owner
+                .snapshot()
+                .committed
+                .is_some_and(|s| !matches!(s.phase, ra::Phase::Closed | ra::Phase::Closing))
         {
             self.owner.close(ra::CloseMode::Drop)?;
         }
@@ -335,22 +357,26 @@ impl Host {
             if Instant::now() >= until {
                 return Err(format!("cleanup timed out: {:?}", self.owner.pending()));
             }
-            if self
-                .owner
-                .snapshot()
-                .committed
-                .is_none_or(|s| s.phase == ra::Phase::Closed)
+            if (self.failed
+                || self
+                    .owner
+                    .snapshot()
+                    .committed
+                    .is_none_or(|s| s.phase == ra::Phase::Closed))
                 && self.owner.terminate()?
-                && !self.owner.pending().executing
+                && self
+                    .owner
+                    .try_close_executor(until.saturating_duration_since(Instant::now()))
+                    .await?
             {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
-        self.owner.close_executor(Duration::from_secs(3)).await?;
         if !self.store.close().await.map_err(err)?.is_clean()
             || !self.owner.cleanup_status().directory_released
             || self.profile.runtime_root.exists()
+            || root.is_some_and(|path| path.exists())
             || !self
                 .owner
                 .process_status()
@@ -455,16 +481,37 @@ async fn refuse_late_reply(
         .snapshot()
         .committed
         .ok_or("lost completed Primary")?;
-    let successful = match expected {
-        ActionKind::AddReplicaReply => completed
-            .remote_idle(&secondary.launch.node)
-            .is_some_and(|r| r.ready && r.add_reply().is_some_and(|reply| reply.error == 0)),
-        ActionKind::DoReconfigurationReply => completed
-            .reconfiguration
-            .as_ref()
-            .is_some_and(|c| c.stage == ra::ConfigurationStage::Complete && c.error == 0),
-        _ => false,
-    };
+    let mut replies = primary.owner.pending_fm_replies();
+    let reply = replies.next().ok_or("missing offline FM response")?;
+    if replies.count() != 0
+        || reply.entity() != completed.body.unit.id.guid.0
+        || reply.action().kind != expected
+    {
+        return Err("ambiguous offline FM response".into());
+    }
+    let successful =
+        match expected {
+            ActionKind::AddReplicaReply => completed
+                .remote_idle(&secondary.launch.node)
+                .is_some_and(|r| {
+                    r.ready
+                        && r.add_reply()
+                            .is_some_and(|body| body.error == 0 && reply.matches_add_replica(&body))
+                }),
+            ActionKind::DoReconfigurationReply => {
+                completed.configuration.as_ref().is_some_and(|c| {
+                    reply.matches_reconfiguration(&ConfigurationReply {
+                        unit: c.unit.clone(),
+                        replicas: c.replicas.clone(),
+                        error: 0,
+                    })
+                }) && completed
+                    .reconfiguration
+                    .as_ref()
+                    .is_some_and(|c| c.stage == ra::ConfigurationStage::Complete && c.error == 0)
+            }
+            _ => false,
+        };
     let retained = primary.owner.pending().actions;
     if !successful
         || primary
@@ -580,6 +627,16 @@ async fn exercise(
         .add_reply
         .take()
         .ok_or("missing Primary reply")?;
+    if !primary.owner.local_status().package_registered
+        || primary.owner.local_status().runtime_root != Some(primary.profile.runtime_root.as_path())
+        || primary.owner.local_status().host_replacement_count != 0
+        || primary
+            .owner
+            .try_close_executor(Duration::from_secs(1))
+            .await?
+    {
+        return Err("live Primary lost registration or allowed premature executor close".into());
+    }
     let endpoint = reply.replica.service_endpoint.clone();
     ledger.reply(0, reply, false)?;
     let ready = wire::deadline();
@@ -597,6 +654,20 @@ async fn exercise(
         return Err("failed to seed nonempty state".into());
     }
 
+    if interruption == Interruption::Serving {
+        primary.failed = true;
+        primary.owner.fence_failure();
+        if primary.owner.with_generation_state(|_| Ok(())).is_ok()
+            || primary.owner.cleanup_status().directory_released
+            || primary
+                .owner
+                .try_close_executor(Duration::from_secs(1))
+                .await?
+        {
+            return Err("fencing kept admission live or fabricated cleanup".into());
+        }
+        return Ok(());
+    }
     let build = ledger.request_idle(Instant::now())?;
     if interruption == Interruption::Copy {
         fs::write(primary.work().join("local-copy-state.block"), b"hold copy").map_err(err)?;
@@ -720,6 +791,236 @@ async fn exercise(
     {
         return Err("application reopened or reactivated during replay".into());
     }
+    if matches!(
+        interruption,
+        Interruption::FencedReplacement | Interruption::Replacement
+    ) {
+        replace_secondary(
+            primary,
+            secondary,
+            build,
+            interruption == Interruption::FencedReplacement,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn replace_secondary(
+    primary: &mut Host,
+    secondary: &mut Host,
+    mut build: AddReplica,
+    fence: bool,
+) -> Result<()> {
+    let old = &secondary.profile;
+    old.observe_live(std::process::id())?;
+    if !std::process::Command::new("kill")
+        .args(["-KILL", &old.app_pid.to_string()])
+        .status()
+        .map_err(err)?
+        .success()
+    {
+        return Err("could not stop the original Secondary".into());
+    }
+    until(primary, secondary, |_, s| !s.traffic.reports.is_empty()).await?;
+    let lost = secondary
+        .owner
+        .snapshot()
+        .committed
+        .ok_or("missing lost Secondary")?;
+    let report = &secondary.traffic.reports[0];
+    if !lost.peer_host_loss() || report.dropped.0.len() != 1 {
+        return Err("missing Secondary host-loss report".into());
+    }
+    let generation = secondary.launch.generation.clone();
+    let ack = ReplicaUp {
+        replicas: report.dropped.clone(),
+        ..ReplicaUp::default()
+    };
+    secondary
+        .command(replica_up_reply_message(&ack, &generation).map_err(err)?)
+        .await?;
+    until(primary, secondary, |_, s| s.owner.pending().drained).await?;
+    let delete = DeleteReplica::new((*lost.body).clone(), false);
+    secondary
+        .command(delete_replica_message(&delete, &generation).map_err(err)?)
+        .await?;
+    until(primary, secondary, |_, s| {
+        s.traffic.removed && s.owner.pending().drained
+    })
+    .await?;
+
+    let next = build
+        .replica
+        .id
+        .max(build.replica.instance)
+        .max(primary.launch.replica)
+        + 1;
+    build.replica.id = next;
+    build.replica.instance = next;
+    build.service = lost.body.service.clone();
+    build.unit = lost.body.unit.clone();
+    build.unit.previous = Epoch::default();
+    build.unit.current.configuration += 1;
+    let history = lost
+        .peer_creation
+        .as_ref()
+        .ok_or("missing peer history")?
+        .deactivation
+        .clone();
+    let create = CreateReplica::new(build, history);
+    primary
+        .peer
+        .send(create_replica_message(&create, &generation).map_err(err)?)
+        .await?;
+    let frame = secondary
+        .peer
+        .receive(wire::deadline())
+        .await?
+        .ok_or("missing replacement")?;
+    if !matches!(
+        secondary.owner.admit_peer(secondary.peer_id, frame)?,
+        Admission::Accepted
+    ) {
+        return Err("replacement not accepted before fence".into());
+    }
+    if fence {
+        secondary.failed = true;
+        secondary.owner.fence_failure();
+        secondary.owner.fence_failure();
+    }
+    let until = wire::deadline();
+    loop {
+        if fence {
+            secondary.owner.terminate()?;
+        }
+        secondary.owner.drive()?;
+        secondary.owner.collect(Instant::now())?;
+        let status = secondary.owner.local_status();
+        let state = secondary
+            .owner
+            .snapshot()
+            .committed
+            .ok_or("lost replacement state")?;
+        if fence {
+            if status.host_replacement_count != 0
+                || !status.host_replacements.is_empty()
+                || secondary
+                    .owner
+                    .process_status()
+                    .is_none_or(|p| p.pid != secondary.profile.app_pid)
+            {
+                return Err("cleanup launched a fenced successor".into());
+            }
+            if !secondary.owner.pending().executing
+                && state.body.replica.id == next
+                && state.phase == ra::Phase::Opening
+                && state.registration_lookups.is_empty()
+                && state.usage.is_none()
+                && state.runtime.is_none()
+            {
+                return Ok(());
+            }
+        } else if state.body.replica.id == next && state.phase == ra::Phase::Ready {
+            let [receipt] = status.host_replacements else {
+                return Err("missing replacement receipt".into());
+            };
+            if status.host_replacement_count != 1
+                || !status.package_registered
+                || receipt.old_app_pid != secondary.profile.app_pid
+                || !receipt.old_app_reaped
+                || !receipt.old_group_drained
+                || !receipt.old_root_removed
+                || receipt.old_runtime_root != secondary.profile.runtime_root
+                || status.runtime_root != Some(receipt.runtime_root.as_path())
+                || secondary
+                    .owner
+                    .process_status()
+                    .is_none_or(|p| p.pid != receipt.app_pid)
+            {
+                return Err("replacement did not preserve physical evidence".into());
+            }
+            return Ok(());
+        }
+        if Instant::now() >= until {
+            return Err(format!(
+                "replacement deadline: {:?}, {:?}, {:?}",
+                state.phase,
+                secondary.owner.peer_command_error(),
+                secondary.owner.pending()
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+async fn attach_before_start(launch: &Launch, fail_early: bool) -> Result<()> {
+    let (fm, local) = links(launch).await?;
+    let (node, store) = create_node_with_authority(launch, 32, Arc::new(launch.fm.clone())).await?;
+    let (mut owner, id) =
+        ControlledNode::new(node, launch.ingress()?, NodeDescription::default(), &local)
+            .map_err(err)?;
+    assert!(owner.local_status().runtime_root.is_none());
+    assert!(!owner.local_status().package_registered);
+    let arguments = if fail_early {
+        "--stateful-primary --block-registration"
+    } else {
+        "--stateful-lifecycle --data-replicator"
+    };
+    owner.start(
+        &launch.package,
+        APPLICATION,
+        &[("Arguments".into(), arguments.into())],
+    )?;
+    let root = owner
+        .local_status()
+        .runtime_root
+        .ok_or("missing acquired root")?
+        .to_owned();
+    assert!(root.is_dir() && root.starts_with(launch.directory.join("hosting")));
+    assert!(!owner.local_status().package_registered);
+    assert!(!owner.try_close_executor(Duration::from_secs(1)).await?);
+    let until = wire::deadline();
+    if fail_early {
+        owner.fence_failure();
+        assert!(owner.start(&launch.package, APPLICATION, &[]).is_err());
+    } else {
+        while !owner.local_status().package_registered {
+            owner.drive()?;
+            owner.collect(Instant::now())?;
+            assert!(Instant::now() < until);
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+    owner.begin_shutdown(until);
+    loop {
+        owner.drive()?;
+        owner.collect(Instant::now())?;
+        assert!(Instant::now() < until);
+        if owner.terminate()?
+            && owner
+                .try_close_executor(until.saturating_duration_since(Instant::now()))
+                .await?
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert!(owner.cleanup_status().directory_released && !root.exists());
+    assert!(owner
+        .process_status()
+        .is_some_and(|p| p.reaped && p.group_drained));
+    assert_eq!(owner.local_status().host_replacement_count, 0);
+    assert!(owner.local_status().host_replacements.is_empty());
+    owner.revoke_fm(id, until)?;
+    assert_eq!(
+        tokio::time::timeout_at(until, owner.next_event())
+            .await
+            .map_err(err)??,
+        ControlEvent::Closed(id)
+    );
+    fm.closed(until).await?;
+    assert!(store.close().await.map_err(err)?.is_clean());
     Ok(())
 }
 
@@ -734,6 +1035,10 @@ async fn peer_links(primary: &Launch, secondary: &Launch) -> Result<(Link, Link)
 }
 
 pub(crate) async fn run(launches: &[Launch; 2], interruption: Interruption) -> Result<()> {
+    if interruption == Interruption::Startup {
+        attach_before_start(&launches[0], true).await?;
+        return attach_before_start(&launches[1], false).await;
+    }
     let (source, target) = peer_links(&launches[0], &launches[1]).await?;
     let mut primary = Host::new(&launches[0], source).await?;
     let mut secondary = match Host::new(&launches[1], target).await {
