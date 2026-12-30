@@ -37,7 +37,16 @@ impl RapClient {
                 registration,
                 flags,
                 ..
-            } => ("ReplicaOpen", rap::request(registration, body, *flags)),
+            } => (
+                if body.service.persisted
+                    && body.replica.state == fube_ra::protocol::NativeReplicaState::StandBy
+                {
+                    "StatefulServiceReopen"
+                } else {
+                    "ReplicaOpen"
+                },
+                rap::request(registration, body, *flags),
+            ),
             ra::Effect::Close {
                 body,
                 registration,

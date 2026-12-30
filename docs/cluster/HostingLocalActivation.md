@@ -256,8 +256,15 @@ Volatile profiles still require explicit `false`.
 Use ordinary `Close` and drive until the [committed Down StandBy](RustRaPort.md#r8a-fresh-local-persisted-primary)
 and execution quiescence. Full `quiescent()` still waits for Hosting usage.
 Call `terminate`, drive and collect the release on `Ok(false)`, then retry
-termination before closing the executor and store. This profile grants
-neither FM admission nor automatic reopen, removal or promotion.
+termination before closing the executor and store. Ordinary Close does not
+authorize reopen, removal or promotion.
+
+An authenticated transient `RAReportFault` from an open replica instead
+drives [same-host Restart](RustRaPort.md#r8b-live-persisted-restart).
+Hosting carries `StatefulServiceReopen` and its distinct reply on the
+original IPC session. No new deployment or second usage acquisition is
+needed. The `rust-txn-app` fixture opts into `--local-restart` on persisted
+loopback only. Its diagnostic route observes recovery, not serving authority.
 
 ### FM-authorized fresh Primary
 

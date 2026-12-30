@@ -63,7 +63,9 @@ dropped-list `QueuedDelete`/`ForceDelete`, restored `InDrop` close modes
 and retryable or terminal registration, reopen and close failures. Trusted
 outcomes do not enable persisted reopen through Hosting/RAP. The separate
 [R8a profile](RustRaPort.md#r8a-fresh-local-persisted-primary) exercises
-only a fresh local persisted singleton Open and shutdown.
+a fresh local persisted singleton Open and shutdown, and
+[R8b](RustRaPort.md#r8b-live-persisted-restart) exercises same-host
+transient Restart, not deployed startup.
 The [same-Primary configuration increment](MinimalFmCluster.md#same-primary-active-configuration-stage-5-increment)
 adds DoReconfiguration/Reply and peer Activate/Reply, including inherited
 configuration bodies, exact actors/generation/priority and action dispatch.

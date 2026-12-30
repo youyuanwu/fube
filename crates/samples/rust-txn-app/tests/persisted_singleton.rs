@@ -2,9 +2,18 @@
 use fube_hosting::local::{Activation, Options, Profile};
 use fube_node::local::Node;
 use fube_ra::{entity as ra, protocol::*};
-use fube_ra_store::{Identity, Store};
+use fube_ra_store::{self as store, Identity, Store};
 use serde_json::Value;
-use std::{fs, os::unix::fs::DirBuilderExt, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    fs,
+    os::unix::fs::DirBuilderExt,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -13,6 +22,31 @@ use tokio::{
 use uuid::Uuid;
 
 const WAIT: Duration = Duration::from_secs(15);
+
+struct RefuseOnce {
+    inner: Arc<Store>,
+    armed: AtomicBool,
+}
+
+impl store::KeyValueStore for RefuseOnce {
+    fn submit(&self, request: store::Request) -> store::Result<store::Operation> {
+        if matches!(request, store::Request::Update(_)) && self.armed.swap(false, Ordering::SeqCst)
+        {
+            return Err(store::Error::new(
+                store::ErrorKind::Busy,
+                "injected store veto",
+            ));
+        }
+        self.inner.submit(request)
+    }
+    fn stats(&self) -> store::Stats {
+        self.inner.stats()
+    }
+    fn close(&self) -> store::StoreFuture<'_, store::CloseReport> {
+        store::KeyValueStore::close(self.inner.as_ref())
+    }
+}
+
 struct Fixture(PathBuf);
 
 impl Fixture {
@@ -39,7 +73,7 @@ impl Fixture {
             r#"
 <ServiceManifest Name="RustRuntimeService" Version="1.0" xmlns="http://schemas.microsoft.com/2011/01/fabric">
   <ServiceTypes><StatefulServiceType ServiceTypeName="RustTxnType" HasPersistedState="true"/></ServiceTypes>
-  <CodePackage Name="Code" Version="1.0"><EntryPoint><ExeHost><Program>rust-txn-app</Program></ExeHost></EntryPoint></CodePackage>
+  <CodePackage Name="Code" Version="1.0"><EntryPoint><ExeHost><Program>rust-txn-app</Program><Arguments>--local-restart</Arguments></ExeHost></EntryPoint></CodePackage>
   <Resources><Endpoints><Endpoint Name="Rpc" Protocol="tcp" Type="Internal" Port="{port}"/></Endpoints></Resources>
 </ServiceManifest>"#
         );
@@ -105,6 +139,10 @@ async fn drive_until(node: &mut Node, ready: impl Fn(&Node) -> bool) {
 }
 
 async fn request(endpoint: &str, method: &str, action: &str) -> Value {
+    response(endpoint, method, action, 200).await
+}
+
+async fn response(endpoint: &str, method: &str, action: &str, expected: u16) -> Value {
     let (address, prefix) = endpoint
         .strip_prefix("http://")
         .unwrap()
@@ -120,7 +158,10 @@ async fn request(endpoint: &str, method: &str, action: &str) -> Value {
         stream.write_all(request.as_bytes()).await.unwrap();
         let mut response = String::new();
         stream.read_to_string(&mut response).await.unwrap();
-        assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {expected} ")),
+            "{response}"
+        );
         serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
     })
     .await
@@ -129,6 +170,15 @@ async fn request(endpoint: &str, method: &str, action: &str) -> Value {
 
 #[tokio::test]
 async fn fresh_primary_commits_to_ktl_and_closes_to_down_standby() {
+    singleton(false).await;
+}
+
+#[tokio::test]
+async fn transient_fault_reopens_the_same_ktl_store_without_serving() {
+    singleton(true).await;
+}
+
+async fn singleton(restart: bool) {
     let fixture = Fixture::new();
     let work = fixture.0.join("data");
     let db = fixture.0.join("ra.sqlite");
@@ -168,9 +218,13 @@ async fn fresh_primary_commits_to_ktl_and_closes_to_down_standby() {
         node_activated: true,
         fabric_upgrading: false,
     };
+    let store_gate = Arc::new(RefuseOnce {
+        inner: store.clone(),
+        armed: AtomicBool::new(false),
+    });
     let mut node = Node::new(
         Activation::new(options.clone()).unwrap(),
-        store.clone(),
+        store_gate.clone(),
         admission.clone(),
         Default::default(),
     )
@@ -227,6 +281,65 @@ async fn fresh_primary_commits_to_ktl_and_closes_to_down_standby() {
     let read = request(endpoint, "GET", "service").await;
     assert_eq!(read["provider"]["rows"]["7"], commit);
 
+    if restart {
+        let pid = node.activation().process_status().unwrap().pid;
+        store_gate.armed.store(true, Ordering::SeqCst);
+        assert_eq!(
+            request(endpoint, "POST", "transient").await["reported"],
+            "Transient"
+        );
+        drive_until(&mut node, |n| {
+            n.snapshot(id).committed.is_some_and(|s| {
+                s.phase == ra::Phase::Ready
+                    && s.body.replica.up
+                    && s.body.replica.state == NativeReplicaState::StandBy
+            }) && n
+                .activation()
+                .logs()
+                .iter()
+                .any(|line| line.starts_with("LOCAL_TXN_REOPEN "))
+        })
+        .await;
+        let reopened = node.snapshot(id).committed.unwrap();
+        assert!(!store_gate.armed.load(Ordering::SeqCst));
+        assert_eq!(reopened.body.unit, state.body.unit);
+        let r = &reopened.body.replica;
+        assert_eq!((r.id, r.instance), (40, 51));
+        assert!(r.service_endpoint.is_empty() && !r.replication_endpoint.is_empty());
+        assert_eq!(node.activation().process_status().unwrap().pid, pid);
+        assert_eq!(reopened.usage, state.usage);
+        assert_ne!(
+            reopened.runtime.as_ref().unwrap().acquisition,
+            state.runtime.as_ref().unwrap().acquisition
+        );
+        assert_eq!(node.retained_usage(), 1);
+        let logs = node.activation().logs();
+        let diagnostics = logs
+            .iter()
+            .find_map(|line| line.strip_prefix("LOCAL_TXN_REOPEN "))
+            .unwrap();
+        let info = request(diagnostics, "GET", "diagnostics").await;
+        assert_eq!(info["provider"]["open"], "Existing");
+        assert_eq!(info["partition"], partition.to_string());
+        assert_eq!(info["replica"], 40);
+        assert_eq!(
+            info["access"],
+            serde_json::json!(["NotPrimary", "NotPrimary"])
+        );
+        assert_eq!(info["writable"], false);
+        let provider = &info["provider"];
+        assert!(
+            provider["replayed"]["7"] == commit || provider["rebuilt"]["7"] == commit,
+            "{info}"
+        );
+        assert_eq!(
+            response(diagnostics, "POST", "large/8", 503).await["outcome"],
+            "not-writable"
+        );
+        response(diagnostics, "GET", "service", 503).await;
+        response(endpoint, "GET", "service", 404).await;
+    }
+
     assert!(node
         .close(body.unit.id.clone(), ra::CloseMode::Drop)
         .is_err());
@@ -252,6 +365,7 @@ async fn fresh_primary_commits_to_ktl_and_closes_to_down_standby() {
     node.close_executor(WAIT).await.unwrap();
     assert!(store.close().await.unwrap().is_clean());
     drop(node);
+    drop(store_gate);
     drop(store);
     assert!(!deployment.exists());
     assert!(work.join(format!("{}_40", partition.simple())).is_dir());
@@ -313,7 +427,10 @@ async fn fresh_primary_commits_to_ktl_and_closes_to_down_standby() {
     let replica = &report.replicas.0[0].replicas.0[0].description;
     assert_eq!(replica.state, NativeReplicaState::StandBy);
     assert!(!replica.up);
-    assert_eq!((replica.id, replica.instance), (40, 50));
+    assert_eq!(
+        (replica.id, replica.instance),
+        (40, if restart { 51 } else { 50 })
+    );
     drop(loaded);
     assert!(store.close().await.unwrap().is_clean());
 }

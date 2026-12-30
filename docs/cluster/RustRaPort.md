@@ -1859,7 +1859,7 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 | Order | RA work and current gap | Required behavior and evidence |
 |---|---|---|
 | R1. [Startup and reporting](#r1-startup-and-replica-reporting) | Shared RA and configured startup transport support empty and closed volatile inventory. The model adds persisted StandBy and InDrop singletons, activation, registration, reopen and close retries. Launchers still bootstrap fresh-empty. | Extend to persisted Hosting/RAP execution and live Node admission. Separate node readiness, upload completion and serving authority. |
-| R2. [RAP faults](#r2-rap-faults) | One-way `RAReportFault` reaches the live RA from the owned application session. Stateless and volatile Primary callbacks exercise Drop and Abort. | [R7a](#r7a-persisted-singleton-restart) models persisted Restart. Keep live persisted execution gated until Hosting/RAP reopen is qualified. |
+| R2. [RAP faults](#r2-rap-faults) | One-way `RAReportFault` reaches the live RA from the owned application session. Stateless and volatile Primary callbacks exercise Drop and Abort. | [R8b](#r8b-live-persisted-restart) exercises Restart for the local persisted singleton, not client-initiated restart or host replacement. |
 | R3. Replica lifecycle | [R3a](#r3a-missing-and-closed-getlsn) handles missing and closed `GetLSN` targets. [R3b](#r3b-closed-deactivate-and-replacement) and [R3c](#r3c-closed-activate-and-createreplica-retries) cover closed peer configuration and volatile Idle replacement races. [R3d](#r3d-primary-changes-during-creation-and-activation) covers volatile Idle Drop and pending I/S redirection. | Qualify persisted rebuild and broader in-flight membership changes separately. |
 | R4. Reconfiguration | Live swaps, failover, [R4a phase-0 abort](#r4a-phase-0-demotion-abort), [R4b phase-1 data-loss reporting](#r4b-phase-1-data-loss-reporting), [R4c volatile Secondary restart](#r4c-volatile-secondary-restart-during-failover), [R4d multi-survivor recovery](#r4d-multiple-survivors-after-declared-loss), [R4e same-epoch loss updates](#r4e-secondary-loss-during-promotion), [R4f higher-epoch Primary returns](#r4f-higher-epoch-primary-returns), [R4g candidate loss](#r4g-candidate-loss-during-active-promotion) and [R4h later Dropped instances](#r4h-later-dropped-instances-during-promotion). | Live replacement builds, persisted restart and deployed multi-survivor recovery remain separate. |
 | R5. [Durable restart](#8-restart-protocol-and-safety-boundary) | [R5a](#r5a-local-store-load-and-fixups) loads committed entities. [R5b](#r5b-bound-restart-and-node-incarnation) reserves the incarnation. [R5c](#r5c-supervisor-fenced-startup-preparation) fences the old owners. [R5d](#r5d-reserved-stateless-rejoin) reconciles embedded stateless inventory. [R5e](#r5e-interrupted-stateless-handoff) retains ownership across cancelled waits. [R5f](#r5f-re-fencing-a-failed-replacement-child) re-fences failed pre-Hosting children. [R5g](#r5g-loss-after-hosting-release) covers a live-observed registered app. [R5h](#r5h-loss-before-live-app-observation) distinguishes withheld from issued launch permission. [R5i](#r5i-volatile-singleton-inventory) reconciles a lost volatile singleton. [R5j](#r5j-configured-secondary-inventory) qualifies 3/2 Secondary preparation. [R5k](#r5k-configured-secondary-rejoin-and-rebuild) rejoins and explicitly rebuilds it. [R5l](#r5l-interrupted-secondary-peer-rebinding) re-fences interrupted peer updates. [R5m](#r5m-configured-primary-loss) rebuilds a failed Primary as a Secondary after promotion. [R5n](#r5n-interrupted-former-primary-rejoin) preserves promotion across interrupted uploads and peer binding. [R5o](#r5o-loss-after-rejoin-before-rebuild) handles repeated loss before rebuild. [R5p](#r5p-loss-of-a-rebuilt-secondary) handles a second loss after admission. [R5q](#r5q-primary-loss-after-rebuild) qualifies a rebuilt Secondary as candidate or voter after Primary loss. [R5r](#r5r-repeated-primary-loss) repeats promotion after restoration. | Separate FM and persisted RAP reopen remain separate. Never restore saved access or adopt an old host. |
@@ -1868,7 +1868,7 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 | R5. Survivor loss during rebuild | [R5ap](#r5ap-survivor-loss-before-explicit-rebuild) rejects a new rebuild without undoing rejoin. [R5aq](#r5aq-survivor-loss-during-idle-copy) stops build retries and rejects late copy success. [R5ar](#r5ar-survivor-loss-before-build-reply-acceptance) rechecks both apps before accepting the Ready Idle. [R5as](#r5as-survivor-loss-after-ready-idle-acceptance) preserves the Ready Idle without starting membership admission. [R5at](#r5at-survivor-loss-before-admission-send) withholds the queued send without rolling back the committed epoch. [R5au](#r5au-survivor-loss-during-admission-catch-up) and [R5av](#r5av-survivor-loss-during-admission-deactivation) cover catch-up and deactivation. [R5aw](#r5aw-survivor-loss-during-admission-activation) and [R5ax](#r5ax-survivor-loss-during-the-final-runtime-update) cover activation and the final runtime update. [R5ay](#r5ay-survivor-loss-before-admission-reply-acceptance) checks live owners at FM reply acceptance. | Complete for the embedded volatile profile. Both survivors must remain live through FM acceptance. |
 | R6. Remaining RA dependencies | [R6a](#r6a-independent-fm-and-fmm-generations) separates generations and LFUM uploads. [R6b](#r6b-independent-node-registration-and-initial-uploads) separates startup readiness. [R6c](#r6c-remote-fm-service-epoch-check) checks remote FM epochs. [R6d](#r6d-live-manager-routing) binds live manager links. [R6e](#r6e-application-and-fabric-upgrades) covers upgrades and cancellation, [R6f](#r6f-partition-notifications-and-servicebusy) partition status, [R6g](#r6g-client-queries-and-faults) client operations and [R6h](#r6h-health-and-resource-reporting) reporting. | Complete for the bounded RA endpoints. Deployment adapters, persisted service execution and native handler/interoperability qualification are separate gates. |
 | R7. Persisted lifecycle | [R7a restart](#r7a-persisted-singleton-restart) and [R7b StandBy promotion](#r7b-persisted-standby-primary-promotion) extend the singleton store model. [R7c rebuild](#r7c-persisted-idle-and-secondary-rebuild) and [R7d activation](#r7d-persisted-secondary-activation) cover a 2/1 destination. [R7e build](#r7e-persisted-primary-idle-build) and [R7f removal](#r7f-persisted-primary-idle-removal) cover its Primary. [R7g admission](#r7g-persisted-secondary-admission) joins them. [R7h recovery](#r7h-persisted-pair-recovery) and [R7i redirect](#r7i-persisted-candidate-redirect) reconfigure a reopened pair. [R7j](#r7j-interrupted-pair-recovery) through [R7m](#r7m-repeated-redirects-and-recovery) cover interrupted and repeated rounds. | [Complete for the bounded RA/store model](#r7n-model-qualification). |
-| R8. Live persisted execution | [R8a](#r8a-fresh-local-persisted-primary) opens a fresh local persisted 1/1 Primary through Hosting and RAP. | Qualify transient restart, reopen, FM-directed promotion, real copy and recovery before enabling a persisted cluster workload. |
+| R8. Live persisted execution | [R8a](#r8a-fresh-local-persisted-primary) opens a fresh local persisted 1/1 Primary. [R8b](#r8b-live-persisted-restart) reopens its existing data as StandBy after a transient fault. | Qualify FM-directed promotion, real copy and process recovery before enabling a persisted cluster workload. |
 
 For each increment, port native state-machine cases with the same starting
 state, inputs, timers, committed state and outgoing actions. Use a scripted
@@ -2089,7 +2089,7 @@ Preserve these native rules as the profile expands:
 
 #### R2. RAP faults
 
-**Implemented for the live volatile profile.** [Hosting](../../crates/libs/fube-hosting/src/ipc/server.rs)
+[Hosting](../../crates/libs/fube-hosting/src/ipc/server.rs)
 accepts actor 12 `RAReportFault` only as one-way traffic.
 [Node](../../crates/libs/fube-node/src/local/rap_intake.rs) decodes the
 FT, local replica, native fault and activity, checks the original session
@@ -2111,7 +2111,7 @@ close retry, usage release and terminal reporting paths apply. No fault
 reply, host termination, FM placement or automatic rebuild is implied.
 Local-only stateful owners retain their existing reporting boundary.
 Persisted transient faults require [Restart](#r7a-persisted-singleton-restart);
-the live executor does not admit persisted replicas and must not substitute Drop.
+the [local singleton](#r8b-live-persisted-restart) does not substitute Drop.
 
 The [executor cases](../../crates/libs/fube-ra/tests/entity/fault.rs)
 cover identity, store veto, duplicate and delete races, close retry and
@@ -3147,10 +3147,35 @@ back before Close. It verifies that the KTL container survives physical host
 cleanup and that SQLite reload produces a Down StandBy inventory entry. It
 does **not** reopen application data or prove crash recovery.
 
-**Next, R8b:** drive a transient fault through no-drop Restart, commit the
-new replica instance before `StatefulServiceReopen`, and verify the previous
-value under `OpenMode::Existing` without restoring write access. R8c requires
-explicit FM intent for promotion. Live paired copy, Secondary activation and
+#### R8b. Live persisted Restart
+
+The same ExeHost can report a transient fault on the exact registered
+lifetime. As in [R7a](#r7a-persisted-singleton-restart), Restart is an
+in-memory close intent. It sends identity-only `ReplicaClose` with no
+Drop or Abort flags. It cannot be requested as an ordinary local Close or
+loaded as a durable close mode. A RAP crash error alone is not a Hosting
+exit. Confirmed host loss leaves the local profile Down, without launching
+another process.
+
+Only a matching successful Close and the **committed instance increment**
+release the old registration, the previous StandBy Down observation and
+the next lookup. The new registration reuses the original package usage.
+A definite busy store refusal can retry the retained completion; uncertainty
+holds the original ticket. Until `StatefulServiceReopenReply` succeeds,
+LFUM reports the previous instance Down even after registration (OpenSF
+`ra/FailoverUnit.cpp::TryGetConfigurationInternal`). Reopen uses the existing
+replica registration policy and `Reopening` retry thresholds. An ordinary
+Open reply, a stale lifetime or mismatched retry flags cannot complete it.
+
+The [live restart case](../../crates/samples/rust-txn-app/tests/persisted_singleton.rs)
+recovers the committed TStore marker and version through rebuild or replay
+notifications in `OpenMode::Existing`. The process and replica ID stay the
+same. StandBy Up has a replication endpoint but no service endpoint; RAP
+denies both read and write access. This is not an FM report ACK, promotion,
+Node restart, or process-crash recovery.
+
+**Next, R8c:** require explicit FM `DoReconfiguration` intent for promotion
+of the reopened singleton. Live paired copy, Secondary activation and
 process-crash recovery remain later qualification steps.
 
 #### Action inventory and ownership

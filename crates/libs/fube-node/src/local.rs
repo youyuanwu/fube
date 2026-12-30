@@ -209,6 +209,7 @@ enum Work {
     ReleaseStandbyUsage(PartitionId, u64),
     Registered(ra::RegistrationCompletion),
     Open(ra::OpenCompletion),
+    Reopen(ra::OpenCompletion),
     Closed(ra::CloseCompletion),
     Event(ipc::Delivery, ra::EntityId),
     Retry(PartitionId, bool),
@@ -2526,6 +2527,7 @@ impl Node {
             },
             Work::Registered(v) => ra::Command::Registered(Box::new(v.clone())),
             Work::Open(v) => ra::Command::CompleteOpen(Box::new(v.clone())),
+            Work::Reopen(v) => ra::Command::CompleteReopen(Box::new(v.clone())),
             Work::Closed(v) => ra::Command::CompleteClose(Box::new(v.clone())),
             Work::Retry(unit, true) => ra::Command::RetryClose(unit.clone()),
             Work::Retry(unit, false) => ra::Command::RetryOpen(unit.clone()),
@@ -2591,6 +2593,21 @@ impl Node {
         match front.ticket.as_ref().unwrap().observation() {
             ra::TicketObservation::OwnerLost => return Err(Error::OwnerLost),
             ra::TicketObservation::Status(ra::Status::Complete(result)) => {
+                // A definite store refusal can retry the frozen completion, not
+                // the RAP callback. Unknown stays on its original ticket.
+                if let Err(ra::Failure::Store(error)) = &result {
+                    use fube_ra_store::ErrorKind;
+                    if matches!(
+                        error.kind,
+                        ErrorKind::Busy | ErrorKind::Capacity | ErrorKind::NotExecuted
+                    ) && (matches!(front.work, Work::Reopen(_))
+                        || matches!(&front.work, Work::Closed(event)
+                                if self.ra.snapshot(event.unit.id.guid.0).committed.is_some_and(|s| s.close_mode == Some(ra::CloseMode::Restart))))
+                    {
+                        self.pending.front_mut().unwrap().ticket = None;
+                        return Ok(());
+                    }
+                }
                 // Rejected native control and faults own no registration offer.
                 // Surface failure without stranding unrelated cleanup callbacks.
                 if let Err(error) = &result {

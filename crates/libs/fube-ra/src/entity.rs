@@ -540,6 +540,7 @@ pub enum Command {
     /// Trusted local fresh 1/1 Primary Open, not promotion or FM AddPrimary admission.
     OpenLocalPrimary(Box<AddInstance>),
     CompleteOpen(Box<OpenCompletion>),
+    CompleteReopen(Box<OpenCompletion>),
     /// Explicit new retry work, not an automatic duplicate dispatch.
     RetryOpen(PartitionId),
     Remove {
@@ -719,6 +720,7 @@ enum Kind {
     OpenLocalStateful,
     OpenLocalPrimary,
     Complete,
+    CompleteReopen,
     Retry,
     Remove {
         source: NodeInstance,
@@ -954,7 +956,7 @@ pub enum Effect {
     PrimaryReply(Box<AddPrimaryReply>),
     /// Local observation only; never serialize this as AddInstance/CreateReplicaReply.
     LocalStatefulOpenReply(Box<AddInstanceReply>),
-    /// Retained terminal reporting for local-only stateful profiles.
+    /// Retained Down or terminal reporting for local-only stateful profiles.
     StatefulClosePending {
         body: Arc<AddInstance>,
         mode: CloseMode,
@@ -1513,6 +1515,9 @@ impl Executor {
                 to_vec(&body),
             ),
             Command::CompleteOpen(body) => (body.unit.id.guid.0, Kind::Complete, to_vec(&body)),
+            Command::CompleteReopen(body) => {
+                (body.unit.id.guid.0, Kind::CompleteReopen, to_vec(&body))
+            }
             Command::OpenLocalStateful(body) => {
                 (body.unit.id.guid.0, Kind::OpenLocalStateful, to_vec(&body))
             }
@@ -2782,7 +2787,7 @@ fn transition(
                 disposition: Disposition::Applied,
             })
         }
-        Kind::Complete => opening::complete(work, state, config),
+        Kind::Complete | Kind::CompleteReopen => opening::complete(work, state, config),
         Kind::ReleaseStandbyUsage(acquisition) => {
             let Some(current) = state.filter(|s| s.down_standby() && s.usage == Some(*acquisition))
             else {
@@ -2839,23 +2844,7 @@ fn transition(
                 .checked_add(1)
                 .ok_or(Failure::Capacity)?;
             Ok(Transition {
-                effects: vec![if let Some(registration) = &current.runtime {
-                    Effect::RuntimeOpen {
-                        token: current.open_token,
-                        body: current.body.clone(),
-                        registration: registration.clone(),
-                        flags: config
-                            .policy(RetryState::Opening)
-                            .flags(current.open_failures),
-                    }
-                } else {
-                    Effect::Open {
-                        token: current.open_token,
-                        lookup: 0,
-                        body: current.body.clone(),
-                        usage: current.usage,
-                    }
-                }],
+                effects: vec![opening::request(current, config)],
                 update: Update::Memory(proposed),
                 disposition: Disposition::Applied,
             })
@@ -2899,6 +2888,11 @@ async fn persist(
     state: &EntityState,
     insert: bool,
 ) -> Result<()> {
+    if state.close_mode == Some(CloseMode::Restart) {
+        return Err(Failure::Admission(
+            "restart close is not a durable FT state",
+        ));
+    }
     let value = to_vec(&Stored {
         format: ENTITY_FORMAT,
         body: state.body.as_ref(),

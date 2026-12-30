@@ -317,7 +317,15 @@ fn configuration(state: Option<&EntityState>) -> Option<FailoverUnitInfo> {
                         {
                             description.state = NativeReplicaState::InBuild;
                         }
-                        if state.runtime.is_none()
+                        // Registration does not complete StatefulServiceReopen.
+                        // Until RAP succeeds, FM still knows the prior instance.
+                        if state.phase == Phase::Opening
+                            && state.body.service.persisted
+                            && local.state == NativeReplicaState::StandBy
+                        {
+                            description.instance = local.instance - 1;
+                            description.up = false;
+                        } else if state.runtime.is_none()
                             && local.up
                             && description.state == NativeReplicaState::StandBy
                         {

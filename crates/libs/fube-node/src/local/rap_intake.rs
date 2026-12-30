@@ -29,6 +29,7 @@ pub(super) enum Kind {
     Built,
     Removed,
     Open,
+    Reopen,
     Closed,
     Unsupported,
 }
@@ -79,6 +80,7 @@ impl Incoming {
                     "ReplicatorBuildIdleReplicaReply" => Kind::Built,
                     "ReplicatorRemoveIdleReplicaReply" => Kind::Removed,
                     "ReplicaOpenReply" => Kind::Open,
+                    "StatefulServiceReopenReply" => Kind::Reopen,
                     "ReplicaCloseReply" => Kind::Closed,
                     _ => Kind::Unsupported,
                 };
@@ -175,16 +177,23 @@ impl ProxyInput {
                     Work::Removed(event)
                 }
             }
-            Kind::Open => Work::Open(ra::OpenCompletion {
-                unit: body.unit,
-                replica: body.local,
-                error: body.error.error,
-                flags: body.flags,
-                detail: ra::ProxyErrorDetail {
-                    message: body.error.message,
-                    api: body.error.api,
-                },
-            }),
+            Kind::Open | Kind::Reopen => {
+                let event = ra::OpenCompletion {
+                    unit: body.unit,
+                    replica: body.local,
+                    error: body.error.error,
+                    flags: body.flags,
+                    detail: ra::ProxyErrorDetail {
+                        message: body.error.message,
+                        api: body.error.api,
+                    },
+                };
+                if matches!(kind, Kind::Reopen) {
+                    Work::Reopen(event)
+                } else {
+                    Work::Open(event)
+                }
+            }
             Kind::Closed => Work::Closed(ra::CloseCompletion {
                 unit: body.unit,
                 replica: body.local,

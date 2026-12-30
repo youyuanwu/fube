@@ -72,6 +72,7 @@ impl Incoming {
             if !matches!(
                 action.as_str(),
                 "ReplicaOpenReply"
+                    | "StatefulServiceReopenReply"
                     | "ReplicaCloseReply"
                     | "ProxyUpdateServiceDescriptionReply"
                     | "ReplicatorBuildIdleReplicaReply"

@@ -194,6 +194,35 @@ fn fail_registration(state: &mut EntityState, error: i64, effects: &mut Vec<Effe
     }
     fail(state, error, effects);
 }
+fn reopening(state: &EntityState) -> bool {
+    state.body.service.persisted && state.body.replica.state == NativeReplicaState::StandBy
+}
+
+fn policy(state: &EntityState, config: &NativeConfig) -> RetryPolicy {
+    config.policy(if reopening(state) {
+        RetryState::Reopening
+    } else {
+        RetryState::Opening
+    })
+}
+
+pub(super) fn request(state: &EntityState, config: &NativeConfig) -> Effect {
+    match &state.runtime {
+        Some(registration) => Effect::RuntimeOpen {
+            token: state.open_token,
+            body: state.body.clone(),
+            registration: registration.clone(),
+            flags: policy(state, config).flags(state.open_failures),
+        },
+        None => Effect::Open {
+            token: state.open_token,
+            lookup: 0,
+            body: state.body.clone(),
+            usage: state.usage,
+        },
+    }
+}
+
 pub(super) fn registered(
     mut state: EntityState,
     event: RegistrationCompletion,
@@ -231,20 +260,16 @@ pub(super) fn registered(
             body.service.version = event.version.clone();
             body.replica.version = event.version;
         });
-        state.runtime = Some(event.registration.clone());
-        effects.push(Effect::RuntimeOpen {
-            token: state.open_token,
-            body: state.body.clone(),
-            registration: event.registration,
-            flags: config
-                .policy(RetryState::Opening)
-                .flags(state.open_failures),
-        });
+        state.runtime = Some(event.registration);
+        effects.push(request(&state, config));
         return Ok(lifecycle::changed(state, effects, false));
     }
     effects.extend(dispose(&event));
     state.last_retry_error = event.error;
-    if registration_retryable(event.error) {
+    let existing = reopening(&state);
+    if registration_retryable(event.error)
+        || (existing && event.error != APPLICATION_INSTANCE_DELETED)
+    {
         match config
             .policy(RetryState::Registration)
             .failure(&mut state.registration_failures)?
@@ -266,8 +291,9 @@ pub(super) fn registered(
     } else {
         fail_registration(&mut state, event.error, &mut effects);
     }
-    // Native registration retry job selects memory update even for terminal FSR.
-    Ok(lifecycle::changed(state, effects, false))
+    // Losing an existing persisted replica requires a durable terminal write.
+    let durable = existing && state.phase == Phase::Closed;
+    Ok(lifecycle::changed(state, effects, durable))
 }
 pub(super) fn runtime_failure(
     mut state: EntityState,
@@ -277,10 +303,7 @@ pub(super) fn runtime_failure(
 ) -> Result<Transition> {
     state.last_retry_error = error;
     let mut effects = Vec::new();
-    match config
-        .policy(RetryState::Opening)
-        .failure(&mut state.open_failures)?
-    {
+    match policy(&state, config).failure(&mut state.open_failures)? {
         Action::Drop => {
             if error != APPLICATION_HOST_CRASH && state.runtime.is_some() && state.usage.is_some() {
                 if let Some(peer) = &mut state.peer_creation {
@@ -311,22 +334,19 @@ pub(super) fn complete(
     let Some(current) = current else {
         return Ok(Transition::ignored(Disposition::IgnoredStale));
     };
+    let reopen = reopening(current);
     if current.phase != Phase::Opening
         || !current.body.replica.up
         || event.unit.current.older_than(current.body.unit.current)
         || event.replica.instance != current.body.replica.instance
-        || event.replica.state == NativeReplicaState::StandBy
-    // native StandBy, not pre-Ready normalization
+        || reopen != matches!(work.kind, Kind::CompleteReopen)
+        || reopen != (event.replica.state == NativeReplicaState::StandBy)
     {
         return Ok(Transition::ignored(Disposition::IgnoredStale));
     }
-    if current.runtime.is_none()
-        || (config
-            .policy(RetryState::Opening)
-            .flags(current.open_failures)
-            == ABORT
-            && event.flags != ABORT)
-    {
+    let retry = policy(current, config);
+    let flags = retry.flags(current.open_failures);
+    if current.runtime.is_none() || ((reopen || flags == ABORT) && event.flags != flags) {
         return Ok(Transition::ignored(Disposition::IgnoredStale));
     }
     if current.body.service.stateful {
@@ -339,7 +359,16 @@ pub(super) fn complete(
         {
             return Ok(Transition::ignored(Disposition::IgnoredStale));
         }
-        if event.error == PROXY_STATE_CHANGED_ON_DATA_LOSS
+        if reopen {
+            if (event.error == 0 || event.error == PROXY_STATE_CHANGED_ON_DATA_LOSS)
+                && (!event.replica.service_endpoint.is_empty()
+                    || event.replica.replication_endpoint.is_empty())
+            {
+                return Err(Failure::Admission(
+                    "reopen requires only a replication endpoint",
+                ));
+            }
+        } else if event.error == PROXY_STATE_CHANGED_ON_DATA_LOSS
             || (event.error == 0
                 && (event.replica.state != NativeReplicaState::InBuild
                     || if current.body.replica.current_role == NativeReplicaRole::Primary {
@@ -362,23 +391,20 @@ pub(super) fn complete(
     }
     let mut state = current.clone();
     let mut effects = Vec::new();
-    // Native applies Ready and endpoints before the separate current-policy clear.
+    // Reopen completes OpenReplicator, not service role change or promotion.
     state.phase = Phase::Ready;
     lifecycle::mutate_body(&mut state, |body| {
-        // Native initial Primary becomes Ready; a newly opened Idle stays InBuild.
-        body.replica.state =
-            if body.service.stateful && body.replica.current_role == NativeReplicaRole::Idle {
-                NativeReplicaState::InBuild
-            } else {
-                NativeReplicaState::Ready
-            };
+        body.replica.state = if reopen {
+            NativeReplicaState::StandBy
+        } else if body.service.stateful && body.replica.current_role == NativeReplicaRole::Idle {
+            NativeReplicaState::InBuild
+        } else {
+            NativeReplicaState::Ready
+        };
         body.replica.service_endpoint = event.replica.service_endpoint;
         body.replica.replication_endpoint = event.replica.replication_endpoint;
     });
-    if config
-        .policy(RetryState::Opening)
-        .clear(state.open_failures)
-    {
+    if retry.clear(state.open_failures) {
         effects.push(health(
             HealthEvent::ClearOpenWarning,
             0,

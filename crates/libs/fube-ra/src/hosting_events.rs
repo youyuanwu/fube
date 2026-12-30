@@ -129,23 +129,7 @@ pub(super) fn consume(
                     .retry_attempts
                     .checked_add(1)
                     .ok_or(Failure::Capacity)?;
-                effects.push(if let Some(registration) = &state.runtime {
-                    Effect::RuntimeOpen {
-                        token: state.open_token,
-                        body: state.body.clone(),
-                        registration: registration.clone(),
-                        flags: config
-                            .policy(RetryState::Opening)
-                            .flags(state.open_failures),
-                    }
-                } else {
-                    Effect::Open {
-                        token: state.open_token,
-                        lookup: 0,
-                        body: state.body.clone(),
-                        usage: state.usage,
-                    }
-                });
+                effects.push(opening::request(&state, config));
                 return Ok(lifecycle::changed(state, effects, false));
             }
             Disposition::HostingCloseRetryRequired => {

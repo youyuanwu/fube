@@ -51,6 +51,7 @@ pub(super) struct LifecycleRequest<T>(Request<T>);
 #[derive(Clone, Copy)]
 pub(super) enum Method {
     Open,
+    Reopen,
     Close,
     UpdateService,
     BuildIdleReplica,
@@ -62,8 +63,9 @@ pub(super) enum Method {
 }
 
 impl Method {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::Open,
+        Self::Reopen,
         Self::Close,
         Self::UpdateService,
         Self::BuildIdleReplica,
@@ -83,6 +85,7 @@ impl Method {
     fn action(self) -> &'static str {
         match self {
             Self::Open => "ReplicaOpen",
+            Self::Reopen => "StatefulServiceReopen",
             Self::Close => "ReplicaClose",
             Self::UpdateService => "ProxyUpdateServiceDescription",
             Self::BuildIdleReplica => "ReplicatorBuildIdleReplica",
