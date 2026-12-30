@@ -5,6 +5,9 @@ use super::*;
 enum Stop {
     AdmissionEnd,
     Catchup,
+    BeforeCreate,
+    BeforeDeactivate,
+    BeforeAck,
     Deactivated,
     Activating,
     RecoveryEnd,
@@ -50,6 +53,19 @@ async fn interrupt(p: &mut StandbyDiscovery, s: &mut StandbyDiscovery, stop: Sto
             catchup,
             Action::UpdateConfiguration(_, NativeProxyFlags::CATCH_UP)
         ));
+        return;
+    }
+    if matches!(
+        stop,
+        Stop::BeforeCreate | Stop::BeforeDeactivate | Stop::BeforeAck
+    ) {
+        let create = catchup_pair(primary, peer, &answer).await;
+        if stop != Stop::BeforeCreate {
+            let deactivate = build_pair(primary, peer, &answer, &create).await;
+            if stop == Stop::BeforeAck {
+                deactivate_pair(primary, peer, &deactivate).await;
+            }
+        }
         return;
     }
     let action = rebuild_pair(primary, peer, &answer).await;
@@ -111,20 +127,32 @@ fn bind_reports(
     assert!(primary.primary_updates().next().is_none() && peer.rebuild_updates().next().is_none());
 }
 
-async fn recover(primary: &mut StandbyDiscovery, peer: &mut StandbyDiscovery, stop: Stop) {
-    start(primary, true);
-    start(peer, true);
-    let (p, p_info) = reopen_report(primary, 0).await;
-    let (s, s_info) = reopen_report(peer, 0).await;
+async fn start_recovery(
+    primary: &mut StandbyDiscovery,
+    peer: &mut StandbyDiscovery,
+    stop: Stop,
+    now: i64,
+) -> DoReconfiguration {
+    let (p, p_info) = reopen_report(primary, now).await;
+    let (s, s_info) = reopen_report(peer, now).await;
     assert_ne!(p.unit.previous, Epoch::default());
     assert_eq!(p.unit.current, s.unit.current);
-    let retain_pc = matches!(stop, Stop::Catchup | Stop::Deactivated | Stop::Activating);
+    let retain_pc = !matches!(
+        stop,
+        Stop::AdmissionEnd | Stop::RecoveryEnd | Stop::RedirectEnd
+    );
     assert_eq!(
         p_info.intermediate == Epoch::default(),
         stop == Stop::Catchup
     );
     assert_eq!(s.unit.previous == Epoch::default(), !retain_pc);
-    assert_eq!(s.replica.current_role == Idle, stop == Stop::Deactivated);
+    assert_eq!(
+        s.replica.current_role == Idle,
+        matches!(
+            stop,
+            Stop::BeforeDeactivate | Stop::BeforeAck | Stop::Deactivated
+        )
+    );
     bind_reports(primary, peer, &p_info, &s_info);
     let mut next = lifecycle::intent(&p);
     let mut remote = s.replica.clone();
@@ -143,13 +171,27 @@ async fn recover(primary: &mut StandbyDiscovery, peer: &mut StandbyDiscovery, st
     };
     assert!(lifecycle::promote(primary, &wrong).is_err());
     lifecycle::promote(primary, &next).unwrap();
-    let answer = progress(primary, peer, 20, 18).await;
+    next
+}
+
+async fn recover(primary: &mut StandbyDiscovery, peer: &mut StandbyDiscovery, stop: Stop) {
+    start(primary, true);
+    start(peer, true);
+    let next = start_recovery(primary, peer, stop, 0).await;
+    let peer_last = match stop {
+        // Older history: a larger tail cannot force a redirect, and a
+        // smaller tail need only have reached its own catch-up threshold.
+        Stop::BeforeCreate => 10,
+        Stop::BeforeDeactivate => 25,
+        _ => 18,
+    };
+    let answer = progress(primary, peer, 20, peer_last).await;
     assert_eq!(answer.replica.unit, next.configuration.unit);
     assert_eq!(
         answer.deactivation.catchup_lsn,
         match stop {
-            Stop::Catchup | Stop::AdmissionEnd => 9,
-            Stop::RecoveryEnd | Stop::Deactivated | Stop::Activating => 12,
+            Stop::Catchup | Stop::AdmissionEnd | Stop::BeforeCreate | Stop::BeforeDeactivate => 9,
+            Stop::RecoveryEnd | Stop::BeforeAck | Stop::Deactivated | Stop::Activating => 12,
             Stop::RedirectEnd => 15,
         }
     );
@@ -159,8 +201,61 @@ async fn recover(primary: &mut StandbyDiscovery, peer: &mut StandbyDiscovery, st
         panic!("no FM reply")
     };
     assert_eq!(reply.unit.current, next.configuration.unit.current);
-    assert_eq!(reply.replicas.0[0].node, p.replica.node);
-    assert_eq!(reply.replicas.0[1].node, s.replica.node);
+    assert_eq!(&reply.replicas.0[0].node, primary.local_node());
+    assert_eq!(&reply.replicas.0[1].node, peer.local_node());
+}
+
+#[tokio::test]
+async fn only_committed_deactivation_makes_a_larger_peer_lsn_eligible() {
+    for stop in [Stop::BeforeDeactivate, Stop::BeforeAck] {
+        let (mut primary, store, hooks) =
+            post_fixup_at(&peer_source(), [saved()], Duration::from_millis(100)).await;
+        let (mut peer, other, _) = post_fixup([destination()], WAIT).await;
+        interrupt(&mut primary, &mut peer, stop).await;
+        let Some(Action::Deactivate(_, old)) = primary.primary_action(ID) else {
+            panic!("expected outstanding deactivation")
+        };
+        let replicas = &old.configuration.replicas.0;
+        for (model, replica) in [(&mut primary, &replicas[0]), (&mut peer, &replicas[1])] {
+            model.transient_fault(ID, replica).unwrap();
+            assert_eq!(model.restart_host_down(ID, replica), Disposition::Applied);
+        }
+        let request = start_recovery(&mut primary, &mut peer, stop, 2 * TIMER).await;
+        let answer = progress(&mut primary, &mut peer, 20, 25).await;
+        assert_eq!(
+            answer.deactivation == old.deactivation,
+            stop == Stop::BeforeAck
+        );
+        let (entered, release) = hooks.pause(false);
+        let write = primary.submit_stored_primary(ID).unwrap();
+        entered.await.unwrap();
+        assert!(write.wait().await.is_err());
+        assert_eq!(primary.poll_primary(ID), Err(Failure::Unknown));
+        assert_eq!(
+            lifecycle::promote(&mut primary, &request),
+            Ok(Disposition::IgnoredPending)
+        );
+        assert!(primary.primary_action(ID).is_none());
+        assert!(primary.submit_stored_primary(ID).is_err());
+        release.send(()).unwrap();
+        write.resolve(WAIT).await.unwrap();
+        assert_eq!(primary.poll_primary(ID), Ok(Disposition::Applied));
+        match primary.primary_action(ID).unwrap() {
+            Action::UpdateConfiguration(config, NativeProxyFlags::CATCH_UP) => {
+                assert_eq!(stop, Stop::BeforeDeactivate);
+                assert_eq!(config.replicas.0[0].last_lsn, 20);
+                assert_eq!(config.replicas.0[1].last_lsn, -1);
+            }
+            Action::ChangeConfiguration(config) => {
+                assert_eq!(stop, Stop::BeforeAck);
+                assert_eq!(config.replicas.0[0].last_lsn, -1);
+                assert_eq!(config.replicas.0[1].last_lsn, 25);
+            }
+            other => panic!("unexpected selection {other:?}"),
+        }
+        other.close().await.unwrap();
+        store.close().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -225,6 +320,9 @@ async fn sqlite_interruption_requires_fresh_reports_and_fm_selection_of_the_corr
     for stop in [
         Stop::AdmissionEnd,
         Stop::Catchup,
+        Stop::BeforeCreate,
+        Stop::BeforeDeactivate,
+        Stop::BeforeAck,
         Stop::Deactivated,
         Stop::Activating,
         Stop::RecoveryEnd,

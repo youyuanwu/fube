@@ -441,8 +441,9 @@ entry point rejects stores carrying the R5b node record.
 
 1. Enumerate `ra/entity/v1` once. Validate the entire bounded snapshot
    before writing anything: canonical format 2, [destination format 3](#r7c-persisted-idle-and-secondary-rebuild),
-   [Primary format 4](#r7e-persisted-primary-idle-build) or
-   [membership format 5](#r7g-persisted-secondary-admission), exact lowercase FT key,
+   [Primary format 4](#r7e-persisted-primary-idle-build),
+   [membership format 5](#r7g-persisted-secondary-admission) or
+   [unconfirmed peer history format 6](#r7k-unequal-deactivation-histories), exact lowercase FT key,
    matching partition and node IDs, strictly older stored node instances,
    lifecycle consistency and supported service profiles. No native database
    import, unknown format, FM-service FT or deployed persisted reopen.
@@ -1857,7 +1858,7 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 | R5. Survivor loss during rejoin | [R5ah](#r5ah-survivor-loss-during-explicit-removal) rejects removal after survivor loss or replacement. [R5ai](#r5ai-survivor-loss-before-restart-handoff) checks live survivor apps before handoff. [R5aj](#r5aj-survivor-loss-before-recovered-hosting-release) rechecks survivors before Hosting preparation and app launch. [R5ak](#r5ak-survivor-loss-before-recovered-profile-publication) withholds profile publication after app launch. [R5al](#r5al-survivor-loss-before-recovered-profile-admission) blocks admission of an already published profile. [R5am](#r5am-survivor-loss-before-peer-updates) checks both survivors before each peer update. [R5an](#r5an-survivor-loss-before-peer-receipt-acceptance) keeps sent updates pending on survivor loss. [R5ao](#r5ao-survivor-loss-during-peer-connection-confirmation) blocks connection confirmation after survivor loss. | Both survivors must remain live through peer binding. |
 | R5. Survivor loss during rebuild | [R5ap](#r5ap-survivor-loss-before-explicit-rebuild) rejects a new rebuild without undoing rejoin. [R5aq](#r5aq-survivor-loss-during-idle-copy) stops build retries and rejects late copy success. [R5ar](#r5ar-survivor-loss-before-build-reply-acceptance) rechecks both apps before accepting the Ready Idle. [R5as](#r5as-survivor-loss-after-ready-idle-acceptance) preserves the Ready Idle without starting membership admission. [R5at](#r5at-survivor-loss-before-admission-send) withholds the queued send without rolling back the committed epoch. [R5au](#r5au-survivor-loss-during-admission-catch-up) and [R5av](#r5av-survivor-loss-during-admission-deactivation) cover catch-up and deactivation. [R5aw](#r5aw-survivor-loss-during-admission-activation) and [R5ax](#r5ax-survivor-loss-during-the-final-runtime-update) cover activation and the final runtime update. [R5ay](#r5ay-survivor-loss-before-admission-reply-acceptance) checks live owners at FM reply acceptance. | Complete for the embedded volatile profile. Both survivors must remain live through FM acceptance. |
 | R6. Remaining RA dependencies | [R6a](#r6a-independent-fm-and-fmm-generations) separates generations and LFUM uploads. [R6b](#r6b-independent-node-registration-and-initial-uploads) separates startup readiness. [R6c](#r6c-remote-fm-service-epoch-check) checks remote FM epochs. [R6d](#r6d-live-manager-routing) binds live manager links. [R6e](#r6e-application-and-fabric-upgrades) covers upgrades and cancellation, [R6f](#r6f-partition-notifications-and-servicebusy) partition status, [R6g](#r6g-client-queries-and-faults) client operations and [R6h](#r6h-health-and-resource-reporting) reporting. | Complete for the bounded RA endpoints. Deployment adapters, persisted service execution and native handler/interoperability qualification are separate gates. |
-| R7. Persisted lifecycle | [R7a restart](#r7a-persisted-singleton-restart) and [R7b StandBy promotion](#r7b-persisted-standby-primary-promotion) extend the singleton store model. [R7c rebuild](#r7c-persisted-idle-and-secondary-rebuild) and [R7d activation](#r7d-persisted-secondary-activation) cover a 2/1 destination. [R7e build](#r7e-persisted-primary-idle-build) and [R7f removal](#r7f-persisted-primary-idle-removal) cover its Primary. [R7g admission](#r7g-persisted-secondary-admission) joins them. [R7h recovery](#r7h-persisted-pair-recovery) reconfigures a reopened stable pair. [R7i redirect](#r7i-persisted-candidate-redirect) can promote the recovered Secondary. [R7j](#r7j-interrupted-pair-recovery) starts a fresh round after selected interruptions. | Unequal deactivation histories, further redirects and live Hosting/RAP execution remain separate. |
+| R7. Persisted lifecycle | [R7a restart](#r7a-persisted-singleton-restart) and [R7b StandBy promotion](#r7b-persisted-standby-primary-promotion) extend the singleton store model. [R7c rebuild](#r7c-persisted-idle-and-secondary-rebuild) and [R7d activation](#r7d-persisted-secondary-activation) cover a 2/1 destination. [R7e build](#r7e-persisted-primary-idle-build) and [R7f removal](#r7f-persisted-primary-idle-removal) cover its Primary. [R7g admission](#r7g-persisted-secondary-admission) joins them. [R7h recovery](#r7h-persisted-pair-recovery) reconfigures a reopened stable pair. [R7i redirect](#r7i-persisted-candidate-redirect) can promote the recovered Secondary. [R7j](#r7j-interrupted-pair-recovery) and [R7k](#r7k-unequal-deactivation-histories) restart selected interrupted rounds. | Interrupted redirected builds, further redirects and live Hosting/RAP execution remain separate. |
 
 For each increment, port native state-machine cases with the same starting
 state, inputs, timers, committed state and outgoing actions. Use a scripted
@@ -3005,22 +3006,52 @@ determine which previous configuration (PC) the model will accept:
 | Committed state at interruption | PC for the new round |
 |---|---|
 | Both replicas entered the first recovery but catch-up has not committed | Keep the original PC. The unfinished CC only fences the epoch. |
+| Primary committed catch-up but still lists the peer InBuild | Keep the original PC. Use [R7k](#r7k-unequal-deactivation-histories) to distinguish a pending deactivation from a lost acknowledgment. |
 | Both committed deactivation, or the destination has started but not completed RAP activation | Keep the original PC. An `S/S/I` destination retains its intermediate vote through `GetLSN`; its Idle runtime still needs a fresh build. |
 | Secondary cleared PC on successful activation; Primary still reports IC equal to CC | Use the activated CC as the new PC. This covers admission, ordinary recovery and redirected promotion before final END. |
 
 The Primary clears its old IC when committing the new FM intent. Both
-nodes query fresh progress and require matching deactivation history.
+nodes query fresh progress and verify the expected deactivation histories.
 No prior status, build, activation or END completion is replayed. The
 [paired cases](../../crates/libs/fube-ra/tests/standby/interrupted.rs)
-exercise six SQLite restart windows and an uncertain PC replacement.
+exercise nine SQLite restart windows and an uncertain PC replacement.
 This is a bounded RA model, not FM report collection or quorum selection.
-In particular, interruption after Primary catch-up but before the peer
-commits deactivation can leave different histories and is not covered.
 
 See RA `FailoverUnit.cpp:624–645,931–970,1737–1752,3427–3441`,
 `Test.StateMachine.Rebuild.cpp:176–186` and FM
 `InBuildFailoverUnit.cpp:177–209,479–521,634–640`,
 `ReconfigurationTask.cpp:325–354`.
+
+#### R7k. Unequal deactivation histories
+
+In the first `P/P` and `S/S` recovery round, Primary catch-up can commit
+before the destination receives `CreateReplica` or commits `Deactivate`.
+The Primary's local [format 6 record](../../crates/libs/fube-ra/src/storage_load.rs)
+adds the peer's last confirmed deactivation epoch and catch-up LSN to
+format 5. The row returns to format 5 when the Primary commits the
+deactivation reply or a new FM round. Older format-5 records still load,
+but cannot establish a missing prior history.
+
+After restart, both StandBy reports must agree on the original PC and
+the interrupted CC. The Primary reports IC equal to CC and an InBuild
+peer. The destination's report distinguishes two cases:
+
+| Destination evidence | Selection after fresh status and `GetLSN` |
+|---|---|
+| No IC, local `S/N/S` or `S/N/I`, remote Primary InBuild | Require the exact prior history. The newer completed Primary epoch wins even if the peer reports a larger LSN. Rebuild the peer before activation. |
+| `S/S/I`, IC equal to CC, remote Primary Ready | `Deactivate` committed but its acknowledgment was lost. Require the new history on both replicas and compare their last LSNs normally. |
+
+Each replica must have reached its own catch-up LSN. The older tail
+is not evidence of committed progress in the newer epoch. Only this
+unequal-history case permits `CreateReplica` below the peer's reported
+tail, never below its confirmed catch-up LSN. The build and deactivation
+commits still gate activation and END. This model does not execute the
+copy or reconcile application data.
+
+The [paired cases](../../crates/libs/fube-ra/tests/standby/interrupted.rs)
+hold LSNs fixed across the deactivation boundary and check that neither
+catch-up nor redirect escapes an uncertain selection write. See
+`FailoverUnit.cpp:735–820,1967–2025,2094–2156,2178–2201`.
 
 #### Action inventory and ownership
 

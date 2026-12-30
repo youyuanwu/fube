@@ -1,6 +1,7 @@
 //! Persisted 2/1 destination. CreateReplica changes an open StandBy to Idle;
 //! only the Primary's later configuration controls can admit it as Secondary.
 use super::*;
+use membership::PairHistory;
 use NativeReplicaRole::{Idle, Primary, Secondary};
 use NativeReplicaState::{InBuild, Ready};
 
@@ -36,6 +37,7 @@ struct Proposal {
 
 pub(super) struct State {
     primary: Option<Replica>,
+    pair_history: PairHistory,
     history: ReplicaDeactivationInfo,
     stage: Stage,
     pending: Option<Box<Proposal>>,
@@ -50,9 +52,14 @@ impl State {
         (peer.current_role == Primary && !self.writing()).then_some((peer, &reply.replica.replica))
     }
 
-    pub(super) fn recovered(primary: Replica, history: ReplicaDeactivationInfo) -> Box<Self> {
+    pub(super) fn recovered(
+        primary: Replica,
+        history: ReplicaDeactivationInfo,
+        pair_history: PairHistory,
+    ) -> Box<Self> {
         Box::new(Self {
             primary: Some(primary),
+            pair_history,
             history,
             stage: Stage::StandBy,
             pending: None,
@@ -136,6 +143,7 @@ pub(super) fn restore(body: &AddInstance, load: StandbyLoad) -> Result<Option<Bo
     }
     Ok(Some(Box::new(State {
         primary: None,
+        pair_history: PairHistory::Shared,
         history,
         stage: Stage::StandBy,
         pending: None,
@@ -304,7 +312,7 @@ impl StandbyDiscovery {
         }
         let member = ft.membership.clone().expect("recovered pair");
         member.check_size(&body, self.settings.max_command_bytes)?;
-        let mut state = State::recovered(peer.clone(), member.history.clone());
+        let mut state = State::recovered(peer.clone(), member.history.clone(), PairHistory::Shared);
         state.propose(Stage::Status, body, member.history.clone(), Some(member));
         ft.primary = primary::State::default();
         ft.rebuild = Some(state);
@@ -410,11 +418,20 @@ impl StandbyDiscovery {
                 }
                 return Ok(Disposition::IgnoredStale);
             }
-            Stage::Progress(progress)
-                if unit == &ft.body.unit
-                    && member.previous_role == local.previous_role
-                    && request.deactivation.epoch == unit.current
-                    && request.deactivation.catchup_lsn >= progress.replica.replica.last_lsn => {}
+            Stage::Progress(progress) => {
+                // A tail from an older Primary epoch may be false progress.
+                let floor = match state.pair_history {
+                    PairHistory::Shared => progress.replica.replica.last_lsn,
+                    PairHistory::PrimaryAdvanced => state.history.catchup_lsn,
+                };
+                if unit != &ft.body.unit
+                    || member.previous_role != local.previous_role
+                    || request.deactivation.epoch != unit.current
+                    || request.deactivation.catchup_lsn < floor
+                {
+                    return Ok(Disposition::IgnoredPending);
+                }
+            }
             Stage::StandBy if ft.membership.is_none() => {}
             _ => return Ok(Disposition::IgnoredPending),
         }
@@ -693,6 +710,7 @@ impl StandbyDiscovery {
                 remote: remote.clone(),
                 intermediate: Epoch::default(),
                 history: request.deactivation.clone(),
+                unconfirmed_peer: None,
             };
             membership.check_size(&body, limit)?;
             Some(Box::new(membership))

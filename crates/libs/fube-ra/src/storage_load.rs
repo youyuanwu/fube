@@ -15,11 +15,19 @@ enum Fixed {
 const REBUILD_FORMAT: u32 = 3;
 const BUILD_FORMAT: u32 = 4;
 const MEMBERSHIP_FORMAT: u32 = 5;
+const UNCONFIRMED_PEER_FORMAT: u32 = 6;
 
 #[derive(Serialize, Deserialize)]
 struct MembershipRecord<T> {
     base: Inline<Stored<T>>,
     membership: Membership,
+}
+
+#[derive(Serialize, Deserialize)]
+struct UnconfirmedPeerRecord<T> {
+    base: Inline<Stored<T>>,
+    membership: Membership,
+    peer_history: ReplicaDeactivationInfo,
 }
 
 pub(super) fn encode_membership(
@@ -29,6 +37,15 @@ pub(super) fn encode_membership(
 ) -> Result<Vec<u8>> {
     membership.validate(body)?;
     let mut base = stored(body, phase, None, false);
+    if let Some(peer_history) = &membership.unconfirmed_peer {
+        base.format = UNCONFIRMED_PEER_FORMAT;
+        return to_vec(&UnconfirmedPeerRecord {
+            base: Inline(base),
+            membership: membership.clone(),
+            peer_history: peer_history.clone(),
+        })
+        .map_err(|_| Failure::Capacity);
+    }
     base.format = MEMBERSHIP_FORMAT;
     to_vec(&MembershipRecord {
         base: Inline(base),
@@ -220,6 +237,15 @@ fn fixup(
             let decoded: MembershipRecord<AddInstance> =
                 from_slice_with_budget(&record.value, &mut charge).map_err(invalid)?;
             let canonical = to_vec(&decoded);
+            decoded.membership.validate(&decoded.base.0.body)?;
+            membership = Some(Box::new(decoded.membership));
+            (decoded.base.0, None, canonical)
+        }
+        UNCONFIRMED_PEER_FORMAT => {
+            let mut decoded: UnconfirmedPeerRecord<AddInstance> =
+                from_slice_with_budget(&record.value, &mut charge).map_err(invalid)?;
+            let canonical = to_vec(&decoded);
+            decoded.membership.unconfirmed_peer = Some(decoded.peer_history);
             decoded.membership.validate(&decoded.base.0.body)?;
             membership = Some(Box::new(decoded.membership));
             (decoded.base.0, None, canonical)

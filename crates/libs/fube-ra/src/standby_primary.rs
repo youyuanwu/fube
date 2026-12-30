@@ -62,6 +62,7 @@ impl Proposal {
 pub(super) struct State {
     stage: Stage,
     peer: Option<Box<Replica>>,
+    older_peer_history: Option<ReplicaDeactivationInfo>,
     intent: Option<Box<DoReconfiguration>>,
     pending: Option<Box<Proposal>>,
 }

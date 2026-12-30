@@ -10,6 +10,9 @@ pub(super) struct Membership {
     pub(super) remote: Replica,
     pub(super) intermediate: Epoch,
     pub(super) history: ReplicaDeactivationInfo,
+    // Kept separately in format 6 until the peer acknowledges Deactivate.
+    #[serde(skip)]
+    pub(super) unconfirmed_peer: Option<ReplicaDeactivationInfo>,
 }
 
 impl Membership {
@@ -18,6 +21,23 @@ impl Membership {
         let remote = &self.remote;
         let unit = &body.unit;
         let stable = unit.previous == Epoch::default();
+        if let Some(old) = &self.unconfirmed_peer {
+            if stable
+                || !is_first_round(unit)
+                || local.previous_role != Primary
+                || local.current_role != Primary
+                || remote.previous_role != Secondary
+                || remote.current_role != Secondary
+                || remote.state != InBuild
+                || self.intermediate != unit.current
+                || self.history.epoch != unit.current
+                || !rebuild::valid_history(old, unit.previous)
+                || !old.epoch.primary().older_than(unit.current.primary())
+                || old.catchup_lsn > self.history.catchup_lsn
+            {
+                return Err(Failure::Admission("invalid unconfirmed peer history"));
+            }
+        }
         let recovery = !stable
             && matches!(
                 (local.previous_role, remote.previous_role),
@@ -185,7 +205,7 @@ impl Membership {
     }
 }
 
-fn is_first_round(unit: &FailoverUnit) -> bool {
+pub(super) fn is_first_round(unit: &FailoverUnit) -> bool {
     unit.previous.configuration.checked_add(PRIMARY_STEP) == Some(unit.current.configuration)
 }
 
@@ -204,10 +224,17 @@ fn reopened_from(local: &Replica, saved: &Replica) -> bool {
         && (saved.first_lsn, saved.last_lsn) == (-1, -1)
 }
 
-pub(super) fn interrupted_pair(p: &FailoverUnitInfo, s: &FailoverUnitInfo) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PairHistory {
+    Shared,
+    PrimaryAdvanced,
+}
+
+pub(super) fn interrupted_pair(p: &FailoverUnitInfo, s: &FailoverUnitInfo) -> Option<PairHistory> {
+    use PairHistory::{PrimaryAdvanced, Shared};
     let ([primary, old_s], [secondary, old_p]) = (p.replicas.0.as_slice(), s.replicas.0.as_slice())
     else {
-        return false;
+        return None;
     };
     let mut unit = p.unit.clone();
     unit.previous = s.unit.previous;
@@ -225,7 +252,7 @@ pub(super) fn interrupted_pair(p: &FailoverUnitInfo, s: &FailoverUnitInfo) -> bo
         || !reopened_from(&primary.description, &old_p.description)
         || !reopened_from(&secondary.description, &old_s.description)
     {
-        return false;
+        return None;
     }
     let pc = (
         primary.description.previous_role,
@@ -242,36 +269,48 @@ pub(super) fn interrupted_pair(p: &FailoverUnitInfo, s: &FailoverUnitInfo) -> bo
     if p.intermediate == Epoch::default() {
         // Neither side passed catch-up. The unfinished CC is an epoch fence,
         // not an activated configuration that can replace the original PC.
-        return same_pc
+        return (same_pc
             && no_secondary_ic
             && secondary.description.current_role == Secondary
             && [primary, old_s]
                 .iter()
                 .all(|r| r.intermediate_role == NativeReplicaRole::None)
             && old_p.description.state == InBuild
-            && old_s.description.state == InBuild;
+            && old_s.description.state == InBuild)
+            .then_some(Shared);
     }
 
     if p.intermediate != p.unit.current
         || primary.intermediate_role != Primary
         || old_s.intermediate_role != Secondary
-        || old_p.description.state != Ready
-        || old_s.description.state != Ready
     {
-        return false;
+        return None;
+    }
+    if same_pc && old_s.description.state == InBuild && old_p.description.state == InBuild {
+        // The Primary committed catch-up. CreateReplica can already have
+        // changed the destination to S/I, but it has not committed Deactivate.
+        return (no_secondary_ic && matches!(secondary.description.current_role, Secondary | Idle))
+            .then_some(PrimaryAdvanced);
+    }
+    if old_p.description.state != Ready {
+        return None;
+    }
+    if same_pc && secondary.description.current_role == Idle {
+        // S/S/I proves Deactivate committed even if its reply was lost.
+        return (matches!(old_s.description.state, InBuild | Ready)
+            && s.intermediate == s.unit.current
+            && secondary.intermediate_role == Secondary
+            && old_p.intermediate_role == Primary)
+            .then_some(Shared);
+    }
+    if old_s.description.state != Ready
+        || secondary.description.current_role != Secondary
+        || !no_secondary_ic
+    {
+        return None;
     }
     if same_pc {
-        // The destination has committed either Deactivate (S/S/I) or
-        // Activate intent (S/N/S), but not successful RAP activation.
-        return match secondary.description.current_role {
-            Idle => {
-                s.intermediate == s.unit.current
-                    && secondary.intermediate_role == Secondary
-                    && old_p.intermediate_role == Primary
-            }
-            Secondary => no_secondary_ic,
-            _ => false,
-        };
+        return Some(Shared);
     }
     // The Secondary cleared PC on activation while the Primary still
     // reports IC. Only their shared CC can now be the next FM baseline.
@@ -279,14 +318,13 @@ pub(super) fn interrupted_pair(p: &FailoverUnitInfo, s: &FailoverUnitInfo) -> bo
         (Primary, Idle) => 1,
         (Primary, Secondary) if is_first_round(&p.unit) => PRIMARY_STEP,
         (Primary, Secondary) | (Secondary, Primary) => 2 * PRIMARY_STEP,
-        _ => return false,
+        _ => return None,
     };
-    p.unit.previous.configuration.checked_add(delta) == Some(p.unit.current.configuration)
-        && no_secondary_ic
-        && secondary.description.current_role == Secondary
+    (p.unit.previous.configuration.checked_add(delta) == Some(p.unit.current.configuration)
         && s.unit.previous == Epoch::default()
         && secondary.description.previous_role == NativeReplicaRole::None
-        && old_p.description.previous_role == NativeReplicaRole::None
+        && old_p.description.previous_role == NativeReplicaRole::None)
+        .then_some(Shared)
 }
 
 pub(super) fn recovery_unit(body: &AddInstance, retain_pc: bool) -> Result<FailoverUnit> {
@@ -394,6 +432,7 @@ pub(super) fn admission(
         remote,
         intermediate: local.unit.current,
         history: build.history.clone(),
+        unconfirmed_peer: None,
     };
     membership.check_size(&local, limit)?;
     membership.intermediate = Epoch::default();

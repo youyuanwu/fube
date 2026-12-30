@@ -153,6 +153,11 @@ async fn progress(
     assert!(primary
         .primary_get_lsn_reply(&target, &header, &stale)
         .is_err());
+    let mut wrong_epoch = *reply.clone();
+    wrong_epoch.deactivation.epoch.configuration += 1;
+    assert!(primary
+        .primary_get_lsn_reply(&target, &header, &wrong_epoch)
+        .is_err());
     assert_eq!(
         primary.primary_get_lsn_reply(source, &header, &reply),
         Ok(Disposition::IgnoredStale)
@@ -167,13 +172,12 @@ async fn progress(
     *reply
 }
 
-async fn rebuild_pair(
+async fn catchup_pair(
     primary: &mut StandbyDiscovery,
     peer: &mut StandbyDiscovery,
     progress: &GetLsnReply,
-) -> Action {
+) -> Box<CreateReplica> {
     let header = generation_header(7);
-    let p = primary.local_node().clone();
     let s = peer.local_node().clone();
     let catchup = lifecycle::advance(primary).await;
     assert_eq!(
@@ -192,7 +196,29 @@ async fn rebuild_pair(
     };
     assert_eq!(create.deactivation.epoch, rap.unit.current);
     assert_eq!(create.deactivation.catchup_lsn, rap.local.last_lsn);
-    peer.create_replica(&p, &header, &create).unwrap();
+    create
+}
+
+async fn build_pair(
+    primary: &mut StandbyDiscovery,
+    peer: &mut StandbyDiscovery,
+    progress: &GetLsnReply,
+    create: &CreateReplica,
+) -> Box<Deactivate> {
+    let header = generation_header(7);
+    let p = primary.local_node().clone();
+    let s = peer.local_node().clone();
+    let mut regressive = create.clone();
+    regressive.deactivation.catchup_lsn = progress.deactivation.catchup_lsn - 1;
+    assert_eq!(
+        peer.create_replica(&p, &header, &regressive),
+        Ok(Disposition::IgnoredPending)
+    );
+    assert!(peer.rebuild_updates().next().is_none());
+    assert_eq!(
+        peer.create_replica(&p, &header, create),
+        Ok(Disposition::Applied)
+    );
     let open = rebuild::commit_action(peer).await;
     let completion = rebuild::completion(&open);
     assert_eq!(
@@ -226,15 +252,39 @@ async fn rebuild_pair(
         panic!("missing deactivate")
     };
     assert_eq!(deactivate.configuration.replicas.0[1].state, Ready);
+    assert_eq!(deactivate.deactivation, create.deactivation);
+    deactivate
+}
+
+async fn deactivate_pair(
+    primary: &StandbyDiscovery,
+    peer: &mut StandbyDiscovery,
+    deactivate: &Deactivate,
+) -> Box<DeactivateReply> {
+    let header = generation_header(7);
+    let p = primary.local_node().clone();
     let mut wrong = deactivate.clone();
     wrong.deactivation.catchup_lsn += 1;
     assert!(peer.deactivate_rebuild(&p, &header, &wrong).is_err());
-    peer.deactivate_rebuild(&p, &header, &deactivate).unwrap();
+    peer.deactivate_rebuild(&p, &header, deactivate).unwrap();
     let Peer::DeactivateReply(_, ack) = rebuild::commit_action(peer).await else {
         panic!("missing deactivate reply")
     };
-    assert_eq!(peer.rebuild_history(ID), Some(&create.deactivation));
-    primary.primary_deactivate_reply(&s, &header, &ack).unwrap();
+    assert_eq!(peer.rebuild_history(ID), Some(&deactivate.deactivation));
+    ack
+}
+
+async fn rebuild_pair(
+    primary: &mut StandbyDiscovery,
+    peer: &mut StandbyDiscovery,
+    progress: &GetLsnReply,
+) -> Action {
+    let create = catchup_pair(primary, peer, progress).await;
+    let deactivate = build_pair(primary, peer, progress, &create).await;
+    let ack = deactivate_pair(primary, peer, &deactivate).await;
+    primary
+        .primary_deactivate_reply(peer.local_node(), &generation_header(7), &ack)
+        .unwrap();
     lifecycle::advance(primary).await
 }
 

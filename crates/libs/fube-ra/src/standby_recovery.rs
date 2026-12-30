@@ -62,7 +62,7 @@ impl StandbyDiscovery {
         {
             return Err(Failure::Admission("invalid recovered peer lifetime"));
         }
-        if let Some(report) = report {
+        let history = if let Some(report) = report {
             let local = ft.report();
             let own = &local.replicas.0[0];
             let (primary, secondary) = if peer.current_role == Primary {
@@ -70,11 +70,9 @@ impl StandbyDiscovery {
             } else {
                 (own, report)
             };
-            if !membership::interrupted_pair(primary, secondary) {
-                return Err(Failure::Admission(
-                    "inconsistent interrupted recovery reports",
-                ));
-            }
+            membership::interrupted_pair(primary, secondary).ok_or(Failure::Admission(
+                "inconsistent interrupted recovery reports",
+            ))?
         } else if ft.body.unit.previous != Epoch::default()
             || peer.previous_role != NativeReplicaRole::None
             || peer.current_role != saved.current_role
@@ -82,10 +80,24 @@ impl StandbyDiscovery {
             return Err(Failure::Admission(
                 "interrupted recovery requires both reports",
             ));
-        }
-        if peer.current_role == Primary {
-            ft.rebuild = Some(rebuild::State::recovered(peer, member.history.clone()));
         } else {
+            membership::PairHistory::Shared
+        };
+        if peer.current_role == Primary {
+            ft.rebuild = Some(rebuild::State::recovered(
+                peer,
+                member.history.clone(),
+                history,
+            ));
+        } else {
+            if history == membership::PairHistory::PrimaryAdvanced {
+                ft.primary.older_peer_history = Some(
+                    member
+                        .unconfirmed_peer
+                        .clone()
+                        .ok_or(Failure::Admission("missing pre-catch-up history"))?,
+                );
+            }
             ft.primary.peer = Some(Box::new(peer));
         }
         Ok(())
@@ -164,6 +176,7 @@ pub(super) fn start(
     body.replica.previous_role = body.replica.current_role;
     body.replica.current_role = Primary;
     member.intermediate = Epoch::default();
+    member.unconfirmed_peer = None;
     member.remote = remote;
     member.check_size(&body, limit)?;
     if echo.is_some() {
@@ -265,6 +278,9 @@ pub(super) fn completion(
                 let mut body = ft.body.clone();
                 body.replica = r.clone();
                 body.replica.state = Ready;
+                if membership::is_first_round(&body.unit) {
+                    member.unconfirmed_peer = Some(member.history.clone());
+                }
                 member.history = ReplicaDeactivationInfo {
                     epoch: body.unit.current,
                     catchup_lsn: r.last_lsn,
@@ -330,17 +346,25 @@ impl StandbyDiscovery {
         expected.first_lsn = result.replica.first_lsn;
         expected.last_lsn = result.replica.last_lsn;
         let mut member = ft.membership.clone().expect("recovered pair");
+        let peer_history = ft
+            .primary
+            .older_peer_history
+            .as_ref()
+            .unwrap_or(&member.history);
         if result.replica != expected
-            || reply.deactivation != member.history
+            || reply.deactivation != *peer_history
             || expected.first_lsn < 0
-            || expected.last_lsn < member.history.catchup_lsn
+            || expected.last_lsn < peer_history.catchup_lsn
         {
             return Err(Failure::Admission(
                 "foreign or incomplete Secondary progress",
             ));
         }
         let mut body = ft.body.clone();
-        let stage = if expected.last_lsn > last {
+        // Both status replies met their own catch-up floor. OpenSF filters
+        // older Primary epochs before comparing last LSNs.
+        let same_epoch = peer_history.epoch.primary() == member.history.epoch.primary();
+        let stage = if same_epoch && expected.last_lsn > last {
             body.replica.current_role = body.replica.previous_role;
             member.remote.current_role = member.remote.previous_role;
             Stage::Redirect {
@@ -427,6 +451,7 @@ impl StandbyDiscovery {
             return Ok(Disposition::IgnoredStale);
         }
         member.remote.state = Ready;
+        member.unconfirmed_peer = None;
         ft.primary
             .propose(Stage::Activate, ft.body.clone(), Some(member));
         Ok(Disposition::Applied)
