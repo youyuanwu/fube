@@ -2289,6 +2289,102 @@ fn primary_add(request: AddPrimary) -> Command {
 }
 
 #[tokio::test]
+async fn persisted_local_primary_is_opt_in_and_host_loss_commits_before_release() {
+    let mut request = primary_body();
+    request.service.persisted = true;
+    request.unit.target = 1;
+    request.unit.minimum = 1;
+    let open = || Command::OpenLocalPrimary(Box::new(request.clone()));
+    let (store, executor, hooks) = setup(WAIT).await;
+    assert!(matches!(
+        executor.submit(open()).unwrap().wait(WAIT).await,
+        Err(Failure::Unsupported(_))
+    ));
+    assert_eq!(hooks.calls.load(Ordering::SeqCst), 0);
+    finish(&store, &executor).await;
+
+    let (store, hooks) = controlled_store(WAIT).await;
+    let settings = Settings {
+        persisted_local_primary: true,
+        ..Default::default()
+    };
+    let executor = Executor::new(Arc::new(store.clone()), admission(), settings).unwrap();
+    for rejected in [
+        primary_add(request.clone()),
+        Command::OpenLocalPrimary(Box::new(primary_body())),
+    ] {
+        assert!(matches!(
+            executor.submit(rejected).unwrap().wait(WAIT).await,
+            Err(Failure::Unsupported(_))
+        ));
+    }
+    assert_eq!(hooks.calls.load(Ordering::SeqCst), 0);
+    let ticket = executor.submit(open()).unwrap();
+    ticket.wait(WAIT).await.unwrap();
+    assert!(matches!(
+        effects(&executor).as_slice(),
+        [Effect::Open { .. }]
+    ));
+    registered(&executor, &request, ticket.id).await;
+    let mut reply = complete(&request, ticket.id);
+    reply.replica.replication_endpoint = "127.0.0.1:12345".into();
+    run(&executor, Command::CompleteOpen(Box::new(reply))).await;
+    assert!(matches!(
+        effects(&executor).as_slice(),
+        [Effect::LocalStatefulOpenReply(_)]
+    ));
+    let opened = state(&executor);
+    let acquisition = opened.usage.unwrap();
+    let host = opened.runtime.as_ref().unwrap().host.clone();
+    let (entered, release) = hooks.pause(false);
+    let loss = executor
+        .submit(Command::HostDown(Box::new(HostDown {
+            unit: request.unit.id.clone(),
+            host,
+        })))
+        .unwrap();
+    tokio::time::timeout(WAIT, entered).await.unwrap().unwrap();
+    assert_eq!(state(&executor), opened);
+    assert!(executor.take_effects().is_empty());
+    release.send(()).unwrap();
+    loss.wait(WAIT).await.unwrap();
+    let down = state(&executor);
+    assert!(down.down_standby());
+    assert_eq!(down.usage, Some(acquisition));
+    let released = effects(&executor);
+    assert!(released
+        .iter()
+        .any(|e| matches!(e, Effect::ReleaseRegistration(_))));
+    assert!(!released
+        .iter()
+        .any(|e| matches!(e, Effect::ReleaseUsage { .. })));
+    assert!(matches!(
+        executor.submit(open()).unwrap().wait(WAIT).await,
+        Err(Failure::Unsupported(_))
+    ));
+    let retire = |acquisition| Command::ReleaseStandbyUsage {
+        unit: request.unit.id.clone(),
+        acquisition,
+    };
+    assert_eq!(
+        run(&executor, retire(acquisition + 1)).await,
+        Disposition::IgnoredStale
+    );
+    assert_eq!(
+        run(&executor, retire(acquisition)).await,
+        Disposition::Applied
+    );
+    assert_eq!(
+        run(&executor, retire(acquisition)).await,
+        Disposition::IgnoredStale
+    );
+    assert!(
+        matches!(effects(&executor).as_slice(), [Effect::ReleaseUsage { acquisition: id }] if *id == acquisition)
+    );
+    finish(&store, &executor).await;
+}
+
+#[tokio::test]
 async fn fm_add_primary_preserves_native_commit_retry_reply_and_closed_stale_semantics() {
     let (store, executor, hooks) = setup(WAIT).await;
     let mut request = body(1);

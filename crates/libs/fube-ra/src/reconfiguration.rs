@@ -634,7 +634,7 @@ fn local_primary(state: &EntityState) -> NodeInstance {
         .expect("admitted configuration Primary")
 }
 
-fn identity(replica: &Replica) -> Replica {
+pub(super) fn identity(replica: &Replica) -> Replica {
     Replica {
         node: replica.node.clone(),
         id: replica.id,

@@ -1868,7 +1868,7 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 | R5. Survivor loss during rebuild | [R5ap](#r5ap-survivor-loss-before-explicit-rebuild) rejects a new rebuild without undoing rejoin. [R5aq](#r5aq-survivor-loss-during-idle-copy) stops build retries and rejects late copy success. [R5ar](#r5ar-survivor-loss-before-build-reply-acceptance) rechecks both apps before accepting the Ready Idle. [R5as](#r5as-survivor-loss-after-ready-idle-acceptance) preserves the Ready Idle without starting membership admission. [R5at](#r5at-survivor-loss-before-admission-send) withholds the queued send without rolling back the committed epoch. [R5au](#r5au-survivor-loss-during-admission-catch-up) and [R5av](#r5av-survivor-loss-during-admission-deactivation) cover catch-up and deactivation. [R5aw](#r5aw-survivor-loss-during-admission-activation) and [R5ax](#r5ax-survivor-loss-during-the-final-runtime-update) cover activation and the final runtime update. [R5ay](#r5ay-survivor-loss-before-admission-reply-acceptance) checks live owners at FM reply acceptance. | Complete for the embedded volatile profile. Both survivors must remain live through FM acceptance. |
 | R6. Remaining RA dependencies | [R6a](#r6a-independent-fm-and-fmm-generations) separates generations and LFUM uploads. [R6b](#r6b-independent-node-registration-and-initial-uploads) separates startup readiness. [R6c](#r6c-remote-fm-service-epoch-check) checks remote FM epochs. [R6d](#r6d-live-manager-routing) binds live manager links. [R6e](#r6e-application-and-fabric-upgrades) covers upgrades and cancellation, [R6f](#r6f-partition-notifications-and-servicebusy) partition status, [R6g](#r6g-client-queries-and-faults) client operations and [R6h](#r6h-health-and-resource-reporting) reporting. | Complete for the bounded RA endpoints. Deployment adapters, persisted service execution and native handler/interoperability qualification are separate gates. |
 | R7. Persisted lifecycle | [R7a restart](#r7a-persisted-singleton-restart) and [R7b StandBy promotion](#r7b-persisted-standby-primary-promotion) extend the singleton store model. [R7c rebuild](#r7c-persisted-idle-and-secondary-rebuild) and [R7d activation](#r7d-persisted-secondary-activation) cover a 2/1 destination. [R7e build](#r7e-persisted-primary-idle-build) and [R7f removal](#r7f-persisted-primary-idle-removal) cover its Primary. [R7g admission](#r7g-persisted-secondary-admission) joins them. [R7h recovery](#r7h-persisted-pair-recovery) and [R7i redirect](#r7i-persisted-candidate-redirect) reconfigure a reopened pair. [R7j](#r7j-interrupted-pair-recovery) through [R7m](#r7m-repeated-redirects-and-recovery) cover interrupted and repeated rounds. | [Complete for the bounded RA/store model](#r7n-model-qualification). |
-| R8. Live persisted execution | Node admission, Hosting registration, RAP reopen and persisted transient faults remain gated. | Qualify actual copy, recovery and access transitions before admitting a persisted workload. |
+| R8. Live persisted execution | [R8a](#r8a-fresh-local-persisted-primary) opens a fresh local persisted 1/1 Primary through Hosting and RAP. | Qualify transient restart, reopen, FM-directed promotion, real copy and recovery before enabling a persisted cluster workload. |
 
 For each increment, port native state-machine cases with the same starting
 state, inputs, timers, committed state and outgoing actions. Use a scripted
@@ -3120,9 +3120,38 @@ this model.
 
 The OpenSF comparisons and scripted Hosting, RAP and peer outcomes are
 not native handler interoperability, power-loss testing or proof of
-application-data recovery. R8 starts at the live [Node admission](../../crates/libs/fube-node/src/local.rs),
-[RA profile](../../crates/libs/fube-ra/src/entity.rs) and
-[transient fault](../../crates/libs/fube-ra/src/lifecycle.rs) gates.
+application-data recovery.
+
+#### R8a. Fresh local persisted Primary
+
+The [opt-in Hosting profile](HostingLocalActivation.md#fresh-local-persisted-primary)
+admits `OpenLocalPrimary` only for a fresh persisted singleton. The manifest,
+digested type, Node and RA must agree on persistence and target/minimum 1/1.
+Registration is not readiness. The normal committed Open path binds the
+original runtime and sends `ReplicaOpen`; the application constructs its
+own transactional replicator. Neither FM `AddPrimary` nor peer creation
+acquires this capability.
+
+OpenSF `ra/FailoverUnit.cpp:4760-4779,5472-5513,5592-5624` distinguishes
+Close from Drop. Ordinary persisted Close sends only replica identity and
+no flags. Successful Close or loss of the opened host commits Down StandBy,
+not a tombstone. `Phase::Ready` denotes an open FT here, **not** a serving
+replica. The same replica ID and instance survive without endpoints, runtime
+or progress. As in `ra/ServiceTypeRegistrationWrapper.cpp:128-147`, Down
+releases registration but retains package usage. Terminal Node teardown
+returns that exact acquisition once; it does not acknowledge an FM report.
+
+The [live fixture](../../crates/samples/rust-txn-app/tests/persisted_singleton.rs)
+commits a TStore value through the application's public endpoint and reads it
+back before Close. It verifies that the KTL container survives physical host
+cleanup and that SQLite reload produces a Down StandBy inventory entry. It
+does **not** reopen application data or prove crash recovery.
+
+**Next, R8b:** drive a transient fault through no-drop Restart, commit the
+new replica instance before `StatefulServiceReopen`, and verify the previous
+value under `OpenMode::Existing` without restoring write access. R8c requires
+explicit FM intent for promotion. Live paired copy, Secondary activation and
+process-crash recovery remain later qualification steps.
 
 #### Action inventory and ownership
 

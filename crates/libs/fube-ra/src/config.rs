@@ -57,6 +57,7 @@ pub enum NodeProperty {
 }
 
 pub struct NativeConfig {
+    pub(super) persisted_local_primary: bool,
     pub(super) allow_active_replica_delete: bool,
     thresholds: [[AtomicI32; 4]; 7],
     notification: [AtomicI64; 4],
@@ -100,6 +101,7 @@ impl NativeConfig {
             },
         ];
         Self {
+            persisted_local_primary: settings.persisted_local_primary,
             allow_active_replica_delete: settings.allow_active_replica_delete,
             thresholds: std::array::from_fn(|s| {
                 let p = policies[s];

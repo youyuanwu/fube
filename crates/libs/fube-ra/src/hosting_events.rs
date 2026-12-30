@@ -66,8 +66,7 @@ pub(super) fn consume(
                 {
                     Disposition::IgnoredStale
                 } else if !s.body.replica.up {
-                    // Native down-reopen requires persisted state, which this
-                    // stateless consumer profile does not admit.
+                    // Registration alone cannot authorize a persisted reopen.
                     Disposition::HostingMatchedNoWork
                 } else {
                     match s.phase {

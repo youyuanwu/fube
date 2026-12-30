@@ -237,6 +237,28 @@ provider/service destructor receipts. Request-ledger retry/ambiguity semantics,
 mixed/config/data packages, FM/peer choreography, copy/build, recovery and native
 stateful/P4/M2 qualification remain outside this slice.
 
+### Fresh local persisted Primary
+
+`Profile::PersistedStatefulPrimaryLifecycle` is a separate trusted Rust
+ExeHost profile. Use `Options::persisted_work_directory` with an absolute,
+not-yet-created directory under an existing parent outside the code and
+deployment trees. Hosting reserves it exclusively for `Fabric_Folder_App_Work`
+and the `Work` working folder. The caller owns this directory even on
+partial startup failure. `terminate()` removes only the temporary deployment;
+never use the fresh profile to recover or reset an existing directory.
+
+The package must declare `HasPersistedState="true"`, one SharedProcess
+stateful singleton and target/minimum 1/1. Bind the original Node before
+launch. `Node::open_stateful_primary` requires a fresh Primary/InBuild
+description with matching package, no previous epoch, endpoints or progress.
+Volatile profiles still require explicit `false`.
+
+Use ordinary `Close` and drive until the [committed Down StandBy](RustRaPort.md#r8a-fresh-local-persisted-primary)
+and execution quiescence. Full `quiescent()` still waits for Hosting usage.
+Call `terminate`, drive and collect the release on `Ok(false)`, then retry
+termination before closing the executor and store. This profile grants
+neither FM admission nor automatic reopen, removal or promotion.
+
 ### FM-authorized fresh Primary
 
 `Profile::VolatileStatefulFmPrimary` separately admits the same strict volatile

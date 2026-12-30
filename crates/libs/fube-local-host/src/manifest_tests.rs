@@ -181,6 +181,31 @@ fn volatile_stateful_registration_requires_opt_in_and_materializes_both_type_dec
 }
 
 #[test]
+fn persisted_primary_requires_explicit_persistence_and_a_singleton() {
+    let fixture = Fixture::new();
+    let (app, service) = stateful_manifests();
+    let load = |args: &[(String, String)]| {
+        Package::load_with_profile(
+            &fixture.0,
+            "fabric:/Local",
+            args,
+            Profile::PersistedStatefulPrimaryLifecycle,
+        )
+    };
+    fixture.write(&app, &service);
+    assert!(load(&[]).is_err());
+    fixture.write(
+        &app,
+        &service.replace("HasPersistedState=\"false\"", "HasPersistedState=\"true\""),
+    );
+    assert!(load(&[("Count".into(), "2".into())]).is_err());
+    assert!(load(&[])
+        .unwrap()
+        .types_xml()
+        .contains("HasPersistedState=\"true\""));
+}
+
+#[test]
 fn configured_volatile_sizes_match_resolved_manifest_values() {
     let fixture = Fixture::new();
     let (app, service) = stateful_manifests();

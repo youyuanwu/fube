@@ -19,6 +19,7 @@ pub enum Profile {
     VolatileStatefulRegistration,
     VolatileStatefulLifecycle,
     VolatileStatefulPrimaryLifecycle,
+    PersistedStatefulPrimaryLifecycle,
     VolatileStatefulFmPrimary,
     VolatileStatefulExternalFm {
         target: i32,
@@ -313,6 +314,7 @@ impl Package {
             Profile::VolatileStatefulRegistration
             | Profile::VolatileStatefulLifecycle
             | Profile::VolatileStatefulPrimaryLifecycle
+            | Profile::PersistedStatefulPrimaryLifecycle
             | Profile::VolatileStatefulFmPrimary
             | Profile::VolatileStatefulExternalFm { .. } => {
                 ("StatefulService", "StatefulServiceType")
@@ -337,6 +339,7 @@ impl Package {
             Profile::VolatileStatefulRegistration
             | Profile::VolatileStatefulLifecycle
             | Profile::VolatileStatefulPrimaryLifecycle
+            | Profile::PersistedStatefulPrimaryLifecycle
             | Profile::VolatileStatefulFmPrimary
             | Profile::VolatileStatefulExternalFm { .. } => &[
                 "ServiceTypeName",
@@ -359,10 +362,11 @@ impl Package {
             Profile::VolatileStatefulRegistration
             | Profile::VolatileStatefulLifecycle
             | Profile::VolatileStatefulPrimaryLifecycle
+            | Profile::PersistedStatefulPrimaryLifecycle
             | Profile::VolatileStatefulFmPrimary => require(
                 attr(description, "TargetReplicaSetSize", &params)? == "1"
                     && attr(description, "MinReplicaSetSize", &params)? == "1",
-                "only volatile stateful target/minimum=1/1 is supported",
+                "only stateful target/minimum=1/1 is supported",
             )?,
             Profile::VolatileStatefulExternalFm { target, minimum } => {
                 let declared_target = attr(description, "TargetReplicaSetSize", &params)?
@@ -414,6 +418,7 @@ impl Package {
             Profile::VolatileStatefulRegistration
             | Profile::VolatileStatefulLifecycle
             | Profile::VolatileStatefulPrimaryLifecycle
+            | Profile::PersistedStatefulPrimaryLifecycle
             | Profile::VolatileStatefulFmPrimary
             | Profile::VolatileStatefulExternalFm { .. } => {
                 &["ServiceTypeName", "HasPersistedState"]
@@ -422,8 +427,9 @@ impl Package {
         shape(declared, type_kind, type_attributes, &[])?;
         if profile != Profile::Stateless {
             require(
-                attr(declared, "HasPersistedState", &params)? == "false",
-                "stateful admission requires explicit HasPersistedState=false",
+                attr(declared, "HasPersistedState", &params)?
+                    == (profile == Profile::PersistedStatefulPrimaryLifecycle).to_string(),
+                "HasPersistedState must match the selected stateful profile",
             )?;
         }
         require(
@@ -548,10 +554,12 @@ impl Package {
             Profile::VolatileStatefulRegistration
             | Profile::VolatileStatefulLifecycle
             | Profile::VolatileStatefulPrimaryLifecycle
+            | Profile::PersistedStatefulPrimaryLifecycle
             | Profile::VolatileStatefulFmPrimary
             | Profile::VolatileStatefulExternalFm { .. } => format!(
-                r#"<StatefulServiceType ServiceTypeName="{}" HasPersistedState="false" />"#,
-                escape(&self.service_type)
+                r#"<StatefulServiceType ServiceTypeName="{}" HasPersistedState="{}" />"#,
+                escape(&self.service_type),
+                self.profile == Profile::PersistedStatefulPrimaryLifecycle
             ),
         };
         format!("<ServiceTypes>{declaration}</ServiceTypes>")

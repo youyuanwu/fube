@@ -91,6 +91,21 @@ pub const RA_NOT_READY: i64 = -2_147_017_447;
 pub const SERVICE_TYPE_NOT_REGISTERED: i64 = -2_147_017_448;
 pub const MAX_CONFIGURATION_REPLICAS: usize = 64;
 
+/// Extra constraints for a fresh persisted local Primary, not a reopen request.
+pub fn valid_persisted_primary(body: &AddInstance) -> bool {
+    body.service.persisted
+        && body.service.stateful
+        && body.service.target == 1
+        && body.service.minimum == 1
+        && body.unit.target == 1
+        && body.unit.minimum == 1
+        && body.unit.id.guid.0 != FM_SERVICE_ID
+        && body.replica.current_role == NativeReplicaRole::Primary
+        && body.replica.instance < i64::MAX
+        && body.replica.first_lsn == -1
+        && body.replica.last_lsn == -1
+}
+
 pub fn valid_stateful_sizes(service: &Service) -> bool {
     service.minimum >= 1
         && service.target >= service.minimum
@@ -284,6 +299,8 @@ pub enum RestartProgress {
 
 #[derive(Debug, Clone)]
 pub struct Settings {
+    /// Local lifecycle capability only; never enables FM or peer persisted admission.
+    pub persisted_local_primary: bool,
     /// Rust execution-profile capability, not a native dynamic property.
     pub allow_active_replica_delete: bool,
     pub max_entities: usize,
@@ -312,6 +329,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            persisted_local_primary: false,
             allow_active_replica_delete: false,
             max_entities: 32,
             max_outstanding: 64,
@@ -549,6 +567,11 @@ pub enum Command {
         unit: PartitionId,
         mode: CloseMode,
     },
+    /// Terminal local Node teardown, not replica Drop or a restart command.
+    ReleaseStandbyUsage {
+        unit: PartitionId,
+        acquisition: u64,
+    },
     HostingRegistered(Box<HostingRegistered>),
     HostingRuntimeClosed(Box<HostingRuntimeClosed>),
     HostingHostClosed(Box<HostingHostClosed>),
@@ -715,6 +738,7 @@ enum Kind {
     ReportFault,
     HostDown,
     LocalClose,
+    ReleaseStandbyUsage(u64),
     HostingRegistered,
     HostingRuntimeClosed,
     HostingHostClosed,
@@ -760,7 +784,7 @@ impl Kind {
 #[repr(i64)]
 pub enum Phase {
     Opening = 0,
-    /// Open completed. A local stateful Idle remains native InBuild, not serving Ready.
+    /// Open FT, not serving authority. Includes InBuild Idle and Down StandBy.
     Ready = 1,
     Closing = 2,
     Closed = 3,
@@ -1589,6 +1613,11 @@ impl Executor {
                 Kind::LocalClose,
                 to_vec(&lifecycle::LocalCloseRequest { unit, mode }),
             ),
+            Command::ReleaseStandbyUsage { unit, acquisition } => (
+                unit.guid.0,
+                Kind::ReleaseStandbyUsage(acquisition),
+                to_vec(&unit),
+            ),
             Command::HostingRegistered(body) => {
                 (body.unit.guid.0, Kind::HostingRegistered, to_vec(&body))
             }
@@ -1668,15 +1697,15 @@ impl Executor {
         // commands may release, clear warnings, report health, schedule FM work
         // and reply. Bounds are checked again before any persistence/effects.
         let reserved_effects = match &kind {
-            // Ready always owns an active runtime in this executor: Add can
-            // capture update + Close (or duplicate reply), but cannot release
-            // resources synchronously. Closed Add reports + stale-replies at most.
+            // Add can capture update + Close (or duplicate reply), but cannot
+            // release resources synchronously. Down StandBy rejects fresh Open.
             Kind::Add { .. }
             | Kind::AddPrimary { .. }
             | Kind::CreateReplica { .. }
             | Kind::OpenLocalStateful
             | Kind::OpenLocalPrimary => 2,
             Kind::Retry
+            | Kind::ReleaseStandbyUsage(_)
             | Kind::RetryReport
             | Kind::RetryServiceDescription
             | Kind::CheckFmReplica(_) => 1,
@@ -2459,8 +2488,11 @@ fn transition(
             if !admission.node_open || !admission.owner_ready {
                 return Ok(Transition::ignored(Disposition::IgnoredNotReady));
             }
+            let persisted =
+                config.persisted_local_primary && matches!(work.kind, Kind::OpenLocalPrimary);
             if body.service.stateful != local_stateful
-                || body.service.persisted
+                || body.service.persisted != persisted
+                || (persisted && !valid_persisted_primary(&body))
                 || body.service.group
                 || (body.replica.current_role != role && idle_retry != Some(peer::IdleRetry::Drop))
                 || body.replica.state != NativeReplicaState::InBuild
@@ -2470,7 +2502,7 @@ fn transition(
                 || body.replica.version != body.service.version
             {
                 return Err(Failure::Unsupported(if local_stateful {
-                    "not the admitted local volatile InBuild package profile"
+                    "not the admitted local stateful InBuild package profile"
                 } else {
                     "not the admitted stateless InBuild package profile"
                 }));
@@ -2498,7 +2530,7 @@ fn transition(
                     || !body.replica.replication_endpoint.is_empty())
             {
                 return Err(Failure::Unsupported(
-                    "only local volatile initial Open with valid configured sizes",
+                    "only local initial Open with valid configured sizes",
                 ));
             }
             if role == NativeReplicaRole::Primary
@@ -2611,7 +2643,8 @@ fn transition(
                         || current.body.replica.current_role != role
                         || current.body.service != body.service
                         || current.body.unit.current != body.unit.current
-                        || current.phase == Phase::Closed)
+                        || current.phase == Phase::Closed
+                        || !current.body.replica.up)
                 {
                     return Err(Failure::Unsupported(
                         "stateful replacement/reopen/configuration is disabled",
@@ -2750,6 +2783,16 @@ fn transition(
             })
         }
         Kind::Complete => opening::complete(work, state, config),
+        Kind::ReleaseStandbyUsage(acquisition) => {
+            let Some(current) = state.filter(|s| s.down_standby() && s.usage == Some(*acquisition))
+            else {
+                return Ok(Transition::ignored(Disposition::IgnoredStale));
+            };
+            let mut state = current.clone();
+            let mut effects = vec![];
+            opening::release_usage(&mut state, &mut effects);
+            Ok(lifecycle::changed(state, effects, false))
+        }
         Kind::CloseForNodeDeactivation => {
             let Some(current) = state.filter(|state| state.phase != Phase::Closed) else {
                 return Ok(Transition::ignored(Disposition::IgnoredStale));

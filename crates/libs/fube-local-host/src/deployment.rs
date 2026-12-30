@@ -60,6 +60,26 @@ impl Deployment {
         Ok(value)
     }
 
+    /// Reserve fresh application storage that `release` must never remove.
+    pub fn reserve_persisted_work(&self, package: &Package, path: &Path) -> Result<PathBuf> {
+        use std::os::unix::fs::DirBuilderExt;
+        let parent = path
+            .parent()
+            .ok_or_else(|| HostError("missing work parent".into()))?
+            .canonicalize()?;
+        require_outside_source(&parent, package)?;
+        require(
+            !parent.starts_with(&self.root),
+            "persisted work must outlive the deployment",
+        )?;
+        let work = parent.join(
+            path.file_name()
+                .ok_or_else(|| HostError("missing work directory name".into()))?,
+        );
+        fs::DirBuilder::new().mode(0o700).create(&work)?;
+        Ok(work)
+    }
+
     pub fn materialize(&self, package: &Package) -> Result<()> {
         require_outside_source(&self.root.canonicalize()?, package)?;
         manifest::validate_tree(&package.source_code)?;

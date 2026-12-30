@@ -206,6 +206,7 @@ enum Work {
     RemoveReplica(Arc<RemoveReplica>, NodeInstance, GenerationHeader),
     Fm(FmWork),
     Close(PartitionId, ra::CloseMode),
+    ReleaseStandbyUsage(PartitionId, u64),
     Registered(ra::RegistrationCompletion),
     Open(ra::OpenCompletion),
     Closed(ra::CloseCompletion),
@@ -566,6 +567,8 @@ impl Node {
 
     fn limit_settings(settings: &mut ra::Settings, profile: h::local::Profile) {
         settings.max_entities = 1;
+        settings.persisted_local_primary =
+            profile == h::local::Profile::PersistedStatefulPrimaryLifecycle;
         settings.allow_active_replica_delete = matches!(
             profile,
             h::local::Profile::VolatileStatefulExternalFm { .. }
@@ -1703,9 +1706,13 @@ impl Node {
         }
         self.authorize_open(body, NativeReplicaRole::Idle, None)
     }
-    /// One fresh volatile 1/1 Primary lifetime, never promotion/adoption or FM authority.
+    /// One fresh local Primary lifetime, never promotion/adoption or FM authority.
     pub fn open_stateful_primary(&mut self, body: AddInstance) -> Result<u64> {
-        if self.activation.profile() != h::local::Profile::VolatileStatefulPrimaryLifecycle {
+        if !matches!(
+            self.activation.profile(),
+            h::local::Profile::VolatileStatefulPrimaryLifecycle
+                | h::local::Profile::PersistedStatefulPrimaryLifecycle
+        ) {
             return Err(Error::Unsupported);
         }
         self.authorize_open(body, NativeReplicaRole::Primary, None)
@@ -2088,6 +2095,9 @@ impl Node {
             || body.replica.node != self.admission.local_node
             || body.service.stateful != stateful
             || body.service.persisted
+                != (self.activation.profile()
+                    == h::local::Profile::PersistedStatefulPrimaryLifecycle)
+            || (body.service.persisted && !ra::valid_persisted_primary(body))
             || body.service.group
             || body.service.activation_mode != NativeServicePackageActivationMode::SharedProcess
             || !body.service.scaling.0.is_empty()
@@ -2186,9 +2196,9 @@ impl Node {
                 .selected
                 .as_ref()
                 .is_some_and(|selected| selected != &body)
-                || current
-                    .as_ref()
-                    .is_some_and(|state| state.phase == ra::Phase::Closed))
+                || current.as_ref().is_some_and(|state| {
+                    state.phase == ra::Phase::Closed || !state.body.replica.up
+                }))
         {
             return Err(Error::Unsupported);
         }
@@ -2278,6 +2288,11 @@ impl Node {
         Ok(id)
     }
     pub fn close(&mut self, unit: PartitionId, mode: ra::CloseMode) -> Result<u64> {
+        if self.activation.profile() == h::local::Profile::PersistedStatefulPrimaryLifecycle
+            && mode != ra::CloseMode::Close
+        {
+            return Err(Error::Unsupported);
+        }
         // Withdrawal forbids new serving work, not the existing owner's native
         // Drop after matching host retirement. Never decrement on process exit.
         let cleanup = mode == ra::CloseMode::Drop
@@ -2504,6 +2519,10 @@ impl Node {
             Work::Close(unit, mode) => ra::Command::CloseLocal {
                 unit: unit.clone(),
                 mode: *mode,
+            },
+            Work::ReleaseStandbyUsage(unit, acquisition) => ra::Command::ReleaseStandbyUsage {
+                unit: unit.clone(),
+                acquisition: *acquisition,
             },
             Work::Registered(v) => ra::Command::Registered(Box::new(v.clone())),
             Work::Open(v) => ra::Command::CompleteOpen(Box::new(v.clone())),
@@ -3607,6 +3626,20 @@ impl Node {
     /// retains this owner; drive HostClosed/exact release and retry.
     pub fn terminate(&mut self) -> Result<bool> {
         self.stop_admission();
+        if let Some(body) = self.selected.as_ref().filter(|b| b.service.persisted) {
+            let snapshot = self.ra.snapshot(body.unit.id.guid.0);
+            if let Some(acquisition) = snapshot
+                .committed
+                .as_ref()
+                .filter(|s| !snapshot.fenced && s.down_standby())
+                .and_then(|s| s.usage)
+            {
+                if self.pending.is_empty() && self.room() {
+                    self.enqueue(Work::ReleaseStandbyUsage(body.unit.id.clone(), acquisition))?;
+                }
+                return Ok(false);
+            }
+        }
         self.activation.terminate().map_err(Into::into)
     }
     pub async fn close_executor(&self, budget: Duration) -> Result<()> {

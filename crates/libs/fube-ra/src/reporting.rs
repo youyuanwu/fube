@@ -152,7 +152,10 @@ impl Reports {
         use HealthState::*;
         let id = state.body.unit.id.guid.0;
         let identity = (state.body.replica.id, state.body.replica.instance);
-        if state.phase == Phase::Ready && self.open.insert(id, identity) != Some(identity) {
+        if state.phase == Phase::Ready
+            && state.body.replica.up
+            && self.open.insert(id, identity) != Some(identity)
+        {
             self.record(state, Replica, Ok, 0, String::new());
         }
         if let Some(error) = state.role_error {

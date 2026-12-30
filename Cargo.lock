@@ -1243,6 +1243,10 @@ name = "rust-txn-app"
 version = "0.1.0"
 dependencies = [
  "fube-data",
+ "fube-hosting",
+ "fube-node",
+ "fube-ra",
+ "fube-ra-store",
  "fube-rc",
  "fube-runtime",
  "fube-store",
