@@ -1,4 +1,4 @@
-//! Build the S/S voter during Phase 2. Copy, the peer's deactivation
+//! Build the S/S or P/S voter during Phase 2. Copy, the peer's deactivation
 //! acknowledgment, the configuration refresh and catch-up are distinct.
 use super::*;
 use NativeReplicaRole::Idle;
@@ -62,6 +62,7 @@ impl EntityState {
             Some(Round::Opening(old) | Round::Idle(old)) => old.request == *request,
             Some(Round::Destination(Some(_))) => {
                 let mut expected = (*self.body).clone();
+                expected.replica.current_role = Secondary;
                 expected.replica.state = InBuild;
                 request.replica.0 == expected
                     && self.primary_deactivation
@@ -204,7 +205,8 @@ impl EntityState {
                     return stale();
                 };
                 let mut expected = binding.peer.clone();
-                expected.previous_role = Primary;
+                expected.previous_role = member.remote.previous_role;
+                expected.current_role = Primary;
                 expected.state = InBuild;
                 expected.first_lsn = primary.first_lsn;
                 expected.last_lsn = primary.last_lsn;

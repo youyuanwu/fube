@@ -33,8 +33,13 @@ async fn killed_pair_recovers_both_stores_without_restoring_peer_authority() {
 }
 
 #[tokio::test]
-async fn recovered_pair_redirects_on_scripted_higher_secondary_progress() {
+async fn recovered_pair_redirects_and_rebuilds_the_former_primary() {
     singleton(Scenario::RecoverPair(Recovery::Redirect)).await;
+}
+
+#[tokio::test]
+async fn recovered_pair_redirects_back_only_after_another_progress_round() {
+    singleton(Scenario::RecoverPair(Recovery::RedirectBack)).await;
 }
 
 #[tokio::test]

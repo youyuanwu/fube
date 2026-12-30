@@ -83,7 +83,7 @@ impl EntityState {
                     r.current_role.is_active()
                         || (r.node == self.body.replica.node
                             && c.unit.previous != Epoch::default()
-                            && r.previous_role == NativeReplicaRole::Secondary
+                            && r.previous_role.is_active()
                             && r.current_role == NativeReplicaRole::Idle)
                 })
         })

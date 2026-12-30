@@ -1,4 +1,4 @@
-//! First recovery round for a stable persisted pair. The model and live
+//! Recovery rounds for a stable persisted pair. The model and live
 //! executor share the progress decisions; only the executor dispatches RAP.
 use super::*;
 use primary::{recovery, Stage};
@@ -70,27 +70,59 @@ impl PairBinding {
             && state.persisted_membership().is_some()
     }
 
+    fn stable_pair(
+        &self,
+        body: &AddInstance,
+        local: NativeReplicaRole,
+        peer: NativeReplicaRole,
+    ) -> bool {
+        body.unit.previous == Epoch::default()
+            && body.replica.current_role == local
+            && self.peer.current_role == peer
+    }
+
     fn start(
         &self,
         state: &EntityState,
         request: &DoReconfiguration,
     ) -> Result<(AddInstance, Membership)> {
+        let echo = match state.pair_recovery.as_ref().map(|r| &r.work) {
+            None if self.stable_pair(&state.body, Primary, Secondary) => None,
+            Some(Round::Destination(Some(answer))) => Some(&answer.replica.replica),
+            _ => return Err(Failure::Admission("unexpected recovery candidate")),
+        };
         let mut body = (*state.body).clone();
-        if body.replica.current_role != Primary
-            || self.peer.current_role != Secondary
-            || body.unit.previous != Epoch::default()
-        {
-            return Err(Failure::Admission("expected stable P/S recovery"));
-        }
         let mut member = storage_load::live_membership(state)?;
         recovery::prepare(
             &mut body,
             &mut member,
             &mut self.peer.clone(),
-            None,
+            echo,
             request,
         )?;
         Ok((body, member))
+    }
+
+    fn query(
+        &self,
+        state: &EntityState,
+        request: &GetLsn,
+    ) -> Result<Option<(AddInstance, Membership)>> {
+        match state.pair_recovery.as_ref().map(|r| &r.work) {
+            None if self.stable_pair(&state.body, Secondary, Primary) => {}
+            Some(Round::Candidate(_, Stage::Redirect { .. })) => {}
+            Some(Round::Destination(_))
+                if *request == membership::query(&state.body, &state.body.replica) =>
+            {
+                // Replay the pending status or frozen answer without advancing CC.
+                return Ok(None);
+            }
+            _ => return Err(Failure::Admission("unexpected recovery query")),
+        }
+        let mut body = (*state.body).clone();
+        let mut member = storage_load::live_membership(state)?;
+        rebuild::prepare_query(&mut body, &mut member, &self.peer, request)?;
+        Ok(Some((body, member)))
     }
 }
 
@@ -100,23 +132,7 @@ impl Executor {
         let Some((binding, state)) = view.active_pair(request.unit.id.guid.0) else {
             return false;
         };
-        if state.body.replica.current_role != Secondary
-            || binding.peer.current_role != Primary
-            || state
-                .pair_recovery
-                .as_ref()
-                .is_some_and(|r| !matches!(r.work, Round::Destination(_)))
-        {
-            return false;
-        }
-        let mut body = (*state.body).clone();
-        if state.pair_recovery.is_none() {
-            let Ok(unit) = membership::recovery_unit(&body, false) else {
-                return false;
-            };
-            body.unit = unit;
-        }
-        *request == membership::query(&body, &body.replica)
+        binding.query(state, request).is_ok()
     }
 
     pub fn accepts_pair_recovery(&self, request: &DoReconfiguration) -> bool {
@@ -124,9 +140,9 @@ impl Executor {
         let Some((binding, state)) = view.active_pair(request.configuration.unit.id.guid.0) else {
             return false;
         };
-        match state.pair_recovery.as_ref().map(|r| &r.work) {
+        match state.pair_recovery.as_ref().and_then(|r| r.work.intent()) {
             None => binding.start(state, request).is_ok(),
-            Some(round) => round.intent() == Some(request),
+            Some(intent) => intent == request,
         }
     }
 }
@@ -199,7 +215,7 @@ impl EntityState {
             }
             Round::Candidate(_, Stage::Catchup) => {
                 // FailoverUnit::ProcessReplicaMessageResend and ProcessPhaseMessageResends:
-                // an InBuild S/S cannot supply the second vote until rebuilt.
+                // an InBuild voter cannot supply the second vote until rebuilt.
                 let Action::CreateReplica(body) =
                     recovery::action(Stage::Create, &self.body, &member, || config.clone())
                 else {
@@ -375,14 +391,17 @@ impl EntityState {
                     return stale();
                 }
                 let request: DoReconfiguration = from_slice(&work.bytes).map_err(invalid)?;
-                if let Some(round) = active {
-                    return if round.intent() == Some(&request) {
+                if let Some(intent) = active.and_then(Round::intent) {
+                    return if intent == &request {
                         replay()
                     } else {
                         stale()
                     };
                 }
-                let (body, member) = binding.start(self, &request)?;
+                let (body, member) = match binding.start(self, &request) {
+                    Err(Failure::Admission(_)) if active.is_some() => return stale(),
+                    result => result?,
+                };
                 self.advance_pair(
                     body,
                     member,
@@ -395,25 +414,16 @@ impl EntityState {
                 source,
                 generation: header,
             } => {
-                if !peer_message(source, header)
-                    || local.current_role != Secondary
-                    || binding.peer.current_role != Primary
-                {
+                if !peer_message(source, header) {
                     return stale();
                 }
                 let request: GetLsn = from_slice(&work.bytes).map_err(invalid)?;
-                if active.is_some() {
-                    return if matches!(active, Some(Round::Destination(_)))
-                        && request == membership::query(&self.body, local)
-                    {
-                        replay()
-                    } else {
-                        stale()
-                    };
-                }
-                let mut body = (*self.body).clone();
-                let mut member = storage_load::live_membership(self)?;
-                rebuild::prepare_query(&mut body, &mut member, &binding.peer, &request)?;
+                let (body, member) = match binding.query(self, &request) {
+                    Ok(Some(next)) => next,
+                    Ok(None) => return replay(),
+                    Err(Failure::Admission(_)) => return stale(),
+                    Err(e) => return Err(e),
+                };
                 self.advance_pair(body, member, Round::Destination(None), generation, true)
             }
             Kind::GetLsnReply {
@@ -433,7 +443,7 @@ impl EntityState {
                 let mut body = (*self.body).clone();
                 let mut member = storage_load::live_membership(self)?;
                 let mut expected = binding.peer.clone();
-                expected.previous_role = Secondary;
+                expected.previous_role = member.remote.previous_role;
                 let next =
                     recovery::select(&mut body, &mut member, expected, *first, *last, &reply)?;
                 self.advance_pair(

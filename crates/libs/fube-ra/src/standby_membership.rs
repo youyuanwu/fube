@@ -63,14 +63,20 @@ impl Membership {
                     | (Idle, StandBy | Ready, Ready, true, true)
                     | (Secondary, StandBy | Ready, Ready, true, false)
             );
-            // First-round Phase 2 Deactivate records IC on the destination
+            // Phase 2 Deactivate records IC on the destination
             // before the candidate refreshes its quorum, both on old history.
             let confirming = !promoted
-                && recovery_round(unit.previous, unit.current) == 1
+                && !unit.previous.older_than(self.history.epoch)
                 && matches!(
-                    (local.current_role, local.state, remote.state, intermediate),
-                    (Idle, StandBy | Ready, InBuild, true)
-                        | (Primary, StandBy | InBuild, Ready, false)
+                    (
+                        local.current_role,
+                        local.state,
+                        remote.current_role,
+                        remote.state,
+                        intermediate
+                    ),
+                    (Idle, StandBy | Ready, Primary, InBuild, true)
+                        | (Primary, StandBy | InBuild, Secondary, Ready, false)
                 );
             let prior_catchup = recovery_round(unit.previous, self.history.epoch) > 0
                 && recovery_round(self.history.epoch, unit.current) > 0;
@@ -149,6 +155,10 @@ impl Membership {
             (Secondary, Primary, Secondary) => round >= 2,
             // CreateReplica changes only the local role until Deactivate.
             (Primary, Idle, Secondary) => round >= 2 && !promoted,
+            // Live Phase 2 can confirm the former Primary before catch-up.
+            (Primary, Idle, Primary) if !promoted && self.intermediate == unit.current => {
+                round >= 2 && self.remote.state == InBuild
+            }
             (Primary, Idle | Secondary, Primary) => {
                 recovery_round(unit.previous, self.history.epoch) >= 2
             }

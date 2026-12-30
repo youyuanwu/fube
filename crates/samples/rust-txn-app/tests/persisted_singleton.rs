@@ -207,6 +207,7 @@ enum Scenario {
 #[derive(Clone, Copy, PartialEq)]
 enum Recovery {
     Redirect,
+    RedirectBack,
     AfterCatchup,
     Complete,
     DelayedPhase2Reply,

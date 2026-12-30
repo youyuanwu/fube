@@ -1,6 +1,6 @@
 use super::*;
 
-async fn ignored(node: &mut Node, token: u64) {
+pub(super) async fn ignored(node: &mut Node, token: u64) {
     let until = Instant::now() + WAIT;
     loop {
         node.drive().unwrap();

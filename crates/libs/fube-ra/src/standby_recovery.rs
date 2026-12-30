@@ -323,6 +323,10 @@ pub(in crate::entity::replica_upload::standby) fn action(
             // The local row reverted to PC; FM needs the attempted CC.
             let mut config = configuration();
             let members = &mut config.replicas.0;
+            // The live vector is Primary-first even after reverting to PC.
+            if members[0].node != body.replica.node {
+                members.swap(0, 1);
+            }
             members[0].current_role = Primary;
             members[1].current_role = Secondary;
             members[1].first_lsn = first;

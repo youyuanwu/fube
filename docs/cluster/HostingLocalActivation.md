@@ -346,6 +346,11 @@ write access; the RA commits stable membership before replying to FM.
 An exact activation retry does not open the service or repeat a completed
 role change.
 
+[R8k](RustRaPort.md#r8k-live-candidate-redirect) keeps both hosts on
+StandBy across a redirect. A new FM selection and fresh progress on both
+hosts can reverse their roles. The former Primary resumes as Idle in the
+same runtime and cannot serve writes after becoming ActiveSecondary.
+
 ### FM-authorized fresh Primary
 
 `Profile::VolatileStatefulFmPrimary` separately admits the same strict volatile

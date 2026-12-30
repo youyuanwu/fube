@@ -87,6 +87,10 @@ reply is not a RAP refresh or `CATCH_UP` completion.
 `DeactivateReply` schema. `Activate` carries the new history even if the
 earlier reply was delayed. The stable `ActivateReply` and successful RAP
 End are separate prerequisites for the final FM reply.
+[R8k](RustRaPort.md#r8k-live-candidate-redirect) requires a new FM
+`DoReconfiguration` after `ChangeConfiguration`, not a peer continuation
+or `ChangeConfigurationReply`. The next `GetLSN` round retains PC and
+advances the Primary epoch, including when FM selects the original owner again.
 The [same-Primary configuration increment](MinimalFmCluster.md#same-primary-active-configuration-stage-5-increment)
 adds DoReconfiguration/Reply and peer Activate/Reply, including inherited
 configuration bodies, exact actors/generation/priority and action dispatch.
