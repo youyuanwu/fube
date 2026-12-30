@@ -14,7 +14,7 @@ jobs:
       contents: read
 
   rust-tests:
-    name: Rust workspace tests (archived ${{ matrix.shard }}/2)
+    name: Rust workspace tests (archived ${{ matrix.shard }}/4)
     needs: rust-build
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -23,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3, 4]
     env:
       # Runtime model tests own thread pools; avoid cross-test runner contention.
       NEXTEST_TEST_THREADS: "1"
@@ -60,7 +60,7 @@ jobs:
       run: |
         python3 -m tests.run --suite rust_tests \
           --archive "$RUNNER_TEMP/rust-tests/rust-tests.tar.zst" \
-          --nextest-partition "slice:${{ matrix.shard }}/2"
+          --nextest-partition "slice:${{ matrix.shard }}/${{ strategy.job-total }}"
 
   rust-quality:
     name: Rust quality and doctests

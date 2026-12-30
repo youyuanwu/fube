@@ -761,6 +761,19 @@ pub(super) fn transition(
                         && state.body.replica.id == body.replica.id
                         && body.replica.instance <= state.body.replica.instance
                 });
+                // FM can retry DeleteReplica after a terminal report even
+                // when host loss interrupted the configuration before END.
+                let reported_delete = !request.deletion.0.force
+                    && current.is_some_and(|state| {
+                        state.phase == Phase::Closed
+                            && state.report_sequence != 0
+                            && (state.fm_primary || state.peer_host_loss())
+                            && state.reconfiguration.is_some()
+                            && state.body.unit == body.unit
+                            && state.body.service == body.service
+                            && state.body.replica.id == body.replica.id
+                            && state.body.replica.instance == body.replica.instance
+                    });
                 if current.is_some_and(|s| {
                     s.peer_creation.is_some()
                         && body.unit.current.older_than(s.body.unit.current)
@@ -777,6 +790,7 @@ pub(super) fn transition(
                     || ((body.service.target != 1 || body.service.minimum != 1)
                         && !active_delete
                         && !idle_delete
+                        && !reported_delete
                         && current.is_none_or(|s| {
                             s.phase != Phase::Closed
                                 || s.reconfiguration
@@ -804,6 +818,7 @@ pub(super) fn transition(
                 if let Some(original) = current.filter(|state| state.peer_creation.is_some()) {
                     if original.body.replica.current_role != NativeReplicaRole::Idle
                         && !active_delete
+                        && !reported_delete
                         && !(original.phase == Phase::Closed
                             && original.reconfiguration.as_ref().is_some_and(|c| {
                                 c.stage == ConfigurationStage::Retiring

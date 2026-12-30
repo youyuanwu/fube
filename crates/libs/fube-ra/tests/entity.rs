@@ -9181,6 +9181,70 @@ async fn ready_repair_admission() -> (Store, Executor, Arc<Hooks>, Configuration
 }
 
 #[tokio::test]
+async fn reported_primary_loss_during_activation_allows_exact_metadata_delete_only() {
+    let (store, executor, _, repair) = ready_repair_admission().await;
+    run(&executor, reconfigure(repair.clone())).await;
+    let catchup = configured(&effects(&executor));
+    run(&executor, Command::CompleteConfiguration(Box::new(catchup))).await;
+    effects(&executor);
+    run(
+        &executor,
+        Command::DeactivateReply {
+            source: repair.replicas.0[1].node.clone(),
+            generation: generation_header(admission().generation.generation),
+            body: Box::new(deactivation_reply(&repair)),
+        },
+    )
+    .await;
+    effects(&executor);
+    let before = state(&executor);
+    assert_eq!(
+        before.reconfiguration.as_ref().unwrap().stage,
+        ConfigurationStage::Activate
+    );
+    let delete = (*before.body).clone();
+    assert!(executor
+        .submit(primary_delete(delete.clone(), false))
+        .unwrap()
+        .wait(WAIT)
+        .await
+        .is_err());
+    run(
+        &executor,
+        Command::HostDown(Box::new(HostDown {
+            unit: delete.unit.id.clone(),
+            host: before.runtime.as_ref().unwrap().host.clone(),
+        })),
+    )
+    .await;
+    effects(&executor);
+    run(&executor, Command::RetryReport(delete.unit.id.clone())).await;
+    assert!(matches!(
+        effects(&executor).as_slice(),
+        [Effect::ReplicaUp(_)]
+    ));
+    let mut foreign = delete.clone();
+    foreign.replica.instance += 1;
+    assert!(executor
+        .submit(primary_delete(foreign, false))
+        .unwrap()
+        .wait(WAIT)
+        .await
+        .is_err());
+    assert!(!state(&executor).local_deleted);
+    for _ in 0..2 {
+        run(&executor, primary_delete(delete.clone(), false)).await;
+        assert!(
+            matches!(effects(&executor).as_slice(), [Effect::DeleteReplicaReply(reply)]
+            if reply.unit == delete.unit && reply.replica.id == delete.replica.id
+                && reply.replica.instance == delete.replica.instance && !reply.replica.up)
+        );
+        assert!(state(&executor).local_deleted);
+    }
+    finish(&store, &executor).await;
+}
+
+#[tokio::test]
 async fn fenced_admission_drop_on_first_delivery_retires_idle_without_removing_membership() {
     for veto in [true, false] {
         let (store, executor, hooks, repair) = ready_repair_admission().await;
