@@ -2,7 +2,7 @@
 //! LSNs, but the new candidate runs its own GetLSN round.
 use super::*;
 
-async fn redirect(
+pub(super) async fn redirect(
     former: &mut StandbyDiscovery,
     candidate: &mut StandbyDiscovery,
     first: &DoReconfiguration,

@@ -1,10 +1,12 @@
 //! Reopen a real committed pair, not a fabricated configuration or a saved binding.
 use super::*;
 use std::path::Path;
+use NativeReplicaState::{InBuild, Ready, StandBy};
 
+#[path = "interrupted.rs"]
+mod interrupted;
 #[path = "redirect.rs"]
 mod redirect;
-use NativeReplicaState::{InBuild, Ready, StandBy};
 
 async fn admit(primary: &mut StandbyDiscovery, peer: &mut StandbyDiscovery) -> ConfigurationReply {
     let request = ready(primary, peer).await;
@@ -50,6 +52,10 @@ async fn load(
 }
 
 async fn reopen(model: &mut StandbyDiscovery, now: i64) -> AddInstance {
+    reopen_report(model, now).await.0
+}
+
+async fn reopen_report(model: &mut StandbyDiscovery, now: i64) -> (AddInstance, FailoverUnitInfo) {
     model
         .submit_stored_reopen(ID)
         .unwrap()
@@ -63,7 +69,7 @@ async fn reopen(model: &mut StandbyDiscovery, now: i64) -> AddInstance {
     let report = model.take_report(now).unwrap().unwrap();
     body.replica = local(&report).clone();
     reply(model, &report).unwrap();
-    body
+    (body, report.replicas.0.into_iter().next().unwrap())
 }
 
 fn bind(
@@ -127,6 +133,7 @@ async fn progress(
     let Peer::GetStatus(body) = rebuild::commit_action(peer).await else {
         panic!("missing status")
     };
+    let history = peer.rebuild_history(ID).unwrap().clone();
     let mut status = lifecycle::completion(&Action::GetStatus(body));
     status.local.last_lsn = last;
     status.error = -7;
@@ -139,7 +146,7 @@ async fn progress(
         panic!("missing progress")
     };
     assert_eq!(&to, source);
-    assert_eq!(reply.deactivation.catchup_lsn, 9);
+    assert_eq!(reply.deactivation, history);
     assert_eq!(reply.replica.replica.last_lsn, last);
     let mut stale = *reply.clone();
     stale.deactivation.catchup_lsn -= 1;
@@ -231,7 +238,11 @@ async fn rebuild_pair(
     lifecycle::advance(primary).await
 }
 
-async fn finish_pair(primary: &mut StandbyDiscovery, peer: &mut StandbyDiscovery, action: Action) {
+async fn activate_pair(
+    primary: &mut StandbyDiscovery,
+    peer: &mut StandbyDiscovery,
+    action: Action,
+) -> Box<ActivateReply> {
     let Action::Activate(_, activate) = action else {
         panic!("missing activate")
     };
@@ -255,6 +266,11 @@ async fn finish_pair(primary: &mut StandbyDiscovery, peer: &mut StandbyDiscovery
     primary
         .primary_activate_reply(peer.local_node(), &header, &ack)
         .unwrap();
+    ack
+}
+
+async fn finish_pair(primary: &mut StandbyDiscovery, peer: &mut StandbyDiscovery, action: Action) {
+    let ack = activate_pair(primary, peer, action).await;
     let end = lifecycle::advance(primary).await;
     let mut rap = lifecycle::completion(&end);
     assert_eq!(rap.flags, NativeProxyFlags::END_RECONFIGURATION);

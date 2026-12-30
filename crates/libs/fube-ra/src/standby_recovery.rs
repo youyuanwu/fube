@@ -9,6 +9,28 @@ impl StandbyDiscovery {
     /// Bind an independently authenticated peer's fresh StandBy description.
     /// Never use the remote description in a saved ReplicaUp as a route.
     pub fn bind_recovery_peer(&mut self, id: EntityId, peer: Replica) -> Result<()> {
+        self.bind_pair(id, peer, None)
+    }
+
+    /// Bind a fresh, independently authenticated StandBy report after an
+    /// interrupted round. The peer's self-report, not our saved remote
+    /// description, distinguishes activation from a pending role change.
+    pub fn bind_interrupted_peer(&mut self, id: EntityId, report: &FailoverUnitInfo) -> Result<()> {
+        let [peer, _] = report.replicas.0.as_slice() else {
+            return Err(Failure::Admission("expected a paired StandBy report"));
+        };
+        if to_vec(report).map_err(|_| Failure::Capacity)?.len() > self.settings.max_command_bytes {
+            return Err(Failure::Capacity);
+        }
+        self.bind_pair(id, peer.description.clone(), Some(report))
+    }
+
+    fn bind_pair(
+        &mut self,
+        id: EntityId,
+        peer: Replica,
+        report: Option<&FailoverUnitInfo>,
+    ) -> Result<()> {
         let ft = self
             .units
             .get_mut(&id)
@@ -25,15 +47,12 @@ impl StandbyDiscovery {
             || ft.primary.writing()
             || ft.primary.peer.is_some()
             || ft.rebuild.is_some()
-            || ft.body.unit.previous != Epoch::default()
             || ft.body.replica.state != StandByState
             || peer.node.id != saved.node.id
             || peer.node.instance < saved.node.instance
             || peer.id != saved.id
             || peer.instance <= saved.instance
             || peer.version != saved.version
-            || peer.previous_role != NativeReplicaRole::None
-            || peer.current_role != saved.current_role
             || !peer.up
             || peer.state != StandByState
             || !peer.service_endpoint.is_empty()
@@ -42,6 +61,27 @@ impl StandbyDiscovery {
             || to_vec(&peer).map_err(|_| Failure::Capacity)?.len() > self.settings.max_command_bytes
         {
             return Err(Failure::Admission("invalid recovered peer lifetime"));
+        }
+        if let Some(report) = report {
+            let local = ft.report();
+            let own = &local.replicas.0[0];
+            let (primary, secondary) = if peer.current_role == Primary {
+                (report, own)
+            } else {
+                (own, report)
+            };
+            if !membership::interrupted_pair(primary, secondary) {
+                return Err(Failure::Admission(
+                    "inconsistent interrupted recovery reports",
+                ));
+            }
+        } else if ft.body.unit.previous != Epoch::default()
+            || peer.previous_role != NativeReplicaRole::None
+            || peer.current_role != saved.current_role
+        {
+            return Err(Failure::Admission(
+                "interrupted recovery requires both reports",
+            ));
         }
         if peer.current_role == Primary {
             ft.rebuild = Some(rebuild::State::recovered(peer, member.history.clone()));
@@ -52,9 +92,17 @@ impl StandbyDiscovery {
     }
 }
 
+fn previous_vote(replica: &Replica) -> NativeReplicaRole {
+    if replica.current_role == Idle {
+        Secondary
+    } else {
+        replica.current_role
+    }
+}
+
 fn in_build(replica: &Replica, role: NativeReplicaRole) -> Replica {
     let mut result = replica.clone();
-    result.previous_role = result.current_role;
+    result.previous_role = previous_vote(replica);
     result.current_role = role;
     result.state = InBuild;
     result
@@ -98,9 +146,13 @@ pub(super) fn start(
     };
     let peer = peer.ok_or(Failure::Admission("unbound recovery peer"))?;
     let remote = in_build(peer, Secondary);
+    let mut member = ft.membership.clone().expect("recovered pair");
+    // A destination that has not cleared PC still votes in the original
+    // configuration, even if its runtime role is Idle.
+    let retain_pc = peer.previous_role == Secondary || echo.is_some();
     if ft.primary.stage != Stage::StandBy
         || request.phase0_duration != i64::MAX
-        || config.unit != membership::recovery_unit(&ft.body, echo.is_some())?
+        || config.unit != membership::recovery_unit(&ft.body, retain_pc)?
         || config.service != ft.body.service
         || !matches_intent(config, in_build(&ft.body.replica, Primary), echo)
         || !matches_intent(config, remote.clone(), None)
@@ -111,7 +163,7 @@ pub(super) fn start(
     body.unit = config.unit.clone();
     body.replica.previous_role = body.replica.current_role;
     body.replica.current_role = Primary;
-    let mut member = ft.membership.clone().expect("recovered pair");
+    member.intermediate = Epoch::default();
     member.remote = remote;
     member.check_size(&body, limit)?;
     if echo.is_some() {
@@ -274,7 +326,7 @@ impl StandbyDiscovery {
             return Ok(Disposition::IgnoredStale);
         }
         let mut expected = ft.primary.peer.as_deref().expect("bound peer").clone();
-        expected.previous_role = expected.current_role;
+        expected.previous_role = previous_vote(&expected);
         expected.first_lsn = result.replica.first_lsn;
         expected.last_lsn = result.replica.last_lsn;
         let mut member = ft.membership.clone().expect("recovered pair");

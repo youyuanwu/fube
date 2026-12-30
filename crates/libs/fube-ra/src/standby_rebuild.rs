@@ -255,7 +255,7 @@ impl StandbyDiscovery {
             return Ok(Disposition::IgnoredStale);
         }
         let mut body = ft.body.clone();
-        body.unit = membership::recovery_unit(&body, false)?;
+        body.unit = membership::recovery_unit(&body, body.unit.previous != Epoch::default())?;
         if *request != membership::query(&body, &body.replica) {
             return Err(Failure::Admission("unexpected recovered progress query"));
         }
