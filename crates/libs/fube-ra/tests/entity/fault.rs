@@ -18,15 +18,27 @@ fn report(event: &ProxyFault) -> Command {
 }
 
 async fn persisted_primary(timeout: Duration) -> (Store, Executor, Arc<Hooks>) {
+    persisted_primary_with_target(timeout, 1).await
+}
+
+async fn persisted_primary_with_target(
+    timeout: Duration,
+    target: i32,
+) -> (Store, Executor, Arc<Hooks>) {
     let (store, hooks) = controlled_store(timeout).await;
     let settings = Settings {
-        persisted_local_primary: true,
+        persisted_local_primary: target == 1,
+        persisted_pair: target == 2,
         ..Default::default()
     };
     let executor = Executor::new(Arc::new(store.clone()), admission(), settings).unwrap();
+    if target == 2 {
+        executor.bind_peer(peer_source()).unwrap();
+    }
     let mut primary = primary_body();
     primary.service.persisted = true;
-    primary.unit.target = 1;
+    primary.unit.target = target;
+    primary.service.target = target;
     primary.unit.minimum = 1;
     let ticket = executor
         .submit(Command::OpenLocalPrimary(Box::new(primary.clone())))
@@ -256,7 +268,14 @@ async fn persisted_reopen_requires_exact_action_flags_and_instance_before_standb
 }
 
 async fn promotion_fixture(timeout: Duration) -> (Store, Executor, Arc<Hooks>, Configuration) {
-    let (store, executor, hooks) = persisted_primary(timeout).await;
+    promotion_with_target(timeout, 1).await
+}
+
+pub(super) async fn promotion_with_target(
+    timeout: Duration,
+    target: i32,
+) -> (Store, Executor, Arc<Hooks>, Configuration) {
+    let (store, executor, hooks) = persisted_primary_with_target(timeout, target).await;
     let original = fault(&executor, NativeFaultType::Transient);
     run(&executor, report(&original)).await;
     let close = restart_close(&executor);

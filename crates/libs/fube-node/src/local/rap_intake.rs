@@ -108,7 +108,9 @@ impl Incoming {
                         body.remote.0.len() == 1
                             && matches!(
                                 body.flags,
-                                NativeProxyFlags::CATCH_UP | NativeProxyFlags::END_RECONFIGURATION
+                                NativeProxyFlags::NONE
+                                    | NativeProxyFlags::CATCH_UP
+                                    | NativeProxyFlags::END_RECONFIGURATION
                             )
                     }
                     Kind::Configuration => {

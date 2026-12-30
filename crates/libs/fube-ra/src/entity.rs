@@ -95,14 +95,26 @@ pub const MAX_CONFIGURATION_REPLICAS: usize = 64;
 
 /// Extra constraints for a fresh persisted local Primary, not a reopen request.
 pub fn valid_persisted_primary(body: &AddInstance) -> bool {
+    valid_persisted_open(body, 1) && body.replica.current_role == NativeReplicaRole::Primary
+}
+
+pub fn valid_persisted_pair_open(body: &AddInstance) -> bool {
+    valid_persisted_open(body, 2)
+        && matches!(
+            body.replica.current_role,
+            NativeReplicaRole::Primary | NativeReplicaRole::Idle
+        )
+}
+
+fn valid_persisted_open(body: &AddInstance, target: i32) -> bool {
     body.service.persisted
         && body.service.stateful
-        && body.service.target == 1
+        && body.service.target == target
+        && body.unit.target == target
         && body.service.minimum == 1
-        && body.unit.target == 1
         && body.unit.minimum == 1
         && body.unit.id.guid.0 != FM_SERVICE_ID
-        && body.replica.current_role == NativeReplicaRole::Primary
+        && body.unit.previous == Epoch::default()
         && body.replica.instance < i64::MAX
         && body.replica.first_lsn == -1
         && body.replica.last_lsn == -1
@@ -301,6 +313,8 @@ pub enum RestartProgress {
 
 #[derive(Debug, Clone)]
 pub struct Settings {
+    /// Fresh persisted 2/1 build profile with one pre-bound peer.
+    pub persisted_pair: bool,
     /// Local lifecycle capability only; never enables FM or peer persisted admission.
     pub persisted_local_primary: bool,
     /// Rust execution-profile capability, not a native dynamic property.
@@ -331,6 +345,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            persisted_pair: false,
             persisted_local_primary: false,
             allow_active_replica_delete: false,
             max_entities: 32,
@@ -359,6 +374,9 @@ impl Default for Settings {
 }
 impl Settings {
     fn validate(&self) -> Result<()> {
+        if self.persisted_pair && self.persisted_local_primary {
+            return Err(Failure::Admission("conflicting persisted profiles"));
+        }
         if self.max_entities == 0
             || self.max_entities > 1024
             || self.max_outstanding == 0
@@ -2391,6 +2409,9 @@ fn transition(
         Kind::RemoveReplica { source, generation } => {
             peer::remove_from_fm(work, state, source, generation, admission, peer)
         }
+        Kind::BuildRemoteIdle if config.persisted_pair => Err(Failure::Unsupported(
+            "persisted build requires FM AddReplica",
+        )),
         Kind::BuildRemoteIdle => peer::start_build(state, admission, peer),
         Kind::CompleteBuild => peer::complete_build(work, state),
         Kind::RemoveRemoteIdle => peer::start_removal(state, admission, peer),
@@ -2404,6 +2425,40 @@ fn transition(
         | Kind::OpenLocalStateful
         | Kind::OpenLocalPrimary => {
             let body: AddInstance = from_slice(&work.bytes).map_err(decode_error)?;
+            if config.persisted_pair {
+                if peers.len() != 1 || !valid_persisted_pair_open(&body) {
+                    return Err(Failure::Unsupported(
+                        "persisted pair requires a bound 2/1 open",
+                    ));
+                }
+                match &work.kind {
+                    Kind::OpenLocalPrimary => {}
+                    Kind::CreateReplica {
+                        source,
+                        generation,
+                        deactivation,
+                    } => {
+                        if generation.number != admission.generation
+                            || deactivation.epoch != body.unit.current
+                            || deactivation.catchup_lsn < 0
+                            || state.is_some_and(|s| {
+                                !s.body.replica.up
+                                    || s.body.unit != body.unit
+                                    || s.body.service != body.service
+                                    || s.body.replica.id != body.replica.id
+                                    || s.body.replica.instance != body.replica.instance
+                                    || s.peer_creation.as_ref().is_none_or(|origin| {
+                                        origin.source != *source
+                                            || origin.deactivation != *deactivation
+                                    })
+                            })
+                        {
+                            return Err(Failure::Admission("changed persisted Idle creation"));
+                        }
+                    }
+                    _ => return Err(Failure::Unsupported("unsupported persisted pair creation")),
+                }
+            }
             let mut idle_retry = None;
             let peer_creation = match &work.kind {
                 Kind::CreateReplica {
@@ -2524,7 +2579,7 @@ fn transition(
             let persisted =
                 config.persisted_local_primary && matches!(work.kind, Kind::OpenLocalPrimary);
             if body.service.stateful != local_stateful
-                || body.service.persisted != persisted
+                || body.service.persisted != (persisted || config.persisted_pair)
                 || (persisted && !valid_persisted_primary(&body))
                 || body.service.group
                 || (body.replica.current_role != role && idle_retry != Some(peer::IdleRetry::Drop))
@@ -2775,7 +2830,9 @@ fn transition(
                     requested_version: body.service.version.clone(),
                     fm_primary,
                     recovered_secondary: None,
-                    primary_deactivation: fm_primary.then_some((body.unit.current, 0)),
+                    primary_deactivation: (fm_primary
+                        || (config.persisted_pair && peer_creation.is_none()))
+                    .then_some((body.unit.current, 0)),
                     peer_creation,
                     remote_idles: vec![],
                     reconfiguration: None,
@@ -2921,18 +2978,22 @@ async fn persist(
             "restart close is not a durable FT state",
         ));
     }
-    let value = to_vec(&Stored {
-        format: ENTITY_FORMAT,
-        body: state.body.as_ref(),
-        phase: state.phase as i64,
-        open_token: state.open_token,
-        deleted: state.local_deleted,
-        cleanup_pending: state.cleanup_pending,
-        close_mode: state.close_mode.map_or(0, |mode| mode as i64),
-        close_token: state.close_token,
-        fm_stage: state.fm_stage as i64,
-    })
-    .map_err(|_| Failure::Capacity)?;
+    let value = if state.body.service.persisted && state.body.unit.target == 2 {
+        replica_upload::encode_live_pair(state)?
+    } else {
+        to_vec(&Stored {
+            format: ENTITY_FORMAT,
+            body: state.body.as_ref(),
+            phase: state.phase as i64,
+            open_token: state.open_token,
+            deleted: state.local_deleted,
+            cleanup_pending: state.cleanup_pending,
+            close_mode: state.close_mode.map_or(0, |mode| mode as i64),
+            close_token: state.close_token,
+            fm_stage: state.fm_stage as i64,
+        })
+        .map_err(|_| Failure::Capacity)?
+    };
     let record = Record {
         key: entity_key(work.entity),
         value,

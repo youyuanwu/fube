@@ -4,9 +4,6 @@ use fubst::serde::ObjectArray;
 use NativeReplicaRole::{Idle, Primary};
 use NativeReplicaState::{Dropped, InBuild, Ready};
 
-// Common/ErrorCodeValue.h:69 maps REReplicaAlreadyExists to FABRIC_E_INVALID_OPERATION.
-const ALREADY_EXISTS: i64 = 0x8007_1bfd_u32 as i32 as i64;
-
 #[derive(Clone, Debug, PartialEq)]
 pub enum StandbyBuildAction {
     CreateReplica(Box<CreateReplica>),
@@ -139,7 +136,7 @@ pub(super) fn restore(body: &AddInstance, load: StandbyLoad) -> Result<Option<Bo
     })))
 }
 
-pub(super) fn valid_idle(local: &AddInstance, remote: &Replica) -> bool {
+pub(in crate::entity) fn valid_idle(local: &AddInstance, remote: &Replica) -> bool {
     remote.node.id != local.replica.node.id
         && remote.node.instance != 0
         && remote.id >= 0
@@ -439,7 +436,7 @@ impl StandbyDiscovery {
             return Ok(Disposition::IgnoredStale);
         }
         if reply.error != 0 {
-            if stage == Stage::Building && reply.error == ALREADY_EXISTS {
+            if stage == Stage::Building && reply.error == peer::ALREADY_EXISTS {
                 slot.stage = Stage::Refresh;
             }
             slot.waiting_for_fm = true;

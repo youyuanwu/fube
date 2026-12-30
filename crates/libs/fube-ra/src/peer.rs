@@ -1,6 +1,9 @@
 use super::*;
 use crate::protocol::{NativeReplicaRole, NativeReplicaState};
 
+// Common/ErrorCodeValue.h:69 maps REReplicaAlreadyExists to FABRIC_E_INVALID_OPERATION.
+pub(super) const ALREADY_EXISTS: i64 = 0x8007_1bfd_u32 as i32 as i64;
+
 pub(super) fn lost_replica_replacement(
     old: &EntityState,
     body: &AddInstance,
@@ -336,6 +339,7 @@ pub struct RemoteBuild {
     pub body: Arc<AddInstance>,
     /// None is pending, not proof of failure or permission to replace a peer.
     pub result: Option<i64>,
+    pub refresh_pending: bool,
     pub detail: ProxyErrorDetail,
 }
 
@@ -371,6 +375,7 @@ impl Executor {
             return Err(Failure::Closed);
         }
         if !view.peers.is_empty()
+            || (self.shared.settings.persisted_pair && sources.len() != 1)
             || !view.entities.is_empty()
             || view.generations_touched
             || sources.is_empty()
@@ -491,6 +496,42 @@ pub(super) fn selected_peer<'a>(
 }
 
 impl EntityState {
+    pub fn persisted_build_primary(&self) -> bool {
+        self.body.service.persisted
+            && self.body.unit.target == 2
+            && self.body.unit.minimum == 1
+            && self.phase == Phase::Ready
+            && self.body.replica.current_role == NativeReplicaRole::Primary
+            && self.body.replica.up
+            && self.body.replica.state == NativeReplicaState::Ready
+            && self.runtime.is_some()
+            && self.usage.is_some()
+            && self.peer_creation.is_none()
+            && self.reconfiguration.as_ref().is_some_and(|c| {
+                c.stage == ConfigurationStage::Complete && c.request.replicas.0.len() == 1
+            })
+    }
+
+    pub fn accepts_persisted_build(&self, request: &AddReplica) -> bool {
+        self.persisted_build_primary()
+            && request.unit == self.body.unit
+            && request.service == self.body.service
+            && replica_upload::valid_idle(&self.body, &request.replica)
+            && request.replica.state == NativeReplicaState::InBuild
+            && request.replica.first_lsn == -1
+            && request.replica.last_lsn == -1
+            && request.replica.instance < i64::MAX
+            && request.replica.replication_endpoint.is_empty()
+            && self
+                .remote_idles
+                .iter()
+                .all(|r| r.fm_request.as_deref() == Some(request))
+    }
+
+    fn build_primary(&self) -> bool {
+        self.phase == Phase::Ready && (self.fm_primary || self.persisted_build_primary())
+    }
+
     pub fn remote_idle(&self, target: &NodeInstance) -> Option<&RemoteIdle> {
         self.remote_idles
             .iter()
@@ -654,6 +695,11 @@ pub(super) fn start_remote(
     admission: &Admission,
     peer: Option<&NodeInstance>,
 ) -> Result<Transition> {
+    if current.is_some_and(|s| s.body.service.persisted) {
+        return Err(Failure::Unsupported(
+            "persisted Idle creation requires FM AddReplica",
+        ));
+    }
     let target: Replica = from_slice(&work.bytes)
         .map_err(|_| Failure::Admission("invalid remote Idle descriptor"))?;
     if current
@@ -759,8 +805,7 @@ fn create_remote(
     let deactivation = current.primary_deactivation.ok_or(Failure::Unsupported(
         "remote creation requires initial Primary deactivation",
     ))?;
-    if current.phase != Phase::Ready
-        || !current.fm_primary
+    if !current.build_primary()
         || (current.peer_creation.is_some() && !repair)
         || current.body.replica.current_role != NativeReplicaRole::Primary
         || current.body.replica.state != NativeReplicaState::Ready
@@ -849,7 +894,7 @@ fn create_remote(
             target: target.node,
             body: Box::new(body),
         }],
-        false,
+        current.body.service.persisted,
     ))
 }
 
@@ -872,8 +917,7 @@ pub(super) fn add_from_fm(
     }
     let body: AddReplica =
         from_slice(&work.bytes).map_err(|_| Failure::Admission("invalid AddReplica body"))?;
-    let Some(current) = current.filter(|state| state.phase == Phase::Ready && state.fm_primary)
-    else {
+    let Some(current) = current.filter(|state| state.build_primary()) else {
         return Ok(Transition::ignored(Disposition::IgnoredStale));
     };
     if !admission.node_open || !admission.owner_ready || !admission.node_activated {
@@ -886,6 +930,13 @@ pub(super) fn add_from_fm(
         return Err(Failure::Unsupported(
             "AddReplica requires the original FT and service",
         ));
+    }
+    if current.body.service.persisted
+        && (generation.number != admission.generation
+            || peer != Some(&body.replica.node)
+            || !current.accepts_persisted_build(&body))
+    {
+        return Err(Failure::Admission("invalid persisted Idle request"));
     }
     if let Some(remote) = current.remote_idle(&body.replica.node) {
         if body.replica.node == remote.target
@@ -923,6 +974,32 @@ pub(super) fn add_from_fm(
             ));
         }
         if remote.reply.is_some() {
+            if current.body.service.persisted
+                && remote
+                    .build
+                    .as_ref()
+                    .is_some_and(|b| b.result == Some(ALREADY_EXISTS))
+            {
+                let mut state = current.clone();
+                state.remote_idles[0]
+                    .build
+                    .as_mut()
+                    .unwrap()
+                    .refresh_pending = true;
+                let mut configuration = Configuration {
+                    unit: current.body.unit.clone(),
+                    service: current.body.service.clone(),
+                    ..Default::default()
+                };
+                configuration.replicas.0.push(current.body.replica.clone());
+                let effect = Effect::UpdateConfiguration {
+                    body: Box::new(configuration),
+                    local: Box::new(current.body.replica.clone()),
+                    registration: current.runtime.clone().expect("open Primary"),
+                    flags: NativeProxyFlags::NONE,
+                };
+                return Ok(lifecycle::changed(state, vec![effect], false));
+            }
             return start_build(Some(current), admission, peer);
         }
         return Ok(lifecycle::changed(
@@ -936,13 +1013,41 @@ pub(super) fn add_from_fm(
     }
     let target = body.replica.node.clone();
     let mut transition = create_remote(body.replica.clone(), Some(current), admission, peer)?;
-    if let Update::Memory(state) = &mut transition.update {
+    if let Update::Memory(state) | Update::Durable(state) = &mut transition.update {
         state
             .remote_idle_mut(&target)
             .expect("created remote")
             .fm_request = Some(Arc::new(body));
     }
     Ok(transition)
+}
+
+pub(super) fn refresh_build(work: &Submission, current: &EntityState) -> Result<Transition> {
+    let reply: ConfigurationCompletion =
+        from_slice(&work.bytes).map_err(|_| Failure::Admission("invalid build refresh"))?;
+    let [remote] = current.remote_idles.as_slice() else {
+        return Ok(Transition::ignored(Disposition::IgnoredStale));
+    };
+    if !remote.build.as_ref().is_some_and(|b| b.refresh_pending)
+        || !reply.flags.is_empty()
+        || reply.unit != current.body.unit
+        || reply.local != current.body.replica
+        || reply.replicas.0.as_slice() != std::slice::from_ref(&current.body.replica)
+    {
+        return Ok(Transition::ignored(Disposition::IgnoredStale));
+    }
+    let mut state = current.clone();
+    if reply.error == 0 {
+        // A refresh is not copy completion. Wait for another explicit FM Add.
+        state.remote_idles[0].build = None;
+    } else {
+        state.remote_idles[0]
+            .build
+            .as_mut()
+            .unwrap()
+            .refresh_pending = false;
+    }
+    Ok(lifecycle::changed(state, vec![], false))
 }
 
 pub(super) fn complete_remote(
@@ -959,14 +1064,16 @@ pub(super) fn complete_remote(
     }
     let body: CreateReplicaReply = from_slice(&work.bytes)
         .map_err(|_| Failure::Admission("invalid peer CreateReplica reply"))?;
-    let Some(current) = current.filter(|state| state.phase == Phase::Ready && state.fm_primary)
-    else {
+    let Some(current) = current.filter(|state| state.build_primary()) else {
         return Ok(Transition::ignored(Disposition::IgnoredStale));
     };
     let Some(pending) = current.remote_idle(source) else {
         return Ok(Transition::ignored(Disposition::IgnoredStale));
     };
     let expected = &pending.body.replica.0;
+    if current.body.service.persisted && generation.number != admission.generation {
+        return Err(Failure::Admission("wrong persisted Idle generation"));
+    }
     if pending.target != *source
         || current.body.unit != expected.unit
         || body.unit != expected.unit
@@ -983,6 +1090,10 @@ pub(super) fn complete_remote(
         if previous != &body || pending.fm_request.is_none() {
             return Ok(Transition::ignored(Disposition::IgnoredStale));
         }
+        if current.body.service.persisted {
+            // A duplicate peer reply does not retry a failed copy. FM owns retry.
+            return Ok(Transition::ignored(Disposition::IgnoredPending));
+        }
         if let Some(reply) = pending.add_reply() {
             return Ok(lifecycle::changed(
                 current.clone(),
@@ -991,6 +1102,12 @@ pub(super) fn complete_remote(
             ));
         }
         return start_build(Some(current), admission, peer);
+    }
+    if current.body.service.persisted
+        && (!replica_upload::valid_idle(&current.body, &body.replica)
+            || body.replica.state != NativeReplicaState::InBuild)
+    {
+        return Err(Failure::Admission("invalid persisted Idle creation result"));
     }
     if body.error == 0
         && (body.replica.current_role != NativeReplicaRole::Idle
@@ -1032,7 +1149,7 @@ pub(super) fn complete_remote(
         return Ok(lifecycle::changed(
             state,
             vec![Effect::AddReplicaReply(reply)],
-            false,
+            current.body.service.persisted,
         ));
     }
     Ok(lifecycle::changed(state, vec![], false))
@@ -1063,8 +1180,7 @@ pub(super) fn start_build(
         .runtime
         .as_ref()
         .ok_or(Failure::Unsupported("no original runtime"))?;
-    if current.phase != Phase::Ready
-        || !current.fm_primary
+    if !current.build_primary()
         || current.body.replica.current_role != NativeReplicaRole::Primary
         || (current.peer_creation.is_some()
             && !completed_primary_change(current)
@@ -1090,6 +1206,7 @@ pub(super) fn start_build(
     state.remote_idle_mut(target).expect("checked remote").build = Some(RemoteBuild {
         body: body.clone(),
         result: None,
+        refresh_pending: false,
         detail: ProxyErrorDetail::default(),
     });
     Ok(lifecycle::changed(
@@ -1099,7 +1216,7 @@ pub(super) fn start_build(
             replica: Box::new(reply.replica.clone()),
             registration: registration.clone(),
         }],
-        false,
+        current.body.service.persisted && remote.build.is_none(),
     ))
 }
 
@@ -1109,8 +1226,7 @@ pub(super) fn complete_build(
 ) -> Result<Transition> {
     let event: BuildCompletion =
         from_slice(&work.bytes).map_err(|_| Failure::Admission("invalid build completion"))?;
-    let Some(current) = current.filter(|state| state.phase == Phase::Ready && state.fm_primary)
-    else {
+    let Some(current) = current.filter(|state| state.build_primary()) else {
         return Ok(Transition::ignored(Disposition::IgnoredStale));
     };
     let Some(remote) = current.remote_idle(&event.remote.node) else {
@@ -1121,6 +1237,7 @@ pub(super) fn complete_build(
     };
     if remote.removal.is_some()
         || build.result == Some(0)
+        || (current.body.service.persisted && build.result.is_some())
         || !matches_local(&build.body, &event)
         || remote
             .reply
@@ -1161,7 +1278,11 @@ pub(super) fn complete_build(
         .into_iter()
         .collect();
     state.update_remote_configuration(description);
-    Ok(lifecycle::changed(state, effects, false))
+    Ok(lifecycle::changed(
+        state,
+        effects,
+        current.body.service.persisted && event.error == 0,
+    ))
 }
 
 fn removable_idle(current: &EntityState, target: &NodeInstance) -> bool {

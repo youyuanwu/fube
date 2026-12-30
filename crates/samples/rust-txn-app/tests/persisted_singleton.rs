@@ -1,4 +1,6 @@
-//! A fresh local RA singleton using the same transactional ExeHost as onebox.
+//! Persisted local RA lifecycle using the same transactional ExeHost as onebox.
+#[path = "persisted_singleton/pair.rs"]
+mod pair;
 use fube_hosting::local::{Activation, Options, Profile};
 use fube_node::local::Node;
 use fube_ra::{entity as ra, protocol::*};
@@ -50,7 +52,7 @@ impl store::KeyValueStore for RefuseOnce {
 struct Fixture(PathBuf);
 
 impl Fixture {
-    fn new() -> Self {
+    fn new(target: i32) -> Self {
         let root = std::env::temp_dir().join(format!("txn-singleton-{}", Uuid::new_v4()));
         fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
         let service = root.join("pkg/RustRuntimeService");
@@ -61,7 +63,10 @@ impl Fixture {
         )
         .unwrap();
         let app = include_str!("../pkg/ApplicationManifest.xml")
-            .replace("TargetReplicaSetSize=\"3\"", "TargetReplicaSetSize=\"1\"")
+            .replace(
+                "TargetReplicaSetSize=\"3\"",
+                &format!("TargetReplicaSetSize=\"{target}\""),
+            )
             .replace("MinReplicaSetSize=\"2\"", "MinReplicaSetSize=\"1\"");
         fs::write(root.join("pkg/ApplicationManifest.xml"), app).unwrap();
         let port = std::net::TcpListener::bind("127.0.0.1:0")
@@ -96,13 +101,17 @@ fn primary(node: &Node, partition: Uuid, local: NodeInstance) -> AddInstance {
         configuration: (1 << 32) + 1,
         data_loss: 1,
     };
-    body.unit.target = 1;
+    body.unit.target = if node.activation().profile() == Profile::PersistedStatefulPair {
+        2
+    } else {
+        1
+    };
     body.unit.minimum = 1;
     let service = &mut body.service;
     service.stateful = true;
     service.persisted = true;
     service.partitions = 1;
-    service.target = 1;
+    service.target = body.unit.target;
     service.minimum = 1;
     service.instance = 1;
     service.name = "fabric:/Local/Transactions".into();
@@ -188,6 +197,7 @@ enum Scenario {
     Fresh,
     Restart,
     Promote,
+    Build,
 }
 
 async fn promote(
@@ -201,7 +211,11 @@ async fn promote(
     use fube_node::control::ingress::{self, Admission, Ingress, Placement};
     let fm = node.fm_session().source;
     let ingress = Ingress::new(
-        ingress::Profile::StatefulSingleton,
+        if opened.unit.target == 2 {
+            pair::PROFILE
+        } else {
+            ingress::Profile::StatefulSingleton
+        },
         true,
         opened.unit.id.clone(),
         fm.clone(),
@@ -210,7 +224,11 @@ async fn promote(
             replica: opened.replica.id,
             incarnation: opened.replica.instance,
         },
-        vec![],
+        if opened.unit.target == 2 {
+            vec![pair::idle()]
+        } else {
+            vec![]
+        },
     )
     .unwrap();
     let mut intent = DoReconfiguration::default();
@@ -322,7 +340,8 @@ async fn promote(
 
 async fn singleton(scenario: Scenario) {
     let restart = scenario != Scenario::Fresh;
-    let fixture = Fixture::new();
+    let pair = scenario == Scenario::Build;
+    let fixture = Fixture::new(if pair { 2 } else { 1 });
     let work = fixture.0.join("data");
     let db = fixture.0.join("ra.sqlite");
     let identity = Identity {
@@ -335,7 +354,12 @@ async fn singleton(scenario: Scenario) {
             .unwrap(),
     );
     let mut options = Options::new(fixture.0.clone());
-    options.profile = Profile::PersistedStatefulPrimaryLifecycle;
+    if pair {
+        options.profile = Profile::PersistedStatefulPair;
+        options.service_package_version_instance = Some(1);
+    } else {
+        options.profile = Profile::PersistedStatefulPrimaryLifecycle;
+    }
     assert!(Activation::new(options.clone()).is_err());
     options.persisted_work_directory = Some(work.clone());
     let local = NodeInstance {
@@ -372,6 +396,9 @@ async fn singleton(scenario: Scenario) {
         Default::default(),
     )
     .unwrap();
+    if pair {
+        node.bind_peer(pair::idle().node).unwrap();
+    }
     node.start(&fixture.0.join("pkg"), "fabric:/Local", &[])
         .unwrap();
     let deployment = node.activation().root().unwrap().to_owned();
@@ -388,7 +415,7 @@ async fn singleton(scenario: Scenario) {
         .is_err());
     for change in [
         |b: &mut AddInstance| b.service.persisted = false,
-        |b: &mut AddInstance| b.service.target = 2,
+        |b: &mut AddInstance| b.service.target += 1,
         |b: &mut AddInstance| b.unit.minimum = 0,
         |b: &mut AddInstance| b.replica.last_lsn = 7,
         |b: &mut AddInstance| b.unit.previous = b.unit.current,
@@ -481,7 +508,7 @@ async fn singleton(scenario: Scenario) {
         );
         response(diagnostics, "GET", "service", 503).await;
         response(endpoint, "GET", "service", 404).await;
-        if scenario == Scenario::Promote {
+        if scenario == Scenario::Promote || pair {
             promote(
                 &mut node,
                 &reopened.body,
@@ -491,6 +518,9 @@ async fn singleton(scenario: Scenario) {
                 &store_gate,
             )
             .await;
+        }
+        if pair {
+            pair::build(&mut node, &admission, &header, id, &store_gate).await;
         }
     }
 

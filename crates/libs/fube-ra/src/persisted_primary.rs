@@ -81,7 +81,7 @@ impl EntityState {
             && self.runtime.is_some()
             && self.usage.is_some()
             && body.service.persisted
-            && body.unit.target == 1
+            && matches!(body.unit.target, 1 | 2)
             && body.replica.up
             && body.replica.current_role == NativeReplicaRole::Primary
             && request.phase0_duration == i64::MAX
@@ -205,6 +205,10 @@ pub(super) fn transition(
         });
     }
     if active.stage == Complete {
+        if current.persisted_build_primary() && matches!(work.kind, Kind::CompleteConfiguration(_))
+        {
+            return peer::refresh_build(work, current);
+        }
         return stale();
     }
     if matches!(work.kind, Kind::RetryConfiguration) {

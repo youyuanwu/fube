@@ -7,6 +7,7 @@ mod mixed;
 #[path = "storage_load.rs"]
 mod storage_load;
 pub use mixed::MixedDiscovery;
+pub(in crate::entity) use storage_load::encode_live_pair;
 #[path = "standby_delete.rs"]
 mod delete;
 pub use delete::{StandbyDelete, StandbyDeleteStage};
@@ -22,6 +23,7 @@ mod membership;
 use membership::Membership;
 #[path = "standby_build.rs"]
 mod build;
+pub(in crate::entity) use build::valid_idle;
 pub use build::StandbyBuildAction;
 #[path = "standby_rebuild.rs"]
 mod rebuild;

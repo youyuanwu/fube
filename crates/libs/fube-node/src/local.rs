@@ -513,8 +513,8 @@ pub struct Node {
     hold_replies: bool,
 }
 impl Node {
-    fn persisted_primary_profile(&self) -> bool {
-        self.activation.profile() == h::local::Profile::PersistedStatefulPrimaryLifecycle
+    fn persisted_pair(&self) -> bool {
+        self.activation.profile() == h::local::Profile::PersistedStatefulPair
     }
 
     fn fm_primary_profile(&self) -> bool {
@@ -573,6 +573,7 @@ impl Node {
 
     fn limit_settings(settings: &mut ra::Settings, profile: h::local::Profile) {
         settings.max_entities = 1;
+        settings.persisted_pair = profile == h::local::Profile::PersistedStatefulPair;
         settings.persisted_local_primary =
             profile == h::local::Profile::PersistedStatefulPrimaryLifecycle;
         settings.allow_active_replica_delete = matches!(
@@ -1146,6 +1147,18 @@ impl Node {
         let base = &body.replica.0;
         let snapshot = self.ra.snapshot(base.unit.id.guid.0);
         let current = snapshot.committed;
+        if self.persisted_pair()
+            && (generation.number != self.generation_state().receive
+                || base.replica.current_role != NativeReplicaRole::Idle
+                || body.deactivation.epoch != base.unit.current
+                || body.deactivation.catchup_lsn < 0
+                || self
+                    .selected
+                    .as_ref()
+                    .is_some_and(|selected| selected != base))
+        {
+            return Err(Error::Unsupported);
+        }
         let lost_host = !snapshot.fenced
             && self.activation_plan.is_some()
             && self
@@ -1179,7 +1192,9 @@ impl Node {
                 && state.body.unit == base.unit
         });
         if self.failure_fenced
-            || (!self.peer_profile() && !(self.fm_primary_profile() && (lost_host || activating)))
+            || (!self.peer_profile()
+                && !self.persisted_pair()
+                && !(self.fm_primary_profile() && (lost_host || activating)))
             || !self.ra.is_peer(source)
             || generation.for_fm_replica
             || (!self.live.load(Ordering::SeqCst) && !retired_original && !activating)
@@ -1272,16 +1287,18 @@ impl Node {
         source: &NodeInstance,
         generation: &GenerationHeader,
     ) -> Result<u64> {
-        if (!self.fm_primary_profile()
-            && !self
-                .ra
-                .snapshot(body.unit.id.guid.0)
-                .committed
-                .is_some_and(|s| {
-                    s.fm_primary
-                        && s.body.replica.current_role == NativeReplicaRole::Primary
-                        && ra::completed_primary_change(&s)
-                }))
+        if (self.persisted_pair() && generation.number != self.generation_state().receive)
+            || (!self.fm_primary_profile()
+                && !self
+                    .ra
+                    .snapshot(body.unit.id.guid.0)
+                    .committed
+                    .is_some_and(|s| {
+                        s.persisted_build_primary()
+                            || s.fm_primary
+                                && s.body.replica.current_role == NativeReplicaRole::Primary
+                                && ra::completed_primary_change(&s)
+                    }))
             || !self.ra.is_peer(source)
             || generation.for_fm_replica
         {
@@ -1718,6 +1735,7 @@ impl Node {
             self.activation.profile(),
             h::local::Profile::VolatileStatefulPrimaryLifecycle
                 | h::local::Profile::PersistedStatefulPrimaryLifecycle
+                | h::local::Profile::PersistedStatefulPair
         ) {
             return Err(Error::Unsupported);
         }
@@ -1845,7 +1863,7 @@ impl Node {
         generation: &GenerationHeader,
     ) -> Result<u64> {
         self.admit_fm(source, generation)?;
-        if self.persisted_primary_profile() {
+        if self.activation.profile().persisted() {
             let config = &body.configuration;
             let snapshot = self.ra.snapshot(config.unit.id.guid.0);
             if !self.live.load(Ordering::SeqCst)
@@ -2061,6 +2079,9 @@ impl Node {
         source: &NodeInstance,
         generation: &GenerationHeader,
     ) -> Result<u64> {
+        if self.persisted_pair() {
+            return Err(Error::Unsupported);
+        }
         self.admit_remote_control(&body, source, generation)?;
         self.enqueue(Work::RemoveReplica(
             Arc::new(body),
@@ -2075,6 +2096,21 @@ impl Node {
         generation: &GenerationHeader,
     ) -> Result<()> {
         self.admit_fm(source, generation)?;
+        if self.persisted_pair() {
+            let snapshot = self.ra.snapshot(body.unit.id.guid.0);
+            if !self.live.load(Ordering::SeqCst)
+                || snapshot.fenced
+                || !self.ra.is_peer(&body.replica.node)
+                || generation.number != self.generation_state().receive
+                || snapshot
+                    .committed
+                    .is_none_or(|s| !s.accepts_persisted_build(body))
+                || to_vec(body).map_err(|_| Error::Protocol)?.len() > ADD_BODY
+            {
+                return Err(Error::Unsupported);
+            }
+            return Ok(());
+        }
         if (!self.fm_primary_profile()
             && !self
                 .ra
@@ -2121,8 +2157,13 @@ impl Node {
             || body.service.name != premise.service_name
             || body.replica.node != self.admission.local_node
             || body.service.stateful != stateful
-            || body.service.persisted != self.persisted_primary_profile()
-            || (body.service.persisted && !ra::valid_persisted_primary(body))
+            || body.service.persisted != self.activation.profile().persisted()
+            || (body.service.persisted
+                && if self.persisted_pair() {
+                    self.ra.peer_count() != 1 || !ra::valid_persisted_pair_open(body)
+                } else {
+                    !ra::valid_persisted_primary(body)
+                })
             || body.service.group
             || body.service.activation_mode != NativeServicePackageActivationMode::SharedProcess
             || !body.service.scaling.0.is_empty()
@@ -2313,7 +2354,7 @@ impl Node {
         Ok(id)
     }
     pub fn close(&mut self, unit: PartitionId, mode: ra::CloseMode) -> Result<u64> {
-        if self.persisted_primary_profile() && mode != ra::CloseMode::Close {
+        if self.activation.profile().persisted() && mode != ra::CloseMode::Close {
             return Err(Error::Unsupported);
         }
         // Withdrawal forbids new serving work, not the existing owner's native
@@ -2623,8 +2664,13 @@ impl Node {
                     let retryable = match &front.work {
                         Work::Reopen(_) | Work::StandbyStatus(_) => true,
                         Work::Configured(..) | Work::Reconfigure(..) => {
-                            self.persisted_primary_profile()
+                            self.activation.profile().persisted()
                         }
+                        Work::AddReplica(..)
+                        | Work::PeerCreate(..)
+                        | Work::PeerReply(..)
+                        | Work::Built(..)
+                        | Work::Open(..) => self.persisted_pair(),
                         Work::Closed(event) => self
                             .ra
                             .snapshot(event.unit.id.guid.0)
@@ -3499,15 +3545,15 @@ impl Node {
         let Some(reply) = &self.held_reply else {
             return Ok(());
         };
-        let proxy = match Incoming::decode(&route.client, reply, self.persisted_primary_profile())?
-        {
-            Incoming::Command(work) => {
-                self.enqueue(work)?;
-                self.held_reply = None;
-                return Ok(());
-            }
-            Incoming::Proxy(proxy) => proxy,
-        };
+        let proxy =
+            match Incoming::decode(&route.client, reply, self.activation.profile().persisted())? {
+                Incoming::Command(work) => {
+                    self.enqueue(work)?;
+                    self.held_reply = None;
+                    return Ok(());
+                }
+                Incoming::Proxy(proxy) => proxy,
+            };
         let Some(state) = self.ra.snapshot(proxy.unit().id.guid.0).committed else {
             self.held_reply = None;
             return Ok(());

@@ -194,11 +194,16 @@ impl IStatefulServiceReplica for Replica {
         Box::pin(async move {
             let server = self.server.lock().unwrap();
             let route = &server.as_ref().ok_or(Error::Closed)?.route;
-            if let Providers::Store(factory) = &route.providers {
-                factory.finish_recovery();
-            }
             if role != ReplicaRole::Primary {
                 route.dispose_pending()?;
+            }
+            if route.local_restart && role == ReplicaRole::IdleSecondary {
+                // Keep collecting copy notifications; Idle has no service endpoint.
+                println!("LOCAL_TXN_IDLE {}/service", route.base);
+                return Ok(String::new());
+            }
+            if let Providers::Store(factory) = &route.providers {
+                factory.finish_recovery();
             }
             println!(
                 "ROLE node={} role={role:?} endpoint={}",

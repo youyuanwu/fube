@@ -54,7 +54,7 @@ pub struct Options {
     /// Stateless by default. Stateful registration and local lifecycle are separate opt-ins.
     pub profile: Profile,
     /// Fresh caller-owned application work directory, outside deployment cleanup.
-    /// Required only for the persisted singleton. An existing path is never reused.
+    /// Required only for persisted profiles. An existing path is never reused.
     pub persisted_work_directory: Option<PathBuf>,
     pub registration_timeout: Duration,
     pub cleanup_budget: Duration,
@@ -156,8 +156,8 @@ impl Activation {
         }) {
             return Err(LocalError::InvalidOptions);
         }
-        if (options.profile == Profile::PersistedStatefulPrimaryLifecycle)
-            != options.persisted_work_directory.is_some()
+        if options.profile.persisted() != options.persisted_work_directory.is_some()
+            || (options.profile == Profile::PersistedStatefulPair && options.service_package_version_instance.is_none())
             || options.persisted_work_directory.as_ref().is_some_and(|path| {
                 !path.is_absolute() || path.to_str().is_none() || options.native_runtime.is_some()
             })
@@ -238,6 +238,7 @@ impl Activation {
             Profile::VolatileStatefulLifecycle
                 | Profile::VolatileStatefulPrimaryLifecycle
                 | Profile::PersistedStatefulPrimaryLifecycle
+                | Profile::PersistedStatefulPair
                 | Profile::VolatileStatefulFmPrimary
                 | Profile::VolatileStatefulExternalFm { .. }
         ) && self.consumer_gate.is_none()
@@ -463,6 +464,7 @@ impl Activation {
             | Profile::VolatileStatefulLifecycle
             | Profile::VolatileStatefulPrimaryLifecycle
             | Profile::PersistedStatefulPrimaryLifecycle
+            | Profile::PersistedStatefulPair
             | Profile::VolatileStatefulFmPrimary
             | Profile::VolatileStatefulExternalFm { .. } => prepared.lease,
             Profile::VolatileStatefulRegistration => prepared.lease.registration_only(),

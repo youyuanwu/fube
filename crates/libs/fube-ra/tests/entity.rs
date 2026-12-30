@@ -42,6 +42,8 @@ mod fmm_startup;
 mod get_lsn;
 #[path = "entity/operations.rs"]
 mod operations_tests;
+#[path = "entity/persisted_build.rs"]
+mod persisted_build;
 mod standby;
 #[path = "entity/storage_load.rs"]
 mod storage_load;

@@ -272,6 +272,21 @@ the singleton catch-up and final `UpdateConfiguration` calls to the same
 registered runtime. The ordinary volatile and peer profiles do not gain
 singleton promotion or persisted admission.
 
+### Persisted pair build
+
+`Profile::PersistedStatefulPair` requires explicit `HasPersistedState="true"`,
+target/minimum 2/1, a common nonzero `service_package_version_instance`,
+and a separate fresh `persisted_work_directory` for each application.
+Bind one original peer per Node before opening. The single voting Primary
+uses the same restart and promotion sequence as the 1/1 profile, without
+resizing. The destination opens only on an admitted peer `CreateReplica`.
+
+[FM-directed copy](RustRaPort.md#r8d-live-persisted-idle-build) uses the
+application replicators, not the control channel. A Ready Idle reported
+by the Primary remains an InBuild Idle at the destination until explicit
+membership admission. This profile does not enable live removal, replacement
+or automatic recovery.
+
 ### FM-authorized fresh Primary
 
 `Profile::VolatileStatefulFmPrimary` separately admits the same strict volatile

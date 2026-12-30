@@ -313,7 +313,7 @@ impl EntityState {
     }
 }
 
-fn standby_replica(state: &EntityState) -> Replica {
+pub(super) fn standby_replica(state: &EntityState) -> Replica {
     let mut replica = canonical(state, true);
     replica.state = NativeReplicaState::StandBy;
     replica.first_lsn = -1;
@@ -364,7 +364,8 @@ fn finish_close(state: &mut EntityState, effects: &mut Vec<Effect>) {
         if state.fm_primary {
             state.primary_deactivation = Some((Epoch::default(), -2));
         }
-        if (state.fm_primary || state.peer_terminal_report())
+        if !state.body.service.persisted
+            && (state.fm_primary || state.peer_terminal_report())
             && matches!(
                 mode,
                 CloseMode::Close
@@ -722,6 +723,7 @@ pub(super) fn restart(current: &EntityState, token: u64) -> Result<Transition> {
     let mut state = current.clone();
     state.phase = Phase::Closing;
     state.close_mode = Some(CloseMode::Restart);
+    state.remote_idles.clear();
     state.reconfiguration = None;
     state.configuration = None;
     state.role_failures = 0;

@@ -129,6 +129,59 @@ pub(super) fn encode_rebuild(
     rebuild_record(stored(body, phase, None, false), history.clone())
 }
 
+pub(in crate::entity) fn encode_live_pair(state: &EntityState) -> Result<Vec<u8>> {
+    let mut body = state.body.as_ref();
+    let mut phase = state.phase;
+    let down;
+    if state.phase == Phase::Closed {
+        return encode(body, state.phase, None, state.local_deleted);
+    }
+    if state.phase == Phase::Closing {
+        // An interrupted ordinary Close is not InDrop. Preserve the prior
+        // history and recover Down, without restoring a remote Idle session.
+        if !matches!(
+            state.close_mode,
+            Some(CloseMode::Close | CloseMode::DeactivateNode)
+        ) {
+            return encode(body, state.phase, state.close_mode, state.local_deleted);
+        }
+        down = AddInstance {
+            replica: lifecycle::standby_replica(state),
+            ..body.clone()
+        };
+        body = &down;
+        phase = Phase::Ready;
+    }
+    if let Some(origin) = &state.peer_creation {
+        return encode_rebuild(body, phase, &origin.deactivation);
+    }
+    let (epoch, catchup_lsn) = state
+        .primary_deactivation
+        .ok_or(Failure::Admission("missing persisted Primary history"))?;
+    let idle = match state.remote_idles.as_slice() {
+        [] => None,
+        [remote] if remote.creation_failed() => None,
+        [remote] => {
+            let mut replica = remote
+                .reply
+                .as_ref()
+                .map_or(&remote.body.replica.0.replica, |r| &r.replica)
+                .clone();
+            if remote.ready {
+                replica.state = NativeReplicaState::Ready;
+            }
+            Some(replica)
+        }
+        _ => return Err(Failure::Capacity),
+    };
+    encode_build(
+        body,
+        phase,
+        &ReplicaDeactivationInfo { epoch, catchup_lsn },
+        idle.as_ref(),
+    )
+}
+
 fn store_error(error: store::Error) -> Failure {
     if error.kind == store::ErrorKind::Unknown {
         Failure::Unknown

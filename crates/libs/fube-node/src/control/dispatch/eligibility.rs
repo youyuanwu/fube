@@ -6,6 +6,18 @@ use fube_ra::{
 };
 
 pub(super) fn peer_obsolete(node: &Node, reply: &ra::Dispatched) -> bool {
+    if let ra::Effect::PeerCreateReplica { target, body } = &reply.effect {
+        if body.replica.0.service.persisted {
+            let snapshot = node.snapshot(reply.entity);
+            return snapshot.fenced
+                || snapshot.committed.is_none_or(|state| {
+                    !state.persisted_build_primary()
+                        || state.remote_idle(target).is_none_or(|remote| {
+                            remote.body.as_ref() != body.as_ref() || remote.reply.is_some()
+                        })
+                });
+        }
+    }
     if let ra::Effect::PeerCreateReplicaReply { target, body } = &reply.effect {
         if body.error == 0 {
             let snapshot = node.snapshot(reply.entity);
@@ -249,7 +261,7 @@ pub(super) fn fm_obsolete(node: &Node, reply: &ra::Dispatched) -> bool {
         if snapshot.fenced
             || snapshot.committed.as_ref().is_none_or(|state| {
                 state.phase != ra::Phase::Ready
-                    || !state.fm_primary
+                    || (!state.fm_primary && (removing || !state.persisted_build_primary()))
                     || state
                         .remote_idle(&body.replica.node)
                         .and_then(|remote| {
