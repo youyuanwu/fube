@@ -245,7 +245,7 @@ pub(super) fn completion(action: &StandbyPrimaryAction) -> ConfigurationCompleti
             body.replicas.clone(),
             *flags,
         ),
-        Reply(_) => panic!("unexpected FM reply"),
+        Reply(_) | StandbyPrimaryAction::Activate(..) => panic!("expected RAP work"),
     };
     let mut reply = ConfigurationCompletion {
         unit,

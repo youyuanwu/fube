@@ -3,6 +3,9 @@
 use super::*;
 use StandbyBuildAction as Work;
 
+#[path = "membership.rs"]
+mod membership;
+
 const ID: EntityId = [1; 16];
 
 fn saved() -> (AddInstance, StandbyLoad) {

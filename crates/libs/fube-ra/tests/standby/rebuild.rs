@@ -344,7 +344,7 @@ fn submit(model: &mut StandbyDiscovery, request: &CreateReplica) -> Result<Dispo
     model.create_replica(&peer_source(), &generation_header(7), request)
 }
 
-async fn commit_action(model: &mut StandbyDiscovery) -> Work {
+pub(super) async fn commit_action(model: &mut StandbyDiscovery) -> Work {
     assert!(model.rebuild_action(ID).is_none());
     assert_eq!(model.rebuild_updates().collect::<Vec<_>>(), [ID]);
     model

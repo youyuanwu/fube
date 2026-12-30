@@ -11,8 +11,11 @@ impl Standby {
         let local = &mut self.body.replica;
         local.up = false;
         local.state = NativeReplicaState::StandBy;
-        if self.rebuild.is_none() {
+        if self.rebuild.is_none() && self.membership.is_none() {
             local.previous_role = NativeReplicaRole::None;
+        }
+        if let Some(membership) = &mut self.membership {
+            membership.clear_remote_runtime();
         }
         local.service_endpoint.clear();
         local.replication_endpoint.clear();

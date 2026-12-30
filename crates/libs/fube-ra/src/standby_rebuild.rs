@@ -26,6 +26,7 @@ struct Proposal {
     stage: Stage,
     body: AddInstance,
     history: ReplicaDeactivationInfo,
+    membership: Option<Box<Membership>>,
     write: PendingWrite,
 }
 
@@ -45,11 +46,18 @@ impl State {
         self.stage = Stage::StandBy;
     }
 
-    fn propose(&mut self, stage: Stage, body: AddInstance, history: ReplicaDeactivationInfo) {
+    fn propose(
+        &mut self,
+        stage: Stage,
+        body: AddInstance,
+        history: ReplicaDeactivationInfo,
+        membership: Option<Box<Membership>>,
+    ) {
         self.pending = Some(Box::new(Proposal {
             stage,
             body,
             history,
+            membership,
             write: PendingWrite::default(),
         }));
     }
@@ -150,7 +158,15 @@ impl StandbyDiscovery {
     }
 
     pub fn rebuild_history(&self, id: EntityId) -> Option<&ReplicaDeactivationInfo> {
-        Some(&self.units.get(&id)?.rebuild.as_ref()?.history)
+        let ft = self.units.get(&id)?;
+        if let Some(member) = ft
+            .membership
+            .as_ref()
+            .filter(|_| ft.body.replica.current_role == Secondary)
+        {
+            return Some(&member.history);
+        }
+        Some(&ft.rebuild.as_ref()?.history)
     }
 
     fn rebuild_target(
@@ -236,7 +252,7 @@ impl StandbyDiscovery {
                 }
                 return Ok(Disposition::IgnoredStale);
             }
-            Stage::StandBy => {}
+            Stage::StandBy if ft.membership.is_none() => {}
             _ => return Ok(Disposition::IgnoredPending),
         }
         let mut body = ft.body.clone();
@@ -268,7 +284,12 @@ impl StandbyDiscovery {
         body.replica.state = InBuild;
         body.replica.replication_endpoint.clear();
         body.replica.service_endpoint.clear();
-        state.propose(Stage::Opening(Box::new(request.clone())), body, history);
+        state.propose(
+            Stage::Opening(Box::new(request.clone())),
+            body,
+            history,
+            None,
+        );
         Ok(Disposition::Applied)
     }
 
@@ -360,7 +381,12 @@ impl StandbyDiscovery {
         body.replica
             .replication_endpoint
             .clone_from(&r.replication_endpoint);
-        state.propose(Stage::Idle(request.clone()), body, state.history.clone());
+        state.propose(
+            Stage::Idle(request.clone()),
+            body,
+            state.history.clone(),
+            None,
+        );
         Ok(Disposition::Applied)
     }
 
@@ -422,6 +448,7 @@ impl StandbyDiscovery {
             Stage::Deactivated(Box::new(request.clone())),
             body,
             request.deactivation.clone(),
+            None,
         );
         Ok(Disposition::Applied)
     }
@@ -464,10 +491,28 @@ impl StandbyDiscovery {
         body.replica.previous_role = member.previous_role;
         body.replica.current_role = Secondary;
         body.replica.state = Ready;
+        let membership = if member.previous_role == Idle {
+            let remote = config
+                .replicas
+                .0
+                .iter()
+                .find(|r| r.current_role == Primary)
+                .expect("validated Primary");
+            let membership = Membership {
+                remote: remote.clone(),
+                intermediate: Epoch::default(),
+                history: request.deactivation.clone(),
+            };
+            membership.check_size(&body, limit)?;
+            Some(Box::new(membership))
+        } else {
+            None
+        };
         state.propose(
             Stage::Activating(Box::new(request.clone())),
             body,
             request.deactivation.clone(),
+            membership,
         );
         Ok(Disposition::Applied)
     }
@@ -514,7 +559,16 @@ impl StandbyDiscovery {
         let mut body = ft.body.clone();
         body.unit.previous = Epoch::default();
         body.replica.previous_role = NativeReplicaRole::None;
-        state.propose(Stage::Active(request.clone()), body, state.history.clone());
+        let mut membership = ft.membership.clone();
+        if let Some(member) = &mut membership {
+            member.remote.previous_role = NativeReplicaRole::None;
+        }
+        state.propose(
+            Stage::Active(request.clone()),
+            body,
+            state.history.clone(),
+            membership,
+        );
         Ok(Disposition::Applied)
     }
 
@@ -540,7 +594,11 @@ impl StandbyDiscovery {
             .as_mut()
             .and_then(|r| r.pending.as_mut())
             .ok_or(Failure::Admission("no rebuild update"))?;
-        let value = storage_load::encode_rebuild(&update.body, Phase::Ready, &update.history)?;
+        let value = if let Some(member) = &update.membership {
+            storage_load::encode_membership(&update.body, Phase::Ready, member)?
+        } else {
+            storage_load::encode_rebuild(&update.body, Phase::Ready, &update.history)?
+        };
         if value.len() > self.settings.max_command_bytes {
             return Err(Failure::Capacity);
         }
@@ -585,6 +643,7 @@ impl StandbyDiscovery {
             ft.failures = 0;
         }
         ft.body = update.body;
+        ft.membership = update.membership;
         state.stage = update.stage;
         state.history = update.history;
         Ok(Disposition::Applied)

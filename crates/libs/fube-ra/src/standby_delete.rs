@@ -167,6 +167,10 @@ impl Standby {
         };
         body.replica.state = NativeReplicaState::Dropped;
         body.replica.up = stage.closing();
+        if self.membership.is_some() {
+            body.unit.previous = Epoch::default();
+            body.replica.previous_role = NativeReplicaRole::None;
+        }
         body.replica.service_endpoint.clear();
         body.replica.replication_endpoint.clear();
         Some(StandbyDelete { body, stage })
@@ -190,12 +194,19 @@ impl StandbyDiscovery {
             .chain(reply.dropped.0.iter().map(|i| (true, i)))
         {
             let id = info.unit.id.guid.0;
-            if !seen.insert(id) || info.replicas.0.len() != 1 {
+            if !seen.insert(id) || info.replicas.0.is_empty() || info.replicas.0.len() > 2 {
                 return Err(Failure::Admission("invalid replica reply group"));
             }
             let Some(unit) = self.units.get(&id) else {
                 continue;
             };
+            if let Some(member) = &unit.membership {
+                if !member.matches_report(info, &unit.body.replica) {
+                    return Err(Failure::Admission("mismatched persisted membership ACK"));
+                }
+            } else if info.replicas.0.len() != 1 {
+                return Err(Failure::Admission("unexpected remote replica in ACK"));
+            }
             let desc = &info.replicas.0[0].description;
             let local = &unit.body.replica;
             // Unlike a normal Up ACK, a drop for the pre-reopen instance
@@ -368,6 +379,7 @@ impl StandbyDiscovery {
             unit.delete.reset_close_retry();
             unit.primary = primary::State::default();
             unit.build = None;
+            unit.membership = None;
             unit.rebuild = None;
             if !update.stage.closing() {
                 unit.registration.lost();

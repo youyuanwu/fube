@@ -81,6 +81,13 @@ struct Proposal {
 }
 
 impl State {
+    pub(super) fn ready_idle(&self) -> Option<&Replica> {
+        self.slot
+            .as_ref()
+            .filter(|s| s.stage == Stage::ReadyIdle && !self.writing())
+            .map(|s| &s.remote)
+    }
+
     pub(super) fn writing(&self) -> bool {
         self.pending.is_some()
     }
@@ -153,6 +160,7 @@ impl Standby {
             && !self.restarting
             && !self.delete.started()
             && self.primary.complete()
+            && self.membership.is_none()
             && self.body.replica.up
             && self.body.replica.current_role == Primary
             && self.body.replica.state == Ready

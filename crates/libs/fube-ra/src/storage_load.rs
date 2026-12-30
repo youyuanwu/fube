@@ -9,10 +9,33 @@ mod restart;
 enum Fixed {
     Closed { deleted: bool },
     Open(StandbyLoad),
+    Member(Box<Membership>),
 }
 
 const REBUILD_FORMAT: u32 = 3;
 const BUILD_FORMAT: u32 = 4;
+const MEMBERSHIP_FORMAT: u32 = 5;
+
+#[derive(Serialize, Deserialize)]
+struct MembershipRecord<T> {
+    base: Inline<Stored<T>>,
+    membership: Membership,
+}
+
+pub(super) fn encode_membership(
+    body: &AddInstance,
+    phase: Phase,
+    membership: &Membership,
+) -> Result<Vec<u8>> {
+    membership.validate(body)?;
+    let mut base = stored(body, phase, None, false);
+    base.format = MEMBERSHIP_FORMAT;
+    to_vec(&MembershipRecord {
+        base: Inline(base),
+        membership: membership.clone(),
+    })
+    .map_err(|_| Failure::Capacity)
+}
 
 #[derive(Serialize, Deserialize)]
 struct RebuildRecord<T> {
@@ -153,6 +176,7 @@ fn fixup(
     let header: Header = from_slice_with_budget(&record.value, &mut charge).map_err(invalid)?;
     // The native wire decoder tolerates missing trailing fields. Local records
     // must instead have the complete, canonical representation for this format.
+    let mut membership = None;
     let (saved, history, canonical) = match header.format {
         ENTITY_FORMAT => {
             let saved: Stored<AddInstance> =
@@ -191,6 +215,14 @@ fn fixup(
             // recreate a RAP session or a reply from a prior Node's row.
             let canonical = to_vec(&decoded);
             (decoded.base.0, Some(decoded.history), canonical)
+        }
+        MEMBERSHIP_FORMAT => {
+            let decoded: MembershipRecord<AddInstance> =
+                from_slice_with_budget(&record.value, &mut charge).map_err(invalid)?;
+            let canonical = to_vec(&decoded);
+            decoded.membership.validate(&decoded.base.0.body)?;
+            membership = Some(Box::new(decoded.membership));
+            (decoded.base.0, None, canonical)
         }
         _ => return Err(Failure::Unsupported("unsupported stored FT format")),
     };
@@ -316,6 +348,11 @@ fn fixup(
     replica.last_lsn = -1;
     replica.service_endpoint.clear();
     replica.replication_endpoint.clear();
+    if let Some(mut member) = membership {
+        member.clear_remote_runtime();
+        replica.state = NativeReplicaState::StandBy;
+        return Ok((body, Fixed::Member(member)));
+    }
     let load = match mode {
         Some(
             CloseMode::Drop
@@ -419,6 +456,7 @@ impl StandbyDiscovery {
                 return Err(Failure::Admission("duplicate stored FT"));
             }
             let value = match load {
+                Fixed::Member(ref member) => encode_membership(&body, Phase::Ready, member)?,
                 Fixed::Closed { deleted } => encode(&body, Phase::Closed, None, deleted)?,
                 Fixed::Open(StandbyLoad::StandBy) => encode(&body, Phase::Ready, None, false)?,
                 Fixed::Open(StandbyLoad::BuildPrimary { epoch, catchup_lsn }) => encode_build(
@@ -456,7 +494,10 @@ impl StandbyDiscovery {
                 value,
             });
             match load {
-                Fixed::Open(load) => open.push((record.key.clone(), body, load)),
+                Fixed::Open(load) => open.push((record.key.clone(), body, load, None)),
+                Fixed::Member(member) => {
+                    open.push((record.key.clone(), body, StandbyLoad::StandBy, Some(member)))
+                }
                 Fixed::Closed { deleted } => {
                     closed.insert(
                         id,
@@ -467,7 +508,7 @@ impl StandbyDiscovery {
         }
         drop(snapshot);
         let mut model =
-            Self::from_post_fixup(&local, owner, node, Arc::new(store.clone()), open, settings)?;
+            Self::from_records(&local, owner, node, Arc::new(store.clone()), open, settings)?;
         model.units.append(&mut closed);
         model.registration.any_replica_found = !model.units.is_empty();
         if let Some(record) = reservation {
@@ -481,6 +522,9 @@ impl StandbyDiscovery {
 
     /// Persist the next instance in the same aggregate format as `load`.
     pub fn submit_stored_reopen(&mut self, id: EntityId) -> Result<store::Operation> {
+        if let Some(member) = self.units.get(&id).and_then(|ft| ft.membership.clone()) {
+            return self.submit_reopen(id, |body| encode_membership(body, Phase::Opening, &member));
+        }
         if let Some(build) = self.units.get(&id).and_then(|ft| ft.build.as_ref()) {
             let history = build.history.clone();
             return self.submit_reopen(id, |body| {

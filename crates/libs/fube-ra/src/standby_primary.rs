@@ -1,5 +1,4 @@
-//! Persisted single-member P/P promotion: Test.StateMachine.Reconfiguration.cpp:131-145
-//! and FailoverUnit::UpdateLocalStateOnPhase2Catchup.
+//! Persisted single-member promotion and subsequent Ready Idle admission.
 use super::*;
 use fubst::serde::ObjectArray;
 
@@ -9,6 +8,7 @@ use fubst::serde::ObjectArray;
 pub enum StandbyPrimaryAction {
     GetStatus(Box<AddInstance>),
     UpdateConfiguration(Box<Configuration>, NativeProxyFlags),
+    Activate(NodeInstance, Box<Activate>),
     Reply(Box<ConfigurationReply>),
 }
 
@@ -18,6 +18,7 @@ enum Stage {
     StandBy,
     Status,
     Catchup,
+    Activate,
     End,
     Complete,
 }
@@ -25,12 +26,13 @@ enum Stage {
 struct Proposal {
     stage: Stage,
     body: AddInstance,
+    membership: Option<Box<Membership>>,
     write: PendingWrite,
 }
 
 impl Proposal {
     fn history(&self) -> Option<ReplicaDeactivationInfo> {
-        (self.stage == Stage::End).then_some(ReplicaDeactivationInfo {
+        (self.stage == Stage::End && self.membership.is_none()).then_some(ReplicaDeactivationInfo {
             epoch: self.body.unit.current,
             catchup_lsn: self.body.replica.last_lsn,
         })
@@ -46,7 +48,7 @@ pub(super) struct State {
 
 impl State {
     pub(super) fn complete(&self) -> bool {
-        self.stage == Stage::Complete
+        self.stage == Stage::Complete && !self.writing()
     }
 
     pub(super) fn busy(&self) -> bool {
@@ -57,10 +59,11 @@ impl State {
         self.pending.is_some()
     }
 
-    fn propose(&mut self, stage: Stage, body: AddInstance) {
+    fn propose(&mut self, stage: Stage, body: AddInstance, membership: Option<Box<Membership>>) {
         self.pending = Some(Box::new(Proposal {
             stage,
             body,
+            membership,
             write: PendingWrite::default(),
         }));
     }
@@ -91,21 +94,31 @@ impl StandbyDiscovery {
         {
             return Ok(Disposition::IgnoredNotReady);
         }
-        if ft.primary.writing() {
+        if ft.primary.writing() || ft.build.as_ref().is_some_and(|build| build.writing()) {
             return Ok(Disposition::IgnoredPending);
         }
         if ft.primary.intent.as_deref() == Some(request) {
+            return Ok(Disposition::Applied);
+        }
+        if config.unit.current.older_than(ft.body.unit.current) {
+            return Ok(Disposition::IgnoredStale);
+        }
+        if to_vec(request).map_err(|_| Failure::Capacity)?.len() > self.settings.max_command_bytes {
+            return Err(Failure::Capacity);
+        }
+        if config.replicas.0.len() == 2 {
+            let (body, membership) =
+                membership::admission(ft, request, self.settings.max_command_bytes)?;
+            ft.primary.intent = Some(Box::new(request.clone()));
+            ft.primary
+                .propose(Stage::Catchup, body, Some(Box::new(membership)));
             return Ok(Disposition::Applied);
         }
         let [member] = config.replicas.0.as_slice() else {
             return Err(Failure::Unsupported("expected singleton Primary"));
         };
         let local = &ft.body.replica;
-        if config.unit.current.older_than(ft.body.unit.current)
-            || member.node != local.node
-            || member.id != local.id
-            || member.instance != local.instance
-        {
+        if member.node != local.node || member.id != local.id || member.instance != local.instance {
             return Ok(Disposition::IgnoredStale);
         }
         let mut expected = ft.body.unit.clone();
@@ -116,6 +129,7 @@ impl StandbyDiscovery {
             .checked_add(0x1_0000_0001)
             .ok_or(Failure::Capacity)?;
         if ft.primary.stage != Stage::StandBy
+            || ft.membership.is_some()
             || request.phase0_duration != i64::MAX
             || config.unit != expected
             || (config.unit.target != 1 && ft.build.is_none())
@@ -133,14 +147,11 @@ impl StandbyDiscovery {
                 "not a persisted StandBy Primary promotion",
             ));
         }
-        if to_vec(request).map_err(|_| Failure::Capacity)?.len() > self.settings.max_command_bytes {
-            return Err(Failure::Capacity);
-        }
         let mut body = ft.body.clone();
         body.unit = expected;
         body.replica.previous_role = NativeReplicaRole::Primary;
         ft.primary.intent = Some(Box::new(request.clone()));
-        ft.primary.propose(Stage::Status, body);
+        ft.primary.propose(Stage::Status, body, None);
         Ok(Disposition::Applied)
     }
 
@@ -152,16 +163,33 @@ impl StandbyDiscovery {
             return None;
         }
         let body = &ft.body;
-        let replicas = || ObjectArray(vec![body.replica.clone()]);
+        let replicas = || {
+            let mut members = vec![body.replica.clone()];
+            if let Some(membership) = &ft.membership {
+                members.push(membership.remote.clone());
+            }
+            ObjectArray(members)
+        };
+        let configuration = || Configuration {
+            unit: body.unit.clone(),
+            service: body.service.clone(),
+            replicas: replicas(),
+        };
         Some(match ft.primary.stage {
             Stage::StandBy => return None,
             Stage::Status => StandbyPrimaryAction::GetStatus(Box::new(body.clone())),
+            Stage::Activate => {
+                let membership = ft.membership.as_ref()?;
+                StandbyPrimaryAction::Activate(
+                    membership.remote.node.clone(),
+                    Box::new(Activate {
+                        configuration: configuration(),
+                        deactivation: membership.history.clone(),
+                    }),
+                )
+            }
             Stage::Catchup | Stage::End => StandbyPrimaryAction::UpdateConfiguration(
-                Box::new(Configuration {
-                    unit: body.unit.clone(),
-                    service: body.service.clone(),
-                    replicas: replicas(),
-                }),
+                Box::new(configuration()),
                 if ft.primary.stage == Stage::Catchup {
                     NativeProxyFlags::CATCH_UP
                 } else {
@@ -195,6 +223,42 @@ impl StandbyDiscovery {
             || r.previous_role != NativeReplicaRole::Primary
         {
             return Ok(Disposition::IgnoredStale);
+        }
+        if let Some(member) = &ft.membership {
+            let stage = match ft.primary.stage {
+                Stage::Catchup if reply.flags == NativeProxyFlags::CATCH_UP => Stage::Activate,
+                Stage::End if reply.flags == NativeProxyFlags::END_RECONFIGURATION => {
+                    Stage::Complete
+                }
+                _ => return Ok(Disposition::IgnoredStale),
+            };
+            if !matches!(reply.replicas.0.as_slice(), [p, s] if p == local && *s == member.remote) {
+                return Ok(Disposition::IgnoredStale);
+            }
+            if reply.error != 0 {
+                return Ok(Disposition::Applied);
+            }
+            // No Primary change: RAP progress is not a new deactivation LSN.
+            if r.state != NativeReplicaState::Ready
+                || r.service_endpoint != local.service_endpoint
+                || r.replication_endpoint != local.replication_endpoint
+            {
+                return Err(Failure::Admission(
+                    "admission changed the Primary endpoint or state",
+                ));
+            }
+            let mut body = ft.body.clone();
+            let mut next = member.clone();
+            if stage == Stage::Activate {
+                next.intermediate = body.unit.current;
+            } else {
+                body.unit.previous = Epoch::default();
+                body.replica.previous_role = NativeReplicaRole::None;
+                next.remote.previous_role = NativeReplicaRole::None;
+                next.intermediate = Epoch::default();
+            }
+            ft.primary.propose(stage, body, Some(next));
+            return Ok(Disposition::Applied);
         }
         let exact = reply.replicas.0.as_slice() == std::slice::from_ref(local);
         let stage = match ft.primary.stage {
@@ -241,7 +305,43 @@ impl StandbyDiscovery {
         if to_vec(&body).map_err(|_| Failure::Capacity)?.len() > self.settings.max_command_bytes {
             return Err(Failure::Capacity);
         }
-        ft.primary.propose(stage, body);
+        ft.primary.propose(stage, body, None);
+        Ok(Disposition::Applied)
+    }
+
+    pub fn primary_activate_reply(
+        &mut self,
+        source: &NodeInstance,
+        header: &GenerationHeader,
+        reply: &ActivateReply,
+    ) -> Result<Disposition> {
+        if header.for_fm_replica || header.number != self.owner.generation {
+            return Err(Failure::Admission("foreign activation generation"));
+        }
+        let Some(ft) = self.units.get_mut(&reply.unit.id.guid.0) else {
+            return Ok(Disposition::IgnoredStale);
+        };
+        let Some(member) = &ft.membership else {
+            return Ok(Disposition::IgnoredStale);
+        };
+        if ft.primary.stage != Stage::Activate
+            || ft.primary.writing()
+            || ft.restarting
+            || ft.delete.started()
+            || !ft.registration.held()
+            || *source != member.remote.node
+        {
+            return Ok(Disposition::IgnoredStale);
+        }
+        let mut unit = ft.body.unit.clone();
+        unit.previous = Epoch::default();
+        let mut remote = member.remote.clone();
+        remote.previous_role = NativeReplicaRole::None;
+        if reply.error != 0 || reply.unit != unit || reply.replica != remote {
+            return Ok(Disposition::IgnoredStale);
+        }
+        ft.primary
+            .propose(Stage::End, ft.body.clone(), Some(member.clone()));
         Ok(Disposition::Applied)
     }
 
@@ -267,7 +367,9 @@ impl StandbyDiscovery {
             .ok_or(Failure::Admission("no pending Primary update"))?;
         let record = Record {
             key: ft.key.clone(),
-            value: if let Some(build) = &ft.build {
+            value: if let Some(member) = &update.membership {
+                storage_load::encode_membership(&update.body, Phase::Ready, member)?
+            } else if let Some(build) = &ft.build {
                 storage_load::encode_build(
                     &update.body,
                     Phase::Ready,
@@ -297,6 +399,10 @@ impl StandbyDiscovery {
         if let (Some(build), Some(history)) = (&mut ft.build, update.history()) {
             build.history = history;
         }
+        if update.membership.is_some() {
+            ft.build = None;
+        }
+        ft.membership = update.membership;
         ft.body = update.body;
         ft.primary.stage = update.stage;
         if update.stage == Stage::Status {

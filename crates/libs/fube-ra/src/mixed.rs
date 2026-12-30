@@ -35,7 +35,7 @@ impl StandbyDiscovery {
             || self
                 .units
                 .values()
-                .any(|u| u.rebuild.is_some() || u.build.is_some())
+                .any(|u| u.rebuild.is_some() || u.build.is_some() || u.membership.is_some())
         {
             return Err(Failure::Admission(
                 "mixed startup requires unregistered singleton inventory",

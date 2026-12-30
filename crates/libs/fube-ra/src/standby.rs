@@ -17,6 +17,9 @@ pub use registration::StandbyRegistration;
 #[path = "standby_primary.rs"]
 mod primary;
 pub use primary::StandbyPrimaryAction;
+#[path = "standby_membership.rs"]
+mod membership;
+use membership::Membership;
 #[path = "standby_build.rs"]
 mod build;
 pub use build::StandbyBuildAction;
@@ -128,6 +131,7 @@ struct Standby {
     primary: primary::State,
     build: Option<Box<build::State>>,
     rebuild: Option<Box<rebuild::State>>,
+    membership: Option<Box<Membership>>,
 }
 
 impl Standby {
@@ -146,6 +150,7 @@ impl Standby {
             primary: primary::State::default(),
             build: None,
             rebuild: None,
+            membership: None,
         }
     }
 
@@ -178,6 +183,9 @@ impl Standby {
             description: replica,
             intermediate_role: NativeReplicaRole::None,
         });
+        if let Some(membership) = &self.membership {
+            membership.append_report(&mut info);
+        }
         let mut report = ReplicaUp::default();
         report.replicas.0.push(info);
         report
@@ -234,6 +242,26 @@ impl StandbyDiscovery {
         records: impl IntoIterator<Item = (RecordId, AddInstance, StandbyLoad)>,
         settings: Settings,
     ) -> Result<Self> {
+        Self::from_records(
+            local,
+            owner,
+            node,
+            store,
+            records
+                .into_iter()
+                .map(|(key, body, load)| (key, body, load, None)),
+            settings,
+        )
+    }
+
+    fn from_records(
+        local: &NodeInstance,
+        owner: FmSession,
+        node: NodeDescription,
+        store: Arc<dyn KeyValueStore>,
+        records: impl IntoIterator<Item = (RecordId, AddInstance, StandbyLoad, Option<Box<Membership>>)>,
+        settings: Settings,
+    ) -> Result<Self> {
         settings.validate()?;
         let mut registration = NodeUp {
             node,
@@ -242,7 +270,7 @@ impl StandbyDiscovery {
         let mut units = BTreeMap::new();
         let mut bytes = 0;
         let mut keys = BTreeSet::new();
-        for (key, mut body, load) in records {
+        for (key, mut body, load, membership) in records {
             if units.len() == settings.max_entities {
                 return Err(Failure::Capacity);
             }
@@ -303,7 +331,10 @@ impl StandbyDiscovery {
                 });
             }
             let mut ft = Standby::restored(key, body, delete::State::restore(load));
-            if ft.body.service.target == 2
+            if let Some(membership) = membership {
+                membership.validate(&ft.body)?;
+                ft.membership = Some(membership);
+            } else if ft.body.service.target == 2
                 && ft.body.replica.current_role == NativeReplicaRole::Primary
             {
                 ft.build = build::restore(&ft.body, load)?;
