@@ -69,6 +69,8 @@ mod admission;
 pub use admission::{FmAdmission, FmAuthority, FmMessage};
 #[path = "peer.rs"]
 mod peer;
+#[path = "persisted_primary.rs"]
+mod persisted_primary;
 #[path = "reconfiguration.rs"]
 mod reconfiguration;
 #[path = "swap.rs"]
@@ -411,6 +413,7 @@ pub enum Command {
         generation: GenerationHeader,
     },
     CompleteStatus(Box<ConfigurationCompletion>),
+    CompleteStandbyStatus(Box<ConfigurationCompletion>),
     CompleteCancelCatchup(Box<ConfigurationCompletion>),
     ProxyEndpoint(Box<AddInstance>),
     EndpointReply {
@@ -630,6 +633,7 @@ enum Kind {
         generation: GenerationHeader,
     },
     CompleteStatus,
+    CompleteStandbyStatus,
     CompleteCancelCatchup(NativeInterfaceName),
     ProxyEndpoint,
     EndpointReply {
@@ -1375,6 +1379,11 @@ impl Executor {
             Command::CompleteStatus(body) => {
                 (body.unit.id.guid.0, Kind::CompleteStatus, to_vec(&body))
             }
+            Command::CompleteStandbyStatus(body) => (
+                body.unit.id.guid.0,
+                Kind::CompleteStandbyStatus,
+                to_vec(&body),
+            ),
             Command::CompleteCancelCatchup(body) => (
                 body.unit.id.guid.0,
                 Kind::CompleteCancelCatchup(NativeInterfaceName::Invalid),
@@ -1723,6 +1732,7 @@ impl Executor {
             | Kind::ActivateReply { .. }
             | Kind::DeactivateReply { .. }
             | Kind::CompleteStatus
+            | Kind::CompleteStandbyStatus
             | Kind::GetLsnReply { .. }
             | Kind::RetryConfiguration => (view.peers.len() + 1).max(8),
             kind if kind.node_work() => 2,
@@ -2333,6 +2343,24 @@ fn transition(
         _ => None,
     };
     if state.is_some_and(|s| epoch.is_some_and(|epoch| epoch.older_than(s.body.unit.current))) {
+        return Ok(Transition::ignored(Disposition::IgnoredStale));
+    }
+    if let Some(current) = state.filter(|s| s.body.service.persisted) {
+        if matches!(work.kind, Kind::CompleteStatus) {
+            return Ok(Transition::ignored(Disposition::IgnoredStale));
+        }
+        if matches!(
+            work.kind,
+            Kind::DoReconfiguration { .. }
+                | Kind::CompleteStandbyStatus
+                | Kind::CompleteConfiguration(_)
+                | Kind::RetryConfiguration
+                | Kind::ProxyEndpoint
+        ) {
+            return persisted_primary::transition(work, current, admission);
+        }
+    }
+    if matches!(work.kind, Kind::CompleteStandbyStatus) {
         return Ok(Transition::ignored(Disposition::IgnoredStale));
     }
     if swap::handles(work, state)? {

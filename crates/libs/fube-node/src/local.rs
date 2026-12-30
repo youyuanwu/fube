@@ -166,6 +166,7 @@ enum Work {
     GetLsn(Arc<GetLsn>, NodeInstance, GenerationHeader),
     GetLsnReply(Arc<GetLsnReply>, NodeInstance, GenerationHeader),
     ReplicaStatus(ra::ConfigurationCompletion),
+    StandbyStatus(ra::ConfigurationCompletion),
     CancelledCatchup(
         ra::ConfigurationCompletion,
         fube_ra::protocol::NativeInterfaceName,
@@ -512,6 +513,10 @@ pub struct Node {
     hold_replies: bool,
 }
 impl Node {
+    fn persisted_primary_profile(&self) -> bool {
+        self.activation.profile() == h::local::Profile::PersistedStatefulPrimaryLifecycle
+    }
+
     fn fm_primary_profile(&self) -> bool {
         matches!(
             self.activation.profile(),
@@ -1840,6 +1845,27 @@ impl Node {
         generation: &GenerationHeader,
     ) -> Result<u64> {
         self.admit_fm(source, generation)?;
+        if self.persisted_primary_profile() {
+            let config = &body.configuration;
+            let snapshot = self.ra.snapshot(config.unit.id.guid.0);
+            if !self.live.load(Ordering::SeqCst)
+                || !self.ra.consumer_lifetime().is_accepting()
+                || generation.number != self.ra.generation_state().receive
+                || snapshot.fenced
+                || snapshot
+                    .committed
+                    .is_none_or(|s| !s.accepts_persisted_promotion(&body))
+                || to_vec(&body).map_err(|_| Error::Protocol)?.len() > ADD_BODY
+            {
+                return Err(Error::Unsupported);
+            }
+            return self.enqueue(Work::Reconfigure(
+                Arc::new(body),
+                source.clone(),
+                generation.clone(),
+                ra::ReconfigurationOrigin::Fm,
+            ));
+        }
         // Host loss must not turn a former Primary's old FM work into link loss.
         let closed_replay = self.peer_profile()
             && self
@@ -2095,9 +2121,7 @@ impl Node {
             || body.service.name != premise.service_name
             || body.replica.node != self.admission.local_node
             || body.service.stateful != stateful
-            || body.service.persisted
-                != (self.activation.profile()
-                    == h::local::Profile::PersistedStatefulPrimaryLifecycle)
+            || body.service.persisted != self.persisted_primary_profile()
             || (body.service.persisted && !ra::valid_persisted_primary(body))
             || body.service.group
             || body.service.activation_mode != NativeServicePackageActivationMode::SharedProcess
@@ -2289,9 +2313,7 @@ impl Node {
         Ok(id)
     }
     pub fn close(&mut self, unit: PartitionId, mode: ra::CloseMode) -> Result<u64> {
-        if self.activation.profile() == h::local::Profile::PersistedStatefulPrimaryLifecycle
-            && mode != ra::CloseMode::Close
-        {
+        if self.persisted_primary_profile() && mode != ra::CloseMode::Close {
             return Err(Error::Unsupported);
         }
         // Withdrawal forbids new serving work, not the existing owner's native
@@ -2356,6 +2378,7 @@ impl Node {
                 generation: generation.clone(),
             },
             Work::ReplicaStatus(body) => ra::Command::CompleteStatus(Box::new(body.clone())),
+            Work::StandbyStatus(body) => ra::Command::CompleteStandbyStatus(Box::new(body.clone())),
             Work::CancelledCatchup(body, interface) | Work::Configured(body, interface) => {
                 ra::Command::CompleteRole {
                     body: Box::new(body.clone()),
@@ -2597,12 +2620,23 @@ impl Node {
                 // the RAP callback. Unknown stays on its original ticket.
                 if let Err(ra::Failure::Store(error)) = &result {
                     use fube_ra_store::ErrorKind;
-                    if matches!(
-                        error.kind,
-                        ErrorKind::Busy | ErrorKind::Capacity | ErrorKind::NotExecuted
-                    ) && (matches!(front.work, Work::Reopen(_))
-                        || matches!(&front.work, Work::Closed(event)
-                                if self.ra.snapshot(event.unit.id.guid.0).committed.is_some_and(|s| s.close_mode == Some(ra::CloseMode::Restart))))
+                    let retryable = match &front.work {
+                        Work::Reopen(_) | Work::StandbyStatus(_) => true,
+                        Work::Configured(..) | Work::Reconfigure(..) => {
+                            self.persisted_primary_profile()
+                        }
+                        Work::Closed(event) => self
+                            .ra
+                            .snapshot(event.unit.id.guid.0)
+                            .committed
+                            .is_some_and(|s| s.close_mode == Some(ra::CloseMode::Restart)),
+                        _ => false,
+                    };
+                    if retryable
+                        && matches!(
+                            error.kind,
+                            ErrorKind::Busy | ErrorKind::Capacity | ErrorKind::NotExecuted
+                        )
                     {
                         self.pending.front_mut().unwrap().ticket = None;
                         return Ok(());
@@ -3465,7 +3499,8 @@ impl Node {
         let Some(reply) = &self.held_reply else {
             return Ok(());
         };
-        let proxy = match Incoming::decode(&route.client, reply)? {
+        let proxy = match Incoming::decode(&route.client, reply, self.persisted_primary_profile())?
+        {
             Incoming::Command(work) => {
                 self.enqueue(work)?;
                 self.held_reply = None;

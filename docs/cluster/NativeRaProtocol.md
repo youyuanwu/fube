@@ -65,7 +65,9 @@ outcomes do not enable persisted reopen through Hosting/RAP. The separate
 [R8a profile](RustRaPort.md#r8a-fresh-local-persisted-primary) exercises
 a fresh local persisted singleton Open and shutdown, and
 [R8b](RustRaPort.md#r8b-live-persisted-restart) exercises same-host
-transient Restart, not deployed startup.
+transient Restart, not deployed startup. [R8c](RustRaPort.md#r8c-live-singleton-promotion)
+uses the ordinary FM `DoReconfiguration` and reply codecs to promote
+that reopened singleton without a peer election.
 The [same-Primary configuration increment](MinimalFmCluster.md#same-primary-active-configuration-stage-5-increment)
 adds DoReconfiguration/Reply and peer Activate/Reply, including inherited
 configuration bodies, exact actors/generation/priority and action dispatch.

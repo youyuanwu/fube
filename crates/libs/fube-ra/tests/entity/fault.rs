@@ -255,6 +255,212 @@ async fn persisted_reopen_requires_exact_action_flags_and_instance_before_standb
     finish(&store, &executor).await;
 }
 
+async fn promotion_fixture(timeout: Duration) -> (Store, Executor, Arc<Hooks>, Configuration) {
+    let (store, executor, hooks) = persisted_primary(timeout).await;
+    let original = fault(&executor, NativeFaultType::Transient);
+    run(&executor, report(&original)).await;
+    let close = restart_close(&executor);
+    run(&executor, Command::CompleteClose(Box::new(close))).await;
+    effects(&executor);
+    let opening = state(&executor);
+    registered(&executor, &opening.body, opening.open_token).await;
+    let mut reply = complete(&opening.body, opening.open_token);
+    reply.replica.service_endpoint.clear();
+    reply.replica.replication_endpoint = "reopened".into();
+    run(&executor, Command::CompleteReopen(Box::new(reply))).await;
+    effects(&executor);
+    let standby = state(&executor);
+    let mut intent = Configuration {
+        unit: standby.body.unit.clone(),
+        service: standby.body.service.clone(),
+        ..Default::default()
+    };
+    intent.unit.previous = intent.unit.current;
+    intent.unit.current.configuration += 0x1_0000_0001;
+    let mut member = standby.body.replica.clone();
+    member.state = NativeReplicaState::InBuild;
+    member.previous_role = NativeReplicaRole::Primary;
+    // FM fields are not evidence of local progress or a live endpoint.
+    member.last_lsn = 1000;
+    member.service_endpoint = "not-from-rap".into();
+    intent.replicas.0.push(member);
+    (store, executor, hooks, intent)
+}
+
+#[tokio::test]
+async fn persisted_promotion_commits_each_action_and_replays_only_the_exact_result() {
+    let (store, executor, hooks, intent) = promotion_fixture(Duration::from_millis(75)).await;
+    let standby = state(&executor);
+    let mut changed = intent.clone();
+    changed.replicas.0[0].instance -= 1;
+    assert_eq!(
+        run(&executor, reconfigure(changed.clone())).await,
+        Disposition::IgnoredStale
+    );
+    assert_eq!(
+        run(&executor, reconfigure_at(intent.clone(), 6)).await,
+        Disposition::IgnoredStale
+    );
+    assert!(executor
+        .submit(reconfigure_at(intent.clone(), 8))
+        .unwrap()
+        .wait(WAIT)
+        .await
+        .is_err());
+    assert_eq!(state(&executor), standby);
+    assert!(effects(&executor).is_empty());
+
+    let mut actions = vec![];
+    for step in 0..4 {
+        let before = state(&executor);
+        let command = match step {
+            0 => reconfigure(intent.clone()),
+            1 => {
+                let [Effect::QueryReplicaStatus { body, .. }] = &actions[..] else {
+                    panic!("missing status query")
+                };
+                assert_eq!(body.replica.last_lsn, -1);
+                assert!(body.replica.service_endpoint.is_empty());
+                let mut status = ConfigurationCompletion {
+                    unit: body.unit.clone(),
+                    local: body.replica.clone(),
+                    replicas: Default::default(),
+                    flags: NativeProxyFlags::NONE,
+                    error: 0,
+                };
+                status.local.first_lsn = 1;
+                status.local.last_lsn = 42;
+                assert_eq!(
+                    run(&executor, Command::CompleteStatus(Box::new(status.clone()))).await,
+                    Disposition::IgnoredStale
+                );
+                Command::CompleteStandbyStatus(Box::new(status))
+            }
+            _ => {
+                let mut reply = configured(&actions);
+                assert_eq!(reply.local.last_lsn, 42);
+                assert_eq!(
+                    reply.flags,
+                    if step == 2 {
+                        NativeProxyFlags::CATCH_UP
+                    } else {
+                        NativeProxyFlags::END_RECONFIGURATION
+                    }
+                );
+                let mut stale = reply.clone();
+                stale.replicas.0[0].instance -= 1;
+                assert_eq!(
+                    run(&executor, Command::CompleteConfiguration(Box::new(stale))).await,
+                    Disposition::IgnoredStale
+                );
+                assert!(effects(&executor).is_empty());
+                reply.local.service_endpoint = "promoted".into();
+                Command::CompleteConfiguration(Box::new(reply))
+            }
+        };
+        let (entered, release) = hooks.pause(false);
+        let ticket = executor.submit(command).unwrap();
+        tokio::time::timeout(WAIT, entered).await.unwrap().unwrap();
+        if step == 3 {
+            assert_eq!(ticket.wait(WAIT).await, Err(Failure::Unknown));
+            assert!(executor.snapshot([1; 16]).fenced);
+        }
+        assert_eq!(state(&executor), before);
+        assert!(effects(&executor).is_empty());
+        release.send(()).unwrap();
+        ticket.resolve(WAIT).await.unwrap();
+        actions = effects(&executor);
+        assert_eq!(actions.len(), 1);
+        let writes = operations(&hooks);
+        run(&executor, reconfigure(intent.clone())).await;
+        assert_eq!(effects(&executor), actions);
+        assert_eq!(operations(&hooks), writes);
+    }
+    let [Effect::DoReconfigurationReply(reply)] = &actions[..] else {
+        panic!("missing promotion reply")
+    };
+    assert_eq!(reply.unit.previous, Epoch::default());
+    assert_eq!(reply.replicas.0[0].service_endpoint, "promoted");
+    assert_eq!(reply.replicas.0[0].last_lsn, 42);
+    assert_eq!(reply.replicas.0[0].previous_role, NativeReplicaRole::None);
+    assert_eq!(
+        run(&executor, reconfigure(changed)).await,
+        Disposition::IgnoredStale
+    );
+    assert!(effects(&executor).is_empty());
+    let next = fault(&executor, NativeFaultType::Transient);
+    run(&executor, report(&next)).await;
+    assert!(matches!(
+        &effects(&executor)[..],
+        [Effect::Close {
+            flags: NativeProxyFlags::NONE,
+            ..
+        }]
+    ));
+    assert!(state(&executor).reconfiguration.is_none());
+    assert_eq!(
+        run(&executor, reconfigure(intent)).await,
+        Disposition::IgnoredStale
+    );
+    assert!(effects(&executor).is_empty());
+    finish(&store, &executor).await;
+}
+
+#[tokio::test]
+async fn persisted_promotion_role_failure_restarts_without_dropping_or_replaying_old_intent() {
+    let (store, executor, hooks, intent) = promotion_fixture(WAIT).await;
+    run(&executor, reconfigure(intent.clone())).await;
+    effects(&executor);
+    let body = state(&executor).body.clone();
+    let mut status = ConfigurationCompletion {
+        unit: body.unit.clone(),
+        local: body.replica.clone(),
+        replicas: Default::default(),
+        flags: NativeProxyFlags::NONE,
+        error: 0,
+    };
+    status.local.first_lsn = 1;
+    status.local.last_lsn = 42;
+    run(&executor, Command::CompleteStandbyStatus(Box::new(status))).await;
+    let mut reply = configured(&effects(&executor));
+    let mut notification = (*state(&executor).body).clone();
+    notification.replica.service_endpoint = "candidate".into();
+    run(&executor, Command::ProxyEndpoint(Box::new(notification))).await;
+    assert!(matches!(
+        &effects(&executor)[..],
+        [Effect::AcknowledgeEndpoint { .. }]
+    ));
+    assert!(state(&executor).body.replica.service_endpoint.is_empty());
+    executor
+        .config()
+        .set(RetryState::ChangeRole, Threshold::Restart, 1);
+    reply.error = -1;
+    let writes = operations(&hooks);
+    run(
+        &executor,
+        Command::CompleteRole {
+            body: Box::new(reply.clone()),
+            cancel: false,
+            interface: NativeInterfaceName::Replicator,
+        },
+    )
+    .await;
+    assert_eq!(state(&executor).close_mode, Some(CloseMode::Restart));
+    assert_eq!(operations(&hooks), writes);
+    assert!(matches!(
+        &effects(&executor)[..],
+        [Effect::Close {
+            flags: NativeProxyFlags::NONE,
+            ..
+        }]
+    ));
+    reply.error = 0;
+    run(&executor, Command::CompleteConfiguration(Box::new(reply))).await;
+    run(&executor, reconfigure(intent)).await;
+    assert!(effects(&executor).is_empty());
+    finish(&store, &executor).await;
+}
+
 #[tokio::test]
 async fn faults_require_the_same_registered_lifetime_and_cannot_supersede_delete() {
     let (store, executor, hooks) = setup(WAIT).await;

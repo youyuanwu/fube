@@ -5,6 +5,7 @@ use fubst::serde::ObjectArray;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigurationStage {
+    Status,
     Catchup,
     Deactivate,
     Deactivated,
@@ -574,6 +575,9 @@ pub(super) fn redirect_activation(
 }
 
 fn rap_configuration(state: &EntityState) -> &Configuration {
+    if state.body.service.persisted {
+        return state.configuration.as_ref().expect("committed singleton");
+    }
     let config = state.reconfiguration.as_ref().expect("owned configuration");
     if config.stage == ConfigurationStage::Secondary {
         // A redirected I/S retries the original role update at GetLSN's CC.
@@ -593,13 +597,7 @@ fn configuration_effect(state: &EntityState, flags: NativeProxyFlags) -> Effect 
     }
 }
 fn reply(state: &EntityState) -> Effect {
-    let mut body = stable(
-        &state
-            .reconfiguration
-            .as_ref()
-            .expect("owned configuration")
-            .request,
-    );
+    let mut body = stable(rap_configuration(state));
     if state.body.replica.current_role == NativeReplicaRole::Primary {
         body.replicas.0.retain(|r| r.current_role.is_active());
         Effect::DoReconfigurationReply(ConfigurationReply {
@@ -784,6 +782,10 @@ pub(super) fn pending_effects(state: &EntityState) -> Vec<Effect> {
 fn phase_effects(state: &EntityState) -> Vec<Effect> {
     let config = state.reconfiguration.as_ref().expect("owned configuration");
     let effect = match config.stage {
+        ConfigurationStage::Status => Effect::QueryReplicaStatus {
+            body: state.body.clone(),
+            registration: state.runtime.clone().expect("open StandBy"),
+        },
         ConfigurationStage::Catchup => configuration_effect(state, NativeProxyFlags::CATCH_UP),
         ConfigurationStage::End => {
             configuration_effect(state, NativeProxyFlags::END_RECONFIGURATION)

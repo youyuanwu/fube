@@ -266,6 +266,12 @@ original IPC session. No new deployment or second usage acquisition is
 needed. The `rust-txn-app` fixture opts into `--local-restart` on persisted
 loopback only. Its diagnostic route observes recovery, not serving authority.
 
+The reopened singleton accepts [explicit FM promotion](RustRaPort.md#r8c-live-singleton-promotion)
+through `reconfigure_from_fm`. Hosting routes `ReplicatorGetStatus` and
+the singleton catch-up and final `UpdateConfiguration` calls to the same
+registered runtime. The ordinary volatile and peer profiles do not gain
+singleton promotion or persisted admission.
+
 ### FM-authorized fresh Primary
 
 `Profile::VolatileStatefulFmPrimary` separately admits the same strict volatile

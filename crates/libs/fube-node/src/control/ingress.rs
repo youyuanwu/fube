@@ -374,7 +374,12 @@ impl Ingress {
                 node.add_primary_from_fm(body, source, &generation)
             }
             wire::FmIncoming::DoReconfiguration(payload) => {
-                if !self.profile.peer_replicas() {
+                if !self.profile.peer_replicas()
+                    && !(self.profile == Profile::StatefulSingleton
+                        && self.coordinating
+                        && node.activation().profile()
+                            == fube_hosting::local::Profile::PersistedStatefulPrimaryLifecycle)
+                {
                     return Err("DoReconfiguration requires a replicated stateful profile".into());
                 }
                 let (body, generation) = payload.into_parts()?;

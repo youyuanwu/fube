@@ -86,7 +86,11 @@ pub(super) fn role_transition(
         .ok_or(Failure::Capacity)?;
     let limits = config.policy(RetryState::ChangeRole);
     if i128::from(state.role_failures) == i128::from(limits.restart) {
-        *proposal = lifecycle::close_transition(state, CloseMode::Drop, work.id);
+        *proposal = if state.body.service.persisted {
+            lifecycle::restart(state, work.id)?
+        } else {
+            lifecycle::close_transition(state, CloseMode::Drop, work.id)
+        };
     } else if i128::from(state.role_failures) == i128::from(limits.error) {
         state.role_error = Some(completion.error);
     }

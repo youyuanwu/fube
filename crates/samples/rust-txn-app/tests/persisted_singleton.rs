@@ -170,15 +170,158 @@ async fn response(endpoint: &str, method: &str, action: &str, expected: u16) -> 
 
 #[tokio::test]
 async fn fresh_primary_commits_to_ktl_and_closes_to_down_standby() {
-    singleton(false).await;
+    singleton(Scenario::Fresh).await;
 }
 
 #[tokio::test]
 async fn transient_fault_reopens_the_same_ktl_store_without_serving() {
-    singleton(true).await;
+    singleton(Scenario::Restart).await;
 }
 
-async fn singleton(restart: bool) {
+#[tokio::test]
+async fn fm_promotes_the_reopened_singleton_and_replays_the_result() {
+    singleton(Scenario::Promote).await;
+}
+
+#[derive(PartialEq)]
+enum Scenario {
+    Fresh,
+    Restart,
+    Promote,
+}
+
+async fn promote(
+    node: &mut Node,
+    opened: &AddInstance,
+    header: &GenerationHeader,
+    commit: i64,
+    diagnostics: &str,
+    gate: &RefuseOnce,
+) {
+    use fube_node::control::ingress::{self, Admission, Ingress, Placement};
+    let fm = node.fm_session().source;
+    let ingress = Ingress::new(
+        ingress::Profile::StatefulSingleton,
+        true,
+        opened.unit.id.clone(),
+        fm.clone(),
+        Placement {
+            node: opened.replica.node.clone(),
+            replica: opened.replica.id,
+            incarnation: opened.replica.instance,
+        },
+        vec![],
+    )
+    .unwrap();
+    let mut intent = DoReconfiguration::default();
+    let config = &mut intent.configuration;
+    config.unit = opened.unit.clone();
+    config.unit.previous = config.unit.current;
+    config.unit.current.configuration += 0x1_0000_0001;
+    config.service = opened.service.clone();
+    let mut member = opened.replica.clone();
+    member.previous_role = NativeReplicaRole::Primary;
+    member.state = NativeReplicaState::InBuild;
+    member.replication_endpoint.clear();
+    config.replicas.0.push(member);
+    let mut stale = intent.clone();
+    stale.configuration.replicas.0[0].instance -= 1;
+    assert!(node.reconfigure_from_fm(stale, &fm, header).is_err());
+    let message = do_reconfiguration_message(&intent, header).unwrap();
+    let id = opened.unit.id.guid.0;
+    let mut result = None;
+    let mut armed = false;
+    let mut observed_veto = false;
+    for replay in [false, true] {
+        assert!(matches!(
+            ingress.fm(node, &message, false).unwrap(),
+            Admission::Submitted(None)
+        ));
+        let until = Instant::now() + WAIT;
+        let reply = loop {
+            node.drive()
+                .unwrap_or_else(|e| panic!("{e:?} {:?}", node.activation().logs()));
+            for receipt in node.take_command_receipts() {
+                receipt.result.unwrap();
+            }
+            if !armed
+                && node.snapshot(id).committed.is_some_and(|s| {
+                    s.reconfiguration
+                        .as_ref()
+                        .is_some_and(|c| c.stage == ra::ConfigurationStage::Catchup)
+                })
+            {
+                // Reject the transition that would release END, after RAP promotes.
+                gate.armed.store(true, Ordering::SeqCst);
+                armed = true;
+            }
+            if armed && !observed_veto && !gate.armed.load(Ordering::SeqCst) {
+                let pending = node.snapshot(id).committed.unwrap();
+                assert_eq!(
+                    pending.reconfiguration.as_ref().unwrap().stage,
+                    ra::ConfigurationStage::Catchup
+                );
+                assert!(pending.body.replica.service_endpoint.is_empty());
+                let info = request(diagnostics, "GET", "diagnostics").await;
+                assert_eq!(info["access"][1], "ReconfigurationPending");
+                response(diagnostics, "POST", "large/8", 503).await;
+                observed_veto = true;
+            }
+            let mut reply = None;
+            for receipt in node.take_effect_receipts() {
+                match receipt.dispatch.effect {
+                    ra::Effect::DoReconfigurationReply(body) => reply = Some(body),
+                    ra::Effect::QueryReplicaStatus { .. }
+                    | ra::Effect::UpdateConfiguration { .. } => assert!(!replay),
+                    _ => {}
+                }
+            }
+            if let Some(body) = reply {
+                break body;
+            }
+            assert!(
+                Instant::now() < until,
+                "promotion stalled: {:?} {:?}",
+                node.snapshot(id).committed,
+                node.activation().logs()
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        };
+        if let Some(original) = &result {
+            assert_eq!(&reply, original);
+            continue;
+        }
+        let stable = node.snapshot(id).committed.unwrap();
+        assert!(observed_veto);
+        assert_eq!(reply.error, 0);
+        assert_eq!(reply.unit.current, intent.configuration.unit.current);
+        assert_eq!(reply.unit.previous, Epoch::default());
+        assert_eq!(
+            reply.replicas.0.as_slice(),
+            std::slice::from_ref(&stable.body.replica)
+        );
+        let primary = &reply.replicas.0[0];
+        assert_eq!(primary.state, NativeReplicaState::Ready);
+        assert_eq!(primary.previous_role, NativeReplicaRole::None);
+        assert!(primary.last_lsn >= commit);
+        let address = &primary.service_endpoint;
+        let read = request(address, "GET", "service").await;
+        assert_eq!(read["provider"]["rows"]["7"], commit);
+        assert_eq!(read["access"], serde_json::json!(["Granted", "Granted"]));
+        let next = request(address, "POST", "large/8").await["commit"]
+            .as_i64()
+            .unwrap();
+        assert!(next > commit);
+        assert_eq!(
+            request(address, "GET", "service").await["provider"]["rows"]["8"],
+            next
+        );
+        result = Some(reply);
+    }
+}
+
+async fn singleton(scenario: Scenario) {
+    let restart = scenario != Scenario::Fresh;
     let fixture = Fixture::new();
     let work = fixture.0.join("data");
     let db = fixture.0.join("ra.sqlite");
@@ -338,6 +481,17 @@ async fn singleton(restart: bool) {
         );
         response(diagnostics, "GET", "service", 503).await;
         response(endpoint, "GET", "service", 404).await;
+        if scenario == Scenario::Promote {
+            promote(
+                &mut node,
+                &reopened.body,
+                &header,
+                commit,
+                diagnostics,
+                &store_gate,
+            )
+            .await;
+        }
     }
 
     assert!(node

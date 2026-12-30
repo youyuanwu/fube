@@ -248,7 +248,8 @@ fn configuration(state: Option<&EntityState>) -> Option<FailoverUnitInfo> {
     let reconfiguring = state.reconfiguration.as_ref().is_some_and(|configuration| {
         matches!(
             configuration.stage,
-            ConfigurationStage::Catchup
+            ConfigurationStage::Status
+                | ConfigurationStage::Catchup
                 | ConfigurationStage::Deactivate
                 | ConfigurationStage::Activate
                 | ConfigurationStage::End

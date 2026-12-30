@@ -1868,7 +1868,7 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 | R5. Survivor loss during rebuild | [R5ap](#r5ap-survivor-loss-before-explicit-rebuild) rejects a new rebuild without undoing rejoin. [R5aq](#r5aq-survivor-loss-during-idle-copy) stops build retries and rejects late copy success. [R5ar](#r5ar-survivor-loss-before-build-reply-acceptance) rechecks both apps before accepting the Ready Idle. [R5as](#r5as-survivor-loss-after-ready-idle-acceptance) preserves the Ready Idle without starting membership admission. [R5at](#r5at-survivor-loss-before-admission-send) withholds the queued send without rolling back the committed epoch. [R5au](#r5au-survivor-loss-during-admission-catch-up) and [R5av](#r5av-survivor-loss-during-admission-deactivation) cover catch-up and deactivation. [R5aw](#r5aw-survivor-loss-during-admission-activation) and [R5ax](#r5ax-survivor-loss-during-the-final-runtime-update) cover activation and the final runtime update. [R5ay](#r5ay-survivor-loss-before-admission-reply-acceptance) checks live owners at FM reply acceptance. | Complete for the embedded volatile profile. Both survivors must remain live through FM acceptance. |
 | R6. Remaining RA dependencies | [R6a](#r6a-independent-fm-and-fmm-generations) separates generations and LFUM uploads. [R6b](#r6b-independent-node-registration-and-initial-uploads) separates startup readiness. [R6c](#r6c-remote-fm-service-epoch-check) checks remote FM epochs. [R6d](#r6d-live-manager-routing) binds live manager links. [R6e](#r6e-application-and-fabric-upgrades) covers upgrades and cancellation, [R6f](#r6f-partition-notifications-and-servicebusy) partition status, [R6g](#r6g-client-queries-and-faults) client operations and [R6h](#r6h-health-and-resource-reporting) reporting. | Complete for the bounded RA endpoints. Deployment adapters, persisted service execution and native handler/interoperability qualification are separate gates. |
 | R7. Persisted lifecycle | [R7a restart](#r7a-persisted-singleton-restart) and [R7b StandBy promotion](#r7b-persisted-standby-primary-promotion) extend the singleton store model. [R7c rebuild](#r7c-persisted-idle-and-secondary-rebuild) and [R7d activation](#r7d-persisted-secondary-activation) cover a 2/1 destination. [R7e build](#r7e-persisted-primary-idle-build) and [R7f removal](#r7f-persisted-primary-idle-removal) cover its Primary. [R7g admission](#r7g-persisted-secondary-admission) joins them. [R7h recovery](#r7h-persisted-pair-recovery) and [R7i redirect](#r7i-persisted-candidate-redirect) reconfigure a reopened pair. [R7j](#r7j-interrupted-pair-recovery) through [R7m](#r7m-repeated-redirects-and-recovery) cover interrupted and repeated rounds. | [Complete for the bounded RA/store model](#r7n-model-qualification). |
-| R8. Live persisted execution | [R8a](#r8a-fresh-local-persisted-primary) opens a fresh local persisted 1/1 Primary. [R8b](#r8b-live-persisted-restart) reopens its existing data as StandBy after a transient fault. | Qualify FM-directed promotion, real copy and process recovery before enabling a persisted cluster workload. |
+| R8. Live persisted execution | [R8a](#r8a-fresh-local-persisted-primary) opens a fresh local persisted 1/1 Primary. [R8b](#r8b-live-persisted-restart) reopens its data as StandBy. [R8c](#r8c-live-singleton-promotion) promotes it on explicit FM intent. | Qualify real paired copy, Secondary activation and process recovery before enabling a persisted cluster workload. |
 
 For each increment, port native state-machine cases with the same starting
 state, inputs, timers, committed state and outgoing actions. Use a scripted
@@ -3174,9 +3174,39 @@ same. StandBy Up has a replication endpoint but no service endpoint; RAP
 denies both read and write access. This is not an FM report ACK, promotion,
 Node restart, or process-crash recovery.
 
-**Next, R8c:** require explicit FM `DoReconfiguration` intent for promotion
-of the reopened singleton. Live paired copy, Secondary activation and
-process-crash recovery remain later qualification steps.
+#### R8c. Live singleton promotion
+
+After R8b, only an ordinary FM `DoReconfiguration` for the exact reopened
+lifetime and current generation can initiate promotion. The [live handler](../../crates/libs/fube-ra/src/persisted_primary.rs)
+shares the [R7b](#r7b-persisted-standby-primary-promotion) intent and
+progress checks. Keep the original FM vector for exact retries, separate
+from the local descriptions built from RAP results. The previous epoch
+must equal the committed epoch, the new configuration number advances by
+`0x1_0000_0001`, and the data-loss number cannot change.
+
+1. Commit the P/P intent before `ReplicatorGetStatus`. Do not update the
+   replicator epoch while sampling StandBy progress.
+2. Commit the initialized progress and InBuild state before the singleton
+   `UpdateConfiguration(CATCH_UP)`. Acknowledge the matching RAP endpoint
+   notification without treating it as a configuration completion.
+3. Commit catch-up success and the actual endpoints before issuing
+   `END_RECONFIGURATION`. RAP controls partition access, not the RA phase
+   or the presence of a service address.
+4. Commit final success and clear the previous configuration before releasing
+   `DoReconfigurationReply`. Exact retries replay the committed action or
+   final result. A new Restart invalidates the old promotion.
+
+The [executor cases](../../crates/libs/fube-ra/tests/entity/fault.rs)
+hold each write and exercise stale completions, an uncertain final commit
+and persisted role-failure escalation. The [transactional fixture](../../crates/samples/rust-txn-app/tests/persisted_singleton.rs)
+submits a native-shaped FM message through configured ingress. After a
+busy catch-up write it observes `ReconfigurationPending` for writes, then
+reads the recovered TStore value and commits another write after promotion.
+It replays the FM request without another role change. This is a real
+application and RAP with a fixture FM, not a deployed FM or an election.
+
+**Next, R8d:** qualify a persisted 2/1 Idle build and copy between owned
+applications. Secondary activation and process-crash recovery remain separate.
 
 #### Action inventory and ownership
 

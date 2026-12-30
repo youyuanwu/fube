@@ -325,6 +325,10 @@ fn finish_close(state: &mut EntityState, effects: &mut Vec<Effect>) {
     let mode = state.close_mode.expect("pending close mode");
     let health = state.phase != Phase::Closed && state.body.replica.up;
     state.phase = Phase::Closed;
+    if state.body.service.persisted {
+        state.reconfiguration = None;
+        state.configuration = None;
+    }
     state.service_description_pending = false;
     state.close_mode = None;
     state.close_failures = 0;
@@ -707,7 +711,7 @@ pub(super) fn close_transition(current: &EntityState, mode: CloseMode, token: u6
     changed(state, effects, true)
 }
 
-fn restart(current: &EntityState, token: u64) -> Result<Transition> {
+pub(super) fn restart(current: &EntityState, token: u64) -> Result<Transition> {
     if current.phase != Phase::Ready || current.usage.is_none() || current.runtime.is_none() {
         return Ok(Transition::ignored(Disposition::IgnoredPending));
     }
@@ -718,6 +722,10 @@ fn restart(current: &EntityState, token: u64) -> Result<Transition> {
     let mut state = current.clone();
     state.phase = Phase::Closing;
     state.close_mode = Some(CloseMode::Restart);
+    state.reconfiguration = None;
+    state.configuration = None;
+    state.role_failures = 0;
+    state.role_error = None;
     state.close_token = token;
     state.last_retry_error = 0;
     let mut effects = vec![];
@@ -749,6 +757,8 @@ fn reopen(
         .checked_add(1)
         .ok_or(Failure::Capacity)?;
     mutate_body(&mut state, |body| {
+        body.unit.previous = Epoch::default();
+        body.replica.previous_role = NativeReplicaRole::None;
         body.replica.instance = next;
         body.replica.up = true;
     });
