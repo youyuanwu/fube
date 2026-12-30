@@ -38,6 +38,21 @@ async fn interrupted_progress_reopens_both_hosts_and_fences_the_unfinished_epoch
 }
 
 #[tokio::test]
+async fn reopened_idle_requires_a_new_build_after_losing_the_create_reply() {
+    singleton(Scenario::RecoverPair(Recovery::InterruptedIdle)).await;
+}
+
+#[tokio::test]
+async fn copied_idle_requires_a_new_build_before_phase2_deactivation() {
+    singleton(Scenario::RecoverPair(Recovery::InterruptedCopy)).await;
+}
+
+#[tokio::test]
+async fn interrupted_copy_redirect_back_queries_the_reverted_secondary() {
+    singleton(Scenario::RecoverPair(Recovery::InterruptedCopyRedirectBack)).await;
+}
+
+#[tokio::test]
 async fn recovered_pair_redirects_and_rebuilds_the_former_primary() {
     singleton(Scenario::RecoverPair(Recovery::Redirect)).await;
 }

@@ -236,6 +236,15 @@ fn recovery_round(pc: Epoch, cc: Epoch) -> i64 {
     }
 }
 
+// Before Phase 2 Deactivate the destination reports S/I, while the
+// candidate still lists it as S/S. Only the PC vote survives the crash.
+pub(super) fn recovery_role(replica: &Replica) -> NativeReplicaRole {
+    match (replica.previous_role, replica.current_role) {
+        (Secondary, Idle) => Secondary,
+        (_, role) => role,
+    }
+}
+
 pub(super) fn reopened_from(local: &Replica, saved: &Replica) -> bool {
     local.node.id == saved.node.id
         && local.node.instance >= saved.node.instance

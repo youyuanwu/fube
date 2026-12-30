@@ -357,6 +357,11 @@ must drain and reap its own replacement before transferring the original
 storage directory again. Neither the prior registration nor its status
 result authorizes work on the next host.
 
+[R8m](RustRaPort.md#r8m-interrupted-idle-rebuild) also reopens the
+destination after Idle open or completed copy, before Phase 2 deactivation.
+Its saved Idle role does not resume the runtime or grant access. A new
+`CreateReplica` after progress selection resumes Idle on the new host.
+
 ### FM-authorized fresh Primary
 
 `Profile::VolatileStatefulFmPrimary` separately admits the same strict volatile

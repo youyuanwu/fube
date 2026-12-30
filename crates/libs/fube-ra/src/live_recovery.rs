@@ -24,6 +24,7 @@ pub(in crate::entity) struct PairRecovery {
 
 #[derive(Debug, Clone, PartialEq)]
 enum Round {
+    Selecting(Box<DoReconfiguration>, NativeReplicaRole, Stage),
     Candidate(Box<DoReconfiguration>, Stage),
     Destination(Option<Box<GetLsnReply>>),
     Opening(Box<IdleBuild>),
@@ -52,7 +53,9 @@ struct Refresh {
 impl Round {
     fn intent(&self) -> Option<&DoReconfiguration> {
         match self {
-            Self::Candidate(request, _) | Self::Phase3(request) => Some(request),
+            Self::Selecting(request, ..) | Self::Candidate(request, _) | Self::Phase3(request) => {
+                Some(request)
+            }
             Self::Refresh(refresh) => Some(&refresh.intent),
             _ => None,
         }
@@ -71,14 +74,17 @@ impl PairBinding {
     }
 
     fn roles(&self, state: &EntityState) -> (NativeReplicaRole, NativeReplicaRole) {
-        (state.body.replica.current_role, self.peer.current_role)
+        (
+            membership::recovery_role(&state.body.replica),
+            membership::recovery_role(&self.peer),
+        )
     }
 
     fn start(
         &self,
         state: &EntityState,
         request: &DoReconfiguration,
-    ) -> Result<(AddInstance, Membership)> {
+    ) -> Result<(AddInstance, Membership, NativeReplicaRole)> {
         let echo = match state.pair_recovery.as_ref().map(|r| &r.work) {
             None if self.roles(state) == (Primary, Secondary) => None,
             Some(Round::Destination(Some(answer))) => Some(&answer.replica.replica),
@@ -86,14 +92,11 @@ impl PairBinding {
         };
         let mut body = (*state.body).clone();
         let mut member = storage_load::live_membership(state)?;
-        recovery::prepare(
-            &mut body,
-            &mut member,
-            &mut self.peer.clone(),
-            echo,
-            request,
-        )?;
-        Ok((body, member))
+        // GetLSN must match the reopened role (possibly S/I), or the
+        // reverted PC role after redirect, not the proposed S/S vector.
+        let mut peer = self.peer.clone();
+        recovery::prepare(&mut body, &mut member, &mut peer, echo, request)?;
+        Ok((body, member, peer.current_role))
     }
 
     fn query(
@@ -166,10 +169,10 @@ impl EntityState {
         if pc == Epoch::default() {
             return (local.previous_role == NativeReplicaRole::None).then_some(remote);
         }
-        // An interrupted P/P and S/S progress round fences the epoch but
-        // cannot replace PC. Do not infer a completed build or new history.
-        (local.current_role.is_active()
-            && local.previous_role == local.current_role
+        // Progress or an unconfirmed Idle build fences the epoch but cannot
+        // replace PC. Neither side can have committed new history or IC.
+        (local.previous_role.is_active()
+            && local.previous_role == membership::recovery_role(local)
             && remote.previous_role == remote.current_role
             && remote.state == NativeReplicaState::InBuild
             && !pc.older_than(self.primary_deactivation?.0))
@@ -195,7 +198,7 @@ impl EntityState {
         let member = storage_load::live_membership(self).ok()?;
         let config = self.configuration.as_ref()?;
         let effect = match &round.work {
-            Round::Destination(None) | Round::Candidate(_, Stage::Status) => {
+            Round::Destination(None) | Round::Selecting(_, _, Stage::Status) => {
                 Effect::QueryReplicaStatus {
                     body: self.body.clone(),
                     registration: registration.clone(),
@@ -247,7 +250,8 @@ impl EntityState {
                     },
                 ]);
             }
-            Round::Candidate(_, stage @ (Stage::GetLsn { .. } | Stage::Redirect { .. })) => {
+            Round::Selecting(_, _, stage @ Stage::GetLsn { .. })
+            | Round::Candidate(_, stage @ Stage::Redirect { .. }) => {
                 match recovery::action(*stage, &self.body, &member, || config.clone()) {
                     Action::GetLsn(target, body) => Effect::PeerGetLsn { target, body },
                     Action::ChangeConfiguration(body) => Effect::ChangeConfiguration(body),
@@ -261,10 +265,10 @@ impl EntityState {
 
     pub fn pair_recovery_stage(&self) -> Option<PairRecoveryStage> {
         match &self.pair_recovery.as_ref()?.work {
-            Round::Destination(None) | Round::Candidate(_, Stage::Status) => {
+            Round::Destination(None) | Round::Selecting(_, _, Stage::Status) => {
                 Some(PairRecoveryStage::Status)
             }
-            Round::Candidate(_, Stage::GetLsn { .. }) => Some(PairRecoveryStage::GetLsn),
+            Round::Selecting(_, _, Stage::GetLsn { .. }) => Some(PairRecoveryStage::GetLsn),
             Round::Candidate(_, Stage::Catchup) => Some(PairRecoveryStage::Catchup),
             Round::Opening(_) => Some(PairRecoveryStage::OpenIdle),
             Round::Candidate(_, Stage::Build) => Some(PairRecoveryStage::Build),
@@ -416,14 +420,14 @@ impl EntityState {
                         stale()
                     };
                 }
-                let (body, member) = match binding.start(self, &request) {
+                let (body, member, peer_role) = match binding.start(self, &request) {
                     Err(Failure::Admission(_)) if active.is_some() => return stale(),
                     result => result?,
                 };
                 self.advance_pair(
                     body,
                     member,
-                    Round::Candidate(Box::new(request), Stage::Status),
+                    Round::Selecting(Box::new(request), peer_role, Stage::Status),
                     generation,
                     true,
                 )
@@ -448,7 +452,9 @@ impl EntityState {
                 source,
                 generation: header,
             } => {
-                let Some(Round::Candidate(request, Stage::GetLsn { first, last })) = active else {
+                let Some(Round::Selecting(request, peer_role, Stage::GetLsn { first, last })) =
+                    active
+                else {
                     return stale();
                 };
                 let reply: GetLsnReply = from_slice(&work.bytes).map_err(invalid)?;
@@ -462,6 +468,7 @@ impl EntityState {
                 let mut member = storage_load::live_membership(self)?;
                 let mut expected = binding.peer.clone();
                 expected.previous_role = member.remote.previous_role;
+                expected.current_role = *peer_role;
                 let next =
                     recovery::select(&mut body, &mut member, expected, *first, *last, &reply)?;
                 self.advance_pair(
@@ -523,8 +530,8 @@ impl EntityState {
                     Some(Round::Destination(None)) => Round::Destination(Some(
                         rebuild::progress_reply(&self.body, &member.history, r)?,
                     )),
-                    Some(Round::Candidate(request, Stage::Status)) => {
-                        Round::Candidate(request.clone(), recovery::status(&member, r)?)
+                    Some(Round::Selecting(request, peer_role, Stage::Status)) => {
+                        Round::Selecting(request.clone(), *peer_role, recovery::status(&member, r)?)
                     }
                     _ => return stale(),
                 };

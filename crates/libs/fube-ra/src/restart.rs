@@ -184,7 +184,7 @@ impl PersistedReopen {
             // The saved peer is configuration history, never a live creation
             // owner. Both members retain the last Primary's catch-up history.
             let mut replicas = vec![body.replica.clone(), member.remote.clone()];
-            if body.replica.current_role == NativeReplicaRole::Secondary {
+            if member.remote.current_role == NativeReplicaRole::Primary {
                 replicas.swap(0, 1);
             }
             state.configuration = Some(Configuration {

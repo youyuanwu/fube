@@ -49,7 +49,7 @@ fn matches_recovered_member(saved: &Replica, peer: &Replica, interrupted: bool) 
     saved.instance >= 0
         && peer.node.instance > saved.node.instance
         && peer.previous_role == saved.previous_role
-        && peer.current_role == saved.current_role
+        && membership::recovery_role(peer) == saved.current_role
         && valid_recovery_peer(saved, peer)
         && if interrupted {
             saved.state == InBuild
