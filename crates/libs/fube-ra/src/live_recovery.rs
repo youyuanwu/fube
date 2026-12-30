@@ -154,8 +154,29 @@ impl View {
 }
 
 impl EntityState {
+    pub(super) fn install_pair_membership(&mut self, member: Membership) {
+        let mut config = Configuration {
+            unit: self.body.unit.clone(),
+            service: self.body.service.clone(),
+            ..Default::default()
+        };
+        config.replicas.0 = vec![self.body.replica.clone(), member.remote];
+        if self.body.replica.current_role != Primary {
+            config.replicas.0.swap(0, 1);
+        }
+        self.primary_deactivation = Some((member.history.epoch, member.history.catchup_lsn));
+        self.unconfirmed_peer_history = member.unconfirmed_peer;
+        self.intermediate_configuration = (member.intermediate != Epoch::default()).then(|| {
+            let mut ic = config.clone();
+            ic.unit.current = member.intermediate;
+            ic.replicas.0[1].current_role = Secondary;
+            ic
+        });
+        self.configuration = Some(config);
+    }
+
     pub(super) fn reopenable_peer(&self) -> Option<&Replica> {
-        if self.intermediate_configuration.is_some() || self.unconfirmed_peer_history.is_some() {
+        if self.unconfirmed_peer_history.is_some() {
             return None;
         }
         let pc = self.body.unit.previous;
@@ -166,11 +187,15 @@ impl EntityState {
             .0
             .iter()
             .find(|r| r.node != local.node)?;
+        if let Some(ic) = &self.intermediate_configuration {
+            if !membership::phase2_vote(&self.body.unit, ic.unit.current, local, remote) {
+                return None;
+            }
+        }
         if pc == Epoch::default() {
             return (local.previous_role == NativeReplicaRole::None).then_some(remote);
         }
-        // Progress or an unconfirmed Idle build fences the epoch but cannot
-        // replace PC. Neither side can have committed new history or IC.
+        // Phase 2 confirmation does not replace PC or advance history.
         (local.previous_role.is_active()
             && local.previous_role == membership::recovery_role(local)
             && remote.previous_role == remote.current_role
@@ -301,24 +326,8 @@ impl EntityState {
     ) -> Result<Transition> {
         member.validate(&body)?;
         let mut state = self.clone();
-        let mut config = Configuration {
-            unit: body.unit.clone(),
-            service: body.service.clone(),
-            ..Default::default()
-        };
-        config.replicas.0 = vec![body.replica.clone(), member.remote];
-        if body.replica.current_role != Primary {
-            config.replicas.0.swap(0, 1);
-        }
-        state.primary_deactivation = Some((member.history.epoch, member.history.catchup_lsn));
-        state.unconfirmed_peer_history = member.unconfirmed_peer;
-        state.intermediate_configuration = (member.intermediate == body.unit.current).then(|| {
-            let mut intermediate = config.clone();
-            intermediate.replicas.0[1].current_role = Secondary;
-            intermediate
-        });
         state.body = Arc::new(body);
-        state.configuration = Some(config);
+        state.install_pair_membership(member);
         state.pair_recovery = Some(Box::new(PairRecovery {
             generation: generation.clone(),
             work,

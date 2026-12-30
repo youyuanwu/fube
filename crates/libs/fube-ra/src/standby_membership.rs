@@ -82,9 +82,11 @@ impl Membership {
                 && recovery_round(self.history.epoch, unit.current) > 0;
             // A new DoReconfiguration clears the Primary's IC. A GetLSN
             // does not clear the destination's previous Deactivate evidence.
-            let retained_ic = prior_catchup
+            let retained_ic = (prior_catchup
                 && local.current_role == Idle
-                && self.intermediate == self.history.epoch;
+                && self.intermediate == self.history.epoch)
+                || (!unit.previous.older_than(self.history.epoch)
+                    && phase2_vote(unit, self.intermediate, local, remote));
             self.valid_recovery_roles(body, promoted)
                 && (self.intermediate == Epoch::default() || intermediate || retained_ic)
                 && (promoted || prior_catchup || !unit.previous.older_than(self.history.epoch))
@@ -234,6 +236,23 @@ fn recovery_round(pc: Epoch, cc: Epoch) -> i64 {
     } else {
         0
     }
+}
+
+// A live Phase 2 Deactivate can precede catch-up. A later GetLSN advances
+// CC but leaves the original intermediate vote at its own epoch.
+pub(super) fn phase2_vote(
+    unit: &FailoverUnit,
+    intermediate: Epoch,
+    local: &Replica,
+    remote: &Replica,
+) -> bool {
+    local.previous_role == Secondary
+        && local.current_role == Idle
+        && remote.previous_role == Primary
+        && remote.current_role == Primary
+        && remote.state == InBuild
+        && recovery_round(unit.previous, intermediate) > 0
+        && (intermediate == unit.current || recovery_round(intermediate, unit.current) > 0)
 }
 
 // Before Phase 2 Deactivate the destination reports S/I, while the

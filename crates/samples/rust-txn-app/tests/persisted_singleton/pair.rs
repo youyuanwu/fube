@@ -53,6 +53,19 @@ async fn interrupted_copy_redirect_back_queries_the_reverted_secondary() {
 }
 
 #[tokio::test]
+async fn lost_phase2_deactivate_reply_preserves_the_vote_but_requires_a_fresh_build() {
+    singleton(Scenario::RecoverPair(Recovery::InterruptedConfirm)).await;
+}
+
+#[tokio::test]
+async fn phase2_vote_survives_another_crash_during_the_next_progress_round() {
+    singleton(Scenario::RecoverPair(
+        Recovery::InterruptedConfirmThenProgress,
+    ))
+    .await;
+}
+
+#[tokio::test]
 async fn recovered_pair_redirects_and_rebuilds_the_former_primary() {
     singleton(Scenario::RecoverPair(Recovery::Redirect)).await;
 }

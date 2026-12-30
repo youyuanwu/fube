@@ -99,6 +99,10 @@ but does not supply a completed configuration or a progress vote.
 destination's S/I `GetLSNReply` from the S/S InBuild description in FM
 intent and `CreateReplica`. A lost create reply or a completed copy does
 not substitute for the next round's build and `DeactivateReply`.
+[R8n](RustRaPort.md#r8n-lost-phase-2-deactivate-reply) retains the
+destination's S/S/I report when the Phase 2 reply is lost. Its IC can
+precede CC after another `GetLSN`; it does not prove that the candidate
+processed the reply or completed catch-up.
 The [same-Primary configuration increment](MinimalFmCluster.md#same-primary-active-configuration-stage-5-increment)
 adds DoReconfiguration/Reply and peer Activate/Reply, including inherited
 configuration bodies, exact actors/generation/priority and action dispatch.

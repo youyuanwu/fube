@@ -362,6 +362,11 @@ destination after Idle open or completed copy, before Phase 2 deactivation.
 Its saved Idle role does not resume the runtime or grant access. A new
 `CreateReplica` after progress selection resumes Idle on the new host.
 
+[R8n](RustRaPort.md#r8n-lost-phase-2-deactivate-reply) retains the
+intermediate Secondary vote if the destination committed deactivation
+before host loss. The replacement still opens as StandBy. Neither the
+vote nor the previous copy restores an active runtime role.
+
 ### FM-authorized fresh Primary
 
 `Profile::VolatileStatefulFmPrimary` separately admits the same strict volatile

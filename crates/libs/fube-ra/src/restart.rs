@@ -183,16 +183,7 @@ impl PersistedReopen {
         if let Some(member) = &model.units[&self.id].membership {
             // The saved peer is configuration history, never a live creation
             // owner. Both members retain the last Primary's catch-up history.
-            let mut replicas = vec![body.replica.clone(), member.remote.clone()];
-            if member.remote.current_role == NativeReplicaRole::Primary {
-                replicas.swap(0, 1);
-            }
-            state.configuration = Some(Configuration {
-                unit: body.unit.clone(),
-                service: body.service.clone(),
-                replicas: ObjectArray(replicas),
-            });
-            state.primary_deactivation = Some((member.history.epoch, member.history.catchup_lsn));
+            state.install_pair_membership((**member).clone());
         }
         lock(&executor.shared.view).entities.insert(
             self.id,

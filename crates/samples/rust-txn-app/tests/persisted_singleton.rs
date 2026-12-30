@@ -210,6 +210,8 @@ enum Recovery {
     InterruptedIdle,
     InterruptedCopy,
     InterruptedCopyRedirectBack,
+    InterruptedConfirm,
+    InterruptedConfirmThenProgress,
     Redirect,
     RedirectBack,
     AfterCatchup,

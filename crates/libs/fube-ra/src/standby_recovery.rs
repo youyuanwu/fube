@@ -93,6 +93,19 @@ impl Executor {
         } else {
             (b, a)
         };
+        let valid_ic = if unit.intermediate == Epoch::default() {
+            peer.intermediate_role == NativeReplicaRole::None
+                && old_local.intermediate_role == NativeReplicaRole::None
+        } else {
+            peer.intermediate_role == Secondary
+                && old_local.intermediate_role == Primary
+                && membership::phase2_vote(
+                    &unit.unit,
+                    unit.intermediate,
+                    &peer.description,
+                    &old_local.description,
+                )
+        };
         if !self.shared.settings.persisted_pair
             || inventory.owner != Owner::Fm
             || inventory.source != self.shared.fm_authority.source()
@@ -103,9 +116,7 @@ impl Executor {
             || unit.local_deleted
             || unit.unit != state.body.unit
             || unit.service != state.body.service
-            || unit.intermediate != Epoch::default()
-            || peer.intermediate_role != NativeReplicaRole::None
-            || old_local.intermediate_role != NativeReplicaRole::None
+            || !valid_ic
             || peer.description.node != *source
             || !matches_recovered_member(saved, &peer.description, interrupted)
             || !matches_recovered_member(&old_local.description, local, interrupted)

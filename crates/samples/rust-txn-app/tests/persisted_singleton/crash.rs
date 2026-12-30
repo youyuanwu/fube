@@ -409,6 +409,14 @@ async fn reopen_pair(
     commit: i64,
 ) -> Reopened {
     let previous = primary.0.snapshot(id).committed.unwrap();
+    let prior_ic = secondary
+        .0
+        .snapshot(id)
+        .committed
+        .unwrap()
+        .intermediate_configuration
+        .as_ref()
+        .map_or(Epoch::default(), |ic| ic.unit.current);
     let interrupted = previous.body.unit.previous != Epoch::default();
     let history = previous.primary_deactivation.unwrap();
     kill_host(primary.0);
@@ -428,6 +436,8 @@ async fn reopen_pair(
     let s_address = standby(&mut s, id, commit).await;
     assert!(s.bind_persisted_recovery_peer(&p_node, &p_report).is_err());
     let s_report = upload_pair_inventory(&mut s, id, &header).await;
+    assert_eq!(s_report.units.0[0].intermediate, prior_ic);
+    assert_eq!(p_report.units.0[0].intermediate, Epoch::default());
     let s_node = s.snapshot(id).committed.unwrap().body.replica.node.clone();
     assert!(s
         .bind_persisted_recovery_peer(&previous.body.replica.node, &p_report)
@@ -465,13 +475,38 @@ async fn reopen_pair(
             NativeReplicaRole::Primary
         );
         assert_eq!(idle.description.previous_role, NativeReplicaRole::Secondary);
-        assert_eq!(idle.intermediate_role, NativeReplicaRole::None);
+        if prior_ic == Epoch::default() {
+            assert_eq!(idle.intermediate_role, NativeReplicaRole::None);
+        } else {
+            assert_eq!(idle.intermediate_role, NativeReplicaRole::Secondary);
+            assert_eq!(candidate.intermediate_role, NativeReplicaRole::Primary);
+            for change in [
+                |u: &mut FailoverUnitInfo| u.intermediate = u.unit.previous,
+                |u: &mut FailoverUnitInfo| {
+                    u.intermediate.configuration = u.unit.current.configuration + 0x1_0000_0001
+                },
+                |u: &mut FailoverUnitInfo| {
+                    u.replicas.0[0].intermediate_role = NativeReplicaRole::None
+                },
+                |u: &mut FailoverUnitInfo| {
+                    u.replicas.0[1].description.current_role = NativeReplicaRole::Secondary
+                },
+            ] {
+                let mut wrong = s_report.clone();
+                change(&mut wrong.units.0[0]);
+                assert!(p.bind_persisted_recovery_peer(&s_node, &wrong).is_err());
+            }
+        }
         assert_eq!(idle.description.current_role, NativeReplicaRole::Idle);
         let mut wrong = s_report.clone();
         wrong.units.0[0].replicas.0[1].description.previous_role = NativeReplicaRole::None;
         assert!(p.bind_persisted_recovery_peer(&s_node, &wrong).is_err());
         let mut wrong = s_report.clone();
-        wrong.units.0[0].replicas.0[1].intermediate_role = NativeReplicaRole::Secondary;
+        wrong.units.0[0].replicas.0[1].intermediate_role = if prior_ic == Epoch::default() {
+            NativeReplicaRole::Secondary
+        } else {
+            NativeReplicaRole::None
+        };
         assert!(p.bind_persisted_recovery_peer(&s_node, &wrong).is_err());
     }
     p.bind_persisted_recovery_peer(&s_node, &s_report).unwrap();
@@ -550,8 +585,27 @@ async fn interrupt_pair(
             };
             let state = s.snapshot(id).committed.unwrap();
             assert_eq!(state.body.replica.current_role, NativeReplicaRole::Idle);
-            assert_eq!(state.body.replica.state, NativeReplicaState::InBuild);
-            assert!(state.intermediate_configuration.is_none());
+            if recovery == Recovery::InterruptedConfirm {
+                assert_eq!(state.body.replica.state, NativeReplicaState::Ready);
+                assert_eq!(
+                    state
+                        .intermediate_configuration
+                        .as_ref()
+                        .unwrap()
+                        .unit
+                        .current,
+                    state.body.unit.current
+                );
+                let primary = p.snapshot(id).committed.unwrap();
+                assert_eq!(
+                    primary.pair_recovery_stage(),
+                    Some(ra::PairRecoveryStage::ConfirmBuild)
+                );
+                assert!(primary.intermediate_configuration.is_none());
+            } else {
+                assert_eq!(state.body.replica.state, NativeReplicaState::InBuild);
+                assert!(state.intermediate_configuration.is_none());
+            }
             assert_eq!(
                 state.primary_deactivation,
                 p.snapshot(id).committed.unwrap().primary_deactivation
@@ -609,6 +663,12 @@ async fn interrupt_pair(
                 .unwrap();
             activation::ignored(s, token).await;
         }
+        Withheld::Confirmed(body) => {
+            let old_peer = body.replica.node.clone();
+            assert!(p
+                .deactivate_reply_from_peer(*body, &old_peer, &next.header)
+                .is_err());
+        }
     }
     next
 }
@@ -629,17 +689,22 @@ pub(super) async fn recover_pair(
     let (p_fixture, s_fixture) = (primary.2, secondary.2);
     let p_db = p_fixture.0.join("ra.sqlite");
     let s_db = s_fixture.0.join("ra.sqlite");
-    let pair = reopen_pair(primary, secondary, id, commit).await;
-    let pair = match recovery {
+    let mut pair = reopen_pair(primary, secondary, id, commit).await;
+    let interruptions: &[Recovery] = match recovery {
+        Recovery::InterruptedConfirmThenProgress => {
+            &[Recovery::InterruptedConfirm, Recovery::InterruptedProgress]
+        }
         Recovery::InterruptedProgress
         | Recovery::InterruptedIdle
         | Recovery::InterruptedCopy
-        | Recovery::InterruptedCopyRedirectBack => {
-            // The second handoff holds both generations of Nodes across awaits.
-            Box::pin(interrupt_pair(pair, p_fixture, s_fixture, commit, recovery)).await
-        }
-        _ => pair,
+        | Recovery::InterruptedConfirm
+        | Recovery::InterruptedCopyRedirectBack => std::slice::from_ref(&recovery),
+        _ => &[],
     };
+    for &stop in interruptions {
+        // Each handoff holds both generations of Nodes across awaits.
+        pair = Box::pin(interrupt_pair(pair, p_fixture, s_fixture, commit, stop)).await;
+    }
     let Reopened {
         primary: (mut p, p_store, p_address),
         secondary: (mut s, s_store, s_address),
@@ -718,6 +783,25 @@ pub(super) async fn recover_pair(
     .await;
     let info = request(primary_address, "GET", "diagnostics").await;
     assert_eq!(info["access"][1], "ReconfigurationPending", "{info}");
+    if matches!(
+        recovery,
+        Recovery::InterruptedConfirm | Recovery::InterruptedConfirmThenProgress
+    ) {
+        let state = destination.snapshot(id).committed.unwrap();
+        let ic = state.intermediate_configuration.as_ref().unwrap();
+        assert_eq!(
+            ic.unit.current.configuration + interruptions.len() as i64 * 0x1_0000_0001,
+            state.body.unit.current.configuration
+        );
+        assert_eq!(ic.replicas.0[1].current_role, NativeReplicaRole::Secondary);
+        assert_eq!(state.body.replica.current_role, NativeReplicaRole::Idle);
+        assert_eq!(state.body.replica.state, NativeReplicaState::StandBy);
+        assert!(state
+            .primary_deactivation
+            .unwrap()
+            .0
+            .older_than(ic.unit.current));
+    }
     let Rebuild::Phase3(phase3, earlier) = rebuild(
         candidate,
         destination,
@@ -848,6 +932,7 @@ enum Withheld {
     Progress(Box<GetLsnReply>),
     Opened(Box<CreateReplicaReply>),
     Copied(Box<Deactivate>),
+    Confirmed(Box<DeactivateReply>),
 }
 
 enum Rebuild {
@@ -905,6 +990,16 @@ async fn rebuild(
                     assert_eq!(state.usage, standby.usage);
                     assert_eq!(body.replica, state.body.replica);
                     assert_eq!(body.replica.state, NativeReplicaState::InBuild);
+                    assert_eq!(
+                        state
+                            .intermediate_configuration
+                            .as_ref()
+                            .map(|ic| ic.unit.current),
+                        standby
+                            .intermediate_configuration
+                            .as_ref()
+                            .map(|ic| ic.unit.current)
+                    );
                     if stop == Recovery::InterruptedIdle {
                         assert_eq!(steps, ["open"]);
                         return Rebuild::Withheld(Withheld::Opened(body));
@@ -925,8 +1020,27 @@ async fn rebuild(
                     let state = s.snapshot(id).committed.unwrap();
                     assert_eq!(state.body.replica.current_role, NativeReplicaRole::Idle);
                     assert_eq!(state.primary_deactivation, standby.primary_deactivation);
-                    assert!(state.intermediate_configuration.is_some());
+                    assert_eq!(
+                        state
+                            .intermediate_configuration
+                            .as_ref()
+                            .unwrap()
+                            .unit
+                            .current,
+                        unit.current
+                    );
+                    if stop == Recovery::InterruptedConfirm {
+                        assert_eq!(steps, ["open", "opened", "build", "confirm"]);
+                        return Rebuild::Withheld(Withheld::Confirmed(body));
+                    }
                     if confirmed.is_none() {
+                        if let Some(ic) = &standby.intermediate_configuration {
+                            let mut stale = (*body).clone();
+                            stale.unit.current = ic.unit.current;
+                            let token =
+                                p.deactivate_reply_from_peer(stale, s_node, header).unwrap();
+                            activation::ignored(p, token).await;
+                        }
                         confirmed = Some(body);
                         from_p
                             .peer(s, p_node, confirmation.as_ref().unwrap(), false)
