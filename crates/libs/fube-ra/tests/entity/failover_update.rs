@@ -31,6 +31,117 @@ fn down(intent: &Configuration, dropped: bool) -> Configuration {
     next
 }
 
+fn successor(intent: &Configuration) -> Configuration {
+    let mut next = down(intent, true);
+    next.replicas.0[2].instance += 1;
+    next.replicas.0[2].replication_endpoint.clear();
+    next
+}
+
+#[tokio::test]
+async fn newer_dropped_instance_retires_old_progress_but_not_the_quorum_slot() {
+    let (store, executor, hooks) = setup(WAIT).await;
+    let intent = start(&executor, 4).await;
+    run(&executor, progress(&executor, &intent, 2, 11)).await;
+    effects(&executor);
+    run(&executor, reconfigure(down(&intent, false))).await;
+    effects(&executor);
+    let before = state(&executor);
+    let update = successor(&intent);
+    for invalid in 0..7 {
+        let mut bad = update.clone();
+        let r = &mut bad.replicas.0[2];
+        match invalid {
+            0 => r.node.instance += 1,
+            1 => r.id += 5,
+            2 => r.up = true,
+            3 => r.state = NativeReplicaState::Ready,
+            4 => r.current_role = NativeReplicaRole::None,
+            5 => r.version.instance += 1,
+            _ => r.replication_endpoint = "tcp://foreign".into(),
+        }
+        assert!(executor
+            .submit(reconfigure(bad))
+            .unwrap()
+            .wait(WAIT)
+            .await
+            .is_err());
+    }
+    assert_eq!(state(&executor), before);
+    let (entered, release) = hooks.pause(true);
+    let ticket = executor.submit(reconfigure(update.clone())).unwrap();
+    entered.await.unwrap();
+    assert!(effects(&executor).is_empty());
+    release.send(()).unwrap();
+    assert!(matches!(ticket.wait(WAIT).await, Err(Failure::Store(_))));
+    assert_eq!(state(&executor), before);
+    run(&executor, reconfigure(update.clone())).await;
+    assert!(
+        matches!(effects(&executor).as_slice(), [Effect::PeerGetLsn { target, .. }]
+            if *target == intent.replicas.0[3].node)
+    );
+    assert_eq!(
+        run(&executor, reconfigure(intent.clone())).await,
+        Disposition::IgnoredStale
+    );
+    assert_eq!(
+        run(&executor, progress(&executor, &intent, 2, 12)).await,
+        Disposition::IgnoredStale
+    );
+    assert!(effects(&executor).is_empty());
+    run(&executor, progress(&executor, &intent, 3, 8)).await;
+    let actions = effects(&executor);
+    let rap = configured(&actions);
+    let dropped = &rap.replicas.0[2];
+    assert_eq!(dropped.instance, update.replicas.0[2].instance);
+    assert_eq!((dropped.first_lsn, dropped.last_lsn), (0, 11));
+    assert!(!dropped.up && dropped.state == NativeReplicaState::Dropped);
+    assert_eq!(rap.replicas.0.len(), 4);
+    assert_eq!(dropped.previous_role, NativeReplicaRole::Secondary);
+    assert_eq!(dropped.current_role, NativeReplicaRole::Secondary);
+    let writes = operations(&hooks);
+    run(&executor, reconfigure(update)).await;
+    assert_eq!(effects(&executor), actions);
+    assert_eq!(operations(&hooks), writes);
+    finish(&store, &executor).await;
+}
+
+#[tokio::test]
+async fn newer_dropped_instance_resolves_forced_restart_without_reusing_its_catchup() {
+    let (store, executor, _) = setup(WAIT).await;
+    let intent = start(&executor, 4).await;
+    executor
+        .config()
+        .set_node(NodeProperty::RemoteReplicaProgressQueryWaitTicks, 0);
+    run(&executor, progress(&executor, &intent, 3, 8)).await;
+    let actions = effects(&executor);
+    assert!(matches!(&actions[1], Effect::PeerDeactivate { body, .. } if body.force));
+    let mut old = configured(&actions);
+    old.local.service_endpoint = "127.0.0.1:12349".into();
+    let next = successor(&intent);
+    run(&executor, reconfigure(next.clone())).await;
+    let refreshed = effects(&executor);
+    assert_eq!(refreshed.len(), 1);
+    let mut fresh = configured(&refreshed);
+    assert_eq!(fresh.replicas.0[2], next.replicas.0[2]);
+    assert_eq!(
+        run(&executor, ack(&intent, 2, false)).await,
+        Disposition::IgnoredStale
+    );
+    assert_eq!(
+        run(&executor, Command::CompleteConfiguration(Box::new(old))).await,
+        Disposition::IgnoredStale
+    );
+    assert!(effects(&executor).is_empty());
+    fresh.local.service_endpoint = "127.0.0.1:12349".into();
+    run(&executor, Command::CompleteConfiguration(Box::new(fresh))).await;
+    assert!(
+        matches!(effects(&executor).as_slice(), [Effect::PeerDeactivate { body, target }]
+            if !body.force && *target == intent.replicas.0[3].node)
+    );
+    finish(&store, &executor).await;
+}
+
 #[tokio::test]
 async fn down_before_progress_stops_queries_but_only_dropped_can_resolve_loss() {
     let (store, executor, hooks) = setup(WAIT).await;
@@ -160,13 +271,58 @@ async fn reach(executor: &Executor, intent: &Configuration, stage: SwapStage) ->
 }
 
 #[tokio::test]
+async fn data_loss_report_and_declaration_use_the_committed_successor() {
+    let (store, executor, _) = setup(WAIT).await;
+    let intent = start(&executor, 3).await;
+    run(&executor, reconfigure(down(&intent, false))).await;
+    assert!(effects(&executor).is_empty());
+    let mut next = successor(&intent);
+    run(&executor, reconfigure(next.clone())).await;
+    let report = effects(&executor);
+    assert!(matches!(report.as_slice(), [Effect::DataLossReport(body)]
+        if body.replicas.0[1].instance == next.replicas.0[2].instance
+            && body.replicas.0[1].state == NativeReplicaState::Dropped));
+    assert_eq!(
+        run(&executor, reconfigure(intent)).await,
+        Disposition::IgnoredStale
+    );
+    next.unit.current.data_loss += 1;
+    next.replicas.0[2].current_role = NativeReplicaRole::None;
+    let mut stale = next.clone();
+    stale.replicas.0[2].instance -= 1;
+    assert!(executor
+        .submit(reconfigure(stale))
+        .unwrap()
+        .wait(WAIT)
+        .await
+        .is_err());
+    run(&executor, Command::RetryConfiguration(next.unit.id.clone())).await;
+    assert_eq!(effects(&executor), report);
+    run(&executor, reconfigure(next.clone())).await;
+    assert_eq!(status_completion(&effects(&executor)).unit, next.unit);
+    finish(&store, &executor).await;
+}
+
+#[tokio::test]
 async fn uncertain_loss_fences_the_original_end_reply_until_the_new_vector_commits() {
+    for replace in [false, true] {
+        uncertain_end_update(replace).await;
+    }
+}
+
+async fn uncertain_end_update(replace: bool) {
     let (store, executor, hooks) = setup(Duration::from_millis(100)).await;
     let intent = start(&executor, 4).await;
-    let end = configured(&reach(&executor, &intent, SwapStage::End).await);
+    let mut end = configured(&reach(&executor, &intent, SwapStage::End).await);
+    let mut next = down(&intent, false);
+    if replace {
+        run(&executor, reconfigure(next)).await;
+        end = configured(&effects(&executor));
+        next = successor(&intent);
+    }
     let before = state(&executor);
     let (entered, release) = hooks.pause(false);
-    let update = executor.submit(reconfigure(down(&intent, false))).unwrap();
+    let update = executor.submit(reconfigure(next.clone())).unwrap();
     entered.await.unwrap();
     let late = executor
         .submit(Command::CompleteConfiguration(Box::new(end)))
@@ -180,7 +336,8 @@ async fn uncertain_loss_fences_the_original_end_reply_until_the_new_vector_commi
     let actions = effects(&executor);
     assert!(
         matches!(actions.as_slice(), [Effect::UpdateConfiguration { flags, body, .. }]
-        if *flags == NativeProxyFlags::END_RECONFIGURATION && !body.replicas.0[2].up)
+        if *flags == NativeProxyFlags::END_RECONFIGURATION && !body.replicas.0[2].up
+            && body.replicas.0[2].instance == next.replicas.0[2].instance)
     );
     finish(&store, &executor).await;
 }

@@ -3,6 +3,8 @@ use super::data_loss::{deactivate_ack, identity_reply, resolved};
 use super::*;
 use fube_core::protocol::STATE_CHANGED_ON_DATA_LOSS;
 
+#[path = "survivors/instance.rs"]
+mod instance;
 #[path = "survivors/supersession.rs"]
 mod supersession;
 

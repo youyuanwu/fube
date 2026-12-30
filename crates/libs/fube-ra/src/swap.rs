@@ -353,9 +353,9 @@ fn is_failover(body: &Configuration) -> bool {
     })
 }
 
-fn validate_failover(body: &Configuration, state: &EntityState) -> Result<()> {
+fn validate_failover(body: &Configuration, state: &EntityState, from_peer: bool) -> Result<()> {
     if let Some(previous) = supersession::previous(state, &body.unit) {
-        return supersession::validate(previous, body);
+        return supersession::validate(previous, body, from_peer);
     }
     if body.unit.current.data_loss != body.unit.previous.data_loss {
         return validate_cold_data_loss(body, state);
@@ -407,6 +407,14 @@ fn validate_failover(body: &Configuration, state: &EntityState) -> Result<()> {
     for (i, r) in body.replicas.0.iter().enumerate() {
         let expected = replica(old, &r.node)?;
         let mut normalized = r.clone();
+        if from_peer
+            && !interrupted
+            && r.node != state.body.replica.node
+            && failover_update::dropped_successor(expected, r)
+        {
+            normalized.instance = expected.instance;
+            normalized.replication_endpoint = expected.replication_endpoint.clone();
+        }
         normalized.previous_role = expected.previous_role;
         normalized.current_role = expected.current_role;
         normalized.up = expected.up;
@@ -1742,6 +1750,12 @@ pub(super) fn transition(
                         .current
                         .older_than(body.configuration.unit.current))
             }) {
+                if from_fm
+                    && swap.failover
+                    && failover_update::stale_instance(swap, &body.configuration)
+                {
+                    return stale();
+                }
                 if matches!(
                     swap.stage,
                     SwapStage::DataLoss | SwapStage::DataLossDeclared
@@ -1793,7 +1807,7 @@ pub(super) fn transition(
             }
             let failover = is_failover(&body.configuration);
             if failover {
-                validate_failover(&body.configuration, current)?;
+                validate_failover(&body.configuration, current, false)?;
             } else {
                 validate(&body.configuration, current)?;
             }
@@ -2167,8 +2181,23 @@ pub(super) fn transition(
             {
                 return stale();
             }
-            for r in &body.configuration.replicas.0 {
+            let mut replaced = false;
+            for (index, r) in body.configuration.replicas.0.iter().enumerate() {
+                if body.configuration.replicas.0[..index]
+                    .iter()
+                    .any(|other| other.node == r.node)
+                {
+                    return stale();
+                }
                 let expected = replica(&swap.rap, &r.node)?;
+                if swap.ordinary_failover()
+                    && expected.previous_role == NativeReplicaRole::Secondary
+                    && r.node != admission.local_node
+                    && failover_update::dropped_successor(expected, r)
+                {
+                    replaced = true;
+                    continue;
+                }
                 let mut actual = r.clone();
                 if failover_update::is_loss(expected, r)
                     && (swap.failover || r.state == NativeReplicaState::Dropped)
@@ -2181,21 +2210,18 @@ pub(super) fn transition(
                     return stale();
                 }
             }
-            if swap.stage == SwapStage::Complete || swap.stage == SwapStage::Secondary {
-                return Ok(Transition {
-                    update: Update::None,
-                    effects: effects(current),
-                    disposition: Disposition::Applied,
-                });
-            }
-            if swap.stage
-                != if swap.failover {
-                    SwapStage::Deactivated
-                } else {
-                    SwapStage::Continue
+            match swap.stage {
+                SwapStage::Secondary if replaced => {}
+                SwapStage::Secondary | SwapStage::Complete => {
+                    return Ok(Transition {
+                        update: Update::None,
+                        effects: effects(current),
+                        disposition: Disposition::Applied,
+                    });
                 }
-            {
-                return stale();
+                SwapStage::Deactivated if swap.failover => {}
+                SwapStage::Continue if !swap.failover => {}
+                _ => return stale(),
             }
             let s = state.swap.as_mut().expect("swap");
             s.body = body.configuration.clone();
@@ -2226,13 +2252,30 @@ pub(super) fn transition(
             else {
                 return stale();
             };
+            let Ok(losses) = failover_update::losses(&swap.intent, &body.configuration) else {
+                return stale();
+            };
             if body.force
                 || replica(&swap.intent, source)?.current_role != NativeReplicaRole::Primary
-                || !failover_update::losses(&swap.intent, &body.configuration)
-                    .is_ok_and(|losses| losses.iter().all(|r| r.node != admission.local_node))
+                || losses.iter().any(|r| r.node == admission.local_node)
                 || deactivation(current)? != body.deactivation
             {
                 return stale();
+            }
+            if losses
+                .iter()
+                .any(|r| replica(&swap.intent, &r.node).is_ok_and(|old| old.instance < r.instance))
+            {
+                if !swap.ordinary_failover() {
+                    return stale();
+                }
+                let s = state.swap.as_mut().expect("deactivated");
+                s.intent = body.configuration.clone();
+                s.body = body.configuration;
+                s.project_rap();
+                apply(&mut state, &admission.local_node)?;
+                let out = effects(&state);
+                return Ok(lifecycle::changed(state, out, true));
             }
             return Ok(Transition {
                 update: Update::None,

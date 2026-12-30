@@ -144,7 +144,7 @@ pub(super) fn validate_peer(
     source: &NodeInstance,
 ) -> Result<()> {
     if body.unit.current.data_loss == body.unit.previous.data_loss {
-        return validate_failover(body, current);
+        return validate_failover(body, current, true);
     }
     if !survivor_set(body)
         || !replica(body, &current.body.replica.node)?.up
@@ -158,7 +158,7 @@ pub(super) fn validate_peer(
     // completed membership used before the declaration.
     let mut original = body.clone();
     original.unit.current.data_loss = body.unit.previous.data_loss;
-    validate_failover(&original, current)
+    validate_failover(&original, current, false)
 }
 
 impl PrimarySwap {
@@ -199,8 +199,9 @@ pub(super) fn reconfigure(
         || (swap.stage == SwapStage::DataLoss
             && failover_update::losses(&swap.intent, &next).is_ok_and(|losses| {
                 losses.iter().all(|r| {
-                    replica(&swap.body, &r.node)
-                        .is_ok_and(|actual| !actual.up && actual.state == r.state)
+                    replica(&swap.body, &r.node).is_ok_and(|actual| {
+                        !actual.up && actual.state == r.state && actual.instance == r.instance
+                    })
                 })
             }))
     {

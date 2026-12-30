@@ -55,7 +55,11 @@ pub(super) fn previous<'a>(
     (*unit == expected).then_some(old)
 }
 
-pub(super) fn validate(previous: &Configuration, next: &Configuration) -> Result<()> {
+pub(super) fn validate(
+    previous: &Configuration,
+    next: &Configuration,
+    from_peer: bool,
+) -> Result<()> {
     if next.service != previous.service || next.replicas.0.len() != previous.replicas.0.len() {
         return Err(Failure::Admission(
             "supersession changed failover membership",
@@ -64,6 +68,12 @@ pub(super) fn validate(previous: &Configuration, next: &Configuration) -> Result
     let mut promoted = false;
     for old in &previous.replicas.0 {
         let member = replica(next, &old.node)?;
+        if from_peer
+            && old.previous_role == NativeReplicaRole::Secondary
+            && failover_update::dropped_successor(old, member)
+        {
+            continue;
+        }
         let mut expected = old.clone();
         if old.current_role == NativeReplicaRole::Primary {
             expected.current_role = NativeReplicaRole::Secondary;
