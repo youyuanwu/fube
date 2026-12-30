@@ -141,6 +141,7 @@ stores the full selected body, phase, deletion/cleanup, tokens/mode and FM stage
 registration and retry counters remain volatile. It is an internal envelope,
 not native disk migration or a durable outbox. The separate
 [R5a loader](RustRaPort.md#r5a-local-store-load-and-fixups) consumes format 2
+and the [persisted rebuild model's format 3](RustRaPort.md#r7c-persisted-idle-and-secondary-rebuild)
 for startup reporting without restoring the running executor. On a
 [bound SQLite restart](RustRaPort.md#r5b-bound-restart-and-node-incarnation)
 the node incarnation commits before FT fixups, not as part of an FT or

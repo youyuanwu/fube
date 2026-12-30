@@ -15,6 +15,8 @@ pub enum StandbyDeleteStage {
     QueuedDelete,
     /// Up, InDrop. Obtain registration if needed and request RAP Abort.
     ForceDelete,
+    /// ChangeRole failed on an already-open StandBy; RAP still owns it.
+    Abort,
     /// Retry exhaustion with a live registration. Retry Abort after commit.
     ForceAbort { local_deleted: bool },
     /// Closed metadata. This alone is not evidence of physical disposal.
@@ -25,7 +27,7 @@ impl StandbyDeleteStage {
     fn closing(self) -> bool {
         matches!(
             self,
-            Self::Drop | Self::ForceDelete | Self::ForceAbort { .. }
+            Self::Drop | Self::ForceDelete | Self::Abort | Self::ForceAbort { .. }
         )
     }
 }
@@ -72,7 +74,7 @@ impl State {
     pub(super) fn restore(load: StandbyLoad) -> Self {
         Self {
             committed: match load {
-                StandbyLoad::StandBy => None,
+                StandbyLoad::StandBy | StandbyLoad::Rebuild { .. } => None,
                 StandbyLoad::InDrop {
                     local_deleted: true,
                 } => Some(StandbyDeleteStage::QueuedDelete),
@@ -207,7 +209,11 @@ impl StandbyDiscovery {
             if info.service != unit.body.service {
                 return Err(Failure::Unsupported("StandBy service updates are gated"));
             }
-            if unit.delete.proposed.is_some() || unit.restarting || unit.primary.busy() {
+            if unit.delete.proposed.is_some()
+                || unit.restarting
+                || unit.primary.busy()
+                || unit.rebuild.as_ref().is_some_and(|r| r.writing())
+            {
                 return Err(Failure::Capacity);
             }
             let sent = matches!(upload.sent.get(&id), Some(Some(_)));
@@ -224,7 +230,9 @@ impl StandbyDiscovery {
             let stage = match unit.delete.committed {
                 Some(Dropped) if dropped || current_dropped => Closed,
                 Some(InDrop) if dropped => QueuedDelete,
-                Some(Drop | ForceAbort { .. }) if dropped && !unit.registration.held() => Closed,
+                Some(Drop | Abort | ForceAbort { .. }) if dropped && !unit.registration.held() => {
+                    Closed
+                }
                 // A registered Drop is already closing. The FM cannot
                 // override it; completion will issue a fresh Dropped report.
                 Some(_) => {
@@ -356,6 +364,7 @@ impl StandbyDiscovery {
             unit.delete.proposed = None;
             unit.delete.reset_close_retry();
             unit.primary = primary::State::default();
+            unit.rebuild = None;
             if !update.stage.closing() {
                 unit.registration.lost();
             }

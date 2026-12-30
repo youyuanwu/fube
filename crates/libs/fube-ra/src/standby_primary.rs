@@ -25,8 +25,7 @@ enum Stage {
 struct Proposal {
     stage: Stage,
     body: AddInstance,
-    operation: Option<store::Operation>,
-    fenced: bool,
+    write: PendingWrite,
 }
 
 #[derive(Default)]
@@ -49,8 +48,7 @@ impl State {
         self.pending = Some(Box::new(Proposal {
             stage,
             body,
-            operation: None,
-            fenced: false,
+            write: PendingWrite::default(),
         }));
     }
 }
@@ -239,7 +237,7 @@ impl StandbyDiscovery {
             ft.primary
                 .pending
                 .as_ref()
-                .filter(|p| !p.fenced && p.operation.is_none())
+                .filter(|p| p.write.unsubmitted())
                 .map(|_| id)
         })
     }
@@ -254,27 +252,11 @@ impl StandbyDiscovery {
             .pending
             .as_mut()
             .ok_or(Failure::Admission("no pending Primary update"))?;
-        if update.fenced {
-            return Err(Failure::Unknown);
-        }
-        if update.operation.is_some() {
-            return Err(Failure::Capacity);
-        }
         let record = Record {
             key: ft.key.clone(),
             value: storage_load::encode(&update.body, Phase::Ready, None, false)?,
         };
-        match self.store.submit(Request::Update(record)) {
-            Ok(op) => {
-                update.operation = Some(op.clone());
-                Ok(op)
-            }
-            Err(error) if error.kind == store::ErrorKind::Unknown => {
-                update.fenced = true;
-                Err(Failure::Unknown)
-            }
-            Err(error) => Err(Failure::Store(error)),
-        }
+        update.write.submit(&*self.store, record)
     }
 
     pub fn poll_primary(&mut self, id: EntityId) -> Result<Disposition> {
@@ -285,20 +267,9 @@ impl StandbyDiscovery {
         let Some(update) = ft.primary.pending.as_mut() else {
             return Ok(Disposition::IgnoredStale);
         };
-        if update.fenced {
-            return Err(Failure::Unknown);
-        }
-        let Some(operation) = &update.operation else {
-            return Ok(Disposition::IgnoredStale);
-        };
-        match operation.status() {
-            store::Status::Pending => return Ok(Disposition::IgnoredPending),
-            store::Status::Complete(Ok(output)) if *output == Output::Written => {}
-            store::Status::Complete(Err(error)) if error.kind != store::ErrorKind::Unknown => {
-                update.operation = None;
-                return Err(Failure::Store(error));
-            }
-            _ => return Err(Failure::Unknown),
+        match update.write.poll()? {
+            Disposition::Applied => {}
+            other => return Ok(other),
         }
         let update = ft.primary.pending.take().unwrap();
         ft.body = update.body;

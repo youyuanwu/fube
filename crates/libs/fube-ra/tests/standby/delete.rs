@@ -19,6 +19,7 @@ pub(super) fn encode_delete(update: &StandbyDelete) -> Result<Vec<u8>> {
         StandbyDeleteStage::Drop => 5,
         StandbyDeleteStage::Dropped => 6,
         StandbyDeleteStage::ForceAbort { local_deleted } => 7 + u8::from(local_deleted),
+        StandbyDeleteStage::Abort => 9,
     });
     Ok(bytes)
 }

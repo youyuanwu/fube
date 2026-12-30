@@ -1,4 +1,4 @@
-//! Startup reporting for closed FTs and persisted singleton StandBy replicas.
+//! Startup reporting for closed FTs and persisted StandBy replicas.
 //! No runtime, registration or serving authority survives a load.
 use super::*;
 
@@ -17,15 +17,25 @@ pub use registration::StandbyRegistration;
 #[path = "standby_primary.rs"]
 mod primary;
 pub use primary::StandbyPrimaryAction;
+#[path = "standby_rebuild.rs"]
+mod rebuild;
 #[path = "standby_restart.rs"]
 mod restart;
+pub use rebuild::StandbyRebuildAction;
 
 /// Local state after load fixup. InDrop uses a Dropped description, but is
 /// still an open FT and must retain its package and replica identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StandbyLoad {
     StandBy,
-    InDrop { local_deleted: bool },
+    /// Local 2/1 Idle or Secondary. No peer session is restored.
+    Rebuild {
+        epoch: Epoch,
+        catchup_lsn: i64,
+    },
+    InDrop {
+        local_deleted: bool,
+    },
 }
 
 enum Reopen {
@@ -35,6 +45,58 @@ enum Reopen {
     Fenced,
     Opening,
     Open,
+}
+
+#[derive(Default)]
+struct PendingWrite {
+    operation: Option<store::Operation>,
+    fenced: bool,
+}
+
+impl PendingWrite {
+    fn unsubmitted(&self) -> bool {
+        !self.fenced && self.operation.is_none()
+    }
+
+    fn submit(&mut self, store: &dyn KeyValueStore, record: Record) -> Result<store::Operation> {
+        if self.fenced {
+            return Err(Failure::Unknown);
+        }
+        if self.operation.is_some() {
+            return Err(Failure::Capacity);
+        }
+        match store.submit(Request::Update(record)) {
+            Ok(op) => {
+                self.operation = Some(op.clone());
+                Ok(op)
+            }
+            Err(error) if error.kind == store::ErrorKind::Unknown => {
+                self.fenced = true;
+                Err(Failure::Unknown)
+            }
+            Err(error) => Err(Failure::Store(error)),
+        }
+    }
+
+    fn poll(&mut self) -> Result<Disposition> {
+        if self.fenced {
+            return Err(Failure::Unknown);
+        }
+        let Some(operation) = &self.operation else {
+            return Ok(Disposition::IgnoredStale);
+        };
+        match operation.status() {
+            store::Status::Pending => Ok(Disposition::IgnoredPending),
+            store::Status::Complete(Ok(output)) if *output == Output::Written => {
+                Ok(Disposition::Applied)
+            }
+            store::Status::Complete(Err(error)) if error.kind != store::ErrorKind::Unknown => {
+                self.operation = None;
+                Err(Failure::Store(error))
+            }
+            _ => Err(Failure::Unknown),
+        }
+    }
 }
 
 /// NodeActivateReply acknowledges the request, not the listed store updates.
@@ -56,6 +118,7 @@ struct Standby {
     delete: delete::State,
     restarting: bool,
     primary: primary::State,
+    rebuild: Option<Box<rebuild::State>>,
 }
 
 impl Standby {
@@ -72,6 +135,7 @@ impl Standby {
             delete,
             restarting: false,
             primary: primary::State::default(),
+            rebuild: None,
         }
     }
 
@@ -173,20 +237,17 @@ impl StandbyDiscovery {
                 return Err(Failure::Capacity);
             }
             let expected = match load {
-                StandbyLoad::StandBy => NativeReplicaState::StandBy,
+                StandbyLoad::StandBy | StandbyLoad::Rebuild { .. } => NativeReplicaState::StandBy,
                 StandbyLoad::InDrop { .. } => NativeReplicaState::Dropped,
             };
             let id = body.unit.id.guid.0;
+            let rebuild = rebuild::restore(&body, load)?;
             let replica = &mut body.replica;
             if id == FM_SERVICE_ID
                 || body.unit.id != body.unit.consistency.id
                 || !body.service.stateful
                 || !body.service.persisted
                 || body.service.group
-                || body.service.target != 1
-                || body.service.minimum != 1
-                || replica.current_role != NativeReplicaRole::Primary
-                || replica.previous_role != NativeReplicaRole::None
                 || replica.up
                 || replica.state != expected
                 || &replica.node != local
@@ -230,10 +291,9 @@ impl StandbyDiscovery {
                     version: version.clone(),
                 });
             }
-            units.insert(
-                id,
-                Standby::restored(key, body, delete::State::restore(load)),
-            );
+            let mut ft = Standby::restored(key, body, delete::State::restore(load));
+            ft.rebuild = rebuild;
+            units.insert(id, ft);
         }
         registration.any_replica_found = !units.is_empty();
         Ok(Self {

@@ -1,7 +1,7 @@
 //! LocalStorageInitializer and UpdateStateOnLFUMLoad for Fube's local
 //! aggregate, not a native database importer or a live executor restart.
 use super::*;
-use fubst::serde::from_slice_with_budget;
+use fubst::serde::{from_slice_with_budget, Inline};
 
 #[path = "restart.rs"]
 mod restart;
@@ -9,6 +9,53 @@ mod restart;
 enum Fixed {
     Closed { deleted: bool },
     Open(StandbyLoad),
+}
+
+const REBUILD_FORMAT: u32 = 3;
+
+#[derive(Serialize, Deserialize)]
+struct RebuildRecord<T> {
+    base: Inline<Stored<T>>,
+    history: ReplicaDeactivationInfo,
+}
+
+fn stored(
+    body: &AddInstance,
+    phase: Phase,
+    mode: Option<CloseMode>,
+    deleted: bool,
+) -> Stored<&AddInstance> {
+    Stored {
+        format: ENTITY_FORMAT,
+        body,
+        phase: phase as i64,
+        open_token: 0,
+        deleted,
+        cleanup_pending: phase == Phase::Closed && deleted,
+        close_mode: mode.map_or(0, |mode| mode as i64),
+        close_token: 0,
+        fm_stage: FmStage::None as i64,
+    }
+}
+
+fn rebuild_record(
+    mut base: Stored<&AddInstance>,
+    history: ReplicaDeactivationInfo,
+) -> Result<Vec<u8>> {
+    base.format = REBUILD_FORMAT;
+    to_vec(&RebuildRecord {
+        base: Inline(base),
+        history,
+    })
+    .map_err(|_| Failure::Capacity)
+}
+
+pub(super) fn encode_rebuild(
+    body: &AddInstance,
+    phase: Phase,
+    history: &ReplicaDeactivationInfo,
+) -> Result<Vec<u8>> {
+    rebuild_record(stored(body, phase, None, false), history.clone())
 }
 
 fn store_error(error: store::Error) -> Failure {
@@ -41,18 +88,12 @@ pub(super) fn encode(
     mode: Option<CloseMode>,
     deleted: bool,
 ) -> Result<Vec<u8>> {
-    to_vec(&Stored {
-        format: ENTITY_FORMAT,
-        body,
-        phase: phase as i64,
-        open_token: 0,
-        deleted,
-        cleanup_pending: phase == Phase::Closed && deleted,
-        close_mode: mode.map_or(0, |mode| mode as i64),
-        close_token: 0,
-        fm_stage: FmStage::None as i64,
-    })
-    .map_err(|_| Failure::Capacity)
+    let base = stored(body, phase, mode, deleted);
+    if phase == Phase::Closing && body.service.persisted && body.unit.target == 2 {
+        // A committed InDrop can only resume disposal, never rebuild.
+        return rebuild_record(base, ReplicaDeactivationInfo::default());
+    }
+    to_vec(&base).map_err(|_| Failure::Capacity)
 }
 
 fn fixup(
@@ -61,22 +102,39 @@ fn fixup(
     previous: u64,
     budget: &mut usize,
 ) -> Result<(AddInstance, Fixed)> {
-    let saved: Stored<AddInstance> = from_slice_with_budget(&record.value, &mut |bytes| {
+    #[derive(Deserialize)]
+    struct Header {
+        format: u32,
+    }
+    let invalid = |error| match error {
+        fubst::Error::ResourceLimit(_) => Failure::Capacity,
+        _ => Failure::Admission("invalid stored FT"),
+    };
+    let mut charge = |bytes| {
         *budget = budget
             .checked_sub(bytes)
             .ok_or(fubst::Error::ResourceLimit("LFUM load"))?;
         Ok(())
-    })
-    .map_err(|error| match error {
-        fubst::Error::ResourceLimit(_) => Failure::Capacity,
-        _ => Failure::Admission("invalid stored FT"),
-    })?;
-    if saved.format != ENTITY_FORMAT {
-        return Err(Failure::Unsupported("unsupported stored FT format"));
-    }
+    };
+    let header: Header = from_slice_with_budget(&record.value, &mut charge).map_err(invalid)?;
     // The native wire decoder tolerates missing trailing fields. Local records
     // must instead have the complete, canonical representation for this format.
-    if to_vec(&saved).map_err(|_| Failure::Capacity)? != record.value {
+    let (saved, history, canonical) = match header.format {
+        ENTITY_FORMAT => {
+            let saved: Stored<AddInstance> =
+                from_slice_with_budget(&record.value, &mut charge).map_err(invalid)?;
+            let canonical = to_vec(&saved);
+            (saved, None, canonical)
+        }
+        REBUILD_FORMAT => {
+            let decoded: RebuildRecord<AddInstance> =
+                from_slice_with_budget(&record.value, &mut charge).map_err(invalid)?;
+            let canonical = to_vec(&decoded);
+            (decoded.base.0, Some(decoded.history), canonical)
+        }
+        _ => return Err(Failure::Unsupported("unsupported stored FT format")),
+    };
+    if canonical.map_err(|_| Failure::Capacity)? != record.value {
         return Err(Failure::Admission("noncanonical stored FT"));
     }
     let mut body = saved.body;
@@ -144,6 +202,16 @@ fn fixup(
     if !valid {
         return Err(Failure::Admission("inconsistent stored lifecycle"));
     }
+    if saved.format == REBUILD_FORMAT
+        && (!body.service.persisted
+            || body.service.target != 2
+            || phase == Phase::Closed
+            || (phase == Phase::Closing && history != Some(ReplicaDeactivationInfo::default()))
+            || saved.open_token != 0
+            || saved.close_token != 0)
+    {
+        return Err(Failure::Admission("invalid persisted rebuild record"));
+    }
     if phase != Phase::Closed {
         // FixupServiceDescriptionOnLfumLoad selects the higher instance.
         if body.service.version.instance > replica.version.instance {
@@ -162,19 +230,23 @@ fn fixup(
             },
         ));
     }
-    if body.unit.target != 1
+    let peer = saved.format == REBUILD_FORMAT;
+    let target = if peer { 2 } else { 1 };
+    if body.unit.target != target
+        || body.service.target != target
         || body.unit.minimum != 1
         || body.service.partitions != 1
         || body.unit.consistency.kind != NativePartitionKind::Singleton
     {
         return Err(Failure::Unsupported(
-            "only persisted singleton load is enabled",
+            "expected persisted singleton or 2/1 rebuild record",
         ));
     }
     replica.up = false;
     // A singleton interrupted during P/P promotion has no remote PC members.
     // Keep the epoch fence, not the unfinished role transition.
-    if replica.previous_role == NativeReplicaRole::Primary
+    if !peer
+        && replica.previous_role == NativeReplicaRole::Primary
         && replica.current_role == NativeReplicaRole::Primary
         && body.unit.previous.data_loss == body.unit.current.data_loss
         && body.unit.previous.configuration.checked_add(0x1_0000_0001)
@@ -203,7 +275,14 @@ fn fixup(
         }
         _ => {
             replica.state = NativeReplicaState::StandBy;
-            StandbyLoad::StandBy
+            if let Some(history) = history {
+                StandbyLoad::Rebuild {
+                    epoch: history.epoch,
+                    catchup_lsn: history.catchup_lsn,
+                }
+            } else {
+                StandbyLoad::StandBy
+            }
         }
     };
     Ok((body, Fixed::Open(load)))
@@ -278,6 +357,11 @@ impl StandbyDiscovery {
             let value = match load {
                 Fixed::Closed { deleted } => encode(&body, Phase::Closed, None, deleted)?,
                 Fixed::Open(StandbyLoad::StandBy) => encode(&body, Phase::Ready, None, false)?,
+                Fixed::Open(StandbyLoad::Rebuild { epoch, catchup_lsn }) => encode_rebuild(
+                    &body,
+                    Phase::Ready,
+                    &ReplicaDeactivationInfo { epoch, catchup_lsn },
+                )?,
                 Fixed::Open(StandbyLoad::InDrop {
                     local_deleted: deleted,
                 }) => encode(
@@ -327,7 +411,11 @@ impl StandbyDiscovery {
 
     /// Persist the next instance in the same aggregate format as `load`.
     pub fn submit_stored_reopen(&mut self, id: EntityId) -> Result<store::Operation> {
-        self.submit_reopen(id, |body| encode(body, Phase::Opening, None, false))
+        let history = self.rebuild_history(id).cloned();
+        self.submit_reopen(id, |body| match history {
+            Some(info) => encode_rebuild(body, Phase::Opening, &info),
+            None => encode(body, Phase::Opening, None, false),
+        })
     }
 
     /// Keep the InDrop/deleted distinction across another process loss.
@@ -336,6 +424,7 @@ impl StandbyDiscovery {
             use StandbyDeleteStage::*;
             let (mode, deleted) = match update.stage {
                 InDrop | Drop => (Some(CloseMode::Drop), false),
+                Abort => (Some(CloseMode::Abort), false),
                 QueuedDelete | ForceDelete => (Some(CloseMode::ForceDelete), true),
                 ForceAbort { local_deleted } => (Some(CloseMode::ForceAbort), local_deleted),
                 Dropped => (None, false),

@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 mod standby;
 pub use standby::{
     ActivationWork, MixedDiscovery, StandbyDelete, StandbyDeleteStage, StandbyDiscovery,
-    StandbyLoad, StandbyPrimaryAction, StandbyRegistration,
+    StandbyLoad, StandbyPrimaryAction, StandbyRebuildAction, StandbyRegistration,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

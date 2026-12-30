@@ -7,10 +7,13 @@ impl Standby {
         self.registration.lost();
         self.down_instance = self.body.replica.instance;
         self.down_sent = false;
+        self.failures = 0;
         let local = &mut self.body.replica;
         local.up = false;
         local.state = NativeReplicaState::StandBy;
-        local.previous_role = NativeReplicaRole::None;
+        if self.rebuild.is_none() {
+            local.previous_role = NativeReplicaRole::None;
+        }
         local.service_endpoint.clear();
         local.replication_endpoint.clear();
         local.first_lsn = -1;
@@ -43,12 +46,18 @@ impl StandbyDiscovery {
         if unit.restarting {
             return Ok(Disposition::IgnoredPending);
         }
-        if unit.primary.writing() || local.instance == i64::MAX {
+        if unit.primary.writing()
+            || unit.rebuild.as_ref().is_some_and(|r| r.writing())
+            || local.instance == i64::MAX
+        {
             return Err(Failure::Capacity);
         }
         // StartClose(Restart) is memory-only: no InDrop or deleted marker.
         unit.restarting = true;
         unit.primary = primary::State::default();
+        if let Some(rebuild) = &mut unit.rebuild {
+            rebuild.restart();
+        }
         self.upload
             .as_mut()
             .expect("registered node")

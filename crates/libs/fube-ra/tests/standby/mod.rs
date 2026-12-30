@@ -4,6 +4,7 @@ use fube_ra_store::{Record, RecordId};
 
 mod delete;
 mod lifecycle;
+mod rebuild;
 mod recovery;
 
 const TIMER: i64 = 150_000_000;
