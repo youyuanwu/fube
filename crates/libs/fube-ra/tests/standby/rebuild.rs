@@ -357,7 +357,7 @@ pub(super) async fn commit_action(model: &mut StandbyDiscovery) -> Work {
     model.rebuild_action(ID).unwrap()
 }
 
-fn completion(action: &Work) -> OpenCompletion {
+pub(super) fn completion(action: &Work) -> OpenCompletion {
     let Work::ReplicaOpen(body, flags) = action else {
         panic!("expected change role")
     };

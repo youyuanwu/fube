@@ -1,0 +1,345 @@
+//! Both configured replicas have reopened. Only the original P/P candidate
+//! can start this round; a better S/S candidate is reported back to FM.
+use super::*;
+use NativeReplicaRole::{Idle, Primary, Secondary};
+use NativeReplicaState::{InBuild, Ready, StandBy as StandByState};
+use StandbyPrimaryAction as Work;
+
+impl StandbyDiscovery {
+    /// Bind an independently authenticated peer's fresh StandBy description.
+    /// Never use the remote description in a saved ReplicaUp as a route.
+    pub fn bind_recovery_peer(&mut self, id: EntityId, peer: Replica) -> Result<()> {
+        let ft = self
+            .units
+            .get_mut(&id)
+            .ok_or(Failure::Admission("unknown recovery FT"))?;
+        let member = ft
+            .membership
+            .as_ref()
+            .ok_or(Failure::Admission("no saved membership"))?;
+        let saved = &member.remote;
+        if !matches!(ft.reopen, Reopen::Open)
+            || !ft.registration.held()
+            || ft.delete.started()
+            || ft.restarting
+            || ft.primary.writing()
+            || ft.primary.peer.is_some()
+            || ft.rebuild.is_some()
+            || ft.body.unit.previous != Epoch::default()
+            || ft.body.replica.state != StandByState
+            || peer.node.id != saved.node.id
+            || peer.node.instance < saved.node.instance
+            || peer.id != saved.id
+            || peer.instance <= saved.instance
+            || peer.version != saved.version
+            || peer.previous_role != NativeReplicaRole::None
+            || peer.current_role != saved.current_role
+            || !peer.up
+            || peer.state != StandByState
+            || !peer.service_endpoint.is_empty()
+            || peer.replication_endpoint.is_empty()
+            || (peer.first_lsn, peer.last_lsn) != (-1, -1)
+            || to_vec(&peer).map_err(|_| Failure::Capacity)?.len() > self.settings.max_command_bytes
+        {
+            return Err(Failure::Admission("invalid recovered peer lifetime"));
+        }
+        if peer.current_role == Primary {
+            ft.rebuild = Some(rebuild::State::recovered(peer, member.history.clone()));
+        } else {
+            ft.primary.peer = Some(Box::new(peer));
+        }
+        Ok(())
+    }
+}
+
+fn in_build(replica: &Replica) -> Replica {
+    let mut result = replica.clone();
+    result.previous_role = result.current_role;
+    result.state = InBuild;
+    result
+}
+
+fn matches_intent(config: &Configuration, owner: &Replica) -> bool {
+    let mut expected = in_build(owner);
+    if config.replicas.0.contains(&expected) {
+        return true;
+    }
+    expected.replication_endpoint.clear();
+    config.replicas.0.contains(&expected)
+}
+
+pub(super) fn start(
+    ft: &mut Standby,
+    request: &DoReconfiguration,
+    limit: usize,
+) -> Result<Disposition> {
+    let config = &request.configuration;
+    let peer = ft
+        .primary
+        .peer
+        .as_ref()
+        .ok_or(Failure::Admission("unbound recovery peer"))?;
+    if ft.primary.stage != Stage::StandBy
+        || ft.body.replica.current_role != Primary
+        || request.phase0_duration != i64::MAX
+        || config.unit != membership::recovery_unit(&ft.body)?
+        || config.service != ft.body.service
+        || !matches_intent(config, &ft.body.replica)
+        || !matches_intent(config, peer)
+    {
+        return Err(Failure::Admission("expected P/P and S/S StandBy recovery"));
+    }
+    let mut body = ft.body.clone();
+    body.unit = config.unit.clone();
+    body.replica.previous_role = Primary;
+    let mut member = ft.membership.clone().expect("recovered pair");
+    member.remote = in_build(peer);
+    member.check_size(&body, limit)?;
+    ft.primary.intent = Some(Box::new(request.clone()));
+    ft.primary.propose(Stage::Status, body, Some(member));
+    Ok(Disposition::Applied)
+}
+
+pub(super) fn action(
+    stage: Stage,
+    body: &AddInstance,
+    member: &Membership,
+    configuration: impl FnOnce() -> Configuration,
+) -> Work {
+    let remote = &member.remote;
+    match stage {
+        Stage::GetLsn { .. } => Work::GetLsn(
+            remote.node.clone(),
+            Box::new(membership::query(body, remote)),
+        ),
+        Stage::Redirect => Work::ChangeConfiguration(Box::new(configuration())),
+        Stage::Create => Work::CreateReplica(Box::new(CreateReplica::new(
+            AddInstance {
+                unit: body.unit.clone(),
+                service: body.service.clone(),
+                replica: remote.clone(),
+            },
+            member.history.clone(),
+        ))),
+        Stage::Build => Work::BuildIdle(Box::new(body.clone()), Box::new(remote.clone())),
+        Stage::Deactivate => {
+            // A built S/S is advertised as Ready to the peer, not yet to RAP.
+            let mut config = configuration();
+            config.replicas.0[1].state = Ready;
+            Work::Deactivate(
+                remote.node.clone(),
+                Box::new(Deactivate {
+                    configuration: config,
+                    deactivation: member.history.clone(),
+                    force: false,
+                }),
+            )
+        }
+        _ => unreachable!("not a recovery action"),
+    }
+}
+
+pub(super) fn completion(
+    ft: &mut Standby,
+    reply: &ConfigurationCompletion,
+    limit: usize,
+) -> Result<Disposition> {
+    let local = &ft.body.replica;
+    let mut member = ft.membership.clone().expect("recovered pair");
+    let r = &reply.local;
+    match ft.primary.stage {
+        Stage::Status if reply.flags.is_empty() && reply.replicas.0.is_empty() => {
+            if reply.error == 0 {
+                if r.first_lsn < 0
+                    || r.last_lsn < member.history.catchup_lsn
+                    || !matches!(r.state, StandByState | Ready)
+                {
+                    return Err(Failure::Admission("invalid recovered Primary status"));
+                }
+                ft.primary.stage = Stage::GetLsn {
+                    first: r.first_lsn,
+                    last: r.last_lsn,
+                };
+            }
+        }
+        Stage::Catchup
+            if reply.flags == NativeProxyFlags::CATCH_UP
+                && matches!(reply.replicas.0.as_slice(), [p, s] if p == local && *s == member.remote) =>
+        {
+            if reply.error == 0 {
+                if r.last_lsn != local.last_lsn
+                    || r.first_lsn < 0
+                    || !matches!(r.state, InBuild | Ready)
+                    || r.replication_endpoint.is_empty()
+                    || r.service_endpoint.is_empty()
+                {
+                    return Err(Failure::Admission("invalid recovery catch-up"));
+                }
+                let mut body = ft.body.clone();
+                body.replica = r.clone();
+                body.replica.state = Ready;
+                member.history = ReplicaDeactivationInfo {
+                    epoch: body.unit.current,
+                    catchup_lsn: r.last_lsn,
+                };
+                member.intermediate = body.unit.current;
+                member.check_size(&body, limit)?;
+                ft.primary.propose(Stage::Create, body, Some(member));
+            }
+        }
+        _ => return Ok(Disposition::IgnoredStale),
+    }
+    Ok(Disposition::Applied)
+}
+
+impl Standby {
+    fn awaiting_recovery(&self, stage: Stage) -> bool {
+        self.primary.stage == stage
+            && !self.primary.writing()
+            && self.registration.held()
+            && !self.delete.started()
+            && !self.restarting
+    }
+}
+
+impl StandbyDiscovery {
+    fn recovery_target(
+        &mut self,
+        id: EntityId,
+        source: &NodeInstance,
+        header: &GenerationHeader,
+    ) -> Result<Option<&mut Standby>> {
+        if header.for_fm_replica || header.number != self.owner.generation {
+            return Err(Failure::Admission("foreign recovery generation"));
+        }
+        Ok(self
+            .units
+            .get_mut(&id)
+            .filter(|ft| ft.primary.peer.as_ref().is_some_and(|p| p.node == *source)))
+    }
+
+    pub fn primary_get_lsn_reply(
+        &mut self,
+        source: &NodeInstance,
+        header: &GenerationHeader,
+        reply: &GetLsnReply,
+    ) -> Result<Disposition> {
+        let limit = self.settings.max_command_bytes;
+        let result = &reply.replica;
+        let Some(ft) = self.recovery_target(result.unit.id.guid.0, source, header)? else {
+            return Ok(Disposition::IgnoredStale);
+        };
+        let Stage::GetLsn { first, last } = ft.primary.stage else {
+            return Ok(Disposition::IgnoredStale);
+        };
+        if !ft.awaiting_recovery(ft.primary.stage)
+            || result.unit != ft.body.unit
+            || result.error != 0
+        {
+            return Ok(Disposition::IgnoredStale);
+        }
+        let mut expected = ft.primary.peer.as_deref().expect("bound Secondary").clone();
+        expected.previous_role = Secondary;
+        expected.first_lsn = result.replica.first_lsn;
+        expected.last_lsn = result.replica.last_lsn;
+        let mut member = ft.membership.clone().expect("recovered pair");
+        if result.replica != expected
+            || reply.deactivation != member.history
+            || expected.first_lsn < 0
+            || expected.last_lsn < member.history.catchup_lsn
+        {
+            return Err(Failure::Admission(
+                "foreign or incomplete Secondary progress",
+            ));
+        }
+        let mut body = ft.body.clone();
+        let stage = if expected.last_lsn > last {
+            // Only the chosen candidate's LSN is visible to FM.
+            member.remote.first_lsn = expected.first_lsn;
+            member.remote.last_lsn = expected.last_lsn;
+            Stage::Redirect
+        } else {
+            body.replica.state = InBuild;
+            body.replica.first_lsn = first;
+            body.replica.last_lsn = last;
+            Stage::Catchup
+        };
+        member.check_size(&body, limit)?;
+        ft.primary.propose(stage, body, Some(member));
+        Ok(Disposition::Applied)
+    }
+
+    pub fn primary_create_reply(
+        &mut self,
+        source: &NodeInstance,
+        header: &GenerationHeader,
+        reply: &CreateReplicaReply,
+    ) -> Result<Disposition> {
+        let limit = self.settings.max_command_bytes;
+        let Some(ft) = self.recovery_target(reply.unit.id.guid.0, source, header)? else {
+            return Ok(Disposition::IgnoredStale);
+        };
+        if !ft.awaiting_recovery(Stage::Create) || reply.unit != ft.body.unit || reply.error != 0 {
+            return Ok(Disposition::IgnoredStale);
+        }
+        let mut member = ft.membership.clone().expect("recovered pair");
+        let mut expected = member.remote.clone();
+        expected.current_role = Idle;
+        expected
+            .replication_endpoint
+            .clone_from(&reply.replica.replication_endpoint);
+        if reply.replica != expected || expected.replication_endpoint.is_empty() {
+            return Ok(Disposition::IgnoredStale);
+        }
+        member.remote.replication_endpoint = expected.replication_endpoint;
+        member.check_size(&ft.body, limit)?;
+        ft.primary
+            .propose(Stage::Build, ft.body.clone(), Some(member));
+        Ok(Disposition::Applied)
+    }
+
+    pub fn primary_build_reply(&mut self, reply: &BuildCompletion) -> Result<Disposition> {
+        let Some(ft) = self.units.get_mut(&reply.unit.id.guid.0) else {
+            return Ok(Disposition::IgnoredStale);
+        };
+        if !ft.awaiting_recovery(Stage::Build)
+            || !peer::matches_local(&ft.body, reply)
+            || ft
+                .membership
+                .as_ref()
+                .is_none_or(|m| m.remote != reply.remote)
+        {
+            return Ok(Disposition::IgnoredStale);
+        }
+        if reply.error == 0 {
+            ft.primary
+                .propose(Stage::Deactivate, ft.body.clone(), ft.membership.clone());
+        }
+        Ok(Disposition::Applied)
+    }
+
+    pub fn primary_deactivate_reply(
+        &mut self,
+        source: &NodeInstance,
+        header: &GenerationHeader,
+        reply: &DeactivateReply,
+    ) -> Result<Disposition> {
+        let Some(ft) = self.recovery_target(reply.unit.id.guid.0, source, header)? else {
+            return Ok(Disposition::IgnoredStale);
+        };
+        if !ft.awaiting_recovery(Stage::Deactivate)
+            || reply.unit != ft.body.unit
+            || reply.error != 0
+        {
+            return Ok(Disposition::IgnoredStale);
+        }
+        let mut member = ft.membership.clone().expect("recovered pair");
+        if reply.replica != membership::identity(&member.remote) {
+            return Ok(Disposition::IgnoredStale);
+        }
+        member.remote.state = Ready;
+        ft.primary
+            .propose(Stage::Activate, ft.body.clone(), Some(member));
+        Ok(Disposition::Applied)
+    }
+}

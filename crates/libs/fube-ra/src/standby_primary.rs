@@ -1,12 +1,20 @@
-//! Persisted single-member promotion and subsequent Ready Idle admission.
+//! Persisted promotion, Ready Idle admission and paired StandBy recovery.
 use super::*;
 use fubst::serde::ObjectArray;
+
+#[path = "standby_recovery.rs"]
+mod recovery;
 
 /// Model work only. GetStatus is ReplicatorGetStatus on an open StandBy,
 /// not ReplicatorUpdateEpochAndGetStatus on an available replica.
 #[derive(Debug, Clone, PartialEq)]
 pub enum StandbyPrimaryAction {
     GetStatus(Box<AddInstance>),
+    GetLsn(NodeInstance, Box<GetLsn>),
+    ChangeConfiguration(Box<Configuration>),
+    CreateReplica(Box<CreateReplica>),
+    BuildIdle(Box<AddInstance>, Box<Replica>),
+    Deactivate(NodeInstance, Box<Deactivate>),
     UpdateConfiguration(Box<Configuration>, NativeProxyFlags),
     Activate(NodeInstance, Box<Activate>),
     Reply(Box<ConfigurationReply>),
@@ -17,7 +25,15 @@ enum Stage {
     #[default]
     StandBy,
     Status,
+    GetLsn {
+        first: i64,
+        last: i64,
+    },
+    Redirect,
     Catchup,
+    Create,
+    Build,
+    Deactivate,
     Activate,
     End,
     Complete,
@@ -42,6 +58,7 @@ impl Proposal {
 #[derive(Default)]
 pub(super) struct State {
     stage: Stage,
+    peer: Option<Box<Replica>>,
     intent: Option<Box<DoReconfiguration>>,
     pending: Option<Box<Proposal>>,
 }
@@ -107,6 +124,9 @@ impl StandbyDiscovery {
             return Err(Failure::Capacity);
         }
         if config.replicas.0.len() == 2 {
+            if ft.membership.is_some() {
+                return recovery::start(ft, request, self.settings.max_command_bytes);
+            }
             let (body, membership) =
                 membership::admission(ft, request, self.settings.max_command_bytes)?;
             ft.primary.intent = Some(Box::new(request.clone()));
@@ -178,6 +198,16 @@ impl StandbyDiscovery {
         Some(match ft.primary.stage {
             Stage::StandBy => return None,
             Stage::Status => StandbyPrimaryAction::GetStatus(Box::new(body.clone())),
+            Stage::GetLsn { .. }
+            | Stage::Redirect
+            | Stage::Create
+            | Stage::Build
+            | Stage::Deactivate => recovery::action(
+                ft.primary.stage,
+                body,
+                ft.membership.as_ref()?,
+                configuration,
+            ),
             Stage::Activate => {
                 let membership = ft.membership.as_ref()?;
                 StandbyPrimaryAction::Activate(
@@ -225,6 +255,11 @@ impl StandbyDiscovery {
             return Ok(Disposition::IgnoredStale);
         }
         if let Some(member) = &ft.membership {
+            if member.remote.previous_role == NativeReplicaRole::Secondary
+                && matches!(ft.primary.stage, Stage::Status | Stage::Catchup)
+            {
+                return recovery::completion(ft, reply, self.settings.max_command_bytes);
+            }
             let stage = match ft.primary.stage {
                 Stage::Catchup if reply.flags == NativeProxyFlags::CATCH_UP => Stage::Activate,
                 Stage::End if reply.flags == NativeProxyFlags::END_RECONFIGURATION => {
@@ -242,9 +277,11 @@ impl StandbyDiscovery {
             if r.state != NativeReplicaState::Ready
                 || r.service_endpoint != local.service_endpoint
                 || r.replication_endpoint != local.replication_endpoint
+                || (member.remote.previous_role == NativeReplicaRole::Secondary
+                    && r.last_lsn != local.last_lsn)
             {
                 return Err(Failure::Admission(
-                    "admission changed the Primary endpoint or state",
+                    "membership update changed Primary progress, endpoint or state",
                 ));
             }
             let mut body = ft.body.clone();

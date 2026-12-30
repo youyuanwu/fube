@@ -4,6 +4,9 @@ use NativeReplicaRole::{Idle, Primary, Secondary};
 use StandbyPrimaryAction as Action;
 use StandbyRebuildAction as Peer;
 
+#[path = "pair.rs"]
+mod pair;
+
 fn destination() -> (AddInstance, StandbyLoad) {
     let mut body = saved().0;
     body.replica.node = admission().local_node;

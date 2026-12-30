@@ -16,6 +16,7 @@ impl Standby {
         }
         if let Some(membership) = &mut self.membership {
             membership.clear_remote_runtime();
+            self.rebuild = None;
         }
         local.service_endpoint.clear();
         local.replication_endpoint.clear();

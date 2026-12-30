@@ -1,7 +1,7 @@
-//! The second member is no longer a disposable Idle once FM starts I/S
-//! admission. Preserve its PC/IC/CC roles even if the local host is lost.
+//! A configured peer survives local host loss, including during S/S rebuild.
 use super::*;
 use NativeReplicaRole::{Idle, Primary, Secondary};
+use NativeReplicaState::{InBuild, Ready, StandBy};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Membership {
@@ -17,7 +17,7 @@ impl Membership {
         let unit = &body.unit;
         let (primary, secondary) = match (local.current_role, remote.current_role) {
             (Primary, Secondary) => (local, remote),
-            (Secondary, Primary) => (remote, local),
+            (Secondary | Idle, Primary) => (remote, local),
             _ => {
                 return Err(Failure::Admission(
                     "expected persisted Primary and Secondary",
@@ -25,7 +25,34 @@ impl Membership {
             }
         };
         let stable = unit.previous == Epoch::default();
-        let roles = if stable {
+        let recovery = !stable && secondary.previous_role == Secondary;
+        let roles = if recovery {
+            let intermediate = self.intermediate == unit.current;
+            let promoted = self.history.epoch == unit.current;
+            // A local restart replaces any of these states with StandBy,
+            // without changing the peer's state, history or IC.
+            let phase = matches!(
+                (
+                    local.current_role,
+                    local.state,
+                    remote.state,
+                    promoted,
+                    intermediate
+                ),
+                (Primary | Idle, StandBy | InBuild, InBuild, false, false)
+                    | (Primary, StandBy | Ready, InBuild | Ready, true, true)
+                    | (Secondary, StandBy, InBuild, false, false)
+                    | (Idle, StandBy | Ready, Ready, true, true)
+                    | (Secondary, StandBy | Ready, Ready, true, false)
+            );
+            primary.previous_role == Primary
+                && unit.previous.data_loss == unit.current.data_loss
+                && unit.previous.configuration.checked_add(0x1_0000_0001)
+                    == Some(unit.current.configuration)
+                && (self.intermediate == Epoch::default() || intermediate)
+                && (promoted || !unit.previous.older_than(self.history.epoch))
+                && phase
+        } else if stable {
             primary.previous_role == NativeReplicaRole::None
                 && secondary.previous_role == NativeReplicaRole::None
                 && self.intermediate == Epoch::default()
@@ -39,25 +66,24 @@ impl Membership {
                     || (local.current_role == Primary && self.intermediate == unit.current))
         };
         if !roles
+            || (!recovery
+                && (local.current_role == Idle
+                    || !matches!(local.state, StandBy | Ready)
+                    || remote.state != Ready))
             || unit.target != 2
             || unit.minimum != 1
             || body.service.target != 2
             || body.service.minimum != 1
-            || !matches!(
-                local.state,
-                NativeReplicaState::Ready | NativeReplicaState::StandBy
-            )
             || local.node.id == remote.node.id
             || remote.node.instance == 0
             || remote.id < 0
             || remote.id == local.id
             || remote.instance < 0
             || !remote.up
-            || remote.state != NativeReplicaState::Ready
             || !secondary.service_endpoint.is_empty()
             || !rebuild::valid_history(&self.history, unit.current)
         {
-            return Err(Failure::Admission("invalid persisted admission membership"));
+            return Err(Failure::Admission("invalid persisted membership"));
         }
         Ok(())
     }
@@ -79,6 +105,9 @@ impl Membership {
     fn role(&self, replica: &Replica) -> NativeReplicaRole {
         if self.intermediate == Epoch::default() {
             NativeReplicaRole::None
+        } else if replica.current_role == Idle {
+            // Deactivate confirmed S/S but the local runtime is still Idle.
+            Secondary
         } else {
             replica.current_role
         }
@@ -108,6 +137,39 @@ impl Membership {
                 && local.description.current_role == owner.current_role
                 && local.intermediate_role == self.role(owner)
                 && *remote == self.remote_info())
+    }
+}
+
+pub(super) fn recovery_unit(body: &AddInstance) -> Result<FailoverUnit> {
+    let mut unit = body.unit.clone();
+    if unit.previous != Epoch::default() || body.replica.state != StandBy {
+        return Err(Failure::Admission(
+            "recovery requires a stable StandBy pair",
+        ));
+    }
+    unit.previous = unit.current;
+    unit.current.configuration = unit
+        .current
+        .configuration
+        .checked_add(0x1_0000_0001)
+        .ok_or(Failure::Capacity)?;
+    Ok(unit)
+}
+
+pub(super) fn identity(target: &Replica) -> Replica {
+    Replica {
+        node: target.node.clone(),
+        id: target.id,
+        instance: target.instance,
+        ..Default::default()
+    }
+}
+
+pub(super) fn query(body: &AddInstance, target: &Replica) -> GetLsn {
+    AddInstance {
+        unit: body.unit.clone(),
+        service: body.service.clone(),
+        replica: identity(target),
     }
 }
 

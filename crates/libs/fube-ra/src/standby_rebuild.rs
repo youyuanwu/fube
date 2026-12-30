@@ -6,6 +6,8 @@ use NativeReplicaState::{InBuild, Ready};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum StandbyRebuildAction {
+    GetStatus(Box<AddInstance>),
+    GetLsnReply(NodeInstance, Box<GetLsnReply>),
     ReplicaOpen(Box<AddInstance>, NativeProxyFlags),
     CreateReplicaReply(NodeInstance, Box<CreateReplicaReply>),
     DeactivateReply(NodeInstance, Box<DeactivateReply>),
@@ -15,6 +17,8 @@ pub enum StandbyRebuildAction {
 
 enum Stage {
     StandBy,
+    Status,
+    Progress(Box<GetLsnReply>),
     Opening(Box<CreateReplica>),
     Idle(Box<CreateReplica>),
     Deactivated(Box<Deactivate>),
@@ -38,6 +42,15 @@ pub(super) struct State {
 }
 
 impl State {
+    pub(super) fn recovered(primary: Replica, history: ReplicaDeactivationInfo) -> Box<Self> {
+        Box::new(Self {
+            primary: Some(primary),
+            history,
+            stage: Stage::StandBy,
+            pending: None,
+        })
+    }
+
     pub(super) fn writing(&self) -> bool {
         self.pending.is_some()
     }
@@ -202,6 +215,88 @@ impl StandbyDiscovery {
         Ok(Some(ft))
     }
 
+    pub fn rebuild_get_lsn(
+        &mut self,
+        source: &NodeInstance,
+        header: &GenerationHeader,
+        request: &GetLsn,
+    ) -> Result<Disposition> {
+        let limit = self.settings.max_command_bytes;
+        let Some(ft) = self.rebuild_target(request.unit.id.guid.0, source, header)? else {
+            return Ok(Disposition::IgnoredNotReady);
+        };
+        let state = ft.rebuild.as_mut().unwrap();
+        let Some(mut member) = ft.membership.clone() else {
+            return Err(Failure::Admission("missing recovered membership"));
+        };
+        if matches!(state.stage, Stage::Status | Stage::Progress(_))
+            && *request == membership::query(&ft.body, &ft.body.replica)
+        {
+            return Ok(Disposition::Applied);
+        }
+        if !matches!(state.stage, Stage::StandBy) {
+            return Ok(Disposition::IgnoredStale);
+        }
+        let mut body = ft.body.clone();
+        body.unit = membership::recovery_unit(&body)?;
+        if *request != membership::query(&body, &body.replica) {
+            return Err(Failure::Admission("unexpected recovered progress query"));
+        }
+        body.replica.previous_role = Secondary;
+        member.remote = state.primary.clone().expect("bound Primary");
+        member.remote.previous_role = Primary;
+        member.remote.state = InBuild;
+        member.check_size(&body, limit)?;
+        state.propose(Stage::Status, body, state.history.clone(), Some(member));
+        Ok(Disposition::Applied)
+    }
+
+    pub fn rebuild_status_reply(&mut self, reply: &ConfigurationCompletion) -> Result<Disposition> {
+        let Some(ft) = self.units.get_mut(&reply.unit.id.guid.0) else {
+            return Ok(Disposition::IgnoredStale);
+        };
+        let Some(state) = ft.rebuild.as_mut() else {
+            return Ok(Disposition::IgnoredStale);
+        };
+        let local = &ft.body.replica;
+        let r = &reply.local;
+        if !matches!(state.stage, Stage::Status)
+            || state.writing()
+            || ft.restarting
+            || ft.delete.started()
+            || !ft.registration.held()
+            || !reply.flags.is_empty()
+            || !reply.replicas.0.is_empty()
+            || reply.unit != ft.body.unit
+            || !same_owner(r, local)
+            || !r.up
+            || r.previous_role != Secondary
+            || r.current_role != Secondary
+        {
+            return Ok(Disposition::IgnoredStale);
+        }
+        if reply.error == 0 {
+            if r.first_lsn < 0
+                || r.last_lsn < state.history.catchup_lsn
+                || !matches!(r.state, NativeReplicaState::StandBy | Ready)
+            {
+                return Err(Failure::Admission("invalid recovered Secondary status"));
+            }
+            let mut replica = local.clone();
+            replica.first_lsn = r.first_lsn;
+            replica.last_lsn = r.last_lsn;
+            state.stage = Stage::Progress(Box::new(GetLsnReply {
+                replica: AddInstanceReply {
+                    unit: ft.body.unit.clone(),
+                    replica,
+                    error: 0,
+                },
+                deactivation: state.history.clone(),
+            }));
+        }
+        Ok(Disposition::Applied)
+    }
+
     pub fn create_replica(
         &mut self,
         source: &NodeInstance,
@@ -252,6 +347,11 @@ impl StandbyDiscovery {
                 }
                 return Ok(Disposition::IgnoredStale);
             }
+            Stage::Progress(progress)
+                if unit == &ft.body.unit
+                    && member.previous_role == Secondary
+                    && request.deactivation.epoch == unit.current
+                    && request.deactivation.catchup_lsn >= progress.replica.replica.last_lsn => {}
             Stage::StandBy if ft.membership.is_none() => {}
             _ => return Ok(Disposition::IgnoredPending),
         }
@@ -288,7 +388,7 @@ impl StandbyDiscovery {
             Stage::Opening(Box::new(request.clone())),
             body,
             history,
-            None,
+            ft.membership.clone(),
         );
         Ok(Disposition::Applied)
     }
@@ -310,6 +410,8 @@ impl StandbyDiscovery {
         };
         Some(match &state.stage {
             Stage::StandBy => return None,
+            Stage::Status => GetStatus(Box::new(ft.body.clone())),
+            Stage::Progress(reply) => GetLsnReply(target, reply.clone()),
             Stage::Opening(_) => ReplicaOpen(
                 Box::new(ft.body.clone()),
                 self.config.policy(RetryState::Reopening).flags(ft.failures),
@@ -381,11 +483,14 @@ impl StandbyDiscovery {
         body.replica
             .replication_endpoint
             .clone_from(&r.replication_endpoint);
+        if let Some(member) = &ft.membership {
+            member.check_size(&body, self.settings.max_command_bytes)?;
+        }
         state.propose(
             Stage::Idle(request.clone()),
             body,
             state.history.clone(),
-            None,
+            ft.membership.clone(),
         );
         Ok(Disposition::Applied)
     }
@@ -443,12 +548,30 @@ impl StandbyDiscovery {
         body.unit = config.unit.clone();
         body.replica.previous_role = Secondary;
         body.replica.state = Ready;
+        let mut membership = ft.membership.clone();
+        if let Some(pair) = &mut membership {
+            if request.deactivation.epoch != body.unit.current
+                || matches!(&state.stage, Stage::Idle(create) if create.deactivation != request.deactivation)
+            {
+                return Err(Failure::Admission("changed recovery history"));
+            }
+            pair.remote = config
+                .replicas
+                .0
+                .iter()
+                .find(|r| r.current_role == Primary)
+                .expect("validated Primary")
+                .clone();
+            pair.history = request.deactivation.clone();
+            pair.intermediate = body.unit.current;
+            pair.check_size(&body, limit)?;
+        }
         // S/S/I stays Idle until Activate actually changes the runtime role.
         state.propose(
             Stage::Deactivated(Box::new(request.clone())),
             body,
             request.deactivation.clone(),
-            None,
+            membership,
         );
         Ok(Disposition::Applied)
     }
@@ -491,7 +614,7 @@ impl StandbyDiscovery {
         body.replica.previous_role = member.previous_role;
         body.replica.current_role = Secondary;
         body.replica.state = Ready;
-        let membership = if member.previous_role == Idle {
+        let membership = if member.previous_role == Idle || ft.membership.is_some() {
             let remote = config
                 .replicas
                 .0
@@ -686,7 +809,13 @@ fn validate_config<'a>(
                 && p.state == Ready
                 && p.current_role == Primary
                 && (history.is_none() || p.previous_role == Primary)
-                && p.replication_endpoint == primary.replication_endpoint
+                // Recovery bound a StandBy. Its authenticated Primary may
+                // publish a new endpoint at catch-up, before Deactivate.
+                && if primary.state == NativeReplicaState::StandBy && history.is_some() {
+                    !p.replication_endpoint.is_empty() && !p.service_endpoint.is_empty()
+                } else {
+                    p.replication_endpoint == primary.replication_endpoint
+                }
         })
         || history.is_some_and(|h| {
             !valid_history(h, config.unit.current)

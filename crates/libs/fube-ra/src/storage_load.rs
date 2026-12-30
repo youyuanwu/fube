@@ -336,7 +336,8 @@ fn fixup(
     replica.up = false;
     // A singleton interrupted during P/P promotion has no remote PC members.
     // Keep the epoch fence, not the unfinished role transition.
-    if replica.previous_role == NativeReplicaRole::Primary
+    if membership.is_none()
+        && replica.previous_role == NativeReplicaRole::Primary
         && replica.current_role == NativeReplicaRole::Primary
         && body.unit.previous.data_loss == body.unit.current.data_loss
         && body.unit.previous.configuration.checked_add(0x1_0000_0001)
