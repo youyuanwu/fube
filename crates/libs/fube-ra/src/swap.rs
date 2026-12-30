@@ -10,6 +10,10 @@ mod abort_demote;
 mod data_loss;
 #[path = "failover_update.rs"]
 mod failover_update;
+#[path = "supersession.rs"]
+mod supersession;
+
+const PRIMARY_STEP: i64 = 0x1_0000_0001;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SwapStage {
@@ -25,6 +29,7 @@ pub enum SwapStage {
     Catchup,
     Deactivate,
     Deactivated,
+    Superseded,
     Activate,
     Secondary,
     End,
@@ -34,7 +39,11 @@ impl SwapStage {
     pub fn retry_pending(self) -> bool {
         !matches!(
             self,
-            Self::Complete | Self::DemoteCancelled | Self::DemoteCompleted | Self::DataLossDeclared
+            Self::Complete
+                | Self::Superseded
+                | Self::DemoteCancelled
+                | Self::DemoteCompleted
+                | Self::DataLossDeclared
         )
     }
 }
@@ -141,7 +150,7 @@ fn forced_deactivation(
             .as_ref()
             .is_some_and(|q| q.source != *source || q.request.unit != request.configuration.unit)
         || current.swap.as_ref().is_some_and(|s| {
-            s.stage != SwapStage::Complete
+            !matches!(s.stage, SwapStage::Complete | SwapStage::Superseded)
                 && (s.stage != SwapStage::Continue || s.intent.unit != request.configuration.unit)
         })
     {
@@ -202,6 +211,9 @@ fn failover_membership<'a>(
     state: &'a EntityState,
     unit: &FailoverUnit,
 ) -> Result<(&'a Configuration, bool)> {
+    if let Some(previous) = supersession::previous(state, unit) {
+        return Ok((previous, true));
+    }
     let completed = reconfiguration::completed_configuration(state);
     if let Some(active) = state.reconfiguration.as_ref().filter(|c| {
         completed.is_none_or(|latest| !c.request.unit.current.older_than(latest.unit.current))
@@ -247,7 +259,7 @@ fn failover_epoch(
             .configuration
             .checked_sub(old.current.configuration)
             .and_then(|d| d.checked_sub(i64::from(interrupted && !retain_pc)))
-            .is_some_and(|d| d > 0 && d % 0x1_0000_0001 == 0)
+            .is_some_and(|d| d > 0 && d % PRIMARY_STEP == 0)
 }
 
 fn cold_data_loss(body: &Configuration) -> bool {
@@ -342,6 +354,9 @@ fn is_failover(body: &Configuration) -> bool {
 }
 
 fn validate_failover(body: &Configuration, state: &EntityState) -> Result<()> {
+    if let Some(previous) = supersession::previous(state, &body.unit) {
+        return supersession::validate(previous, body);
+    }
     if body.unit.current.data_loss != body.unit.previous.data_loss {
         return validate_cold_data_loss(body, state);
     }
@@ -554,8 +569,9 @@ fn progress_query(
     if current.swap.as_ref().is_some_and(|s| {
         !matches!(
             s.stage,
-            SwapStage::Complete | SwapStage::ChangeConfiguration
-        )
+            SwapStage::Complete | SwapStage::ChangeConfiguration | SwapStage::Superseded
+        ) && !(matches!(work.kind, Kind::GetLsn { .. })
+            && matches!(s.stage, SwapStage::Deactivated | SwapStage::Secondary))
     }) {
         return Ok(None);
     }
@@ -587,7 +603,18 @@ fn progress_query(
             // CopyCCToPC preserves an existing PC, including an unfinished I/S.
             let activating = reconfiguration::pending_idle_activation(current);
             let redirected = abort_demote::redirected_query(current, source, &request);
-            let (membership, retain_pc) = match activating.or(redirected) {
+            let interrupted = supersession::previous(current, &request.unit);
+            if interrupted.is_none()
+                && current.swap.as_ref().is_some_and(|s| {
+                    matches!(
+                        s.stage,
+                        SwapStage::Deactivated | SwapStage::Secondary | SwapStage::Superseded
+                    )
+                })
+            {
+                return Ok(Some(Transition::ignored(Disposition::IgnoredStale)));
+            }
+            let (membership, retain_pc) = match activating.or(redirected).or(interrupted) {
                 Some(pending) => (pending, true),
                 None => failover_membership(current, &request.unit)?,
             };
@@ -599,6 +626,8 @@ fn progress_query(
                 && candidate.current_role == NativeReplicaRole::Primary
                 && abort_demote::survivor_epoch(membership, &request.unit);
             if (!returning && candidate.current_role != NativeReplicaRole::Secondary)
+                || (interrupted.is_some()
+                    && (!candidate.up || candidate.state != NativeReplicaState::Ready))
                 || (activating.is_some() && candidate.previous_role != NativeReplicaRole::Secondary)
                 || (redirected.is_none()
                     && current.body.replica.current_role != NativeReplicaRole::Secondary)
@@ -646,6 +675,10 @@ fn progress_query(
                 }));
             }
             let mut state = current.clone();
+            if let Some(previous) = interrupted {
+                state.swap.as_mut().expect("interrupted promotion").stage = SwapStage::Superseded;
+                state.configuration = Some(previous.clone());
+            }
             // Keep completed membership as the baseline for the next Activate.
             if state
                 .swap
@@ -1216,7 +1249,7 @@ fn effects(state: &EntityState) -> Vec<Effect> {
             body: state.body.clone(),
             registration: state.runtime.clone().expect("demoting runtime"),
         }],
-        SwapStage::DemoteCancelled | SwapStage::DemoteCompleted => vec![],
+        SwapStage::DemoteCancelled | SwapStage::DemoteCompleted | SwapStage::Superseded => vec![],
         SwapStage::DataLoss => vec![Effect::DataLossReport(Box::new(
             swap.data_loss_report().expect("phase 1 data loss"),
         ))],
@@ -1690,15 +1723,24 @@ pub(super) fn transition(
             {
                 return stale();
             }
-            if let Some(swap) = current.swap.as_ref().filter(|s| {
-                !matches!(
-                    s.stage,
-                    SwapStage::Complete | SwapStage::ChangeConfiguration
-                ) || !s
+            let superseding = from_fm
+                && current
                     .body
                     .unit
                     .current
                     .older_than(body.configuration.unit.current)
+                && is_failover(&body.configuration)
+                && supersession::previous(current, &body.configuration.unit).is_some();
+            if let Some(swap) = current.swap.as_ref().filter(|s| {
+                !superseding
+                    && (!matches!(
+                        s.stage,
+                        SwapStage::Complete | SwapStage::ChangeConfiguration
+                    ) || !s
+                        .body
+                        .unit
+                        .current
+                        .older_than(body.configuration.unit.current))
             }) {
                 if matches!(
                     swap.stage,
@@ -1795,6 +1837,15 @@ pub(super) fn transition(
             state.progress_query = None;
             if failover {
                 state.remote_idles.clear();
+            }
+            if superseding {
+                let next = state.swap.as_mut().expect("new promotion");
+                for r in &mut next.body.replicas.0 {
+                    r.first_lsn = -1;
+                    r.last_lsn = -1;
+                    r.service_endpoint.clear();
+                }
+                next.project_rap();
             }
             apply(&mut state, &admission.local_node)?;
         }

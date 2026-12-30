@@ -45,6 +45,8 @@ mod operations_tests;
 mod standby;
 #[path = "entity/storage_load.rs"]
 mod storage_load;
+#[path = "entity/survivors.rs"]
+mod survivors;
 #[path = "entity/upgrade.rs"]
 mod upgrade_tests;
 

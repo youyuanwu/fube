@@ -2,8 +2,6 @@
 use super::*;
 use fube_core::protocol::DEMOTE_COMPLETED;
 
-const PRIMARY_STEP: i64 = 0x1_0000_0001;
-
 pub(super) fn primary_return(config: &Configuration) -> bool {
     config
         .unit
@@ -25,6 +23,7 @@ impl PrimarySwap {
         let unit = &self.intent.unit;
         epoch.data_loss == unit.previous.data_loss
             && (!unit.previous.older_than(epoch)
+                || (self.failover && supersession::intermediate_history(&self.intent, epoch))
                 || (self.failover
                     && self.is_primary_return()
                     && unit.previous.configuration.checked_add(PRIMARY_STEP)

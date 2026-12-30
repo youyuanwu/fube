@@ -1846,7 +1846,7 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 | R1. [Startup and reporting](#r1-startup-and-replica-reporting) | Shared RA and configured startup transport support empty and closed volatile inventory. The model adds persisted StandBy and InDrop singletons, activation, registration, reopen and close retries. Launchers still bootstrap fresh-empty. | Extend to persisted Hosting/RAP execution and live Node admission. Separate node readiness, upload completion and serving authority. |
 | R2. [RAP faults](#r2-rap-faults) | One-way `RAReportFault` reaches the live RA from the owned application session. Stateless and volatile Primary callbacks exercise Drop and Abort. | Persisted transient faults require Restart, not Drop. Keep persisted execution gated until Hosting/RAP reopen is qualified. |
 | R3. Replica lifecycle | [R3a](#r3a-missing-and-closed-getlsn) handles missing and closed `GetLSN` targets. [R3b](#r3b-closed-deactivate-and-replacement) and [R3c](#r3c-closed-activate-and-createreplica-retries) cover closed peer configuration and volatile Idle replacement races. [R3d](#r3d-primary-changes-during-creation-and-activation) covers volatile Idle Drop and pending I/S redirection. | Qualify persisted rebuild and broader in-flight membership changes separately. |
-| R4. Reconfiguration | Live swaps, failover, [R4a phase-0 abort](#r4a-phase-0-demotion-abort), [R4b phase-1 data-loss reporting](#r4b-phase-1-data-loss-reporting), [R4c volatile Secondary restart](#r4c-volatile-secondary-restart-during-failover), [R4d multi-survivor recovery](#r4d-multiple-survivors-after-declared-loss), [R4e same-epoch loss updates](#r4e-secondary-loss-during-promotion) and [R4f higher-epoch Primary returns](#r4f-higher-epoch-primary-returns). | Supersession during active promotion, replacement during promotion, persisted restart and deployed multi-survivor recovery remain separate. |
+| R4. Reconfiguration | Live swaps, failover, [R4a phase-0 abort](#r4a-phase-0-demotion-abort), [R4b phase-1 data-loss reporting](#r4b-phase-1-data-loss-reporting), [R4c volatile Secondary restart](#r4c-volatile-secondary-restart-during-failover), [R4d multi-survivor recovery](#r4d-multiple-survivors-after-declared-loss), [R4e same-epoch loss updates](#r4e-secondary-loss-during-promotion), [R4f higher-epoch Primary returns](#r4f-higher-epoch-primary-returns) and [R4g candidate loss](#r4g-candidate-loss-during-active-promotion). | Replacement during promotion, persisted restart and deployed multi-survivor recovery remain separate. |
 | R5. [Durable restart](#8-restart-protocol-and-safety-boundary) | [R5a](#r5a-local-store-load-and-fixups) loads committed entities. [R5b](#r5b-bound-restart-and-node-incarnation) reserves the incarnation. [R5c](#r5c-supervisor-fenced-startup-preparation) fences the old owners. [R5d](#r5d-reserved-stateless-rejoin) reconciles embedded stateless inventory. [R5e](#r5e-interrupted-stateless-handoff) retains ownership across cancelled waits. [R5f](#r5f-re-fencing-a-failed-replacement-child) re-fences failed pre-Hosting children. [R5g](#r5g-loss-after-hosting-release) covers a live-observed registered app. [R5h](#r5h-loss-before-live-app-observation) distinguishes withheld from issued launch permission. [R5i](#r5i-volatile-singleton-inventory) reconciles a lost volatile singleton. [R5j](#r5j-configured-secondary-inventory) qualifies 3/2 Secondary preparation. [R5k](#r5k-configured-secondary-rejoin-and-rebuild) rejoins and explicitly rebuilds it. [R5l](#r5l-interrupted-secondary-peer-rebinding) re-fences interrupted peer updates. [R5m](#r5m-configured-primary-loss) rebuilds a failed Primary as a Secondary after promotion. [R5n](#r5n-interrupted-former-primary-rejoin) preserves promotion across interrupted uploads and peer binding. [R5o](#r5o-loss-after-rejoin-before-rebuild) handles repeated loss before rebuild. [R5p](#r5p-loss-of-a-rebuilt-secondary) handles a second loss after admission. [R5q](#r5q-primary-loss-after-rebuild) qualifies a rebuilt Secondary as candidate or voter after Primary loss. [R5r](#r5r-repeated-primary-loss) repeats promotion after restoration. | Separate FM and persisted RAP reopen remain separate. Never restore saved access or adopt an old host. |
 | R5. Interrupted rebuild | [R5s](#r5s-node-loss-during-idle-copy) retires a failed copy before retry. [R5t](#r5t-node-loss-before-build-reply-acceptance) fences late build success. [R5u](#r5u-ready-idle-loss-before-admission) retires a Ready Idle before admission. [R5v](#r5v-destination-loss-after-activation) reconciles a delayed or lost final reply after activation. [R5w](#r5w-destination-loss-during-activation) handles loss during the Secondary role callback. [R5x](#r5x-destination-loss-before-activate-commits) reconciles the earlier Idle epoch. [R5y](#r5y-destination-loss-during-admission-catch-up) refreshes both quorums during catch-up. [R5z](#r5z-destination-loss-during-deactivation) preserves the survivor's deactivation barrier. [R5aa](#r5aa-destination-loss-before-first-admission-delivery) retires an Idle when the down retry arrives first. [R5ab](#r5ab-destination-loss-before-catch-up-installation) covers failed and late catch-up installation. [R5ac](#r5ac-idle-cleanup-after-survivor-activation) separates delayed cleanup from final runtime completion. [R5ad](#r5ad-failed-idle-cleanup-after-survivor-activation) retries failed cleanup without replaying activation. [R5ae](#r5ae-failed-final-update-after-idle-cleanup) retries only the failed final update. [R5af](#r5af-lost-final-down-admission-reply) replays a committed down admission. [R5ag](#r5ag-lost-explicit-removal-reply) gates rejoin on FM acceptance of the removal replay. | Require explicit removal before rejoining a failed member. |
 | R5. Survivor loss during rejoin | [R5ah](#r5ah-survivor-loss-during-explicit-removal) rejects removal after survivor loss or replacement. [R5ai](#r5ai-survivor-loss-before-restart-handoff) checks live survivor apps before handoff. [R5aj](#r5aj-survivor-loss-before-recovered-hosting-release) rechecks survivors before Hosting preparation and app launch. [R5ak](#r5ak-survivor-loss-before-recovered-profile-publication) withholds profile publication after app launch. [R5al](#r5al-survivor-loss-before-recovered-profile-admission) blocks admission of an already published profile. [R5am](#r5am-survivor-loss-before-peer-updates) checks both survivors before each peer update. [R5an](#r5an-survivor-loss-before-peer-receipt-acceptance) keeps sent updates pending on survivor loss. [R5ao](#r5ao-survivor-loss-during-peer-connection-confirmation) blocks connection confirmation after survivor loss. | Both survivors must remain live through peer binding. |
@@ -2376,7 +2376,7 @@ Otherwise the RAP catch-up result determines what happens next:
 | `RAProxyStateChangedOnDataLoss` with valid progress | Commit the new deactivation LSN and [force restart](#r4c-volatile-secondary-restart-during-failover) every up Ready remote member, even if previously caught up. Wait for all drops before final RAP configuration. |
 | Other error | Remain in catch-up. Do not dispose of peers or report success. |
 
-The [paired executor and store cases](../../crates/libs/fube-ra/tests/entity/data_loss/survivors.rs)
+The [paired executor and store cases](../../crates/libs/fube-ra/tests/entity/survivors.rs)
 exercise 5/3, 5/5 and 7/4 membership, including delayed drop confirmation,
 redirection and failed or uncertain commits. See `FailoverUnit.cpp:735–820,1967–2025,2094–2176,3009–3089`
 and `Test.StateMachine.ReplicaChangeRoleFailure.cpp:351–358`. RAP completions
@@ -2437,6 +2437,38 @@ See `FailoverUnit.cpp:624–698,1355–1458,1754–1848` and
 cover both paths, replay, mismatched ownership and failed or uncertain
 writes. These cases do not qualify arbitrary higher-epoch changes during
 catch-up, a deployed swap failure or restoration of write access.
+
+#### R4g. Candidate loss during active promotion
+
+If the candidate fails before FM accepts the promotion, FM can send
+`e0/e2` to another surviving Secondary instead of treating `e1` as a
+completed configuration. The [RA](../../crates/libs/fube-ra/src/supersession.rs)
+keeps the `e0` PC and the `e1` CC membership. The failed candidate
+becomes a Down/Dropped Secondary, not a removed voter. Only a surviving
+Secondary can become Primary. The service, data-loss version and all
+replica lifetimes must match.
+
+Survivors need not have reached the same phase. A replica that committed
+deactivation, started RAP activation or completed activation locally
+retains the full previous vector, including PC-only entries omitted from
+its stable CC. The next candidate commits the higher epoch before asking
+for fresh local and peer progress. On a peer, the new `GetLSN` retires
+the old activation retry and fences its late result. Neither transition
+discards committed deactivation history.
+
+An intermediate deactivation epoch can outrank an older history even
+at equal LSN. If selection produces `ChangeConfiguration`, the queried
+survivor can accept FM's next Primary epoch and run its own progress
+round. No query or redirect is itself authority to promote. Both read
+quorums, catch-up, survivor activation and final RAP completion still apply.
+
+See `fm/ReconfigurationTask.cpp:325–354`, `fm/FailoverUnit.cpp:878–895`
+and `ra/FailoverUnit.cpp:624–643,1729–1752,1931–2025,3427–3440`.
+The [paired 4/2 executor cases](../../crates/libs/fube-ra/tests/entity/survivors/supersession.rs)
+cover asymmetric activation, redirection, stale callbacks, invalid
+membership and failed or uncertain commits. This does not implement
+candidate failure detection, fence a live writer, replace a replica
+instance or enable a new scenario-manager recovery policy.
 
 #### R6a. Independent FM and FMM generations
 

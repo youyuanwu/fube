@@ -1,6 +1,10 @@
 //! FailoverUnit.cpp:735-820,2094-2176,3009-3089.
+use super::data_loss::{deactivate_ack, identity_reply, resolved};
 use super::*;
 use fube_core::protocol::STATE_CHANGED_ON_DATA_LOSS;
+
+#[path = "survivors/supersession.rs"]
+mod supersession;
 
 fn loss_intent(executor: &Executor, survivors: usize) -> Configuration {
     let mut intent = failover_configuration(&state(executor), &admission().local_node);
@@ -11,8 +15,14 @@ fn loss_intent(executor: &Executor, survivors: usize) -> Configuration {
     intent
 }
 
-async fn open_survivor(candidate: &Executor, minimum: i32, catchup_lsn: i64) -> (Store, Executor) {
-    let activation = configured_survivor_with_history(candidate, 5, minimum, 5, catchup_lsn).await;
+async fn open_survivor(
+    candidate: &Executor,
+    target: i32,
+    minimum: i32,
+    catchup_lsn: i64,
+) -> (Store, Executor) {
+    let activation =
+        configured_survivor_with_history(candidate, target, minimum, target, catchup_lsn).await;
     let members = &activation.configuration.replicas.0;
     let remote = &members[2];
     let (store, _) = controlled_store(WAIT).await;
@@ -73,7 +83,7 @@ async fn query_pair(candidate: &Executor, peer: &Executor, actions: &[Effect]) -
         [Effect::PeerGetLsn { .. }]
     ));
     let query = || Command::GetLsn {
-        source: admission().local_node,
+        source: state(candidate).body.replica.node.clone(),
         generation: generation_header(7),
         body: body.clone(),
     };
@@ -103,7 +113,7 @@ async fn declared_loss_requeries_both_survivors_and_honors_the_provider_result()
     // In the second case neither survivor reached the old catch-up LSN.
     for (minimum, changed, previous_catchup) in [(3, false, 0), (5, true, 10)] {
         let (store, candidate, hooks) = setup(WAIT).await;
-        let (peer_store, peer) = open_survivor(&candidate, minimum, previous_catchup).await;
+        let (peer_store, peer) = open_survivor(&candidate, 5, minimum, previous_catchup).await;
         let intent = loss_intent(&candidate, 2);
         let mut declared = intent.clone();
         declared.unit.current.data_loss += 100;
@@ -330,6 +340,7 @@ async fn complete_pair(
     catchup: ConfigurationCompletion,
     changed: bool,
 ) {
+    let source = state(candidate).body.replica.node.clone();
     run(candidate, Command::CompleteConfiguration(Box::new(catchup))).await;
     let [Effect::PeerDeactivate { target, body }]: [Effect; 1] =
         effects(candidate).try_into().unwrap()
@@ -342,7 +353,7 @@ async fn complete_pair(
     run(
         peer,
         Command::Deactivate {
-            source: admission().local_node,
+            source: source.clone(),
             generation: generation_header(7),
             body,
         },
@@ -379,7 +390,7 @@ async fn complete_pair(
         run(
             peer,
             Command::Activate {
-                source: admission().local_node,
+                source,
                 generation: generation_header(7),
                 body,
             },
