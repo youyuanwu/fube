@@ -1,4 +1,4 @@
-//! OpenSF Test.StateMachine.DoReconfiguration.cpp:167-182,235-270.
+//! OpenSF Test.StateMachine.DoReconfiguration.cpp:167-282.
 use super::*;
 use fube_core::protocol::DEMOTE_COMPLETED;
 use NativeReplicaRole::{Primary, Secondary};
@@ -124,17 +124,115 @@ async fn completed_demotion_requires_both_read_quorums_before_returning_to_prima
 }
 
 #[tokio::test]
-async fn cancelled_return_keeps_history_and_waits_for_the_up_secondary_before_end() {
+async fn missed_swap_skips_phase_one_and_fences_delayed_demotion() {
+    for unknown in [false, true] {
+        let (store, executor, hooks) = setup(if unknown {
+            Duration::from_millis(100)
+        } else {
+            WAIT
+        })
+        .await;
+        let active = built_fm_idle(&executor).await;
+        complete_primary_activation(&executor, &active).await;
+        let before = state(&executor);
+        let (swap, mut restore) = intents(active, &peer_source());
+        restore.replicas.0[0].last_lsn = 1234;
+        restore.replicas.0[0].service_endpoint = "tcp://not-the-owner".into();
+        for invalid in 0..6 {
+            let mut bad = restore.clone();
+            match invalid {
+                0 => bad.unit.previous.configuration += 1,
+                1 => bad.unit.current.configuration += 1,
+                2 => bad.unit.current.data_loss += 1,
+                3 => bad.replicas.0[1].instance += 1,
+                4 => bad.replicas.0[1].up = true,
+                _ => bad.replicas.0[1].current_role = NativeReplicaRole::None,
+            }
+            assert!(executor
+                .submit(reconfigure(bad))
+                .unwrap()
+                .wait(WAIT)
+                .await
+                .is_err());
+        }
+        assert_eq!(
+            run(&executor, reconfigure_at(restore.clone(), 6)).await,
+            Disposition::IgnoredStale
+        );
+        assert_eq!(state(&executor), before);
+        let (entered, release) = hooks.pause(!unknown);
+        let ticket = executor.submit(reconfigure(restore.clone())).unwrap();
+        entered.await.unwrap();
+        assert!(effects(&executor).is_empty());
+        assert_eq!(state(&executor), before);
+        if unknown {
+            let delayed = executor.submit(reconfigure(swap)).unwrap();
+            assert_eq!(ticket.wait(WAIT).await, Err(Failure::Unknown));
+            assert!(effects(&executor).is_empty());
+            release.send(()).unwrap();
+            ticket.resolve(WAIT).await.unwrap();
+            assert_eq!(delayed.wait(WAIT).await, Ok(Disposition::IgnoredStale));
+        } else {
+            release.send(()).unwrap();
+            assert!(matches!(ticket.wait(WAIT).await, Err(Failure::Store(_))));
+            assert_eq!(state(&executor), before);
+            run(&executor, reconfigure(restore.clone())).await;
+            assert_eq!(
+                run(&executor, reconfigure(swap)).await,
+                Disposition::IgnoredStale
+            );
+        }
+        let work = effects(&executor);
+        assert_eq!(work.len(), 1);
+        let catchup = configured(&work);
+        assert_eq!(catchup.flags, NativeProxyFlags::CATCH_UP);
+        assert_eq!(catchup.unit, restore.unit);
+        assert_eq!(catchup.local.last_lsn, -1);
+        assert_eq!(
+            catchup.local.service_endpoint,
+            before.body.replica.service_endpoint
+        );
+        assert!(!catchup.replicas.0[1].up);
+        assert_eq!(state(&executor).runtime, before.runtime);
+        if !unknown {
+            run(&executor, reconfigure(restore.clone())).await;
+            assert_eq!(effects(&executor), work);
+            run(&executor, Command::CompleteConfiguration(Box::new(catchup))).await;
+            let end = configured(&effects(&executor));
+            assert_eq!(end.flags, NativeProxyFlags::END_RECONFIGURATION);
+            run(&executor, Command::CompleteConfiguration(Box::new(end))).await;
+            let reply = effects(&executor);
+            assert!(
+                matches!(reply.as_slice(), [Effect::DoReconfigurationReply(body)]
+                if body.unit.current == restore.unit.current && !body.replicas.0[1].up)
+            );
+            run(&executor, reconfigure(restore)).await;
+            assert_eq!(effects(&executor), reply);
+        }
+        finish(&store, &executor).await;
+    }
+}
+
+#[tokio::test]
+async fn cancelled_or_missed_return_keeps_history_and_waits_for_the_up_secondary_before_end() {
+    for missed in [false, true] {
+        unchanged_primary_return(missed).await;
+    }
+}
+
+async fn unchanged_primary_return(missed: bool) {
     let (store, executor, _) = setup(WAIT).await;
     let active = built_three_idles(&executor).await;
     complete_primary_activation(&executor, &active).await;
     let history = state(&executor).primary_deactivation.unwrap();
     let (swap, restore) = intents(active, &peer_source());
-    run(&executor, reconfigure(swap)).await;
-    effects(&executor);
-    run(&executor, reconfigure(restore.clone())).await;
-    run(&executor, cancelled(&effects(&executor), 0)).await;
-    assert!(effects(&executor).is_empty());
+    if !missed {
+        run(&executor, reconfigure(swap)).await;
+        effects(&executor);
+        run(&executor, reconfigure(restore.clone())).await;
+        run(&executor, cancelled(&effects(&executor), 0)).await;
+        assert!(effects(&executor).is_empty());
+    }
     run(&executor, reconfigure(restore.clone())).await;
     let catchup = configured(&effects(&executor));
     assert_eq!((catchup.local.first_lsn, catchup.local.last_lsn), (-1, -1));
@@ -211,6 +309,165 @@ async fn cancelled_return_keeps_history_and_waits_for_the_up_secondary_before_en
     ));
     assert_eq!(state(&executor).primary_deactivation, Some(history));
     finish(&store, &executor).await;
+}
+
+#[tokio::test]
+async fn failed_redirect_requires_fresh_progress_even_if_the_local_role_is_primary() {
+    for query_stage in ["not sent", "pending", "replied"] {
+        let (store, executor, hooks) = setup(WAIT).await;
+        let active = built_three_idles(&executor).await;
+        complete_primary_activation(&executor, &active).await;
+        let (swap, restore) = intents(active, &peer_source());
+        run(&executor, reconfigure(swap.clone())).await;
+        let mut demote = configured(&effects(&executor));
+        demote.local.first_lsn = 1;
+        demote.local.last_lsn = 2;
+        demote.local.service_endpoint.clear();
+        run(&executor, Command::CompleteConfiguration(Box::new(demote))).await;
+        effects(&executor);
+        run(&executor, reconfigure(restore.clone())).await;
+        let local = status_completion(&effects(&executor));
+        let selected = restore
+            .replicas
+            .0
+            .iter()
+            .find(|r| r.up && r.current_role == Secondary)
+            .unwrap();
+        let history = |epoch| ReplicaDeactivationInfo {
+            epoch,
+            catchup_lsn: 0,
+        };
+        assert_eq!(
+            run(
+                &executor,
+                failover_progress(&restore, selected, history(restore.unit.current), 11)
+            )
+            .await,
+            Disposition::IgnoredStale
+        );
+        run(
+            &executor,
+            failover_progress(&restore, selected, history(swap.unit.current), 11),
+        )
+        .await;
+        effects(&executor);
+        run(&executor, Command::CompleteStatus(Box::new(local))).await;
+        let change = effects(&executor);
+        assert!(
+            matches!(change.as_slice(), [Effect::ChangeConfiguration(body)]
+            if body.replicas.0.iter().any(|r| r.node == selected.node && r.last_lsn == 11))
+        );
+        let redirected = state(&executor);
+        assert_eq!(redirected.body.replica.current_role, Primary);
+        assert!(redirected.body.replica.service_endpoint.is_empty());
+        let mut unit = restore.unit.clone();
+        unit.current.configuration += 0x1_0000_0001;
+        let query = |source| Command::GetLsn {
+            source,
+            generation: generation_header(7),
+            body: Box::new(GetLsn {
+                unit: unit.clone(),
+                service: restore.service.clone(),
+                replica: Replica {
+                    node: admission().local_node,
+                    id: redirected.body.replica.id,
+                    instance: redirected.body.replica.instance,
+                    ..Default::default()
+                },
+            }),
+        };
+        assert!(executor
+            .submit(query(peer_source()))
+            .unwrap()
+            .wait(WAIT)
+            .await
+            .is_err());
+        assert_eq!(state(&executor), redirected);
+        let delayed = if query_stage == "not sent" {
+            None
+        } else {
+            run(&executor, query(selected.node.clone())).await;
+            let status = status_completion(&effects(&executor));
+            assert_eq!(status.unit, unit);
+            if query_stage == "replied" {
+                run(&executor, Command::CompleteStatus(Box::new(status.clone()))).await;
+                let reply = effects(&executor);
+                assert!(
+                    matches!(reply.as_slice(), [Effect::PeerGetLsnReply { target, .. }] if *target == selected.node)
+                );
+                run(&executor, query(selected.node.clone())).await;
+                assert_eq!(effects(&executor), reply);
+            }
+            Some(status)
+        };
+        let mut next = restore.clone();
+        next.unit.current.configuration += 2 * 0x1_0000_0001;
+        let failed = next
+            .replicas
+            .0
+            .iter_mut()
+            .find(|r| r.node == selected.node)
+            .unwrap();
+        failed.up = false;
+        failed.state = NativeReplicaState::Dropped;
+        let before = state(&executor);
+        let mut wrong = next.clone();
+        wrong
+            .replicas
+            .0
+            .iter_mut()
+            .find(|r| r.node == selected.node)
+            .unwrap()
+            .instance += 1;
+        assert!(executor
+            .submit(reconfigure(wrong))
+            .unwrap()
+            .wait(WAIT)
+            .await
+            .is_err());
+        assert_eq!(state(&executor), before);
+        let (entered, release) = hooks.pause(true);
+        let ticket = executor.submit(reconfigure(next.clone())).unwrap();
+        entered.await.unwrap();
+        assert!(effects(&executor).is_empty());
+        release.send(()).unwrap();
+        assert!(matches!(ticket.wait(WAIT).await, Err(Failure::Store(_))));
+        assert_eq!(state(&executor), before);
+        run(&executor, reconfigure(next.clone())).await;
+        let work = effects(&executor);
+        let fresh = status_completion(&work);
+        assert_eq!(fresh.unit, next.unit);
+        assert_eq!(work.len(), 1);
+        assert!(state(&executor).progress_query.is_none());
+        if let Some(status) = delayed {
+            assert_eq!(
+                run(&executor, Command::CompleteStatus(Box::new(status))).await,
+                Disposition::IgnoredStale
+            );
+        }
+        assert_eq!(
+            run(&executor, query(selected.node.clone())).await,
+            Disposition::IgnoredStale
+        );
+        run(&executor, Command::CompleteStatus(Box::new(fresh))).await;
+        assert!(effects(&executor).is_empty());
+        assert_eq!(
+            state(&executor).swap.as_ref().unwrap().stage,
+            SwapStage::GetLsn
+        );
+        next.replicas
+            .0
+            .iter_mut()
+            .find(|r| r.node == peer_source())
+            .unwrap()
+            .state = NativeReplicaState::Dropped;
+        run(&executor, reconfigure(next.clone())).await;
+        assert!(
+            matches!(effects(&executor).as_slice(), [Effect::DataLossReport(report)]
+            if report.unit == next.unit && report.replicas.0.len() == 3)
+        );
+        finish(&store, &executor).await;
+    }
 }
 
 #[tokio::test]

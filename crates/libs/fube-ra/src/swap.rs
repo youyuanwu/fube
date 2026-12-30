@@ -586,7 +586,8 @@ fn progress_query(
             }
             // CopyCCToPC preserves an existing PC, including an unfinished I/S.
             let activating = reconfiguration::pending_idle_activation(current);
-            let (membership, retain_pc) = match activating {
+            let redirected = abort_demote::redirected_query(current, source, &request);
+            let (membership, retain_pc) = match activating.or(redirected) {
                 Some(pending) => (pending, true),
                 None => failover_membership(current, &request.unit)?,
             };
@@ -599,7 +600,8 @@ fn progress_query(
                 && abort_demote::survivor_epoch(membership, &request.unit);
             if (!returning && candidate.current_role != NativeReplicaRole::Secondary)
                 || (activating.is_some() && candidate.previous_role != NativeReplicaRole::Secondary)
-                || current.body.replica.current_role != NativeReplicaRole::Secondary
+                || (redirected.is_none()
+                    && current.body.replica.current_role != NativeReplicaRole::Secondary)
                 || request.replica.node != admission.local_node
                 || request.replica.id != current.body.replica.id
                 || request.replica.instance != current.body.replica.instance
@@ -608,7 +610,8 @@ fn progress_query(
                 || request.unit.consistency != membership.unit.consistency
                 || request.unit.target != membership.unit.target
                 || request.unit.minimum != membership.unit.minimum
-                || !(failover_epoch(&request.unit, membership, retain_pc, false)
+                || !(redirected.is_some()
+                    || failover_epoch(&request.unit, membership, retain_pc, false)
                     || (!retain_pc
                         && !returning
                         && data_loss::refresh_query(current, membership, source, &request))
@@ -1394,11 +1397,7 @@ fn advance_get_lsn(state: &mut EntityState, config: &NativeConfig) -> Result<()>
         )
         .collect();
     if progress.iter().any(|(r, h)| {
-        r.first_lsn < 0
-            || r.last_lsn < 0
-            || h.catchup_lsn < 0
-            || h.epoch.data_loss != swap.body.unit.previous.data_loss
-            || swap.body.unit.previous.older_than(h.epoch)
+        r.first_lsn < 0 || r.last_lsn < 0 || h.catchup_lsn < 0 || !swap.accepts_history(h.epoch)
     }) {
         return Err(Failure::Admission("invalid no-data-loss progress/history"));
     }
@@ -1473,7 +1472,7 @@ fn advance_get_lsn(state: &mut EntityState, config: &NativeConfig) -> Result<()>
         swap.change = Some(change);
         swap.stage = SwapStage::ChangeConfiguration;
         let active = if swap.is_primary_return() {
-            &swap.intent
+            &swap.body
         } else {
             &state
                 .reconfiguration
@@ -1747,6 +1746,9 @@ pub(super) fn transition(
                     disposition: Disposition::Applied,
                 });
             }
+            if abort_demote::primary_return(&body.configuration) {
+                return abort_demote::resume_primary(current, &body, from_fm);
+            }
             let failover = is_failover(&body.configuration);
             if failover {
                 validate_failover(&body.configuration, current)?;
@@ -1956,8 +1958,7 @@ pub(super) fn transition(
                 || !same_replica(remote, expected)
                 || remote.first_lsn < 0
                 || remote.last_lsn < 0
-                || body.deactivation.epoch.data_loss != swap.body.unit.previous.data_loss
-                || swap.body.unit.previous.older_than(body.deactivation.epoch)
+                || !swap.accepts_history(body.deactivation.epoch)
                 || body.deactivation.catchup_lsn < 0
             {
                 return stale();
@@ -2005,7 +2006,7 @@ pub(super) fn transition(
                 state.swap.as_mut().expect("swap").refresh_pending = false;
                 return Ok(lifecycle::changed(state, vec![], false));
             }
-            let cancelled_return = swap.is_primary_return() && !swap.failover;
+            let unchanged_primary = swap.is_primary_return() && !swap.failover;
             if (body.local.current_role == NativeReplicaRole::Primary
                 && body.local.service_endpoint.is_empty())
                 || (body.local.current_role == NativeReplicaRole::Secondary
@@ -2018,7 +2019,7 @@ pub(super) fn transition(
             }
             if swap.stage == SwapStage::Catchup
                 && !changed
-                && !cancelled_return
+                && !unchanged_primary
                 && swap
                     .local_progress
                     .as_ref()
@@ -2063,7 +2064,7 @@ pub(super) fn transition(
                             .map(|r| r.node.clone())
                             .collect();
                     }
-                    if swap.failover || cancelled_return {
+                    if swap.failover || unchanged_primary {
                         s.stage = SwapStage::Deactivate;
                         finish_deactivation(s);
                     } else {

@@ -53,7 +53,8 @@ pub(super) fn apply_losses(
 ) -> Result<bool> {
     let swap = state.swap.as_mut().expect("failover");
     let updates = losses(&swap.intent, incoming)?;
-    let ordinary = is_failover(&swap.intent)
+    let ordinary = (is_failover(&swap.intent)
+        || (swap.stage == SwapStage::GetLsn && swap.is_primary_return()))
         && swap.intent.unit.current.data_loss == swap.intent.unit.previous.data_loss
         && state.body.replica.current_role == NativeReplicaRole::Primary;
     if ordinary && swap.stage == SwapStage::Complete {
