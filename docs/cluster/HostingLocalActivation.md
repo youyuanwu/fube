@@ -325,6 +325,13 @@ ordinary-FM inventory. This checks the local host registration and binds
 one route. It does not restore an IPC session, promote a Primary or resume
 replication. The supervising processes must survive both app-host losses.
 
+[R8h](RustRaPort.md#r8h-live-pair-progress) requires an explicit FM
+reconfiguration at the bound generation. Both StandBy hosts sample
+progress without updating the runtime epoch. If the original Primary is
+selected, RAP can change its role while writes remain
+`ReconfigurationPending`: the peer still needs a rebuild for quorum.
+The local role callback is not a successful FM reply.
+
 ### FM-authorized fresh Primary
 
 `Profile::VolatileStatefulFmPrimary` separately admits the same strict volatile

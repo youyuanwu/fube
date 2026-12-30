@@ -74,6 +74,11 @@ app-host replacement. [R8g](RustRaPort.md#r8g-configured-pair-app-host-crashes)
 applies this separately to both members of a stable 2/1 pair. The fixture
 uses ordinary-FM LFUM evidence for local peer binding, not a new peer
 message or deployed persisted startup.
+[R8h](RustRaPort.md#r8h-live-pair-progress) uses the existing FM
+`DoReconfiguration`, peer `GetLSN`/`GetLSNReply` and local
+`ReplicatorGetStatus` contracts. The committed decision emits either
+`ChangeConfiguration` or concurrent Phase 2 catch-up and `CreateReplica`,
+not a final `DoReconfigurationReply`.
 The [same-Primary configuration increment](MinimalFmCluster.md#same-primary-active-configuration-stage-5-increment)
 adds DoReconfiguration/Reply and peer Activate/Reply, including inherited
 configuration bodies, exact actors/generation/priority and action dispatch.

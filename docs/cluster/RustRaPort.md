@@ -1868,7 +1868,7 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 | R5. Survivor loss during rebuild | [R5ap](#r5ap-survivor-loss-before-explicit-rebuild) rejects a new rebuild without undoing rejoin. [R5aq](#r5aq-survivor-loss-during-idle-copy) stops build retries and rejects late copy success. [R5ar](#r5ar-survivor-loss-before-build-reply-acceptance) rechecks both apps before accepting the Ready Idle. [R5as](#r5as-survivor-loss-after-ready-idle-acceptance) preserves the Ready Idle without starting membership admission. [R5at](#r5at-survivor-loss-before-admission-send) withholds the queued send without rolling back the committed epoch. [R5au](#r5au-survivor-loss-during-admission-catch-up) and [R5av](#r5av-survivor-loss-during-admission-deactivation) cover catch-up and deactivation. [R5aw](#r5aw-survivor-loss-during-admission-activation) and [R5ax](#r5ax-survivor-loss-during-the-final-runtime-update) cover activation and the final runtime update. [R5ay](#r5ay-survivor-loss-before-admission-reply-acceptance) checks live owners at FM reply acceptance. | Complete for the embedded volatile profile. Both survivors must remain live through FM acceptance. |
 | R6. Remaining RA dependencies | [R6a](#r6a-independent-fm-and-fmm-generations) separates generations and LFUM uploads. [R6b](#r6b-independent-node-registration-and-initial-uploads) separates startup readiness. [R6c](#r6c-remote-fm-service-epoch-check) checks remote FM epochs. [R6d](#r6d-live-manager-routing) binds live manager links. [R6e](#r6e-application-and-fabric-upgrades) covers upgrades and cancellation, [R6f](#r6f-partition-notifications-and-servicebusy) partition status, [R6g](#r6g-client-queries-and-faults) client operations and [R6h](#r6h-health-and-resource-reporting) reporting. | Complete for the bounded RA endpoints. Deployment adapters, persisted service execution and native handler/interoperability qualification are separate gates. |
 | R7. Persisted lifecycle | [R7a restart](#r7a-persisted-singleton-restart) and [R7b StandBy promotion](#r7b-persisted-standby-primary-promotion) extend the singleton store model. [R7c rebuild](#r7c-persisted-idle-and-secondary-rebuild) and [R7d activation](#r7d-persisted-secondary-activation) cover a 2/1 destination. [R7e build](#r7e-persisted-primary-idle-build) and [R7f removal](#r7f-persisted-primary-idle-removal) cover its Primary. [R7g admission](#r7g-persisted-secondary-admission) joins them. [R7h recovery](#r7h-persisted-pair-recovery) and [R7i redirect](#r7i-persisted-candidate-redirect) reconfigure a reopened pair. [R7j](#r7j-interrupted-pair-recovery) through [R7m](#r7m-repeated-redirects-and-recovery) cover interrupted and repeated rounds. | [Complete for the bounded RA/store model](#r7n-model-qualification). |
-| R8. Live persisted execution | [R8a](#r8a-fresh-local-persisted-primary) opens a fresh local persisted Primary. [R8b](#r8b-live-persisted-restart) reopens it as StandBy. [R8c](#r8c-live-singleton-promotion) promotes it on explicit FM intent. [R8d](#r8d-live-persisted-idle-build) copies to an Idle. [R8e](#r8e-live-secondary-admission) activates it and replicates new writes. [R8f](#r8f-singleton-app-host-crash) recovers a singleton after app-host loss. [R8g](#r8g-configured-pair-app-host-crashes) reopens both members of a stable pair. | Reconfiguring the reopened pair and independent Node process loss remain unqualified. |
+| R8. Live persisted execution | [R8a](#r8a-fresh-local-persisted-primary) opens a fresh local persisted Primary. [R8b](#r8b-live-persisted-restart) reopens it as StandBy. [R8c](#r8c-live-singleton-promotion) promotes it on explicit FM intent. [R8d](#r8d-live-persisted-idle-build) copies to an Idle. [R8e](#r8e-live-secondary-admission) activates it and replicates new writes. [R8f](#r8f-singleton-app-host-crash) recovers a singleton after app-host loss. [R8g](#r8g-configured-pair-app-host-crashes) reopens both members of a stable pair. [R8h](#r8h-live-pair-progress) compares both replicas' progress. | Rebuilding the pair during catch-up and independent Node process loss remain unqualified. |
 
 For each increment, port native state-machine cases with the same starting
 state, inputs, timers, committed state and outgoing actions. Use a scripted
@@ -3322,9 +3322,44 @@ local composition, not an RA-to-RA LFUM message. Binding neither rewrites
 CC nor initiates a build. Singleton promotion remains invalid, and both
 hosts deny client reads and writes.
 
-**Next, R8h:** execute the [R7h](#r7h-persisted-pair-recovery) progress
-round on explicit FM `DoReconfiguration` for the reopened pair. Require
-fresh local RAP status and peer `GetLSN` before catch-up or redirection.
+#### R8h. Live pair progress
+
+The [live executor](../../crates/libs/fube-ra/src/live_recovery.rs) retains
+the bound StandBy description separately from the saved CC. Only ordinary
+FM `DoReconfiguration` for the two fresh P/P and S/S InBuild lifetimes,
+the last CC as PC, and one Primary epoch increment without data loss starts
+the round. The binding is scoped to the local replica instance and FM
+generation. Neither FM nor LFUM supplies progress.
+
+1. The candidate commits the proposed configuration before querying RAP
+   with `ReplicatorGetStatus`. As in [R7h](#r7h-persisted-pair-recovery),
+   the fixture serializes that status and the identity-only peer `GetLSN`.
+2. The destination commits the epoch and peer incarnation before its own
+   RAP status query. It returns progress and its deactivation history.
+   A repeated `GetLSN` replays the answer without resampling the log.
+3. Require the exact peer, epoch and history and both last LSNs at or above
+   the catch-up floor. Commit the decision before releasing either the
+   `ChangeConfiguration` redirect (only the ahead peer's progress) or
+   the Phase 2 work. A redirect is not permission to promote the peer.
+
+**Phase 2 cannot serialize rebuild behind catch-up.** The scripted R7h
+model supplies a successful catch-up completion before `CreateReplica`.
+In a real 2/1 pair, the InBuild Secondary counts toward the write quorum
+but cannot vote yet. OpenSF `ra/FailoverUnit.cpp:2272-2300,2437-2489,3667-3740`
+resends replica lifecycle work alongside `UpdateConfiguration(CATCH_UP)`.
+The live candidate therefore issues both that RAP update and S/S
+`CreateReplica` with the **existing** deactivation history. It does not
+publish a new catch-up LSN, finish reconfiguration or grant writes.
+
+The [process cases](../../crates/samples/rust-txn-app/tests/persisted_singleton/crash.rs)
+exercise both real status calls, stale history rejection and lost-answer
+replay. Actual recovered progress reaches Phase 2 with writes pending.
+A separate case scripts a higher last LSN in the peer reply to check
+redirect and exact FM retry, not divergent KTL logs.
+
+**Next, R8i:** accept the recovery `CreateReplica` on the reopened
+Secondary, build it as Idle and refresh the configuration while the
+original catch-up waits. Do not reduce quorum or infer activation from copy.
 
 #### Action inventory and ownership
 

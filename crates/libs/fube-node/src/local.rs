@@ -1799,7 +1799,16 @@ impl Node {
         source: &NodeInstance,
         generation: &GenerationHeader,
     ) -> Result<u64> {
-        if !(self.peer_profile() || self.fm_primary_profile())
+        if self.persisted_pair() {
+            if !self.live.load(Ordering::SeqCst)
+                || generation.for_fm_replica
+                || generation.number != self.generation_state().receive
+                || !self.ra.is_peer(source)
+                || !self.ra.accepts_pair_query(&body)
+            {
+                return Err(Error::Unsupported);
+            }
+        } else if !(self.peer_profile() || self.fm_primary_profile())
             || !self.ra.is_peer(source)
             || generation.for_fm_replica
             || self
@@ -1828,7 +1837,20 @@ impl Node {
         source: &NodeInstance,
         generation: &GenerationHeader,
     ) -> Result<u64> {
-        if !self.ra.is_peer(source)
+        if self.persisted_pair() {
+            let snapshot = self.snapshot(body.replica.unit.id.guid.0);
+            if !self.live.load(Ordering::SeqCst)
+                || generation.for_fm_replica
+                || generation.number != self.generation_state().receive
+                || !self.ra.is_peer(source)
+                || snapshot.fenced
+                || snapshot
+                    .committed
+                    .is_none_or(|s| !s.owns_pair_progress(&generation.number))
+            {
+                return Err(Error::Unsupported);
+            }
+        } else if !self.ra.is_peer(source)
             || generation.for_fm_replica
             || self
                 .ra
@@ -1871,9 +1893,9 @@ impl Node {
                 || !self.ra.consumer_lifetime().is_accepting()
                 || generation.number != self.ra.generation_state().receive
                 || snapshot.fenced
-                || snapshot
-                    .committed
-                    .is_none_or(|s| !s.accepts_persisted_promotion(&body))
+                || snapshot.committed.is_none_or(|s| {
+                    !s.accepts_persisted_promotion(&body) && !self.ra.accepts_pair_recovery(&body)
+                })
                 || to_vec(&body).map_err(|_| Error::Protocol)?.len() > ADD_BODY
             {
                 return Err(Error::Unsupported);
@@ -2691,7 +2713,9 @@ impl Node {
                         Work::Configured(..) | Work::Reconfigure(..) => {
                             self.activation.profile().persisted()
                         }
-                        Work::Activate(..)
+                        Work::GetLsn(..)
+                        | Work::GetLsnReply(..)
+                        | Work::Activate(..)
                         | Work::Activated(..)
                         | Work::AddReplica(..)
                         | Work::PeerCreate(..)
@@ -2996,6 +3020,7 @@ impl Node {
                     if matches!(state.phase, ra::Phase::Opening | ra::Phase::Closing) {
                         self.retry(unit)?;
                     } else if state.swap.as_ref().is_some_and(|s| s.stage.retry_pending())
+                        || state.pair_recovery_stage().is_some()
                         || state.reconfiguration.as_ref().is_some_and(|config| {
                             config.request.unit.current == state.body.unit.current
                                 && config.stage != ra::ConfigurationStage::Complete

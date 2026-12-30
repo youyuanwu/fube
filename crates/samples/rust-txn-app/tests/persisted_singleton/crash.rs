@@ -389,6 +389,7 @@ pub(super) async fn recover_pair(
     secondary: Member<'_>,
     id: ra::EntityId,
     commit: i64,
+    redirect: bool,
 ) {
     let previous = primary.0.snapshot(id).committed.unwrap();
     let history = previous.primary_deactivation.unwrap();
@@ -437,21 +438,249 @@ pub(super) async fn recover_pair(
     member.state = NativeReplicaState::InBuild;
     config.replicas.0.push(member);
     assert!(p
-        .reconfigure_from_fm(promotion, &session.source, &header)
+        .reconfigure_from_fm(promotion.clone(), &session.source, &header)
         .is_err());
-    for (node, store, address) in [(&mut p, p_store, p_address), (&mut s, s_store, s_address)] {
+    for (node, address) in [(&mut p, &p_address), (&mut s, &s_address)] {
         let state = node.snapshot(id).committed.unwrap();
         assert_eq!(state.primary_deactivation, Some(history));
         assert_eq!(state.body.unit, previous.body.unit);
         assert!(state.reconfiguration.is_none() && state.remote_idles.is_empty());
-        response(&address, "GET", "service", 503).await;
-        response(&address, "POST", "large/10", 503).await;
-        node.close(state.body.unit.id.clone(), ra::CloseMode::Close)
-            .unwrap();
-        drive_until(node, |n| {
-            n.snapshot(id).committed.is_some_and(|s| s.down_standby())
+        response(address, "GET", "service", 503).await;
+        response(address, "POST", "large/10", 503).await;
+    }
+    progress(&mut p, &mut s, promotion, &header, commit, redirect).await;
+    if !redirect {
+        drive_until(&mut p, |n| {
+            n.activation()
+                .logs()
+                .iter()
+                .any(|line| line.contains("role=Primary"))
         })
         .await;
+    }
+    let info = request(&p_address, "GET", "diagnostics").await;
+    assert_eq!(
+        info["access"][1],
+        if redirect {
+            "NotPrimary"
+        } else {
+            "ReconfigurationPending"
+        },
+        "{info}"
+    );
+    for (node, store, address) in [(&mut p, p_store, p_address), (&mut s, s_store, s_address)] {
+        response(&address, "POST", "large/10", 503).await;
+        node.close(previous.body.unit.id.clone(), ra::CloseMode::Close)
+            .unwrap();
+        // The first Close cancels an outstanding RAP catch-up. Retry after
+        // the original action drains instead of waiting for the 15s timer.
+        let until = Instant::now() + WAIT;
+        while !node.snapshot(id).committed.unwrap().down_standby() {
+            drive_until(node, Node::execution_quiescent).await;
+            if node.snapshot(id).committed.unwrap().phase == ra::Phase::Closing {
+                assert!(Instant::now() < until);
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                node.retry(previous.body.unit.id.clone()).unwrap();
+            }
+        }
         retire(node, &store).await;
+    }
+}
+
+async fn progress(
+    p: &mut Node,
+    s: &mut Node,
+    mut request: DoReconfiguration,
+    header: &GenerationHeader,
+    commit: i64,
+    redirect: bool,
+) {
+    use fube_node::control::ingress::{Ingress, Placement};
+    let config = &mut request.configuration;
+    let id = config.unit.id.guid.0;
+    let mut secondary = s.snapshot(id).committed.unwrap().body.replica.clone();
+    secondary.previous_role = NativeReplicaRole::Secondary;
+    secondary.state = NativeReplicaState::InBuild;
+    config.replicas.0.push(secondary);
+    for r in &mut config.replicas.0 {
+        r.replication_endpoint.clear();
+    }
+    let placement = |r: &Replica| Placement {
+        node: r.node.clone(),
+        replica: r.id,
+        incarnation: r.instance,
+    };
+    let [a, b] = config.replicas.0.as_slice() else {
+        unreachable!()
+    };
+    let fm = p.fm_session().source;
+    let ingress = |local, remote, primary| {
+        Ingress::new(
+            pair::PROFILE,
+            primary,
+            config.unit.id.clone(),
+            fm.clone(),
+            placement(local),
+            vec![placement(remote)],
+        )
+        .unwrap()
+    };
+    let from_s = ingress(a, b, true);
+    let from_p = ingress(b, a, false);
+    let (p_node, s_node) = (a.node.clone(), b.node.clone());
+    let unit = config.unit.clone();
+    let mut stale = request.clone();
+    stale.configuration.replicas.0[1].instance -= 1;
+    assert!(p.reconfigure_from_fm(stale, &fm, header).is_err());
+    let message = do_reconfiguration_message(&request, header).unwrap();
+    from_s.fm(p, &message, false).unwrap();
+    let until = Instant::now() + WAIT;
+    let mut steps = vec![];
+    let mut change = None;
+    let mut query = None;
+    let mut answer = None;
+    loop {
+        for node in [&mut *p, &mut *s] {
+            node.drive()
+                .unwrap_or_else(|e| panic!("{e:?}: {:?}", node.activation().logs()));
+            for receipt in node.take_command_receipts() {
+                receipt.result.unwrap();
+            }
+        }
+        for receipt in p.take_effect_receipts() {
+            match receipt.dispatch.effect {
+                ra::Effect::QueryReplicaStatus { body, .. } => {
+                    assert_eq!(body.unit, unit);
+                    assert_eq!(body.replica.state, NativeReplicaState::StandBy);
+                    steps.push("status");
+                }
+                ra::Effect::PeerGetLsn { target, body } => {
+                    assert_eq!(target, s_node);
+                    assert_eq!(body.unit, unit);
+                    let mut wrong = (*body).clone();
+                    wrong.replica.instance -= 1;
+                    assert!(s.get_lsn_from_peer(wrong, &p_node, header).is_err());
+                    let frame = get_lsn_message(&body, header).unwrap();
+                    from_p.peer(s, &p_node, &frame, false).unwrap().unwrap();
+                    query = Some(frame);
+                    steps.push("query");
+                }
+                ra::Effect::UpdateConfiguration {
+                    body, local, flags, ..
+                } => {
+                    assert!(!redirect);
+                    assert_eq!(flags, NativeProxyFlags::CATCH_UP);
+                    assert!(local.last_lsn >= commit);
+                    assert!(body
+                        .replicas
+                        .0
+                        .iter()
+                        .all(|r| r.state == NativeReplicaState::InBuild));
+                    steps.push("catchup");
+                }
+                ra::Effect::PeerCreateReplica { target, body } => {
+                    assert_eq!(
+                        steps,
+                        ["status", "query", "peer-status", "progress", "catchup"]
+                    );
+                    assert_eq!(target, s_node);
+                    assert_eq!(body.replica.0.unit, unit);
+                    assert_eq!(
+                        body.replica.0.replica.current_role,
+                        NativeReplicaRole::Secondary
+                    );
+                    let state = p.snapshot(id).committed.unwrap();
+                    assert_eq!(
+                        Some((body.deactivation.epoch, body.deactivation.catchup_lsn)),
+                        state.primary_deactivation
+                    );
+                    assert!(state.intermediate_configuration.is_none());
+                    assert!(state.body.replica.service_endpoint.is_empty());
+                    return;
+                }
+                ra::Effect::ChangeConfiguration(body) => {
+                    assert!(redirect);
+                    assert_eq!(steps, ["status", "query", "peer-status", "progress"]);
+                    assert_eq!(body.unit, unit);
+                    let [local, peer] = body.replicas.0.as_slice() else {
+                        unreachable!()
+                    };
+                    assert_eq!((local.first_lsn, local.last_lsn), (-1, -1));
+                    assert_eq!(peer.last_lsn, commit + 1000);
+                    assert_eq!(peer.node, s_node);
+                    assert!(body
+                        .replicas
+                        .0
+                        .iter()
+                        .all(|r| r.previous_role == NativeReplicaRole::None));
+                    if let Some(original) = change {
+                        assert_eq!(original, body);
+                        return;
+                    }
+                    change = Some(body);
+                    // A previously delayed progress reply cannot revive Phase 1.
+                    let late = get_lsn_reply_message(answer.as_deref().unwrap(), header).unwrap();
+                    from_s.peer(p, &s_node, &late, false).unwrap().unwrap();
+                    from_s.fm(p, &message, false).unwrap();
+                }
+                ra::Effect::DoReconfigurationReply(_) | ra::Effect::BuildIdle { .. } => {
+                    panic!("unexpected pair decision")
+                }
+                _ => {}
+            }
+        }
+        for receipt in s.take_effect_receipts() {
+            match receipt.dispatch.effect {
+                ra::Effect::QueryReplicaStatus { body, .. } => {
+                    assert_eq!(body.unit, unit);
+                    assert_eq!(body.replica.state, NativeReplicaState::StandBy);
+                    steps.push("peer-status");
+                }
+                ra::Effect::PeerGetLsnReply { target, mut body } => {
+                    assert_eq!(target, p_node);
+                    assert_eq!(body.replica.unit, unit);
+                    assert!(body.replica.replica.last_lsn >= commit);
+                    if answer.is_none() {
+                        let mut wrong = (*body).clone();
+                        wrong.deactivation.catchup_lsn += 1;
+                        let token = p.get_lsn_reply_from_peer(wrong, &s_node, header).unwrap();
+                        loop {
+                            p.drive().unwrap();
+                            assert!(p.take_effect_receipts().is_empty());
+                            if let Some(receipt) = p.take_command_receipts().pop() {
+                                assert_eq!(receipt.id, token);
+                                assert!(matches!(receipt.result, Err(ra::Failure::Admission(_))));
+                                break;
+                            }
+                            assert!(Instant::now() < until);
+                            tokio::time::sleep(Duration::from_millis(2)).await;
+                        }
+                        // A lost answer replays the frozen result, not another RAP query.
+                        answer = Some(body);
+                        from_p
+                            .peer(s, &p_node, query.as_ref().unwrap(), false)
+                            .unwrap()
+                            .unwrap();
+                        continue;
+                    }
+                    assert_eq!(answer.as_ref(), Some(&body));
+                    if redirect {
+                        // Script only the peer's wire answer, not the actual KTL tail.
+                        body.replica.replica.last_lsn = commit + 1000;
+                    }
+                    let frame = get_lsn_reply_message(&body, header).unwrap();
+                    from_s.peer(p, &s_node, &frame, false).unwrap().unwrap();
+                    steps.push("progress");
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            Instant::now() < until,
+            "{steps:?}: {:?} {:?}",
+            p.activation().logs(),
+            s.activation().logs()
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
     }
 }

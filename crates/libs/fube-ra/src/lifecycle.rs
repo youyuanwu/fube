@@ -209,6 +209,7 @@ pub(super) fn closed_state(body: AddInstance, deleted: bool) -> EntityState {
         fm_primary: body.service.stateful,
         recovered_secondary: None,
         primary_deactivation: body.service.stateful.then_some((Epoch::default(), -2)),
+        pair_recovery: None,
         body: Arc::new(body),
         peer_creation: None,
         remote_idles: vec![],
@@ -324,6 +325,7 @@ pub(super) fn standby_replica(state: &EntityState) -> Replica {
 // Retain committed PC/IC/CC, but never carry live addresses or progress into
 // another runtime lifetime. Unconfigured remote Idles have no membership.
 fn retire_persisted_runtime(state: &mut EntityState) {
+    state.pair_recovery = None;
     state.reconfiguration = None;
     if state.phase == Phase::Closed || state.persisted_membership().is_none() {
         state.configuration = None;
@@ -577,6 +579,7 @@ fn start_close_inner(
     }
     state.phase = Phase::Closing;
     state.remote_idles.clear();
+    state.pair_recovery = None;
     state.progress_query = None;
     state.service_description_pending = false;
     state.close_mode = Some(mode);
@@ -749,6 +752,7 @@ pub(super) fn restart(current: &EntityState, token: u64) -> Result<Transition> {
     let mut state = current.clone();
     state.phase = Phase::Closing;
     state.close_mode = Some(CloseMode::Restart);
+    state.pair_recovery = None;
     state.remote_idles.clear();
     state.reconfiguration = None;
     state.role_failures = 0;

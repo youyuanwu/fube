@@ -63,8 +63,8 @@ fn matches_recovered_member(saved: &Replica, peer: &Replica) -> bool {
 
 impl Executor {
     /// Trusted composition supplies the authenticated source separately from
-    /// its ordinary-FM inventory. This binds only the local Node route, never
-    /// the peer's endpoint, progress, or a new configuration.
+    /// its ordinary-FM inventory. Retain the exact lifetime for fresh control,
+    /// without publishing it as membership or supplying any progress.
     pub fn bind_persisted_recovery_peer(
         &self,
         source: &NodeInstance,
@@ -109,6 +109,11 @@ impl Executor {
         {
             return Err(Failure::Admission("inconsistent persisted recovery pair"));
         }
+        view.recovery_peer = Some(PairBinding {
+            local_instance: local.instance,
+            peer: peer.description.clone(),
+            generation: inventory.generation.clone(),
+        });
         view.peers.push(source.clone());
         Ok(())
     }
@@ -243,7 +248,6 @@ pub(super) fn start(
     request: &DoReconfiguration,
     limit: usize,
 ) -> Result<Disposition> {
-    let config = &request.configuration;
     let (mut peer, echo) = if let Some(peer) = ft.primary.peer.as_deref() {
         (peer.clone(), None)
     } else {
@@ -256,6 +260,27 @@ pub(super) fn start(
     };
     let mut member = ft.membership.clone().expect("recovered pair");
     let mut body = ft.body.clone();
+    if ft.primary.stage != Stage::StandBy {
+        return Err(Failure::Admission("unexpected StandBy recovery membership"));
+    }
+    prepare(&mut body, &mut member, &mut peer, echo, request)?;
+    member.unconfirmed_peer = ft.primary.older_peer_history.clone();
+    member.check_size(&body, limit)?;
+    ft.primary.peer = Some(Box::new(peer));
+    ft.rebuild = None;
+    ft.primary.intent = Some(Box::new(request.clone()));
+    ft.primary.propose(Stage::Status, body, Some(member));
+    Ok(Disposition::Applied)
+}
+
+pub(in crate::entity::replica_upload::standby) fn prepare(
+    body: &mut AddInstance,
+    member: &mut Membership,
+    peer: &mut Replica,
+    echo: Option<&Replica>,
+    request: &DoReconfiguration,
+) -> Result<()> {
+    let config = &request.configuration;
     let retain_pc = peer.previous_role != NativeReplicaRole::None || echo.is_some();
     if !retain_pc {
         body.replica.previous_role = Primary;
@@ -265,11 +290,11 @@ pub(super) fn start(
         peer.previous_role = member.remote.previous_role;
         peer.current_role = peer.previous_role;
     }
-    let remote = in_build(&peer, Secondary);
-    if ft.primary.stage != Stage::StandBy
-        || request.phase0_duration != i64::MAX
-        || config.unit != membership::recovery_unit(&ft.body, retain_pc)?
-        || config.service != ft.body.service
+    let remote = in_build(peer, Secondary);
+    if request.phase0_duration != i64::MAX
+        || config.replicas.0.len() != 2
+        || config.unit != membership::recovery_unit(body, retain_pc)?
+        || config.service != body.service
         || !matches_intent(config, in_build(&body.replica, Primary), echo)
         || !matches_intent(config, remote.clone(), None)
     {
@@ -278,17 +303,11 @@ pub(super) fn start(
     body.unit = config.unit.clone();
     body.replica.current_role = Primary;
     member.intermediate = Epoch::default();
-    member.unconfirmed_peer = ft.primary.older_peer_history.clone();
     member.remote = remote;
-    member.check_size(&body, limit)?;
-    ft.primary.peer = Some(Box::new(peer));
-    ft.rebuild = None;
-    ft.primary.intent = Some(Box::new(request.clone()));
-    ft.primary.propose(Stage::Status, body, Some(member));
-    Ok(Disposition::Applied)
+    Ok(())
 }
 
-pub(super) fn action(
+pub(in crate::entity::replica_upload::standby) fn action(
     stage: Stage,
     body: &AddInstance,
     member: &Membership,
@@ -339,6 +358,22 @@ pub(super) fn action(
     }
 }
 
+pub(in crate::entity::replica_upload::standby) fn status(
+    member: &Membership,
+    r: &Replica,
+) -> Result<Stage> {
+    if r.first_lsn < 0
+        || r.last_lsn < member.history.catchup_lsn
+        || !matches!(r.state, StandByState | Ready)
+    {
+        return Err(Failure::Admission("invalid recovered Primary status"));
+    }
+    Ok(Stage::GetLsn {
+        first: r.first_lsn,
+        last: r.last_lsn,
+    })
+}
+
 pub(super) fn completion(
     ft: &mut Standby,
     reply: &ConfigurationCompletion,
@@ -350,16 +385,7 @@ pub(super) fn completion(
     match ft.primary.stage {
         Stage::Status if reply.flags.is_empty() && reply.replicas.0.is_empty() => {
             if reply.error == 0 {
-                if r.first_lsn < 0
-                    || r.last_lsn < member.history.catchup_lsn
-                    || !matches!(r.state, StandByState | Ready)
-                {
-                    return Err(Failure::Admission("invalid recovered Primary status"));
-                }
-                ft.primary.stage = Stage::GetLsn {
-                    first: r.first_lsn,
-                    last: r.last_lsn,
-                };
+                ft.primary.stage = status(&member, r)?;
             }
         }
         Stage::Catchup
@@ -441,42 +467,57 @@ impl StandbyDiscovery {
         {
             return Ok(Disposition::IgnoredStale);
         }
-        let mut expected = ft.primary.peer.as_deref().expect("bound peer").clone();
-        expected.first_lsn = result.replica.first_lsn;
-        expected.last_lsn = result.replica.last_lsn;
+        let expected = ft.primary.peer.as_deref().expect("bound peer").clone();
         let mut member = ft.membership.clone().expect("recovered pair");
-        let peer_history = member.unconfirmed_peer.as_ref().unwrap_or(&member.history);
-        if result.replica != expected
-            || reply.deactivation != *peer_history
-            || expected.first_lsn < 0
-            || expected.last_lsn < peer_history.catchup_lsn
-        {
-            return Err(Failure::Admission(
-                "foreign or incomplete Secondary progress",
-            ));
-        }
         let mut body = ft.body.clone();
-        // Both status replies met their own catch-up floor. OpenSF filters
-        // older Primary epochs before comparing last LSNs.
-        let same_epoch = peer_history.epoch.primary() == member.history.epoch.primary();
-        let stage = if same_epoch && expected.last_lsn > last {
-            body.replica.current_role = body.replica.previous_role;
-            member.remote.current_role = member.remote.previous_role;
-            Stage::Redirect {
-                first: expected.first_lsn,
-                last: expected.last_lsn,
-            }
-        } else {
-            body.replica.state = InBuild;
-            body.replica.first_lsn = first;
-            body.replica.last_lsn = last;
-            Stage::Catchup
-        };
+        let stage = select(&mut body, &mut member, expected, first, last, reply)?;
         member.check_size(&body, limit)?;
         ft.primary.propose(stage, body, Some(member));
         Ok(Disposition::Applied)
     }
+}
 
+pub(in crate::entity::replica_upload::standby) fn select(
+    body: &mut AddInstance,
+    member: &mut Membership,
+    mut expected: Replica,
+    first: i64,
+    last: i64,
+    reply: &GetLsnReply,
+) -> Result<Stage> {
+    let result = &reply.replica;
+    expected.first_lsn = result.replica.first_lsn;
+    expected.last_lsn = result.replica.last_lsn;
+    let peer_history = member.unconfirmed_peer.as_ref().unwrap_or(&member.history);
+    if result.replica != expected
+        || reply.deactivation != *peer_history
+        || expected.first_lsn < 0
+        || expected.last_lsn < peer_history.catchup_lsn
+    {
+        return Err(Failure::Admission(
+            "foreign or incomplete Secondary progress",
+        ));
+    }
+    // Both status replies met their own catch-up floor. OpenSF filters
+    // older Primary epochs before comparing last LSNs.
+    let same_epoch = peer_history.epoch.primary() == member.history.epoch.primary();
+    let stage = if same_epoch && expected.last_lsn > last {
+        body.replica.current_role = body.replica.previous_role;
+        member.remote.current_role = member.remote.previous_role;
+        Stage::Redirect {
+            first: expected.first_lsn,
+            last: expected.last_lsn,
+        }
+    } else {
+        body.replica.state = InBuild;
+        body.replica.first_lsn = first;
+        body.replica.last_lsn = last;
+        Stage::Catchup
+    };
+    Ok(stage)
+}
+
+impl StandbyDiscovery {
     pub fn primary_create_reply(
         &mut self,
         source: &NodeInstance,

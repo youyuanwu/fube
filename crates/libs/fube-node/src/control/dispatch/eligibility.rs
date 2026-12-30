@@ -6,6 +6,16 @@ use fube_ra::{
 };
 
 pub(super) fn peer_obsolete(node: &Node, reply: &ra::Dispatched) -> bool {
+    if node.activation().is_persisted_successor()
+        && matches!(
+            reply.effect,
+            ra::Effect::PeerGetLsn { .. }
+                | ra::Effect::PeerGetLsnReply { .. }
+                | ra::Effect::PeerCreateReplica { .. }
+        )
+    {
+        return recovery_obsolete(node, reply);
+    }
     if let ra::Effect::PeerCreateReplica { target, body } = &reply.effect {
         if body.replica.0.service.persisted {
             let snapshot = node.snapshot(reply.entity);
@@ -205,6 +215,16 @@ pub(super) fn peer_obsolete(node: &Node, reply: &ra::Dispatched) -> bool {
     false
 }
 
+fn recovery_obsolete(node: &Node, reply: &ra::Dispatched) -> bool {
+    let snapshot = node.snapshot(reply.entity);
+    snapshot.fenced
+        || snapshot.committed.is_none_or(|state| {
+            state
+                .pair_recovery_actions(&node.generation_state().receive)
+                .is_none_or(|effects| !effects.contains(&reply.effect))
+        })
+}
+
 pub(super) fn fm_obsolete(node: &Node, reply: &ra::Dispatched) -> bool {
     if let ra::Effect::DataLossReport(body) = &reply.effect {
         let snapshot = node.snapshot(reply.entity);
@@ -260,6 +280,9 @@ pub(super) fn fm_obsolete(node: &Node, reply: &ra::Dispatched) -> bool {
         }
     }
     if let ra::Effect::ChangeConfiguration(body) = &reply.effect {
+        if body.service.persisted {
+            return recovery_obsolete(node, reply);
+        }
         let snapshot = node.snapshot(reply.entity);
         if snapshot.fenced
             || snapshot.committed.is_none_or(|s| {

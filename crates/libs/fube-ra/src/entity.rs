@@ -819,6 +819,12 @@ pub enum Phase {
     Closing = 2,
     Closed = 3,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairRecoveryStage {
+    Status,
+    GetLsn,
+    Catchup,
+}
 #[derive(Debug, Clone, PartialEq)]
 pub struct EntityState {
     pub body: Arc<AddInstance>,
@@ -832,6 +838,7 @@ pub struct EntityState {
     pub recovered_secondary: Option<SecondaryRestart>,
     /// Native FM Primary deactivation info, including the dropped tombstone sentinel.
     pub primary_deactivation: Option<(Epoch, i64)>,
+    pair_recovery: Option<Box<replica_upload::PairRecovery>>,
     /// Session-only original peer responsibility; never restored by metadata.
     pub peer_creation: Option<PeerCreation>,
     /// Session-only remote Open/build observations, never active membership.
@@ -1081,6 +1088,7 @@ struct View {
     upgrades: upgrade::Table,
     reporting: reporting::Reports,
     peers: Vec<NodeInstance>,
+    recovery_peer: Option<replica_upload::PairBinding>,
     generations: GenerationState,
     fmm_generations: GenerationState,
     generations_touched: bool,
@@ -2294,8 +2302,9 @@ fn transition(
     state: Option<&EntityState>,
     admission: &Admission,
     config: &NativeConfig,
-    peers: &[NodeInstance],
+    view: &View,
 ) -> Result<Transition> {
+    let peers = &view.peers;
     let decode_error = |_| Failure::Admission("invalid native command payload");
     let peer = peer::selected_peer(work, peers)?;
     let epoch = match &work.kind {
@@ -2374,6 +2383,9 @@ fn transition(
         return Ok(Transition::ignored(Disposition::IgnoredStale));
     }
     if let Some(current) = state.filter(|s| s.body.service.persisted) {
+        if let Some(result) = current.recover_pair(work, admission, view) {
+            return result;
+        }
         if matches!(
             work.kind,
             Kind::Activate { .. } | Kind::ActivateReply { .. }
@@ -2854,6 +2866,7 @@ fn transition(
                     primary_deactivation: (fm_primary
                         || (config.persisted_pair && peer_creation.is_none()))
                     .then_some((body.unit.current, 0)),
+                    pair_recovery: None,
                     peer_creation,
                     remote_idles: vec![],
                     reconfiguration: None,
@@ -3181,7 +3194,7 @@ async fn entity_worker(
                     committed.as_deref(),
                     &effective_admission,
                     &shared.config,
-                    &view.peers,
+                    &view,
                 )
                 .map(|mut proposal| {
                     view.upgrades.select_creation_version(&mut proposal);
@@ -3462,7 +3475,7 @@ mod tests {
                     reserved_effects: 8,
                     result,
                 };
-                let result = transition(&work, None, &admission, &config, &[]);
+                let result = transition(&work, None, &admission, &config, &View::default());
                 if matches!(mode, 4 | 5 | 7 | 8) {
                     let result = result.unwrap();
                     assert_eq!(
@@ -3483,7 +3496,7 @@ mod tests {
                 }
                 work.bytes = Box::new([]);
                 assert!(matches!(
-                    transition(&work, None, &admission, &config, &[]),
+                    transition(&work, None, &admission, &config, &View::default()),
                     Err(Failure::Admission("invalid native lifecycle payload"))
                 ));
             }
@@ -3623,9 +3636,10 @@ mod tests {
             reserved_effects: 2,
             result,
         };
-        let Update::Durable(mut state) = transition(&work, None, &admission, &config, &[])
-            .unwrap()
-            .update
+        let Update::Durable(mut state) =
+            transition(&work, None, &admission, &config, &View::default())
+                .unwrap()
+                .update
         else {
             panic!("creation");
         };
@@ -3640,7 +3654,8 @@ mod tests {
             for upgrading in [false, true] {
                 admission.node_activated = false;
                 admission.fabric_upgrading = upgrading;
-                let result = transition(&work, Some(&state), &admission, &config, &[]).unwrap();
+                let result =
+                    transition(&work, Some(&state), &admission, &config, &View::default()).unwrap();
                 assert_eq!(result.disposition, Disposition::IgnoredPending);
                 assert!(matches!(result.update, Update::None));
                 assert!(result.effects.is_empty());

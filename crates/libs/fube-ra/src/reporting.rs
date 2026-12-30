@@ -193,6 +193,8 @@ impl Reports {
         }
         let phase = if state.phase != Phase::Ready {
             None
+        } else if let Some(stage) = state.pair_recovery_stage() {
+            Some((format!("{stage:?}"), "persisted pair recovery".into()))
         } else if let Some(s) = state.swap.as_ref().filter(|s| s.stage.retry_pending()) {
             Some((
                 format!("{:?}", s.stage),

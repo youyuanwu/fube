@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 #[path = "standby.rs"]
 mod standby;
-pub(super) use standby::{admit_idle, encode_live_pair, valid_idle};
+pub(super) use standby::{admit_idle, encode_live_pair, valid_idle, PairBinding, PairRecovery};
 pub use standby::{
     ActivationWork, MixedDiscovery, StandbyBuildAction, StandbyDelete, StandbyDeleteStage,
     StandbyDiscovery, StandbyLoad, StandbyPrimaryAction, StandbyRebuildAction, StandbyRegistration,

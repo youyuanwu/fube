@@ -3,7 +3,7 @@ use super::*;
 use fubst::serde::ObjectArray;
 
 #[path = "standby_recovery.rs"]
-mod recovery;
+pub(super) mod recovery;
 
 /// Model work only. GetStatus is ReplicatorGetStatus on an open StandBy,
 /// not ReplicatorUpdateEpochAndGetStatus on an available replica.
@@ -20,8 +20,8 @@ pub enum StandbyPrimaryAction {
     Reply(Box<ConfigurationReply>),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
-enum Stage {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum Stage {
     #[default]
     StandBy,
     Status,

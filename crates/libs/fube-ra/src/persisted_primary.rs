@@ -130,15 +130,47 @@ fn commit(mut state: EntityState) -> Transition {
     lifecycle::changed(state, effects, true)
 }
 
+pub(super) fn acknowledge_endpoint(
+    work: &Submission,
+    state: &EntityState,
+    unit: &FailoverUnit,
+    catching_up: bool,
+) -> Result<Transition> {
+    let local = &state.body.replica;
+    let update: AddInstance =
+        from_slice(&work.bytes).map_err(|_| Failure::Admission("invalid proxy endpoint"))?;
+    if &update.unit != unit
+        || update.service != state.body.service
+        || update.replica.node != local.node
+        || update.replica.id != local.id
+        || update.replica.instance != local.instance
+        || update.replica.current_role != NativeReplicaRole::Primary
+        || update.replica.service_endpoint.is_empty()
+        || update.replica.replication_endpoint != local.replication_endpoint
+        || (!catching_up && update.replica.service_endpoint != local.service_endpoint)
+    {
+        return Ok(Transition::ignored(Disposition::IgnoredStale));
+    }
+    // Acknowledge RAP's notification without publishing an early FM result.
+    Ok(Transition {
+        update: Update::None,
+        disposition: Disposition::Applied,
+        effects: vec![Effect::AcknowledgeEndpoint {
+            body: Arc::new(update),
+            registration: state.runtime.clone().expect("open Primary"),
+        }],
+    })
+}
+
 pub(super) fn transition(
     work: &Submission,
     current: &EntityState,
     admission: &Admission,
 ) -> Result<Transition> {
     let stale = || Ok(Transition::ignored(Disposition::IgnoredStale));
-    let Some(registration) = current.runtime.as_ref() else {
+    if current.runtime.is_none() {
         return stale();
-    };
+    }
     if current.phase != Phase::Ready || !current.body.replica.up {
         return stale();
     }
@@ -215,31 +247,10 @@ pub(super) fn transition(
     let body = &current.body;
     let local = &body.replica;
     if matches!(work.kind, Kind::ProxyEndpoint) {
-        let update: AddInstance =
-            from_slice(&work.bytes).map_err(|_| Failure::Admission("invalid proxy endpoint"))?;
-        if active.stage == Status
-            || update.unit != active.request.unit
-            || update.service != body.service
-            || update.replica.node != local.node
-            || update.replica.id != local.id
-            || update.replica.instance != local.instance
-            || update.replica.current_role != NativeReplicaRole::Primary
-            || update.replica.service_endpoint.is_empty()
-            || update.replica.replication_endpoint != local.replication_endpoint
-            || (active.stage != Catchup
-                && update.replica.service_endpoint != local.service_endpoint)
-        {
+        if active.stage == Status {
             return stale();
         }
-        // Acknowledge RAP's notification without publishing an early FM result.
-        return Ok(Transition {
-            update: Update::None,
-            disposition: Disposition::Applied,
-            effects: vec![Effect::AcknowledgeEndpoint {
-                body: Arc::new(update),
-                registration: registration.clone(),
-            }],
-        });
+        return acknowledge_endpoint(work, current, &active.request.unit, active.stage == Catchup);
     }
     if active.stage == Complete {
         if current.persisted_build_primary() && matches!(work.kind, Kind::CompleteConfiguration(_))

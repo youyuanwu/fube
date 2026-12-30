@@ -155,6 +155,51 @@ fn same_owner(a: &Replica, b: &Replica) -> bool {
     a.node == b.node && a.id == b.id && a.instance == b.instance && a.version == b.version
 }
 
+pub(super) fn prepare_query(
+    body: &mut AddInstance,
+    member: &mut Membership,
+    primary: &Replica,
+    request: &GetLsn,
+) -> Result<()> {
+    let retain_pc = body.unit.previous != Epoch::default();
+    body.unit = membership::recovery_unit(body, retain_pc)?;
+    if *request != membership::query(body, &body.replica) {
+        return Err(Failure::Admission("unexpected recovered progress query"));
+    }
+    if !retain_pc {
+        body.replica.previous_role = Secondary;
+        member.remote.previous_role = Primary;
+    }
+    member.remote.node = primary.node.clone();
+    member.remote.instance = primary.instance;
+    member.remote.state = InBuild;
+    Ok(())
+}
+
+pub(super) fn progress_reply(
+    body: &AddInstance,
+    history: &ReplicaDeactivationInfo,
+    r: &Replica,
+) -> Result<Box<GetLsnReply>> {
+    if r.first_lsn < 0
+        || r.last_lsn < history.catchup_lsn
+        || !matches!(r.state, NativeReplicaState::StandBy | Ready)
+    {
+        return Err(Failure::Admission("invalid recovered peer status"));
+    }
+    let mut replica = body.replica.clone();
+    replica.first_lsn = r.first_lsn;
+    replica.last_lsn = r.last_lsn;
+    Ok(Box::new(GetLsnReply {
+        replica: AddInstanceReply {
+            unit: body.unit.clone(),
+            replica,
+            error: 0,
+        },
+        deactivation: history.clone(),
+    }))
+}
+
 impl StandbyDiscovery {
     /// Bind an independently authenticated Primary for this model lifetime.
     /// A stored row never supplies an active peer or a route.
@@ -264,18 +309,8 @@ impl StandbyDiscovery {
             return Ok(Disposition::IgnoredStale);
         }
         let mut body = ft.body.clone();
-        body.unit = membership::recovery_unit(&body, body.unit.previous != Epoch::default())?;
-        if *request != membership::query(&body, &body.replica) {
-            return Err(Failure::Admission("unexpected recovered progress query"));
-        }
-        if ft.body.unit.previous == Epoch::default() {
-            body.replica.previous_role = Secondary;
-            member.remote.previous_role = Primary;
-        }
         let primary = state.primary.as_ref().expect("bound Primary");
-        member.remote.node = primary.node.clone();
-        member.remote.instance = primary.instance;
-        member.remote.state = InBuild;
+        prepare_query(&mut body, &mut member, primary, request)?;
         member.check_size(&body, limit)?;
         state.propose(Stage::Status, body, state.history.clone(), Some(member));
         Ok(Disposition::Applied)
@@ -349,23 +384,7 @@ impl StandbyDiscovery {
             return Ok(Disposition::IgnoredStale);
         }
         if reply.error == 0 {
-            if r.first_lsn < 0
-                || r.last_lsn < state.history.catchup_lsn
-                || !matches!(r.state, NativeReplicaState::StandBy | Ready)
-            {
-                return Err(Failure::Admission("invalid recovered peer status"));
-            }
-            let mut replica = local.clone();
-            replica.first_lsn = r.first_lsn;
-            replica.last_lsn = r.last_lsn;
-            state.stage = Stage::Progress(Box::new(GetLsnReply {
-                replica: AddInstanceReply {
-                    unit: ft.body.unit.clone(),
-                    replica,
-                    error: 0,
-                },
-                deactivation: state.history.clone(),
-            }));
+            state.stage = Stage::Progress(progress_reply(&ft.body, &state.history, r)?);
         }
         Ok(Disposition::Applied)
     }

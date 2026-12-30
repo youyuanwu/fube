@@ -152,32 +152,8 @@ pub(in crate::entity) fn encode_live_pair(state: &EntityState) -> Result<Vec<u8>
         body = &down;
         phase = Phase::Ready;
     }
-    if let Some(configuration) = state.persisted_membership() {
-        let remote = configuration
-            .replicas
-            .0
-            .iter()
-            .find(|r| r.node != body.replica.node)
-            .ok_or(Failure::Admission("missing persisted peer"))?;
-        let history = match &state.peer_creation {
-            Some(origin) => origin.deactivation.clone(),
-            None => {
-                let (epoch, catchup_lsn) = state
-                    .primary_deactivation
-                    .ok_or(Failure::Admission("missing persisted Primary history"))?;
-                ReplicaDeactivationInfo { epoch, catchup_lsn }
-            }
-        };
-        let member = Membership {
-            remote: remote.clone(),
-            intermediate: state
-                .intermediate_configuration
-                .as_ref()
-                .map_or(Epoch::default(), |ic| ic.unit.current),
-            history,
-            unconfirmed_peer: None,
-        };
-        return encode_membership(body, phase, &member);
+    if state.persisted_membership().is_some() {
+        return encode_membership(body, phase, &live_membership(state)?);
     }
     if let Some(origin) = &state.peer_creation {
         return encode_rebuild(body, phase, &origin.deactivation);
@@ -207,6 +183,36 @@ pub(in crate::entity) fn encode_live_pair(state: &EntityState) -> Result<Vec<u8>
         &ReplicaDeactivationInfo { epoch, catchup_lsn },
         idle.as_ref(),
     )
+}
+
+pub(super) fn live_membership(state: &EntityState) -> Result<Membership> {
+    let remote = state
+        .persisted_membership()
+        .and_then(|c| {
+            c.replicas
+                .0
+                .iter()
+                .find(|r| r.node != state.body.replica.node)
+        })
+        .ok_or(Failure::Admission("missing persisted peer"))?;
+    let history = match &state.peer_creation {
+        Some(origin) => origin.deactivation.clone(),
+        None => {
+            let (epoch, catchup_lsn) = state
+                .primary_deactivation
+                .ok_or(Failure::Admission("missing persisted Primary history"))?;
+            ReplicaDeactivationInfo { epoch, catchup_lsn }
+        }
+    };
+    Ok(Membership {
+        remote: remote.clone(),
+        intermediate: state
+            .intermediate_configuration
+            .as_ref()
+            .map_or(Epoch::default(), |ic| ic.unit.current),
+        history,
+        unconfirmed_peer: None,
+    })
 }
 
 fn store_error(error: store::Error) -> Failure {
