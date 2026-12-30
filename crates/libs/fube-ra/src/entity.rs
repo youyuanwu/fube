@@ -107,6 +107,10 @@ pub fn valid_persisted_pair_open(body: &AddInstance) -> bool {
 }
 
 fn valid_persisted_open(body: &AddInstance, target: i32) -> bool {
+    body.unit.previous == Epoch::default() && valid_persisted_replica(body, target)
+}
+
+fn valid_persisted_replica(body: &AddInstance, target: i32) -> bool {
     body.service.persisted
         && body.service.stateful
         && body.service.target == target
@@ -114,7 +118,6 @@ fn valid_persisted_open(body: &AddInstance, target: i32) -> bool {
         && body.service.minimum == 1
         && body.unit.minimum == 1
         && body.unit.id.guid.0 != FM_SERVICE_ID
-        && body.unit.previous == Epoch::default()
         && body.replica.instance < i64::MAX
         && body.replica.first_lsn == -1
         && body.replica.last_lsn == -1

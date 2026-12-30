@@ -379,7 +379,14 @@ async fn upload_pair_inventory(
         } else {
             assert!(replica.replication_endpoint.is_empty() && replica.service_endpoint.is_empty());
             assert_eq!((replica.first_lsn, replica.last_lsn), (-1, -1));
-            assert_eq!(replica.state, NativeReplicaState::Ready);
+            assert_eq!(
+                replica.state,
+                if unit.unit.previous == Epoch::default() {
+                    NativeReplicaState::Ready
+                } else {
+                    NativeReplicaState::InBuild
+                }
+            );
         }
     }
     assert!(node
@@ -388,22 +395,21 @@ async fn upload_pair_inventory(
     inventory
 }
 
-pub(super) async fn recover_pair(
+struct Reopened {
+    primary: (Node, Store, String),
+    secondary: (Node, Store, String),
+    header: GenerationHeader,
+    promotion: DoReconfiguration,
+}
+
+async fn reopen_pair(
     primary: Member<'_>,
     secondary: Member<'_>,
     id: ra::EntityId,
     commit: i64,
-    recovery: Recovery,
-) {
-    let redirects = match recovery {
-        Recovery::Redirect => 1,
-        Recovery::RedirectBack => 2,
-        _ => 0,
-    };
-    let complete = recovery != Recovery::AfterCatchup;
+) -> Reopened {
     let previous = primary.0.snapshot(id).committed.unwrap();
-    let p_db = primary.2 .0.join("ra.sqlite");
-    let s_db = secondary.2 .0.join("ra.sqlite");
+    let interrupted = previous.body.unit.previous != Epoch::default();
     let history = previous.primary_deactivation.unwrap();
     kill_host(primary.0);
     kill_host(secondary.0);
@@ -429,6 +435,20 @@ pub(super) async fn recover_pair(
     let mut wrong = p_report.clone();
     wrong.units.0[0].replicas.0[0].description.current_role = NativeReplicaRole::Secondary;
     assert!(s.bind_persisted_recovery_peer(&p_node, &wrong).is_err());
+    if interrupted {
+        let mut wrong = p_report.clone();
+        wrong.units.0[0].unit.previous = Epoch::default();
+        assert!(s.bind_persisted_recovery_peer(&p_node, &wrong).is_err());
+        let mut wrong = p_report.clone();
+        wrong.units.0[0].replicas.0[1].description.previous_role = NativeReplicaRole::None;
+        assert!(s.bind_persisted_recovery_peer(&p_node, &wrong).is_err());
+        let mut wrong = p_report.clone();
+        wrong.units.0[0].replicas.0[1].description.state = NativeReplicaState::Ready;
+        assert!(s.bind_persisted_recovery_peer(&p_node, &wrong).is_err());
+        let mut wrong = p_report.clone();
+        wrong.units.0[0].replicas.0[0].description.instance += 1;
+        assert!(s.bind_persisted_recovery_peer(&p_node, &wrong).is_err());
+    }
     s.bind_persisted_recovery_peer(&p_node, &p_report).unwrap();
     let mut wrong = s_report.clone();
     wrong.units.0[0].replicas.0[0].description.instance += 1;
@@ -442,7 +462,9 @@ pub(super) async fn recover_pair(
     let config = &mut promotion.configuration;
     let candidate = p.snapshot(id).committed.unwrap();
     config.unit = candidate.body.unit.clone();
-    config.unit.previous = config.unit.current;
+    if !interrupted {
+        config.unit.previous = config.unit.current;
+    }
     config.unit.current.configuration += 0x1_0000_0001;
     config.service = candidate.body.service.clone();
     let mut member = candidate.body.replica.clone();
@@ -456,6 +478,7 @@ pub(super) async fn recover_pair(
         let state = node.snapshot(id).committed.unwrap();
         assert_eq!(state.primary_deactivation, Some(history));
         assert_eq!(state.body.unit, previous.body.unit);
+        assert!(state.pair_recovery_actions(&header.number).is_none());
         assert!(state.reconfiguration.is_none() && state.remote_idles.is_empty());
         response(address, "GET", "service", 503).await;
         response(address, "POST", "large/10", 503).await;
@@ -467,11 +490,99 @@ pub(super) async fn recover_pair(
     for r in &mut promotion.configuration.replicas.0 {
         r.replication_endpoint.clear();
     }
+    Reopened {
+        primary: (p, p_store, p_address),
+        secondary: (s, s_store, s_address),
+        header,
+        promotion,
+    }
+}
+
+pub(super) async fn recover_pair(
+    primary: Member<'_>,
+    secondary: Member<'_>,
+    id: ra::EntityId,
+    commit: i64,
+    recovery: Recovery,
+) {
+    let redirects = match recovery {
+        Recovery::Redirect => 1,
+        Recovery::RedirectBack => 2,
+        _ => 0,
+    };
+    let complete = recovery != Recovery::AfterCatchup;
+    let (p_fixture, s_fixture) = (primary.2, secondary.2);
+    let p_db = p_fixture.0.join("ra.sqlite");
+    let s_db = s_fixture.0.join("ra.sqlite");
+    let mut pair = reopen_pair(primary, secondary, id, commit).await;
+    if recovery == Recovery::InterruptedProgress {
+        let (p, p_store, _) = &mut pair.primary;
+        let (s, s_store, _) = &mut pair.secondary;
+        let (_, _, Decision::Interrupted(answer)) = progress(
+            p,
+            s,
+            &pair.promotion,
+            &pair.header,
+            commit,
+            Progress::Interrupt,
+        )
+        .await
+        else {
+            panic!("expected withheld progress");
+        };
+        assert_eq!(
+            p.snapshot(id).committed.unwrap().pair_recovery_stage(),
+            Some(ra::PairRecoveryStage::GetLsn)
+        );
+        let mut next =
+            reopen_pair((p, p_store, p_fixture), (s, s_store, s_fixture), id, commit).await;
+        let old = &pair.promotion.configuration;
+        let config = &next.promotion.configuration;
+        assert_eq!(config.unit.previous, old.unit.previous);
+        assert_eq!(
+            config.unit.current.configuration,
+            old.unit.current.configuration + 0x1_0000_0001
+        );
+        let p = &mut next.primary.0;
+        let fm = p.fm_session().source;
+        assert!(p
+            .reconfigure_from_fm(pair.promotion, &fm, &next.header)
+            .is_err());
+        assert!(p
+            .reconfigure_from_fm(next.promotion.clone(), &fm, &pair.header)
+            .is_err());
+        let mut wrong = next.promotion.clone();
+        wrong.configuration.unit.previous = answer.replica.unit.current;
+        assert!(p.reconfigure_from_fm(wrong, &fm, &next.header).is_err());
+        let mut wrong = next.promotion.clone();
+        wrong.configuration.unit.current = answer.replica.unit.current;
+        assert!(p.reconfigure_from_fm(wrong, &fm, &next.header).is_err());
+        let old_peer = answer.replica.replica.node.clone();
+        assert!(p
+            .get_lsn_reply_from_peer(*answer, &old_peer, &next.header)
+            .is_err());
+        pair = next;
+    }
+    let Reopened {
+        primary: (mut p, p_store, p_address),
+        secondary: (mut s, s_store, s_address),
+        header,
+        mut promotion,
+    } = pair;
+    let session = p.fm_session();
+    let unit_id = promotion.configuration.unit.id.clone();
     let (mut candidate, mut destination) = (&mut p, &mut s);
     let (mut primary_address, mut secondary_address) = (&p_address, &s_address);
     for round in 0..redirects {
-        let (_, _, Decision::Redirect(answer)) =
-            progress(candidate, destination, &promotion, &header, commit, true).await
+        let (_, _, Decision::Redirect(answer)) = progress(
+            candidate,
+            destination,
+            &promotion,
+            &header,
+            commit,
+            Progress::Redirect,
+        )
+        .await
         else {
             panic!("expected redirect");
         };
@@ -509,8 +620,15 @@ pub(super) async fn recover_pair(
                 .is_err());
         }
     }
-    let (from_s, from_p, Decision::Build(create)) =
-        progress(candidate, destination, &promotion, &header, commit, false).await
+    let (from_s, from_p, Decision::Build(create)) = progress(
+        candidate,
+        destination,
+        &promotion,
+        &header,
+        commit,
+        Progress::Select,
+    )
+    .await
     else {
         panic!("expected build");
     };
@@ -551,8 +669,7 @@ pub(super) async fn recover_pair(
         if !complete || before.body.replica.current_role != NativeReplicaRole::Primary {
             response(&address, "POST", "large/10", 503).await;
         }
-        node.close(previous.body.unit.id.clone(), ra::CloseMode::Close)
-            .unwrap();
+        node.close(unit_id.clone(), ra::CloseMode::Close).unwrap();
         // The first Close cancels an outstanding RAP catch-up. Retry after
         // the original action drains instead of waiting for the 15s timer.
         let until = Instant::now() + WAIT;
@@ -561,7 +678,7 @@ pub(super) async fn recover_pair(
             if node.snapshot(id).committed.unwrap().phase == ra::Phase::Closing {
                 assert!(Instant::now() < until);
                 tokio::time::sleep(Duration::from_millis(25)).await;
-                node.retry(previous.body.unit.id.clone()).unwrap();
+                node.retry(unit_id.clone()).unwrap();
             }
         }
         retire(node, &store).await;
@@ -786,7 +903,15 @@ async fn rebuild(
     }
 }
 
+#[derive(PartialEq)]
+enum Progress {
+    Interrupt,
+    Redirect,
+    Select,
+}
+
 enum Decision {
+    Interrupted(Box<GetLsnReply>),
     Redirect(Box<GetLsnReply>),
     Build(Box<CreateReplica>),
 }
@@ -797,8 +922,9 @@ async fn progress(
     request: &DoReconfiguration,
     header: &GenerationHeader,
     commit: i64,
-    redirect: bool,
+    mode: Progress,
 ) -> (Ingress, Ingress, Decision) {
+    let redirect = mode == Progress::Redirect;
     let config = &request.configuration;
     let id = config.unit.id.guid.0;
     let placement = |r: &Replica| Placement {
@@ -952,6 +1078,10 @@ async fn progress(
                     assert_eq!(target, p_node);
                     assert_eq!(body.replica.unit, unit);
                     assert!(body.replica.replica.last_lsn >= commit);
+                    if mode == Progress::Interrupt {
+                        assert_eq!(steps, ["status", "query", "peer-status"]);
+                        return (from_s, from_p, Decision::Interrupted(body));
+                    }
                     if answer.is_none() {
                         let mut stale = (*body).clone();
                         stale.replica.unit.current.configuration -= 0x1_0000_0001;

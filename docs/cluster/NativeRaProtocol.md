@@ -91,6 +91,10 @@ End are separate prerequisites for the final FM reply.
 `DoReconfiguration` after `ChangeConfiguration`, not a peer continuation
 or `ChangeConfigurationReply`. The next `GetLSN` round retains PC and
 advances the Primary epoch, including when FM selects the original owner again.
+[R8l](RustRaPort.md#r8l-interrupted-live-progress) retains the same PC
+after both app hosts die during `GetLSN`. Fresh LFUM reports identify
+the replacement lifetimes; the interrupted CC fences the new FM epoch
+but does not supply a completed configuration or a progress vote.
 The [same-Primary configuration increment](MinimalFmCluster.md#same-primary-active-configuration-stage-5-increment)
 adds DoReconfiguration/Reply and peer Activate/Reply, including inherited
 configuration bodies, exact actors/generation/priority and action dispatch.

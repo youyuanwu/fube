@@ -1868,7 +1868,7 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 | R5. Survivor loss during rebuild | [R5ap](#r5ap-survivor-loss-before-explicit-rebuild) rejects a new rebuild without undoing rejoin. [R5aq](#r5aq-survivor-loss-during-idle-copy) stops build retries and rejects late copy success. [R5ar](#r5ar-survivor-loss-before-build-reply-acceptance) rechecks both apps before accepting the Ready Idle. [R5as](#r5as-survivor-loss-after-ready-idle-acceptance) preserves the Ready Idle without starting membership admission. [R5at](#r5at-survivor-loss-before-admission-send) withholds the queued send without rolling back the committed epoch. [R5au](#r5au-survivor-loss-during-admission-catch-up) and [R5av](#r5av-survivor-loss-during-admission-deactivation) cover catch-up and deactivation. [R5aw](#r5aw-survivor-loss-during-admission-activation) and [R5ax](#r5ax-survivor-loss-during-the-final-runtime-update) cover activation and the final runtime update. [R5ay](#r5ay-survivor-loss-before-admission-reply-acceptance) checks live owners at FM reply acceptance. | Complete for the embedded volatile profile. Both survivors must remain live through FM acceptance. |
 | R6. Remaining RA dependencies | [R6a](#r6a-independent-fm-and-fmm-generations) separates generations and LFUM uploads. [R6b](#r6b-independent-node-registration-and-initial-uploads) separates startup readiness. [R6c](#r6c-remote-fm-service-epoch-check) checks remote FM epochs. [R6d](#r6d-live-manager-routing) binds live manager links. [R6e](#r6e-application-and-fabric-upgrades) covers upgrades and cancellation, [R6f](#r6f-partition-notifications-and-servicebusy) partition status, [R6g](#r6g-client-queries-and-faults) client operations and [R6h](#r6h-health-and-resource-reporting) reporting. | Complete for the bounded RA endpoints. Deployment adapters, persisted service execution and native handler/interoperability qualification are separate gates. |
 | R7. Persisted lifecycle | [R7a restart](#r7a-persisted-singleton-restart) and [R7b StandBy promotion](#r7b-persisted-standby-primary-promotion) extend the singleton store model. [R7c rebuild](#r7c-persisted-idle-and-secondary-rebuild) and [R7d activation](#r7d-persisted-secondary-activation) cover a 2/1 destination. [R7e build](#r7e-persisted-primary-idle-build) and [R7f removal](#r7f-persisted-primary-idle-removal) cover its Primary. [R7g admission](#r7g-persisted-secondary-admission) joins them. [R7h recovery](#r7h-persisted-pair-recovery) and [R7i redirect](#r7i-persisted-candidate-redirect) reconfigure a reopened pair. [R7j](#r7j-interrupted-pair-recovery) through [R7m](#r7m-repeated-redirects-and-recovery) cover interrupted and repeated rounds. | [Complete for the bounded RA/store model](#r7n-model-qualification). |
-| R8. Live persisted execution | [R8a](#r8a-fresh-local-persisted-primary) opens a fresh local persisted Primary. [R8b](#r8b-live-persisted-restart) reopens it as StandBy. [R8c](#r8c-live-singleton-promotion) promotes it on explicit FM intent. [R8d](#r8d-live-persisted-idle-build) copies to an Idle. [R8e](#r8e-live-secondary-admission) activates it and replicates new writes. [R8f](#r8f-singleton-app-host-crash) recovers a singleton after app-host loss. [R8g](#r8g-configured-pair-app-host-crashes) reopens both members of a stable pair. [R8h](#r8h-live-pair-progress) compares both replicas' progress. [R8i](#r8i-live-rebuild-during-catch-up) rebuilds the peer during catch-up. [R8j](#r8j-recovered-pair-activation) restores serving and replication on the original Primary. [R8k](#r8k-live-candidate-redirect) follows FM redirects to either member. | Interrupted recovery and independent Node process loss remain unqualified. |
+| R8. Live persisted execution | [R8a](#r8a-fresh-local-persisted-primary) opens a fresh local persisted Primary. [R8b](#r8b-live-persisted-restart) reopens it as StandBy. [R8c](#r8c-live-singleton-promotion) promotes it on explicit FM intent. [R8d](#r8d-live-persisted-idle-build) copies to an Idle. [R8e](#r8e-live-secondary-admission) activates it and replicates new writes. [R8f](#r8f-singleton-app-host-crash) recovers a singleton after app-host loss. [R8g](#r8g-configured-pair-app-host-crashes) reopens both members of a stable pair. [R8h](#r8h-live-pair-progress) compares both replicas' progress. [R8i](#r8i-live-rebuild-during-catch-up) rebuilds the peer during catch-up. [R8j](#r8j-recovered-pair-activation) restores serving and replication on the original Primary. [R8k](#r8k-live-candidate-redirect) follows FM redirects to either member. [R8l](#r8l-interrupted-live-progress) restarts an unfinished progress round. | Interrupted rebuilds and independent Node process loss remain unqualified. |
 
 For each increment, port native state-machine cases with the same starting
 state, inputs, timers, committed state and outgoing actions. Use a scripted
@@ -3305,8 +3305,9 @@ host, reloads its bound SQLite store and follows [R8f](#r8f-singleton-app-host-c
 through activated `NodeUpAck` and `StatefulServiceReopen`. Both new hosts
 recover the same commit version from their own KTL storage.
 
-The [handoff](../../crates/libs/fube-ra/src/restart.rs) accepts stable
-format-5 P/S membership only, not a copied Idle or interrupted admission.
+The [handoff](../../crates/libs/fube-ra/src/restart.rs) in R8g accepts stable
+format-5 P/S membership, not a copied Idle or interrupted admission.
+[R8l](#r8l-interrupted-live-progress) adds a separate interrupted case.
 Each side retains its CC and last Primary deactivation history. Only the
 local replica advances to a new incarnation and StandBy Up with a fresh
 replication endpoint. The saved remote Ready description is historical:
@@ -3445,9 +3446,32 @@ They use real RAP progress for the winning round, replicate a new TStore
 write and reload both stable SQLite memberships. They do not establish
 recovery from divergent logs or a crash during the reconfiguration.
 
-**Next, R8l:** reopen a pair after both app hosts are lost during the
-progress round. Reconcile the [interrupted reports](#r7j-interrupted-pair-recovery)
-and require fresh FM intent without treating the unfinished CC as stable.
+#### R8l. Interrupted live progress
+
+The [process fixture](../../crates/samples/rust-txn-app/tests/persisted_singleton/crash.rs)
+withholds `GetLSNReply` after both reopened hosts have sampled progress.
+It kills both apps again and repeats the fenced handoff on each Node.
+For original PC `e0` and unfinished CC `e1`, each SQLite record retains
+`e0/e1`, P/P and S/S roles, the InBuild peer and the pre-round deactivation
+history. Neither the pending query nor the frozen answer survives.
+
+As in [R7j](#r7j-interrupted-pair-recovery), the two inventories must agree
+before a new round. Each Node checks its own committed view against the
+other's authenticated LFUM report: same service, PC and CC, no IC, matching
+roles, and reciprocal identities with newer Nodes and exactly one replica
+instance increment. The saved peer has no endpoints or progress. Binding
+does not issue work or grant access.
+
+Only a new ordinary-FM request for the fresh owners at `e0/e2` starts
+progress selection. Reusing `e1` or installing it as PC is rejected.
+Both hosts query RAP again before rebuild, activation and End. The new
+Primary reads the pre-crash value and replicates another write. This case
+does not cover different CCs at interruption, a partially built Idle,
+unequal histories or loss of the supervising processes.
+
+**Next, R8m:** interrupt the live build after the destination has resumed
+Idle but before Phase 2 `Deactivate`. Preserve its S/N/I report and require
+fresh FM intent and progress before rebuilding it.
 
 #### Action inventory and ownership
 

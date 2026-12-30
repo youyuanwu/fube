@@ -62,21 +62,22 @@ impl RestartBinding {
             || !previous.down_standby()
             || previous.usage.is_some()
             || previous.body.replica.node != self.local
-            || previous.body.replica.previous_role != NativeReplicaRole::None
         {
             return Err(Failure::Unsupported("expected a retired persisted replica"));
         }
-        let value = if settings.persisted_local_primary && valid_persisted_primary(&previous.body) {
+        let value = if settings.persisted_local_primary
+            && valid_persisted_primary(&previous.body)
+            && previous.body.replica.previous_role == NativeReplicaRole::None
+        {
             encode_entity(previous)?
         } else if settings.persisted_pair
-            && valid_persisted_open(&previous.body, 2)
-            && previous.persisted_membership().is_some()
-            && previous.intermediate_configuration.is_none()
+            && valid_persisted_replica(&previous.body, 2)
+            && previous.reopenable_peer().is_some()
         {
             encode_live_pair(previous)?
         } else {
             return Err(Failure::Unsupported(
-                "expected a singleton or stable persisted pair",
+                "expected a singleton or reopenable persisted pair",
             ));
         };
         let id = previous.body.unit.id.guid.0;

@@ -70,15 +70,8 @@ impl PairBinding {
             && state.persisted_membership().is_some()
     }
 
-    fn stable_pair(
-        &self,
-        body: &AddInstance,
-        local: NativeReplicaRole,
-        peer: NativeReplicaRole,
-    ) -> bool {
-        body.unit.previous == Epoch::default()
-            && body.replica.current_role == local
-            && self.peer.current_role == peer
+    fn roles(&self, state: &EntityState) -> (NativeReplicaRole, NativeReplicaRole) {
+        (state.body.replica.current_role, self.peer.current_role)
     }
 
     fn start(
@@ -87,7 +80,7 @@ impl PairBinding {
         request: &DoReconfiguration,
     ) -> Result<(AddInstance, Membership)> {
         let echo = match state.pair_recovery.as_ref().map(|r| &r.work) {
-            None if self.stable_pair(&state.body, Primary, Secondary) => None,
+            None if self.roles(state) == (Primary, Secondary) => None,
             Some(Round::Destination(Some(answer))) => Some(&answer.replica.replica),
             _ => return Err(Failure::Admission("unexpected recovery candidate")),
         };
@@ -109,7 +102,7 @@ impl PairBinding {
         request: &GetLsn,
     ) -> Result<Option<(AddInstance, Membership)>> {
         match state.pair_recovery.as_ref().map(|r| &r.work) {
-            None if self.stable_pair(&state.body, Secondary, Primary) => {}
+            None if self.roles(state) == (Secondary, Primary) => {}
             Some(Round::Candidate(_, Stage::Redirect { .. })) => {}
             Some(Round::Destination(_))
                 if *request == membership::query(&state.body, &state.body.replica) =>
@@ -158,6 +151,31 @@ impl View {
 }
 
 impl EntityState {
+    pub(super) fn reopenable_peer(&self) -> Option<&Replica> {
+        if self.intermediate_configuration.is_some() || self.unconfirmed_peer_history.is_some() {
+            return None;
+        }
+        let pc = self.body.unit.previous;
+        let local = &self.body.replica;
+        let remote = self
+            .persisted_membership()?
+            .replicas
+            .0
+            .iter()
+            .find(|r| r.node != local.node)?;
+        if pc == Epoch::default() {
+            return (local.previous_role == NativeReplicaRole::None).then_some(remote);
+        }
+        // An interrupted P/P and S/S progress round fences the epoch but
+        // cannot replace PC. Do not infer a completed build or new history.
+        (local.current_role.is_active()
+            && local.previous_role == local.current_role
+            && remote.previous_role == remote.current_role
+            && remote.state == NativeReplicaState::InBuild
+            && !pc.older_than(self.primary_deactivation?.0))
+        .then_some(remote)
+    }
+
     fn pair_update(&self, flags: NativeProxyFlags) -> Effect {
         Effect::UpdateConfiguration {
             body: Box::new(self.configuration.clone().expect("paired membership")),

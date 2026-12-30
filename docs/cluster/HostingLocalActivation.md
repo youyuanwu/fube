@@ -351,6 +351,12 @@ StandBy across a redirect. A new FM selection and fresh progress on both
 hosts can reverse their roles. The former Primary resumes as Idle in the
 same runtime and cannot serve writes after becoming ActiveSecondary.
 
+[R8l](RustRaPort.md#r8l-interrupted-live-progress) repeats the handoff
+when both replacement hosts die during progress selection. Each supervisor
+must drain and reap its own replacement before transferring the original
+storage directory again. Neither the prior registration nor its status
+result authorizes work on the next host.
+
 ### FM-authorized fresh Primary
 
 `Profile::VolatileStatefulFmPrimary` separately admits the same strict volatile

@@ -37,28 +37,33 @@ fn recovered_member(view: &View) -> Result<&EntityState> {
             s.phase == Phase::Ready
                 && s.runtime.is_some()
                 && s.usage.is_some()
-                && s.body.unit.previous == Epoch::default()
                 && s.primary_deactivation.is_some()
                 && s.peer_creation.is_none()
                 && s.reconfiguration.is_none()
-                && s.intermediate_configuration.is_none()
+                && s.pair_recovery.is_none()
         })
         .ok_or(Failure::Admission("expected a reopened configured replica"))
 }
 
-fn matches_recovered_member(saved: &Replica, peer: &Replica) -> bool {
-    saved.up
-        && saved.node.instance != 0
-        && saved.instance >= 0
-        && saved.state == Ready
-        && saved.previous_role == NativeReplicaRole::None
-        && saved.service_endpoint.is_empty()
-        && saved.replication_endpoint.is_empty()
-        && (saved.first_lsn, saved.last_lsn) == (-1, -1)
+fn matches_recovered_member(saved: &Replica, peer: &Replica, interrupted: bool) -> bool {
+    saved.instance >= 0
         && peer.node.instance > saved.node.instance
-        && peer.previous_role == NativeReplicaRole::None
+        && peer.previous_role == saved.previous_role
         && peer.current_role == saved.current_role
         && valid_recovery_peer(saved, peer)
+        && if interrupted {
+            saved.state == InBuild
+                && saved.previous_role == saved.current_role
+                && membership::reopened_from(peer, saved)
+        } else {
+            saved.up
+                && saved.node.instance != 0
+                && saved.state == Ready
+                && saved.previous_role == NativeReplicaRole::None
+                && saved.service_endpoint.is_empty()
+                && saved.replication_endpoint.is_empty()
+                && (saved.first_lsn, saved.last_lsn) == (-1, -1)
+        }
 }
 
 impl Executor {
@@ -74,9 +79,9 @@ impl Executor {
         let state = recovered_member(&view)?;
         let local = &state.body.replica;
         let saved = state
-            .persisted_membership()
-            .and_then(|c| c.replicas.0.iter().find(|r| r.node != local.node))
-            .ok_or(Failure::Admission("missing stable persisted membership"))?;
+            .reopenable_peer()
+            .ok_or(Failure::Admission("missing persisted membership"))?;
+        let interrupted = state.body.unit.previous != Epoch::default();
         let [unit] = inventory.units.0.as_slice() else {
             return Err(Failure::Admission("expected one recovered FT"));
         };
@@ -102,8 +107,8 @@ impl Executor {
             || peer.intermediate_role != NativeReplicaRole::None
             || old_local.intermediate_role != NativeReplicaRole::None
             || peer.description.node != *source
-            || !matches_recovered_member(saved, &peer.description)
-            || !matches_recovered_member(&old_local.description, local)
+            || !matches_recovered_member(saved, &peer.description, interrupted)
+            || !matches_recovered_member(&old_local.description, local, interrupted)
             || to_vec(unit).map_err(|_| Failure::Capacity)?.len()
                 > self.shared.settings.max_command_bytes
         {

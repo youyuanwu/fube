@@ -236,7 +236,7 @@ fn recovery_round(pc: Epoch, cc: Epoch) -> i64 {
     }
 }
 
-fn reopened_from(local: &Replica, saved: &Replica) -> bool {
+pub(super) fn reopened_from(local: &Replica, saved: &Replica) -> bool {
     local.node.id == saved.node.id
         && local.node.instance >= saved.node.instance
         && saved.node.instance != 0
